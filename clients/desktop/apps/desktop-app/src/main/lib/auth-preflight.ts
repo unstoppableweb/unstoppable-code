@@ -557,8 +557,9 @@ async function resolveMcpBlockersBy(
  *     emitted here. `input.providerType` only excludes unloaded extension
  *     dependencies; it is not an authentication signal.
  *   - INTEGRATIONS. Nothing declares that a chat turn needs GitHub or Linear —
- *     `resolveGitHubTokenWithSource` / `resolveLinearToken` are consumed only
- *     by pipeline `secretEnv` — so no turn can be *known* to require them.
+ *     the GitHub token and the Linear key (read from the daemon's vault
+ *     under owned custody, CAN-10593) are consumed only by pipeline
+ *     `secretEnv` — so no turn can be *known* to require them.
  *     Guessing here would be exactly the unrelated-dependency block this
  *     preflight forbids. (`resolveGitHubTokenWithSource` also shells out to
  *     `gh` on a cold cache, which this module may not do.)

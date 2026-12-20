@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { access } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   CanopyClientError,
   type CanopyClientInstructionOptions,
@@ -16,19 +19,26 @@ import type {
 } from '@canopy/core-runtime';
 import { CORE_WORKSPACE_CONTEXT_CALLER_GRANTS } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import { CoworkFolderMissingError } from '@canopy/core-runtime/node/workspace/cowork-folder';
+import { resolveCoworkWorkspaceRoot } from '@canopy/core-runtime/node/workspace/cowork-attachments';
+import { readCoworkMigrationWorkspaceId } from '@canopy/core-runtime/node/workspace/cowork-migration-lookup';
 import { DAEMON_WORKSPACE_ITEMS_PEER_GRANT } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
 import {
   decodeWorkspaceItemId,
   type CoreWorkspaceItemScope,
 } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
-import type {
-  CoreWorkspaceItemHandlers,
-  CoreWorkspaceItemScopeHost,
+import {
+  admitWorkspaceItemScope,
+  readWorkspaceItemListCursor,
+  workspaceItemListCursorDigest,
+  type CoreWorkspaceItemHandlers,
+  type CoreWorkspaceItemScopeHost,
 } from '@canopy/core-runtime/node/workspace/workspace-items';
 import {
   CanopyErrorPayloadSchema,
   CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
   CORE_WORKSPACE_ITEM_GRANTS,
+  CORE_WORKSPACE_ITEM_KINDS,
+  CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
   CoworkFolderMissingSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
@@ -42,6 +52,7 @@ import {
   type CoreWorkspaceItemGetParams,
   type CoreWorkspaceItemImportParams,
   type CoreWorkspaceItemImportResult,
+  type CoreWorkspaceItemKind,
   type CoreWorkspaceItemListParams,
   type CoreWorkspaceItemListResult,
   type CoreWorkspaceItemRollbackPromotedParams,
@@ -49,17 +60,33 @@ import {
   type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isOrgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
+import { CHAT_DRAFT_ATTACHMENT_SCOPE_PREFIX } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { isAppManagedChatWorkspace } from '../lib/paths';
+import {
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { getDataDir, isAppManagedChatWorkspace } from '../lib/paths';
 import { isWorkflowAssistantChatScope } from '../lib/resolve-worktree';
-import { isWorkEntryWorkspace } from '../lib/workspace-registry';
+import { runWithResolvedCoworkWorkspaceOverride } from '../lib/standalone-workspace-files';
+import {
+  getWorkspaceExternalPath,
+  getWorkspaceType,
+  isWorkEntryWorkspace,
+} from '../lib/workspace-registry';
 import type {
   WorkspaceContextDaemonBridge,
   WorkspaceContextDaemonSyncProvider,
   WorkspaceContextErrorCode,
 } from '../lib/workspace-context-service';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
+import {
+  REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX,
+  remoteBridgeOfCaller,
+} from './desktop-ipc-caller';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -137,6 +164,8 @@ export function isDaemonRoutableAttachmentScope(
   scope: CoreWorkspaceItemScope,
 ): boolean {
   if (scope.worktreeId === null) return false;
+  if (scope.worktreeId.startsWith(CHAT_DRAFT_ATTACHMENT_SCOPE_PREFIX))
+    return false;
   if (scope.workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return false;
   if (isBotProjectId(scope.workspaceId)) return false;
   if (isWorkEntryWorkspace(scope.workspaceId)) return false;
@@ -144,6 +173,197 @@ export function isDaemonRoutableAttachmentScope(
   if (isWorkflowAssistantChatScope(scope.workspaceId, scope.worktreeId))
     return false;
   return true;
+}
+
+/**
+ * Synchronous check for whether a scope addresses a Cowork workspace's shared
+ * attachments store (`<coworkRoot>/.{brand}/attachments/`), served exclusively
+ * by `core-daemon` (`CAN-4735` / `CAN-9912`). Bot and App Advisor scopes stay
+ * in Electron main.
+ */
+export function isCoworkAttachmentScope(
+  scope: CoreWorkspaceItemScope,
+): boolean {
+  if (scope.worktreeId !== null) return false;
+  const { workspaceId } = scope;
+  if (
+    workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    workspaceId === STANDALONE_CHAT_PROJECT_ID ||
+    isBotProjectId(workspaceId) ||
+    isAppManagedChatWorkspace(workspaceId)
+  ) {
+    return false;
+  }
+  const resolvedId = resolveCoworkWorkspaceId(workspaceId);
+  if (
+    resolvedId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    resolvedId === STANDALONE_CHAT_PROJECT_ID ||
+    isBotProjectId(resolvedId) ||
+    isAppManagedChatWorkspace(resolvedId)
+  ) {
+    return false;
+  }
+  const type = getWorkspaceType(resolvedId);
+  return (
+    type === 'cowork' ||
+    (type === null && isOrgDefaultCoworkWorkspaceId(resolvedId))
+  );
+}
+
+export interface ResolvedCoworkAttachmentScope {
+  readonly workspaceId: string;
+  readonly externalRoot: string | null;
+}
+
+/**
+ * Authoritative async Cowork attachment scope resolver that reads
+ * `cowork-migration.json` and W5 `workspaces/index.json` when Electron's
+ * in-memory registry has not hydrated the workspace or legacy alias yet.
+ */
+export async function resolveCoworkAttachmentScopeDetailsAsync(
+  scope: CoreWorkspaceItemScope,
+): Promise<ResolvedCoworkAttachmentScope | null> {
+  if (scope.worktreeId !== null) return null;
+  const { workspaceId } = scope;
+  if (
+    workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    workspaceId === STANDALONE_CHAT_PROJECT_ID ||
+    isBotProjectId(workspaceId) ||
+    isAppManagedChatWorkspace(workspaceId)
+  ) {
+    return null;
+  }
+  const dataRoot = getDataDir();
+  // Read on-disk cowork-migration.json strictly first so a corrupt entry
+  // fails closed even when Electron's in-memory cache is cold.
+  const mappedId = await readCoworkMigrationWorkspaceId(dataRoot, workspaceId);
+  if (
+    mappedId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+    mappedId === STANDALONE_CHAT_PROJECT_ID ||
+    isBotProjectId(mappedId) ||
+    isAppManagedChatWorkspace(mappedId)
+  ) {
+    return null;
+  }
+
+  const indexPath = join(dataRoot, 'workspaces', 'index.json');
+  let hasIndex = false;
+  try {
+    await access(indexPath);
+    hasIndex = true;
+  } catch {
+    hasIndex = false;
+  }
+  if (hasIndex) {
+    const resolved = await resolveCoworkWorkspaceRoot(
+      dataRoot,
+      workspaceId,
+      hostPlatform() ?? 'darwin',
+    );
+    if (resolved.kind === 'cowork') {
+      return {
+        workspaceId: resolved.workspaceId,
+        externalRoot: resolved.externalRoot,
+      };
+    }
+  }
+
+  const cachedType = getWorkspaceType(mappedId);
+  if (cachedType === 'cowork') {
+    return {
+      workspaceId: mappedId,
+      externalRoot: getWorkspaceExternalPath(mappedId) ?? null,
+    };
+  }
+  if (cachedType === 'single-repo' || cachedType === 'multi-repo') return null;
+  if (
+    isOrgDefaultCoworkWorkspaceId(mappedId) ||
+    isCoworkAttachmentScope(scope)
+  ) {
+    const resolvedId = resolveCoworkWorkspaceId(mappedId);
+    return {
+      workspaceId: resolvedId,
+      externalRoot: getWorkspaceExternalPath(resolvedId) ?? null,
+    };
+  }
+  return null;
+}
+
+export async function resolveCoworkAttachmentScopeAsync(
+  scope: CoreWorkspaceItemScope,
+): Promise<boolean> {
+  return (await resolveCoworkAttachmentScopeDetailsAsync(scope)) !== null;
+}
+
+/**
+ * Cowork attachments live at workspace level, so a direct item request that
+ * names a persisted Cowork workspace (or its legacy alias) together with a
+ * Work Entry or worktree ID is refused before any route is chosen. The
+ * workspace identity is read from disk, so a cold in-memory registry cannot
+ * send it down the generic code-worktree route to an S1 daemon (CAN-9912).
+ * Chat-draft staging scopes stay with their own handling.
+ */
+export async function assertNotCoworkWorktreeAttachmentScope(
+  scope: CoreWorkspaceItemScope,
+): Promise<void> {
+  if (
+    scope.worktreeId === null ||
+    scope.worktreeId.startsWith(CHAT_DRAFT_ATTACHMENT_SCOPE_PREFIX)
+  )
+    return;
+  const workspaceLevel = { workspaceId: scope.workspaceId, worktreeId: null };
+  if ((await resolveCoworkAttachmentScopeDetailsAsync(workspaceLevel)) === null)
+    return;
+  throw new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.workspace.item.unsupportedScope',
+    message: 'Cowork attachments are scoped to the workspace; omit worktreeId.',
+    retry: { kind: 'never' },
+  });
+}
+
+/** A paired controller's caller on its bridge, as main derives it. */
+function isRemoteBridgeCaller(
+  caller: CanopyCallerDescriptor | undefined,
+): caller is CanopyCallerDescriptor {
+  return (
+    caller !== undefined &&
+    caller.interfaceKind === 'desktop' &&
+    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
+    caller.clientInstanceId.startsWith(REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX) &&
+    typeof remoteBridgeOfCaller(caller)?.bridgeId === 'number'
+  );
+}
+
+/**
+ * Single uniform write admission policy for Cowork workspace attachments across
+ * inline imports, `> 4 MiB` staged imports, and deletes (`CAN-9912`): local
+ * desktop windows/main relay surfaces and paired Remote Control bridges
+ * admitted by Electron main. All other callers are refused with
+ * `permission_denied` before any local file access, staging, or daemon send.
+ */
+export function isCoworkAttachmentWriteCaller(
+  caller: CanopyCallerDescriptor | undefined,
+): caller is CanopyCallerDescriptor {
+  return isDaemonRoutableCaller(caller) || isRemoteBridgeCaller(caller);
+}
+
+export function coworkAttachmentWriteDenied(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'permission_denied',
+    message:
+      'Cowork attachment writes are restricted to the desktop host and paired remote bridges.',
+    retry: { kind: 'never' },
+  });
+}
+
+const activeEphemeralCoworkStages = new AsyncLocalStorage<string>();
+
+export function runWithEphemeralCoworkStage<Result>(
+  draftScopeId: string,
+  operation: () => Promise<Result>,
+): Promise<Result> {
+  return activeEphemeralCoworkStages.run(draftScopeId, operation);
 }
 
 function isDaemonRoutableAttachmentId(itemId: string): boolean {
@@ -295,6 +515,24 @@ export interface DaemonWorkspaceItemsRoute {
   ): Promise<CoreWorkspaceItem>;
   /** A code-workspace note or prompt `delete`, on the daemon only; as `upsertTextItem`. */
   deleteTextItem(
+    params: CoreWorkspaceItemDeleteParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItemDeleteResult>;
+  /** A Cowork workspace attachment `get`, on the daemon only (`schemaRevision >= 2`). */
+  getCoworkAttachment(
+    params: CoreWorkspaceItemGetParams,
+  ): Promise<CoreWorkspaceItem>;
+  /** A Cowork workspace attachments `list`, on the daemon only (`schemaRevision >= 2`). */
+  listCoworkAttachments(
+    params: CoreWorkspaceItemListParams,
+  ): Promise<CoreWorkspaceItemListResult>;
+  /** A Cowork workspace attachments `import`, on the daemon only (`schemaRevision >= 2`). */
+  importCoworkAttachments(
+    params: CoreWorkspaceItemImportParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItemImportResult>;
+  /** A Cowork workspace attachment `delete`, on the daemon only (`schemaRevision >= 2`). */
+  deleteCoworkAttachment(
     params: CoreWorkspaceItemDeleteParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemDeleteResult>;
@@ -496,6 +734,24 @@ function textItemUnavailable(
     kind: UNAVAILABLE,
     message: 'The background service is unavailable. Try again.',
     ...(idempotencyKey !== undefined ? { details: { idempotencyKey } } : {}),
+    retry: {
+      kind:
+        idempotencyKey === undefined ? 'same_request' : SAME_IDEMPOTENCY_KEY,
+    },
+  });
+}
+
+function coworkAttachmentUnavailable(
+  idempotencyKey: string | undefined,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: UNAVAILABLE,
+    message:
+      'The background service is unavailable or does not support Cowork attachments. Try again.',
+    details:
+      idempotencyKey === undefined
+        ? { reason: 'capability_unavailable' }
+        : { idempotencyKey, reason: 'capability_unavailable' },
     retry: {
       kind:
         idempotencyKey === undefined ? 'same_request' : SAME_IDEMPOTENCY_KEY,
@@ -725,7 +981,9 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  async function openSession(): Promise<DaemonWorkspaceItemsSession> {
+  async function openSession(
+    signal: AbortSignal = owner.signal,
+  ): Promise<DaemonWorkspaceItemsSession> {
     setConsumerEnabled(true);
     let authorityId: string;
     try {
@@ -745,13 +1003,14 @@ export function createDaemonWorkspaceItemsRoute(
         ...CORE_WORKSPACE_CONTEXT_CALLER_GRANTS,
       ],
     };
-    return getSession(caller, owner.signal);
+    return getSession(caller, signal);
   }
 
   async function runOnDaemon<Result>(
     send: (
       client: DaemonWorkspaceItemsClient,
       session: DaemonWorkspaceItemsSession,
+      writeOpts?: CanopyClientInstructionOptions,
     ) => Promise<Result>,
     inProcess: () => Promise<Result>,
     options: {
@@ -759,12 +1018,18 @@ export function createDaemonWorkspaceItemsRoute(
       readonly allowEvictedLease: boolean;
       readonly observeContextLifecycle?: boolean;
       readonly itemWrite?: { readonly idempotencyKey: string | undefined };
+      readonly writeContext?: TextItemWriteContext;
       readonly itemRead?: true;
       readonly requireCoworkRollbackCapability?: true;
+      readonly requireCoworkIoCapability?:
+        | 'core.workspace.item.get'
+        | 'core.workspace.item.list'
+        | 'core.workspace.item.import'
+        | 'core.workspace.item.delete';
     },
   ): Promise<Result> {
     if (!selectDaemonWorkspaceItems(currentPlatform())) return inProcess();
-    const { itemWrite } = options;
+    const { itemWrite, writeContext } = options;
     const failClosed = (itemWrite || options.itemRead) && deps.failClosed;
     function outage(
       reason: BackgroundServiceUnreachableReason | 'latched' | 'lease_lapsed',
@@ -773,12 +1038,20 @@ export function createDaemonWorkspaceItemsRoute(
         throw itemWriteUnavailable(reason, itemWrite?.idempotencyKey);
       return inProcess();
     }
+    if (writeContext !== undefined) {
+      // Check cancellation and deadline before acquiring a session.
+      textWriteOptions(writeContext);
+    }
     if (isLatched()) return outage('latched');
     let client: DaemonWorkspaceItemsClient | undefined;
     let sent = false;
     const operation = options.operations[0];
     try {
-      const session = await openSession();
+      const sessionSignal =
+        writeContext !== undefined
+          ? AbortSignal.any([owner.signal, writeContext.signal])
+          : owner.signal;
+      const session = await openSession(sessionSignal);
       client = session.client;
       if (options.observeContextLifecycle !== false) {
         observeSession(session);
@@ -786,18 +1059,39 @@ export function createDaemonWorkspaceItemsRoute(
       const localOnly =
         (options.requireCoworkRollbackCapability === true &&
           !hasCoworkRollbackPromotedCapability(client)) ||
+        (options.requireCoworkIoCapability !== undefined &&
+          !hasCoworkAttachmentIoCapability(
+            client,
+            options.requireCoworkIoCapability,
+          )) ||
         (itemWrite &&
           (lacksPeerItemWrite(client) ||
             (operation === ITEM_IMPORT &&
               client.manifest &&
               !client.manifest.has('operations', operation))));
       if (!localOnly) {
+        // Re-check cancellation and deadline right before dispatch, after
+        // session acquisition, so an expired/cancelled call never sends.
+        const writeOpts =
+          writeContext !== undefined
+            ? textWriteOptions(writeContext)
+            : undefined;
         if (failClosed && (session.signal.aborted || client.signal.aborted))
           throw markUnreachable(new Error('Session closed'), CONNECTION_LOST);
         sent = true;
-        return await send(client, session);
+        return await send(client, session, writeOpts);
       }
     } catch (error) {
+      if (!sent && writeContext !== undefined) {
+        if (writeContext.signal.aborted) throw canopyCancelledError();
+        if (
+          error instanceof CanopyOperationError &&
+          (error.payload.kind === 'cancelled' ||
+            error.payload.kind === 'deadline_exceeded')
+        ) {
+          throw error;
+        }
+      }
       const payload = errorPayloadOf(error);
       const refusal = isFallbackRefusal(payload, { ...options, client });
       // A missing lease is a definitive refusal before handler admission,
@@ -857,17 +1151,22 @@ export function createDaemonWorkspaceItemsRoute(
     params: CoreWorkspaceItemListParams,
     inProcess: () => Promise<CoreWorkspaceItemListResult>,
   ): Promise<CoreWorkspaceItemListResult> {
+    const uniqueKinds = Array.from(new Set(params.kinds));
     if (
-      params.kinds.length !== 1 ||
-      params.kinds[0] !== 'attachment' ||
+      uniqueKinds.length !== 1 ||
+      uniqueKinds[0] !== 'attachment' ||
       !isDaemonRoutableAttachmentScope(params)
     )
       return inProcess();
-    return runOnDaemon((client) => client.query(ITEM_LIST, params), inProcess, {
-      operations: [ITEM_LIST],
-      allowEvictedLease: true,
-      itemRead: true,
-    });
+    return runOnDaemon(
+      (client) => client.query(ITEM_LIST, { ...params, kinds: ['attachment'] }),
+      inProcess,
+      {
+        operations: [ITEM_LIST],
+        allowEvictedLease: true,
+        itemRead: true,
+      },
+    );
   }
 
   async function importWorkspaceItems(
@@ -993,6 +1292,87 @@ export function createDaemonWorkspaceItemsRoute(
       ITEM_DELETE,
       context.metadata.idempotencyKey,
       true,
+    );
+  }
+
+  function runCoworkAttachment<Result>(
+    send: (
+      client: DaemonWorkspaceItemsClient,
+      writeOpts?: CanopyClientInstructionOptions,
+    ) => Promise<Result>,
+    operation:
+      | 'core.workspace.item.get'
+      | 'core.workspace.item.list'
+      | 'core.workspace.item.import'
+      | 'core.workspace.item.delete',
+    writeContext: TextItemWriteContext | undefined,
+  ): Promise<Result> {
+    const idempotencyKey = writeContext?.metadata.idempotencyKey;
+    const refuse = (): Promise<Result> =>
+      Promise.reject(coworkAttachmentUnavailable(idempotencyKey));
+    return runOnDaemon(
+      (client, _session, writeOpts) => send(client, writeOpts),
+      refuse,
+      {
+        operations: [operation],
+        allowEvictedLease: writeContext === undefined,
+        ...(writeContext !== undefined
+          ? { itemWrite: { idempotencyKey }, writeContext }
+          : { itemRead: true }),
+        requireCoworkIoCapability: operation,
+      },
+    );
+  }
+
+  function getCoworkAttachment(
+    params: CoreWorkspaceItemGetParams,
+  ): Promise<CoreWorkspaceItem> {
+    return runCoworkAttachment(
+      (client) => client.query(ITEM_GET, params),
+      ITEM_GET,
+      undefined,
+    );
+  }
+
+  function listCoworkAttachments(
+    params: CoreWorkspaceItemListParams,
+  ): Promise<CoreWorkspaceItemListResult> {
+    return runCoworkAttachment(
+      (client) => client.query(ITEM_LIST, params),
+      ITEM_LIST,
+      undefined,
+    );
+  }
+
+  function importCoworkAttachments(
+    params: CoreWorkspaceItemImportParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItemImportResult> {
+    return runCoworkAttachment(
+      (client, writeOpts) =>
+        client.instruction(
+          ITEM_IMPORT,
+          params,
+          writeOpts ?? textWriteOptions(context),
+        ),
+      ITEM_IMPORT,
+      context,
+    );
+  }
+
+  function deleteCoworkAttachment(
+    params: CoreWorkspaceItemDeleteParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItemDeleteResult> {
+    return runCoworkAttachment(
+      (client, writeOpts) =>
+        client.instruction(
+          ITEM_DELETE,
+          params,
+          writeOpts ?? textWriteOptions(context),
+        ),
+      ITEM_DELETE,
+      context,
     );
   }
 
@@ -1164,6 +1544,10 @@ export function createDaemonWorkspaceItemsRoute(
     listTextItems,
     upsertTextItem,
     deleteTextItem,
+    getCoworkAttachment,
+    listCoworkAttachments,
+    importCoworkAttachments,
+    deleteCoworkAttachment,
     rollbackPromotedAttachments,
     getWorkspaceContext,
     setWorkspaceContext,
@@ -1200,6 +1584,89 @@ function isCodeTextItemScope(
   }
 }
 
+async function listMixedCoworkItems(
+  params: CoreWorkspaceItemListParams,
+  uniqueKinds: readonly CoreWorkspaceItemKind[],
+  scopes: CoreWorkspaceItemScopeHost,
+  route: DaemonWorkspaceItemsRoute,
+  resolvedCowork: ResolvedCoworkAttachmentScope,
+  listTextInProcess: (
+    textParams: CoreWorkspaceItemListParams,
+  ) => Promise<CoreWorkspaceItemListResult>,
+): Promise<CoreWorkspaceItemListResult> {
+  const ordered = CORE_WORKSPACE_ITEM_KINDS.filter((kind) =>
+    uniqueKinds.includes(kind),
+  );
+  const requested = {
+    workspaceId: params.workspaceId,
+    worktreeId: params.worktreeId,
+  };
+  const digest = workspaceItemListCursorDigest(requested, ordered);
+  const offset = readWorkspaceItemListCursor(params.cursor, digest);
+  // Validate scope IDs with the same scope host before reading either store.
+  admitWorkspaceItemScope(scopes, requested, 'attachment', 'read');
+
+  // Always fetch Cowork attachments from the S2-gated daemon route first so an
+  // S1-only or latched daemon refuses loudly with `unavailable` instead of
+  // returning empty attachments or partial results.
+  const attachmentItems: CoreWorkspaceItem[] = [];
+  const seenAttachments = new Set<string>();
+  let attachmentCursor: string | null = null;
+  do {
+    const page = await route.listCoworkAttachments({
+      workspaceId: params.workspaceId,
+      worktreeId: null,
+      kinds: ['attachment'],
+      cursor: attachmentCursor,
+      limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+    });
+    for (const item of page.items) {
+      if (seenAttachments.has(item.itemId)) continue;
+      seenAttachments.add(item.itemId);
+      attachmentItems.push(item);
+    }
+    attachmentCursor = page.nextCursor;
+  } while (attachmentCursor !== null);
+
+  const textKinds = ordered.filter(isTextItemKind);
+  const textItems: CoreWorkspaceItem[] = [];
+  if (textKinds.length > 0) {
+    const seenText = new Set<string>();
+    let textCursor: string | null = null;
+    do {
+      const page = await runWithResolvedCoworkWorkspaceOverride(
+        {
+          requestedId: params.workspaceId,
+          workspaceId: resolvedCowork.workspaceId,
+          externalRoot: resolvedCowork.externalRoot,
+        },
+        () =>
+          listTextInProcess({
+            workspaceId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            kinds: textKinds,
+            cursor: textCursor,
+            limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+          }),
+      );
+      for (const item of page.items) {
+        if (seenText.has(item.itemId)) continue;
+        seenText.add(item.itemId);
+        textItems.push(item);
+      }
+      textCursor = page.nextCursor;
+    } while (textCursor !== null);
+  }
+
+  // Catalog kind order: notes, prompts, then attachments.
+  const combined = [...textItems, ...attachmentItems];
+  const end = offset + params.limit;
+  return {
+    items: combined.slice(offset, end),
+    nextCursor: end < combined.length ? `c1.${digest}.${end}` : null,
+  };
+}
+
 /**
  * Wrap the desktop `core.workspace.item.*` handlers so eligible local desktop
  * attachment operations route to the daemon, and every caller's
@@ -1227,15 +1694,45 @@ export function withDaemonWorkspaceItems(
   };
   return {
     queries: {
-      [ITEM_GET]: (params, context) => {
+      [ITEM_GET]: async (params, context) => {
         if (textItemId(params.itemId)) return route.getTextItem(params);
+        const decoded = decodeWorkspaceItemId(params.itemId);
+        if (decoded?.kind === 'attachment') {
+          await assertNotCoworkWorktreeAttachmentScope(decoded);
+          if (await resolveCoworkAttachmentScopeAsync(decoded))
+            return route.getCoworkAttachment(params);
+        }
         return isDaemonRoutableCaller(context?.caller)
           ? route.getWorkspaceItem(params, async () =>
               inProcessGet(params, context),
             )
           : inProcessGet(params, context);
       },
-      [ITEM_LIST]: (params, context) => {
+      [ITEM_LIST]: async (params, context) => {
+        // Only lists that name attachments resolve Cowork identity from disk;
+        // a notes/prompts-only list keeps its existing route (CAN-9912).
+        if (params.kinds.includes('attachment')) {
+          await assertNotCoworkWorktreeAttachmentScope(params);
+          const resolvedCowork =
+            await resolveCoworkAttachmentScopeDetailsAsync(params);
+          if (resolvedCowork !== null) {
+            const uniqueKinds = Array.from(new Set(params.kinds));
+            if (uniqueKinds.length === 1) {
+              return route.listCoworkAttachments({
+                ...params,
+                kinds: ['attachment'],
+              });
+            }
+            return listMixedCoworkItems(
+              params,
+              uniqueKinds,
+              scopes,
+              route,
+              resolvedCowork,
+              async (textParams) => inProcessList(textParams, context),
+            );
+          }
+        }
         // A workspace-level code scope holds no attachments, so the daemon
         // answers a list that also names `attachment` exactly as main would.
         if (
@@ -1251,17 +1748,47 @@ export function withDaemonWorkspaceItems(
       },
     },
     instructions: {
-      [ITEM_IMPORT]: (params, context) => {
+      [ITEM_IMPORT]: async (params, context) => {
+        await assertNotCoworkWorktreeAttachmentScope(params);
+        if (await resolveCoworkAttachmentScopeAsync(params)) {
+          if (!isCoworkAttachmentWriteCaller(context?.caller)) {
+            throw coworkAttachmentWriteDenied();
+          }
+          if (!isDaemonRoutableCaller(context?.caller)) {
+            const ephemeralStage = activeEphemeralCoworkStages.getStore();
+            for (const source of params.sources) {
+              if (source.kind !== 'item') continue;
+              const decoded = decodeWorkspaceItemId(source.itemId);
+              if (
+                decoded?.worktreeId !== null &&
+                decoded?.worktreeId.startsWith(
+                  CHAT_DRAFT_ATTACHMENT_SCOPE_PREFIX,
+                ) &&
+                decoded.worktreeId !== ephemeralStage
+              ) {
+                throw coworkAttachmentWriteDenied();
+              }
+            }
+          }
+          if (params.sources.some((source) => source.kind === 'host')) {
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              code: 'core.workspace.item.unsupportedScope',
+              message:
+                'Cowork attachments must be imported through the background service.',
+              retry: { kind: 'never' },
+            });
+          }
+          return route.importCoworkAttachments(params, context);
+        }
         if (!isDaemonRoutableCaller(context?.caller)) {
           if (params.sources.some((source) => source.kind === 'inline')) {
-            return Promise.reject(
-              new CanopyOperationError({
-                kind: 'permission_denied',
-                message:
-                  'Inline attachment imports are restricted to local desktop callers.',
-                retry: { kind: 'never' },
-              }),
-            );
+            throw new CanopyOperationError({
+              kind: 'permission_denied',
+              message:
+                'Inline attachment imports are restricted to local desktop callers.',
+              retry: { kind: 'never' },
+            });
           }
           return inProcessImport(params, context);
         }
@@ -1275,9 +1802,19 @@ export function withDaemonWorkspaceItems(
         isTextItemKind(params.kind) && isCodeTextItemScope(scopes, params)
           ? route.upsertTextItem(params, context)
           : inProcessUpsert(params, context),
-      [ITEM_DELETE]: (params, context) => {
+      [ITEM_DELETE]: async (params, context) => {
         if (textItemId(params.itemId))
           return route.deleteTextItem(params, context);
+        const decoded = decodeWorkspaceItemId(params.itemId);
+        if (decoded?.kind === 'attachment') {
+          await assertNotCoworkWorktreeAttachmentScope(decoded);
+          if (await resolveCoworkAttachmentScopeAsync(decoded)) {
+            if (!isCoworkAttachmentWriteCaller(context?.caller)) {
+              throw coworkAttachmentWriteDenied();
+            }
+            return route.deleteCoworkAttachment(params, context);
+          }
+        }
         return isDaemonRoutableCaller(context?.caller)
           ? route.deleteWorkspaceItem(
               params,
@@ -1288,6 +1825,13 @@ export function withDaemonWorkspaceItems(
       },
     },
   };
+}
+
+/** List Cowork attachments on the default daemon route (used by adapter mixed-kind lists). */
+export function listCoworkAttachmentsInDaemon(
+  params: CoreWorkspaceItemListParams,
+): Promise<CoreWorkspaceItemListResult> {
+  return defaultRoute.listCoworkAttachments(params);
 }
 
 /** Read the current workspace context snapshot from the daemon when selected. */

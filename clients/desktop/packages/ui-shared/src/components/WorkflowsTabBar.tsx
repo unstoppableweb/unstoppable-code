@@ -42,6 +42,11 @@ export interface WorkflowsTabBarProps {
    */
   readonly counts?: Readonly<Partial<Record<WorkflowsTabId, number>>>;
   /**
+   * Tabs whose count is still settling. A tab with no count to show keeps
+   * the count's space, so the tabs after it do not move when it lands.
+   */
+  readonly countsLoading?: Readonly<Partial<Record<WorkflowsTabId, boolean>>>;
+  /**
    * The tabs a host serves, in their usual order; every tab by default. A
    * host with no schedules of its own leaves Schedule out.
    */
@@ -68,6 +73,7 @@ export function WorkflowsTabBar({
   onChange,
   focusSelectedOnMount = false,
   counts,
+  countsLoading,
   tabs = WORKFLOWS_TABS,
   className,
 }: WorkflowsTabBarProps): JSX.Element {
@@ -78,6 +84,7 @@ export function WorkflowsTabBar({
     label: WORKFLOWS_TAB_LABELS[tab],
     icon: TAB_ICONS[tab],
     count: counts?.[tab],
+    countLoading: countsLoading?.[tab] === true,
     dataTestId: `workflows-tab-${tab}`,
     countTestId: `workflows-tab-count-${tab}`,
     tabId: workflowsTabElementId(tab),

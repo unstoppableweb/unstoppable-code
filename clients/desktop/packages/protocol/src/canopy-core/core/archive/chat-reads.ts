@@ -59,6 +59,34 @@ export const ArchiveChatSummariesListResultSchema = z.strictObject({
   chats: z.array(ArchiveChatSummaryEntrySchema),
 });
 
+/** A project, by its workspace id, for its archived and deleted Work Entries. */
+const WorkEntryListParamsSchema = z.strictObject({
+  workspaceId: ID,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+/** One archived or deleted Work Entry, or an archived legacy chat; path-free. */
+const ArchivedWorkEntrySchema = z.strictObject({
+  id: ID,
+  title: z.string().max(512),
+  state: z.enum(['archived', 'deleted']),
+  archivedAt: TIMESTAMP,
+  expiresAt: TIMESTAMP.optional(),
+  legacyChat: z.literal(true).optional(),
+});
+
+/**
+ * The whole overview in one page: the unexpired Work Entry containers as the
+ * manifests list them, then the archived legacy chats newest first.
+ */
+export const ArchiveWorkEntryListResultSchema = z.strictObject({
+  items: z.array(ArchivedWorkEntrySchema),
+  nextOffset: z.null(),
+});
+export type ArchiveWorkEntryListResult = z.output<
+  typeof ArchiveWorkEntryListResultSchema
+>;
+
 const BASE = {
   plane: 'core',
   domain: 'archive',
@@ -90,6 +118,22 @@ export const CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS =
       error: inherentOperationErrorSchema([
         'core.archive.workspace.invalid',
         'core.archive.container.notFound',
+      ]),
+    }),
+    // CAN-9912: a cowork project's archived and deleted Work Entries and its
+    // archived legacy chats (work-entries:list-archived), read-only.
+    'core.archive.workEntry.list': defineCanopyQuery({
+      ...BASE,
+      params: WorkEntryListParamsSchema,
+      result: ArchiveWorkEntryListResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.archive.workspace.invalid',
+        // Not a cowork project this computer lists.
+        'core.archive.workEntry.projectNotFound',
+        // The cowork home's chats are still legacy files: main reads them.
+        'core.archive.workEntry.legacyChats',
+        // The overview is larger than one Remote Control frame.
+        'core.archive.workEntry.tooLarge',
       ]),
     }),
   });

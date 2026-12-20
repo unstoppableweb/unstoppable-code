@@ -10,6 +10,7 @@ import {
   type SegmentedControlOption,
   Skeleton,
   Surface,
+  clearProjectAppearance,
 } from '@canopy/ui-shared/components';
 import { resolveHookComposerContext } from '@/lib/configurationComposerTargets';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
@@ -113,7 +114,9 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { HookActionEditor } from './HookActionEditor';
 import { ScriptConfigEditor } from './ScriptConfigEditor';
 import { ScriptActionsSettingsSection } from '../script-actions/ScriptActionsSettingsSection';
-import { CopyButton, DialogModal, GitHubRepoPicker } from '../shared';
+import { ProjectSettingsFrame } from './project-settings/ProjectSettingsFrame';
+import { SettingsPage } from '../settings/SettingsLayout';
+import { CopyButton, GitHubRepoPicker } from '../shared';
 import {
   AutoArchiveSettingsControl,
   PrivateMemoryCard,
@@ -123,7 +126,6 @@ import { useGitHubPermissions } from '@/hooks/useGitHubPermissions';
 import { PluginSelector } from '../shared/PluginSelector';
 import { ShareablePluginSelector } from '../shared/ShareablePluginSelector';
 import { RecommendedPluginsSettingsPanel } from './RecommendedPluginsSettingsPanel';
-import { ClaudeLogo } from '../ClaudeLogo';
 import {
   AddToWorktreeActionControls,
   AlwaysShowWorkspaceCard,
@@ -132,7 +134,6 @@ import {
   SCRIPT_SETTINGS_ICON,
   SettingsDangerConfirmBlock,
   SettingsDirectoryCard,
-  SettingsTabBar,
   SettingsTeardownFailureDialog,
   SourceLocalToggle,
   SourceWorktreePicker,
@@ -215,7 +216,6 @@ const tabs: {
   {
     id: 'claude-md',
     label: 'Instructions',
-    icon: <ClaudeLogo width={14} height={14} />,
   },
   { id: 'plugins', label: 'Plugins', icon: <PluginsIcon /> },
   // Organization projects only (CAN-6239); see `visibleTabs`.
@@ -2151,6 +2151,7 @@ export function WorkspaceSettingsModal({
       },
       onOpen: () => setError(''),
       onDeleted: () => {
+        clearProjectAppearance(workspace.id);
         void removeProject(workspace.id);
         onClose();
         onDelete?.(workspace.id);
@@ -2198,6 +2199,7 @@ export function WorkspaceSettingsModal({
 
       // Remove workspace persisted directory (config, CLAUDE.md, chats)
       await window.api.deleteWorkspace({ workspaceId: workspace.id });
+      clearProjectAppearance(workspace.id);
 
       await removeProject(workspace.id);
       onClose();
@@ -2265,24 +2267,90 @@ export function WorkspaceSettingsModal({
   const existingRepos = [...projectRepos, ...defaultLocationReposToShow];
 
   return (
-    <DialogModal
-      inset="flush"
-      onClose={onClose}
-      title={workspace.name}
+    <ProjectSettingsFrame
       titleId="workspace-settings-title"
-      maxWidth="5xl"
-      minHeight="28rem"
-    >
-      {/* Tab bar */}
-      <SettingsTabBar
-        tabs={visibleTabs}
-        activeTab={activeTab}
-        onChange={setActiveTab}
-      />
+      projectName={workspace.name}
+      projectColor={workspace.color}
+      workspaceId={workspace.id}
+      kind="multi-repo"
+      temporary={isTemporaryWorkspace}
+      onClose={onClose}
+      pages={visibleTabs}
+      activePage={activeTab}
+      onNavigate={setActiveTab}
+      footer={
+        <>
+          {showAddToWorktreeFooter && (
+            <Surface
+              variant="section"
+              boundary="top"
+              padding="dialog-footer"
+              className={`flex items-center ${
+                isTemporaryWorkspace ? 'justify-end' : 'justify-between'
+              }`}
+            >
+              {!isTemporaryWorkspace && (
+                <SourceWorktreePicker
+                  selectedWorktreeId={sourceInspectWorktreeId}
+                  onChange={setSourceInspectWorktreeId}
+                  worktrees={workspace.worktrees}
+                  open={worktreeDropdownOpen}
+                  onOpenChange={setWorktreeDropdownOpen}
+                  helpTooltipId="workspace-settings-help-tooltip"
+                />
+              )}
+              {/* Action buttons — right side */}
+              <div className="flex items-center gap-2">
+                {isLocalDirty && (
+                  <SaveLocalButton
+                    disabled={
+                      hookComposerBlocked ||
+                      isSaving ||
+                      isApplyingToWorktree ||
+                      hasInvalidDevServerPatterns
+                    }
+                    isSaving={isSaving}
+                    onClick={() => void handleSaveLocal()}
+                  />
+                )}
+                <AddToWorktreeActionControls
+                  show={showAddToWorktreeAction === true}
+                  sourceInspectWorktreeId={sourceInspectWorktreeId}
+                  worktrees={workspace.worktrees}
+                  feedback={addToWorktreeFeedback}
+                  buttonLabel={addToWorktreeButtonLabel}
+                  disabled={
+                    isSaving ||
+                    isApplyingToWorktree ||
+                    hookComposerBlocked ||
+                    hasInvalidDevServerPatterns
+                  }
+                  existingDropdownOpen={existingWorktreeDropdownOpen}
+                  onExistingDropdownOpenChange={setExistingWorktreeDropdownOpen}
+                  onAddToWorktree={(target) => void handleAddToWorktree(target)}
+                />
+              </div>
+            </Surface>
+          )}
 
-      {/* Tab panels */}
-      <div
-        className={`flex min-h-0 flex-1 flex-col ${activeTab === 'plugins' ? '' : 'overflow-y-auto'} p-6`}
+          {error && (
+            <Surface variant="section" boundary="top" padding="dialog-footer">
+              <ErrorBanner
+                errorSource="workspace-settings-modal"
+                className=""
+                error={error}
+                details={detailsFor(error, errorFailure)}
+              />
+            </Surface>
+          )}
+        </>
+      }
+    >
+      <SettingsPage
+        title={
+          visibleTabs.find((tab) => tab.id === activeTab)?.label ?? 'General'
+        }
+        fill={activeTab === 'plugins'}
       >
         {activeTab === 'details' && (
           <Stack gap="group">
@@ -4547,73 +4615,7 @@ export function WorkspaceSettingsModal({
             />
           </Stack>
         )}
-      </div>
-
-      {/* Save footer */}
-      {showAddToWorktreeFooter && (
-        <Surface
-          variant="section"
-          boundary="top"
-          padding="dialog-footer"
-          className={`flex items-center ${
-            isTemporaryWorkspace ? 'justify-end' : 'justify-between'
-          }`}
-        >
-          {!isTemporaryWorkspace && (
-            <SourceWorktreePicker
-              selectedWorktreeId={sourceInspectWorktreeId}
-              onChange={setSourceInspectWorktreeId}
-              worktrees={workspace.worktrees}
-              open={worktreeDropdownOpen}
-              onOpenChange={setWorktreeDropdownOpen}
-              helpTooltipId="workspace-settings-help-tooltip"
-            />
-          )}
-          {/* Action buttons — right side */}
-          <div className="flex items-center gap-2">
-            {isLocalDirty && (
-              <SaveLocalButton
-                disabled={
-                  hookComposerBlocked ||
-                  isSaving ||
-                  isApplyingToWorktree ||
-                  hasInvalidDevServerPatterns
-                }
-                isSaving={isSaving}
-                onClick={() => void handleSaveLocal()}
-              />
-            )}
-            <AddToWorktreeActionControls
-              show={showAddToWorktreeAction === true}
-              sourceInspectWorktreeId={sourceInspectWorktreeId}
-              worktrees={workspace.worktrees}
-              feedback={addToWorktreeFeedback}
-              buttonLabel={addToWorktreeButtonLabel}
-              disabled={
-                isSaving ||
-                isApplyingToWorktree ||
-                hookComposerBlocked ||
-                hasInvalidDevServerPatterns
-              }
-              existingDropdownOpen={existingWorktreeDropdownOpen}
-              onExistingDropdownOpenChange={setExistingWorktreeDropdownOpen}
-              onAddToWorktree={(target) => void handleAddToWorktree(target)}
-            />
-          </div>
-        </Surface>
-      )}
-
-      {error && (
-        <Surface variant="section" boundary="top" padding="dialog-footer">
-          <ErrorBanner
-            errorSource="workspace-settings-modal"
-            className=""
-            error={error}
-            details={detailsFor(error, errorFailure)}
-          />
-        </Surface>
-      )}
-
+      </SettingsPage>
       <SettingsTeardownFailureDialog
         error={teardownError}
         isRetrying={isTeardownRetrying}
@@ -4624,7 +4626,7 @@ export function WorkspaceSettingsModal({
         onErrorChange={setTeardownError}
         onFailure={setError}
       />
-    </DialogModal>
+    </ProjectSettingsFrame>
   );
 }
 

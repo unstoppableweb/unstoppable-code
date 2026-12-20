@@ -10,12 +10,14 @@
  */
 // Loaded first: it mocks node:worker_threads for the W5 authority's worker.
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
+import type { SingleRepoSidebarItem } from '@canopy/desktop-shared/types';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -274,7 +276,11 @@ import {
   createTrackedPlan,
   readTrackedPlansFileForIndex,
 } from '../plan-persistence';
-import { migrateSplitChatsAndPlans } from '../split-temporary-workspace-items';
+import {
+  migrateSplitChatsAndPlans,
+  setSplitChatAdmissionForTests,
+  undoSplitChatsAndPlansMigration,
+} from '../split-temporary-workspace-items';
 
 const PROJECT = 'fence-project';
 const WORKTREE = 'fence-worktree';
@@ -715,6 +721,1719 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
   expect(existsSync(plansFile(SOURCE))).toBe(false);
   expect(existsSync(plansFile(DESTINATION))).toBe(true);
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+// CAN-9908: ported s4 daemon-branch golden on develop. When main composes no
+// chat state service (the #12932 flip), a plan-only split still migrates plans,
+// queues the source's clear when the daemon is down, sweeps once the source is
+// gone, and supports undo without touching main's ChatStateService.
+it("queues a split source's plans clear when the daemon is down on the daemon chat-ownership branch, and supports undo (CAN-9908)", async () => {
+  const SOURCE = 'split-source-daemon';
+  const DESTINATION = 'split-destination-daemon';
+  await createTrackedPlan({
+    projectId: PROJECT,
+    worktreeId: SOURCE,
+    source: 'claude',
+    content: '# Moves with its repo under daemon chat ownership',
+  });
+  const sourcePlans = (await readTrackedPlansFileForIndex(PROJECT, SOURCE))
+    .plans;
+  expect(sourcePlans).toHaveLength(1);
+  const [moved] = sourcePlans;
+  const kept = readFileSync(plansFile(SOURCE), 'utf8');
+  const empty = {
+    chatTabs: [],
+    fileTabs: [],
+    archivedChats: [],
+    executions: [],
+    plans: [],
+    attachmentNames: [],
+  };
+  const write = jest.mocked(writePlanRecordOnDaemon);
+  const daemonWrite = write.getMockImplementation();
+  const refused = new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'never' },
+  });
+  setSplitChatAdmissionForTests(() => false);
+  write.mockClear();
+  write.mockImplementation((params) =>
+    params.write.kind === 'clear'
+      ? Promise.reject(refused)
+      : (daemonWrite as typeof writePlanRecordOnDaemon)(params),
+  );
+  let undo: Awaited<ReturnType<typeof migrateSplitChatsAndPlans>>;
+  try {
+    undo = await migrateSplitChatsAndPlans({
+      workspaceId: PROJECT,
+      worktreeId: SOURCE,
+      analysis: {
+        perRepo: new Map([['repo-a', { ...empty, plans: sourcePlans }]]),
+        root: empty,
+      },
+      targets: [
+        {
+          repoId: 'repo-a',
+          destinationWorkspaceId: PROJECT,
+          destinationWorktreeId: DESTINATION,
+          oldCheckoutPath: join(root, 'old', 'repo-a'),
+          newCheckoutPath: join(root, 'new', 'repo-a'),
+        },
+      ],
+    });
+    expect(undo).toMatchObject({
+      workspaceId: PROJECT,
+      worktreeId: SOURCE,
+      daemonChatOwned: true,
+    });
+    expect(
+      (await readTrackedPlansFileForIndex(PROJECT, DESTINATION)).plans.map(
+        (plan) => plan.id,
+      ),
+    ).toEqual([moved?.id]);
+    expect(readFileSync(plansFile(SOURCE), 'utf8')).toBe(kept);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+      {
+        projectId: PROJECT,
+        worktreeId: SOURCE,
+        storageKey: SOURCE,
+        checkoutName: SOURCE,
+      },
+    ]);
+
+    // Undo restores source plans and prunes destination plans without touching
+    // main ChatStateService.
+    write.mockImplementation(daemonWrite);
+    await undoSplitChatsAndPlansMigration(undo);
+    expect(
+      (await readTrackedPlansFileForIndex(PROJECT, SOURCE)).plans.map(
+        (plan) => plan.id,
+      ),
+    ).toEqual([moved?.id]);
+    expect(existsSync(plansFile(DESTINATION))).toBe(false);
+  } finally {
+    write.mockImplementation(daemonWrite);
+    setSplitChatAdmissionForTests(undefined);
+  }
+});
+
+// CAN-9908 C1 + F1 + F2 end-to-end goldens through previewSplitTemporaryWorkspaceWorktree
+// and splitTemporaryWorkspaceWorktree while main ChatStateService construction is forbidden.
+it('previews and executes split with canonical chats+attachments while ChatStateService is forbidden, and keeps daemon recovery until Stage 2 archive-target rollback settles (CAN-9908 C1 + F1)', async () => {
+  const { StorageWriteRefusedError } =
+    await import('@canopy/core-runtime/storage');
+  const chatStateModule = await import('../../services/chat-state-service');
+  const { ChatStorageV2 } = await import('../chat-storage-v2');
+  const { ChatStateV2Backend } =
+    await import('../../services/chat-state-v2-backend');
+  const {
+    resolveChatArchivesFilePath,
+    resolveChatJournalFilePath,
+    resolveChatTabsFilePath,
+  } = await import('../resolve-worktree');
+  const { getWorkspaceWorktreeRepoDir, getWorktreeAttachmentsDir } =
+    await import('../paths');
+  const {
+    previewSplitTemporaryWorkspaceWorktree,
+    splitTemporaryWorkspaceWorktree,
+  } = await import('../split-temporary-workspace');
+  const { listWorkspaceItems } = await import('../workspace-service');
+  const { setChatScopeSplitRouteForTests } =
+    await import('../../canopy-runtime/daemon-chat-scope-split-route');
+  const { installSplitLockKeyResolver } =
+    await import('../../services/split-lock-keys');
+  const ledgerLifecycle = await import('../../ledger/lifecycle');
+
+  const initRepo = (name: string): string => {
+    const repoDir = join(root, 'repos', name);
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['config', 'user.email', 'test@canopy.local'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['config', 'user.name', 'Canopy Test'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    writeFileSync(join(repoDir, 'README.md'), `# ${name}\n`);
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    return repoDir;
+  };
+
+  const repoAPath = initRepo('repo-a');
+  const repoBPath = initRepo('repo-b');
+  const tempWs = 'ws-temp-split-f1';
+  const wtId = '11111111-1111-4111-8111-111111111111';
+
+  // Register temporary multi-repo workspace + worktree in the W5 store.
+  for (const [path, body] of [
+    [
+      getWorkspaceIndexFilePath(),
+      {
+        version: 1,
+        workspaces: [
+          {
+            id: tempWs,
+            name: 'Temp Split',
+            type: 'multi-repo',
+            color: '#2563eb',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      },
+    ],
+    [
+      getWorkspaceConfigPath(tempWs),
+      {
+        version: 1,
+        type: 'multi-repo',
+        temporary: true,
+        alwaysShow: false,
+        repos: [
+          { id: 'repo-a', name: 'Repo A', repoPath: repoAPath },
+          { id: 'repo-b', name: 'Repo B', repoPath: repoBPath },
+        ],
+      },
+    ],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+  registerWorkspaceTypes(new Map([[tempWs, 'multi-repo']]));
+  const restoreSplitLockKeys = installSplitLockKeyResolver();
+  const closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
+  try {
+    await restoreWorkspaceWorktrees(tempWs, [
+      {
+        uuid: wtId,
+        displayName: 'feat-split',
+        branchName: 'feat-split',
+        createdAt: '2026-12-18T00:00:00.000Z',
+      },
+    ]);
+    const checkoutA = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-a');
+    const checkoutB = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-b');
+    mkdirSync(dirname(checkoutA), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-split', checkoutA], {
+      cwd: repoAPath,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-split', checkoutB], {
+      cwd: repoBPath,
+      stdio: 'pipe',
+    });
+
+    // Seed canonical v2/format-4 chats + archives + attachments on source.
+    const attDir = getWorktreeAttachmentsDir(tempWs, wtId);
+    mkdirSync(attDir, { recursive: true });
+    writeFileSync(join(attDir, 'a-att.png'), 'a-bytes');
+    writeFileSync(join(attDir, 'b-att.png'), 'b-bytes');
+    const store = ChatStorageV2.fromLegacyPaths({
+      tabs: resolveChatTabsFilePath(tempWs, wtId),
+      archives: resolveChatArchivesFilePath(tempWs, wtId),
+      journal: resolveChatJournalFilePath(tempWs, wtId),
+    });
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
+    );
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
+    await backend.transact(
+      () => [
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-a',
+            title: 'Chat A',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-a',
+            messages: [
+              {
+                id: 'm-a',
+                role: 'user',
+                timestamp: 1766016001000,
+                attachmentPaths: [join(attDir, 'a-att.png')],
+                blocks: [],
+              },
+            ],
+          },
+        },
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-b',
+            title: 'Chat B',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-b',
+            messages: [
+              {
+                id: 'm-b',
+                role: 'user',
+                timestamp: 1766016002000,
+                attachmentPaths: [join(attDir, 'b-att.png')],
+                blocks: [],
+              },
+            ],
+          },
+        },
+        {
+          type: 'archive.upserted',
+          entry: {
+            archivedAt: '2026-12-18T00:01:00.000Z',
+            turnCount: 0,
+            unread: false,
+            tab: {
+              id: 'arch-b',
+              title: 'Archived B',
+              createdAt: '2026-12-18T00:00:00.000Z',
+              selectedRepoId: 'repo-b',
+              messages: [],
+            },
+          },
+        },
+      ],
+      { source: 'renderer-command', mutationId: 'seed-e2e-c1-f1' },
+    );
+
+    const events: string[] = [];
+    let recoveryDiscarded = false;
+    const restoredForB: {
+      chatIds?: readonly string[];
+      archiveIds?: readonly string[];
+    } = {};
+    const recoveryLocation = {
+      kind: 'splitRecovery' as const,
+      projectId: tempWs,
+      recoveryId: 'rec-e2e-f1',
+    };
+    const sha = 'c'.repeat(64);
+    const ledgerMoveSpy = jest
+      .spyOn(ledgerLifecycle, 'recordLedgerMoveIntent')
+      .mockResolvedValue('not_needed');
+    const ledgerNotifySpy = jest
+      .spyOn(ledgerLifecycle, 'notifyLedgerContainerMoved')
+      .mockImplementation(() => undefined);
+    const getServiceSpy = jest
+      .spyOn(chatStateModule, 'getChatStateService')
+      .mockImplementation(() => {
+        throw new StorageWriteRefusedError(
+          'chat_storage_v2',
+          'electron_main',
+          'daemon_owned',
+        );
+      });
+    setSplitChatAdmissionForTests(() => false);
+    setChatScopeSplitRouteForTests({
+      flush: () => {
+        events.push('flush');
+        return Promise.resolve();
+      },
+      split: (params) => {
+        events.push('split');
+        return Promise.resolve({
+          outcome: 'applied',
+          recoveryLocation,
+          destinations: params.targets.map((t) => ({
+            destination: t.destination,
+            migratedChatIds: [...(t.chatIds ?? [])],
+            migratedArchiveIds: [...(t.archiveIds ?? [])],
+            chatBaselines: (t.chatIds ?? []).map((chatId) => ({
+              chatId,
+              tabSha256: sha,
+              questionsSha256: sha,
+            })),
+            archiveBaselines: (t.archiveIds ?? []).map((chatId) => ({
+              chatId,
+              entrySha256: sha,
+            })),
+          })),
+          removedSourceChatIds: ['chat-a', 'chat-b'],
+          removedSourceArchiveIds: ['arch-b'],
+        });
+      },
+      undo: (params) => {
+        if (params.mode === 'discard') {
+          events.push('discard');
+          recoveryDiscarded = true;
+          return Promise.resolve({
+            outcome: 'applied',
+            restoredChatIds: [],
+            restoredArchiveIds: [],
+            prunedDestinations: [],
+            preservedDestinations: [],
+            discardedRecovery: true,
+          });
+        }
+        if (recoveryDiscarded) {
+          throw new Error(
+            'Recovery was discarded before Stage 2 target rollback!',
+          );
+        }
+        events.push('undo-target');
+        restoredForB.chatIds = params.restoreChatIds;
+        restoredForB.archiveIds = params.restoreArchiveIds;
+        return Promise.resolve({
+          outcome: 'applied',
+          restoredChatIds: [...(params.restoreChatIds ?? [])],
+          restoredArchiveIds: [...(params.restoreArchiveIds ?? [])],
+          prunedDestinations: (params.destinations ?? []).map((d) => ({
+            destination: d.destination,
+            removedChatIds: [...d.migratedChatIds],
+            removedArchiveIds: [...d.migratedArchiveIds],
+            preserved: false,
+          })),
+          preservedDestinations: [],
+          discardedRecovery: false,
+        });
+      },
+    });
+
+    try {
+      // 1) Preview must succeed without constructing ChatStateService (C1).
+      const preview = await previewSplitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+      });
+      expect(getServiceSpy).not.toHaveBeenCalled();
+      const previewA = preview.repos.find((r) => r.repoId === 'repo-a');
+      const previewB = preview.repos.find((r) => r.repoId === 'repo-b');
+      expect(previewA?.chats.count).toBe(1);
+      expect(previewB?.chats.count).toBe(2);
+      expect(
+        previewB?.chats.entries.filter((i) => i.archived === true),
+      ).toHaveLength(1);
+
+      // 2) Execute split: repo-a splits and promotes in Stage 1; then onSplitWorktreeReady
+      // removes repo-b's source checkout so Stage 2's archive checkout move fails AFTER
+      // reservation promotion (F1).
+      let completeResolve!: (event: {
+        success: boolean;
+        error?: string;
+      }) => void;
+      const completed = new Promise<{ success: boolean; error?: string }>(
+        (resolveComplete) => {
+          completeResolve = resolveComplete;
+        },
+      );
+      const response = await splitTemporaryWorkspaceWorktree(
+        {
+          workspaceId: tempWs,
+          worktreeId: wtId,
+          selections: { 'repo-a': 'split', 'repo-b': 'remove' },
+          rootAction: 'archive',
+          previewRevision: preview.previewRevision,
+        },
+        {
+          onSplitWorktreeReady: () => {
+            // Runs right after Stage 1 reservation promotion and before Stage 2 archive move.
+            rmSync(checkoutB, { recursive: true, force: true });
+          },
+          onComplete: (event) => {
+            completeResolve(event);
+          },
+        },
+      );
+      expect(response.success).toBe(true);
+      const finalEvent = await completed;
+      expect(finalEvent.success).toBe(false);
+      expect(getServiceSpy).not.toHaveBeenCalled();
+
+      // F1: undo-target MUST happen BEFORE discard, restoring repo-b's chats + archives!
+      expect(restoredForB).toEqual({
+        chatIds: ['chat-b'],
+        archiveIds: ['arch-b'],
+      });
+      const undoIdx = events.indexOf('undo-target');
+      const discardIdx = events.indexOf('discard');
+      expect(undoIdx).toBeGreaterThan(-1);
+      expect(discardIdx).toBeGreaterThan(undoIdx);
+
+      // Repo B's destination record was cleaned up only after chats+archives were restored.
+      const itemsAfter = await listWorkspaceItems({
+        includeEmptyTemporary: true,
+      });
+      const repoBWs = itemsAfter.find(
+        (item): item is SingleRepoSidebarItem =>
+          item.type === 'single-repo' && item.repoPath === repoBPath,
+      );
+      expect(repoBWs?.worktrees ?? []).toEqual([]);
+    } finally {
+      ledgerMoveSpy.mockRestore();
+      ledgerNotifySpy.mockRestore();
+      getServiceSpy.mockRestore();
+      setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
+    }
+  } finally {
+    restoreSplitLockKeys();
+    await closeStore();
+  }
+}, 60_000);
+
+it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move failure AND unprocessed-target restoration) when destination undo preserved edited chats (CAN-9908 J5)', async () => {
+  const { ChatStorageV2 } = await import('../chat-storage-v2');
+  const { ChatStateV2Backend } =
+    await import('../../services/chat-state-v2-backend');
+  const {
+    resolveChatArchivesFilePath,
+    resolveChatJournalFilePath,
+    resolveChatTabsFilePath,
+  } = await import('../resolve-worktree');
+  const { getWorkspaceWorktreeRepoDir, getWorktreeAttachmentsDir } =
+    await import('../paths');
+  const {
+    previewSplitTemporaryWorkspaceWorktree,
+    splitTemporaryWorkspaceWorktree,
+  } = await import('../split-temporary-workspace');
+  const { listWorkspaceItems } = await import('../workspace-service');
+  const { setChatScopeSplitRouteForTests } =
+    await import('../../canopy-runtime/daemon-chat-scope-split-route');
+  const { installSplitLockKeyResolver } =
+    await import('../../services/split-lock-keys');
+  const ledgerLifecycle = await import('../../ledger/lifecycle');
+
+  const initRepo = (name: string): string => {
+    const repoDir = join(root, 'repos', name);
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['config', 'user.email', 'test@canopy.local'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['config', 'user.name', 'Canopy Test'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    writeFileSync(join(repoDir, 'README.md'), `# ${name}\n`);
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    return repoDir;
+  };
+
+  const repoAPath = initRepo('repo-j5-a');
+  const repoBPath = initRepo('repo-j5-b');
+  const repoCPath = initRepo('repo-j5-c');
+  const tempWs = 'ws-temp-split-j5';
+  const wtId = '55555555-5555-4555-8555-555555555555';
+
+  for (const [path, body] of [
+    [
+      getWorkspaceIndexFilePath(),
+      {
+        version: 1,
+        workspaces: [
+          {
+            id: tempWs,
+            name: 'Temp Split J5',
+            type: 'multi-repo',
+            color: '#2563eb',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      },
+    ],
+    [
+      getWorkspaceConfigPath(tempWs),
+      {
+        version: 1,
+        type: 'multi-repo',
+        temporary: true,
+        alwaysShow: false,
+        repos: [
+          { id: 'repo-a', name: 'Repo A', repoPath: repoAPath },
+          { id: 'repo-b', name: 'Repo B', repoPath: repoBPath },
+          { id: 'repo-c', name: 'Repo C', repoPath: repoCPath },
+        ],
+      },
+    ],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+  registerWorkspaceTypes(new Map([[tempWs, 'multi-repo']]));
+  const restoreSplitLockKeys = installSplitLockKeyResolver();
+  const closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
+  try {
+    await restoreWorkspaceWorktrees(tempWs, [
+      {
+        uuid: wtId,
+        displayName: 'feat-j5',
+        branchName: 'feat-j5',
+        createdAt: '2026-12-18T00:00:00.000Z',
+      },
+    ]);
+    const checkoutA = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-a');
+    const checkoutB = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-b');
+    const checkoutC = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-c');
+    mkdirSync(dirname(checkoutA), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-j5', checkoutA], {
+      cwd: repoAPath,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-j5', checkoutB], {
+      cwd: repoBPath,
+      stdio: 'pipe',
+    });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-j5', checkoutC], {
+      cwd: repoCPath,
+      stdio: 'pipe',
+    });
+
+    const attDir = getWorktreeAttachmentsDir(tempWs, wtId);
+    mkdirSync(attDir, { recursive: true });
+    writeFileSync(join(attDir, 'b-att.png'), 'b-bytes');
+    writeFileSync(join(attDir, 'c-att.png'), 'c-bytes');
+    await createTrackedPlan({
+      projectId: tempWs,
+      worktreeId: wtId,
+      source: 'claude',
+      content: '# Repo B plan',
+      sourceRepoId: 'repo-b',
+    });
+    await createTrackedPlan({
+      projectId: tempWs,
+      worktreeId: wtId,
+      source: 'claude',
+      content: '# Repo C plan',
+      sourceRepoId: 'repo-c',
+    });
+
+    const store = ChatStorageV2.fromLegacyPaths({
+      tabs: resolveChatTabsFilePath(tempWs, wtId),
+      archives: resolveChatArchivesFilePath(tempWs, wtId),
+      journal: resolveChatJournalFilePath(tempWs, wtId),
+    });
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
+    );
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
+    await backend.transact(
+      () => [
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-a',
+            title: 'Chat A',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-a',
+            messages: [],
+          },
+        },
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-b',
+            title: 'Chat B',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-b',
+            messages: [
+              {
+                id: 'm-b',
+                role: 'user',
+                timestamp: 1766016002000,
+                attachmentPaths: [join(attDir, 'b-att.png')],
+                blocks: [],
+              },
+            ],
+          },
+        },
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-c',
+            title: 'Chat C',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-c',
+            messages: [
+              {
+                id: 'm-c',
+                role: 'user',
+                timestamp: 1766016003000,
+                attachmentPaths: [join(attDir, 'c-att.png')],
+                blocks: [],
+              },
+            ],
+          },
+        },
+      ],
+      { source: 'renderer-command', mutationId: 'seed-j5' },
+    );
+
+    const recoveryLocation = {
+      kind: 'splitRecovery' as const,
+      projectId: tempWs,
+      recoveryId: 'rec-j5',
+    };
+    const sha = 'd'.repeat(64);
+    const ledgerMoveSpy = jest
+      .spyOn(ledgerLifecycle, 'recordLedgerMoveIntent')
+      .mockResolvedValue('not_needed');
+    const ledgerNotifySpy = jest
+      .spyOn(ledgerLifecycle, 'notifyLedgerContainerMoved')
+      .mockImplementation(() => undefined);
+    setSplitChatAdmissionForTests(() => false);
+    setChatScopeSplitRouteForTests({
+      flush: () => Promise.resolve(),
+      split: (params) =>
+        Promise.resolve({
+          outcome: 'applied',
+          recoveryLocation,
+          destinations: params.targets.map((t) => ({
+            destination: t.destination,
+            migratedChatIds: [...(t.chatIds ?? [])],
+            migratedArchiveIds: [...(t.archiveIds ?? [])],
+            chatBaselines: (t.chatIds ?? []).map((chatId) => ({
+              chatId,
+              tabSha256: sha,
+              questionsSha256: sha,
+            })),
+            archiveBaselines: [],
+          })),
+          removedSourceChatIds: ['chat-a', 'chat-b', 'chat-c'],
+          removedSourceArchiveIds: [],
+        }),
+      undo: (params) => {
+        if (params.mode === 'discard') {
+          return Promise.resolve({
+            outcome: 'applied',
+            restoredChatIds: [],
+            restoredArchiveIds: [],
+            prunedDestinations: [],
+            preservedDestinations: [],
+            discardedRecovery: true,
+          });
+        }
+        // Simulate edited destination chats on BOTH repo-b (archive-move failure)
+        // AND repo-c (unprocessed-target restoration) so daemon undo preserves both!
+        const preserved = (params.destinations ?? []).map((d) => d.destination);
+        return Promise.resolve({
+          outcome: 'applied',
+          restoredChatIds: [...(params.restoreChatIds ?? [])],
+          restoredArchiveIds: [...(params.restoreArchiveIds ?? [])],
+          prunedDestinations: (params.destinations ?? []).map((d) => ({
+            destination: d.destination,
+            removedChatIds: [],
+            removedArchiveIds: [],
+            preserved: true,
+          })),
+          preservedDestinations: preserved,
+          discardedRecovery: false,
+        });
+      },
+    });
+
+    try {
+      const preview = await previewSplitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+      });
+      let completeResolve!: (event: {
+        success: boolean;
+        error?: string;
+      }) => void;
+      const completed = new Promise<{ success: boolean; error?: string }>(
+        (resolveComplete) => {
+          completeResolve = resolveComplete;
+        },
+      );
+      const response = await splitTemporaryWorkspaceWorktree(
+        {
+          workspaceId: tempWs,
+          worktreeId: wtId,
+          selections: {
+            'repo-a': 'split',
+            'repo-b': 'remove',
+            'repo-c': 'remove',
+          },
+          rootAction: 'archive',
+          previewRevision: preview.previewRevision,
+        },
+        {
+          onSplitWorktreeReady: () => {
+            // Trigger archive-move failure on repo-b AND unprocessed-target restoration on repo-c.
+            rmSync(checkoutB, { recursive: true, force: true });
+          },
+          onComplete: (event) => {
+            completeResolve(event);
+          },
+        },
+      );
+      expect(response.success).toBe(true);
+      const finalEvent = await completed;
+      expect(finalEvent.success).toBe(false);
+
+      // J5: BOTH repo-b (archive-move failure) AND repo-c (unprocessed-target restoration)
+      // MUST retain their visible, recovery-marked worktree row, attachments, and plans!
+      const itemsAfter = await listWorkspaceItems({
+        includeEmptyTemporary: true,
+      });
+      for (const [repoPath, attName] of [
+        [repoBPath, 'b-att.png'],
+        [repoCPath, 'c-att.png'],
+      ] as const) {
+        const ws = itemsAfter.find(
+          (item): item is SingleRepoSidebarItem =>
+            item.type === 'single-repo' && item.repoPath === repoPath,
+        );
+        expect(ws).toBeDefined();
+        expect(ws?.worktrees).toHaveLength(1);
+        const row = ws?.worktrees[0];
+        expect(row?.splitRecoveryRequired).toBe(true);
+        expect(row?.hidden).toBeUndefined();
+        if (ws && row) {
+          expect(
+            existsSync(
+              join(getWorktreeAttachmentsDir(ws.id, row.uuid), attName),
+            ),
+          ).toBe(true);
+          const plans = await readTrackedPlansFileForIndex(ws.id, row.uuid);
+          expect(plans.plans).toHaveLength(1);
+        }
+      }
+    } finally {
+      ledgerMoveSpy.mockRestore();
+      ledgerNotifySpy.mockRestore();
+      setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
+    }
+  } finally {
+    restoreSplitLockKeys();
+    await closeStore();
+  }
+}, 60_000);
+
+it('never undoes a promoted daemon split at startup: restart before commit() retries only the recovery discard, and a failed Stage 2 restoration keeps recovery (CAN-9908 R4 I1)', async () => {
+  const { ChatStorageV2 } = await import('../chat-storage-v2');
+  const { ChatStateV2Backend } =
+    await import('../../services/chat-state-v2-backend');
+  const {
+    resolveChatArchivesFilePath,
+    resolveChatJournalFilePath,
+    resolveChatTabsFilePath,
+  } = await import('../resolve-worktree');
+  const { getWorkspaceWorktreeRepoDir } = await import('../paths');
+  const {
+    previewSplitTemporaryWorkspaceWorktree,
+    reconcilePendingDaemonSplitsForStartup,
+    splitTemporaryWorkspaceWorktree,
+  } = await import('../split-temporary-workspace');
+  const { listWorkspaceItems } = await import('../workspace-service');
+  const { setChatScopeSplitRouteForTests } =
+    await import('../../canopy-runtime/daemon-chat-scope-split-route');
+  const { installSplitLockKeyResolver } =
+    await import('../../services/split-lock-keys');
+  const items = await import('../split-temporary-workspace-items');
+  const ledgerLifecycle = await import('../../ledger/lifecycle');
+
+  const initRepo = (name: string): string => {
+    const repoDir = join(root, 'repos', name);
+    mkdirSync(repoDir, { recursive: true });
+    for (const args of [
+      ['init', '-b', 'main'],
+      ['config', 'user.email', 'test@canopy.local'],
+      ['config', 'user.name', 'Canopy Test'],
+    ])
+      execFileSync('git', args, { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), `# ${name}\n`);
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      stdio: 'pipe',
+    });
+    return repoDir;
+  };
+
+  const runScenario = async (
+    scenario: 'restart' | 'restoration',
+  ): Promise<void> => {
+    const tempWs = `ws-temp-split-i1-${scenario}`;
+    const wtId =
+      scenario === 'restart'
+        ? '88888888-8888-4888-8888-888888888888'
+        : '99999999-9999-4999-8999-999999999999';
+    const repoAPath = initRepo(`repo-i1-${scenario}-a`);
+    const repoBPath = initRepo(`repo-i1-${scenario}-b`);
+    for (const [path, body] of [
+      [
+        getWorkspaceIndexFilePath(),
+        {
+          version: 1,
+          workspaces: [
+            {
+              id: tempWs,
+              name: `Temp I1 ${scenario}`,
+              type: 'multi-repo',
+              color: '#2563eb',
+              collapsed: false,
+              order: 0,
+            },
+          ],
+        },
+      ],
+      [
+        getWorkspaceConfigPath(tempWs),
+        {
+          version: 1,
+          type: 'multi-repo',
+          temporary: true,
+          alwaysShow: false,
+          repos: [
+            { id: 'repo-a', name: 'Repo A', repoPath: repoAPath },
+            { id: 'repo-b', name: 'Repo B', repoPath: repoBPath },
+          ],
+        },
+      ],
+    ] as const) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify(body));
+    }
+    registerWorkspaceTypes(new Map([[tempWs, 'multi-repo']]));
+    await restoreWorkspaceWorktrees(tempWs, [
+      {
+        uuid: wtId,
+        displayName: `feat-i1-${scenario}`,
+        branchName: `feat-i1-${scenario}`,
+        createdAt: '2026-12-19T00:00:00.000Z',
+      },
+    ]);
+    const checkoutA = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-a');
+    const checkoutB = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-b');
+    mkdirSync(dirname(checkoutA), { recursive: true });
+    for (const [repo, checkout] of [
+      [repoAPath, checkoutA],
+      [repoBPath, checkoutB],
+    ] as const)
+      execFileSync(
+        'git',
+        ['worktree', 'add', '-b', `feat-i1-${scenario}`, checkout],
+        { cwd: repo, stdio: 'pipe' },
+      );
+    const store = ChatStorageV2.fromLegacyPaths({
+      tabs: resolveChatTabsFilePath(tempWs, wtId),
+      archives: resolveChatArchivesFilePath(tempWs, wtId),
+      journal: resolveChatJournalFilePath(tempWs, wtId),
+    });
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
+    );
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
+    await backend.transact(
+      () => [
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-i1-a',
+            title: 'Chat A',
+            createdAt: '2026-12-19T00:00:00.000Z',
+            selectedRepoId: 'repo-a',
+            messages: [],
+          },
+        },
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-i1-b',
+            title: 'Chat B',
+            createdAt: '2026-12-19T00:00:00.000Z',
+            selectedRepoId: 'repo-b',
+            messages: [],
+          },
+        },
+      ],
+      { source: 'renderer-command', mutationId: `seed-i1-${scenario}` },
+    );
+
+    const sha = 'c'.repeat(64);
+    const splitKeys: string[] = [];
+    const undoCalls: Array<{ key: string; mode?: string }> = [];
+    setChatScopeSplitRouteForTests({
+      flush: () => Promise.resolve(),
+      split: (params) => {
+        splitKeys.push(params.idempotencyKey ?? '');
+        return Promise.resolve({
+          outcome: 'applied',
+          recoveryLocation: {
+            kind: 'splitRecovery',
+            projectId: tempWs,
+            recoveryId: `rec-i1-${scenario}`,
+          },
+          destinations: params.targets.map((t) => ({
+            destination: t.destination,
+            migratedChatIds: [...(t.chatIds ?? [])],
+            migratedArchiveIds: [...(t.archiveIds ?? [])],
+            chatBaselines: (t.chatIds ?? []).map((chatId) => ({
+              chatId,
+              tabSha256: sha,
+              questionsSha256: sha,
+            })),
+            archiveBaselines: [],
+          })),
+          removedSourceChatIds: ['chat-i1-a', 'chat-i1-b'],
+          removedSourceArchiveIds: [],
+        });
+      },
+      undo: (params) => {
+        undoCalls.push({ key: params.idempotencyKey ?? '', mode: params.mode });
+        if (params.mode === 'discard')
+          return Promise.resolve({
+            outcome: 'applied',
+            restoredChatIds: [],
+            restoredArchiveIds: [],
+            prunedDestinations: [],
+            preservedDestinations: [],
+            discardedRecovery: true,
+          });
+        if (scenario === 'restoration')
+          return Promise.reject(new Error('destination restoration failed'));
+        return Promise.resolve({
+          outcome: 'applied',
+          restoredChatIds: [...(params.restoreChatIds ?? [])],
+          restoredArchiveIds: [],
+          prunedDestinations: [],
+          preservedDestinations: [],
+          discardedRecovery: false,
+        });
+      },
+    });
+    if (scenario === 'restart') {
+      // commit()'s `finalizing` write fails, as if the app died right after
+      // promotion: Stage 3 still tears the source down.
+      items.setPendingSplitWriteHookForTests((record) => {
+        if (record.stage === 'finalizing')
+          throw new Error('simulated crash before commit()');
+      });
+    }
+    try {
+      const preview = await previewSplitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+      });
+      let completeResolve!: (event: { success: boolean }) => void;
+      const completed = new Promise<{ success: boolean }>((resolveDone) => {
+        completeResolve = resolveDone;
+      });
+      await splitTemporaryWorkspaceWorktree(
+        {
+          workspaceId: tempWs,
+          worktreeId: wtId,
+          selections:
+            scenario === 'restart'
+              ? { 'repo-a': 'split', 'repo-b': 'split' }
+              : { 'repo-a': 'split', 'repo-b': 'remove' },
+          rootAction: 'archive',
+          previewRevision: preview.previewRevision,
+        },
+        {
+          onSplitWorktreeReady: () => {
+            if (scenario === 'restoration')
+              rmSync(checkoutB, { recursive: true, force: true });
+          },
+          onComplete: (event) => completeResolve(event),
+        },
+      );
+      await completed;
+      items.setPendingSplitWriteHookForTests(undefined);
+      const key = splitKeys[0] ?? '';
+      expect(
+        undoCalls.some((call) => call.key === `reconcile-undo:${key}`),
+      ).toBe(false);
+
+      // Next launch.
+      undoCalls.length = 0;
+      await reconcilePendingDaemonSplitsForStartup([tempWs]);
+      // A promoted split is never undone: no restore undo, only (for the
+      // plain restart) the idempotent recovery discard.
+      expect(undoCalls.filter((call) => call.mode !== 'discard')).toEqual([]);
+      if (scenario === 'restart') {
+        expect(undoCalls).toEqual([
+          { key: `finalize:${key}`, mode: 'discard' },
+        ]);
+        expect(await items.readPendingDaemonSplitRecord(tempWs, wtId)).toBe(
+          undefined,
+        );
+      } else {
+        // Recovery is kept for repair, and so is its record.
+        expect(undoCalls).toEqual([]);
+        expect(
+          (await items.readPendingDaemonSplitRecord(tempWs, wtId))?.stage,
+        ).toBe('committed');
+      }
+      // The promoted repo-a destination row survives.
+      const after = await listWorkspaceItems({ includeEmptyTemporary: true });
+      const destA = after.find(
+        (item): item is SingleRepoSidebarItem =>
+          item.type === 'single-repo' && item.repoPath === repoAPath,
+      );
+      expect(destA?.worktrees).toHaveLength(1);
+    } finally {
+      items.setPendingSplitWriteHookForTests(undefined);
+      setChatScopeSplitRouteForTests(undefined);
+    }
+  };
+
+  const ledgerMoveSpy = jest
+    .spyOn(ledgerLifecycle, 'recordLedgerMoveIntent')
+    .mockResolvedValue('not_needed');
+  const ledgerNotifySpy = jest
+    .spyOn(ledgerLifecycle, 'notifyLedgerContainerMoved')
+    .mockImplementation(() => undefined);
+  const restoreSplitLockKeys = installSplitLockKeyResolver();
+  const closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
+  setSplitChatAdmissionForTests(() => false);
+  try {
+    await runScenario('restart');
+    await runScenario('restoration');
+  } finally {
+    setSplitChatAdmissionForTests(undefined);
+    ledgerMoveSpy.mockRestore();
+    ledgerNotifySpy.mockRestore();
+    restoreSplitLockKeys();
+    await closeStore();
+  }
+}, 90_000);
+
+it('retains destination reservations, created workspace, attachments and plans when daemon split outcome is unknown (CAN-9908 F2 desktop)', async () => {
+  const { CanopyOutcomeUnknownError } =
+    await import('@canopy/core-client/outcome');
+  const { ChatStorageV2 } = await import('../chat-storage-v2');
+  const { ChatStateV2Backend } =
+    await import('../../services/chat-state-v2-backend');
+  const {
+    resolveChatArchivesFilePath,
+    resolveChatJournalFilePath,
+    resolveChatTabsFilePath,
+  } = await import('../resolve-worktree');
+  const { getWorkspaceWorktreeRepoDir, getWorktreeAttachmentsDir } =
+    await import('../paths');
+  const {
+    previewSplitTemporaryWorkspaceWorktree,
+    splitTemporaryWorkspaceWorktree,
+  } = await import('../split-temporary-workspace');
+  const { listWorkspaceItems } = await import('../workspace-service');
+  const { createChatScopeSplitRoute, setChatScopeSplitRouteForTests } =
+    await import('../../canopy-runtime/daemon-chat-scope-split-route');
+  const { installSplitLockKeyResolver } =
+    await import('../../services/split-lock-keys');
+
+  const repoAPath = join(root, 'repos', 'repo-f2');
+  mkdirSync(repoAPath, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], {
+    cwd: repoAPath,
+    stdio: 'pipe',
+  });
+  execFileSync('git', ['config', 'user.email', 'test@canopy.local'], {
+    cwd: repoAPath,
+    stdio: 'pipe',
+  });
+  execFileSync('git', ['config', 'user.name', 'Canopy Test'], {
+    cwd: repoAPath,
+    stdio: 'pipe',
+  });
+  writeFileSync(join(repoAPath, 'README.md'), '# f2\n');
+  execFileSync('git', ['add', '.'], { cwd: repoAPath, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init'], {
+    cwd: repoAPath,
+    stdio: 'pipe',
+  });
+
+  const tempWs = 'ws-temp-split-f2';
+  const wtId = '22222222-2222-4222-8222-222222222222';
+  for (const [path, body] of [
+    [
+      getWorkspaceIndexFilePath(),
+      {
+        version: 1,
+        workspaces: [
+          {
+            id: tempWs,
+            name: 'Temp F2',
+            type: 'multi-repo',
+            color: '#2563eb',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      },
+    ],
+    [
+      getWorkspaceConfigPath(tempWs),
+      {
+        version: 1,
+        type: 'multi-repo',
+        temporary: true,
+        alwaysShow: false,
+        repos: [{ id: 'repo-a', name: 'Repo A', repoPath: repoAPath }],
+      },
+    ],
+  ] as const) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(body));
+  }
+  registerWorkspaceTypes(new Map([[tempWs, 'multi-repo']]));
+  const restoreSplitLockKeys = installSplitLockKeyResolver();
+  const closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
+  try {
+    await restoreWorkspaceWorktrees(tempWs, [
+      {
+        uuid: wtId,
+        displayName: 'feat-f2',
+        branchName: 'feat-f2',
+        createdAt: '2026-12-18T00:00:00.000Z',
+      },
+    ]);
+    const checkoutA = getWorkspaceWorktreeRepoDir(tempWs, wtId, 'repo-a');
+    mkdirSync(dirname(checkoutA), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-f2', checkoutA], {
+      cwd: repoAPath,
+      stdio: 'pipe',
+    });
+
+    const attDir = getWorktreeAttachmentsDir(tempWs, wtId);
+    mkdirSync(attDir, { recursive: true });
+    writeFileSync(join(attDir, 'f2-att.png'), 'f2-bytes');
+    await createTrackedPlan({
+      projectId: tempWs,
+      worktreeId: wtId,
+      source: 'claude',
+      content: '# Repo A plan',
+      sourceRepoId: 'repo-a',
+    });
+    const store = ChatStorageV2.fromLegacyPaths({
+      tabs: resolveChatTabsFilePath(tempWs, wtId),
+      archives: resolveChatArchivesFilePath(tempWs, wtId),
+      journal: resolveChatJournalFilePath(tempWs, wtId),
+    });
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
+    );
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
+    await backend.transact(
+      () => [
+        {
+          type: 'tab.created',
+          tab: {
+            id: 'chat-f2',
+            title: 'Chat F2',
+            createdAt: '2026-12-18T00:00:00.000Z',
+            selectedRepoId: 'repo-a',
+            messages: [
+              {
+                id: 'm-f2',
+                role: 'user',
+                timestamp: 1766016001000,
+                attachmentPaths: [join(attDir, 'f2-att.png')],
+                blocks: [],
+              },
+            ],
+          },
+        },
+      ],
+      { source: 'renderer-command', mutationId: 'seed-e2e-f2' },
+    );
+
+    const seenKeys: string[] = [];
+    const seenSplitParams: unknown[] = [];
+    const seenUndoCalls: Array<{
+      idempotencyKey: string;
+      discardRecovery?: boolean;
+    }> = [];
+    let daemonReachable = false;
+    const sha = 'e'.repeat(64);
+    const route = createChatScopeSplitRoute({
+      route: () => 'daemon',
+      platform: () => 'linux',
+      workspaceType: () => 'single-repo',
+      registryComplete: () => true,
+      flush: (_p, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        return Promise.resolve({ flushed: true as const });
+      },
+      split: (params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        seenKeys.push(params._meta.idempotencyKey);
+        seenSplitParams.push({
+          source: params.source,
+          targets: params.targets,
+          hardDeleteChatIds: params.hardDeleteChatIds,
+          hardDeleteArchiveIds: params.hardDeleteArchiveIds,
+        });
+        if (!daemonReachable) {
+          // Both initial reply and same-key retry reply are lost after commit.
+          throw new CanopyOutcomeUnknownError();
+        }
+        return Promise.resolve({
+          outcome: 'applied',
+          recoveryLocation: {
+            kind: 'splitRecovery',
+            projectId: tempWs,
+            recoveryId: 'rec-j4-reconcile',
+          },
+          destinations: params.targets.map((t) => ({
+            destination: t.destination,
+            migratedChatIds: [...(t.chatIds ?? [])],
+            migratedArchiveIds: [...(t.archiveIds ?? [])],
+            chatBaselines: (t.chatIds ?? []).map((chatId) => ({
+              chatId,
+              tabSha256: sha,
+              questionsSha256: sha,
+            })),
+            archiveBaselines: [],
+          })),
+          removedSourceChatIds: ['chat-f2'],
+          removedSourceArchiveIds: [],
+        });
+      },
+      splitUndo: (params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        seenUndoCalls.push({
+          idempotencyKey: params._meta.idempotencyKey,
+          discardRecovery: params.discardRecovery,
+        });
+        return Promise.resolve({
+          outcome: 'applied',
+          restoredChatIds: ['chat-f2'],
+          restoredArchiveIds: [],
+          prunedDestinations: (params.destinations ?? []).map((d) => ({
+            destination: d.destination,
+            removedChatIds: [...d.migratedChatIds],
+            removedArchiveIds: [...d.migratedArchiveIds],
+            preserved: false,
+          })),
+          preservedDestinations: [],
+          discardedRecovery: true,
+        });
+      },
+    });
+    setSplitChatAdmissionForTests(() => false);
+    setChatScopeSplitRouteForTests(route);
+    try {
+      const preview = await previewSplitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+      });
+      const caught = await splitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+        selections: { 'repo-a': 'split' },
+        rootAction: 'archive',
+        previewRevision: preview.previewRevision,
+      }).catch((error: unknown) => error);
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toMatch(/retained for recovery/i);
+      expect(seenKeys).toHaveLength(2);
+      expect(seenKeys[0]).toBe(seenKeys[1]);
+      const originalKey = seenKeys[0];
+
+      // J4: structured pending-split record MUST be durably persisted on disk!
+      const { readPendingDaemonSplitRecord } =
+        await import('../split-temporary-workspace-items');
+      const { reconcilePendingDaemonSplitsForStartup } =
+        await import('../split-temporary-workspace');
+      const pendingRecord = await readPendingDaemonSplitRecord(tempWs, wtId);
+      expect(pendingRecord).toBeDefined();
+      expect(pendingRecord?.idempotencyKey).toBe(originalKey);
+      expect(pendingRecord?.reservations).toHaveLength(1);
+
+      // Newly created destination workspace + recovery-marked reservation + attachments + plans MUST survive!
+      const itemsAfter = await listWorkspaceItems({
+        includeEmptyTemporary: true,
+      });
+      const createdDest = itemsAfter.find(
+        (item): item is SingleRepoSidebarItem =>
+          item.type === 'single-repo' && item.repoPath === repoAPath,
+      );
+      expect(createdDest).toBeDefined();
+      expect(createdDest?.worktrees).toHaveLength(1);
+      const retainedWt = createdDest?.worktrees[0];
+      expect(retainedWt?.splitRecoveryRequired).toBe(true);
+      if (createdDest && retainedWt) {
+        expect(
+          existsSync(
+            join(
+              getWorktreeAttachmentsDir(createdDest.id, retainedWt.uuid),
+              'f2-att.png',
+            ),
+          ),
+        ).toBe(true);
+        const dstPlans = await readTrackedPlansFileForIndex(
+          createdDest.id,
+          retainedWt.uuid,
+        );
+        expect(dstPlans.plans).toHaveLength(1);
+      }
+
+      // J4 fail-closed: while daemon is STILL unreachable, a new split attempt for the
+      // same source reconciles with the ORIGINAL key (never minting a new UUID) and blocks!
+      const blockedRetry = await splitTemporaryWorkspaceWorktree({
+        workspaceId: tempWs,
+        worktreeId: wtId,
+        selections: { 'repo-a': 'split' },
+        rootAction: 'archive',
+        previewRevision: preview.previewRevision,
+      }).catch((error: unknown) => error);
+      expect(blockedRetry).toBeInstanceOf(Error);
+      expect((blockedRetry as Error).message).toMatch(/still unresolved/i);
+      expect(seenKeys.every((k) => k === originalKey)).toBe(true);
+      expect(await readPendingDaemonSplitRecord(tempWs, wtId)).toBeDefined();
+
+      // J4 desktop restart reconciliation: daemon comes back reachable, startup sweep
+      // reconciles with the ORIGINAL key + exact ORIGINAL params, runs undo, and cleans
+      // reservations + created workspace + attachments + plans + pending record ONLY AFTER!
+      daemonReachable = true;
+      await reconcilePendingDaemonSplitsForStartup([tempWs]);
+
+      expect(seenKeys[seenKeys.length - 1]).toBe(originalKey);
+      expect(seenSplitParams[seenSplitParams.length - 1]).toEqual(
+        seenSplitParams[0],
+      );
+      expect(seenUndoCalls).toEqual([
+        {
+          idempotencyKey: `reconcile-undo:${originalKey}`,
+          discardRecovery: true,
+        },
+      ]);
+      expect(await readPendingDaemonSplitRecord(tempWs, wtId)).toBeUndefined();
+      const itemsReconciled = await listWorkspaceItems({
+        includeEmptyTemporary: true,
+      });
+      const destAfterReconcile = itemsReconciled.find(
+        (item): item is SingleRepoSidebarItem =>
+          item.type === 'single-repo' && item.repoPath === repoAPath,
+      );
+      expect(destAfterReconcile).toBeUndefined();
+    } finally {
+      setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
+    }
+  } finally {
+    restoreSplitLockKeys();
+    await closeStore();
+  }
+}, 60_000);
+
+it('keeps the pending daemon split journal with its applied receipt until finalize or undo, separates RPC from journal-write failures in reconcile, and fsyncs new recovery dirs (CAN-9908 R4 desktop)', async () => {
+  const items = await import('../split-temporary-workspace-items');
+  const { getWorkspaceDir } = await import('../paths');
+  const { createChatScopeSplitRoute, setChatScopeSplitRouteForTests } =
+    await import('../../canopy-runtime/daemon-chat-scope-split-route');
+  const SOURCE = '66666666-6666-4666-8666-666666666666';
+  const DESTINATION = '77777777-7777-4777-8777-777777777777';
+  const sha = 'f'.repeat(64);
+  const empty = {
+    chatTabs: [],
+    fileTabs: [],
+    archivedChats: [],
+    executions: [],
+    plans: [],
+    attachmentNames: [],
+  };
+  const splitCalls: string[] = [];
+  const undoCalls: Array<{ key: string; mode?: string }> = [];
+  let onSplit: () => void = () => undefined;
+  const route = createChatScopeSplitRoute({
+    route: () => 'daemon',
+    platform: () => 'linux',
+    workspaceType: () => 'single-repo',
+    registryComplete: () => true,
+    split: (params, attempt) => {
+      attempt.markReached();
+      attempt.markDispatched();
+      splitCalls.push(params._meta.idempotencyKey);
+      onSplit();
+      return Promise.resolve({
+        outcome: 'applied',
+        recoveryLocation: {
+          kind: 'splitRecovery',
+          projectId: PROJECT,
+          recoveryId: `rec-${params._meta.idempotencyKey.slice(0, 8)}`,
+        },
+        destinations: params.targets.map((t) => ({
+          destination: t.destination,
+          migratedChatIds: [...(t.chatIds ?? [])],
+          migratedArchiveIds: [...(t.archiveIds ?? [])],
+          chatBaselines: (t.chatIds ?? []).map((chatId) => ({
+            chatId,
+            tabSha256: sha,
+            questionsSha256: sha,
+          })),
+          archiveBaselines: [],
+        })),
+        removedSourceChatIds: params.targets.flatMap((t) => t.chatIds ?? []),
+        removedSourceArchiveIds: [],
+      });
+    },
+    splitUndo: (params, attempt) => {
+      attempt.markReached();
+      attempt.markDispatched();
+      undoCalls.push({ key: params._meta.idempotencyKey, mode: params.mode });
+      return Promise.resolve({
+        outcome: 'applied',
+        restoredChatIds: [],
+        restoredArchiveIds: [],
+        prunedDestinations: [],
+        preservedDestinations: [],
+        discardedRecovery: true,
+      });
+    },
+  });
+  const flushed: string[] = [];
+  const migrate = (): ReturnType<typeof migrateSplitChatsAndPlans> =>
+    migrateSplitChatsAndPlans({
+      workspaceId: PROJECT,
+      worktreeId: SOURCE,
+      analysis: {
+        perRepo: new Map([
+          [
+            'repo-a',
+            {
+              ...empty,
+              chatTabs: [
+                {
+                  id: 'r4-chat',
+                  title: 'R4',
+                  createdAt: '2026-12-19T00:00:00.000Z',
+                  messages: [],
+                },
+              ],
+            },
+          ],
+        ]),
+        root: empty,
+      },
+      targets: [
+        {
+          repoId: 'repo-a',
+          destinationWorkspaceId: PROJECT,
+          destinationWorktreeId: DESTINATION,
+          oldCheckoutPath: join(root, 'old', 'repo-a'),
+          newCheckoutPath: join(root, 'new', 'repo-a'),
+        },
+      ],
+    });
+  const recoveryDir = join(getWorkspaceDir(PROJECT), 'split-recovery');
+  const pendingPath = join(recoveryDir, `pending-split-${SOURCE}.json`);
+  setSplitChatAdmissionForTests(() => false);
+  setChatScopeSplitRouteForTests(route);
+  items.setSplitDirectoryFlushForTests((dirPath) => {
+    flushed.push(dirPath);
+    return Promise.resolve();
+  });
+  try {
+    rmSync(recoveryDir, { recursive: true, force: true });
+    mkdirSync(getWorkspaceDir(PROJECT), { recursive: true });
+
+    // Live: the applied receipt is persisted and the journal survives the
+    // daemon reply (a crash here can still reconcile) until finalization.
+    const undo = await migrate();
+    const key = splitCalls[0] ?? '';
+    const flushedAtFirstWrite = [...flushed];
+    expect(undo.daemonChatSplit?.recoveryLocation).toBeDefined();
+    const afterReply = await items.readPendingDaemonSplitRecord(
+      PROJECT,
+      SOURCE,
+    );
+    expect(afterReply?.idempotencyKey).toBe(key);
+    expect(afterReply?.reconciledSplitResult?.outcome).toBe('applied');
+    await items.finalizeSplitChatsAndPlansMigration(undo);
+    expect(undoCalls).toEqual([{ key: `finalize:${key}`, mode: 'discard' }]);
+    expect(existsSync(pendingPath)).toBe(false);
+
+    // Live revert: undo runs under the deterministic reconcile key and only
+    // then clears the journal.
+    undoCalls.length = 0;
+    const undo2 = await migrate();
+    const key2 = splitCalls[1] ?? '';
+    expect(existsSync(pendingPath)).toBe(true);
+    await undoSplitChatsAndPlansMigration(undo2);
+    expect(undoCalls).toEqual([
+      { key: `reconcile-undo:${key2}`, mode: undefined },
+    ]);
+    expect(existsSync(pendingPath)).toBe(false);
+
+    // Reconcile: a pending record whose dispatch outcome is unknown.
+    const destAttachment = join(root, 'r4-dest-attachment.png');
+    const writePending = (idempotencyKey: string): void => {
+      mkdirSync(recoveryDir, { recursive: true });
+      writeFileSync(
+        pendingPath,
+        JSON.stringify({
+          version: 1,
+          source: { projectId: PROJECT, worktreeId: SOURCE },
+          idempotencyKey,
+          request: {
+            source: { projectId: PROJECT, worktreeId: SOURCE },
+            targets: [
+              {
+                destination: { projectId: PROJECT, worktreeId: DESTINATION },
+                chatIds: ['r4-chat'],
+              },
+            ],
+          },
+          reservations: [],
+          createdWorkspaceIds: [],
+          writtenAttachmentPaths: [
+            {
+              workspaceId: PROJECT,
+              worktreeId: DESTINATION,
+              sourcePath: join(root, 'r4-src-attachment.png'),
+              destinationPath: destAttachment,
+            },
+          ],
+          writtenPlans: [],
+          createdAt: '2026-12-19T00:00:00.000Z',
+        }),
+      );
+      writeFileSync(destAttachment, 'r4-bytes');
+    };
+
+    // capability_unavailable at reconcile time says nothing about the earlier
+    // dispatch: keep the record and every destination file.
+    writePending('r4-unavailable');
+    setChatScopeSplitRouteForTests(
+      createChatScopeSplitRoute({
+        route: () => 'in_process',
+        platform: () => 'linux',
+        workspaceType: () => 'single-repo',
+        registryComplete: () => true,
+      }),
+    );
+    await expect(
+      items.reconcilePendingDaemonSplitItems(PROJECT, SOURCE),
+    ).rejects.toThrow(/unresolved/i);
+    expect(existsSync(destAttachment)).toBe(true);
+    expect(existsSync(pendingPath)).toBe(true);
+    // m2: a typed refusal without `splitOutcome: 'compensated'` (e.g. a
+    // format-pending or invalid-recovery refusal of the replay) is not proof
+    // that the earlier dispatch wrote nothing: keep everything.
+    writePending('r4-typed-refusal');
+    setChatScopeSplitRouteForTests(
+      createChatScopeSplitRoute({
+        route: () => 'daemon',
+        platform: () => 'linux',
+        workspaceType: () => 'single-repo',
+        registryComplete: () => true,
+        split: (_params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          return Promise.reject(
+            new CanopyOperationError({
+              kind: 'failed_precondition',
+              message: 'Chat storage format is pending.',
+              retry: { kind: 'never' },
+            }),
+          );
+        },
+      }),
+    );
+    await expect(
+      items.reconcilePendingDaemonSplitItems(PROJECT, SOURCE),
+    ).rejects.toThrow(/unresolved/i);
+    expect(existsSync(destAttachment)).toBe(true);
+    expect(existsSync(pendingPath)).toBe(true);
+    setChatScopeSplitRouteForTests(route);
+
+    // Daemon replies applied but the local receipt write fails: never a
+    // definite failure, never cleanup, never undo without a durable stage.
+    writePending('r4-journal-fault');
+    undoCalls.length = 0;
+    const parked = `${pendingPath}.parked`;
+    onSplit = (): void => {
+      renameSync(pendingPath, parked);
+      mkdirSync(join(pendingPath, 'blocker'), { recursive: true });
+    };
+    await expect(
+      items.reconcilePendingDaemonSplitItems(PROJECT, SOURCE),
+    ).rejects.toThrow();
+    onSplit = (): void => undefined;
+    rmSync(pendingPath, { recursive: true, force: true });
+    renameSync(parked, pendingPath);
+    expect(undoCalls).toEqual([]);
+    expect(existsSync(destAttachment)).toBe(true);
+    // Retry settles through the original key, then cleans up.
+    await expect(
+      items.reconcilePendingDaemonSplitItems(PROJECT, SOURCE),
+    ).resolves.toBeDefined();
+    expect(splitCalls[splitCalls.length - 1]).toBe('r4-journal-fault');
+    expect(undoCalls).toEqual([
+      { key: 'reconcile-undo:r4-journal-fault', mode: undefined },
+    ]);
+    expect(existsSync(destAttachment)).toBe(false);
+
+    // Dir fsync (asserted last): the workspace dir gaining `split-recovery`
+    // was flushed by the first pending-record write.
+    expect(flushedAtFirstWrite).toEqual(
+      expect.arrayContaining([getWorkspaceDir(PROJECT), recoveryDir]),
+    );
+  } finally {
+    items.setSplitDirectoryFlushForTests(undefined);
+    setChatScopeSplitRouteForTests(undefined);
+    setSplitChatAdmissionForTests(undefined);
+  }
 });
 
 it("keeps a worktree's plans when its cleanup aborts after the purge was queued", async () => {

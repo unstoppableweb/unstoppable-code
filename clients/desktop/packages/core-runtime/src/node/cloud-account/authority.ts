@@ -104,11 +104,23 @@ export type CloudAccountProvisionResult =
   /** Never `inactive`: provisioning creates the record. */
   | CloudAccountAuthorityFailure;
 
+export type { CloudAccountSessionProbe };
+
+/** What an `onAccountChanged` listener learns about the change it is told of. */
+export interface CloudAccountChangeNotice {
+  /**
+   * The probe whose save raised this notice. Cloud answered that save before
+   * anything recorded after this probe began, so the change it reports cannot
+   * retire such later evidence. Absent when no save raised the notice.
+   */
+  readonly probe?: CloudAccountSessionProbe;
+}
+
 export interface CloudAccountAuthorityEvents {
   /** Account content changed, including sign-out. */
   onChange?(record: CloudAccountRecord | null): void;
   /** A refresh confirmed the stored account without changing it. */
-  onConfirm?(): void;
+  onConfirm?(probe?: CloudAccountSessionProbe): void;
   /** Session expiry flipped for the current credential. */
   onSessionStatus?(): void;
 }
@@ -121,7 +133,9 @@ export interface CloudAccountAuthority {
   /** Clear/reset withdraws broker routes, including in-flight requests. */
   onCustodyInvalidated?(listener: () => void): () => void;
   /** Retires request headers on account changes, session refusal or uncertain writes. */
-  onAccountChanged(listener: () => void): () => void;
+  onAccountChanged(
+    listener: (notice?: CloudAccountChangeNotice) => void,
+  ): () => void;
   /** Process-local probe fence, captured before the network request. */
   beginProbe(): CloudAccountSessionProbe;
   /** A credential write, or a probe result (a same-key sign-in's included) begun after `probe`. */
@@ -271,12 +285,19 @@ export function createCloudAccountAuthority(options: {
   const now = options.now ?? ((): Date => new Date());
   const queue = new CloudAccountOperationQueue(options.queueTimeoutMs);
   const invalidationListeners = new Set<() => void>();
-  const accountChangeListeners = new Set<() => void>();
+  const accountChangeListeners = new Set<
+    (notice?: CloudAccountChangeNotice) => void
+  >();
   // Counts notices so a write can tell whether one already covered it.
   let accountNotices = 0;
+  // The probe of the save whose settlement is raising notices, if any.
+  let noticeProbe: CloudAccountSessionProbe | undefined;
   const accountChanged = (): void => {
     accountNotices++;
-    for (const listener of accountChangeListeners) emit(listener);
+    const notice: CloudAccountChangeNotice = noticeProbe
+      ? { probe: noticeProbe }
+      : {};
+    for (const listener of accountChangeListeners) emit(() => listener(notice));
   };
   const unverifiedDigests = new Map<string, number>();
   // Refusal takes effect even when its durable write is queued or busy.
@@ -551,13 +572,20 @@ export function createCloudAccountAuthority(options: {
     before: CloudAccountCustodyDocument,
     after: CloudAccountCustodyDocument,
     settle: () => boolean,
+    probe?: CloudAccountSessionProbe,
   ): void {
     const previous = effective(before);
     const notices = accountNotices;
-    const entryChanged = settle();
-    if (accountNotices !== notices) return;
-    if (entryChanged || !isDeepStrictEqual(previous, effective(after)))
-      accountChanged();
+    const outer = noticeProbe;
+    noticeProbe = probe;
+    try {
+      const entryChanged = settle();
+      if (accountNotices !== notices) return;
+      if (entryChanged || !isDeepStrictEqual(previous, effective(after)))
+        accountChanged();
+    } finally {
+      noticeProbe = outer;
+    }
   }
 
   async function read(): Promise<CloudAccountAuthorityRead> {
@@ -1214,23 +1242,32 @@ export function createCloudAccountAuthority(options: {
           accountChanged();
           return outcome;
         }
-        settleAndNotify(current.document, outcome.document, () => {
-          // Older observations were refused above, so this one is the newest.
-          const policyWasUnavailable = settlePolicyMarkers(
-            current.document.credentialGeneration,
-            true,
-          );
-          if (saveOptions.probe) {
-            session.record(saveOptions.probe, next, 'accepted');
-            confirmSnapshot(
-              next,
+        settleAndNotify(
+          current.document,
+          outcome.document,
+          () => {
+            // Older observations were refused above, so this one is the newest.
+            const policyWasUnavailable = settlePolicyMarkers(
               current.document.credentialGeneration,
-              saveOptions.probe,
+              true,
             );
-          }
-          return changed || policyWasUnavailable;
-        });
-        emit(() => (changed ? events.onChange?.(next) : events.onConfirm?.()));
+            if (saveOptions.probe) {
+              session.record(saveOptions.probe, next, 'accepted');
+              confirmSnapshot(
+                next,
+                current.document.credentialGeneration,
+                saveOptions.probe,
+              );
+            }
+            return changed || policyWasUnavailable;
+          },
+          observation,
+        );
+        emit(() =>
+          changed
+            ? events.onChange?.(next)
+            : events.onConfirm?.(saveOptions.probe),
+        );
         return { kind: 'saved', record: next, changed };
       });
     },

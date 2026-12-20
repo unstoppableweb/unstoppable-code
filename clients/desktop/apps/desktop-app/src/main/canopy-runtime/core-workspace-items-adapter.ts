@@ -25,6 +25,10 @@ import {
 } from '../pipeline-editor/workflow-scope-access';
 import { isWorkflowAssistantChatScope } from '../lib/resolve-worktree';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+  type CoreWorkspaceItemListResult,
+} from '@canopy/protocol/canopy-core';
 import { isOrgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import {
   CHAT_DRAFT_ATTACHMENT_SCOPE_PREFIX,
@@ -32,6 +36,7 @@ import {
   encodeChatDraftAttachmentScope,
 } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
+import { readCoworkMigrationWorkspaceId } from '@canopy/core-runtime/node/workspace/cowork-migration-lookup';
 import type { CoreWorkspaceItemScope } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
 import {
   createCoreWorkspaceItemHandlers,
@@ -45,10 +50,12 @@ import { guardBotEntry, guardBotStorage } from '../bots/bot-entry-guard';
 import { listAttachmentsInDir } from '../lib/agent-attachments';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
+  coworkWorkspaceRootDirFor,
   getBotHomeDirForProjectId,
   getChatDraftAttachmentsDir,
   getChatDraftAttachmentsRoot,
   getCoworkWorkspaceRootDir,
+  getDataDir,
   getWorkspaceWorktreeAttachmentsDir,
   getWorktreeAttachmentsDir,
 } from '../lib/paths';
@@ -56,9 +63,9 @@ import {
   ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE,
   copyAttachmentFileToDir,
   deleteAttachment as deleteCoworkAttachment,
+  getResolvedCoworkWorkspaceOverride,
   importAttachment as importCoworkAttachment,
   importClipboardAttachment as importCoworkClipboardAttachment,
-  promoteStagedCoworkAttachment,
   withRegularAttachmentSource,
   writeStagedOrPromotedAttachment,
   writeClipboardAttachmentToDir,
@@ -77,7 +84,11 @@ import {
   listChatDraftAttachments,
   writeChatDraftAttachment,
 } from '../lib/chat-draft-attachment-files';
-import { withDaemonWorkspaceItems } from './daemon-workspace-items-route';
+import {
+  listCoworkAttachmentsInDaemon,
+  withDaemonWorkspaceItems,
+  type DaemonWorkspaceItemsRoute,
+} from './daemon-workspace-items-route';
 
 /*
  * The desktop host behind `core.workspace.item.*`. It classifies scopes for
@@ -146,11 +157,20 @@ export function runAttachmentImportCall<Result>(
   return importCalls.run(call, operation);
 }
 
-class UnknownAttachmentSourceError extends Error {
+export class UnknownAttachmentSourceError extends Error {
   public constructor() {
     super('The attachment source is not available to this call.');
     this.name = 'UnknownAttachmentSourceError';
   }
+}
+
+function coworkAttachmentsServedByDaemon(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    code: 'core.workspace.item.kindUnavailable',
+    message: "This workspace's attachments are kept by the background service.",
+    retry: { kind: 'never' },
+  });
 }
 
 /**
@@ -175,6 +195,13 @@ export function workflowAttachmentScopeId(
  */
 export function workEntryHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) return getBotHomeDirForProjectId(projectId);
+  const override = getResolvedCoworkWorkspaceOverride(projectId);
+  if (override !== null) {
+    return coworkWorkspaceRootDirFor(
+      override.workspaceId,
+      override.externalRoot ?? undefined,
+    );
+  }
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }
 
@@ -185,10 +212,13 @@ export function isDraftAttachmentWorkspace(projectId: string): boolean {
     !encodeChatDraftAttachmentScope(projectId)
   )
     return false;
-  const type = getWorkspaceType(projectId);
+  const resolvedId = resolveCoworkWorkspaceId(projectId);
+  if (resolvedId === STANDALONE_CHAT_PROJECT_ID || isBotProjectId(resolvedId))
+    return false;
+  const type = getWorkspaceType(resolvedId);
   return (
     type === 'cowork' ||
-    (type === null && isOrgDefaultCoworkWorkspaceId(projectId))
+    (type === null && isOrgDefaultCoworkWorkspaceId(resolvedId))
   );
 }
 
@@ -242,10 +272,17 @@ export function attachmentHostPath(
   return join(dir, filename);
 }
 
-async function stagedAttachmentSource(
+export interface StagedAttachmentRef {
+  readonly workspaceId: string;
+  readonly draftScopeId: string;
+  readonly filename: string;
+  readonly path: string;
+}
+
+export async function resolveStagedAttachmentRef(
   path: string,
   workspaceId: string,
-): Promise<string | null> {
+): Promise<StagedAttachmentRef | null> {
   const root = getChatDraftAttachmentsRoot();
   const candidate = resolve(path);
   if (!isPathInside(root, candidate)) {
@@ -262,19 +299,35 @@ async function stagedAttachmentSource(
     root,
     candidate,
   ).split(sep);
-  if (
-    sourceProjectId !== workspaceId ||
-    !encodeChatDraftAttachmentScope(sourceChatId) ||
-    !sourceName ||
-    rest.length > 0
-  )
+  const draftScopeId = encodeChatDraftAttachmentScope(sourceChatId);
+  let sameWorkspace =
+    sourceProjectId === workspaceId ||
+    resolveCoworkWorkspaceId(sourceProjectId) ===
+      resolveCoworkWorkspaceId(workspaceId);
+  if (!sameWorkspace && sourceProjectId) {
+    const dataRoot = getDataDir();
+    const [resolvedSourceId, resolvedTargetId] = await Promise.all([
+      readCoworkMigrationWorkspaceId(dataRoot, sourceProjectId),
+      readCoworkMigrationWorkspaceId(dataRoot, workspaceId),
+    ]);
+    sameWorkspace =
+      resolvedSourceId === workspaceId ||
+      sourceProjectId === resolvedTargetId ||
+      resolvedSourceId === resolvedTargetId;
+  }
+  if (!sameWorkspace || !draftScopeId || !sourceName || rest.length > 0)
     throw new UnknownAttachmentSourceError();
   const source = await checkedChatDraftAttachment(
     dirname(candidate),
     sourceName,
   );
   if (!source) throw new UnknownAttachmentSourceError();
-  return source;
+  return {
+    workspaceId: sourceProjectId,
+    draftScopeId,
+    filename: sourceName,
+    path: source,
+  };
 }
 
 async function copyInto(
@@ -285,7 +338,7 @@ async function copyInto(
   const workflowScopeId = workflowAttachmentScopeId(scope);
   const stagedSource =
     input.kind === 'file'
-      ? await stagedAttachmentSource(input.path, workspaceId)
+      ? await resolveStagedAttachmentRef(input.path, workspaceId)
       : null;
   if (stagedSource) {
     if (
@@ -294,15 +347,8 @@ async function copyInto(
       !isDraftAttachmentWorkspace(workspaceId)
     )
       throw new UnknownAttachmentSourceError();
-    const copied = await promoteStagedCoworkAttachment(
-      workspaceId,
-      stagedSource,
-    );
-    return {
-      name: copied.filename,
-      sizeBytes: copied.sizeBytes,
-      createdAt: copied.createdAt,
-    };
+    // Cowork staged-draft promotion runs exclusively on core-daemon (CAN-9912).
+    throw coworkAttachmentsServedByDaemon();
   }
   if (workflowScopeId !== null) {
     const store = getWorkflowAttachmentStore();
@@ -339,6 +385,9 @@ async function copyInto(
       };
     });
   }
+  if (scope.worktreeId === null && !isBotProjectId(workspaceId)) {
+    throw coworkAttachmentsServedByDaemon();
+  }
   // A custom Bot's per-entry attachments sit in its folder (CAN-7448): the
   // Bot must be active with Labs on and the folder link-free. The
   // workspace-level helpers run the same guard themselves.
@@ -366,7 +415,11 @@ export const desktopWorkspaceItemScopeHost: CoreWorkspaceItemScopeHost = {
     if (scope.worktreeId !== null) validateId(scope.worktreeId, 'worktreeId');
     if (scope.workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
       return 'viewer';
+    if (getResolvedCoworkWorkspaceOverride(scope.workspaceId) !== null)
+      return 'workEntry';
+    const resolvedId = resolveCoworkWorkspaceId(scope.workspaceId);
     return isWorkEntryWorkspace(scope.workspaceId) ||
+      isWorkEntryWorkspace(resolvedId) ||
       isDraftAttachmentWorkspace(scope.workspaceId)
       ? 'workEntry'
       : 'code';
@@ -374,181 +427,256 @@ export const desktopWorkspaceItemScopeHost: CoreWorkspaceItemScopeHost = {
   isInvalidScope: (error) => error instanceof IdentifierValidationError,
 };
 
-export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
-  supportsDelete(scope) {
-    return (
-      workflowAttachmentScopeId(scope) === null &&
-      draftAttachmentDir(scope) !== null
-    );
-  },
-  async deleteEntry(scope, name) {
-    const dir = draftAttachmentDir(scope);
-    return dir !== null && deleteChatDraftAttachment(dir, name);
-  },
-  storeKey(scope) {
-    const dir = attachmentStoreDir(scope);
-    if (dir === null && isDraftAttachmentScope(scope)) return null;
-    if (dir === null) throw new Error('This scope has no attachments folder.');
-    return dir;
-  },
-  async list(scope) {
-    const workflowScopeId = workflowAttachmentScopeId(scope);
-    // CAN-8244 phase 01f2: only for the scope's pinned owner, checked before
-    // the listing and again before it is returned.
-    if (workflowScopeId !== null)
-      return runWithWorkflowScopeAccess(
-        { projectId: scope.workspaceId, worktreeId: workflowScopeId },
-        () => getWorkflowAttachmentStore().list(workflowScopeId),
+async function listCoworkAttachmentsFromRoute(
+  workspaceId: string,
+  route: DaemonWorkspaceItemsRoute | undefined,
+): Promise<CoreWorkspaceAttachmentEntry[]> {
+  const entries: CoreWorkspaceAttachmentEntry[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: CoreWorkspaceItemListResult = await (route
+      ? route.listCoworkAttachments({
+          workspaceId,
+          worktreeId: null,
+          kinds: ['attachment'],
+          cursor,
+          limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+        })
+      : listCoworkAttachmentsInDaemon({
+          workspaceId,
+          worktreeId: null,
+          kinds: ['attachment'],
+          cursor,
+          limit: CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+        }));
+    for (const item of page.items) {
+      if (seen.has(item.itemId)) continue;
+      seen.add(item.itemId);
+      entries.push({
+        name: item.title,
+        sizeBytes: item.sizeBytes ?? 0,
+        createdAt: item.createdAt,
+      });
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return entries;
+}
+
+export function createDesktopWorkspaceAttachmentsHost(
+  route?: DaemonWorkspaceItemsRoute,
+): CoreWorkspaceAttachmentsHost {
+  return {
+    supportsDelete(scope) {
+      return (
+        workflowAttachmentScopeId(scope) === null &&
+        draftAttachmentDir(scope) !== null
       );
-    const dir = attachmentStoreDir(scope);
-    if (dir === null) return [];
-    if (isDraftAttachmentScope(scope)) return listChatDraftAttachments(dir);
-    const items =
-      scope.worktreeId === null
-        ? await listWorkEntryAttachments(scope.workspaceId)
-        : await listAttachmentsInDir(dir);
-    return items.map(({ filename, sizeBytes, createdAt }) => ({
-      name: filename,
-      sizeBytes,
-      createdAt,
-    }));
-  },
-  async importSource(scope, source) {
-    // CAN-8244 phase 01f2: a workflow scope takes imports only from its
-    // pinned owner.
-    const targetWorkflowScopeId = workflowAttachmentScopeId(scope);
-    if (targetWorkflowScopeId !== null)
-      await assertWorkflowChatScopeAccess(
-        scope.workspaceId,
-        targetWorkflowScopeId,
-      );
-    if (source.kind === 'item') {
-      const sourceWorkflowScopeId = workflowAttachmentScopeId(source.scope);
-      if (sourceWorkflowScopeId !== null) {
-        // A sealed attachment is copied only within its own scope, so its
-        // bytes are never decrypted into a plaintext store or another
-        // owner's scope.
-        if (sourceWorkflowScopeId !== workflowAttachmentScopeId(scope))
-          throw new UnknownAttachmentSourceError();
-        const store = getWorkflowAttachmentStore();
-        const sealed = await store.read(sourceWorkflowScopeId, source.name);
-        if (!sealed) throw new UnknownAttachmentSourceError();
-        return store.importBytes(sourceWorkflowScopeId, {
-          filename: sealed.metadata.originalFilename,
-          bytes: sealed.bytes,
+    },
+    async deleteEntry(scope, name) {
+      const dir = draftAttachmentDir(scope);
+      return dir !== null && deleteChatDraftAttachment(dir, name);
+    },
+    storeKey(scope) {
+      const dir = attachmentStoreDir(scope);
+      if (dir === null && isDraftAttachmentScope(scope)) return null;
+      if (dir === null)
+        throw new Error('This scope has no attachments folder.');
+      return dir;
+    },
+    async list(scope) {
+      const workflowScopeId = workflowAttachmentScopeId(scope);
+      // CAN-8244 phase 01f2: only for the scope's pinned owner, checked before
+      // the listing and again before it is returned.
+      if (workflowScopeId !== null)
+        return runWithWorkflowScopeAccess(
+          { projectId: scope.workspaceId, worktreeId: workflowScopeId },
+          () => getWorkflowAttachmentStore().list(workflowScopeId),
+        );
+      const dir = attachmentStoreDir(scope);
+      if (dir === null) return [];
+      if (isDraftAttachmentScope(scope)) return listChatDraftAttachments(dir);
+      if (scope.worktreeId === null) {
+        if (isBotProjectId(scope.workspaceId)) {
+          const items = await listWorkEntryAttachments(scope.workspaceId);
+          return items.map(({ filename, sizeBytes, createdAt }) => ({
+            name: filename,
+            sizeBytes,
+            createdAt,
+          }));
+        }
+        return listCoworkAttachmentsFromRoute(scope.workspaceId, route);
+      }
+      const items = await listAttachmentsInDir(dir);
+      return items.map(({ filename, sizeBytes, createdAt }) => ({
+        name: filename,
+        sizeBytes,
+        createdAt,
+      }));
+    },
+    async importSource(scope, source) {
+      // CAN-8244 phase 01f2: a workflow scope takes imports only from its
+      // pinned owner.
+      const targetWorkflowScopeId = workflowAttachmentScopeId(scope);
+      if (targetWorkflowScopeId !== null)
+        await assertWorkflowChatScopeAccess(
+          scope.workspaceId,
+          targetWorkflowScopeId,
+        );
+      if (source.kind === 'item') {
+        const sourceWorkflowScopeId = workflowAttachmentScopeId(source.scope);
+        if (sourceWorkflowScopeId !== null) {
+          // A sealed attachment is copied only within its own scope, so its
+          // bytes are never decrypted into a plaintext store or another
+          // owner's scope.
+          if (sourceWorkflowScopeId !== workflowAttachmentScopeId(scope))
+            throw new UnknownAttachmentSourceError();
+          const store = getWorkflowAttachmentStore();
+          const sealed = await store.read(sourceWorkflowScopeId, source.name);
+          if (!sealed) throw new UnknownAttachmentSourceError();
+          return store.importBytes(sourceWorkflowScopeId, {
+            filename: sealed.metadata.originalFilename,
+            bytes: sealed.bytes,
+          });
+        }
+        const dir = attachmentStoreDir(source.scope);
+        if (dir === null) throw new UnknownAttachmentSourceError();
+        if (isDraftAttachmentScope(source.scope)) {
+          if (
+            source.scope.workspaceId !== scope.workspaceId ||
+            !(await checkedChatDraftAttachment(dir, source.name))
+          )
+            throw new UnknownAttachmentSourceError();
+          return copyInto(scope, {
+            kind: 'file',
+            path: join(dir, source.name),
+          });
+        }
+        const path = join(dir, source.name);
+        // Nothing is copied out of a custom Bot's folder through a link, or
+        // for a Bot that is gone or hidden by Labs (CAN-7448). Its shared
+        // attachments sit in its home (CAN-7410), under the home's entry guard.
+        if (source.scope.worktreeId !== null)
+          await guardBotStorage(source.scope.workspaceId, [dir, path]);
+        else await guardBotEntry(source.scope.workspaceId, [dir, path]);
+        return copyInto(scope, { kind: 'file', path });
+      }
+      if (source.kind === 'inline') {
+        return copyInto(scope, {
+          kind: 'clipboard',
+          item: { filename: source.filename, data: source.bytes },
         });
       }
-      const dir = attachmentStoreDir(source.scope);
-      if (dir === null) throw new UnknownAttachmentSourceError();
-      if (isDraftAttachmentScope(source.scope)) {
-        if (
-          source.scope.workspaceId !== scope.workspaceId ||
-          !(await checkedChatDraftAttachment(dir, source.name))
-        )
-          throw new UnknownAttachmentSourceError();
-        return copyInto(scope, { kind: 'file', path: join(dir, source.name) });
+      const call = importCalls.current();
+      const input = call?.inputs.get(source.handle);
+      if (!call || !input) throw new UnknownAttachmentSourceError();
+      try {
+        return await copyInto(scope, input);
+      } catch (error) {
+        call.failures.set(source.handle, error);
+        throw error;
       }
-      const path = join(dir, source.name);
-      // Nothing is copied out of a custom Bot's folder through a link, or
-      // for a Bot that is gone or hidden by Labs (CAN-7448). Its shared
-      // attachments sit in its home (CAN-7410), under the home's entry guard.
-      if (source.scope.worktreeId !== null)
-        await guardBotStorage(source.scope.workspaceId, [dir, path]);
-      else await guardBotEntry(source.scope.workspaceId, [dir, path]);
-      return copyInto(scope, { kind: 'file', path });
-    }
-    if (source.kind === 'inline') {
-      return copyInto(scope, {
-        kind: 'clipboard',
-        item: { filename: source.filename, data: source.bytes },
-      });
-    }
-    const call = importCalls.current();
-    const input = call?.inputs.get(source.handle);
-    if (!call || !input) throw new UnknownAttachmentSourceError();
-    try {
-      return await copyInto(scope, input);
-    } catch (error) {
-      call.failures.set(source.handle, error);
-      throw error;
-    }
-  },
-  async authorizeImport(scope) {
-    // Phase 01g3: the legacy Pipeline Editor scope takes no new attachments.
-    // Core callers get the operation's read-only refusal; the attachment
-    // channels get its typed cause.
-    if (
-      scope.worktreeId !== null &&
-      isLegacyPipelineEditorScope(scope.workspaceId, scope.worktreeId)
-    )
-      throw new CanopyOperationError(
-        {
+    },
+    async authorizeImport(scope) {
+      // Phase 01g3: the legacy Pipeline Editor scope takes no new attachments.
+      // Core callers get the operation's read-only refusal; the attachment
+      // channels get its typed cause.
+      if (
+        scope.worktreeId !== null &&
+        isLegacyPipelineEditorScope(scope.workspaceId, scope.worktreeId)
+      )
+        throw new CanopyOperationError(
+          {
+            kind: 'failed_precondition',
+            code: 'core.workspace.item.readOnlyScope',
+            message: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+            retry: { kind: 'never' },
+          },
+          new LegacyPipelineEditorScopeReadOnlyError(),
+        );
+      if (
+        scope.worktreeId !== null &&
+        isReadOnlyWorkflowArchiveScope(scope.workspaceId, scope.worktreeId)
+      ) {
+        throw new CanopyOperationError({
           kind: 'failed_precondition',
           code: 'core.workspace.item.readOnlyScope',
-          message: LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE,
+          message: WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE,
           retry: { kind: 'never' },
-        },
-        new LegacyPipelineEditorScopeReadOnlyError(),
-      );
-    if (
-      scope.worktreeId !== null &&
-      isReadOnlyWorkflowArchiveScope(scope.workspaceId, scope.worktreeId)
-    ) {
-      throw new CanopyOperationError({
-        kind: 'failed_precondition',
-        code: 'core.workspace.item.readOnlyScope',
-        message: WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE,
-        retry: { kind: 'never' },
-      });
-    }
-    // CAN-8244 phase 01f2: checked before the import's idempotency replay,
-    // so a replayed receipt reaches only the pinned owner too.
-    const workflowScopeId = workflowAttachmentScopeId(scope);
-    if (workflowScopeId !== null)
-      await assertWorkflowChatScopeAccess(scope.workspaceId, workflowScopeId);
-  },
-  classifyFailure(error) {
-    if (error instanceof UnknownAttachmentSourceError) return 'unknownHandle';
-    if (
-      error instanceof Error &&
-      error.message === ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE
-    )
-      return 'filenameInvalid';
-    return null;
-  },
-  async delete(scope, name) {
-    if (scope.scopeClass === 'workEntry' && scope.worktreeId === null) {
-      await deleteCoworkAttachment(scope.workspaceId, name);
-      return;
-    }
-    const dir = attachmentStoreDir(scope);
-    if (dir === null) throw new Error('This scope has no attachments folder.');
-    const target = join(dir, name);
-    if (!isPathInside(dir, target)) {
-      throw new Error('Invalid attachment filename');
-    }
-    if (scope.worktreeId !== null)
-      await guardBotEntry(scope.workspaceId, [dir, target]);
-    await rm(target, { force: true });
-  },
-};
+        });
+      }
+      // CAN-8244 phase 01f2: checked before the import's idempotency replay,
+      // so a replayed receipt reaches only the pinned owner too.
+      const workflowScopeId = workflowAttachmentScopeId(scope);
+      if (workflowScopeId !== null)
+        await assertWorkflowChatScopeAccess(scope.workspaceId, workflowScopeId);
+    },
+    classifyFailure(error) {
+      if (error instanceof UnknownAttachmentSourceError) return 'unknownHandle';
+      if (
+        error instanceof Error &&
+        error.message === ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE
+      )
+        return 'filenameInvalid';
+      return null;
+    },
+    async delete(scope, name) {
+      if (scope.scopeClass === 'workEntry' && scope.worktreeId === null) {
+        if (!isBotProjectId(scope.workspaceId)) {
+          throw coworkAttachmentsServedByDaemon();
+        }
+        await deleteCoworkAttachment(scope.workspaceId, name);
+        return;
+      }
+      const dir = attachmentStoreDir(scope);
+      if (dir === null)
+        throw new Error('This scope has no attachments folder.');
+      const target = join(dir, name);
+      if (!isPathInside(dir, target)) {
+        throw new Error('Invalid attachment filename');
+      }
+      if (scope.worktreeId !== null)
+        await guardBotEntry(scope.workspaceId, [dir, target]);
+      await rm(target, { force: true });
+    },
+  };
+}
+
+export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost =
+  createDesktopWorkspaceAttachmentsHost();
 
 /**
  * The one `core.workspace.item` owner's handlers. The desktop runtime passes
  * the note and prompt providers (core-workspace-note-items-host), which serve
  * Cowork and Bot scopes. When using the default desktop hosts, eligible
- * code-workspace attachment operations and every code-workspace note and
- * prompt operation route to the daemon (CAN-9912).
+ * code-workspace attachment operations, every code-workspace note and prompt
+ * operation, and every Cowork attachment operation route to the daemon
+ * (CAN-9912 / CAN-4735).
  */
 export function createCoreWorkspaceItemsAdapter(
-  options: Partial<CoreWorkspaceItemHandlerOptions> = {},
+  options: Partial<CoreWorkspaceItemHandlerOptions> & {
+    readonly daemonRoute?: DaemonWorkspaceItemsRoute;
+  } = {},
 ): CoreWorkspaceItemHandlers {
+  const { daemonRoute, ...handlerOptions } = options;
+  const useDefaultHosts =
+    handlerOptions.scopes === undefined &&
+    handlerOptions.attachments === undefined;
   const handlers = createCoreWorkspaceItemHandlers({
-    ...options,
-    scopes: options.scopes ?? desktopWorkspaceItemScopeHost,
-    attachments: options.attachments ?? desktopWorkspaceAttachmentsHost,
+    ...handlerOptions,
+    scopes: handlerOptions.scopes ?? desktopWorkspaceItemScopeHost,
+    attachments:
+      handlerOptions.attachments ??
+      (daemonRoute !== undefined
+        ? createDesktopWorkspaceAttachmentsHost(daemonRoute)
+        : desktopWorkspaceAttachmentsHost),
   });
-  if (options.scopes === undefined && options.attachments === undefined)
-    return withDaemonWorkspaceItems(handlers, desktopWorkspaceItemScopeHost);
+  if (useDefaultHosts)
+    return withDaemonWorkspaceItems(
+      handlers,
+      desktopWorkspaceItemScopeHost,
+      daemonRoute,
+    );
   return handlers;
 }

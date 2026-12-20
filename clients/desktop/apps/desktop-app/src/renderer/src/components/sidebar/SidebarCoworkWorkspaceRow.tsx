@@ -1786,6 +1786,7 @@ function SidebarCoworkWorkspaceRowImpl({
               testIdSuffix={testIdSuffix}
             >
               <ProjectIcon
+                workspaceId={item.id}
                 kind="cowork"
                 color={item.color}
                 testIdSuffix={testIdSuffix}
@@ -1807,6 +1808,7 @@ function SidebarCoworkWorkspaceRowImpl({
               testIdSuffix={testIdSuffix}
             >
               <ProjectIcon
+                workspaceId={item.id}
                 kind="cowork"
                 color={item.color}
                 testIdSuffix={testIdSuffix}

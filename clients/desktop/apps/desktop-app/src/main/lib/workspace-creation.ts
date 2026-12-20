@@ -88,6 +88,8 @@ export type WorkspaceCreationVariant =
 export interface WorkspaceCreationRequest {
   source: WorkspaceCreationSource;
   variant: WorkspaceCreationVariant;
+  /** Requested on Personal remote imports and new multi-repo projects. */
+  privateMemory?: boolean;
   /** The workspaces collection revision read before this create. */
   expectedRevision?: number;
   idempotencyKey?: string;
@@ -166,35 +168,48 @@ const afterCommit: WorkspaceCreateAfterCommitPort<
   },
 };
 
-const routes: WorkspaceCreationRoutes<
+function creationRoutes(
+  privateMemory: boolean,
+): WorkspaceCreationRoutes<
   AddWorkspaceFromRemoteProgress,
   WorkspaceCreationOutcome
-> = {
-  newSingleRepo: async (name) => ({
-    workspace: await createNewSingleRepoWorkspace(name),
-    clonedRepoIds: [],
-  }),
-  newMultiRepo: async (name) => ({
-    workspace: await createAndPersistNewMultiRepoWorkspace(name),
-    clonedRepoIds: [],
-  }),
-  localFolder: async (folderPath) => ({
-    workspace: await importWorkspaceFromRepoPath(folderPath),
-    clonedRepoIds: [],
-  }),
-  repositoryManifest: (repoPath) =>
-    importMultiRepoWorkspaceManifestFromRepo(repoPath),
-  repositoryWithoutManifest: async (repoPath, name) => ({
-    workspace: await registerSingleRepoWorkspaceWithoutManifest(repoPath, name),
-    clonedRepoIds: [],
-  }),
-  remoteClone: async (remoteUrl, destinationDir, progress) => ({
-    workspace: progress
-      ? await addWorkspaceFromRemote(remoteUrl, destinationDir, progress)
-      : await addWorkspaceFromRemote(remoteUrl, destinationDir),
-    clonedRepoIds: [],
-  }),
-};
+> {
+  return {
+    newSingleRepo: async (name) => ({
+      workspace: await createNewSingleRepoWorkspace(name),
+      clonedRepoIds: [],
+    }),
+    newMultiRepo: async (name) => ({
+      workspace: await createAndPersistNewMultiRepoWorkspace(
+        name,
+        privateMemory,
+      ),
+      clonedRepoIds: [],
+    }),
+    localFolder: async (folderPath) => ({
+      workspace: await importWorkspaceFromRepoPath(folderPath),
+      clonedRepoIds: [],
+    }),
+    repositoryManifest: (repoPath) =>
+      importMultiRepoWorkspaceManifestFromRepo(repoPath),
+    repositoryWithoutManifest: async (repoPath, name) => ({
+      workspace: await registerSingleRepoWorkspaceWithoutManifest(
+        repoPath,
+        name,
+      ),
+      clonedRepoIds: [],
+    }),
+    remoteClone: async (remoteUrl, destinationDir, progress) => ({
+      workspace: await addWorkspaceFromRemote(
+        remoteUrl,
+        destinationDir,
+        progress,
+        privateMemory,
+      ),
+      clonedRepoIds: [],
+    }),
+  };
+}
 
 function isHostDirect(
   variant: WorkspaceCreationVariant,
@@ -217,6 +232,7 @@ async function admitCreation(
 
 async function runCreation(
   variant: WorkspaceCreationVariant,
+  privateMemory: boolean,
 ): Promise<WorkspaceCreationOutcome> {
   switch (variant.kind) {
     case 'bound-multi-repo':
@@ -232,7 +248,7 @@ async function runCreation(
         clonedRepoIds: variant.repositories.map((repo) => repo.id),
       };
     default:
-      return routeWorkspaceCreation(variant, routes);
+      return routeWorkspaceCreation(variant, creationRoutes(privateMemory));
   }
 }
 
@@ -284,7 +300,7 @@ export function createWorkspace(
     ): Promise<WorkspaceCreationOutcome> => {
       const outcome = await withWorkspaceCreationCommit(
         parentCommit ?? { ...binding, expectedRevisions },
-        () => runCreation(request.variant),
+        () => runCreation(request.variant, request.privateMemory === true),
         attempt ? (): void => attempt.beforeEffects() : undefined,
         attempt
           ? (error): void =>
@@ -315,7 +331,9 @@ export function createWorkspace(
         caller: request.receiptCaller ?? `desktop-host:${request.source}`,
         operation,
         idempotencyKey: request.idempotencyKey,
-        parameters,
+        parameters: request.privateMemory
+          ? { parameters, privateMemory: true }
+          : parameters,
         admit: () => admitCreation(request.variant),
         isPreEffectRefusal: (error) =>
           error instanceof CloneCancelledError ||

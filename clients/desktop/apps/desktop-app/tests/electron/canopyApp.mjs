@@ -205,6 +205,32 @@ export class CanopyAppDriver {
     );
   }
 
+  /**
+   * Opens the Runs history's folded row that holds a run, so the run's own
+   * row is listed. Finished runs of one workflow on one day fold into one
+   * row; a run that is not folded is left as it is.
+   */
+  async expandWorkflowsRunGroupHolding(runKey) {
+    const group = this.window.locator(
+      `[data-testid="workflows-run-group"][data-run-keys~="${runKey}"]`,
+    );
+    await expect(group.or(this.workflowsRunRow(runKey)).first()).toBeVisible({
+      timeout: 30_000,
+    });
+    if ((await group.count()) === 0) return;
+    if ((await group.getAttribute('aria-expanded')) !== 'true') {
+      await group.getByTestId('workflows-run-group-name').click();
+    }
+    await expect(group).toHaveAttribute('aria-expanded', 'true');
+  }
+
+  /** The Runs row for a run, by its row key. */
+  workflowsRunRow(runKey) {
+    return this.window.locator(
+      `[data-testid="workflows-run-row"][data-run-key="${runKey}"]`,
+    );
+  }
+
   /** The Runs row for a watcher. */
   workflowsWatcherRunRow(watcherId) {
     return this.window.locator(
@@ -222,8 +248,10 @@ export class CanopyAppDriver {
   }
 
   /**
-   * Narrows the Library to rows matching `query`, so a row past the first
-   * page of 25 is listed. Pass an empty string to list everything again.
+   * Narrows the Library to rows matching `query`. A search opens every
+   * group and lists every match, so a row in a collapsed group or past a
+   * group's first rows is listed. Pass an empty string to list everything
+   * again.
    */
   async searchWorkflowsLibrary(query) {
     await this.window.getByTestId('workflows-library-search').fill(query);

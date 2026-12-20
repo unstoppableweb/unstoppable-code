@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 
 /**
  * Personal AI gateways this computer opts out of (CAN-7644), re-read when
- * main reports a change. `null` until the first read; a failed read counts as
- * none, as main's own unreadable file does.
+ * main reports a change. `null` until the first read succeeds. A failed read
+ * (the background service is unavailable) keeps the last value read, so the
+ * toggle never shows an opt-out as "on".
  */
 export function useModelGatewayDeviceOptOuts(): ReadonlySet<string> | null {
   const [optOuts, setOptOuts] = useState<ReadonlySet<string> | null>(null);
@@ -21,9 +22,7 @@ export function useModelGatewayDeviceOptOuts(): ReadonlySet<string> | null {
       (ids) => {
         if (!cancelled) setOptOuts(new Set(ids));
       },
-      () => {
-        if (!cancelled) setOptOuts(new Set());
-      },
+      () => undefined,
     );
     return (): void => {
       cancelled = true;

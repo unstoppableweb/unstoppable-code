@@ -1,3 +1,4 @@
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import type {
   DirectoryReadOptions,
   GitIgnoreReadPort,
@@ -76,6 +77,15 @@ export interface GitIgnoredListingRequest {
   readonly signal: AbortSignal;
 }
 
+export interface GitRepositoryToplevelRequest {
+  /** Trusted host-absolute folder to inspect with `git -C <cwd> rev-parse --show-toplevel`. */
+  readonly cwd: string;
+  /** P2 value, untrimmed; called once before the read selects a Git. */
+  readonly readSavedExecutablePath: (signal: AbortSignal) => Promise<string>;
+  /** An aborted request rejects with `signal.reason`, never with a code. */
+  readonly signal: AbortSignal;
+}
+
 export interface GitIgnoreHostPort {
   checkIgnoredPaths(
     this: void,
@@ -90,6 +100,17 @@ export interface GitIgnoreHostPort {
     this: void,
     request: GitIgnoredListingRequest,
   ): Promise<string[]>;
+  /**
+   * Typed `toplevel` (`git -C <cwd> rev-parse --show-toplevel`) read over the
+   * same Git host and saved executable selection, returning `null` when `cwd`
+   * is not inside a Git checkout.
+   */
+  readonly readRepositoryToplevel?: (
+    this: void,
+    request: GitRepositoryToplevelRequest,
+  ) => Promise<string | null>;
+  /** Host operating system supplied by `PlatformServices` to the Git read host. */
+  readonly operatingSystem?: PlatformOperatingSystem;
 }
 
 type ReadOnlyDirectoryReadOptions = DirectoryReadOptions & {
@@ -110,6 +131,18 @@ export interface ReadOnlyDirectoryInputs {
     signal: AbortSignal,
     purpose: FilesystemSearchPurpose,
   ): Promise<FilesystemSearchInputs>;
+  /**
+   * Typed `toplevel` (`git rev-parse --show-toplevel`) read over the daemon's
+   * Git read host and saved `gitExecutablePath`, returning `null` when
+   * `repoPath` is not inside a Git checkout.
+   */
+  readonly readRepositoryToplevel?: (
+    this: void,
+    repoPath: string,
+    signal: AbortSignal,
+  ) => Promise<string | null>;
+  /** Host operating system supplied by `PlatformServices` to the Git read host. */
+  readonly operatingSystem?: PlatformOperatingSystem;
 }
 
 export interface ReadOnlyDirectoryInputsOptions {
@@ -164,7 +197,38 @@ export function createReadOnlyDirectoryInputs(
       return fresh.preferences.gitExecutablePath;
     };
   };
+  const readToplevelPort = git.readRepositoryToplevel;
+  const { operatingSystem } = git;
   return {
+    ...(operatingSystem !== undefined ? { operatingSystem } : {}),
+    ...(readToplevelPort
+      ? {
+          async readRepositoryToplevel(
+            repoPath: string,
+            signal: AbortSignal,
+          ): Promise<string | null> {
+            signal.throwIfAborted();
+            const snapshot = await preferences.read(signal);
+            signal.throwIfAborted();
+            const readSavedExecutablePath = savedExecutablePath(
+              signal,
+              snapshot,
+            );
+            try {
+              const toplevel = await readToplevelPort({
+                cwd: repoPath,
+                readSavedExecutablePath,
+                signal,
+              });
+              signal.throwIfAborted();
+              return toplevel;
+            } catch (error) {
+              signal.throwIfAborted();
+              throw error;
+            }
+          },
+        }
+      : {}),
     async readOptions(signal): Promise<ReadOnlyDirectoryReadOptions> {
       const snapshot = await preferences.read(signal);
       signal.throwIfAborted();

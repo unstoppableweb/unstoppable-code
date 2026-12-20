@@ -72,6 +72,91 @@ export async function planSharedCodexCheckout(
     : 'clone';
 }
 
+async function sharedCheckoutHead(
+  dir: string,
+  git: DaemonPluginGit,
+): Promise<string | null> {
+  const isRepository = await stat(join(dir, '.git')).then(
+    (stats) => stats.isDirectory(),
+    () => false,
+  );
+  if (!isRepository) return null;
+  const out = await git(
+    ['-C', dir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+    { timeoutMs: PROBE_TIMEOUT_MS, skipLfsSmudge: true },
+  );
+  const head = out.code === 0 ? out.stdout.trim() : '';
+  return FULL_COMMIT.test(head) ? head : null;
+}
+
+async function cloneStrictCheckoutToStage(
+  source: string,
+  stage: string,
+  git: DaemonPluginGit,
+): Promise<string | undefined> {
+  const ok = async (
+    args: readonly string[],
+    timeoutMs: number,
+  ): Promise<string | undefined> => {
+    const out = await git(args, { timeoutMs, skipLfsSmudge: true });
+    return out.code === 0 ? out.stdout.trim() : undefined;
+  };
+  const cloned = await ok(
+    [...STRICT_REMOTE_CONFIG, 'clone', '--no-checkout', '--', source, stage],
+    CLONE_TIMEOUT_MS,
+  );
+  if (cloned === undefined) return undefined;
+  // Its own `.git` first, so no probe answers for an enclosing repository.
+  const isRepository = await stat(join(stage, '.git')).then(
+    (stats) => stats.isDirectory(),
+    () => false,
+  );
+  if (!isRepository) return undefined;
+  // As main's refuseInvalidClonedHead (CAN-7169): a remote HEAD naming a
+  // branch Git wouldn't accept is refused. Exit 1 is no symbolic HEAD.
+  const symbolic = await git(['-C', stage, 'symbolic-ref', '--quiet', 'HEAD'], {
+    timeoutMs: PROBE_TIMEOUT_MS,
+    skipLfsSmudge: true,
+  });
+  if (symbolic.code !== 0 && symbolic.code !== 1) return undefined;
+  const ref = symbolic.code === 0 ? symbolic.stdout.trim() : '';
+  if (
+    ref.startsWith('refs/heads/') &&
+    !parseRemoteDefaultBranch(ref.slice('refs/heads/'.length), 'clone-head')
+  )
+    return undefined;
+  const head = await ok(
+    ['-C', stage, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+    PROBE_TIMEOUT_MS,
+  );
+  if (head === undefined || !FULL_COMMIT.test(head)) return undefined;
+  // As main's withoutCheckoutFilters: a template's attributes come back.
+  const attributes = join(stage, '.git', 'info', 'attributes');
+  const kept = await readFile(attributes).catch((error: unknown) => {
+    if (Reflect.get(Object(error), 'code') === 'ENOENT') return null;
+    throw error;
+  });
+  await mkdir(join(stage, '.git', 'info'), { recursive: true });
+  await writeFile(attributes, '* -filter\n', 'utf8');
+  let checkedOut: string | undefined;
+  try {
+    checkedOut = await ok(
+      ['-C', stage, ...STRICT_REMOTE_CONFIG, 'checkout', '-q', '-f'],
+      CLONE_TIMEOUT_MS,
+    );
+  } finally {
+    await (kept === null
+      ? rm(attributes, { force: true })
+      : writeFile(attributes, kept));
+  }
+  if (checkedOut === undefined) return undefined;
+  // Codex writes this only for its own checkouts, and Canopy reads a
+  // marketplace's source from it: one shipped in the repository can't name
+  // another source.
+  await rm(join(stage, '.codex-marketplace-install.json'), { force: true });
+  return head;
+}
+
 /**
  * The strict clone (redirects, hooks, submodules, bundle and promisor
  * addresses off; LFS smudging and every checkout filter off) into a fresh
@@ -87,71 +172,10 @@ export async function cloneSharedCodexCheckout(
   const key = sharedCodexCheckoutKey(source);
   const folder = join(root, key);
   const stage = join(root, `.stage-${key}-${randomBytes(8).toString('hex')}`);
-  const ok = async (
-    args: readonly string[],
-    timeoutMs: number,
-  ): Promise<string | undefined> => {
-    const out = await git(args, { timeoutMs, skipLfsSmudge: true });
-    return out.code === 0 ? out.stdout.trim() : undefined;
-  };
   try {
     await mkdir(root, { recursive: true });
-    const cloned = await ok(
-      [...STRICT_REMOTE_CONFIG, 'clone', '--no-checkout', '--', source, stage],
-      CLONE_TIMEOUT_MS,
-    );
-    if (cloned === undefined) return undefined;
-    // Its own `.git` first, so no probe answers for an enclosing repository.
-    const isRepository = await stat(join(stage, '.git')).then(
-      (stats) => stats.isDirectory(),
-      () => false,
-    );
-    if (!isRepository) return undefined;
-    // As main's refuseInvalidClonedHead (CAN-7169): a remote HEAD naming a
-    // branch Git wouldn't accept is refused. Exit 1 is no symbolic HEAD.
-    const symbolic = await git(
-      ['-C', stage, 'symbolic-ref', '--quiet', 'HEAD'],
-      {
-        timeoutMs: PROBE_TIMEOUT_MS,
-        skipLfsSmudge: true,
-      },
-    );
-    if (symbolic.code !== 0 && symbolic.code !== 1) return undefined;
-    const ref = symbolic.code === 0 ? symbolic.stdout.trim() : '';
-    if (
-      ref.startsWith('refs/heads/') &&
-      !parseRemoteDefaultBranch(ref.slice('refs/heads/'.length), 'clone-head')
-    )
-      return undefined;
-    const head = await ok(
-      ['-C', stage, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
-      PROBE_TIMEOUT_MS,
-    );
-    if (head === undefined || !FULL_COMMIT.test(head)) return undefined;
-    // As main's withoutCheckoutFilters: a template's attributes come back.
-    const attributes = join(stage, '.git', 'info', 'attributes');
-    const kept = await readFile(attributes).catch((error: unknown) => {
-      if (Reflect.get(Object(error), 'code') === 'ENOENT') return null;
-      throw error;
-    });
-    await mkdir(join(stage, '.git', 'info'), { recursive: true });
-    await writeFile(attributes, '* -filter\n', 'utf8');
-    let checkedOut: string | undefined;
-    try {
-      checkedOut = await ok(
-        ['-C', stage, ...STRICT_REMOTE_CONFIG, 'checkout', '-q', '-f'],
-        CLONE_TIMEOUT_MS,
-      );
-    } finally {
-      await (kept === null
-        ? rm(attributes, { force: true })
-        : writeFile(attributes, kept));
-    }
-    if (checkedOut === undefined) return undefined;
-    // Codex writes this only for its own checkouts, and Canopy reads a
-    // marketplace's source from it: one shipped in the repository can't name
-    // another source.
-    await rm(join(stage, '.codex-marketplace-install.json'), { force: true });
+    const head = await cloneStrictCheckoutToStage(source, stage, git);
+    if (head === undefined) return undefined;
     // Never over a folder that appeared since the plan (rename replaces an
     // empty one): that checkout is main's.
     const taken = await lstat(folder).then(
@@ -163,6 +187,104 @@ export async function cloneSharedCodexCheckout(
     return folder;
   } catch {
     return undefined;
+  } finally {
+    await rm(stage, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * CAN-10103 / CAN-10114 for daemon-owned `core.catalog.source.refresh`:
+ * reuses or refreshes Canopy's own strict LFS-free checkout of a share-named
+ * repository (recovering retired leftovers and swapping atomically) so Codex
+ * always reads the local folder and never contacts the remote.
+ */
+const INSTALL_FENCE_PREFIX = '.codex-install-open-';
+
+async function hasLiveCodexInstallFence(root: string): Promise<boolean> {
+  const names = await readdir(root).catch(() => []);
+  for (const name of names) {
+    if (!name.startsWith(INSTALL_FENCE_PREFIX)) continue;
+    const pid = Number(name.slice(INSTALL_FENCE_PREFIX.length));
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') === 'EPERM') return true;
+    }
+  }
+  return false;
+}
+
+export async function prepareSharedCodexCheckout(
+  dataRoot: string,
+  source: string,
+  git: DaemonPluginGit,
+  options: { readonly refresh: boolean },
+): Promise<{ readonly folder: string; readonly changed: boolean } | undefined> {
+  if (!CLONEABLE_SOURCE.test(source)) return undefined;
+  const root = sharedCodexCheckoutRoot(dataRoot);
+  const key = sharedCodexCheckoutKey(source);
+  const folder = join(root, key);
+  await mkdir(root, { recursive: true });
+  const leftovers = (await readdir(root)).filter(
+    (name) =>
+      name.startsWith(`.stage-${key}-`) || name.startsWith(`.retired-${key}-`),
+  );
+  let head = await sharedCheckoutHead(folder, git);
+  for (const name of leftovers) {
+    const leftover = join(root, name);
+    if (
+      head === null &&
+      name.startsWith('.retired-') &&
+      (await sharedCheckoutHead(leftover, git)) !== null
+    ) {
+      await rm(folder, { recursive: true, force: true });
+      await rename(leftover, folder);
+      head = await sharedCheckoutHead(folder, git);
+      continue;
+    }
+    await rm(leftover, { recursive: true, force: true });
+  }
+  if (head !== null && !options.refresh) return { folder, changed: false };
+  const kept = head === null ? undefined : { folder, changed: false };
+  // CAN-7546: keep an existing checkout intact while a Codex install is open.
+  if (head !== null && (await hasLiveCodexInstallFence(root))) return kept;
+  const random = randomBytes(8).toString('hex');
+  const stage = join(root, `.stage-${key}-${random}`);
+  try {
+    const staged = await cloneStrictCheckoutToStage(source, stage, git);
+    if (staged === undefined || staged === head) return kept;
+    if (head !== null && (await hasLiveCodexInstallFence(root))) return kept;
+    const retired = join(root, `.retired-${key}-${random}`);
+    let moved = false;
+    if (head !== null) {
+      const parked = await rename(folder, retired).then(
+        () => 'parked' as const,
+        (error: unknown) =>
+          Reflect.get(Object(error), 'code') === 'ENOENT'
+            ? ('missing' as const)
+            : ('failed' as const),
+      );
+      if (parked === 'failed') return kept;
+      moved = parked === 'parked';
+    } else {
+      await rm(folder, { recursive: true, force: true });
+    }
+    try {
+      await rename(stage, folder);
+    } catch {
+      if (!moved) return undefined;
+      const restored = await rename(retired, folder).then(
+        () => true,
+        () => false,
+      );
+      return restored ? kept : undefined;
+    }
+    await rm(retired, { recursive: true, force: true }).catch(() => undefined);
+    return { folder, changed: true };
+  } catch {
+    return kept;
   } finally {
     await rm(stage, { recursive: true, force: true }).catch(() => undefined);
   }

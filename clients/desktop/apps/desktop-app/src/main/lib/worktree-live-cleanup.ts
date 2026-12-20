@@ -6,6 +6,7 @@ import { getObservabilityService } from '../observability';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { stopTracking } from './github-poller';
 import { cancelScheduledGeneration } from './worktree-summary-scheduler';
+import { fenceWorktreeSummaryScope } from '../canopy-runtime/daemon-summary-route';
 import { workerTerminal } from '../terminal/worker-terminal';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { drainWorktreeShellScripts } from './script-runner';
@@ -19,6 +20,7 @@ import { logMainProcessWarn } from './main-process-logging';
 
 type LiveStateOwner =
   | 'writer-check'
+  | 'summaries'
   | 'pipelines'
   | 'shell-scripts'
   | 'run-checks'
@@ -80,9 +82,10 @@ export async function cleanupLiveWorktreeState(
     failures.push(attributed('writer-check', error));
   }
   stopTracking(projectId, worktreeId);
-  cancelScheduledGeneration(projectId, worktreeId);
+  const releaseSummaryFence = fenceWorktreeSummaryScope(projectId, worktreeId);
 
   const steps: Array<[LiveStateOwner, () => Promise<void>]> = [
+    ['summaries', () => cancelScheduledGeneration(projectId, worktreeId)],
     [
       'pipelines',
       () =>
@@ -117,12 +120,16 @@ export async function cleanupLiveWorktreeState(
       () => workerTerminal.releaseWorktree({ projectId, worktreeId }),
     ],
   ];
-  for (const [owner, step] of steps) {
-    try {
-      await step();
-    } catch (error) {
-      failures.push(attributed(owner, error));
+  try {
+    for (const [owner, step] of steps) {
+      try {
+        await step();
+      } catch (error) {
+        failures.push(attributed(owner, error));
+      }
     }
+  } finally {
+    releaseSummaryFence();
   }
   if (failures.length > 0) {
     reportLiveStateFailures(projectId, worktreeId, failures);
@@ -166,10 +173,34 @@ export async function purgeLiveWorktreeObservabilityData(
   worktreeId: string,
 ): Promise<void> {
   // Drain pending telemetry for this worktree before its audit/transcript
-  // sidecars are purged (CAN-402), then drop it from the queue and sync-map.
-  await getTelemetrySyncService()
-    .drainWorktreeForDeletion(projectId, worktreeId)
-    .catch(() => undefined);
+  // sidecars are purged (CAN-402, CAN-9905), then drop it from the queue and
+  // sync-map. Retry once on transient failure; if still unreachable, log and
+  // rely on core-daemon's missing-owner fail-closed guard.
+  const telemetry = getTelemetrySyncService();
+  try {
+    await telemetry.drainWorktreeForDeletion(projectId, worktreeId);
+  } catch (firstError) {
+    try {
+      await telemetry.drainWorktreeForDeletion(projectId, worktreeId);
+    } catch (retryError) {
+      telemetry.recordPendingDeletionDrain(projectId, worktreeId);
+      logMainProcessWarn(
+        '[worktree-live-cleanup] telemetry deletion drain failed before purge; queued reconnect replay',
+        {
+          projectId,
+          worktreeId,
+          firstError:
+            firstError instanceof Error
+              ? firstError.message
+              : String(firstError),
+          retryError:
+            retryError instanceof Error
+              ? retryError.message
+              : String(retryError),
+        },
+      );
+    }
+  }
   await getObservabilityService().purgeWorktreeData(projectId, worktreeId);
 }
 

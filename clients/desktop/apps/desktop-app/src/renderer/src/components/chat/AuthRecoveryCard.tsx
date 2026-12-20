@@ -263,8 +263,8 @@ export function resolveAuthRecoveryAction(
         provider: 'github',
       };
     case 'linear_login':
-      // Linear has NO first-party terminal login to reuse: `resolveLinearToken`
-      // reads a stored token and there is no `gh`-equivalent CLI to drive, so
+      // Linear has NO first-party terminal login to reuse: the key is one the
+      // user saves in Settings and there is no `gh`-equivalent CLI to drive, so
       // the focused configuration surface is the honest route. Nothing emits
       // this kind today either — see the Linear note in
       // `main/lib/auth-preflight.ts`.

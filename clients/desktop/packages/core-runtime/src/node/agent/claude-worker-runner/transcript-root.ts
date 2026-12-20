@@ -138,6 +138,8 @@ function normRoot(p: Plat, raw: string): string | null {
   if (r && !r.split('\\').every(okWin)) return null;
   return `\\\\${u[1]}\\${u[2]}${r ? `\\${r}` : ''}`;
 }
+/** The root-path normalization pinTranscriptRoot applies (null = refused). */
+export const normalizeTranscriptRootPath = normRoot;
 export const sameRootStat = (p: Pin, st: Stat): boolean =>
   st.isDirectory() && !st.isSymbolicLink() && sameId(p, st)
     ? p.platform === 'win32' || (okPin(p) && okPosixId(p.platform, st))

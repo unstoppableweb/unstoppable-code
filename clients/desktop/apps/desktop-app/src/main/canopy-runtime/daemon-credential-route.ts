@@ -16,7 +16,6 @@ import { readGitHubPatSeed } from '../lib/github-pat-seed';
 import { readLinearTokenSeed } from '../lib/linear-token-seed';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readWorkflowVaultKeySeed } from '../lib/workflow-vault-key-seed';
-import { WORKFLOW_VAULT_KEY_SEED_SENDER } from '../lib/workflow-vault-key-seed-sender';
 import {
   readUserEnvironmentSeed,
   type UserEnvironmentSeedRead,
@@ -35,7 +34,7 @@ import {
   WINDOWS_DEVICE_KEY_SEED,
   type DeviceKeySeedRead,
 } from '../remote-control/remote-access-store';
-import { WINDOWS_DEVICE_KEY_SEED_SENDER } from '../remote-control/windows-device-key-seed-sender';
+import { asksSpawnServerProof } from './spawn-seed-server-proof';
 
 /** A stored credential and the generation of the exact ciphertext it was decrypted from. */
 interface DaemonCredentialSeed {
@@ -107,12 +106,11 @@ function readDeviceKeySeed(): Promise<DeviceKeySeedRead> {
 /**
  * CAN-10549: sealed like the device key, so it joins only where main asks
  * a spawned daemon for its server proof: on Windows with the device key's
- * sender, elsewhere once this leg's own switch is on.
+ * sender, on macOS and Linux with the workflow data keys' own (CAN-10604).
  */
-const WORKFLOW_VAULT_KEY_SEED_ENABLED =
-  hostOperatingSystem() === 'win32'
-    ? WINDOWS_DEVICE_KEY_SEED_SENDER
-    : WORKFLOW_VAULT_KEY_SEED_SENDER;
+const WORKFLOW_VAULT_KEY_SEED_ENABLED = asksSpawnServerProof(
+  hostOperatingSystem(),
+);
 
 /**
  * CAN-10295: main's readers for families `core.vault.family.seed` serves,

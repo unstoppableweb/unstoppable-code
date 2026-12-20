@@ -33,6 +33,7 @@ import { basename, dirname, join } from 'node:path';
 import { CatalogHostRefusedError } from '@canopy/core-runtime/node/catalog';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
+import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
 import { buildSharedCollectionPayload } from '@canopy/desktop-shared/collections/shared-collection-payload';
 import type { CollectionConfig } from '@canopy/desktop-shared/types/collections';
 import type {
@@ -183,6 +184,27 @@ jest.mock('../skill-service', () => ({
   assertNoUninstallRecord: (): Promise<void> =>
     mockPackageSkillService?.assertNoUninstallRecord() ?? Promise.resolve(),
 }));
+// CAN-9911: `<data>/skills` writes route through core-daemon; without a live
+// daemon socket here, back the route with core-runtime's store in process.
+// In Jest 30, `jest.isolateModules` reuses an already-instantiated outer
+// mock from `mockRegistry`, so delegate through a mutable slot that each
+// isolated world in `Skill uninstall and save recovery` swaps to its own
+// isolated core-runtime modules.
+let activeIsolatedSkillWriteRoute: ReturnType<
+  typeof InProcessSkillWriteRoute.inProcessSkillWriteRouteModule
+> | null = null;
+jest.mock('../../lib/daemon-skill-write-route', () => {
+  const { inProcessSkillWriteRouteModule } = jest.requireActual<
+    typeof InProcessSkillWriteRoute
+  >('./in-process-skill-write-route');
+  const base = inProcessSkillWriteRouteModule(jest.requireActual);
+  return new Proxy(base, {
+    get(target, prop, receiver): unknown {
+      const current = activeIsolatedSkillWriteRoute ?? target;
+      return Reflect.get(current, prop, receiver);
+    },
+  });
+});
 // The resource context policy records its denials here, and no row reads
 // them. The real service drags in the preferences store, whose daemon
 // session import resolves after `jest.isolateModules` returns, so it lands
@@ -1848,7 +1870,10 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     `---\nname: ${name}\ndescription: Helps.\n---\nOne.\n`;
   const savedDataDir = process.env.CANOPY_DATA_DIR;
   const roots: string[] = [];
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    activeIsolatedSkillWriteRoute = null;
+    jest.restoreAllMocks();
+  });
   afterAll(() => {
     process.env.CANOPY_DATA_DIR = savedDataDir;
     for (const root of roots) rmSync(root, { recursive: true, force: true });
@@ -1873,6 +1898,12 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     process.env.CANOPY_DATA_DIR = root;
     let started: Started | undefined;
     jest.isolateModules(() => {
+      const isolatedRoute = jest
+        .requireActual<
+          typeof InProcessSkillWriteRoute
+        >('./in-process-skill-write-route')
+        .inProcessSkillWriteRouteModule(jest.requireActual);
+      activeIsolatedSkillWriteRoute = isolatedRoute;
       started = {
         skills: jest.requireActual<Started['skills']>('../skill-service'),
         // The service calls the core lock module directly (CAN-10017 B'
@@ -2912,6 +2943,9 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       const dir = installed(world, INSTALLED, 'helper', null);
       const sourceDir = sourceDirOf(world, INSTALLED);
+      // The share's link stamp (the host clock, CAN-9911), read before the
+      // uninstall began.
+      const linkSince = Date.now();
       // EIO once on the source folder's flush after the folder moved.
       let moved = false;
       let failures = 0;
@@ -2937,11 +2971,14 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       // share captured its generation before the uninstall began.
       mkdirSync(dir);
       writeFileSync(join(dir, 'SKILL.md'), ONE('helper'));
-      await world.started.skills.writeSkillRemoteMetadata(
-        `${INSTALLED}/helper`,
-        LINK,
-        0,
-      );
+      // The write is refused, typed, rather than reported as saved.
+      await expect(
+        world.started.skills.writeSkillRemoteMetadata(
+          `${INSTALLED}/helper`,
+          LINK,
+          linkSince,
+        ),
+      ).rejects.toMatchObject({ name: 'SkillLinkNotSavedError' });
       expect(linkOf(world, `${INSTALLED}/helper`)).toBeUndefined();
     });
 

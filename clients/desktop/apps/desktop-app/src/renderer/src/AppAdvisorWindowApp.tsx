@@ -1,4 +1,6 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
+import { BotEmptyStateProvider } from '@/components/bots/DesktopBotEmptyState';
+import type { BotEmptyStateTab } from '@canopy/ui-app/bots';
 import { initializeDelegationActivityStore } from '@/stores/delegationActivityStore';
 import { initializeLiveBackgroundTaskStore } from '@/stores/liveBackgroundTaskStore';
 import { Surface } from '@canopy/ui-shared/components';
@@ -130,7 +132,14 @@ import {
   getInAppNotificationContainerClasses,
 } from '@canopy/ui-shared';
 import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
-import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type JSX,
+} from 'react';
 
 // The Orchestrator page lands on the Orchestrator's Primary chat only while
 // main lists one and it is in its scope (BOTS-20 slice 2). Both reads stay in
@@ -182,7 +191,13 @@ export function AppAdvisorWindowApp(): JSX.Element {
   const [settings, setSettings] = useState<{
     readonly botId?: BotId;
     readonly focus?: BotSettingsFocusRequest;
+    /** The tab a Bot chat's empty state opens (CAN-10615). */
+    readonly initialTab?: BotEmptyStateTab;
   } | null>(null);
+  const openSettingsAt = useCallback(
+    (initialTab: BotEmptyStateTab): void => setSettings({ initialTab }),
+    [],
+  );
   // Each settings focus ask is new, so the control is focused again.
   const focusRequests = useRef(0);
 
@@ -745,10 +760,13 @@ export function AppAdvisorWindowApp(): JSX.Element {
                 for and show (BOTS-09). */}
               <BotsSnapshotProvider>
                 <BotWriteAdmissionSync />
-                <AppAdvisorWorkspaceSurface
-                  settingsModalOpen={settings !== null}
-                  onOpenSettings={(): void => setSettings({})}
-                />
+                {/* Empty Bot chats show the Bot's setup (CAN-10615). */}
+                <BotEmptyStateProvider onOpenSettings={openSettingsAt}>
+                  <AppAdvisorWorkspaceSurface
+                    settingsModalOpen={settings !== null}
+                    onOpenSettings={(): void => setSettings({})}
+                  />
+                </BotEmptyStateProvider>
                 {/* Inside the registry read: settings show how many
                   workflows run in the Bot (BOTS-15). */}
                 {settings !== null && (

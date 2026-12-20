@@ -7,6 +7,7 @@ import { constants, existsSync, realpathSync } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { resolveBundledBinDirectory } from '@canopy/core-platform/packaged-runtime';
 import { getGitExecutableDetectionMode } from '@canopy/protocol/git-executable';
 import { BRAND } from '@canopy/brand/current';
 import { getBrandEnv } from '../brand/env';
@@ -53,36 +54,6 @@ let userEnvironmentInjector: UserEnvironmentInjector | null = null;
  */
 type SecretsEnvInjector = () => Record<string, string>;
 let secretsEnvInjector: SecretsEnvInjector | null = null;
-
-type BundledTarget =
-  | 'darwin-arm64'
-  | 'darwin-x64'
-  | 'win32-x64'
-  | 'win32-arm64'
-  | 'linux-x64'
-  | 'linux-arm64';
-
-function getBundledTarget(): BundledTarget | null {
-  if (
-    hostOperatingSystem() === 'darwin' &&
-    (process.arch === 'arm64' || process.arch === 'x64')
-  ) {
-    return `darwin-${process.arch}`;
-  }
-  if (
-    hostOperatingSystem() === 'win32' &&
-    (process.arch === 'x64' || process.arch === 'arm64')
-  ) {
-    return `win32-${process.arch}`;
-  }
-  if (
-    hostOperatingSystem() === 'linux' &&
-    (process.arch === 'x64' || process.arch === 'arm64')
-  ) {
-    return `linux-${process.arch}`;
-  }
-  return null;
-}
 
 function withExeOnWindows(name: string): string {
   return hostOperatingSystem() === 'win32' ? `${name}.exe` : name;
@@ -1051,37 +1022,23 @@ export function getBundledBinDir(): string {
     return pipelineOverride;
   }
 
-  const target = getBundledTarget();
-  if (!target) {
+  const operatingSystem = hostOperatingSystem();
+  if (!operatingSystem) {
     return '';
   }
 
-  if (isDevRuntime()) {
-    return path.resolve(process.cwd(), '.cache', 'bin', target);
-  }
-
-  if (typeof process.resourcesPath === 'string') {
-    return path.join(process.resourcesPath, 'bin');
-  }
-
-  const execDir = path.dirname(getResolvedExecPath());
-  // A Linux standalone CLI keeps its tools beside the executable, and its
-  // parent is often a home directory whose `bin/` holds unrelated host tools.
-  // Only the in-app CLI under `resources/cli` uses `resources/bin`.
-  if (
-    target.startsWith('linux-') &&
-    (path.basename(execDir) !== 'cli' ||
-      path.basename(path.dirname(execDir)) !== 'resources')
-  ) {
-    return execDir;
-  }
-
-  const siblingBinDir = path.resolve(execDir, '..', 'bin');
-  if (existsSync(siblingBinDir)) {
-    return siblingBinDir;
-  }
-
-  return execDir;
+  return resolveBundledBinDirectory({
+    platform: operatingSystem,
+    arch: process.arch,
+    isDev: isDevRuntime(),
+    resourcesPath:
+      typeof process.resourcesPath === 'string'
+        ? process.resourcesPath
+        : undefined,
+    execPath: getResolvedExecPath(),
+    cwd: process.cwd(),
+    siblingBinDirExists: (candidate) => existsSync(candidate),
+  });
 }
 
 export function getBundledCanopyCliPath(): string {

@@ -11,6 +11,10 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
+  CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS,
+  CORE_WATCHER_CONTROL_INSTRUCTION_DEFINITIONS,
   CORE_WATCHER_STORE_INSTRUCTION_DEFINITIONS,
   CORE_WATCHER_STORE_QUERY_DEFINITIONS,
   CORE_WATCHER_STORE_STREAM_DEFINITIONS,
@@ -18,6 +22,12 @@ import {
   WATCHER_STORE_MAX_FILE_BYTES,
   WatcherStoreReadResultSchema,
   type CanopyJsonValue,
+  type WatcherCreateParams,
+  type WatcherDeleteParams,
+  type WatcherDeliveryAcknowledgeParams,
+  type WatcherFiringHoldParams,
+  type WatcherListParams,
+  type WatcherReport,
   type WatcherStoreAdmissionRequest,
   type WatcherStoreAdmissionRespondParams,
   type WatcherStoreBotFence,
@@ -34,6 +44,8 @@ import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import { CanopyOperationError } from '../../runtime/errors';
 import { STORAGE_OWNERSHIP } from '../../storage/storage-ownership.generated';
 import { assertAdmittedWriter } from '../../storage/writer-authority';
+import { IdentifierValidationError, validateId } from '../identifiers';
+import { KeyedOutcomes } from '../operations/keyed-outcomes';
 import {
   currentRenameRetryExhaustedSeq,
   waitForWindowsRenameRetry,
@@ -57,6 +69,38 @@ const WATCHER_STORE_MAX_QUEUED_COMMITS = 64;
 const WATCHER_STORE_MAX_QUEUED_BYTES = 4 * WATCHER_STORE_MAX_FILE_BYTES;
 export const WATCHER_SCHEDULER_TICK_MS = 30_000;
 export const WATCHER_SCHEDULER_TICK_TIMEOUT_MS = 120_000;
+export const MAX_HELD_CHAT_TARGETS = 512;
+
+export interface WatcherControlHost {
+  listWatchers(
+    params: WatcherListParams,
+    signal: AbortSignal,
+  ): Promise<WatcherReport>;
+  createWatchers(
+    params: WatcherCreateParams,
+    signal: AbortSignal,
+    markDispatched?: () => void,
+  ): Promise<WatcherReport>;
+  deleteWatchers(
+    params: WatcherDeleteParams,
+    signal: AbortSignal,
+    markDispatched?: () => void,
+  ): Promise<WatcherReport>;
+  setFiringHold(
+    params: WatcherFiringHoldParams,
+    signal: AbortSignal,
+  ): Promise<void>;
+  releaseFiringHold(
+    params: WatcherFiringHoldParams,
+    signal: AbortSignal,
+  ): Promise<void>;
+  acknowledgeDelivery(
+    params: WatcherDeliveryAcknowledgeParams,
+    signal: AbortSignal,
+  ): Promise<{ readonly acknowledged: boolean }>;
+  /** Optional hook called when the desktop owner disconnects so transient hold/delivery caches reset. */
+  onOwnerDetach?: (fn: () => void) => () => void;
+}
 
 interface CanonicalStoreEnvelope {
   [key: string]: unknown;
@@ -149,6 +193,11 @@ export interface WatcherStoreOptions {
     readonly host: WatcherSchedulerHost;
     readonly options?: WatcherSchedulerOptions;
   };
+  /**
+   * Owner-channel host for `core.initiatedWork.watcher.{list,create,delete}`,
+   * `firingHold.{set,release}`, and `delivery.acknowledge` (CAN-9910).
+   */
+  readonly controlHost?: WatcherControlHost;
   readonly now?: () => Date;
   readonly rename?: (from: string, to: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -1291,12 +1340,130 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
   });
   const s = options.scheduler;
   const scheduler = s && new WatcherScheduler(store, s.host, s.options);
-  const svc = scheduler && {
-    name: 'core.initiatedWork.watcherScheduler',
-    plane: 'core' as const,
-    start: (): void => scheduler.start(),
-    stop: { 3: (): void => scheduler.stop() },
+  const controlHost = options.controlHost;
+  const confirmedHeldSeqByKey = new Map<string, number>();
+  const pendingHoldSetCounts = new Map<string, number>();
+  const lastReleaseSeqByKey = new Map<string, number>();
+  let holdSeq = 0;
+  let ownerEpoch = 0;
+  let detachOwnerListener: (() => void) | undefined;
+
+  const resetTransientControlState = (): void => {
+    ownerEpoch += 1;
+    confirmedHeldSeqByKey.clear();
+    pendingHoldSetCounts.clear();
+    lastReleaseSeqByKey.clear();
   };
+  if (controlHost?.onOwnerDetach) {
+    detachOwnerListener = controlHost.onOwnerDetach(resetTransientControlState);
+  }
+
+  const reusedKeyError = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'conflict',
+      message: 'This idempotency key was used with other parameters.',
+      retry: { kind: 'never' },
+    });
+  const shouldForgetTransientError = (error: unknown): boolean =>
+    error instanceof CanopyOperationError &&
+    error.payload.code !== CANOPY_OUTCOME_UNKNOWN_CODE &&
+    (error.payload.kind === 'unavailable' ||
+      error.payload.kind === 'cancelled' ||
+      error.payload.kind === 'resource_exhausted' ||
+      (error.payload.kind === 'failed_precondition' &&
+        error.payload.code === 'core.initiatedWork.watcher.unavailable'));
+  const watcherCreates = new KeyedOutcomes<WatcherReport>({
+    reusedError: reusedKeyError,
+    forget: shouldForgetTransientError,
+  });
+  const watcherDeletes = new KeyedOutcomes<WatcherReport>({
+    reusedError: reusedKeyError,
+    forget: shouldForgetTransientError,
+  });
+
+  const requireControlHost = (): WatcherControlHost => {
+    if (!controlHost) {
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+        message: 'The desktop watcher owner is not connected.',
+        retry: { kind: 'never' },
+      });
+    }
+    return controlHost;
+  };
+
+  const validateSafeId = (value: string, label: string): void => {
+    try {
+      validateId(value, label);
+    } catch (error) {
+      throw new CanopyOperationError(
+        {
+          kind: 'invalid_argument',
+          message:
+            error instanceof IdentifierValidationError
+              ? error.message
+              : `Invalid ${label}.`,
+          retry: { kind: 'never' },
+        },
+        error,
+      );
+    }
+  };
+
+  const firingHoldKey = (params: WatcherFiringHoldParams): string =>
+    JSON.stringify([
+      params.scope,
+      params.projectId,
+      params.worktreeId,
+      params.chatId,
+    ]);
+
+  const countReservedHoldTargets = (): number => {
+    let pendingOnly = 0;
+    for (const key of pendingHoldSetCounts.keys()) {
+      if (!confirmedHeldSeqByKey.has(key)) pendingOnly += 1;
+    }
+    return confirmedHeldSeqByKey.size + pendingOnly;
+  };
+
+  const resolveKeyedContext = <
+    T extends { readonly metadata: { readonly idempotencyKey?: string } },
+  >(
+    ctx: T,
+    paramKey: string,
+  ): T => {
+    const headerKey = ctx.metadata.idempotencyKey;
+    if (headerKey !== undefined && headerKey !== paramKey) {
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Mismatched idempotency key between metadata and parameters.',
+        retry: { kind: 'never' },
+      });
+    }
+    if (headerKey !== undefined) return ctx;
+    return {
+      ...ctx,
+      metadata: { ...ctx.metadata, idempotencyKey: paramKey },
+    };
+  };
+
+  const svc =
+    scheduler || detachOwnerListener
+      ? {
+          name: 'core.initiatedWork.watcherScheduler',
+          plane: 'core' as const,
+          start: (): void => scheduler?.start(),
+          stop: {
+            3: (): void => {
+              scheduler?.stop();
+              detachOwnerListener?.();
+              detachOwnerListener = undefined;
+              resetTransientControlState();
+            },
+          },
+        }
+      : undefined;
 
   const requireDesktopPeer = (caller: {
     readonly dispatchTagPrincipal?: string;
@@ -1316,8 +1483,15 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
     plane: 'core',
     ...(svc && { services: [svc] }),
     definitions: {
-      queries: CORE_WATCHER_STORE_QUERY_DEFINITIONS,
-      instructions: CORE_WATCHER_STORE_INSTRUCTION_DEFINITIONS,
+      queries: {
+        ...CORE_WATCHER_STORE_QUERY_DEFINITIONS,
+        ...CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS,
+      },
+      instructions: {
+        ...CORE_WATCHER_STORE_INSTRUCTION_DEFINITIONS,
+        ...CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
+        ...CORE_WATCHER_CONTROL_INSTRUCTION_DEFINITIONS,
+      },
       streams: CORE_WATCHER_STORE_STREAM_DEFINITIONS,
     },
     handlers: {
@@ -1325,6 +1499,10 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
         'core.initiatedWork.watcher.store.read': (params, ctx) => {
           requireDesktopPeer(ctx.caller);
           return store.read(params.scope ?? 'both', ctx.signal);
+        },
+        'core.initiatedWork.watcher.list': (params, ctx) => {
+          requireDesktopPeer(ctx.caller);
+          return requireControlHost().listWatchers(params, ctx.signal);
         },
       },
       instructions: {
@@ -1352,6 +1530,151 @@ export function createWatcherStoreModule(options: WatcherStoreOptions): {
             });
           }
           return {};
+        },
+        'core.initiatedWork.watcher.create': (params, ctx) => {
+          requireDesktopPeer(ctx.caller);
+          if (
+            (params.request.kind === 'command' ||
+              params.request.kind === 'wakeup') &&
+            !params.createdBy
+          ) {
+            throw new CanopyOperationError({
+              kind: 'invalid_argument',
+              message: 'A local watcher names the call that made it.',
+              retry: { kind: 'never' },
+            });
+          }
+          const keyedCtx = resolveKeyedContext(
+            ctx,
+            params._meta.idempotencyKey,
+          );
+          const host = requireControlHost();
+          const createBody = Object.fromEntries(
+            Object.entries(params).filter(([key]) => key !== '_meta'),
+          );
+          return watcherCreates.run(keyedCtx, createBody, () =>
+            host.createWatchers(params, ctx.signal, ctx.markDispatched),
+          );
+        },
+        'core.initiatedWork.watcher.delete': (params, ctx) => {
+          requireDesktopPeer(ctx.caller);
+          const keyedCtx = resolveKeyedContext(
+            ctx,
+            params._meta.idempotencyKey,
+          );
+          const host = requireControlHost();
+          const deleteBody = Object.fromEntries(
+            Object.entries(params).filter(([key]) => key !== '_meta'),
+          );
+          return watcherDeletes.run(keyedCtx, deleteBody, () =>
+            host.deleteWatchers(params, ctx.signal, ctx.markDispatched),
+          );
+        },
+        'core.initiatedWork.watcher.firingHold.set': async (params, ctx) => {
+          requireDesktopPeer(ctx.caller);
+          validateSafeId(params.projectId, 'projectId');
+          validateSafeId(params.worktreeId, 'worktreeId');
+          validateSafeId(params.chatId, 'chatId');
+          const key = firingHoldKey(params);
+          const myEpoch = ownerEpoch;
+          const mySeq = ++holdSeq;
+          const alreadyReserved =
+            confirmedHeldSeqByKey.has(key) || pendingHoldSetCounts.has(key);
+          if (
+            !alreadyReserved &&
+            countReservedHoldTargets() >= MAX_HELD_CHAT_TARGETS
+          ) {
+            throw new CanopyOperationError({
+              kind: 'resource_exhausted',
+              message: 'Too many chat watcher firing holds are active.',
+              retry: { kind: 'never' },
+            });
+          }
+          pendingHoldSetCounts.set(
+            key,
+            (pendingHoldSetCounts.get(key) ?? 0) + 1,
+          );
+          let succeeded = false;
+          try {
+            await requireControlHost().setFiringHold(params, ctx.signal);
+            succeeded = true;
+          } finally {
+            if (ownerEpoch === myEpoch) {
+              const releasedAfterStart =
+                (lastReleaseSeqByKey.get(key) ?? 0) > mySeq;
+              if (succeeded && !releasedAfterStart) {
+                confirmedHeldSeqByKey.set(
+                  key,
+                  Math.max(confirmedHeldSeqByKey.get(key) ?? 0, mySeq),
+                );
+              }
+              const remaining = (pendingHoldSetCounts.get(key) ?? 1) - 1;
+              if (remaining <= 0) {
+                pendingHoldSetCounts.delete(key);
+                lastReleaseSeqByKey.delete(key);
+              } else {
+                pendingHoldSetCounts.set(key, remaining);
+              }
+            }
+          }
+          return { ok: true as const };
+        },
+        'core.initiatedWork.watcher.firingHold.release': async (
+          params,
+          ctx,
+        ) => {
+          requireDesktopPeer(ctx.caller);
+          validateSafeId(params.projectId, 'projectId');
+          validateSafeId(params.worktreeId, 'worktreeId');
+          validateSafeId(params.chatId, 'chatId');
+          const key = firingHoldKey(params);
+          const myEpoch = ownerEpoch;
+          const mySeq = ++holdSeq;
+          const releaseDaemonHoldCache = (): void => {
+            if (ownerEpoch !== myEpoch) return;
+            const confirmedSeq = confirmedHeldSeqByKey.get(key);
+            if (confirmedSeq !== undefined && confirmedSeq < mySeq) {
+              confirmedHeldSeqByKey.delete(key);
+            }
+            if (pendingHoldSetCounts.has(key)) {
+              lastReleaseSeqByKey.set(
+                key,
+                Math.max(lastReleaseSeqByKey.get(key) ?? 0, mySeq),
+              );
+            } else {
+              lastReleaseSeqByKey.delete(key);
+            }
+          };
+          try {
+            await requireControlHost().releaseFiringHold(params, ctx.signal);
+          } catch (error) {
+            const isTransient =
+              error instanceof CanopyOperationError &&
+              (error.payload.kind === 'unavailable' ||
+                error.payload.kind === 'deadline_exceeded' ||
+                error.payload.kind === 'cancelled' ||
+                error.payload.kind === 'resource_exhausted' ||
+                (error.payload.kind === 'failed_precondition' &&
+                  error.payload.code ===
+                    'core.initiatedWork.watcher.unavailable'));
+            if (!isTransient) {
+              releaseDaemonHoldCache();
+            }
+            throw error;
+          }
+          releaseDaemonHoldCache();
+          return { ok: true as const };
+        },
+        'core.initiatedWork.watcher.delivery.acknowledge': async (
+          params,
+          ctx,
+        ) => {
+          requireDesktopPeer(ctx.caller);
+          validateSafeId(params.watcherId, 'watcherId');
+          validateSafeId(params.deliveryId, 'deliveryId');
+          const { acknowledged } =
+            await requireControlHost().acknowledgeDelivery(params, ctx.signal);
+          return { ok: true as const, acknowledged };
         },
       },
       streams: {

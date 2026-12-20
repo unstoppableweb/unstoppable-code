@@ -84,6 +84,7 @@ import {
   analyzeSubjectCapabilityPackage,
   evaluatePipelinePackageRequirements,
   probePipelinePackageRequirement,
+  type PipelinePackageRequirementProbe,
 } from '../pipelines/pipeline-package-service';
 import { serializeSharedCollectionForHash } from '@canopy/protocol/collections';
 import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
@@ -92,12 +93,8 @@ import { assertStoredSkillContext } from '../skills/skill-install-context';
 import { getSkillDir, getSourceDir } from '../skills/paths';
 import { lstat, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import {
-  getMcpServerStatusByCatalogId,
-  getMcpServerStatusByName,
-} from '../mcp/connection-status';
+import { mcpServerStatusLookups } from '../mcp/connection-status';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
-import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-servers';
 
 const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
 
@@ -143,15 +140,18 @@ async function listedAsSkill(name: string): Promise<boolean> {
   }
 }
 
+/**
+ * A package's MCP requirements against this device's servers, over one index
+ * read. A refused read throws, before the caller writes anything; an
+ * unusable index or a missing server leaves the requirement unmet.
+ */
 export async function resolveCollectionMcpRequirements(
   requirements: readonly PipelinePackageEnvironmentRequirement[],
-  probes: {
-    byCatalogId: (value: string) => Promise<McpServerStatusEntry | null>;
-    byName: (value: string) => Promise<McpServerStatusEntry | null>;
-  } = {
-    byCatalogId: getMcpServerStatusByCatalogId,
-    byName: getMcpServerStatusByName,
-  },
+  options: {
+    readonly signal?: AbortSignal;
+    /** Exact server or catalog identity only, never the name heuristic. */
+    readonly catalogIdOnly?: boolean;
+  } = {},
 ): Promise<{
   mcpServerRefs: Array<{ serverId: string; configId: string }>;
   unmetRequirements: PipelinePackageEnvironmentRequirement[];
@@ -161,11 +161,14 @@ export async function resolveCollectionMcpRequirements(
     { serverId: string; configId: string }
   >();
   const unmetRequirements: PipelinePackageEnvironmentRequirement[] = [];
+  const lookups = mcpServerStatusLookups(options.signal);
   for (const requirement of requirements) {
     if (requirement.kind !== 'mcp') continue;
     const status =
-      (await probes.byCatalogId(requirement.displayName)) ??
-      (await probes.byName(requirement.displayName));
+      (await lookups.byCatalogId(requirement.displayName)) ??
+      (options.catalogIdOnly
+        ? null
+        : await lookups.byName(requirement.displayName));
     const config = status?.configs[0];
     if (!status || !config) {
       unmetRequirements.push(requirement);
@@ -186,7 +189,8 @@ export async function inspectSharedCollectionImport(
   collectionId: string,
   dependencies: {
     getCollection: typeof getSharedCollection;
-    probeRequirement: typeof probePipelinePackageRequirement;
+    probeRequirement: PipelinePackageRequirementProbe;
+    mcpReadSignal?: AbortSignal;
   } = {
     getCollection: getSharedCollection,
     probeRequirement: probePipelinePackageRequirement,
@@ -197,6 +201,7 @@ export async function inspectSharedCollectionImport(
     ? await evaluatePipelinePackageRequirements(
         collection.package.environmentRequirements,
         dependencies.probeRequirement,
+        { mcpReadSignal: dependencies.mcpReadSignal },
       )
     : null;
   return { collection, requirements: readiness?.requirements ?? [] };
@@ -660,6 +665,8 @@ export interface CollectionInstallGuard {
   checkpoint(): void;
   /** Aborts the install's hosted reads, also before they are sent. */
   signal?: AbortSignal;
+  /** The caller's deadline (epoch ms): sent with the package materialize. */
+  deadlineAt?: number;
   /** Throws when the share moved since the caller read it; before materialization. */
   shareCurrent(): Promise<void>;
   /** Which of the package's non-MCP requirements this host doesn't meet. */
@@ -734,6 +741,7 @@ export async function installCollectionPackageForCaller(
   const { mcpServerRefs, unmetRequirements } =
     await resolveCollectionMcpRequirements(
       download.manifest.environmentRequirements,
+      guard?.signal ? { signal: guard.signal } : {},
     );
   if (guard)
     unmetRequirements.push(
@@ -819,10 +827,15 @@ export async function installCollectionPackageForCaller(
         : runSkillMutation,
       ...(guard
         ? {
+            ...(guard.signal && { signal: guard.signal }),
+            ...(guard.deadlineAt !== undefined && {
+              deadlineAtMs: guard.deadlineAt,
+            }),
             checkBeforeMaterialization: async (): Promise<void> => {
               guard.checkpoint();
-              // Before any folder is made, within PR-C's check budget: a
-              // cached package skips the hosted reads that see a share change.
+              // In the daemon's publish gate, after its write turn and hosted
+              // lookups and before any file is copied (CAN-9911), within
+              // PR-C's check budget.
               await guard.shareCurrent();
               guard.checkpoint();
             },

@@ -3,6 +3,7 @@ import {
   CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES,
   CORE_WORKSPACE_ITEM_KINDS,
   CORE_WORKSPACE_ITEM_RESOURCE,
+  CoworkFolderMissingSchema,
   type CanopyErrorKind,
   type CanopyInstructionHandler,
   type CanopyQueryHandler,
@@ -32,6 +33,7 @@ import {
   encodeStoredWorkspaceItemId,
   isAddressableWorkspaceItemScope,
   workspaceItemRefMatches,
+  type CoreWorkspaceItemExactBinding,
   type CoreWorkspaceItemRef,
   type CoreWorkspaceItemScope,
 } from './workspace-item-ids';
@@ -72,6 +74,16 @@ export interface CoreWorkspaceItemProvider {
    * none. Stable per store, so it can key locks.
    */
   storeKey(scope: CoreWorkspaceItemAdmittedScope): string | null;
+  /**
+   * Prepare a read listing, resolving canonical workspace ID before store
+   * access. `generation`, when set, names the workspace instance; list
+   * cursors bind to it.
+   */
+  prepareRead?: (scope: CoreWorkspaceItemAdmittedScope) => Promise<{
+    readonly workspaceId: string;
+    readonly generation?: string;
+    readonly read: () => Promise<readonly CoreWorkspaceItem[]>;
+  }>;
   /** Every item of the kind in the scope, in its listing order. */
   list(
     scope: CoreWorkspaceItemAdmittedScope,
@@ -147,6 +159,27 @@ export type CoreWorkspaceAttachmentHostFailure =
  * state and stays the writer; params never carry its paths.
  */
 export interface CoreWorkspaceAttachmentsHost {
+  /**
+   * When true, `worktreeId: null` scopes are passed through to `host.storeKey`
+   * even when synchronous `scopes.classify` returned `code` (used by the
+   * daemon host, which resolves Cowork vs code workspaces asynchronously from
+   * W5 records and `cowork-migration.json`).
+   */
+  readonly supportsWorkspaceLevelAttachments?: boolean;
+  /**
+   * Prepare a read-side listing, resolving workspace-level scopes and
+   * canonical workspace ID. An exact-workspace store also names its
+   * `generation`, which the read re-checks after enumeration.
+   */
+  prepareRead?: (
+    scope: CoreWorkspaceItemAdmittedScope,
+    exactOnly?: boolean,
+  ) => Promise<{
+    readonly workspaceId: string;
+    readonly exactWorkspace?: true;
+    readonly generation?: string;
+    readonly read: () => Promise<readonly CoreWorkspaceAttachmentEntry[]>;
+  }>;
   /** An opaque key for the scope's store (the core decides when one exists). */
   storeKey(scope: CoreWorkspaceItemAdmittedScope): string | null;
   /** The store's top-level files, newest first; a missing store is empty. */
@@ -157,9 +190,21 @@ export interface CoreWorkspaceAttachmentsHost {
   importSource(
     scope: CoreWorkspaceItemAdmittedScope,
     source: CoreWorkspaceAttachmentImportSource,
+    signal?: AbortSignal,
   ): Promise<CoreWorkspaceAttachmentEntry>;
   /** Delete one stored attachment by its exact file name. */
   delete?(scope: CoreWorkspaceItemAdmittedScope, name: string): Promise<void>;
+  /**
+   * Atomic lookup + revision check + delete under the host's own store lock.
+   * Returns `true` when deleted, `false` when genuinely absent (after verifying
+   * store/root integrity).
+   */
+  deleteByRef?(
+    ref: CoreWorkspaceItemRef,
+    scope: CoreWorkspaceItemAdmittedScope,
+    expectedRevision: number,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   classifyFailure(error: unknown): CoreWorkspaceAttachmentHostFailure | null;
   /**
    * Refuses an import the host's policy denies for the scope, before an
@@ -313,7 +358,7 @@ function kindUnavailable(kind: CoreWorkspaceItemKind): CanopyOperationError {
 }
 
 function attachmentItem(
-  scope: CoreWorkspaceItemScope,
+  scope: CoreWorkspaceItemScope & CoreWorkspaceItemExactBinding,
   entry: CoreWorkspaceAttachmentEntry,
 ): CoreWorkspaceItem {
   const itemId = encodeStoredWorkspaceItemId({
@@ -321,6 +366,8 @@ function attachmentItem(
     worktreeId: scope.worktreeId,
     kind: 'attachment',
     name: entry.name,
+    exactWorkspace: scope.exactWorkspace,
+    generation: scope.generation,
   });
   // Admission bounds the scope, and a listed file always has a name.
   if (itemId === null) throw new Error('Unaddressable attachment.');
@@ -353,33 +400,51 @@ export interface CoreWorkspaceAttachmentProvider extends CoreWorkspaceItemProvid
 export function createAttachmentItemProvider(
   host: CoreWorkspaceAttachmentsHost,
 ): CoreWorkspaceAttachmentProvider {
-  // A code workspace keeps attachments per worktree only.
+  // A code workspace keeps attachments per worktree only unless the host
+  // resolves workspace-level Cowork scopes asynchronously.
   const storeKey = (scope: CoreWorkspaceItemAdmittedScope): string | null =>
-    scope.worktreeId === null && scope.scopeClass !== 'workEntry'
+    scope.worktreeId === null &&
+    scope.scopeClass !== 'workEntry' &&
+    !host.supportsWorkspaceLevelAttachments
       ? null
       : host.storeKey(scope);
   const findEntry = async (
     ref: CoreWorkspaceItemRef,
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<CoreWorkspaceAttachmentEntry | null> => {
-    if (storeKey(scope) === null) return null;
+    // FU-L6-S21A-6: an exact ID binds one workspace instance, which only a
+    // host's prepared read can verify; the legacy store lookup may follow a
+    // migration alias, so it names no item here.
+    if (ref.exactWorkspace || storeKey(scope) === null) return null;
     const entries = await host.list(scope);
     return (
       entries.find((entry) => workspaceItemRefMatches(ref, entry.name)) ?? null
     );
   };
+  const hostPrepareRead = host.prepareRead;
   return {
     storeKey,
     findEntry,
     supportsDelete: (scope) =>
       Boolean(
+        host.deleteByRef !== undefined ||
         host.delete !== undefined ||
         (host.deleteEntry !== undefined && host.supportsDelete?.(scope)),
       ),
     async delete(ref, scope, expectedRevision, signal) {
-      if (!host.delete && (!host.deleteEntry || !host.supportsDelete?.(scope)))
+      if (
+        !host.deleteByRef &&
+        !host.delete &&
+        (!host.deleteEntry || !host.supportsDelete?.(scope))
+      )
         throw kindUnavailable('attachment');
       if (signal.aborted) throw canopyCancelledError();
+      if (host.deleteByRef) {
+        if (!(await host.deleteByRef(ref, scope, expectedRevision, signal))) {
+          throw workspaceItemNotFound();
+        }
+        return;
+      }
       const entry = await findEntry(ref, scope);
       if (!entry) throw workspaceItemNotFound();
       if (expectedRevision !== 0) throw workspaceItemRevisionConflict(0);
@@ -391,6 +456,20 @@ export function createAttachmentItemProvider(
         await host.delete?.(scope, entry.name);
       }
     },
+    ...(hostPrepareRead
+      ? {
+          async prepareRead(scope) {
+            const res = await hostPrepareRead(scope);
+            const s = { ...scope, ...res };
+            return {
+              workspaceId: res.workspaceId,
+              ...(res.exactWorkspace ? { generation: res.generation } : {}),
+              read: async () =>
+                (await res.read()).map((e) => attachmentItem(s, e)),
+            };
+          },
+        }
+      : {}),
     async list(scope) {
       if (storeKey(scope) === null) return [];
       return (await host.list(scope)).map((entry) =>
@@ -398,26 +477,45 @@ export function createAttachmentItemProvider(
       );
     },
     async get(ref, scope) {
+      if (hostPrepareRead) {
+        const res = await hostPrepareRead(scope, ref.exactWorkspace);
+        // FU-L6-S21A-5: an exact ID names only the instance it was listed from.
+        if (
+          ref.exactWorkspace &&
+          (!res.exactWorkspace || res.generation !== ref.generation)
+        )
+          return null;
+        const e = (await res.read()).find((x) =>
+          workspaceItemRefMatches(ref, x.name),
+        );
+        return e ? attachmentItem({ ...scope, ...res }, e) : null;
+      }
       const entry = await findEntry(ref, scope);
       return entry ? attachmentItem(scope, entry) : null;
     },
   };
 }
 
-function cursorDigest(
-  scope: CoreWorkspaceItemScope,
+export function workspaceItemListCursorDigest(
+  scope: CoreWorkspaceItemScope & { readonly generation?: string },
   kinds: readonly CoreWorkspaceItemKind[],
 ): string {
+  const bound: unknown[] = [scope.workspaceId, scope.worktreeId, kinds];
+  // A Cowork list binds its workspace instance too (FU-L6-S21A-5).
+  if (scope.generation !== undefined) bound.push(scope.generation);
   return createHash('sha256')
-    .update(JSON.stringify([scope.workspaceId, scope.worktreeId, kinds]))
+    .update(JSON.stringify(bound))
     .digest('hex')
     .slice(0, 16);
 }
 
-function readCursor(cursor: string | null, digest: string): number {
+export function readWorkspaceItemListCursor(
+  cursor: string | null,
+  digest?: string,
+): number {
   if (cursor === null) return 0;
   const match = /^c1\.([0-9a-f]{16})\.(0|[1-9][0-9]{0,8})$/.exec(cursor);
-  if (!match || match[1] !== digest)
+  if (!match || (digest !== undefined && match[1] !== digest))
     throw workspaceItemError(
       'invalid_argument',
       'core.workspace.item.invalidCursor',
@@ -613,6 +711,7 @@ export function createCoreWorkspaceItemHandlers(
     scope: CoreWorkspaceItemAdmittedScope,
     source: CoreWorkspaceItemImportSource,
     signal: AbortSignal,
+    hasCommitted: boolean,
   ): Promise<CoreWorkspaceItemImportOutcome | null> => {
     if (signal.aborted) return null;
     let hostSource: CoreWorkspaceAttachmentImportSource;
@@ -650,9 +749,49 @@ export function createCoreWorkspaceItemHandlers(
       hostSource = { kind: 'item', scope: sourceScope, name: entry.name };
     }
     try {
-      const entry = await host.importSource(scope, hostSource);
+      const entry = await host.importSource(scope, hostSource, signal);
       return { status: 'imported', item: attachmentItem(scope, entry) };
     } catch (error) {
+      if (error instanceof CanopyOperationError) {
+        if (error.payload.kind === 'cancelled') {
+          if (hasCommitted) return null;
+          throw error;
+        }
+        // Before any source has landed, rethrow typed operation errors (such as
+        // coworkFolderMissing or unsupportedScope) directly and free the key.
+        // Once an earlier source has committed, record a typed failed outcome
+        // so the remaining sources become `notAttempted` and the replay cache
+        // retains the committed prefix.
+        if (!hasCommitted) throw error;
+        // A folder lost mid-batch keeps the `writeFailed` source code that
+        // version 1 readers accept and carries its recovery details.
+        const parsed =
+          error.payload.code === 'core.workspace.item.coworkFolderMissing'
+            ? CoworkFolderMissingSchema.safeParse(error.payload.details)
+            : null;
+        if (parsed?.success)
+          return {
+            status: 'failed',
+            error: {
+              kind: error.payload.kind,
+              code: 'core.workspace.item.writeFailed',
+              message:
+                error.payload.message.slice(0, 2_048) ||
+                SOURCE_FAILURES['core.workspace.item.writeFailed'].message,
+              details: parsed.data,
+            },
+          };
+        return {
+          status: 'failed',
+          error: {
+            kind: error.payload.kind,
+            code: 'core.workspace.item.writeFailed',
+            message:
+              error.payload.message.slice(0, 2_048) ||
+              SOURCE_FAILURES['core.workspace.item.writeFailed'].message,
+          },
+        };
+      }
       return failed(sourceFailureCode(error, host));
     }
   };
@@ -675,14 +814,16 @@ export function createCoreWorkspaceItemHandlers(
       );
     const outcomes: CoreWorkspaceItemImportOutcome[] = [];
     let stopped = false;
+    let hasCommitted = false;
     for (const source of params.sources) {
       // The copy in flight completes; the key replays what landed.
       const outcome: CoreWorkspaceItemImportOutcome | null = stopped
         ? null
-        : await importOne(scope, source, signal);
+        : await importOne(scope, source, signal, hasCommitted);
       if (outcome === null && outcomes.length === 0)
         throw canopyCancelledError();
       outcomes.push(outcome ?? { status: 'notAttempted' });
+      if (outcome?.status === 'imported') hasCommitted = true;
       stopped ||= outcome === null || outcome.status === 'failed';
     }
     return { outcomes };
@@ -794,9 +935,9 @@ export function createCoreWorkspaceItemHandlers(
         if (!kindProvider) throw kindUnavailable(ref.kind);
         const scope = admitWorkspaceItemScope(scopes, ref, ref.kind, 'read');
         const item =
-          kindProvider.storeKey(scope) === null
-            ? null
-            : await kindProvider.get(ref, scope);
+          kindProvider.prepareRead || kindProvider.storeKey(scope) !== null
+            ? await kindProvider.get(ref, scope)
+            : null;
         if (!item)
           throw workspaceItemError(
             'not_found',
@@ -816,8 +957,13 @@ export function createCoreWorkspaceItemHandlers(
         const ordered = CORE_WORKSPACE_ITEM_KINDS.filter((kind) =>
           kinds.includes(kind),
         );
-        const digest = cursorDigest(requested, ordered);
-        const offset = readCursor(cursor, digest);
+        const resolvesRead = ordered.some(
+          (kind) => provider(kind)?.prepareRead !== undefined,
+        );
+        let digest = workspaceItemListCursorDigest(requested, ordered);
+        let offset = resolvesRead
+          ? readWorkspaceItemListCursor(cursor)
+          : readWorkspaceItemListCursor(cursor, digest);
         const providers = ordered.map((kind) => {
           const kindProvider = provider(kind);
           if (!kindProvider) throw kindUnavailable(kind);
@@ -830,10 +976,34 @@ export function createCoreWorkspaceItemHandlers(
           'attachment',
           'read',
         );
+        const prepared = new Map<
+          CoreWorkspaceItemProvider,
+          () => Promise<readonly CoreWorkspaceItem[]>
+        >();
+        if (resolvesRead) {
+          let cursorScope: CoreWorkspaceItemScope & {
+            readonly generation?: string;
+          } = requested;
+          for (const kindProvider of providers) {
+            if (!kindProvider.prepareRead) continue;
+            const res = await kindProvider.prepareRead(scope);
+            cursorScope = {
+              workspaceId: res.workspaceId,
+              worktreeId,
+              generation: res.generation,
+            };
+            prepared.set(kindProvider, res.read);
+          }
+          digest = workspaceItemListCursorDigest(cursorScope, ordered);
+          offset = readWorkspaceItemListCursor(cursor, digest);
+        }
         const items: CoreWorkspaceItem[] = [];
-        for (const kindProvider of providers)
-          if (kindProvider.storeKey(scope) !== null)
+        for (const kindProvider of providers) {
+          const readPrepared = prepared.get(kindProvider);
+          if (readPrepared) items.push(...(await readPrepared()));
+          else if (kindProvider.storeKey(scope) !== null)
             items.push(...(await kindProvider.list(scope)));
+        }
         const end = offset + limit;
         return {
           items: items.slice(offset, end),

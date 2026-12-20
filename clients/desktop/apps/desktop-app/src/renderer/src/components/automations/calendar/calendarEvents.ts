@@ -227,19 +227,34 @@ export function isPausedOccurrence(event: CalendarEvent): boolean {
   );
 }
 
-/** Semantic color of a calendar event, including a paused prediction. */
-export function calendarEventTone(
-  event: CalendarEvent,
-):
+/**
+ * Semantic color of a calendar event, including a paused prediction. With
+ * `now`, a predicted fire before it that has no run loaded is `no-record`:
+ * the app keeps only recent runs, so it is never drawn as a success.
+ */
+export type CalendarEventTone =
   | 'success'
   | 'failure'
   | 'running'
   | 'missed'
   | 'neutral'
   | 'scheduled'
-  | 'paused' {
+  | 'paused';
+
+export function calendarEventTone(event: CalendarEvent): CalendarEventTone;
+export function calendarEventTone(
+  event: CalendarEvent,
+  now: Date,
+): CalendarEventTone | 'no-record';
+export function calendarEventTone(
+  event: CalendarEvent,
+  now?: Date,
+): CalendarEventTone | 'no-record' {
   if (event.kind !== 'run') {
-    return isPausedOccurrence(event) ? 'paused' : 'scheduled';
+    if (isPausedOccurrence(event)) return 'paused';
+    return now !== undefined && event.at.getTime() < now.getTime()
+      ? 'no-record'
+      : 'scheduled';
   }
   switch (event.runStatus) {
     case 'success':

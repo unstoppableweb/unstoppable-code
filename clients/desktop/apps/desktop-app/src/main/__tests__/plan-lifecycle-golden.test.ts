@@ -15,9 +15,10 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { readdir, rename, writeFile } from 'node:fs/promises';
+import { readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -49,6 +50,7 @@ import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/nod
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as PlanPersistence from '../lib/plan-persistence';
 import type * as DetectedWriteRoute from '../lib/daemon-plan-detected-write-route';
+import type * as PlanWriteRoute from '../lib/daemon-plan-write-route';
 import type * as DaemonPlanReads from '@canopy/core-runtime/node/plans/daemon-plan-reads';
 import type * as CorePlans from '@canopy/core-runtime/node/plans/daemon-detected-plans';
 import type * as CoreRuntime from '@canopy/core-runtime';
@@ -104,6 +106,9 @@ jest.mock('../lib/daemon-plan-write-route', () => {
     .inProcessPlanWriteRoute((remoteId) => mockPullComments(remoteId));
   return {
     ...route,
+    importPlanOnDaemon: jest.fn(route.importPlanOnDaemon),
+    sharePlanOnDaemon: jest.fn(route.sharePlanOnDaemon),
+    unsharePlanOnDaemon: jest.fn(route.unsharePlanOnDaemon),
     refreshCommentsOnDaemon: jest.fn(route.refreshCommentsOnDaemon),
     writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
   };
@@ -250,6 +255,7 @@ jest.mock('node:fs/promises', () => {
     ...actual,
     readFile: jest.fn(actual.readFile),
     rename: jest.fn(actual.rename),
+    unlink: jest.fn(actual.unlink),
     writeFile: jest.fn(actual.writeFile),
   };
 });
@@ -1745,108 +1751,534 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
       await resume.promise;
       return actual.rename(from, to);
     });
-    const route = await import('../lib/daemon-plan-write-route');
-    jest
-      .mocked(route.refreshCommentsOnDaemon)
-      .mockImplementationOnce(
-        jest.requireActual<typeof route>('../lib/daemon-plan-write-route')
-          .refreshCommentsOnDaemon,
-      );
-    const transport = await import('../lib/daemon-plan-detected-write-route');
-    let daemon!: Promise<unknown>;
-    jest
-      .mocked(transport.sendPlanWriteOnDaemon)
-      .mockImplementationOnce(
-        async (_route, operation, caller, _key, _signal, _deadline, send) =>
-          send(
-            {
-              instruction: (
-                _op: string,
-                params: unknown,
-                options: {
-                  metadata: Parameters<typeof handler>[1]['metadata'];
-                },
-              ) => {
-                daemon = Promise.resolve(
-                  handler(params, {
-                    caller: {
-                      ...caller,
-                      interfaceKind: 'desktop',
-                      authorityId: 'golden-daemon',
-                      clientInstanceId: 'electron-main:plan-detected-writes',
-                      grants: ['core.plan.write'],
-                    },
-                    requestId: operation,
-                    metadata: options.metadata,
-                    signal: new AbortController().signal,
-                  }),
-                );
-                return Promise.race([daemon, lost.promise]);
-              },
-            } as never,
-            {
-              metadata: {
-                idempotencyKey: 'golden-late',
-                deadlineAt: '2999-01-01T00:00:00.000Z',
-              },
-              signal: new AbortController().signal,
-            },
-          ),
-      );
-    const pending = persistence.refreshTrackedPlanComments(
-      target.projectId,
-      target.worktreeId,
-      plan.id,
-      {
-        remoteId: 'remote-1',
-        accountId: 'account-a',
-        commentThreads: [
-          {
-            id: 'late',
-            status: 'open',
-            createdAt: '2026-01-01T00:00:00.000Z',
-            anchor: { quote: 'Plan' },
-            anchorState: 'matched',
-            comments: [
+    const env = await setupPlanRouteEnv(Promise.resolve(filesCtx(dataDir)));
+    try {
+      const route = await import('../lib/daemon-plan-write-route');
+      jest
+        .mocked(route.refreshCommentsOnDaemon)
+        .mockImplementationOnce(env.actualRoute.refreshCommentsOnDaemon);
+      const transport = await import('../lib/daemon-plan-detected-write-route');
+      let daemon: Promise<unknown> | undefined;
+      jest
+        .mocked(transport.sendPlanWriteOnDaemon)
+        .mockImplementationOnce(
+          async (_route, operation, caller, _key, _signal, _deadline, send) =>
+            send(
               {
-                id: 'secret-a',
-                author: 'user',
-                body: 'A only',
-                createdAt: '2026-01-01T00:00:00.000Z',
+                instruction: (
+                  _op: string,
+                  params: unknown,
+                  options: {
+                    metadata: Parameters<typeof handler>[1]['metadata'];
+                  },
+                ) => {
+                  daemon = Promise.resolve(
+                    handler(params, {
+                      caller: {
+                        ...caller,
+                        interfaceKind: 'desktop',
+                        authorityId: 'golden-daemon',
+                        clientInstanceId: 'electron-main:plan-detected-writes',
+                        grants: ['core.plan.write'],
+                      },
+                      requestId: operation,
+                      metadata: options.metadata,
+                      signal: new AbortController().signal,
+                    }),
+                  );
+                  return Promise.race([daemon, lost.promise]);
+                },
+              } as never,
+              {
+                metadata: {
+                  idempotencyKey: 'golden-late',
+                  deadlineAt: '2999-01-01T00:00:00.000Z',
+                },
+                signal: new AbortController().signal,
               },
-            ],
-          },
-        ],
-      },
-    );
-    await Promise.race([
-      reached.promise,
-      pending.then(() => {
-        throw new Error('did not reach rename');
-      }),
-    ]);
-    // A queued operation would enter on the next microtask without the
-    // real fence, even if the filesystem has not completed sign-out yet.
-    let entered = false;
-    const queued = account.withCanopyCloudAccountFence(() => {
-      entered = true;
-      return Promise.resolve();
-    });
-    const signOut = account.clearCanopyCloudAccount();
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(entered).toBe(false);
-    expect(account.peekCanopyCloudAccountId()).toBe('account-a');
-    lost.reject(new Error('RPC deadline'));
-    await expect(pending).rejects.toThrow('RPC deadline');
-    await queued;
-    expect(entered).toBe(true);
-    await signOut;
-    expect(account.peekCanopyCloudAccountId()).toBeNull();
-    resume.resolve();
-    await expect(daemon).rejects.toMatchObject({ code: 'ENOENT' });
-    jest.mocked(rename).mockImplementation(actual.rename);
+            ),
+        );
+      const pending = persistence.refreshTrackedPlanComments(
+        target.projectId,
+        target.worktreeId,
+        plan.id,
+        {
+          remoteId: 'remote-1',
+          accountId: 'account-a',
+          commentThreads: [
+            {
+              id: 'late',
+              status: 'open',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              anchor: { quote: 'Plan' },
+              anchorState: 'matched',
+              comments: [
+                {
+                  id: 'secret-a',
+                  author: 'user',
+                  body: 'A only',
+                  createdAt: '2026-01-01T00:00:00.000Z',
+                },
+              ],
+            },
+          ],
+        },
+      );
+      await Promise.race([
+        reached.promise,
+        pending.then(() => {
+          throw new Error('did not reach rename');
+        }),
+      ]);
+      // A queued operation would enter on the next microtask without the
+      // real fence, even if the filesystem has not completed sign-out yet.
+      let entered = false;
+      const queued = account.withCanopyCloudAccountFence(() => {
+        entered = true;
+        return Promise.resolve();
+      });
+      const signOut = account.clearCanopyCloudAccount();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(entered).toBe(false);
+      expect(account.peekCanopyCloudAccountId()).toBe('account-a');
+      lost.reject(new Error('RPC deadline'));
+      await expect(pending).rejects.toThrow('RPC deadline');
+      await queued;
+      expect(entered).toBe(true);
+      await signOut;
+      expect(account.peekCanopyCloudAccountId()).toBeNull();
+      resume.resolve();
+      await expect(daemon).rejects.toMatchObject({ code: 'ENOENT' });
 
-    expect(readFileSync(file, 'utf8')).toBe(before);
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    } finally {
+      resume.resolve();
+      await env.restore();
+      jest.mocked(rename).mockImplementation(actual.rename);
+    }
+  });
+
+  const UNAVAILABLE = {
+    payload: { kind: 'unavailable', retry: { kind: 'never' } },
+  };
+  const EMPTY_REFRESH = { plan: null, changed: false };
+  type FilesCtx = { authorityId: string; canonicalDataRoot: string };
+  const filesCtx = (canonicalDataRoot: string): FilesCtx => ({
+    authorityId: 'golden-daemon',
+    canonicalDataRoot,
+  });
+  const stagesIn = async (dir: string): Promise<string[]> =>
+    (await readdir(dir)).filter((n) => n.startsWith('.plan-refresh-'));
+
+  const ROUTE_TARGET = { projectId: WORKSPACE_ID, worktreeId: 'golden-v2' };
+  const ROUTE_REQ = { scope: ROUTE_TARGET, planId: 'plan-1' };
+  async function setupPlanRouteEnv(filesContext: Promise<FilesCtx>): Promise<{
+    actualRoute: typeof PlanWriteRoute;
+    filesContextSpy: jest.SpyInstance;
+    noteFallbackSpy: jest.SpyInstance;
+    sends: () => number;
+    revokers: Array<() => Promise<void>>;
+    refresh: () => ReturnType<typeof PlanWriteRoute.refreshCommentsOnDaemon>;
+    stubOkSend: (
+      onToken?: (t: string | undefined, deadlineAt?: string) => void,
+    ) => void;
+    restore: () => Promise<void>;
+  }> {
+    const [access, healthMod, transport] = await Promise.all([
+      import('../canopy-runtime/electron-daemon-access'),
+      import('../canopy-runtime/electron-daemon-health'),
+      import('../lib/daemon-plan-detected-write-route'),
+    ]);
+    const actualRoute = jest.requireActual<typeof PlanWriteRoute>(
+      '../lib/daemon-plan-write-route',
+    );
+    const health = healthMod.getElectronDaemonHealth();
+    const spies = [
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockReturnValue(filesContext),
+      jest.spyOn(health, 'isLatched').mockReturnValue(false),
+      jest.spyOn(health, 'noteFallback').mockImplementation(() => undefined),
+    ] as const;
+    const sendMock = jest.mocked(transport.sendPlanWriteOnDaemon);
+    const baseSends = sendMock.mock.calls.length;
+    const revokers: Array<() => Promise<void>> = [];
+    const onRelease = (r: () => Promise<void>): void => {
+      revokers.push(r);
+    };
+    const stubOkSend = (
+      onToken?: (t: string | undefined, deadlineAt?: string) => void,
+    ): void => {
+      sendMock.mockImplementationOnce((_r, _op, _c, _k, _s, dl, send) =>
+        send(
+          {
+            instruction: (_o: string, p: { commitToken?: string }) => {
+              onToken?.(p.commitToken, dl);
+              return Promise.resolve(EMPTY_REFRESH);
+            },
+          } as never,
+          {
+            metadata: {
+              idempotencyKey: 'k',
+              deadlineAt: dl ?? '2999-01-01T00:00Z',
+            },
+            signal: new AbortController().signal,
+          },
+        ),
+      );
+    };
+    return {
+      actualRoute,
+      filesContextSpy: spies[0],
+      noteFallbackSpy: spies[2],
+      sends: (): number => sendMock.mock.calls.length - baseSends,
+      revokers,
+      refresh: (): ReturnType<typeof PlanWriteRoute.refreshCommentsOnDaemon> =>
+        actualRoute.refreshCommentsOnDaemon(ROUTE_REQ, 'account-a', onRelease),
+      stubOkSend,
+      restore: async (): Promise<void> => {
+        for (const r of revokers) await r().catch(() => undefined);
+        spies.forEach((s) => s.mockRestore());
+      },
+    };
+  }
+
+  it('refuses mismatched roots, enforces Windows stage ACLs, bounds root lookup, and stages under canonicalDataRoot', async () => {
+    const actualFs = jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const otherRoot = realpathSync(mkdtempSync(join(tmpdir(), 'plan-other-')));
+    const mEnv = await setupPlanRouteEnv(Promise.resolve(filesCtx(otherRoot)));
+    try {
+      const calls: Array<() => Promise<unknown>> = [
+        mEnv.refresh,
+        () =>
+          mEnv.actualRoute.refreshCommentsOnDaemon(
+            { ...ROUTE_REQ, prefetch: true },
+            'account-a',
+          ),
+        () =>
+          mEnv.actualRoute.createPlanOnDaemon({
+            scope: ROUTE_TARGET,
+            source: 'claude',
+            content: '# Plan',
+          }),
+      ];
+      for (const fn of calls)
+        await expect(fn()).rejects.toMatchObject(UNAVAILABLE);
+      expect(mEnv.filesContextSpy).toHaveBeenCalledTimes(3);
+      expect(mEnv.noteFallbackSpy.mock.calls).toEqual([
+        ['plan_reads', 'data_folder_mismatch'],
+      ]);
+      expect([mEnv.sends(), mEnv.revokers.length]).toEqual([0, 0]);
+      expect([
+        ...(await stagesIn(dataDir)),
+        ...(await stagesIn(otherRoot)),
+      ]).toEqual([]);
+    } finally {
+      await mEnv.restore();
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
+
+    const cp = await import('@canopy/core-platform');
+    const realServices = cp.createPlatformServices(
+      'win32',
+      cp.createPlatformEndpointServices('win32'),
+    );
+    const permissions = jest.fn<
+      ReturnType<typeof realServices.secureFiles.permissions>,
+      Parameters<typeof realServices.secureFiles.permissions>
+    >();
+    const osSpy = jest
+      .spyOn(cp, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const platSpy = jest.spyOn(cp, 'hostPlatformServices').mockReturnValue({
+      ...realServices,
+      secureFiles: { ...realServices.secureFiles, permissions },
+    });
+    const wEnv = await setupPlanRouteEnv(Promise.resolve(filesCtx(dataDir)));
+    const foreign = {
+      state: 'insecure' as const,
+      reason: 'ACL grants access to S-1-5-11',
+      cause: 'foreign_trustee' as const,
+    };
+    const priv = { state: 'private' as const };
+    const acl = {
+      mode: 'owner-only',
+      action: 'verify',
+      foreignTrustees: 'refuse',
+    };
+    try {
+      permissions.mockResolvedValueOnce(foreign);
+      await expect(wEnv.refresh()).rejects.toMatchObject(UNAVAILABLE);
+      expect(permissions).toHaveBeenCalledWith({
+        ...acl,
+        path: dataDir,
+        kind: 'directory',
+      });
+      permissions.mockResolvedValueOnce(priv).mockResolvedValueOnce(foreign);
+      await expect(wEnv.refresh()).rejects.toMatchObject(UNAVAILABLE);
+      expect(permissions).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ...acl, kind: 'file' }),
+      );
+      expect([wEnv.sends(), wEnv.revokers.length]).toEqual([0, 0]);
+      expect(await stagesIn(dataDir)).toEqual([]);
+      const startMs = Date.now();
+      let forwardedDeadline: string | undefined;
+      permissions.mockResolvedValueOnce(priv).mockResolvedValueOnce(priv);
+      wEnv.stubOkSend((_t, dl) => {
+        forwardedDeadline = dl;
+      });
+      await expect(wEnv.refresh()).resolves.toEqual(EMPTY_REFRESH);
+      expect(forwardedDeadline).toBeDefined();
+      expect(Date.parse(forwardedDeadline ?? '')).toBeGreaterThanOrEqual(
+        startMs + 15_000,
+      );
+      expect(Date.parse(forwardedDeadline ?? '')).toBeLessThanOrEqual(
+        Date.now() + 15_000,
+      );
+      await wEnv.revokers.pop()?.();
+      permissions.mockResolvedValueOnce(priv);
+      jest
+        .mocked(writeFile)
+        .mockRejectedValueOnce(
+          new Error(`EACCES: '${join(dataDir, '.plan-refresh-secret.tmp')}'`),
+        );
+      const err: unknown = await wEnv.refresh().catch((e: unknown) => e);
+      expect(err).toMatchObject(UNAVAILABLE);
+      const msg = err instanceof Error ? err.message : '';
+      expect(msg).not.toContain(dataDir);
+      expect(msg).not.toContain('.plan-refresh-');
+    } finally {
+      jest.mocked(writeFile).mockImplementation(actualFs.writeFile);
+      await wEnv.restore();
+      platSpy.mockRestore();
+      osSpy.mockRestore();
+    }
+
+    const account = await import('../lib/canopy-cloud-account-store');
+    const deferred = Promise.withResolvers<ReturnType<typeof filesCtx>>();
+    const dEnv = await setupPlanRouteEnv(deferred.promise);
+    jest.useFakeTimers();
+    try {
+      const pending = account.withCanopyCloudAccountFence((onRelease) =>
+        dEnv.actualRoute.refreshCommentsOnDaemon(
+          ROUTE_REQ,
+          'account-a',
+          onRelease,
+        ),
+      );
+      let entered = false;
+      const queued = account.withCanopyCloudAccountFence(() => {
+        entered = true;
+        return Promise.resolve();
+      });
+      await Promise.resolve();
+      expect(entered).toBe(false);
+      const rejection = pending.then(
+        () => 'unexpected',
+        (e: unknown) => e,
+      );
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(
+        await Promise.race([rejection, Promise.resolve('stalled')]),
+      ).toMatchObject(UNAVAILABLE);
+      await queued;
+      expect(entered).toBe(true);
+      deferred.resolve(filesCtx(dataDir));
+      await jest.advanceTimersByTimeAsync(0);
+      expect([dEnv.sends(), (await stagesIn(dataDir)).length]).toEqual([0, 0]);
+    } finally {
+      jest.useRealTimers();
+      deferred.resolve(filesCtx(dataDir));
+      await dEnv.restore();
+    }
+
+    const linkDir = join(root, 'data-link');
+    symlinkSync(
+      dataDir,
+      linkDir,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    const dirSpy = jest
+      .spyOn(await import('../lib/paths'), 'getDataDir')
+      .mockReturnValue(linkDir);
+    const sEnv = await setupPlanRouteEnv(Promise.resolve(filesCtx(dataDir)));
+    const staged: string[] = [];
+    jest.mocked(writeFile).mockImplementation(async (p, data, opts) => {
+      if (typeof p === 'string' && p.includes('.plan-refresh-')) staged.push(p);
+      return actualFs.writeFile(p, data, opts);
+    });
+    let token: string | undefined;
+    sEnv.stubOkSend((t) => {
+      token = t;
+    });
+    try {
+      await expect(sEnv.refresh()).resolves.toEqual(EMPTY_REFRESH);
+      expect(staged).toEqual([
+        join(dataDir, `.plan-refresh-${token ?? ''}.tmp`),
+      ]);
+      expect(dirname(staged[0])).not.toBe(linkDir);
+      await sEnv.revokers[0]();
+      expect(existsSync(staged[0])).toBe(false);
+    } finally {
+      jest.mocked(writeFile).mockImplementation(actualFs.writeFile);
+      await sEnv.restore();
+      dirSpy.mockRestore();
+      rmSync(linkDir, { recursive: true, force: true });
+    }
+
+    // Session acquisition exhausting the 15 s refresh deadline before dispatch
+    // must report definite unavailable (retry: never), not may-have-completed,
+    // release the account fence, and never send on late session resolution.
+    const accessMod = await import('../canopy-runtime/electron-daemon-access');
+    const sessionReached = Promise.withResolvers<void>();
+    const sessionDeferred = Promise.withResolvers<never>();
+    const lateInstruction = jest.fn();
+    const connSpy = jest
+      .spyOn(accessMod, 'getElectronDaemonConnections')
+      .mockReturnValue({
+        get: jest.fn(() => {
+          sessionReached.resolve();
+          return sessionDeferred.promise;
+        }),
+      } as never);
+    const sessEnv = await setupPlanRouteEnv(Promise.resolve(filesCtx(dataDir)));
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    try {
+      const pending = account.withCanopyCloudAccountFence((onRelease) =>
+        sessEnv.actualRoute.refreshCommentsOnDaemon(
+          ROUTE_REQ,
+          'account-a',
+          onRelease,
+        ),
+      );
+      let entered = false;
+      const queued = account.withCanopyCloudAccountFence(() => {
+        entered = true;
+        return Promise.resolve();
+      });
+      await sessionReached.promise;
+      expect(entered).toBe(false);
+      const rejection = pending.then(
+        () => 'unexpected',
+        (e: unknown) => e,
+      );
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(await rejection).toMatchObject(UNAVAILABLE);
+      await queued;
+      expect(entered).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+      sessionDeferred.resolve({
+        signal: new AbortController().signal,
+        lease: { state: 'active' },
+        client: {
+          signal: new AbortController().signal,
+          manifest: { has: () => true },
+          instruction: lateInstruction,
+        },
+        close: () => Promise.resolve(),
+      } as never);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(lateInstruction).not.toHaveBeenCalled();
+      expect(await stagesIn(dataDir)).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+      sessionDeferred.resolve({
+        signal: new AbortController().signal,
+        lease: { state: 'active' },
+        client: {
+          signal: new AbortController().signal,
+          manifest: { has: () => true },
+          instruction: lateInstruction,
+        },
+        close: () => Promise.resolve(),
+      } as never);
+      await sessEnv.restore();
+      connSpy.mockRestore();
+    }
+
+    // Windows stage ACL verification timeout with a stalled unlink must NOT
+    // hold the account fence past the 15 s deadline; cleanup completes once
+    // unlink settles in the background.
+    const aclReached = Promise.withResolvers<void>();
+    const aclPending =
+      Promise.withResolvers<
+        Awaited<ReturnType<typeof realServices.secureFiles.permissions>>
+      >();
+    const unlinkGate = Promise.withResolvers<void>();
+    const winOsSpy = jest
+      .spyOn(cp, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const winPerm = jest
+      .fn<
+        ReturnType<typeof realServices.secureFiles.permissions>,
+        Parameters<typeof realServices.secureFiles.permissions>
+      >()
+      .mockResolvedValueOnce(priv)
+      .mockImplementationOnce(() => {
+        aclReached.resolve();
+        return aclPending.promise;
+      });
+    const winPlatSpy = jest.spyOn(cp, 'hostPlatformServices').mockReturnValue({
+      ...realServices,
+      secureFiles: { ...realServices.secureFiles, permissions: winPerm },
+    });
+    let stalledStagePath: string | undefined;
+    jest.mocked(unlink).mockImplementation(async (p) => {
+      if (typeof p === 'string' && p.includes('.plan-refresh-')) {
+        stalledStagePath = p;
+        await unlinkGate.promise;
+      }
+      return actualFs.unlink(p);
+    });
+    const winTimeoutEnv = await setupPlanRouteEnv(
+      Promise.resolve(filesCtx(dataDir)),
+    );
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    try {
+      const pending = account.withCanopyCloudAccountFence((onRelease) =>
+        winTimeoutEnv.actualRoute.refreshCommentsOnDaemon(
+          ROUTE_REQ,
+          'account-a',
+          onRelease,
+        ),
+      );
+      let entered = false;
+      const queued = account.withCanopyCloudAccountFence(() => {
+        entered = true;
+        return Promise.resolve();
+      });
+      await aclReached.promise;
+      expect(entered).toBe(false);
+      const rejection = pending.then(
+        () => 'unexpected',
+        (e: unknown) => e,
+      );
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(
+        await Promise.race([
+          rejection,
+          new Promise((resolve) => setImmediate(() => resolve('stalled'))),
+        ]),
+      ).toMatchObject(UNAVAILABLE);
+      await queued;
+      expect(entered).toBe(true);
+      expect(winTimeoutEnv.sends()).toBe(0);
+      expect(stalledStagePath).toBeDefined();
+      expect(existsSync(stalledStagePath ?? '')).toBe(true);
+      unlinkGate.resolve();
+      aclPending.resolve(foreign);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(await stagesIn(dataDir)).toEqual([]);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      unlinkGate.resolve();
+      aclPending.resolve(foreign);
+      jest.useRealTimers();
+      jest.mocked(unlink).mockImplementation(actualFs.unlink);
+      await winTimeoutEnv.restore();
+      winPlatSpy.mockRestore();
+      winOsSpy.mockRestore();
+    }
   });
 
   it('deletes through IPC', async () => {
@@ -5417,5 +5849,398 @@ describe('detected-plan writes after a lost daemon reply (CAN-9910)', () => {
     expect(pushed).toEqual([{ ...scope, entries: [dismissed] }]);
     expect(readSignals).toHaveLength(1);
     expect(readSignals[0]?.aborted).toBe(true);
+  });
+
+  it('routes tracked-plans:share (core.plan.share) and tracked-plans:unshare (core.plan.unshare) through core-daemon with exact ShareFailure classification and commitState (CAN-9910)', async () => {
+    const route = await import('../lib/daemon-plan-write-route');
+    const shareMock = jest.mocked(route.sharePlanOnDaemon);
+    const unshareMock = jest.mocked(route.unsharePlanOnDaemon);
+    const scope = { projectId: 'golden-plans', worktreeId: 'golden-wt-share' };
+    const created = await invoke<TrackedPlanData>(
+      IPC_CHANNELS.trackedPlansCreate,
+      {
+        ...scope,
+        source: 'imported',
+        title: 'Share Route Golden',
+        content: '# Share Route Golden\n',
+      },
+    );
+
+    const sharedPlan = {
+      ...created,
+      share: {
+        serverId: 'https://cloud.test',
+        remoteId: 'remote-golden-1',
+        shareScope: 'private',
+        syncStatus: 'synced',
+        lastSyncedAt: '2026-12-18T12:00:00.000Z',
+        lastSyncedSnapshotHash: 'snap-golden-1',
+        lastSyncedLocalRevisionNumber: 1,
+        lastSyncedRemoteRevisionNumber: 1,
+      },
+    };
+    shareMock.mockResolvedValueOnce({ plan: sharedPlan });
+    const okShare = await invoke<{
+      ok: boolean;
+      value?: TrackedPlanData | null;
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(okShare.ok).toBe(true);
+    expect(okShare.value?.share?.remoteId).toBe('remote-golden-1');
+    expect(shareMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope,
+        planId: created.id,
+        shareScope: 'private',
+      }),
+    );
+
+    // 403 publisher_role_required with writeSent=true -> permission + unknown commitState.
+    shareMock.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Publisher role required',
+        retry: { kind: 'never' },
+        details: {
+          cloudCode: 'http-error',
+          httpStatus: 403,
+          serverCode: 'publisher_role_required',
+          isValidatedServerError: true,
+          stage: 'publish',
+          writeSent: true,
+        },
+      }),
+    );
+    const permFail = await invoke<{
+      ok: boolean;
+      failure?: { kind: string; commitState: string; stage: string };
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(permFail).toMatchObject({
+      ok: false,
+      failure: {
+        kind: 'permission',
+        commitState: 'not-committed',
+        stage: 'publish',
+      },
+    });
+
+    // unsupported-capability with writeSent=false -> unsupported + not-committed.
+    shareMock.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: 'Plans CRUD not supported',
+        retry: { kind: 'never' },
+        details: {
+          cloudCode: 'unsupported-capability',
+          stage: 'access',
+          writeSent: false,
+        },
+      }),
+    );
+    const unsupportedFail = await invoke<{
+      ok: boolean;
+      failure?: { kind: string; commitState: string; stage: string };
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(unsupportedFail).toMatchObject({
+      ok: false,
+      failure: {
+        kind: 'unavailable',
+        commitState: 'not-committed',
+        stage: 'access',
+      },
+    });
+
+    // Daemon unavailable before send -> connection + not-committed.
+    shareMock.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'Daemon unavailable',
+        retry: { kind: 'never' },
+      }),
+    );
+    const offlineFail = await invoke<{
+      ok: boolean;
+      failure?: { kind: string; commitState: string };
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(offlineFail).toMatchObject({
+      ok: false,
+      failure: {
+        kind: 'connection',
+        commitState: 'not-committed',
+      },
+    });
+
+    // Daemon dropped reply after send -> connection + unknown commitState.
+    shareMock.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'Reply lost',
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    );
+    const lostReplyFail = await invoke<{
+      ok: boolean;
+      failure?: { kind: string; commitState: string };
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(lostReplyFail).toMatchObject({
+      ok: false,
+      failure: {
+        kind: 'connection',
+        commitState: 'unknown',
+      },
+    });
+
+    // Local write failure after confirmed Cloud publish -> finish stage + committed commitState.
+    shareMock.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message:
+          'The plan was published to Canopy Cloud, but local share state could not be saved. Try again.',
+        retry: { kind: 'never' },
+        details: {
+          stage: 'finish',
+          writeSent: true,
+        },
+      }),
+    );
+    const finishFail = await invoke<{
+      ok: boolean;
+      failure?: { kind: string; commitState: string; stage: string };
+    }>(IPC_CHANNELS.trackedPlansShare, {
+      ...scope,
+      planId: created.id,
+      shareScope: 'private',
+    });
+    expect(finishFail).toMatchObject({
+      ok: false,
+      failure: {
+        kind: 'unavailable',
+        commitState: 'committed',
+        stage: 'finish',
+      },
+    });
+
+    // Structured Cloud 404 preserves httpStatus and isValidatedServerError through sendPlanWriteOnDaemon.
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const { sendPlanWriteOnDaemon } =
+      await import('../lib/daemon-plan-detected-write-route');
+    const daemonAccess =
+      await import('../canopy-runtime/electron-daemon-access');
+    const { getElectronDaemonHealth } =
+      await import('../canopy-runtime/electron-daemon-health');
+    const connService = daemonAccess.getElectronDaemonConnections();
+    const healthSpy = jest
+      .spyOn(getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(false);
+    const filesCtxSpy = jest
+      .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'authority-1',
+        dataRoot: '/tmp/golden-data',
+      } as never);
+    const getSpy = jest.spyOn(connService, 'get');
+    const fakeController = new AbortController();
+    const fakeSession = {
+      signal: fakeController.signal,
+      lease: { state: 'active' as const },
+      client: {
+        signal: fakeController.signal,
+        manifest: {
+          has: (_kind: string, name: string): boolean =>
+            name === 'core.plan.share' || name === 'core.plan.share.events',
+        },
+      },
+      close: (): Promise<void> => Promise.resolve(),
+    };
+    getSpy.mockResolvedValueOnce(fakeSession as never);
+    try {
+      await expect(
+        sendPlanWriteOnDaemon(
+          {
+            platforms: { darwin: true, linux: true, win32: true },
+            unavailable: () =>
+              new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'daemon unavailable',
+                retry: { kind: 'never' },
+              }),
+            mayHaveCompleted: () =>
+              new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'may have completed',
+                retry: { kind: 'same_idempotency_key' },
+              }),
+          },
+          'core.plan.share',
+          { principalId: 'local-desktop-user' },
+          undefined,
+          undefined,
+          undefined,
+          () =>
+            Promise.reject(
+              new CanopyClientError({
+                kind: 'not_found',
+                message: 'The shared plan was not found in Canopy Cloud.',
+                retry: { kind: 'never' },
+                details: {
+                  cloudCode: 'http-error',
+                  httpStatus: 404,
+                  isValidatedServerError: true,
+                  stage: 'publish',
+                  writeSent: true,
+                },
+              }),
+            ),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'not_found',
+          details: {
+            cloudCode: 'http-error',
+            httpStatus: 404,
+            isValidatedServerError: true,
+            writeSent: true,
+          },
+        },
+      });
+    } finally {
+      getSpy.mockRestore();
+      filesCtxSpy.mockRestore();
+      healthSpy.mockRestore();
+    }
+
+    // Share events stream uses its own registered `electron-main:plan-share-events`
+    // client ID (separate from `electron-main:plan-detected-writes`) so writes and
+    // stream reconnects never close each other's session.
+    const { electronMainClientLane } =
+      await import('../canopy-runtime/electron-daemon-client-ids');
+    expect(electronMainClientLane('electron-main:plan-share-events')).toBe(
+      'shared-events',
+    );
+    expect(electronMainClientLane('electron-main:plan-detected-writes')).toBe(
+      'dedicated',
+    );
+
+    const actualPlanWriteRoute = jest.requireActual<typeof route>(
+      '../lib/daemon-plan-write-route',
+    );
+    const seenClientIds: string[] = [];
+    const seenStreamSignals: Array<AbortSignal | undefined> = [];
+    let openCount = 0;
+    let closeFirstStream = (): void => undefined;
+    let secondStreamOpened = (): void => undefined;
+    const onSecondOpen = new Promise<void>(
+      (resolve) => (secondStreamOpened = resolve),
+    );
+    const healthSpy2 = jest
+      .spyOn(getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(false);
+    const filesCtxSpy2 = jest
+      .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'authority-1',
+        dataRoot: '/tmp/golden-data',
+      } as never);
+    const streamSpy = jest
+      .spyOn(connService, 'get')
+      .mockImplementation((caller) => {
+        seenClientIds.push(caller.clientInstanceId);
+        const sessionCtrl = new AbortController();
+        return Promise.resolve({
+          signal: sessionCtrl.signal,
+          lease: { state: 'active' as const },
+          client: {
+            signal: sessionCtrl.signal,
+            manifest: {
+              has: (_kind: string, name: string): boolean =>
+                name === 'core.plan.share.events',
+            },
+            openStream: (
+              _name: string,
+              _params: unknown,
+              opts: {
+                signal?: AbortSignal;
+                onFrame?: (frame: {
+                  kind: string;
+                  cursor?: { daemonEpoch: string; sequence: number };
+                  item?: unknown;
+                }) => void;
+              },
+            ) => {
+              openCount += 1;
+              seenStreamSignals.push(opts.signal);
+              if (openCount === 1) {
+                closeFirstStream = (): void => {
+                  opts.onFrame?.({ kind: 'end' });
+                };
+              } else if (openCount === 2) {
+                secondStreamOpened();
+              }
+              return Promise.resolve({ close: (): void => undefined });
+            },
+          },
+          close: (): Promise<void> => Promise.resolve(),
+        } as never);
+      });
+    const stopSub = actualPlanWriteRoute.subscribePlanShareEventsOnDaemon(
+      () => undefined,
+    );
+    try {
+      for (let i = 0; i < 40 && openCount === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(openCount).toBe(1);
+      expect(seenClientIds[0]).toBe('electron-main:plan-share-events');
+      expect(seenStreamSignals[0]).toBeInstanceOf(AbortSignal);
+      // Trigger stream end -> reconnects cleanly using the same events client ID.
+      closeFirstStream();
+      await onSecondOpen;
+      expect(seenClientIds).toEqual([
+        'electron-main:plan-share-events',
+        'electron-main:plan-share-events',
+      ]);
+    } finally {
+      stopSub();
+      streamSpy.mockRestore();
+      filesCtxSpy2.mockRestore();
+      healthSpy2.mockRestore();
+    }
+
+    // Unshare routes through unsharePlanOnDaemon and returns the cleared plan.
+    unshareMock.mockResolvedValueOnce({ plan: { ...created } });
+    const okUnshare = await invoke<{
+      ok: boolean;
+      value?: TrackedPlanData | null;
+    }>(IPC_CHANNELS.trackedPlansUnshare, {
+      ...scope,
+      planId: created.id,
+    });
+    expect(okUnshare.ok).toBe(true);
+    expect(okUnshare.value?.share).toBeUndefined();
+    expect(unshareMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope,
+        planId: created.id,
+      }),
+    );
   });
 });

@@ -1,13 +1,20 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import type { AgentActionToolResult } from '@canopy/agent-actions';
-import type {
-  WatcherCreateRequest,
-  WatcherRecipient,
-  WatcherReport,
+import {
+  WatcherJsonObjectSchema,
+  type WatcherAgentOwnerOutcome,
+  type WatcherCreateRequest,
+  type WatcherRecipient,
+  type WatcherReport,
 } from '@canopy/protocol/canopy-core';
 import type { AppAdvisorWatcherDestination } from '@canopy/desktop-shared/types';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import {
+  createWatcherInDaemon,
+  deleteWatchersInDaemon,
+  listWatchersInDaemon,
+} from '../lib/daemon-watcher-store-route';
 import { withBackgroundRefusalAsToolError } from '../services/background-execution-refusal';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
@@ -30,6 +37,7 @@ export interface CoreWatcherHost {
   delete(
     watcherIds: string[],
     destination: AppAdvisorWatcherDestination,
+    signal?: AbortSignal,
   ): Promise<ToolReport>;
 }
 
@@ -206,11 +214,21 @@ const desktopWatcherHost: CoreWatcherHost = {
         );
     }
   },
-  delete: async (watcherIds, destination) => {
+  delete: async (watcherIds, destination, signal) => {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
     const { deleteWatchersFor } =
       await import('../agent-actions/desktop-watcher-port');
     const { deleteWatchersInputSchema } =
       await import('@canopy/agent-actions/tools/watchers');
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
     return deleteWatchersFor(
       parsed(deleteWatchersInputSchema, { watcherIds }),
       destination,
@@ -247,15 +265,203 @@ function report(result: ToolReport): WatcherReport {
   };
 }
 
+function toWatcherAgentOwnerOutcome(error: unknown): WatcherAgentOwnerOutcome {
+  if (error instanceof CanopyOperationError) {
+    const kind =
+      error.payload.kind === 'invalid_argument' ||
+      error.payload.kind === 'failed_precondition' ||
+      error.payload.kind === 'permission_denied' ||
+      error.payload.kind === 'unavailable'
+        ? error.payload.kind
+        : 'internal';
+    const code =
+      error.payload.code === 'core.initiatedWork.watcher.unavailable'
+        ? error.payload.code
+        : undefined;
+    return {
+      status: 'error',
+      kind,
+      ...(code ? { code } : {}),
+      message:
+        error.payload.message.slice(0, 4_096) || 'Watcher request failed.',
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    status: 'error',
+    kind: 'internal',
+    message: message.slice(0, 4_096) || 'Watcher request failed.',
+  };
+}
+
+function parseJsonRecord(
+  json: string,
+): Extract<WatcherCreateRequest, { kind: 'setup' }>['input'] {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw invalidRequest('The watcher request is not valid for its tool.');
+  }
+  const result = WatcherJsonObjectSchema.safeParse(value);
+  if (!result.success) {
+    throw invalidRequest('The watcher request is not valid for its tool.');
+  }
+  return result.data;
+}
+
+/**
+ * Executes `owner.watcher.agent.list` on Electron main's watcher host for
+ * `core-daemon` (CAN-9910).
+ */
+export async function executeDesktopWatcherAgentList(
+  request: {
+    readonly recipient: WatcherRecipient;
+    readonly searchJson: string;
+  },
+  signal: AbortSignal,
+  host: CoreWatcherHost = desktopWatcherHost,
+): Promise<WatcherAgentOwnerOutcome> {
+  try {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
+    const search = parseJsonRecord(request.searchJson);
+    return {
+      status: 'ok',
+      report: report(await host.list(search, destinationOf(request.recipient))),
+    };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return toWatcherAgentOwnerOutcome(error);
+  }
+}
+
+/**
+ * Executes `owner.watcher.agent.create` on Electron main's watcher host for
+ * `core-daemon` (CAN-9910).
+ */
+export async function executeDesktopWatcherAgentCreate(
+  request: {
+    readonly recipient: WatcherRecipient;
+    readonly request:
+      | { readonly kind: 'setup'; readonly inputJson: string }
+      | {
+          readonly kind: 'github';
+          readonly inputJson: string;
+          readonly repoId?: string;
+        }
+      | Extract<WatcherCreateRequest, { kind: 'command' | 'wakeup' }>;
+    readonly createdBy?: string;
+    readonly chatTurn: boolean;
+  },
+  signal: AbortSignal,
+  host: CoreWatcherHost = desktopWatcherHost,
+): Promise<WatcherAgentOwnerOutcome> {
+  try {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
+    const decoded: WatcherCreateRequest =
+      request.request.kind === 'setup'
+        ? {
+            kind: 'setup',
+            input: parseJsonRecord(request.request.inputJson),
+          }
+        : request.request.kind === 'github'
+          ? {
+              kind: 'github',
+              input: parseJsonRecord(request.request.inputJson),
+              ...(request.request.repoId !== undefined
+                ? { repoId: request.request.repoId }
+                : {}),
+            }
+          : request.request;
+    const result = await withBackgroundRefusalAsToolError(() =>
+      host.create(decoded, destinationOf(request.recipient), {
+        ...(request.createdBy ? { createdBy: request.createdBy } : {}),
+        signal,
+        chatTurn: request.chatTurn,
+      }),
+    );
+    return { status: 'ok', report: report(result) };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return toWatcherAgentOwnerOutcome(error);
+  }
+}
+
+/**
+ * Executes `owner.watcher.agent.delete` on Electron main's watcher host for
+ * `core-daemon` (CAN-9910).
+ */
+export async function executeDesktopWatcherAgentDelete(
+  request: {
+    readonly recipient: WatcherRecipient;
+    readonly watcherIds: readonly string[];
+  },
+  signal: AbortSignal,
+  host: CoreWatcherHost = desktopWatcherHost,
+): Promise<WatcherAgentOwnerOutcome> {
+  try {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
+    return {
+      status: 'ok',
+      report: report(
+        await host.delete(
+          [...request.watcherIds],
+          destinationOf(request.recipient),
+          signal,
+        ),
+      ),
+    };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return toWatcherAgentOwnerOutcome(error);
+  }
+}
+
 /**
  * `core.initiatedWork.watcher.list`, `.create` and `.delete` on the desktop
- * dispatcher (CAN-5994), over Electron main's watcher service. The recipient
- * is the calling session's chat; the service applies its own policy (owner,
- * bot and automation access, Cowork hooks) as the tools did.
+ * dispatcher (CAN-5994, CAN-9910). In production (default host), calls route
+ * through `core-daemon` (`daemon-watcher-store-route.ts`) on macOS, Linux, and
+ * Windows; tests injecting a custom `CoreWatcherHost` run against it directly.
  */
 export function createCoreWatcherAdapter(
-  host: CoreWatcherHost = desktopWatcherHost,
+  host?: CoreWatcherHost,
 ): DesktopDomainAdapter {
+  if (host === undefined) {
+    return {
+      queries: {
+        'core.initiatedWork.watcher.list': (params, context) =>
+          listWatchersInDaemon(params, context.signal),
+      },
+      instructions: {
+        'core.initiatedWork.watcher.create': (params, context) =>
+          createWatcherInDaemon(
+            params,
+            context.metadata.idempotencyKey ?? params._meta.idempotencyKey,
+            context.signal,
+            context.markDispatched,
+          ),
+        'core.initiatedWork.watcher.delete': (params, context) =>
+          deleteWatchersInDaemon(
+            params,
+            context.metadata.idempotencyKey ?? params._meta.idempotencyKey,
+            context.signal,
+            context.markDispatched,
+          ),
+      },
+    };
+  }
   const reusedError = (): CanopyOperationError =>
     new CanopyOperationError({
       kind: 'conflict',

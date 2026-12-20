@@ -71,6 +71,7 @@ interface RepositoryOperations {
     | 'core.workspace.settings.get'
     | 'core.workspace.baselineFileIndex.get'
     | 'core.workspace.coworkFileIndex.get'
+    | 'core.workspace.projectFacts.read'
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS;
 }
@@ -85,6 +86,7 @@ interface StrictRepositoryRoute<Operation> {
       signal: AbortSignal,
     ) => Promise<R>,
     advisory?: boolean,
+    requestSignal?: AbortSignal,
   ): Promise<R>;
   reset(this: void): void;
 }
@@ -186,7 +188,12 @@ export function createStrictRepositoryRoute<
     },
     // An advisory send (a background hint) neither enables the consumer nor
     // reports a fallback: it must not latch the app's daemon health.
-    async sendStrict(operation, send, advisory = false) {
+    async sendStrict(operation, send, advisory = false, requestSignal) {
+      if (requestSignal?.aborted) {
+        throw requestSignal.reason instanceof Error
+          ? requestSignal.reason
+          : new Error('Request aborted.');
+      }
       const health = getElectronDaemonHealth();
       if (!selected()) throw unavailable();
       if (!advisory) health.setConsumerEnabled(family, true);
@@ -198,7 +205,10 @@ export function createStrictRepositoryRoute<
           hostFailedAt = undefined;
         }
       } else if (health.isLatched()) throw unavailable();
-      const signal = sharedOwner ?? owner.signal;
+      const sessionSignal = sharedOwner ?? owner.signal;
+      const signal = requestSignal
+        ? AbortSignal.any([sessionSignal, requestSignal])
+        : sessionSignal;
       let fail:
         | ElectronDaemonAcquired<ElectronDaemonClient>['fail']
         | undefined;
@@ -252,6 +262,11 @@ export function createStrictRepositoryRoute<
             : error;
         }
       } catch (error) {
+        if (requestSignal?.aborted) {
+          throw requestSignal.reason instanceof Error
+            ? requestSignal.reason
+            : error;
+        }
         if (isElectronDaemonRefusal(error)) throw unavailable();
         const reason = daemonUnreachableReason(error);
         if (reason !== null) {

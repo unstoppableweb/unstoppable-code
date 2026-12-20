@@ -28,8 +28,12 @@ import { createDaemonVault } from '../../daemon-vault';
 import { runVaultRepositoryConformance } from '../../../../vault/testing';
 import { createDurableVaultSubject } from './durable-subject';
 import {
+  daemonVaultFamilyRowForKind,
   GITHUB_PAT_OWNED_FAMILY_ROW,
   LINEAR_TOKEN_FAMILY_ROW,
+  LINEAR_TOKEN_OWNED_FAMILY_ROW,
+  servedVaultFamilySeed,
+  vaultFamilyJournalSlot,
   MCP_SERVER_SECRETS_FAMILY_ROW,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
   USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
@@ -41,6 +45,7 @@ import { randomBytes } from 'node:crypto';
 import {
   createVaultFamilyAuthority,
   type VaultFamilyAuthority,
+  type VaultFamilyPresenceSource,
 } from '../../github-credential-authority';
 import {
   VAULT_FAMILY_CLEARED,
@@ -343,7 +348,7 @@ describe('family custody journal (CF-0b)', () => {
     readonly journal: VaultFamilyJournal;
     readonly writer: VaultFamilyWriter;
     readonly legacy: { current: string | null };
-    readonly authority: VaultFamilyAuthority;
+    readonly authority: VaultFamilyAuthority & VaultFamilyPresenceSource;
     readonly folder: string;
     readonly kit: ReturnType<typeof createFakeSecretProtection>;
     stored(): Promise<string | null>;
@@ -2195,6 +2200,235 @@ describe('family custody journal (CF-0b)', () => {
       }
     } finally {
       target.dispose();
+    }
+  });
+
+  // CAN-10593 (L-3): the Linear key's owned row, reserved until L-3b. Its
+  // one write over the wire here is the seed, the fenced import of main's
+  // file; the owned save is L-3b's own instruction.
+  it('owns the Linear key: the fenced import seed, presence, and a clear that stays cleared', async () => {
+    const row = LINEAR_TOKEN_OWNED_FAMILY_ROW;
+    // Only the fields this custody behaviour depends on.
+    expect(row).toMatchObject({
+      family: 'linear-token.owned',
+      state: 'reserved',
+      wire: { op: 'credential.set', kind: 'linear.apiToken' },
+      custody: 'owned',
+      seed: 'create-only',
+      clear: 'allowed',
+      journalSlot: 'linear-token.owned',
+    });
+    expect(vaultFamilyJournalSlot(row)).toBe('linear-token.owned');
+    expect(servedVaultFamilySeed(row)).toBe('create-only');
+    // Reserved: the mirror stays the kind's row, wherever it is declared.
+    expect(daemonVaultFamilyRowForKind('linear.apiToken')).toBe(
+      LINEAR_TOKEN_FAMILY_ROW,
+    );
+    expect(
+      daemonVaultFamilyRowForKind('linear.apiToken', [
+        row,
+        LINEAR_TOKEN_FAMILY_ROW,
+      ]),
+    ).toBe(LINEAR_TOKEN_FAMILY_ROW);
+    const target = await subject(row);
+    try {
+      await expect(target.authority.presence()).resolves.toBe('absent');
+      // A seed is the import of one file: never without it.
+      target.legacy.current = null;
+      await expect(write(target, 'imported', true)).resolves.toEqual(stale);
+      expect(await target.reader.repository.list()).toEqual([]);
+      target.legacy.current = 'ciphertext one';
+      await expect(write(target, 'imported', true)).resolves.toEqual(committed);
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'linear-token.owned',
+        label: 'Linear',
+        revision: 0,
+      });
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'linear-token.owned',
+          revision: 1,
+          custody: 'owned',
+          fence: {
+            source: identity,
+            pin: { ref: entry?.ref, revision: 0 },
+            legacyGeneration: generation('ciphertext one'),
+          },
+        },
+      });
+      expect(await target.stored()).toBe('imported');
+      await expect(target.authority.presence()).resolves.toBe('stored');
+      // Create-only: a later legacy file never replaces the owned copy, and
+      // the copy outlives the file it came from.
+      target.legacy.current = 'ciphertext two';
+      await expect(write(target, 'legacy', true)).resolves.toEqual(unchanged);
+      expect(await target.stored()).toBe('imported');
+      await expect(target.authority.presence()).resolves.toBe('stored');
+      // A clear stays cleared: the file's seed is refused until a set.
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      await expect(target.authority.presence()).resolves.toBe('absent');
+      await expect(
+        target.authority.resolve('execution-secret'),
+      ).resolves.toEqual(missing);
+      await expect(write(target, 'legacy', true)).resolves.toEqual(stale);
+      expect(await target.reader.repository.list()).toEqual([]);
+      await expect(write(target, 'again')).resolves.toEqual(committed);
+      expect(await target.stored()).toBe('again');
+      // A record this row can't read is unreadable, never absent.
+      expect(
+        target.store.writeMigrationJournal({
+          expected: target.journal.readStored(),
+          next: 'a record this build cannot read',
+          slot: 'linear-token.owned',
+        }).kind,
+      ).toBe('written');
+      await expect(target.authority.presence()).resolves.toBe('unreadable');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // CAN-10593: a Linear seed never overwrites a later write or clear, and
+  // neither is lost to a seed. One authority queues them; a seed parked
+  // between its classify and its put, outrun by another authority's write,
+  // still fails the custody record's CAS.
+  it('never lets the Linear import seed interleave with a write or clear', async () => {
+    const row = LINEAR_TOKEN_OWNED_FAMILY_ROW;
+    const parked = (
+      target: Subject,
+    ): {
+      readonly authority: VaultFamilyAuthority;
+      readonly atPut: Promise<void>;
+      readonly release: () => void;
+    } => {
+      let reached = (): void => undefined;
+      let release = (): void => undefined;
+      const atPut = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const authority = createVaultFamilyAuthority({
+        row,
+        identity,
+        repository: () => Promise.resolve(target.reader.repository),
+        probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+        // The first write parks here: classified, its put not yet bound.
+        writer: () => {
+          reached();
+          return held.then(() => target.writer);
+        },
+        journal: () => Promise.resolve(target.journal),
+        legacyGeneration: () =>
+          Promise.resolve(
+            target.legacy.current && generation(target.legacy.current),
+          ),
+      });
+      return { authority, atPut, release };
+    };
+    const seedInput = {
+      source: identity,
+      legacyGeneration: generation('ciphertext one'),
+      material: Buffer.from('legacy'),
+    };
+    const saveInput = { ...seedInput, material: Buffer.from('saved') };
+    const refused = { kind: 'blocked', reason: 'unconfirmed' } as const;
+    // One authority: a set or clear queues behind the parked seed, then
+    // replaces or clears what it imported.
+    for (const after of ['set', 'clear'] as const) {
+      const queued = await subject(row);
+      try {
+        const gate = parked(queued);
+        const seeded = gate.authority.importIfAbsent(seedInput);
+        await gate.atPut;
+        let settled = false;
+        const outcome = (
+          after === 'set'
+            ? gate.authority.set(saveInput)
+            : gate.authority.clear()
+        ).finally(() => {
+          settled = true;
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+        gate.release();
+        await expect(seeded).resolves.toEqual(committed);
+        await expect(outcome).resolves.toEqual(committed);
+        if (after === 'set') {
+          expect(await queued.stored()).toBe('saved');
+          // The import's later retry keeps the write.
+          await expect(write(queued, 'legacy', true)).resolves.toEqual(
+            unchanged,
+          );
+          expect(await queued.stored()).toBe('saved');
+        } else {
+          expect(await queued.reader.repository.list()).toEqual([]);
+          // The import's later retry stays out.
+          await expect(write(queued, 'legacy', true)).resolves.toEqual(stale);
+          expect(await queued.reader.repository.list()).toEqual([]);
+        }
+      } finally {
+        queued.dispose();
+      }
+    }
+    // Two authorities (no shared queue): the record moved under the seed.
+    for (const outrun of ['set', 'clear'] as const) {
+      const target = await subject(row);
+      try {
+        const gate = parked(target);
+        const seeded = gate.authority.importIfAbsent(seedInput);
+        await gate.atPut;
+        await expect(
+          outrun === 'set'
+            ? target.authority.set(saveInput)
+            : target.authority.clear(),
+        ).resolves.toEqual(committed);
+        gate.release();
+        await expect(seeded).resolves.toEqual(refused);
+        if (outrun === 'set') expect(await target.stored()).toBe('saved');
+        else {
+          await expect(target.authority.presence()).resolves.toBe('absent');
+          expect(await target.reader.repository.list()).toEqual([]);
+          // The cleared family keeps the import out until a set.
+          await expect(write(target, 'legacy', true)).resolves.toEqual(stale);
+        }
+      } finally {
+        target.dispose();
+      }
+    }
+  });
+
+  it('reads presence without the material: a mirror copy the file outran is absent, a locked vault unreadable', async () => {
+    const mirror = await subject(LINEAR_TOKEN_FAMILY_ROW);
+    try {
+      // The mirror's presence follows its read fence: a copy the legacy
+      // file outran is deleted and reads absent.
+      await expect(write(mirror, 'seeded', true)).resolves.toEqual(committed);
+      await expect(mirror.authority.presence()).resolves.toBe('stored');
+      mirror.legacy.current = 'ciphertext two';
+      await expect(mirror.authority.presence()).resolves.toBe('absent');
+      expect(await mirror.reader.repository.list()).toEqual([]);
+    } finally {
+      mirror.dispose();
+    }
+    const pat = await subject(GITHUB_PAT_OWNED_FAMILY_ROW);
+    try {
+      await expect(write(pat, 'pat')).resolves.toEqual(committed);
+      await expect(pat.authority.presence()).resolves.toBe('stored');
+      // Locked: presence is unreadable, never absent.
+      pat.kit.inject({ kind: 'locked' });
+      const locked = await pat.restart(() => undefined);
+      try {
+        await expect(locked.authority.presence()).resolves.toBe('unreadable');
+      } finally {
+        locked.dispose();
+      }
+    } catch (error) {
+      pat.dispose();
+      throw error;
     }
   });
 });

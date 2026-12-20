@@ -8,6 +8,7 @@ import type { DaemonPreferences } from '@canopy/core-runtime/node/preferences/da
 import {
   createCloudAccountUsageDataPolicyPort,
   createCoreConfigUsageDataPolicyHandlers,
+  createInactiveUsageDataPolicyCloudAccountPort,
   createSignedOutUsageDataPolicyCloudAccountPort,
   createUnreadableUsageDataPolicyCloudAccountPort,
   createWorkspaceContextUsageDataPolicyPort,
@@ -23,6 +24,7 @@ import {
 
 export {
   createCloudAccountUsageDataPolicyPort,
+  createInactiveUsageDataPolicyCloudAccountPort,
   createSignedOutUsageDataPolicyCloudAccountPort,
   createUnreadableUsageDataPolicyCloudAccountPort,
   createWorkspaceContextUsageDataPolicyPort,

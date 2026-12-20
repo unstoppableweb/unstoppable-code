@@ -90,6 +90,12 @@ export interface DaemonVaultOptions {
   readonly selectedFamilies?: readonly DaemonVaultFamily[];
   /** Tests only; production reads within 5 s. */
   readonly readTimeoutMs?: number;
+  /**
+   * Trusted composition only: the family table writers and journals are
+   * minted from; defaults to the compiled one. Tests compose a reserved
+   * custody successor as active with it (CAN-10593).
+   */
+  readonly rows?: readonly DaemonVaultFamilyRow[];
 }
 
 export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
@@ -321,7 +327,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       // account's row once trusted CAN-6997 composition selects it. The
       // selection flag names that one family, never another composition row;
       // an active composition row needs its own selection.
-      const row = daemonVaultFamilyRow(family);
+      const row = daemonVaultFamilyRow(family, options.rows);
       if (
         !row ||
         !composed(row) ||
@@ -365,7 +371,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
     },
     familyJournal: async (family): Promise<VaultFamilyJournal> => {
       // A reserved row's journal waits for its custody switch (CAN-4736).
-      const row = daemonVaultFamilyRow(family);
+      const row = daemonVaultFamilyRow(family, options.rows);
       if (
         row?.state !== 'active' ||
         !composed(row) ||

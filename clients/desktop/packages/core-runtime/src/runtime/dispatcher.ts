@@ -3,6 +3,7 @@ import {
   CANOPY_NOT_ADMITTED_CODE,
   CANOPY_OUTCOME_UNKNOWN_CODE,
   CanopyCallerDescriptorSchema,
+  CanopyErrorPayloadSchema,
   canopyErrorSchemaDeclaresCode,
   CanopyHostExecutionSchema,
   CanopyStreamCursorSchema,
@@ -27,6 +28,7 @@ import { operationAddressesPairedComputer } from '@canopy/protocol/authority-qua
 
 import {
   CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   canopyCancelledError,
   canopyCapabilityUnavailableError,
   canopyDeadlineExceededError,
@@ -203,12 +205,147 @@ function outcomeUnknownError(
     ...(declared && { code: CANOPY_OUTCOME_UNKNOWN_CODE }),
   });
 }
+const PRE_ADMISSION_TOKEN = Symbol('canopy.preAdmissionToken');
+
+class PreAdmissionToken {
+  public readonly brand = true;
+}
+
+export type CanopyPreAdmissionToken = PreAdmissionToken;
+
+interface PreAdmissionProof {
+  readonly token: PreAdmissionToken;
+  readonly method: string;
+  readonly payload: CanopyErrorPayload;
+}
+
+// A subclass keeps its identity too (a host's own refusal class, such as
+// the desktop Files route's outage refusal, is recognized by `instanceof`);
+// only an accessor `payload`, own or inherited, is rebuilt from the snapshot.
+const isPlainOperationError = (error: CanopyOperationError): boolean => {
+  const descriptor = Object.getOwnPropertyDescriptor(error, 'payload');
+  return (
+    descriptor !== undefined &&
+    descriptor.get === undefined &&
+    descriptor.set === undefined
+  );
+};
+
+/**
+ * A detached, deeply frozen copy of a validated payload: nothing that still
+ * holds the original (a wrapper, a getter, the thrown error) can change it.
+ */
+function frozenPayloadSnapshot(
+  payload: CanopyErrorPayload,
+): CanopyErrorPayload {
+  const freeze = <T>(value: T): T => {
+    if (typeof value === 'object' && value !== null) {
+      for (const inner of Object.values(value)) freeze(inner);
+      Object.freeze(value);
+    }
+    return value;
+  };
+  // A JSON round trip (the payload is validated JSON) shares nothing with the
+  // original, `details` included, and builds plain objects of this realm.
+  const copy: unknown = JSON.parse(JSON.stringify(payload));
+  return freeze(CanopyErrorPayloadSchema.parse(copy));
+}
+
+/**
+ * Pins an operation error whose `payload` is a plain own data property to
+ * one validated payload snapshot, keeping its identity and class; any other
+ * error is rebuilt from the snapshot. Later reads,
+ * by the translation or the transport, see exactly what was validated.
+ */
+function pinOperationError(
+  error: CanopyOperationError,
+  snapshot: CanopyErrorPayload,
+): CanopyOperationError {
+  if (
+    isPlainOperationError(error) &&
+    (error.payload === snapshot ||
+      Reflect.defineProperty(error, 'payload', {
+        value: snapshot,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      }))
+  )
+    return error;
+  return new CanopyOperationError(snapshot, error.runtimeCause);
+}
+
+const activePreAdmissionTokens = new WeakSet<PreAdmissionToken>();
+const dispatcherNotAdmitted = new WeakMap<
+  CanopyOperationError,
+  PreAdmissionProof
+>();
+
+function readPreAdmissionToken(
+  callOptions: unknown,
+): PreAdmissionToken | undefined {
+  if (
+    typeof callOptions !== 'object' ||
+    callOptions === null ||
+    !(PRE_ADMISSION_TOKEN in callOptions)
+  )
+    return undefined;
+  const candidate: unknown = Reflect.get(callOptions, PRE_ADMISSION_TOKEN);
+  return candidate instanceof PreAdmissionToken ? candidate : undefined;
+}
+
+/** Attaches an opaque single-use per-invocation pre-admission token to `callOptions`. */
+export function attachDispatcherPreAdmissionToken<T extends object>(
+  callOptions: T,
+): readonly [T, CanopyPreAdmissionToken] {
+  const token = new PreAdmissionToken();
+  activePreAdmissionTokens.add(token);
+  const tagged: T = { ...callOptions };
+  Reflect.set(tagged, PRE_ADMISSION_TOKEN, token);
+  return [tagged, token];
+}
+
+/** Invalidates a pre-admission token once its invocation finishes. */
+export function releaseDispatcherPreAdmissionToken(
+  token: CanopyPreAdmissionToken,
+): void {
+  activePreAdmissionTokens.delete(token);
+}
+
+/**
+ * Consumes a single-use pre-admission proof bound to `token` and `method`,
+ * returning the immutable payload snapshot recorded by `prepareCall`.
+ */
+export function consumeDispatcherNotAdmittedError(
+  error: unknown,
+  token: CanopyPreAdmissionToken,
+  method: string,
+): CanopyErrorPayload | null {
+  if (!(error instanceof CanopyOperationError)) return null;
+  if (!activePreAdmissionTokens.has(token)) return null;
+  const proof = dispatcherNotAdmitted.get(error);
+  if (!proof || proof.token !== token || proof.method !== method) return null;
+  dispatcherNotAdmitted.delete(error);
+  activePreAdmissionTokens.delete(token);
+  return proof.payload;
+}
+
+const tracksOutcomeUnknown = (d: Definition | undefined): boolean =>
+  d?.kind === 'instruction' &&
+  d.idempotency !== 'keyed' &&
+  canopyErrorSchemaDeclaresCode(d.error, CANOPY_OUTCOME_UNKNOWN_CODE);
+const isSpoofedNotAdmittedPayload = (payload: CanopyErrorPayload): boolean =>
+  payload.code === CANOPY_NOT_ADMITTED_CODE ||
+  (payload.kind === 'not_found' &&
+    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE);
+const retryForDeadlineOp = (d: Definition | undefined): CanopyRetryDirective =>
+  tracksOutcomeUnknown(d) ? { kind: 'never' } : retryForDefinition(d);
 function abortError(
   source: AbortSource,
   definition: Definition,
 ): CanopyOperationError {
   return source === 'deadline'
-    ? canopyDeadlineExceededError(undefined, retryForDefinition(definition))
+    ? canopyDeadlineExceededError(undefined, retryForDeadlineOp(definition))
     : canopyCancelledError();
 }
 /**
@@ -220,23 +357,43 @@ function abortError(
 export function translateCanopyHandlerError(
   definition: Definition,
   error: unknown,
+  validated?: CanopyErrorPayload,
 ): CanopyOperationError {
   if (error instanceof CanopyOperationError) {
-    const normalized =
+    let snapshot = validated;
+    if (snapshot === undefined) {
+      const parsed = CanopyErrorPayloadSchema.safeParse(error.payload);
+      if (!parsed.success)
+        return canopyInternalError(
+          'The operation returned an invalid error.',
+          error,
+        );
+      snapshot = frozenPayloadSnapshot(parsed.data);
+    }
+    const base = pinOperationError(error, snapshot);
+    let normalized =
       'idempotency' in definition &&
       definition.idempotency === 'keyed' &&
-      (error.payload.kind === 'deadline_exceeded' ||
-        error.payload.kind === 'unavailable') &&
-      error.payload.retry.kind === 'same_request'
+      (snapshot.kind === 'deadline_exceeded' ||
+        snapshot.kind === 'unavailable') &&
+      snapshot.retry.kind === 'same_request'
         ? new CanopyOperationError(
             {
-              ...error.payload,
-              retry: { ...error.payload.retry, kind: 'same_idempotency_key' },
+              ...snapshot,
+              retry: { ...snapshot.retry, kind: 'same_idempotency_key' },
             },
             error.runtimeCause,
           )
-        : error;
-    return definition.error.safeParse(normalized.payload).success
+        : base;
+    if (snapshot.code === CANOPY_OUTCOME_UNKNOWN_CODE)
+      normalized = new CanopyOperationError(
+        { ...snapshot, kind: 'unavailable', retry: { kind: 'never' } },
+        error.runtimeCause,
+      );
+    // `base` is pinned to `snapshot`; any other candidate is freshly built.
+    return definition.error.safeParse(
+      normalized === base ? snapshot : normalized.payload,
+    ).success
       ? normalized
       : canopyInternalError('The operation returned an invalid error.', error);
   }
@@ -383,11 +540,12 @@ export function createCanopyDispatcher(
     callOptions: CallOptions,
     onAbort: (error: CanopyOperationError) => void,
   ): PreparedCall => {
+    const token = readPreAdmissionToken(callOptions);
     if (
       state === 'closed' ||
       (state === 'draining' && definition?.kind === 'instruction')
-    )
-      throw canopyNotAdmittedError(
+    ) {
+      const error = canopyNotAdmittedError(
         canopyUnavailableError(undefined, retryForDefinition(definition))
           .payload,
         definition !== undefined &&
@@ -396,6 +554,16 @@ export function createCanopyDispatcher(
             CANOPY_NOT_ADMITTED_CODE,
           ),
       );
+      if (token !== undefined && activePreAdmissionTokens.has(token)) {
+        dispatcherNotAdmitted.set(error, {
+          token,
+          method: name,
+          payload: frozenPayloadSnapshot(error.payload),
+        });
+      }
+      throw error;
+    }
+    if (token !== undefined) activePreAdmissionTokens.delete(token);
     if (!definition) throw canopyCapabilityUnavailableError();
     const metadataSchema =
       definition.kind === 'instruction'
@@ -449,7 +617,7 @@ export function createCanopyDispatcher(
     if (deadlineAt !== undefined && deadlineAt <= Date.now())
       throw canopyDeadlineExceededError(
         undefined,
-        retryForDefinition(definition),
+        retryForDeadlineOp(definition),
       );
     const controller = new AbortController();
     let abortSource: AbortSource | undefined;
@@ -494,7 +662,7 @@ export function createCanopyDispatcher(
       signal: controller.signal,
       ...(execution === undefined ? {} : { execution }),
       ...(definition.kind === 'instruction' &&
-      definition.idempotency === 'keyed'
+      (definition.idempotency === 'keyed' || tracksOutcomeUnknown(definition))
         ? {
             markDispatched: (): void => {
               if (!abortSource) dispatched = true;
@@ -593,7 +761,7 @@ export function createCanopyDispatcher(
           ? outcomeUnknownError(definition)
           : canopyDeadlineExceededError(
               undefined,
-              retryForDefinition(definition),
+              retryForDeadlineOp(definition),
             );
       if (!definition || !('result' in definition))
         throw canopyCapabilityUnavailableError();
@@ -609,16 +777,46 @@ export function createCanopyDispatcher(
           () => undefined,
           () => undefined,
         );
+      if (
+        !running &&
+        error instanceof CanopyOperationError &&
+        dispatcherNotAdmitted.has(error)
+      )
+        throw error;
+      // One validated, frozen snapshot of the handler's payload drives both
+      // the spoof check and the translation; the payload is read once.
+      const rawParsed =
+        error instanceof CanopyOperationError
+          ? CanopyErrorPayloadSchema.safeParse(error.payload)
+          : null;
+      const snapshot =
+        rawParsed?.success === true
+          ? frozenPayloadSnapshot(rawParsed.data)
+          : undefined;
+      const rawSpoofed =
+        snapshot !== undefined && isSpoofedNotAdmittedPayload(snapshot);
+      const safeError =
+        snapshot !== undefined && error instanceof CanopyOperationError
+          ? pinOperationError(error, snapshot)
+          : error;
       const translated = definition
-        ? translateCanopyHandlerError(definition, error)
-        : error instanceof CanopyOperationError
-          ? error
+        ? translateCanopyHandlerError(definition, safeError, snapshot)
+        : safeError instanceof CanopyOperationError
+          ? safeError
           : canopyCapabilityUnavailableError();
       // Once dispatched, a cancel or deadline the handler reports itself is
       // no more definite than one the dispatcher observes.
-      throw call?.dispatched &&
-        (translated.payload.kind === 'cancelled' ||
-          translated.payload.kind === 'deadline_exceeded')
+      const p = translated.payload;
+      const tracked = tracksOutcomeUnknown(definition);
+      const spoofed = rawSpoofed || isSpoofedNotAdmittedPayload(p);
+      throw (running && tracked && spoofed) ||
+        (call?.dispatched &&
+          (p.kind === 'cancelled' ||
+            p.kind === 'deadline_exceeded' ||
+            spoofed ||
+            (tracked &&
+              (p.retry.kind === 'same_request' ||
+                p.retry.kind === 'same_idempotency_key'))))
         ? outcomeUnknownError(definition)
         : translated;
     } finally {

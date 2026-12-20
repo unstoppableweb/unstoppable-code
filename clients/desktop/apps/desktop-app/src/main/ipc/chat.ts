@@ -485,6 +485,7 @@ import {
   notifyCanonicalChatStarted,
   notifyCanonicalChatTerminal,
 } from '../services/active-chat-input';
+import { isApprovalMode } from '@canopy/desktop-shared/lib/approval-engine';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { scheduleSummaryGeneration } from '../lib/worktree-summary-scheduler';
 import {
@@ -6222,7 +6223,7 @@ export function registerChatHandlers(
   // permission mode new chats start in is set in Settings, Permissions
   // (2026-11-23); the in-chat write-back that made a chat's mode the
   // surface default (CAN-3055) is retired.
-  setApprovalModeSetter(async (req) => {
+  setApprovalModeSetter(async (req, options) => {
     const liveMode = getLiveApprovalMode(
       req.projectId,
       req.worktreeId,
@@ -6233,7 +6234,10 @@ export function registerChatHandlers(
       req.worktreeId,
       req.chatId,
     );
-    const currentAuthorityMode = liveMode ?? req.previousMode;
+    // Classify downgrade vs escalation solely from trusted live state here
+    // (never caller-supplied `req.previousMode`). Without a live entry, take
+    // the serialized durable-first path below and inspect saved state there.
+    const currentAuthorityMode = liveMode;
     const restrictsCurrentAuthority =
       currentAuthorityMode !== undefined &&
       isApprovalModeDowngrade(currentAuthorityMode, req.mode);
@@ -6243,9 +6247,14 @@ export function registerChatHandlers(
     const cancelsPendingEscalation =
       pendingMode !== undefined &&
       isApprovalModeDowngrade(pendingMode, req.mode);
+    // Ask is the narrowest mode, so a chat with no live entry (a terminal
+    // restored with its saved mode holds none) is restricted at once too,
+    // never only after its canonical save (CAN-9909).
     const isDowngrade =
-      restrictsCurrentAuthority ||
-      (cancelsPendingEscalation && !widensCurrentAuthority);
+      (currentAuthorityMode === undefined && req.mode === 'ask') ||
+      (currentAuthorityMode !== undefined &&
+        (restrictsCurrentAuthority ||
+          (cancelsPendingEscalation && !widensCurrentAuthority)));
     const transitionGeneration = beginApprovalModeTransition(
       req.projectId,
       req.worktreeId,
@@ -6267,9 +6276,7 @@ export function registerChatHandlers(
       );
       const revokesFullAccess =
         req.mode !== 'full-access' &&
-        (liveMode === 'full-access' ||
-          pendingMode === 'full-access' ||
-          req.previousMode === 'full-access');
+        (liveMode === 'full-access' || pendingMode === 'full-access');
       const runtimeUpdates = Promise.allSettled([
         session
           ? revokesFullAccess
@@ -6360,15 +6367,75 @@ export function registerChatHandlers(
             transitionGeneration,
           )
         ) {
+          options?.onAbandoned?.();
           return;
         }
-        const serializedPreviousMode =
-          getLiveApprovalMode(req.projectId, req.worktreeId, req.chatId) ??
-          req.previousMode;
+        let serializedPreviousMode: ApprovalMode | undefined =
+          getLiveApprovalMode(req.projectId, req.worktreeId, req.chatId);
+        if (serializedPreviousMode === undefined) {
+          // A failed read stays undefined, so unknown authority fails closed
+          // on rollback.
+          const persistedMode = (
+            await readCanonicalChatTab(
+              req.projectId,
+              req.worktreeId,
+              req.chatId,
+            )
+          )?.approvalMode;
+          if (persistedMode !== undefined && isApprovalMode(persistedMode)) {
+            serializedPreviousMode = persistedMode;
+          }
+        }
+        options?.onPreviousMode?.(serializedPreviousMode);
+        if (
+          !isApprovalModeTransitionCurrent(
+            req.projectId,
+            req.worktreeId,
+            req.chatId,
+            transitionGeneration,
+          )
+        ) {
+          options?.onAbandoned?.();
+          return;
+        }
         const isEscalation =
-          serializedPreviousMode !== undefined &&
-          isApprovalModeDowngrade(req.mode, serializedPreviousMode);
+          serializedPreviousMode === undefined
+            ? req.mode !== 'ask'
+            : isApprovalModeDowngrade(req.mode, serializedPreviousMode);
+        // A remote controller unpaired while this request waited must not
+        // widen this machine's mode: re-run its pairing check right before a
+        // more permissive mode is saved or applied (CAN-9909).
+        const pairingRevoked = (): boolean =>
+          isEscalation &&
+          options?.commitGuard !== undefined &&
+          !options.commitGuard();
+        if (pairingRevoked()) {
+          options?.onAbandoned?.();
+          return;
+        }
 
+        // A narrowing from the saved mode (no live entry, so it was not handled
+        // above) restricts this machine and the chat's terminal before the
+        // canonical save, so a stalled or failed save never leaves the wider
+        // saved mode running (CAN-9909).
+        if (
+          !isEscalation &&
+          serializedPreviousMode !== undefined &&
+          serializedPreviousMode !== req.mode
+        ) {
+          setLiveApprovalMode(
+            req.projectId,
+            req.worktreeId,
+            req.chatId,
+            req.mode,
+          );
+          await getClaudeTerminalSessionService().setApprovalMode(
+            req.projectId,
+            req.worktreeId,
+            req.chatId,
+            req.mode,
+          );
+        }
         // A more permissive mode must be durable before any live process can use
         // it. Restrictive transitions are handled above before entering the
         // durable-operation queue.
@@ -6378,6 +6445,26 @@ export function registerChatHandlers(
           req.chatId,
           req.mode,
         );
+        // A newer transition that overtook this one while it saved runs after
+        // this slot, so restoring the saved mode here never overwrites a newer
+        // request's save: an overtaken escalation must not leave the wider mode
+        // saved, even when the newer request never commits (CAN-9909).
+        const restoreSavedModeAfterOvertaken = async (): Promise<void> => {
+          options?.onAbandoned?.();
+          if (!isEscalation) return;
+          const savedMode = serializedPreviousMode ?? 'ask';
+          await commitCanonicalApprovalMode(
+            req.projectId,
+            req.worktreeId,
+            req.chatId,
+            clampToLiveApprovalMode(
+              req.projectId,
+              req.worktreeId,
+              req.chatId,
+              savedMode,
+            ) ?? savedMode,
+          );
+        };
         const session = approvalModeHandle(
           req.projectId,
           req.worktreeId,
@@ -6405,6 +6492,14 @@ export function registerChatHandlers(
           await session.setApprovalMode(currentRestriction);
         };
         try {
+          // Revoked after the save: the catch below restores every owner
+          // to the previous mode, as for any failed escalation.
+          if (pairingRevoked()) {
+            options?.onAbandoned?.();
+            throw new Error(
+              'Remote pairing ended before the approval mode change applied',
+            );
+          }
           if (session) {
             if (
               !isApprovalModeTransitionCurrent(
@@ -6414,10 +6509,22 @@ export function registerChatHandlers(
                 transitionGeneration,
               )
             ) {
+              await restoreSavedModeAfterOvertaken();
               return;
             }
-            await session.setApprovalMode(req.mode);
-            sessionModeUpdated = true;
+            if (
+              req.mode !== 'full-access' &&
+              serializedPreviousMode === 'full-access'
+            ) {
+              await destroySession(req.projectId, req.worktreeId, req.chatId, {
+                retainDelegations: true,
+              });
+            } else {
+              // A live run queues the change on its worker: the pairing check
+              // runs again where it applies, so it never widens after unpairing.
+              await session.setApprovalMode(req.mode, () => !pairingRevoked());
+              sessionModeUpdated = true;
+            }
           }
           if (
             !isApprovalModeTransitionCurrent(
@@ -6430,7 +6537,14 @@ export function registerChatHandlers(
             if (sessionModeUpdated) {
               await reapplyCurrentRestriction();
             }
+            await restoreSavedModeAfterOvertaken();
             return;
+          }
+          if (pairingRevoked()) {
+            options?.onAbandoned?.();
+            throw new Error(
+              'Remote pairing ended before the approval mode change applied',
+            );
           }
           updateQueuedHookChatApprovalMode({
             projectId: req.projectId,
@@ -6459,17 +6573,24 @@ export function registerChatHandlers(
               transitionGeneration,
             )
           ) {
-            await reapplyCurrentRestriction();
+            try {
+              await reapplyCurrentRestriction();
+            } finally {
+              // Overtaken and failed (also when the pairing ended): the wider
+              // mode saved above must not stay saved (CAN-9909).
+              await restoreSavedModeAfterOvertaken().catch(() => undefined);
+            }
             throw error;
           }
-          if (isEscalation && serializedPreviousMode !== undefined) {
+          if (isEscalation) {
+            const targetRollbackMode = serializedPreviousMode ?? 'ask';
             const rollbackMode =
               clampToLiveApprovalMode(
                 req.projectId,
                 req.worktreeId,
                 req.chatId,
-                serializedPreviousMode,
-              ) ?? serializedPreviousMode;
+                targetRollbackMode,
+              ) ?? targetRollbackMode;
             try {
               updateQueuedHookChatApprovalMode({
                 projectId: req.projectId,

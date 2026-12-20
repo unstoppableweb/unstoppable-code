@@ -263,11 +263,6 @@ export interface AppAdvisorStore {
   ) => void;
   /** Turns the floating chat into the Orchestrator page in the main window. */
   expandDialog: () => void;
-  /**
-   * Moves the Orchestrator into its separate window, where its in-app
-   * browser panels show.
-   */
-  openSeparateWindow: () => void;
   closeDialog: () => void;
   /**
    * Closes the page only if main still has it docked (CAN-9059: Back).
@@ -754,14 +749,6 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       })
       .catch((error: unknown) => {
         opening.failed();
-        reportClientAppError(error);
-      });
-  },
-  openSeparateWindow: (): void => {
-    void window.api.appAdvisor
-      .openWindow({ layout: 'full', focus: true })
-      .then((state) => get().syncWindowState(state))
-      .catch((error: unknown) => {
         reportClientAppError(error);
       });
   },

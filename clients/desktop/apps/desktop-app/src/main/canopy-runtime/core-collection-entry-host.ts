@@ -37,6 +37,7 @@ import type { ShareFailureKind } from '@canopy/protocol/sharing';
 import { PipelinePackageInvalidError } from '@canopy/execution-engine/node/pipelines/package-contract';
 import type {
   AnalyzeSubjectCapabilityPackageInput,
+  PipelinePackageRequirementProbe,
   probePipelinePackageRequirement,
 } from '../pipelines/pipeline-package-service';
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
@@ -105,6 +106,7 @@ export interface DesktopCollectionEntryStore {
     remoteId: string,
     fromPublicShare: boolean,
     signal: AbortSignal,
+    deadlineAt?: number,
   ): Promise<{
     contentHash: string;
     package: PipelinePackageRef | null;
@@ -135,7 +137,40 @@ const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
  * (RENDERER_RELAY_LIMITS.maxReplyBytes), past which it is refused as too large.
  */
 const READINESS_MAX_ANSWER_BYTES = 1024 * 1024;
-const READINESS_PROBE_CONCURRENCY = 8;
+
+/**
+ * How long before the request's deadline a readiness read's daemon MCP reads
+ * stop (CAN-10589), so a stalled read leaves its rows unknown and the rest of
+ * the answer still arrives. 3 s: the probes and the reply after that are
+ * in-process.
+ */
+const READINESS_MCP_READ_MARGIN_MS = 3_000;
+
+/**
+ * Aborts with `signal` or {@link READINESS_MCP_READ_MARGIN_MS} before
+ * `deadlineAt`; without a deadline, with `signal` alone.
+ */
+function readinessMcpDeadline(
+  signal: AbortSignal,
+  deadlineAt: number | undefined,
+): { readonly signal: AbortSignal; done(): void } {
+  if (deadlineAt === undefined) return { signal, done: () => undefined };
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  const timer = setTimeout(
+    abort,
+    Math.max(0, deadlineAt - READINESS_MCP_READ_MARGIN_MS - Date.now()),
+  );
+  if (signal.aborted) abort();
+  else signal.addEventListener('abort', abort, { once: true });
+  return {
+    signal: controller.signal,
+    done: () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    },
+  };
+}
 
 function stillWanted(signal: AbortSignal): void {
   if (signal.aborted) throw new Error('The readiness read was cancelled.');
@@ -230,38 +265,19 @@ function answerable(
 }
 
 /**
- * The requirement probe for one readiness read: once per kind and name (all
- * it reads), at most 8 at a time, and none once the read is cancelled.
+ * The requirement probe for one readiness read: none once the read is
+ * cancelled. `evaluatePipelinePackageRequirements` runs it once per kind and
+ * name, at most 8 at a time, over one device MCP index read (CAN-10589).
  */
-function boundedProbe(
+function cancellableProbe(
   probe: typeof probePipelinePackageRequirement,
   signal: AbortSignal,
-): typeof probePipelinePackageRequirement {
-  const answers = new Map<string, ReturnType<typeof probe>>();
-  const waiting: Array<() => void> = [];
-  let running = 0;
-  const run: typeof probe = async (requirement) => {
-    if (running < READINESS_PROBE_CONCURRENCY) running += 1;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
-    try {
-      // PATH probes are synchronous; yield so a cancel can land between them.
-      await setImmediate();
-      stillWanted(signal);
-      return await probe(requirement);
-    } finally {
-      // A finished probe hands its slot to the next one waiting.
-      const next = waiting.shift();
-      if (next) next();
-      else running -= 1;
-    }
-  };
-  return (requirement) => {
-    const key = `${requirement.kind}:${requirement.displayName}`;
-    const known = answers.get(key);
-    if (known) return known;
-    const answer = run(requirement);
-    answers.set(key, answer);
-    return answer;
+): PipelinePackageRequirementProbe {
+  return async (requirement, batch) => {
+    // PATH probes are synchronous; yield so a cancel can land between them.
+    await setImmediate();
+    stillWanted(signal);
+    return probe(requirement, batch);
   };
 }
 
@@ -502,82 +518,94 @@ const defaultStore: DesktopCollectionEntryStore = {
     (
       await import('../canopy-cloud/client')
     ).resolveCanopyCloudCredentialContextWithCapability(COLLECTIONS_CAPABILITY),
-  importReadiness: async (remoteId, fromPublicShare, signal) => {
-    const service = await import('../pipelines/pipeline-package-service');
-    // The shared MCP status read evicts a token bound to an upstream other
-    // than the local server's, as every status read does; a share names only
-    // which local server is read.
-    const probe = boundedProbe(service.probePipelinePackageRequirement, signal);
-    if (!fromPublicShare) {
-      // The import readiness channel's own capability check and read.
-      const [client, context, handlers, server] = await Promise.all([
-        import('../canopy-cloud/client'),
-        import('../lib/resource-context'),
-        import('../collections/collection-handlers'),
-        import('../collections/canopy-server-client'),
-      ]);
+  importReadiness: async (remoteId, fromPublicShare, signal, deadlineAt) => {
+    const mcpDeadline = readinessMcpDeadline(signal, deadlineAt);
+    try {
+      const service = await import('../pipelines/pipeline-package-service');
+      // The shared MCP status read evicts a token bound to an upstream other
+      // than the local server's, as every status read does; a share names only
+      // which local server is read.
+      const probe = cancellableProbe(
+        service.probePipelinePackageRequirement,
+        signal,
+      );
+      if (!fromPublicShare) {
+        // The import readiness channel's own capability check and read.
+        const [client, context, handlers, server] = await Promise.all([
+          import('../canopy-cloud/client'),
+          import('../lib/resource-context'),
+          import('../collections/collection-handlers'),
+          import('../collections/canopy-server-client'),
+        ]);
+        const account = await context.resourceAccountSnapshot();
+        const selection = context.resourceContextEnabled()
+          ? await context.resourceContextSnapshot()
+          : undefined;
+        try {
+          // Explicit credentials, so live discovery saves nothing to the account.
+          await client.assertCanopyCloudCapability(
+            COLLECTIONS_CAPABILITY,
+            await client.resolveCanopyCloudCredentialContext(),
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted) throw error;
+          throw new ReadinessCapabilityError(error);
+        }
+        const { collection, requirements } =
+          await handlers.inspectSharedCollectionImport(remoteId, {
+            getCollection: async (id) => {
+              stillWanted(signal);
+              const shared = await server.getSharedCollection(id, signal);
+              answerable(remoteId, shared);
+              return shared;
+            },
+            probeRequirement: probe,
+            mcpReadSignal: mcpDeadline.signal,
+          });
+        // The probes awaited after the share read; the account or the
+        // selected context may have moved.
+        await context.assertResourceAccountSnapshot(account);
+        if (selection !== undefined)
+          await context.assertResourceContextSnapshot(selection);
+        return {
+          contentHash: collection.contentHash,
+          package: collection.package ?? null,
+          requirements,
+        };
+      }
+      const [{ getPublicCollectionShareSnapshot }, context] = await Promise.all(
+        [
+          import('../canopy-cloud/public-share-client'),
+          import('../lib/resource-context'),
+        ],
+      );
+      // The probes read the signed-in account's MCP connections.
       const account = await context.resourceAccountSnapshot();
       const selection = context.resourceContextEnabled()
         ? await context.resourceContextSnapshot()
         : undefined;
-      try {
-        // Explicit credentials, so live discovery saves nothing to the account.
-        await client.assertCanopyCloudCapability(
-          COLLECTIONS_CAPABILITY,
-          await client.resolveCanopyCloudCredentialContext(),
-          signal,
-        );
-      } catch (error) {
-        if (signal.aborted) throw error;
-        throw new ReadinessCapabilityError(error);
-      }
-      const { collection, requirements } =
-        await handlers.inspectSharedCollectionImport(remoteId, {
-          getCollection: async (id) => {
-            stillWanted(signal);
-            const shared = await server.getSharedCollection(id, signal);
-            answerable(remoteId, shared);
-            return shared;
-          },
-          probeRequirement: probe,
-        });
-      // The probes awaited after the share read; the account or the
-      // selected context may have moved.
+      stillWanted(signal);
+      const snapshot = await getPublicCollectionShareSnapshot(remoteId, signal);
+      answerable(remoteId, snapshot);
+      const readiness = snapshot.package
+        ? await service.evaluatePipelinePackageRequirements(
+            snapshot.package.environmentRequirements,
+            probe,
+            { mcpReadSignal: mcpDeadline.signal },
+          )
+        : null;
       await context.assertResourceAccountSnapshot(account);
       if (selection !== undefined)
         await context.assertResourceContextSnapshot(selection);
       return {
-        contentHash: collection.contentHash,
-        package: collection.package ?? null,
-        requirements,
+        contentHash: snapshot.contentHash,
+        package: snapshot.package ?? null,
+        requirements: readiness?.requirements ?? [],
       };
+    } finally {
+      mcpDeadline.done();
     }
-    const [{ getPublicCollectionShareSnapshot }, context] = await Promise.all([
-      import('../canopy-cloud/public-share-client'),
-      import('../lib/resource-context'),
-    ]);
-    // The probes read the signed-in account's MCP connections.
-    const account = await context.resourceAccountSnapshot();
-    const selection = context.resourceContextEnabled()
-      ? await context.resourceContextSnapshot()
-      : undefined;
-    stillWanted(signal);
-    const snapshot = await getPublicCollectionShareSnapshot(remoteId, signal);
-    answerable(remoteId, snapshot);
-    const readiness = snapshot.package
-      ? await service.evaluatePipelinePackageRequirements(
-          snapshot.package.environmentRequirements,
-          probe,
-        )
-      : null;
-    await context.assertResourceAccountSnapshot(account);
-    if (selection !== undefined)
-      await context.assertResourceContextSnapshot(selection);
-    return {
-      contentHash: snapshot.contentHash,
-      package: snapshot.package ?? null,
-      requirements: readiness?.requirements ?? [],
-    };
   },
   liveShare: async (remoteId, fromPublicShare, signal) => {
     if (fromPublicShare) {
@@ -858,12 +886,18 @@ export function createDesktopCollectionEntryHost(
       remoteId,
       fromPublicShare,
       signal,
+      deadlineAt,
     ): Promise<CollectionImportReadinessRead> {
       let read: Awaited<
         ReturnType<DesktopCollectionEntryStore['importReadiness']>
       >;
       try {
-        read = await store.importReadiness(remoteId, fromPublicShare, signal);
+        read = await store.importReadiness(
+          remoteId,
+          fromPublicShare,
+          signal,
+          deadlineAt,
+        );
       } catch (error) {
         if (signal.aborted) throw error;
         const refusal = await readinessFailure(error);
@@ -939,6 +973,9 @@ export function createDesktopCollectionEntryHost(
               : {}),
             checkpoint: stillWanted,
             signal,
+            ...(request.deadlineAt !== undefined && {
+              deadlineAt: request.deadlineAt,
+            }),
             shareCurrent: async () => {
               const now = await store.liveShare(
                 request.remoteId,
@@ -961,7 +998,10 @@ export function createDesktopCollectionEntryHost(
               const { requirements: probed } =
                 await service.evaluatePipelinePackageRequirements(
                   requirements,
-                  boundedProbe(service.probePipelinePackageRequirement, signal),
+                  cancellableProbe(
+                    service.probePipelinePackageRequirement,
+                    signal,
+                  ),
                 );
               return requirements.filter(
                 (_, index) => probed[index]?.status === 'missing',

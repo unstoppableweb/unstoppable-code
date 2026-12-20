@@ -189,6 +189,7 @@ import { registerReferencePreviewHandlers } from './reference-previews';
 import {
   getBrowserService,
   setBrowserService,
+  type BrowserViewPlacement,
 } from '../browser/browser-service';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
@@ -242,6 +243,10 @@ export interface WindowAccessors {
   unsavedCloseGuard?: UnsavedCloseGuard;
   /** Runs after a browser view joins a window (see `BrowserServiceOptions`). */
   onBrowserViewAttached?: (window: BrowserWindow) => void;
+  /** Where a host window's renderer shows (see `BrowserServiceOptions`). */
+  resolveBrowserViewPlacement?: (
+    host: BrowserWindow,
+  ) => BrowserViewPlacement | null;
 }
 
 export interface DesktopCanopyRuntimeAccessors {
@@ -476,6 +481,7 @@ export function registerAllIpcHandlers(
           ? accessors.getAppAdvisorWindow()
           : getMainWindow(),
       accessors.onBrowserViewAttached,
+      accessors.resolveBrowserViewPlacement,
     ),
   );
   registerFeatureFlagHandlers(getMainWindow);

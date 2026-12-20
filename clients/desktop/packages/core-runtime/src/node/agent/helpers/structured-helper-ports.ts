@@ -327,6 +327,8 @@ export interface HelperQueue {
   enqueue<T>(options: {
     priority: BackgroundHelperPriority;
     task: () => Promise<T>;
+    /** If aborted before the task begins, the pending entry is dropped immediately. */
+    signal?: AbortSignal;
   }): Promise<T>;
   /** Rejects queued work and refuses new work; a running task finishes. */
   shutdown(): void;

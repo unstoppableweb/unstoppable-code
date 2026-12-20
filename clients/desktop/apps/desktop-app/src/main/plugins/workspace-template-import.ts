@@ -31,8 +31,8 @@ import {
   getPublicBlueprintPackageBlob,
 } from '../canopy-cloud/workspace-template-client';
 import {
-  getMcpServerStatusByCatalogId,
-  getMcpServerStatusByName,
+  mcpServerStatusLookups,
+  type McpServerStatusLookups,
 } from '../mcp/connection-status';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
 import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-servers';
@@ -40,14 +40,41 @@ import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-se
 export interface WorkspaceTemplateImportDependencies {
   prepareRefs(refs: readonly PinnedShareablePluginRef[]): Promise<unknown>;
   matchRefs: typeof matchSharedImportRefs;
-  writeCustomSkill(input: { skillName: string; rawSkill: string }): {
-    skillName: string;
-  };
+  writeCustomSkill(input: { skillName: string; rawSkill: string }):
+    | {
+        skillName: string;
+      }
+    | Promise<{
+        skillName: string;
+      }>;
 }
 
 export interface ResolvedDesktopWorkspaceTemplate {
   selections: ChatTabPluginSelections;
   unresolvedRefs: string[];
+}
+
+interface TemplatePackageInstallDependencies {
+  getPackage: typeof getPublicBlueprintPackage;
+  getBlob: typeof getPublicBlueprintPackageBlob;
+  installPackage: typeof installSubjectCapabilityPackage;
+  getMcpByCatalogId(catalogId: string): Promise<McpServerStatusEntry | null>;
+  getMcpByName(name: string): Promise<McpServerStatusEntry | null>;
+}
+
+function defaultTemplatePackageInstallDependencies(): TemplatePackageInstallDependencies {
+  // One device index for the whole batch, read only once a package names an
+  // MCP server.
+  let lookups: McpServerStatusLookups | undefined;
+  const mcp = (): McpServerStatusLookups =>
+    (lookups ??= mcpServerStatusLookups());
+  return {
+    getPackage: getPublicBlueprintPackage,
+    getBlob: getPublicBlueprintPackageBlob,
+    installPackage: installSubjectCapabilityPackage,
+    getMcpByCatalogId: (catalogId) => mcp().byCatalogId(catalogId),
+    getMcpByName: (name) => mcp().byName(name),
+  };
 }
 
 export async function installDesktopWorkspaceTemplateCapabilityPackages(
@@ -61,19 +88,7 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(
       package: PipelinePackageSummary;
     }>;
   },
-  dependencies: {
-    getPackage: typeof getPublicBlueprintPackage;
-    getBlob: typeof getPublicBlueprintPackageBlob;
-    installPackage: typeof installSubjectCapabilityPackage;
-    getMcpByCatalogId(catalogId: string): Promise<McpServerStatusEntry | null>;
-    getMcpByName(name: string): Promise<McpServerStatusEntry | null>;
-  } = {
-    getPackage: getPublicBlueprintPackage,
-    getBlob: getPublicBlueprintPackageBlob,
-    installPackage: installSubjectCapabilityPackage,
-    getMcpByCatalogId: getMcpServerStatusByCatalogId,
-    getMcpByName: getMcpServerStatusByName,
-  },
+  dependencies: TemplatePackageInstallDependencies = defaultTemplatePackageInstallDependencies(),
 ): Promise<{
   skillRefs: Array<{ sourceId: string; skillName: string }>;
   mcpServerRefs: Array<{ serverId: string; configId: string }>;
@@ -99,6 +114,22 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(
       item.package.digest,
       clientKey,
     );
+    // Before this package's install, so a refused read writes nothing for it.
+    for (const requirement of download.manifest.environmentRequirements) {
+      if (requirement.kind !== 'mcp') continue;
+      const status =
+        (await dependencies.getMcpByCatalogId(requirement.displayName)) ??
+        (await dependencies.getMcpByName(requirement.displayName));
+      const config = status?.configs[0];
+      if (!status || !config) {
+        unmetRequirements.set(requirement.id, requirement);
+        continue;
+      }
+      mcpServerRefs.set(`${status.serverId}/${config.configId}`, {
+        serverId: status.serverId,
+        configId: config.configId,
+      });
+    }
     const result = await dependencies.installPackage({
       owner: { kind: 'blueprint', localId: input.projectId },
       originExternalId: input.externalId,
@@ -120,21 +151,6 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(
       installed.set(skill.localName, {
         sourceId: CUSTOM_SOURCE_ID,
         skillName: skill.localName,
-      });
-    }
-    for (const requirement of download.manifest.environmentRequirements) {
-      if (requirement.kind !== 'mcp') continue;
-      const status =
-        (await dependencies.getMcpByCatalogId(requirement.displayName)) ??
-        (await dependencies.getMcpByName(requirement.displayName));
-      const config = status?.configs[0];
-      if (!status || !config) {
-        unmetRequirements.set(requirement.id, requirement);
-        continue;
-      }
-      mcpServerRefs.set(`${status.serverId}/${config.configId}`, {
-        serverId: status.serverId,
-        configId: config.configId,
       });
     }
   }
@@ -183,7 +199,7 @@ export async function resolveDesktopWorkspaceTemplate(
   const customSkills = new Map<string, string>();
   for (const customSkill of document.customSkills) {
     if (customSkills.has(customSkill.clientKey)) continue;
-    const written = dependencies.writeCustomSkill({
+    const written = await dependencies.writeCustomSkill({
       skillName: customSkill.name,
       rawSkill: customSkill.rawSkill,
     });

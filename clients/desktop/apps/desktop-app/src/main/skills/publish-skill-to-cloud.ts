@@ -45,11 +45,15 @@ import {
   readLinkedCopy,
 } from '../cloud-copy/audience';
 import {
+  clearCloudCopyConsentInDaemon,
+  setCloudCopyConsentInDaemon,
+} from '../lib/daemon-skill-write-route';
+import {
   CloudCopyConsentStore,
   type CloudCopyConsent,
 } from './cloud-copy-consents';
 import { CUSTOM_SOURCE_ID, getSkillsRootDir } from './paths';
-import { skillLinkGeneration } from './skill-link-log';
+import { skillLinkStamp } from './skill-link-log';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
@@ -273,10 +277,8 @@ const defaultDeps: PublishSkillDeps = {
       since,
       options,
     ),
-  writeConsent: (localId, consent) => {
-    consentStore().set(localId, consent);
-    return Promise.resolve();
-  },
+  writeConsent: (localId, consent) =>
+    setCloudCopyConsentInDaemon(localId, consent),
   now: () => new Date().toISOString(),
 };
 
@@ -387,7 +389,7 @@ export async function publishSkillToCloud(
   // so the update below starts from the hash the cloud has.
   await settleLinkWrites([...linkWrites.keys()], deps);
   // Before the skill is read by name, so its link follows a rename.
-  const linkSince = skillLinkGeneration();
+  const linkSince = skillLinkStamp();
   const named = (candidate: InstalledSkillInfo): boolean =>
     candidate.sourceId === sourceId && candidate.name === skillName;
   const landed = linkWritesLanded;
@@ -667,7 +669,7 @@ const defaultUnpublishDeps: UnpublishSkillDeps = {
     ),
   // Consent first: if its write fails, the link stays and a retry can finish.
   clearLink: async (remoteId) => {
-    consentStore().clearByRemoteId(remoteId);
+    await clearCloudCopyConsentInDaemon(remoteId);
     await (
       await import('./skill-service')
     ).clearSkillRemoteMetadataByRemoteId(remoteId);
@@ -1136,7 +1138,7 @@ export async function keepCloudSkillsInStep(
     const links = await inTime(settleLinkWrites(remoteIds, deps));
     if (links === null)
       return held === undefined ? outcome : nameLastCopies(held.value);
-    const linkSince = skillLinkGeneration();
+    const linkSince = skillLinkStamp();
     const landed = linkWritesLanded;
     let loaded = await inTime(deps.loadSkills());
     if (loaded === null) return outcome;

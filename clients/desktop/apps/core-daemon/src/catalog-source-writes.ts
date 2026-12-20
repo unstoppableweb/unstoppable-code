@@ -1,4 +1,5 @@
 import {
+  canopyCancelledError,
   CanopyOperationError,
   defineRuntimeModule,
   type CanopyHandlerContext,
@@ -33,12 +34,22 @@ import type { DaemonCatalogSourceHost } from './marketplace-add-host';
 
 const UPSERT = 'core.catalog.source.upsert' as const;
 const DELETE = 'core.catalog.source.delete' as const;
+const REFRESH = 'core.catalog.source.refresh' as const;
 
 function declined(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
     message:
       'This catalog source change runs in the desktop app. Nothing was written yet.',
+    retry: { kind: 'never' },
+  });
+}
+
+function refreshCliUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'core.catalog.refreshUnavailable',
+    message: 'No source could be refreshed.',
     retry: { kind: 'never' },
   });
 }
@@ -77,7 +88,7 @@ export function createDaemonCatalogSourceWrites(options: {
       readSelection: notHere,
       replaceGlobalSelection: notHere,
       replaceWorkspaceSelection: notHere,
-      refreshSources: notHere,
+      refreshSources: host.refreshSources,
       findPlugin: notHere,
       installPlugin: notHere,
       listSources: () => host.listSources(),
@@ -88,18 +99,21 @@ export function createDaemonCatalogSourceWrites(options: {
     };
     return createCoreCatalogHandlers({ host: sourceHost, runs });
   };
-  const served = async <R>(
-    context: CanopyHandlerContext,
-    call: (
-      handlers: ReturnType<typeof createCoreCatalogHandlers>,
-    ) => Promise<R>,
-  ): Promise<R> => {
+  const assertPeerGrant = (context: CanopyHandlerContext): void => {
     if (!context.caller.grants.includes(CORE_CATALOG_PLUGIN_WRITE_GRANTS.local))
       throw new CanopyOperationError({
         kind: 'permission_denied',
         message: 'Catalog sources are changed through the desktop app.',
         retry: { kind: 'never' },
       });
+  };
+  const served = async <R>(
+    context: CanopyHandlerContext,
+    call: (
+      handlers: ReturnType<typeof createCoreCatalogHandlers>,
+    ) => Promise<R>,
+  ): Promise<R> => {
+    assertPeerGrant(context);
     try {
       host.assertRuns();
     } catch {
@@ -121,6 +135,7 @@ export function createDaemonCatalogSourceWrites(options: {
       instructions: {
         [UPSERT]: CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS[UPSERT],
         [DELETE]: CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS[DELETE],
+        [REFRESH]: CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS[REFRESH],
       },
       streams: {},
     },
@@ -135,6 +150,34 @@ export function createDaemonCatalogSourceWrites(options: {
           served(context, (handlers) =>
             Promise.resolve(handlers.instructions[DELETE](params, context)),
           ),
+        // CAN-9911 L5: core-daemon owns the whole refresh with no main
+        // fallback. Check CLI availability synchronously before admission on
+        // new requests only, so recorded keys still replay and reused keys
+        // still report conflict.
+        [REFRESH]: async (params, context) => {
+          assertPeerGrant(context);
+          if (context.signal.aborted) throw canopyCancelledError();
+          const hasBothProviders =
+            params.providers.length === 2 &&
+            params.providers.includes('claude') &&
+            params.providers.includes('codex');
+          if (hasBothProviders) {
+            const state = await runs.receiptState({
+              kind: REFRESH,
+              context,
+              params,
+            });
+            if (context.signal.aborted) throw canopyCancelledError();
+            if (state === 'none') {
+              try {
+                host.assertRuns();
+              } catch {
+                throw refreshCliUnavailable();
+              }
+            }
+          }
+          return handlersFor({}).instructions[REFRESH](params, context);
+        },
       },
       streams: {},
     },

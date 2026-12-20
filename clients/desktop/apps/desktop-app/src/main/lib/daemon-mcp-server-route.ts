@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -11,6 +12,7 @@ import {
 } from '@canopy/core-runtime/runtime/errors';
 import {
   CATALOG_GRANTS,
+  CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   CatalogMcpServerSaveParamsSchema,
   McpServerDataViewSchema,
@@ -80,7 +82,8 @@ import { getSecureStorageFailure } from './secure-storage-policy';
  * S11a). Device-local registry reads, status list, tools cache reads, and
  * standalone detected-server listing route to the daemon on macOS, Linux, and
  * Windows. CAN-10242 adds the config toggle, which carries main's toggle
- * writes. Writes (`save`, `delete`, `config.setEnabled`) require
+ * writes, and sends the window's delete as revision 2 to a daemon that
+ * offers it. Writes (`save`, `delete`, `config.setEnabled`) require
  * `core.catalog.write`
  * (`DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS`, granted only to the launching
  * desktop's proven peer) and also route on all three; an attached desktop that
@@ -206,15 +209,33 @@ const outage = daemonOutageError;
  * applied, so the same code-free unavailable (retry never) presents
  * refresh-first copy, never "try again".
  */
-const unconfirmedWrite = daemonUnconfirmedWriteError;
+const unconfirmedWrites = new WeakSet<object>();
+
+function unconfirmedWrite(): CanopyOperationError {
+  const error = daemonUnconfirmedWriteError();
+  unconfirmedWrites.add(error);
+  return error;
+}
 
 /**
  * A write sent without a usable reply, outside a window: it may have been
  * applied, so it is never replayed in process (CAN-9911).
  */
 function droppedBeforeConfirming(operation: string): Error {
-  return new Error(
+  const error = new Error(
     `Core daemon connection dropped before confirming ${operation}; reload and retry.`,
+  );
+  unconfirmedWrites.add(error);
+  return error;
+}
+
+/**
+ * True for the route's own "may have been applied" refusal of a sent write
+ * (CAN-10242), so a flow can report it with its own effects-unknown code.
+ */
+export function isUnconfirmedMcpServerWrite(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && unconfirmedWrites.has(error)
   );
 }
 
@@ -398,6 +419,7 @@ function unansweredWrite(error: unknown): boolean {
  * fence's own error thrown as is, until W2b.
  */
 const UNANSWERED_AS_UNCONFIRMED = new Set<string>([
+  'core.catalog.mcpServer.delete',
   'core.catalog.mcpServer.config.setEnabled',
 ]);
 
@@ -550,6 +572,14 @@ function translateDomainError(operation: string, error: unknown): unknown {
       'publication_failed',
     );
   }
+  // The definition is still stored, so the server is not reported unlinked.
+  if (payload.code === 'core.catalog.mcpServer.unlinkFailed') {
+    return new McpOrdinaryRemovalError(
+      'serverUnlink',
+      'unknown',
+      'publication_failed',
+    );
+  }
   if (
     operation === 'core.catalog.mcpServer.delete' &&
     payload.kind === 'failed_precondition'
@@ -594,6 +624,11 @@ interface RunOnDaemonOptions<T> {
    * refuses as thrown and sends nothing (the caller's scope check).
    */
   readonly beforeSend?: () => Promise<void>;
+  /**
+   * Runs before `serializeDaemonCall`, given the session: a failure refuses
+   * as thrown and sends nothing.
+   */
+  readonly beforeTurn?: (session: ElectronDaemonClient) => Promise<void>;
   /**
    * Invoked when the daemon connection drops AFTER a mutation was sent.
    * Returning a defined value reconciles an already-persisted mutation without
@@ -663,6 +698,8 @@ async function routeOnDaemon<T>(
     return { served: false, reason: session.reason };
   }
   try {
+    const beforeTurn = options?.beforeTurn;
+    if (beforeTurn) await localStep(() => beforeTurn(session));
     const beforeSend = options?.beforeSend;
     const runCall = async (): Promise<T> => {
       if (beforeSend) await localStep(beforeSend);
@@ -1014,22 +1051,62 @@ export function saveMcpServerInDaemon(
   );
 }
 
+function offersDeleteRevisionTwo(session: ElectronDaemonClient): boolean {
+  return (
+    (session.manifest.schemaRevisions?.get('core.catalog.mcpServer.delete') ??
+      1) >= CORE_CATALOG_MCP_SERVER_DELETE_REVISION
+  );
+}
+
+/**
+ * The window's delete, which removes whatever is stored (no precondition).
+ * Main clears the server's sign-ins after a confirmed delete (CAN-10242).
+ * An in-process run calls `admitted` in its disk turn right before its first
+ * publication (the unlink, or the index write when the definition is already
+ * gone): under W5 recovery it refuses as the outage.
+ */
 export function deleteMcpServerInDaemon(
   serverId: string,
-  inProcess: () => Promise<void>,
+  inProcess: (admitted: () => void) => Promise<void>,
   options?: McpServerCallOptions & {
     readonly serializeDaemonCall?: (fn: () => Promise<void>) => Promise<void>;
+    /**
+     * Main's strict removal checks, run before the send (outside
+     * `serializeDaemonCall`) when the daemon advertises only revision 1:
+     * that older daemon's delete does not apply them.
+     */
+    readonly revisionOnePreflight?: () => Promise<void>;
   },
 ): Promise<{ readonly value: void; readonly servedByDaemon: boolean }> {
+  const serializeDaemonCall = options?.serializeDaemonCall;
+  const revisionOnePreflight = options?.revisionOnePreflight;
   return runOnDaemon<void>(
     'core.catalog.mcpServer.delete',
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
-      await session.instruction('core.catalog.mcpServer.delete', { serverId });
+      // Revision 2 without a precondition deletes as revision 1 does, but
+      // only it answers `unlinkFailed`: the definition is still stored.
+      await session.instruction(
+        'core.catalog.mcpServer.delete',
+        offersDeleteRevisionTwo(session)
+          ? { serverId, revision: CORE_CATALOG_MCP_SERVER_DELETE_REVISION }
+          : { serverId },
+      );
     },
-    inProcess,
-    options,
+    () => inProcess(admitInProcessWrite),
+    {
+      windowCall: options?.windowCall === true,
+      ...(serializeDaemonCall ? { serializeDaemonCall } : {}),
+      ...(revisionOnePreflight
+        ? {
+            beforeTurn: async (session: ElectronDaemonClient) => {
+              if (!offersDeleteRevisionTwo(session))
+                await revisionOnePreflight();
+            },
+          }
+        : {}),
+    },
   );
 }
 
@@ -1250,20 +1327,26 @@ const replyInvalidRefusals = new WeakSet<object>();
 
 function readRefusal(
   operation: string,
-  reason: McpServerInProcessReason | 'refused' | 'reply_invalid',
+  reason: McpServerInProcessReason | 'refused' | 'deadline' | 'reply_invalid',
 ): CanopyOperationError {
   logMainProcessWarn('MCP server read refused', { operation, reason });
   // Another data folder or a lapsed lease is the service being unavailable
   // to this app, as `callForcedRemoval` treats them; anything else not sent,
   // or a reply that fails its schema, means this app and its service don't
-  // agree on the read.
+  // agree on the read. Only a restart can fix that, so IPC presents it as
+  // the background service being unavailable, as the Agent sharing bridge
+  // does (CAN-10595).
   const error =
     reason === 'data_root' ||
     reason === 'declined_lease' ||
     reason === 'unreachable' ||
-    reason === 'refused'
+    reason === 'refused' ||
+    reason === 'deadline'
       ? daemonOutageError()
-      : daemonNotOfferedError();
+      : classifyError(
+          daemonNotOfferedError(),
+          'external.background_service_unavailable',
+        );
   readRefusals.add(error);
   if (reason === 'reply_invalid') replyInvalidRefusals.add(error);
   return error;
@@ -1291,6 +1374,9 @@ export function isMcpServerReplyInvalidRefusal(error: unknown): boolean {
 }
 
 const LOCAL_REFUSAL = Symbol('local refusal');
+
+/** A read past its deadline, refused (and logged) once the route returns. */
+const DEADLINE_REFUSAL = Symbol('deadline refusal');
 
 /** A reply that failed its schema, refused once the read returns. */
 const REPLY_INVALID = Symbol('reply invalid');
@@ -1504,27 +1590,22 @@ async function readOnDaemonBy<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
   deadline: AbortSignal,
 ): Promise<T> {
-  let route: DaemonRoute<T | typeof LOCAL_REFUSAL>;
+  let route: DaemonRoute<T | typeof LOCAL_REFUSAL | typeof DEADLINE_REFUSAL>;
   try {
-    route = await routeOnDaemon<T | typeof LOCAL_REFUSAL>(
+    route = await routeOnDaemon<
+      T | typeof LOCAL_REFUSAL | typeof DEADLINE_REFUSAL
+    >(
       operation,
       READ_GRANTS,
       DAEMON_MCP_SERVER_READ_PLATFORMS,
       async (session) => {
-        const pastDeadline = (): typeof LOCAL_REFUSAL => {
-          logMainProcessWarn('MCP server read refused', {
-            operation,
-            reason: 'deadline',
-          });
-          return LOCAL_REFUSAL;
-        };
         for (let attempt = 0; ; attempt += 1) {
           try {
             return await withReadSlot(() => call(session), deadline);
           } catch (error) {
             // The call itself keeps running, and holds its slot, until it
             // settles; its late reply is dropped.
-            if (error instanceof ReadDeadlinePassed) return pastDeadline();
+            if (error instanceof ReadDeadlinePassed) return DEADLINE_REFUSAL;
             const retry = session.signal.aborted ? null : capacityRetry(error);
             if (retry !== null) {
               if (
@@ -1534,7 +1615,7 @@ async function readOnDaemonBy<T>(
                 try {
                   await delay(retry, deadline);
                 } catch {
-                  return pastDeadline();
+                  return DEADLINE_REFUSAL;
                 }
                 // Lost while waiting: never send on the dead session; the
                 // route refuses it as an outage.
@@ -1566,11 +1647,7 @@ async function readOnDaemonBy<T>(
     );
   } catch (error) {
     if (error instanceof ReadDeadlinePassed) {
-      logMainProcessWarn('MCP server read refused', {
-        operation,
-        reason: 'deadline',
-      });
-      throw readRefusal(operation, 'refused');
+      throw readRefusal(operation, 'deadline');
     }
     if (isMcpServerReadRefusal(error)) throw error;
     if (isElectronDaemonRefusal(error)) throw readRefusal(operation, 'refused');
@@ -1590,6 +1667,9 @@ async function readOnDaemonBy<T>(
   }
   if (!route.served) throw readRefusal(operation, route.reason);
   if (route.value === LOCAL_REFUSAL) throw readRefusal(operation, 'refused');
+  if (route.value === DEADLINE_REFUSAL) {
+    throw readRefusal(operation, 'deadline');
+  }
   return route.value;
 }
 
@@ -1676,9 +1756,11 @@ export type McpDeviceIndex = () => Promise<McpServerIndexRead>;
  * resolution, a detected list, a package's requirements). A refusal stays
  * refused for that invocation, so a caller never half-reads a batch.
  */
-export function deviceIndexOnce(): McpDeviceIndex {
+export function deviceIndexOnce(
+  options?: McpServerReadOptions,
+): McpDeviceIndex {
   let read: Promise<McpServerIndexRead> | undefined;
-  return () => (read ??= readMcpServerIndexFromDaemon());
+  return () => (read ??= readMcpServerIndexFromDaemon(options));
 }
 
 /**

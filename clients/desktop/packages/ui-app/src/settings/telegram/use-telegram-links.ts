@@ -9,6 +9,7 @@ import type {
 import { SettingsOperationError } from '@canopy/protocol/settings/errors';
 import { useSettingsClient } from '../host';
 import { useSettingsErrorCopy, type SettingsFailure } from '../errors';
+import { announceTelegramLinksChanged } from './telegram-links-changed';
 
 const ERROR_SCOPE = 'telegram-link-settings';
 
@@ -121,6 +122,7 @@ export function useTelegramLinks({
             linksBefore.current = null;
             setPending(null);
             setConnectedCount((count) => count + 1);
+            announceTelegramLinksChanged();
           }
         })
         .catch((error: unknown) => {
@@ -239,6 +241,7 @@ export function useTelegramLinks({
               },
         );
         refresh({ quiet: true });
+        announceTelegramLinksChanged();
         return true;
       } catch (error: unknown) {
         setActionError(
@@ -270,6 +273,7 @@ export function useTelegramLinks({
                 ),
               },
         );
+        announceTelegramLinksChanged();
       } catch (error: unknown) {
         setActionError(
           errorCopy.actionFailure(error, {
@@ -313,6 +317,8 @@ export function useTelegramLinks({
       } finally {
         setMovingLinkId(null);
         refresh({ quiet: true });
+        // An open Bot Telegram tab in this window reads it again (T7).
+        announceTelegramLinksChanged();
       }
     },
     [client, errorCopy, refresh],

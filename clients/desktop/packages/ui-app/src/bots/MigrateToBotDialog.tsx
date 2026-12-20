@@ -238,6 +238,7 @@ function MigrateToBotDialogBody({
                     disabled={fieldsDisabled}
                     mono
                     textareaTestId="migrate-to-bot-instructions"
+                    grow
                     notices={
                       instructionsMessage === null ? undefined : (
                         <Notice

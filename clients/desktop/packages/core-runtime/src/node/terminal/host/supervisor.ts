@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { WORKER_TERMINAL_LOST_SIGNAL } from '@canopy/protocol/canopy-core';
-import { TERMINAL_WORKTREE_CLEANUP_SIGNAL } from '@canopy/protocol/terminal';
+import {
+  TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+  TERMINAL_WORKTREE_CLEANUP_SIGNAL,
+} from '@canopy/protocol/terminal';
 import type { SpawnFailureDetails } from '../../../runtime/errors';
 import { isRestorableExitSignal } from '../engine';
 import type { TerminalRecordRegistration } from '../record/authority';
@@ -10,11 +13,11 @@ import {
   type TerminalHostError,
   type TerminalHostEvent,
   type TerminalHostExit,
+  type TerminalHostInputMessage,
   type TerminalHostItem,
   type TerminalHostReport,
   type TerminalHostLaunch,
   type TerminalHostRequest,
-  type TerminalHostRequestMessage,
   type TerminalHostTerminal,
 } from './protocol';
 
@@ -22,7 +25,7 @@ import {
 export interface TerminalHostProcess {
   /** Why the host never started, set before its `exit` (CAN-7113). */
   readonly startFailure?: SpawnFailureDetails | undefined;
-  postMessage(message: TerminalHostRequestMessage): void;
+  postMessage(message: TerminalHostInputMessage): void;
   kill(): boolean;
   on(event: 'message', listener: (message: unknown) => void): unknown;
   on(event: 'exit', listener: (code: number) => void): unknown;
@@ -44,10 +47,26 @@ export interface TerminalHostSupervisorOptions {
    */
   readonly idleStopMs?: number;
   /**
+   * Records ownership of a terminal's PTY process group as soon as its PID is
+   * known, adopting spawn-time `(pid, startTime)` members when provided so
+   * fallback signaling can verify process identity even after leader exit.
+   */
+  readonly ownProcessGroup?: (
+    pid: number,
+    members?: ReadonlyArray<readonly [number, string]>,
+  ) => void;
+  /**
+   * Releases ownership of a terminal's PTY process group once confirmed gone
+   * without fallback signaling.
+   */
+  readonly releaseProcessGroup?: (pid: number) => void;
+  /**
    * Ends a terminal's PTY process group that outlived its host. Each PTY is
    * its own session, so ending the host's tree does not reach it.
    */
   readonly killProcessGroup?: (pid: number) => void;
+  /** Host platform (`'win32'` retires the host on cancelled-create release). */
+  readonly platform?: NodeJS.Platform;
   /** Observes each host that ended, with the terminals it took with it. */
   readonly onHostExit?: (report: {
     readonly code: number;
@@ -75,10 +94,23 @@ const abortedRequest = (): TerminalHostRequestError =>
     message: 'The terminal host request was aborted.',
   });
 
+const failedRequest = (message: string): TerminalHostRequestError =>
+  new TerminalHostRequestError({ code: 'failed', message });
+const keyOf = (id: string, lt?: number): string => `${id}\u0000${lt ?? 0}`;
+const createdOf = (v: unknown): TerminalHostTerminal | undefined =>
+  isHostTerminal(v)
+    ? v
+    : isRecord(v) && v.recreated === true && isHostTerminal(v.terminal)
+      ? v.terminal
+      : undefined;
+
 const REQUEST_TIMEOUT_MS = 15_000;
 const IDLE_STOP_MS = 5_000;
 const MAX_EARLY_EXITS = 64;
 const MAX_RECENT_EXITS = 256;
+// Matches DEFAULT_MAX_LIVE_TERMINALS so timed-out creates never evict PIDs.
+const MAX_ADMITTED_CREATES = 128;
+const CANCELLED_RELEASE_RETRY_DELAYS_MS = [50, 150] as const;
 // `release` drains a process tree for up to 5 s; `stop` waits 3 s for exits.
 const SLOW_REQUEST_TIMEOUT_MS = 30_000;
 
@@ -86,6 +118,9 @@ interface Pending {
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  readonly terminalId?: string;
+  /** A recreate restore that can still register a replacement lifetime. */
+  readonly recreate?: true;
 }
 
 /** A PTY exit; the host's own exits confirm their final output offset. */
@@ -124,12 +159,51 @@ interface LiveHost {
   readonly attachments: Map<string, AttachmentRoute>;
   /** Final exits retained only while that lifetime has open attachments. */
   readonly attachmentExits: Map<string, RetainedExit>;
+  readonly ownedPids: Map<string, number | null>;
+  /** Lifetimes cancelled during create and hidden/suppressed until drained or host exit. */
+  readonly cancelledLifetimes: Set<string>;
+  /** Bounded retry timers for failed cancelled-create releases. */
+  readonly cleanupTimers: Set<ReturnType<typeof setTimeout>>;
+  /** PIDs declared to `ownProcessGroup` on this host. */
+  readonly declaredPids: Set<number>;
+  /** PIDs currently handed to `killProcessGroup` on this host. */
+  readonly signaledPids: Set<number>;
+  /** Lifetimes (`id\0lifetime`) already signaled on this host (single-signal per lifetime). */
+  readonly signaledKeys: Set<string>;
+  inFlightCreates: number;
+  readonly releasing: Map<
+    string,
+    { p: Promise<boolean>; n: number; ok: boolean }
+  >;
+  readonly timedOutOpenings: Map<number, string | undefined>;
   exited: boolean;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+function validGroupMembers(
+  value: unknown,
+): ReadonlyArray<readonly [number, string]> | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const members: Array<readonly [number, string]> = [];
+  for (const entry of value as unknown[]) {
+    if (members.length >= 1_024) break;
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [pid, start] = entry as unknown[];
+    if (
+      typeof pid === 'number' &&
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      typeof start === 'string' &&
+      start.length > 0 &&
+      start.length <= 64
+    )
+      members.push([pid, start]);
+  }
+  return members.length > 0 ? members : undefined;
 }
 
 function isHostTerminal(value: unknown): value is TerminalHostTerminal {
@@ -167,6 +241,7 @@ function hostTerminal(value: unknown): TerminalHostTerminal {
  */
 export class TerminalHostSupervisor {
   private host: LiveHost | null = null;
+  private readonly retiring = new Set<LiveHost>();
 
   private stopped = false;
 
@@ -186,7 +261,11 @@ export class TerminalHostSupervisor {
     ) => void
   >();
 
-  public constructor(private readonly options: TerminalHostSupervisorOptions) {}
+  private readonly platform: NodeJS.Platform | undefined;
+
+  public constructor(private readonly options: TerminalHostSupervisorOptions) {
+    this.platform = options.platform;
+  }
 
   /** Whether a terminal is live in the current host. */
   public isLive(terminalId: string): boolean {
@@ -203,11 +282,12 @@ export class TerminalHostSupervisor {
     signal: string | null;
   }> {
     const host = this.host;
-    if (!host) return [];
-    return [...host.registrations].map(([key, registration]) => ({
-      registration,
-      ...this.exitFor(host, key),
-    }));
+    return [...this.retiring, ...(host ? [host] : [])].flatMap((h) =>
+      [...h.registrations].map(([key, registration]) => ({
+        registration,
+        ...this.exitFor(h, key),
+      })),
+    );
   }
 
   public onEvent(
@@ -246,14 +326,19 @@ export class TerminalHostSupervisor {
     initialize?: (
       terminal: TerminalHostTerminal,
     ) => TerminalRecordRegistration | void,
+    signal?: AbortSignal,
   ): Promise<TerminalHostTerminal> {
+    if (signal?.aborted) throw abortedRequest();
     const host = this.current();
     const since = host.exitCount;
     host.openings += 1;
     try {
       const terminal = hostTerminal(
-        await this.request({ op: 'create', launch, cols, rows }, host),
+        await this.request({ op: 'create', launch, cols, rows }, host, signal),
       );
+      const key = keyOf(terminal.session.id, terminal.lifetimeId);
+      if (signal?.aborted || host.cancelledLifetimes.has(key))
+        await this.releaseCancelledCreate(host, terminal);
       this.register(
         host,
         terminal,
@@ -268,6 +353,263 @@ export class TerminalHostSupervisor {
     }
   }
 
+  private ownPid(
+    host: LiveHost,
+    pid: number | null,
+    fresh = false,
+    members?: ReadonlyArray<readonly [number, string]>,
+  ): void {
+    if (host.exited || pid === null || pid <= 0) return;
+    const hasProof = members !== undefined && members.length > 0;
+    if (fresh && (hasProof || !this.pidInUse(host, pid))) {
+      host.signaledPids.delete(pid);
+      host.declaredPids.delete(pid);
+    }
+    if (hasProof) {
+      host.declaredPids.add(pid);
+      this.options.ownProcessGroup?.(pid, members);
+      return;
+    }
+    if (host.declaredPids.has(pid)) return;
+    host.declaredPids.add(pid);
+    this.options.ownProcessGroup?.(pid);
+  }
+
+  private pidInUse(host: LiveHost, pid: number): boolean {
+    for (const live of host.terminals.values()) if (live === pid) return true;
+    for (const owned of host.ownedPids.values()) if (owned === pid) return true;
+    return false;
+  }
+
+  private releasePidIfUnused(host: LiveHost, pid: number | null): void {
+    if (pid === null || pid <= 0 || !host.declaredPids.has(pid)) return;
+    if (host.signaledPids.has(pid) || this.pidInUse(host, pid)) return;
+    host.declaredPids.delete(pid);
+    this.options.releaseProcessGroup?.(pid);
+  }
+
+  private reapLifetime(
+    host: LiveHost,
+    key: string,
+    pid: number | null,
+    members?: ReadonlyArray<readonly [number, string]>,
+  ): void {
+    if (pid === null || pid <= 0 || host.signaledKeys.has(key)) return;
+    host.signaledKeys.add(key);
+    if (!host.exited) this.ownPid(host, pid, false, members);
+    host.signaledPids.add(pid);
+    this.options.killProcessGroup?.(pid);
+  }
+
+  private claimCancelledCreate(
+    host: LiveHost,
+    terminal: TerminalHostTerminal,
+  ): string {
+    const id = terminal.session.id;
+    const lt = terminal.lifetimeId ?? 0;
+    const key = keyOf(id, lt);
+    host.cancelledLifetimes.add(key);
+    host.earlyReports.delete(key);
+    host.early.delete(key);
+    host.lifetimes.set(id, lt);
+    host.ownedPids.set(key, terminal.pid);
+    this.ownPid(
+      host,
+      terminal.pid,
+      false,
+      validGroupMembers(terminal.processGroupMembers),
+    );
+    return key;
+  }
+
+  private clearCancelledCreate(
+    host: LiveHost,
+    key: string,
+    pid: number | null,
+    releaseGroup: boolean,
+  ): void {
+    host.ownedPids.delete(key);
+    host.cancelledLifetimes.delete(key);
+    host.early.delete(key);
+    if (releaseGroup) this.releasePidIfUnused(host, pid);
+  }
+
+  private async releaseCancelledCreate(
+    host: LiveHost,
+    terminal: TerminalHostTerminal,
+  ): Promise<never> {
+    const id = terminal.session.id;
+    const lost = 'The terminal host stopped before confirming release.';
+    // Check host.exited before claiming PID ownership so a continuation after
+    // ended() never re-owns a PID whose verified SIGKILL is already pending.
+    if (host.exited) throw failedRequest(lost);
+    const key = this.claimCancelledCreate(host, terminal);
+    if (this.host !== host || this.retiring.has(host)) {
+      this.retireHost(host);
+      throw failedRequest(lost);
+    }
+    let released: unknown;
+    try {
+      released = await this.send(
+        {
+          op: 'release',
+          terminalId: id,
+          signal: TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+        },
+        host,
+        SLOW_REQUEST_TIMEOUT_MS,
+        undefined,
+        undefined,
+        key,
+      );
+    } catch (error) {
+      if (host.exited) throw failedRequest(lost);
+      if (this.host !== host || this.retiring.has(host)) this.retireHost(host);
+      else this.scheduleCancelledCleanupRetry(host, terminal, key, 0);
+      const msg = error instanceof Error ? error.message : String(error);
+      throw failedRequest(`Failed to release cancelled terminal: ${msg}`);
+    }
+    if (released === true) {
+      // On Windows, reparented descendants can survive taskkill /t inside the
+      // host Job Object; retain cancellation ownership and retire the host.
+      if (this.platform === 'win32' && !host.exited) this.retireHost(host);
+      // On POSIX, release drains the leader's process group, not escaped
+      // descendant groups; reserve 'unavailable' strictly for confirmed no-spawn.
+      throw failedRequest(
+        'Cancelled terminal spawned before cancel; drain completed.',
+      );
+    }
+    if (host.exited || this.retiring.has(host)) throw failedRequest(lost);
+    // Leader exited before drainOwned ran: keep cancellation ownership/filter
+    // until host exit and retire the host (required on Windows for Job Object
+    // teardown and on POSIX when verified group proof cannot confirm drain).
+    this.reapLifetime(
+      host,
+      key,
+      terminal.pid,
+      validGroupMembers(terminal.processGroupMembers),
+    );
+    this.retireHost(host);
+    throw failedRequest('Cancelled terminal exited before confirmed drain.');
+  }
+
+  private scheduleCancelledCleanupRetry(
+    host: LiveHost,
+    terminal: TerminalHostTerminal,
+    key: string,
+    attempt: number,
+  ): void {
+    if (
+      host.exited ||
+      this.retiring.has(host) ||
+      this.host !== host ||
+      !host.cancelledLifetimes.has(key)
+    )
+      return;
+    const delay = CANCELLED_RELEASE_RETRY_DELAYS_MS[attempt];
+    if (delay === undefined) {
+      // Keep discovery filter and PID ownership until host exit; detach host now.
+      this.reapLifetime(
+        host,
+        key,
+        terminal.pid,
+        validGroupMembers(terminal.processGroupMembers),
+      );
+      this.retireHost(host);
+      return;
+    }
+    const timer = setTimeout(() => {
+      host.cleanupTimers.delete(timer);
+      if (
+        host.exited ||
+        this.retiring.has(host) ||
+        this.host !== host ||
+        !host.cancelledLifetimes.has(key)
+      )
+        return;
+      void this.send(
+        {
+          op: 'release',
+          terminalId: terminal.session.id,
+          signal: TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+        },
+        host,
+        SLOW_REQUEST_TIMEOUT_MS,
+        undefined,
+        undefined,
+        key,
+      ).then(
+        (released) => {
+          if (released === true) {
+            if (this.platform === 'win32' && !host.exited)
+              this.retireHost(host);
+            else this.scheduleIdleStop(host);
+            return;
+          }
+          if (host.exited || this.retiring.has(host)) return;
+          this.reapLifetime(
+            host,
+            key,
+            terminal.pid,
+            validGroupMembers(terminal.processGroupMembers),
+          );
+          this.retireHost(host);
+        },
+        () => {
+          if (host.exited) return;
+          if (this.retiring.has(host) || this.host !== host)
+            this.retireHost(host);
+          else
+            this.scheduleCancelledCleanupRetry(
+              host,
+              terminal,
+              key,
+              attempt + 1,
+            );
+        },
+      );
+    }, delay);
+    timer.unref?.();
+    host.cleanupTimers.add(timer);
+  }
+
+  private owns(h: LiveHost, id: string): boolean {
+    return (
+      h.terminals.has(id) ||
+      [...h.ownedPids.keys()].some((k) => k.startsWith(`${id}\u0000`)) ||
+      [...h.pending.values()].some((x) => x.terminalId === id) ||
+      [...h.timedOutOpenings.values()].includes(id)
+    );
+  }
+  private finishRelease(h: LiveHost, key: string, ok: boolean): void {
+    const e = h.releasing.get(key);
+    if (!e) return;
+    if (ok) e.ok = true;
+    if (--e.n > 0) return;
+    h.releasing.delete(key);
+    if (e.ok || !this.retiring.has(h)) {
+      const pid = h.ownedPids.get(key) ?? null;
+      h.ownedPids.delete(key);
+      this.releasePidIfUnused(h, pid);
+    }
+  }
+  private failRelease(h: LiveHost, req: TerminalHostRequest, k?: string): void {
+    if (!k || h.exited) return;
+    const same =
+      req.op === 'release' &&
+      h.terminals.has(req.terminalId) &&
+      keyOf(req.terminalId, h.lifetimes.get(req.terminalId)) === k;
+    if (same) this.finishRelease(h, k, false);
+    else this.retireHost(h);
+  }
+  private retireHost(h: LiveHost): void {
+    if (this.host === h) this.host = null;
+    for (const timer of h.cleanupTimers) clearTimeout(timer);
+    h.cleanupTimers.clear();
+    if (!h.exited) this.retiring.add(h);
+    h.process.kill();
+  }
+
   /** `initialize` records a recreation before held reports and exits arrive. */
   public async restore(
     request: Extract<TerminalHostRequest, { op: 'restore' }>,
@@ -276,6 +618,14 @@ export class TerminalHostSupervisor {
       recreated: boolean,
     ) => TerminalRecordRegistration | void,
   ): Promise<{ terminal: TerminalHostTerminal; recreated: boolean }> {
+    if (
+      [...this.retiring].some((h) => this.owns(h, request.terminalId)) ||
+      (this.host !== null &&
+        [...this.host.cancelledLifetimes].some((k) =>
+          k.startsWith(`${request.terminalId}\u0000`),
+        ))
+    )
+      throw failedRequest('The terminal host is stopping before restore.');
     const host = this.current();
     const since = host.exitCount;
     host.openings += 1;
@@ -324,6 +674,7 @@ export class TerminalHostSupervisor {
         }
       }
     }
+    this.scheduleIdleStop(host);
   }
 
   private pruneEarlyExits(host: LiveHost): void {
@@ -348,30 +699,43 @@ export class TerminalHostSupervisor {
     const id = terminal.session.id;
     const lifetime = terminal.lifetimeId ?? 0;
     const key = `${id}\u0000${lifetime}`;
+    // A retiring host keeps tracking what it answered until the PTY's or the
+    // host's exit, detached from public liveness; it keeps the PGID claim.
+    const lost = host.exited;
+    if (!lost && this.host === host && !host.releasing.has(key))
+      host.ownedPids.delete(key);
     // A later restore's reply can resolve first; never re-attribute backwards.
     if ((host.lifetimes.get(id) ?? 0) > lifetime) return;
-    const alreadyExited =
-      host.lifetimes.get(id) === lifetime && !host.terminals.has(id);
+    const same = host.lifetimes.get(id) === lifetime;
+    const alreadyLive = !host.exited && same && host.terminals.has(id);
+    const alreadyExited = same && !host.terminals.has(id);
     host.lifetimes.set(id, lifetime);
     const exit = host.early.get(key);
-    const lost = host.exited || this.host !== host;
     // Pending replies retain known exits, not permission to announce them twice.
     if (
       alreadyExited ||
       (!exit && !lost && (host.exits.get(key) ?? 0) > since)
     ) {
+      if (!lost && !this.retiring.has(host))
+        this.releasePidIfUnused(host, terminal.pid);
       initialize?.();
       this.scheduleIdleStop(host);
       return;
     }
     if (!exit && !lost) host.terminals.set(id, terminal.pid);
+    else if (!lost && !this.retiring.has(host))
+      this.releasePidIfUnused(host, terminal.pid);
     // No observer sees these bytes until the caller has installed attribution.
     const registration = initialize?.();
-    if (registration !== undefined) host.registrations.set(key, registration);
+    if (
+      registration !== undefined &&
+      (!alreadyLive || !host.registrations.has(key))
+    )
+      host.registrations.set(key, registration);
     const reports = host.earlyReports.get(key) ?? [];
     host.earlyReports.delete(key);
     for (const report of reports) this.report(host, report);
-    if (!exit && !lost) return;
+    if (!exit && (!lost || alreadyLive)) return;
     // An initializer already recorded it: its exit must precede a subsequent
     // recreation of this id, not arrive later and exit the new lifetime.
     // Callers without one retain the after-response announcement contract.
@@ -442,21 +806,90 @@ export class TerminalHostSupervisor {
     signal?: string,
     abort?: AbortSignal,
   ): Promise<boolean> {
-    if (!this.isLive(terminalId)) return false;
+    const host = this.host;
+    const retired = [...this.retiring].some((h) => this.owns(h, terminalId));
+    const pre = `${terminalId}\u0000`;
+    // An unconfirmed lifetime settles only once no retiring host still
+    // claims its group; another lifetime's `true` never masks it.
+    const settle = (rs: boolean[]): boolean => {
+      if (
+        !rs.every(Boolean) &&
+        [...this.retiring].some((h) =>
+          [...h.ownedPids.keys()].some((k) => k.startsWith(pre)),
+        )
+      )
+        throw failedRequest('The terminal host stopped before release.');
+      return rs.some(Boolean);
+    };
+    const live = host?.terminals.has(terminalId) ?? false;
+    const active =
+      !retired && host
+        ? [...host.releasing]
+            .filter(([k]) => k.startsWith(pre))
+            .map(([, v]) => v.p)
+        : [];
+    if (!retired && (!host || !this.owns(host, terminalId))) return false;
     if (abort?.aborted) throw abortedRequest();
-    return (
-      (await this.request({
-        op: 'release',
-        terminalId,
-        ...(signal !== undefined && { signal }),
-      })) === true
-    );
+    if (this.stopped)
+      throw new TerminalHostRequestError({
+        code: 'unavailable',
+        message: 'The terminal host is shutting down.',
+      });
+    // A pending recreate can register a replacement no joined drain covers.
+    if (
+      !retired &&
+      host &&
+      !live &&
+      [...host.pending.values()].some(
+        (x) => x.recreate && x.terminalId === terminalId,
+      )
+    )
+      throw failedRequest('The terminal is being restored before release.');
+    if (!retired && host && !live && active.length > 0)
+      return Promise.all(active).then(settle);
+    if (retired || !host || !live)
+      throw failedRequest('The terminal host is stopping before release.');
+    const key = keyOf(terminalId, host.lifetimes.get(terminalId));
+    const cur = host.releasing.get(key);
+    const e = cur ?? { p: Promise.resolve(false), n: 0, ok: false };
+    e.n += 1;
+    host.releasing.set(key, e);
+    if (!host.ownedPids.has(key))
+      host.ownedPids.set(key, host.terminals.get(terminalId) ?? null);
+    const p = this.send(
+      { op: 'release', terminalId, ...(signal !== undefined && { signal }) },
+      host,
+      SLOW_REQUEST_TIMEOUT_MS,
+      undefined,
+      key,
+    ).then((v) => v === true);
+    const combined = cur ? Promise.all([cur.p, p]).then(([a, b]) => a || b) : p;
+    e.p = combined;
+    combined.catch(() => undefined);
+    return Promise.all([combined, ...active]).then(settle);
   }
 
   public async list(signal?: AbortSignal): Promise<TerminalHostTerminal[]> {
-    if (!this.host) return [];
-    const value = await this.request({ op: 'list' }, undefined, signal);
-    return Array.isArray(value) ? value.map(hostTerminal) : [];
+    const host = this.host;
+    if (!host) return [];
+    let value: unknown;
+    try {
+      value = await this.request({ op: 'list' }, host, signal);
+    } catch (error) {
+      if (
+        !signal?.aborted &&
+        (host.exited || this.host !== host || this.retiring.has(host))
+      )
+        return [];
+      throw error;
+    }
+    if (host.exited || this.host !== host || this.retiring.has(host)) return [];
+    const cancelled = host.cancelledLifetimes;
+    return Array.isArray(value)
+      ? value
+          .map(hostTerminal)
+          .filter((t) => !cancelled.has(keyOf(t.session.id, t.lifetimeId)))
+      : [];
   }
 
   /**
@@ -516,16 +949,21 @@ export class TerminalHostSupervisor {
     if (this.stopped) return;
     this.stopped = true;
     const host = this.host;
-    if (!host || host.exited) return;
-    const exited = new Promise<void>((resolve) => {
-      host.process.on('exit', () => resolve());
-    });
+    const hosts = [...this.retiring, ...(host && !host.exited ? [host] : [])];
+    if (!hosts.length) return;
+    const exited = Promise.all(
+      hosts.map(
+        (h) => new Promise<void>((r) => void h.process.on('exit', () => r())),
+      ),
+    );
     try {
-      await this.send({ op: 'stop' }, host, SLOW_REQUEST_TIMEOUT_MS, signal);
+      if (host && !host.exited)
+        await this.send({ op: 'stop' }, host, SLOW_REQUEST_TIMEOUT_MS, signal);
     } catch {
       // The host is stopped below whatever it answered.
     }
-    host.process.kill();
+    // Retired first, so a PTY exit its kept output delivers keeps its claim.
+    for (const h of hosts) if (!h.exited) this.retireHost(h);
     if (signal?.aborted) return;
     await new Promise<void>((resolve) => {
       const done = (): void => {
@@ -559,6 +997,15 @@ export class TerminalHostSupervisor {
       exits: new Map(),
       attachments: new Map(),
       attachmentExits: new Map(),
+      ownedPids: new Map(),
+      cancelledLifetimes: new Set(),
+      cleanupTimers: new Set(),
+      declaredPids: new Set(),
+      signaledPids: new Set(),
+      signaledKeys: new Set(),
+      inFlightCreates: 0,
+      releasing: new Map(),
+      timedOutOpenings: new Map(),
       exited: false,
     };
     this.host = host;
@@ -588,12 +1035,24 @@ export class TerminalHostSupervisor {
     host: LiveHost,
     timeoutMs: number,
     signal?: AbortSignal,
+    releaseKey?: string,
+    cancelledReleaseKey?: string,
   ): Promise<unknown> {
-    if (host.exited)
+    if (host.exited || this.retiring.has(host))
       return Promise.reject(
         new TerminalHostRequestError({
           code: 'unavailable',
           message: 'The terminal host stopped.',
+        }),
+      );
+    if (
+      request.op === 'create' &&
+      host.inFlightCreates + host.timedOutOpenings.size >= MAX_ADMITTED_CREATES
+    )
+      return Promise.reject(
+        new TerminalHostRequestError({
+          code: 'capacity',
+          message: 'Too many in-flight terminal create requests.',
         }),
       );
     const id = this.nextId++;
@@ -606,7 +1065,11 @@ export class TerminalHostSupervisor {
       host.idleTimer = undefined;
     }
     return new Promise((resolve, reject) => {
+      let settled = false;
       const cleanup = (): void => {
+        if (settled) return;
+        settled = true;
+        if (request.op === 'create') host.inFlightCreates -= 1;
         clearTimeout(timer);
         host.pending.delete(id);
         signal?.removeEventListener('abort', onAbort);
@@ -616,9 +1079,20 @@ export class TerminalHostSupervisor {
         reject(error);
       };
       let posted = false;
+      let createAborted = false;
       const onAbort = (): void => {
         if (!posted || request.op === 'stop') {
           fail(abortedRequest());
+          return;
+        }
+        if (request.op === 'create') {
+          createAborted = true;
+          signal?.removeEventListener('abort', onAbort);
+          try {
+            host.process.postMessage({ kind: 'cancel', id });
+          } catch {
+            // Host already closed; exit handler or timeout fails closed.
+          }
           return;
         }
         // The caller is answered now, but the request stays pending, so its
@@ -627,16 +1101,27 @@ export class TerminalHostSupervisor {
         reject(abortedRequest());
       };
       const timer = setTimeout(() => {
+        if (request.op === 'create') host.timedOutOpenings.set(id, undefined);
+        else if (request.op === 'restore' && request.recreate)
+          host.timedOutOpenings.set(id, request.terminalId);
         fail(
-          new TerminalHostRequestError({
-            code: 'unavailable',
-            message: 'The terminal host did not answer.',
-          }),
+          request.op === 'create'
+            ? failedRequest('The terminal host did not answer create.')
+            : new TerminalHostRequestError({
+                code: 'unavailable',
+                message: 'The terminal host did not answer.',
+              }),
         );
         // A host that stops answering is faulted: end it, and its terminals.
-        host.process.kill();
+        this.retireHost(host);
       }, timeoutMs);
+      if (request.op === 'create') host.inFlightCreates += 1;
       host.pending.set(id, {
+        ...(request.op === 'release'
+          ? { terminalId: request.terminalId }
+          : request.op === 'restore' && request.recreate
+            ? { terminalId: request.terminalId, recreate: true as const }
+            : {}),
         resolve: (value): void => {
           if (request.op === 'attach' && isHostTerminal(value)) {
             const route = host.attachments.get(request.attachmentId);
@@ -665,12 +1150,62 @@ export class TerminalHostSupervisor {
                 );
             }
           }
+          if (request.op === 'list' && Array.isArray(value)) {
+            const cancelled = host.cancelledLifetimes;
+            const filtered = value.filter(
+              (item) =>
+                !isHostTerminal(item) ||
+                !cancelled.has(keyOf(item.session.id, item.lifetimeId)),
+            );
+            cleanup();
+            resolve(filtered);
+            return;
+          }
           // Capture the acknowledgement before another message can end the host.
           this.acknowledgeExitSignal(host, request, value, lifetime);
+          if (releaseKey) this.finishRelease(host, releaseKey, value === true);
+          if (
+            cancelledReleaseKey &&
+            request.op === 'release' &&
+            value === true &&
+            this.platform !== 'win32'
+          ) {
+            const pid = host.ownedPids.get(cancelledReleaseKey) ?? null;
+            this.clearCancelledCreate(host, cancelledReleaseKey, pid, true);
+          }
+          const t =
+            request.op === 'create' || request.op === 'restore'
+              ? createdOf(value)
+              : undefined;
+          if (t) {
+            this.ownPid(
+              host,
+              t.pid,
+              true,
+              validGroupMembers(t.processGroupMembers),
+            );
+            host.ownedPids.set(keyOf(t.session.id, t.lifetimeId), t.pid);
+            if (request.op === 'create' && (createAborted || signal?.aborted))
+              this.claimCancelledCreate(host, t);
+          }
           cleanup();
           resolve(value);
         },
-        reject: fail,
+        reject: (err): void => {
+          this.failRelease(host, request, releaseKey);
+          const lostCreate =
+            request.op === 'create' &&
+            posted &&
+            host.exited &&
+            !host.process.startFailure &&
+            err instanceof TerminalHostRequestError &&
+            err.error.code === 'unavailable';
+          fail(
+            lostCreate
+              ? failedRequest('The terminal host stopped during create.')
+              : err,
+          );
+        },
         timer,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -681,17 +1216,19 @@ export class TerminalHostSupervisor {
         return;
       }
       try {
-        host.process.postMessage({ kind: 'request', id, request });
         posted = true;
+        host.process.postMessage({ kind: 'request', id, request });
       } catch (error) {
+        this.failRelease(host, request, releaseKey);
+        const msg =
+          error instanceof Error ? error.message : 'The terminal host stopped.';
         fail(
-          new TerminalHostRequestError({
-            code: 'unavailable',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'The terminal host stopped.',
-          }),
+          request.op === 'create' && createAborted
+            ? failedRequest(msg)
+            : new TerminalHostRequestError({
+                code: 'unavailable',
+                message: msg,
+              }),
         );
       }
     });
@@ -751,7 +1288,9 @@ export class TerminalHostSupervisor {
 
   private receive(host: LiveHost, message: unknown): void {
     if (host.exited || !isTerminalHostMessage(message)) return;
+    const retiring = this.retiring.has(host);
     this.handle(host, message);
+    if (!host.exited && retiring) host.process.kill();
     this.scheduleIdleStop(host);
   }
 
@@ -762,9 +1301,15 @@ export class TerminalHostSupervisor {
   private scheduleIdleStop(host: LiveHost): void {
     if (
       host.exited ||
+      this.retiring.has(host) ||
       host.idleTimer !== undefined ||
       this.host !== host ||
+      host.openings > 0 ||
       host.terminals.size > 0 ||
+      host.ownedPids.size > 0 ||
+      host.cancelledLifetimes.size > 0 ||
+      host.timedOutOpenings.size > 0 ||
+      host.cleanupTimers.size > 0 ||
       host.attachments.size > 0 ||
       host.pending.size > 0
     )
@@ -772,14 +1317,20 @@ export class TerminalHostSupervisor {
     const timer = setTimeout(() => {
       host.idleTimer = undefined;
       if (
+        host.exited ||
+        this.retiring.has(host) ||
         this.host !== host ||
+        host.openings > 0 ||
         host.terminals.size > 0 ||
+        host.ownedPids.size > 0 ||
+        host.cancelledLifetimes.size > 0 ||
+        host.timedOutOpenings.size > 0 ||
+        host.cleanupTimers.size > 0 ||
         host.attachments.size > 0 ||
         host.pending.size > 0
       )
         return;
-      this.host = null;
-      host.process.kill();
+      this.retireHost(host);
     }, this.options.idleStopMs ?? IDLE_STOP_MS);
     timer.unref?.();
     host.idleTimer = timer;
@@ -791,7 +1342,19 @@ export class TerminalHostSupervisor {
         return;
       case 'response': {
         const pending = host.pending.get(message.id);
-        if (!pending) return;
+        if (!pending) {
+          if (host.timedOutOpenings.delete(message.id) && message.ok) {
+            const t = createdOf(message.value);
+            if (t) {
+              const members = validGroupMembers(t.processGroupMembers);
+              this.ownPid(host, t.pid, true, members);
+              const key = this.claimCancelledCreate(host, t);
+              this.reapLifetime(host, key, t.pid, members);
+              if (!this.retiring.has(host)) this.retireHost(host);
+            }
+          }
+          return;
+        }
         host.pending.delete(message.id);
         clearTimeout(pending.timer);
         if (message.ok) pending.resolve(message.value);
@@ -816,6 +1379,7 @@ export class TerminalHostSupervisor {
         const { terminalId } = message.report;
         const lifetime = message.report.lifetimeId ?? 0;
         const key = `${terminalId}\u0000${lifetime}`;
+        if (host.cancelledLifetimes.has(key)) return;
         if (
           (!host.terminals.has(terminalId) ||
             host.lifetimes.get(terminalId) !== lifetime) &&
@@ -834,7 +1398,10 @@ export class TerminalHostSupervisor {
         const { event } = message;
         const lifetime = event.lifetimeId ?? 0;
         const key = `${event.terminalId}\u0000${lifetime}`;
+        if (host.cancelledLifetimes.has(key)) return;
+        let livePid: number | null | undefined;
         if (event.type === 'exit') {
+          livePid = host.terminals.get(event.terminalId);
           this.retainAttachmentExit(host, event.terminalId, lifetime, event);
           // A resolved opening can register after the last attachment drains.
           if (host.openings > 0) host.early.set(key, event);
@@ -856,6 +1423,10 @@ export class TerminalHostSupervisor {
           this.pruneEarlyExits(host);
           return;
         }
+        if (event.type === 'exit' && this.retiring.has(host))
+          host.ownedPids.set(key, host.ownedPids.get(key) ?? livePid ?? null);
+        else if (event.type === 'exit')
+          this.releasePidIfUnused(host, livePid ?? null);
         if ((host.lifetimes.get(event.terminalId) ?? 0) !== lifetime) return;
         if (event.type === 'exit' && host.openings === 0)
           host.lifetimes.delete(event.terminalId);
@@ -868,6 +1439,9 @@ export class TerminalHostSupervisor {
   private ended(host: LiveHost, code: number): void {
     if (host.exited) return;
     host.exited = true;
+    this.retiring.delete(host);
+    for (const timer of host.cleanupTimers) clearTimeout(timer);
+    host.cleanupTimers.clear();
     if (host.idleTimer !== undefined) clearTimeout(host.idleTimer);
     if (this.host === host) this.host = null;
     for (const pending of host.pending.values()) {
@@ -891,9 +1465,24 @@ export class TerminalHostSupervisor {
       const key = `${terminalId}\u0000${host.lifetimes.get(terminalId) ?? 0}`;
       exits.set(key, this.exitFor(host, key));
     }
-    for (const pid of host.terminals.values())
-      if (pid !== null && pid > 0) this.options.killProcessGroup?.(pid);
+    for (const [terminalId, pid] of host.terminals)
+      this.reapLifetime(
+        host,
+        keyOf(terminalId, host.lifetimes.get(terminalId)),
+        pid,
+      );
+    for (const [key, pid] of host.ownedPids) this.reapLifetime(host, key, pid);
+    for (const pid of host.declaredPids)
+      if (!host.signaledPids.has(pid)) this.options.releaseProcessGroup?.(pid);
+    host.declaredPids.clear();
+    host.signaledPids.clear();
+    host.signaledKeys.clear();
+    host.inFlightCreates = 0;
     host.terminals.clear();
+    host.ownedPids.clear();
+    host.cancelledLifetimes.clear();
+    host.releasing.clear();
+    host.timedOutOpenings.clear();
     // No output offset: the host never confirmed these lifetimes' final output.
     for (const terminalId of lost)
       this.emit(host, {

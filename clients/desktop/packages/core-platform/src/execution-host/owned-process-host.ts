@@ -188,10 +188,14 @@ class OwnedExecutionHost extends ReportedExecutionHost {
   }
 
   kill(): boolean {
+    return this.terminate(true);
+  }
+
+  private terminate(keepOutput: boolean): boolean {
     const child = this.child;
     if (!child || this.exited) return false;
     this.stopping = true;
-    child.terminate({ mode: 'graceful' }).catch(() => {
+    child.terminate({ mode: 'graceful', keepOutput }).catch(() => {
       // The outcome reports a tree whose cleanup was not confirmed as lost.
     });
     return true;
@@ -210,15 +214,22 @@ class OwnedExecutionHost extends ReportedExecutionHost {
 
   private attach(child: PlatformExecutionProcess): void {
     this.child = child;
+    let faulted = false;
+    const fault = (): void => {
+      faulted = true;
+      this.terminate(false);
+    };
     const reader = new ExecutionHostFrameReader(
-      (message) => this.reportMessage(message),
+      (message) => {
+        if (!faulted) this.reportMessage(message);
+      },
       (line) => this.diagnostics?.('stdout', line),
       // A host that breaks the channel's bound cannot be trusted to finish.
-      () => this.kill(),
+      fault,
       undefined,
       // A frame that does not decode loses a message a request may wait for;
       // stopping the host settles that request through the host's exit.
-      () => this.kill(),
+      fault,
     );
     const stdout = pump(child.stdout, (bytes) => reader.push(bytes)).finally(
       () => reader.end(),

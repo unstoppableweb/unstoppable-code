@@ -1,4 +1,4 @@
-import { access, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -26,6 +26,10 @@ import { writeFileAtomically } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getOrganizationCapabilitiesCachePath } from '../lib/paths';
 import { readOrganizationPlugin, readOrganizationSkill } from './detail-reads';
+import {
+  removeOrgSkillCopyInDaemon,
+  writeOrgSkillCopyInDaemon,
+} from '../lib/daemon-skill-write-route';
 import { getSkillDir, getSourceDir } from '../skills/paths';
 import {
   bumpProjectPluginDefaultsRevision,
@@ -980,12 +984,14 @@ function productionInstallDeps(): OrganizationInstallDeps {
       );
     },
     writeSkill: async (sourceId, skillName, rawSkill) => {
-      const dir = getSkillDir(sourceId, skillName);
-      await mkdir(dir, { recursive: true });
-      await writeFileAtomically(join(dir, 'SKILL.md'), rawSkill, {
-        durable: true,
-        encoding: 'utf8',
-      });
+      if (!sourceId.startsWith('org:')) {
+        throw new Error('Organization skill copy requires an org source.');
+      }
+      await writeOrgSkillCopyInDaemon(
+        sourceId.slice('org:'.length),
+        skillName,
+        rawSkill,
+      );
     },
     listSkills: async (sourceId) => {
       try {
@@ -996,8 +1002,15 @@ function productionInstallDeps(): OrganizationInstallDeps {
         return [];
       }
     },
-    removeSkill: (sourceId, skillName) =>
-      rm(getSkillDir(sourceId, skillName), { recursive: true, force: true }),
+    removeSkill: async (sourceId, skillName) => {
+      if (!sourceId.startsWith('org:')) {
+        throw new Error('Organization skill copy requires an org source.');
+      }
+      await removeOrgSkillCopyInDaemon(
+        sourceId.slice('org:'.length),
+        skillName,
+      );
+    },
     // Organization Agents install only while Agents keep to the context
     // that owns them (CAN-6237, phase 10a).
     agentsEnabled: agentResourceContextEnabled,

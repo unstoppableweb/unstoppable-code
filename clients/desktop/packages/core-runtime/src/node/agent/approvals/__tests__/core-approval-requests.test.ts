@@ -33,6 +33,7 @@ import {
 } from '..';
 import { registerApprovalsPersistenceWin32Suite } from './approvals-persistence-win32-suite';
 import { registerClaudeWorkerSchemaConfigSuite } from './claude-worker-schema-config-suite';
+import { registerClaudeWorkerSlotIdempotencySuite } from './claude-worker-slot-idempotency-suite';
 
 const SCOPE: ChatWaitScope = {
   workspaceId: 'workspace-1',
@@ -1634,3 +1635,33 @@ describe('core-daemon pending approval module', () => {
 
 registerApprovalsPersistenceWin32Suite();
 registerClaudeWorkerSchemaConfigSuite();
+registerClaudeWorkerSlotIdempotencySuite();
+
+describe('approval rules list projection (CAN-9909)', () => {
+  it('lists an oversized stored pattern cut to the protocol bound, so the row stays removable, instead of failing the list', async () => {
+    const { portableRulesForList } = await import('../approval-rules-handlers');
+    const createdAt = '2026-12-19T00:00:00.000Z';
+    const listed = portableRulesForList([
+      {
+        id: 'oversized',
+        behavior: 'allow',
+        target: { kind: 'command', pattern: 'x'.repeat(16385) },
+        createdAt,
+        origin: 'settings',
+      },
+      {
+        id: 'kept',
+        behavior: 'deny',
+        target: { kind: 'command', pattern: 'rm -rf *' },
+        createdAt,
+        origin: 'settings',
+      },
+    ]);
+    expect(listed.map((rule) => rule.id)).toEqual(['oversized', 'kept']);
+    const [oversized] = listed;
+    expect(oversized?.target).toEqual({
+      kind: 'command',
+      pattern: `${'x'.repeat(16383)}\u2026`,
+    });
+  });
+});

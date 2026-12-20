@@ -11,7 +11,10 @@ import type {
 import { isBoundedCanopyJsonValue } from '@canopy/protocol/canopy-core';
 import { createErrorReferenceId } from '@canopy/protocol/app-errors';
 import { stableStringify } from '@canopy/protocol/plans';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  canopyCancelledError,
+  CanopyOperationError,
+} from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { OperationLedgerRefusedError } from '../operations/ledger/errors';
 import type {
@@ -291,11 +294,9 @@ export class CatalogMutationRuns<
     acknowledge: (operationId: string, recorded: unknown) => Ack;
     effect: (operationId: string) => Promise<CanopyJsonValue>;
   }): Promise<Ack> {
-    const admitted = await this.admit(
-      request,
-      undefined,
-      request.acknowledgement,
-    );
+    const admitted = await this.admit(request, undefined, {
+      acknowledgement: request.acknowledgement,
+    });
     const operationId = admitted.operation.operationId;
     if (admitted.status !== 'accepted') {
       await this.settleUnrecorded(operationId);
@@ -358,6 +359,36 @@ export class CatalogMutationRuns<
     }
   }
 
+  /**
+   * Exact lookup of a keyed request's receipt without swallowing ledger
+   * outages (used by routes that must honor pre-cutover receipts fail-closed).
+   */
+  async lookupReceipt(request: {
+    kind: CoreCatalogMutationKind;
+    context: CanopyHandlerContext;
+    params: KeyedParams;
+  }): Promise<
+    | { readonly status: 'none' }
+    | { readonly status: 'key-reused' }
+    | {
+        readonly status: 'recorded';
+        readonly operationId: string;
+        readonly context: unknown;
+      }
+  > {
+    const lookup = await this.operations.lookupReceipt(
+      request.kind,
+      receiptOf(request.context, request.params),
+    );
+    if (lookup.status === 'none' || lookup.status === 'key-reused')
+      return { status: lookup.status };
+    return {
+      status: 'recorded',
+      operationId: lookup.operation.operationId,
+      context: lookup.operation.origin.context ?? null,
+    };
+  }
+
   private async admit(
     request: {
       kind: string;
@@ -366,25 +397,48 @@ export class CatalogMutationRuns<
       keyReused: () => CanopyOperationError;
     },
     scope: CanopyWorkspaceScope | undefined,
-    originContext?: CanopyJsonValue,
+    detached?: { readonly acknowledgement: CanopyJsonValue },
   ): Promise<OperationAcceptResult> {
+    // A detached effect (start) runs whatever the caller does once the
+    // operation commits, so the commit itself is the dispatch: a cancel
+    // before it admits nothing, and one after it is outcome-unknown. A
+    // `run` effect still honors the signal after admission and marks its
+    // own dispatch, so admitting it must not mark the call dispatched.
+    if (detached && request.context.signal.aborted)
+      throw canopyCancelledError();
     const { caller } = request.context;
     const origin: OperationOrigin = {
       kind: 'client',
       sourceId: caller.clientInstanceId,
-      ...(originContext !== undefined ? { context: originContext } : {}),
+      ...(detached ? { context: detached.acknowledgement } : {}),
     };
     const owner: OperationOwner = { kind: 'principal', id: caller.principalId };
     try {
-      return await this.operations.admit({
-        kind: request.kind,
-        status: 'running',
-        receipt: receiptOf(request.context, request.params),
-        origin,
-        owner,
-        scope: scope ?? {},
-      });
+      return await this.operations.admit(
+        {
+          kind: request.kind,
+          status: 'running',
+          receipt: receiptOf(request.context, request.params),
+          origin,
+          owner,
+          scope: scope ?? {},
+        },
+        detached
+          ? {
+              beforeCommit: (): void => {
+                if (request.context.signal.aborted)
+                  throw canopyCancelledError();
+                request.context.markDispatched?.();
+              },
+            }
+          : {},
+      );
     } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.kind === 'cancelled'
+      )
+        throw error;
       if (
         error instanceof OperationLedgerRefusedError &&
         error.refusal === 'key-reused'

@@ -106,6 +106,7 @@ import {
   commitWatcherStore,
   readWatcherStore,
   registerWatcherAdmissionVerifier,
+  serveWatcherControlRequests,
   serveWatcherSchedulerTicks,
 } from '../lib/daemon-watcher-store-route';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
@@ -707,6 +708,7 @@ interface WatcherDeliveryAck {
 
 interface PendingWatcherDelivery {
   deliveryId: string;
+  token: number;
   receivedAt?: number;
   completionAckTimeoutMs: number;
   resolve: (ack: WatcherDeliveryAck) => void;
@@ -5210,6 +5212,34 @@ function legacyTerminalOf(
 }
 
 /**
+ * Canonicalizes a chat firing-hold request so Cowork legacy sentinels and
+ * saved worktree aliases resolve to one tuple across Electron main's release
+ * queue, core-daemon's capacity accounting, and the watcher service's hold map.
+ */
+export function canonicalizeChatFiringHoldRequest(
+  parts: AppAdvisorWatcherChatFiringHoldRequest,
+): AppAdvisorWatcherChatFiringHoldRequest {
+  const projectId =
+    parts.projectId === STANDALONE_CHAT_PROJECT_ID
+      ? resolveCoworkWorkspaceId(parts.worktreeId)
+      : parts.projectId;
+  if (parts.scope === 'standalone' || isCoworkWorkspace(projectId)) {
+    return {
+      scope: 'standalone',
+      projectId,
+      worktreeId: projectId,
+      chatId: parts.chatId,
+    };
+  }
+  return {
+    scope: 'worktree',
+    projectId,
+    worktreeId: currentWorktreeIdForSavedReference(projectId, parts.worktreeId),
+    chatId: parts.chatId,
+  };
+}
+
+/**
  * Stable key identifying a chat for completion-firing hold/release. Derived
  * identically from a hold request, a chat terminal event, and a `worktree_chat`
  * watcher target so the three line up.
@@ -5220,18 +5250,11 @@ function chatFiringHoldKey(parts: {
   worktreeId: string;
   chatId: string;
 }): string {
-  // Cowork's legacy sentinel omits the owning entry. Its chat id resolves
-  // uniquely within the workspace, so both spellings share the same hold.
-  const projectId =
-    parts.projectId === STANDALONE_CHAT_PROJECT_ID
-      ? resolveCoworkWorkspaceId(parts.worktreeId)
-      : parts.projectId;
-  if (parts.scope === 'standalone' || isCoworkWorkspace(projectId))
-    return `standalone:${projectId}:${parts.chatId}`;
-  return `worktree:${projectId}:${currentWorktreeIdForSavedReference(
-    projectId,
-    parts.worktreeId,
-  )}:${parts.chatId}`;
+  const canonical = canonicalizeChatFiringHoldRequest(parts);
+  if (canonical.scope === 'standalone') {
+    return `standalone:${canonical.projectId}:${canonical.chatId}`;
+  }
+  return `worktree:${canonical.projectId}:${canonical.worktreeId}:${canonical.chatId}`;
 }
 
 // Registration cancellation is an admission guard, not persisted watcher state.
@@ -5978,6 +6001,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     rows: unknown[];
   } | null = null;
   private pendingDeliveries = new Map<string, PendingWatcherDelivery>();
+  private pendingDeliveryTokenSeq = 0;
   private chatDeliveryTasks = new Set<Promise<void>>();
   /** Each live reservation's owner scope, for its confirmation or cancel. */
   private liveInlineReservations = new Map<
@@ -6156,6 +6180,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
    * when firing is released. See {@link holdChatFiring}.
    */
   private heldChatTargets = new Map<string, HeldChatFiring>();
+  private readonly holdGenByKey = new Map<string, number>();
+  private holdGenSeq = 0;
+  private readonly activeFiringReplays = new Map<string, Promise<void>>();
   /** Completions of chats that still run a turn or background work, by turn stamp. */
   private readonly busyChatCompletions = new Map<
     string,
@@ -9489,6 +9516,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
   shutdown(): void {
     serveWatcherSchedulerTicks(null);
+    serveWatcherControlRequests(null);
     this.localScheduler.stop();
     getCloudRunWatcherObserver().stop();
     this.unsubscribeChatWatcherAccess?.();
@@ -9532,6 +9560,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       clearTimeout(timer);
     this.delegateDeliveryRetryTimers.clear();
     this.presenterHeldWatcherIds.clear();
+    this.activeFiringReplays.clear();
+    this.holdGenByKey.clear();
     this.busyChatCompletions.clear();
     this.firedCompletions.clear();
     this.stopObservingIdleChats();
@@ -12034,6 +12064,25 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return githubWorkflowRunCapacityError(target, active);
   }
 
+  getPendingWatcherMessageDeliveryToken(
+    watcherId: string,
+    deliveryId: string,
+  ): number | null {
+    const pending = this.pendingDeliveries.get(watcherId);
+    return pending !== undefined && pending.deliveryId === deliveryId
+      ? pending.token
+      : null;
+  }
+
+  hasPendingWatcherMessageDelivery(
+    watcherId: string,
+    deliveryId: string,
+  ): boolean {
+    return (
+      this.getPendingWatcherMessageDeliveryToken(watcherId, deliveryId) !== null
+    );
+  }
+
   acknowledgeWatcherMessageDelivery(
     watcherId: string,
     deliveryId: string,
@@ -13300,7 +13349,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return;
     }
     const idle = await this.settleChatCompletion(terminalEvent);
-    if (idle.fire) await this.reportChatCompletion(terminalEvent, idle.unclaim);
+    if (idle.fire) {
+      try {
+        await this.reportChatCompletion(terminalEvent, idle.unclaim);
+      } catch (error) {
+        idle.unclaim?.();
+        throw error;
+      }
+    }
     // Turns that completed while the chat was busy report after the latest.
     for (const earlier of idle.earlier)
       await this.handleChatTerminalEvent(earlier);
@@ -13592,6 +13648,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const key = chatFiringHoldKey(target);
     if (!this.heldChatTargets.has(key)) {
       this.heldChatTargets.set(key, { deliveries: new Map() });
+      this.holdGenByKey.set(key, ++this.holdGenSeq);
     }
   }
 
@@ -13611,29 +13668,59 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     target: AppAdvisorWatcherChatFiringHoldRequest,
   ): Promise<void> {
     const key = chatFiringHoldKey(target);
+    const releaseAtGen = this.holdGenByKey.get(key) ?? 0;
+    while (true) {
+      const inFlight = this.activeFiringReplays.get(key);
+      if (!inFlight) break;
+      await inFlight;
+      if (
+        !this.heldChatTargets.has(key) ||
+        (this.holdGenByKey.get(key) ?? 0) > releaseAtGen
+      ) {
+        return;
+      }
+    }
+    if ((this.holdGenByKey.get(key) ?? 0) > releaseAtGen) return;
     const held = this.heldChatTargets.get(key);
     this.heldChatTargets.delete(key);
     if (!held) return;
-    for (const delivery of heldReplayOrder(held)) {
-      if (delivery.kind === 'completion') {
-        await this.handleChatTerminalEvent(delivery.event);
-      } else if (delivery.kind === 'canonical_terminal') {
-        await this.handleCanonicalChatTerminalEvent(delivery.event);
-      } else if (delivery.kind === 'stopped_turn') {
-        try {
-          void (await this.dispatchStoppedTerminal(
-            delivery.event,
-            delivery.watcherId,
-          ));
-        } catch (error) {
-          logMainProcessWarn('Stopped chat watcher replay failed.', error);
+    const replay = (async (): Promise<void> => {
+      const ordered = heldReplayOrder(held);
+      for (const delivery of ordered) {
+        if (delivery.kind === 'stopped_turn') {
+          try {
+            void (await this.dispatchStoppedTerminal(
+              delivery.event,
+              delivery.watcherId,
+            ));
+          } catch (error) {
+            logMainProcessWarn('Stopped chat watcher replay failed.', error);
+          }
+          continue;
         }
-      } else {
-        await this.fireIfTurnSettled(
-          delivery.watcherId,
-          delivery.destination,
-          delivery.turnUserMessageId,
-        );
+        try {
+          if (delivery.kind === 'completion') {
+            await this.handleChatTerminalEvent(delivery.event);
+          } else if (delivery.kind === 'canonical_terminal') {
+            await this.handleCanonicalChatTerminalEvent(delivery.event);
+          } else {
+            await this.fireIfTurnSettled(
+              delivery.watcherId,
+              delivery.destination,
+              delivery.turnUserMessageId,
+            );
+          }
+        } catch (error) {
+          logMainProcessWarn('Deferred chat watcher replay failed.', error);
+        }
+      }
+    })();
+    this.activeFiringReplays.set(key, replay);
+    try {
+      await replay;
+    } finally {
+      if (this.activeFiringReplays.get(key) === replay) {
+        this.activeFiringReplays.delete(key);
       }
     }
   }
@@ -16201,6 +16288,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return new Promise((resolve) => {
       this.pendingDeliveries.set(watcherId, {
         deliveryId,
+        token: ++this.pendingDeliveryTokenSeq,
         completionAckTimeoutMs,
         resolve,
         timeout: this.createWatcherDeliveryTimeout(

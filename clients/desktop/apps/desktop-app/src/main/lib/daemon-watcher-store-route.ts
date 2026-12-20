@@ -6,7 +6,19 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
+  CORE_INITIATED_WORK_WATCHER_GRANTS,
   WATCHER_STORE_GRANT,
+  type WatcherAgentOwnerOutcome,
+  type WatcherCreateParams,
+  type WatcherCreateRequest,
+  type WatcherDeleteParams,
+  type WatcherDeliveryAcknowledgeParams,
+  type WatcherDeliveryAcknowledgeResult,
+  type WatcherFiringHoldParams,
+  type WatcherFiringHoldResult,
+  type WatcherListParams,
+  type WatcherRecipient,
+  type WatcherReport,
   type WatcherStoreAdmissionRequest,
   type WatcherStoreCommitParams,
   type WatcherStoreCommitResult,
@@ -24,6 +36,7 @@ import {
   onDaemonPipelineOwnerClosed,
   setDaemonPipelineOwnerScopeHandler,
 } from '../pipelines/daemon-pipeline-owner';
+import { logMainProcessWarn } from './main-process-logging';
 
 export const DAEMON_WATCHER_STORE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -150,6 +163,58 @@ async function connectStore(
   }
 }
 
+async function connectControl(
+  signal?: AbortSignal,
+): Promise<ElectronDaemonClient> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+  const platform = hostPlatformOperatingSystem();
+  if (!platform || !DAEMON_WATCHER_STORE_PLATFORMS[platform]) {
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'Watcher control is unavailable on this platform.',
+      retry: { kind: 'never' },
+    });
+  }
+  getElectronDaemonHealth().setConsumerEnabled('pipelines', true);
+  try {
+    const { authorityId } = await awaitWithSignal(
+      getElectronDaemonFilesContext(),
+      signal,
+    );
+    const { client } = await awaitWithSignal(
+      getElectronDaemonConnections().get(
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:watcher-control',
+          authorityId,
+          interfaceKind: 'desktop',
+          grants: [
+            WATCHER_STORE_GRANT,
+            CORE_INITIATED_WORK_WATCHER_GRANTS.read,
+            CORE_INITIATED_WORK_WATCHER_GRANTS.write,
+          ],
+        },
+        lifetime.signal,
+      ),
+      signal,
+    );
+    return client;
+  } catch (error) {
+    if (isAbortError(error, signal)) throw error;
+    if (error instanceof CanopyOperationError) throw error;
+    throw new WatcherStoreNotSent(
+      {
+        kind: 'unavailable',
+        message: 'The watcher control service is unavailable.',
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+}
+
 async function sendStore<T>(
   send: () => Promise<T>,
   signal?: AbortSignal,
@@ -157,11 +222,11 @@ async function sendStore<T>(
   try {
     return await send();
   } catch (error) {
-    if (isAbortError(error, signal)) throw error;
     if (error instanceof CanopyOperationError) throw error;
     if (error instanceof CanopyClientError) {
       throw new CanopyOperationError(error.payload, error);
     }
+    if (isAbortError(error, signal)) throw error;
     throw new CanopyOperationError(
       {
         kind: 'unavailable',
@@ -370,15 +435,131 @@ export type WatcherSchedulerTickPass = (
   req: { watcherIds: readonly string[]; revision: string | null },
   sig: AbortSignal,
 ) => Promise<{ status: 'done' | 'busy' | 'not_ready'; nextCheckInMs?: number }>;
-let stopTickOwner: (() => void) | null = null;
-/** Serves `owner.watcher.scheduler.tick` (`core:watchers`); main holds no timer. */
-export function serveWatcherSchedulerTicks(
-  pass: WatcherSchedulerTickPass | null,
-): void {
-  stopTickOwner = (stopTickOwner?.(), null);
-  setDaemonPipelineOwnerScopeHandler('core:watchers', null);
+
+export interface WatcherControlOwnerHandler {
+  listWatchers(
+    req: { readonly recipient: WatcherRecipient; readonly searchJson: string },
+    sig: AbortSignal,
+  ): Promise<WatcherAgentOwnerOutcome>;
+  createWatchers(
+    req: {
+      readonly recipient: WatcherRecipient;
+      readonly request:
+        | { readonly kind: 'setup'; readonly inputJson: string }
+        | {
+            readonly kind: 'github';
+            readonly inputJson: string;
+            readonly repoId?: string;
+          }
+        | Extract<WatcherCreateRequest, { kind: 'command' | 'wakeup' }>;
+      readonly createdBy?: string;
+      readonly chatTurn: boolean;
+    },
+    sig: AbortSignal,
+  ): Promise<WatcherAgentOwnerOutcome>;
+  deleteWatchers(
+    req: {
+      readonly recipient: WatcherRecipient;
+      readonly watcherIds: readonly string[];
+    },
+    sig: AbortSignal,
+  ): Promise<WatcherAgentOwnerOutcome>;
+  setFiringHold(req: WatcherFiringHoldParams): Promise<void> | void;
+  releaseFiringHold(req: WatcherFiringHoldParams): Promise<void>;
+  acknowledgeDelivery(
+    req: WatcherDeliveryAcknowledgeParams,
+  ):
+    | Promise<{ readonly acknowledged: boolean }>
+    | { readonly acknowledged: boolean };
+  hasPendingDelivery?(
+    watcherId: string,
+    deliveryId: string,
+  ): Promise<boolean> | boolean;
+  getPendingDeliveryToken?(
+    watcherId: string,
+    deliveryId: string,
+  ): Promise<number | null> | number | null;
+}
+
+let activeSchedulerTickPass: WatcherSchedulerTickPass | null = null;
+let activeControlHandler: WatcherControlOwnerHandler | null = null;
+let stopWatchersOwner: (() => void) | null = null;
+
+function createDefaultWatcherControlHandler(): WatcherControlOwnerHandler {
+  return {
+    listWatchers: async (req, sig) => {
+      const { executeDesktopWatcherAgentList } =
+        await import('../canopy-runtime/core-watcher-adapter');
+      return executeDesktopWatcherAgentList(req, sig);
+    },
+    createWatchers: async (req, sig) => {
+      const { executeDesktopWatcherAgentCreate } =
+        await import('../canopy-runtime/core-watcher-adapter');
+      return executeDesktopWatcherAgentCreate(req, sig);
+    },
+    deleteWatchers: async (req, sig) => {
+      const { executeDesktopWatcherAgentDelete } =
+        await import('../canopy-runtime/core-watcher-adapter');
+      return executeDesktopWatcherAgentDelete(req, sig);
+    },
+    setFiringHold: async (req) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../app-advisor/watchers');
+      getAppAdvisorWatcherService().holdChatFiring(req);
+    },
+    releaseFiringHold: async (req) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../app-advisor/watchers');
+      await getAppAdvisorWatcherService().releaseChatFiring(req);
+    },
+    acknowledgeDelivery: async (req) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../app-advisor/watchers');
+      return {
+        acknowledged:
+          getAppAdvisorWatcherService().acknowledgeWatcherMessageDelivery(
+            req.watcherId,
+            req.deliveryId,
+            {
+              stage: req.stage,
+              ok: req.ok,
+              error: req.error,
+            },
+          ),
+      };
+    },
+    hasPendingDelivery: async (watcherId, deliveryId) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../app-advisor/watchers');
+      return getAppAdvisorWatcherService().hasPendingWatcherMessageDelivery(
+        watcherId,
+        deliveryId,
+      );
+    },
+    getPendingDeliveryToken: async (watcherId, deliveryId) => {
+      const { getAppAdvisorWatcherService } =
+        await import('../app-advisor/watchers');
+      return getAppAdvisorWatcherService().getPendingWatcherMessageDeliveryToken(
+        watcherId,
+        deliveryId,
+      );
+    },
+  };
+}
+
+function syncWatchersOwnerScope(): void {
   const os = hostPlatformOperatingSystem();
-  if (!pass || !os || !DAEMON_WATCHER_STORE_PLATFORMS[os]) return;
+  const hasAny =
+    activeSchedulerTickPass !== null || activeControlHandler !== null;
+  if (!hasAny || !os || !DAEMON_WATCHER_STORE_PLATFORMS[os]) {
+    if (stopWatchersOwner) {
+      stopWatchersOwner();
+      stopWatchersOwner = null;
+    }
+    setDaemonPipelineOwnerScopeHandler('core:watchers', null);
+    return;
+  }
+  if (stopWatchersOwner) return;
   const ac = new AbortController();
   let [live, delay] = [true, 1_000];
   let retry: ReturnType<typeof setTimeout> | null = null;
@@ -392,31 +573,798 @@ export function serveWatcherSchedulerTicks(
   const open = (): void => {
     if (!live) return;
     drop();
-    void ensureDaemonPipelineOwnerSettlement().then(() => (delay = 1_000), arm);
+    void ensureDaemonPipelineOwnerSettlement().then(async () => {
+      await Promise.all([
+        flushPendingFiringReleases(),
+        flushPendingDeliveryAcks(),
+      ]);
+      if (pendingFiringReleases.size === 0 && pendingDeliveryAcks.size === 0) {
+        delay = 1_000;
+      }
+    }, arm);
   };
+  armWatchersOwnerRetry = arm;
   const h = getElectronDaemonHealth();
   const off = h.onStatusChanged((st) => st.state === 'ok' && open());
-  stopTickOwner = (): void => ((live = false), drop(), off(), ac.abort());
+  stopWatchersOwner = (): void => {
+    live = false;
+    armWatchersOwnerRetry = null;
+    drop();
+    off();
+    ac.abort();
+  };
   const BAD = { status: 'failure' as const, failureReason: null, outputs: {} };
-  const set = setDaemonPipelineOwnerScopeHandler;
-  set('core:watchers', async ({ request }, s) => {
-    if (request.action !== 'owner.watcher.scheduler.tick') {
-      const message = `Unsupported watcher request ${request.action}.`;
-      return { result: { ...BAD, message } };
-    }
-    const cAc = new AbortController();
-    const offC = onDaemonPipelineOwnerClosed(() => cAc.abort());
-    try {
-      const sig = AbortSignal.any([s, ac.signal, cAc.signal]);
-      const { status, nextCheckInMs: r } = await pass(request, sig);
-      const ok = r !== undefined && Number.isFinite(r);
-      const ms = ok ? Math.min(86_400_000, Math.max(0, Math.trunc(r))) : null;
-      const kind = 'watcher.scheduler.tick' as const;
-      const value = { kind, status, ...(ms !== null && { nextCheckInMs: ms }) };
-      return { result: { status: 'owner', value } };
-    } finally {
-      offC();
-    }
-  });
+  setDaemonPipelineOwnerScopeHandler(
+    'core:watchers',
+    async ({ request }, s) => {
+      const cAc = new AbortController();
+      const offC = onDaemonPipelineOwnerClosed(() => cAc.abort());
+      try {
+        const sig = AbortSignal.any([s, ac.signal, cAc.signal]);
+        switch (request.action) {
+          case 'owner.watcher.scheduler.tick': {
+            const pass = activeSchedulerTickPass;
+            if (!pass) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher scheduler tick handler is not active.',
+                },
+              };
+            }
+            const { status, nextCheckInMs: r } = await pass(request, sig);
+            const ok = r !== undefined && Number.isFinite(r);
+            const ms = ok
+              ? Math.min(86_400_000, Math.max(0, Math.trunc(r)))
+              : null;
+            const kind = 'watcher.scheduler.tick' as const;
+            const value = {
+              kind,
+              status,
+              ...(ms !== null && { nextCheckInMs: ms }),
+            };
+            return { result: { status: 'owner', value } };
+          }
+          case 'owner.watcher.agent.list': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            const outcome = await handler.listWatchers(request, sig);
+            return {
+              result: {
+                status: 'owner',
+                value: { kind: 'watcher.agent.list' as const, outcome },
+              },
+            };
+          }
+          case 'owner.watcher.agent.create': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            const outcome = await handler.createWatchers(request, sig);
+            return {
+              result: {
+                status: 'owner',
+                value: { kind: 'watcher.agent.create' as const, outcome },
+              },
+            };
+          }
+          case 'owner.watcher.agent.delete': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            const outcome = await handler.deleteWatchers(request, sig);
+            return {
+              result: {
+                status: 'owner',
+                value: { kind: 'watcher.agent.delete' as const, outcome },
+              },
+            };
+          }
+          case 'owner.watcher.firingHold.set': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            await handler.setFiringHold(request);
+            return {
+              result: {
+                status: 'owner',
+                value: { kind: 'watcher.firingHold.set' as const, ok: true },
+              },
+            };
+          }
+          case 'owner.watcher.firingHold.release': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            await handler.releaseFiringHold(request);
+            return {
+              result: {
+                status: 'owner',
+                value: {
+                  kind: 'watcher.firingHold.release' as const,
+                  ok: true,
+                },
+              },
+            };
+          }
+          case 'owner.watcher.delivery.acknowledge': {
+            const handler = activeControlHandler;
+            if (!handler) {
+              return {
+                result: {
+                  ...BAD,
+                  message: 'Watcher control handler is not active.',
+                },
+              };
+            }
+            const ackKey = deliveryAckRouteKey(request);
+            const expectedReplayToken = activeReplayAckTokenByKey.get(ackKey);
+            if (
+              expectedReplayToken !== undefined &&
+              (inFlightLiveAckCountByKey.get(ackKey) ?? 0) === 0
+            ) {
+              const currentToken = await currentPendingDeliveryToken(
+                request.watcherId,
+                request.deliveryId,
+              );
+              if (currentToken !== expectedReplayToken) {
+                return {
+                  result: {
+                    status: 'owner',
+                    value: {
+                      kind: 'watcher.delivery.acknowledge' as const,
+                      acknowledged: false,
+                    },
+                  },
+                };
+              }
+            }
+            const { acknowledged } = await handler.acknowledgeDelivery(request);
+            return {
+              result: {
+                status: 'owner',
+                value: {
+                  kind: 'watcher.delivery.acknowledge' as const,
+                  acknowledged,
+                },
+              },
+            };
+          }
+          default: {
+            const message = `Unsupported watcher request ${request.action}.`;
+            return { result: { ...BAD, message } };
+          }
+        }
+      } finally {
+        offC();
+      }
+    },
+  );
   open();
+}
+
+/** Serves `owner.watcher.scheduler.tick` (`core:watchers`); main holds no timer. */
+export function serveWatcherSchedulerTicks(
+  pass: WatcherSchedulerTickPass | null,
+): void {
+  activeSchedulerTickPass = pass;
+  syncWatchersOwnerScope();
+}
+
+/** Serves `owner.watcher.agent.*`, `firingHold.*`, and `delivery.acknowledge` (`core:watchers`). */
+export function serveWatcherControlRequests(
+  handler: WatcherControlOwnerHandler | null,
+): void {
+  activeControlHandler = handler;
+  if (handler === null) {
+    pendingFiringReleases.clear();
+    firingHoldIntentGenByKey.clear();
+    inFlightHoldOpsByKey.clear();
+    pendingDeliveryAcks.clear();
+    activeReplayAckTokenByKey.clear();
+    inFlightLiveAckCountByKey.clear();
+  }
+  syncWatchersOwnerScope();
+}
+
+const MAX_PENDING_FIRING_RELEASES = 512;
+const LOCAL_RELEASE_QUEUE_FULL_CODE =
+  'core.initiatedWork.watcher.release_queue_full';
+const MAX_PENDING_DELIVERY_ACKS = 512;
+let armWatchersOwnerRetry: (() => void) | null = null;
+let firingHoldIntentSeq = 0;
+let flushingPendingFiringReleases = false;
+let flushingPendingDeliveryAcks = false;
+const firingHoldIntentGenByKey = new Map<string, number>();
+const inFlightHoldOpsByKey = new Map<string, number>();
+const pendingFiringReleases = new Map<
+  string,
+  {
+    readonly params: WatcherFiringHoldParams;
+    readonly gen: number;
+    readonly onSettled?: () => void;
+  }
+>();
+interface QueuedDeliveryAck {
+  readonly params: WatcherDeliveryAcknowledgeParams;
+  readonly token: number;
+}
+const pendingDeliveryAcks = new Map<string, QueuedDeliveryAck>();
+const activeReplayAckTokenByKey = new Map<string, number>();
+const inFlightLiveAckCountByKey = new Map<string, number>();
+
+function firingHoldRouteKey(params: WatcherFiringHoldParams): string {
+  return JSON.stringify([
+    params.scope,
+    params.projectId,
+    params.worktreeId,
+    params.chatId,
+  ]);
+}
+
+function beginHoldOp(key: string): () => void {
+  inFlightHoldOpsByKey.set(key, (inFlightHoldOpsByKey.get(key) ?? 0) + 1);
+  let ended = false;
+  return (): void => {
+    if (ended) return;
+    ended = true;
+    const remaining = (inFlightHoldOpsByKey.get(key) ?? 1) - 1;
+    if (remaining <= 0) {
+      inFlightHoldOpsByKey.delete(key);
+    } else {
+      inFlightHoldOpsByKey.set(key, remaining);
+    }
+    if (!pendingFiringReleases.has(key) && !inFlightHoldOpsByKey.has(key)) {
+      firingHoldIntentGenByKey.delete(key);
+    }
+  };
+}
+
+function pruneHoldIntentKey(key: string): void {
+  if (!pendingFiringReleases.has(key) && !inFlightHoldOpsByKey.has(key)) {
+    firingHoldIntentGenByKey.delete(key);
+  }
+}
+
+function isRetryableReleaseError(error: unknown): boolean {
+  if (error instanceof CanopyOperationError) {
+    const { kind, code } = error.payload;
+    if (
+      kind === 'unavailable' ||
+      kind === 'deadline_exceeded' ||
+      kind === 'cancelled'
+    ) {
+      return true;
+    }
+    if (kind === 'resource_exhausted') {
+      return code !== LOCAL_RELEASE_QUEUE_FULL_CODE;
+    }
+    return (
+      kind === 'failed_precondition' &&
+      code === 'core.initiatedWork.watcher.unavailable'
+    );
+  }
+  return true;
+}
+
+function isReleaseIntentCurrent(key: string, expectedGen: number): boolean {
+  return (
+    activeControlHandler !== null &&
+    firingHoldIntentGenByKey.get(key) === expectedGen
+  );
+}
+
+async function sendFiringRelease(
+  params: WatcherFiringHoldParams,
+  signal?: AbortSignal,
+  expected?: { readonly key: string; readonly gen: number },
+): Promise<WatcherFiringHoldResult> {
+  if (expected && !isReleaseIntentCurrent(expected.key, expected.gen)) {
+    return { ok: true };
+  }
+  await ensureWatcherControlOwnerReady(signal);
+  if (expected && !isReleaseIntentCurrent(expected.key, expected.gen)) {
+    return { ok: true };
+  }
+  const client = await connectControl(signal);
+  if (expected && !isReleaseIntentCurrent(expected.key, expected.gen)) {
+    return { ok: true };
+  }
+  return sendStore(
+    () =>
+      client.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        params,
+        signal ? { signal } : undefined,
+      ),
+    signal,
+  );
+}
+
+async function flushPendingFiringReleases(): Promise<void> {
+  if (
+    flushingPendingFiringReleases ||
+    pendingFiringReleases.size === 0 ||
+    !activeControlHandler
+  ) {
+    return;
+  }
+  flushingPendingFiringReleases = true;
+  let transientFailure = false;
+  try {
+    for (const [key, entry] of Array.from(pendingFiringReleases.entries())) {
+      if (!activeControlHandler) break;
+      if (
+        !isReleaseIntentCurrent(key, entry.gen) ||
+        pendingFiringReleases.get(key)?.gen !== entry.gen
+      ) {
+        if (pendingFiringReleases.get(key)?.gen === entry.gen) {
+          pendingFiringReleases.delete(key);
+        }
+        pruneHoldIntentKey(key);
+        continue;
+      }
+      const endOp = beginHoldOp(key);
+      try {
+        await sendFiringRelease(entry.params, undefined, {
+          key,
+          gen: entry.gen,
+        });
+        if (pendingFiringReleases.get(key)?.gen === entry.gen) {
+          pendingFiringReleases.delete(key);
+        }
+        if (isReleaseIntentCurrent(key, entry.gen)) {
+          entry.onSettled?.();
+        }
+      } catch (error) {
+        if (!isRetryableReleaseError(error)) {
+          if (pendingFiringReleases.get(key)?.gen === entry.gen) {
+            pendingFiringReleases.delete(key);
+          }
+          logMainProcessWarn(
+            'Dropping non-retryable queued watcher firing release.',
+            error,
+          );
+          if (isReleaseIntentCurrent(key, entry.gen)) {
+            entry.onSettled?.();
+          }
+          continue;
+        }
+        transientFailure = true;
+        armWatchersOwnerRetry?.();
+        break;
+      } finally {
+        endOp();
+      }
+    }
+  } finally {
+    flushingPendingFiringReleases = false;
+    if (
+      !transientFailure &&
+      pendingFiringReleases.size > 0 &&
+      activeControlHandler
+    ) {
+      void flushPendingFiringReleases();
+    }
+  }
+}
+
+function deliveryAckRouteKey(params: WatcherDeliveryAcknowledgeParams): string {
+  return `${params.watcherId}\0${params.deliveryId}`;
+}
+
+async function currentPendingDeliveryToken(
+  watcherId: string,
+  deliveryId: string,
+): Promise<number | null> {
+  const handler = activeControlHandler;
+  if (!handler) return null;
+  if (typeof handler.getPendingDeliveryToken === 'function') {
+    return await handler.getPendingDeliveryToken(watcherId, deliveryId);
+  }
+  if (typeof handler.hasPendingDelivery === 'function') {
+    return (await handler.hasPendingDelivery(watcherId, deliveryId)) ? 0 : null;
+  }
+  return 0;
+}
+
+async function queuePendingDeliveryAck(
+  params: WatcherDeliveryAcknowledgeParams,
+  token: number,
+): Promise<void> {
+  if (!activeControlHandler) return;
+  const key = deliveryAckRouteKey(params);
+  const existing = pendingDeliveryAcks.get(key);
+  if (
+    existing &&
+    existing.token === token &&
+    existing.params.stage !== 'received' &&
+    params.stage === 'received'
+  ) {
+    return;
+  }
+  if (!existing && pendingDeliveryAcks.size >= MAX_PENDING_DELIVERY_ACKS) {
+    for (const [queuedKey, queued] of Array.from(
+      pendingDeliveryAcks.entries(),
+    )) {
+      const activeToken = await currentPendingDeliveryToken(
+        queued.params.watcherId,
+        queued.params.deliveryId,
+      );
+      if (activeToken !== queued.token) {
+        if (pendingDeliveryAcks.get(queuedKey) === queued) {
+          pendingDeliveryAcks.delete(queuedKey);
+        }
+      }
+      if (!activeControlHandler) return;
+    }
+    if (
+      !pendingDeliveryAcks.has(key) &&
+      pendingDeliveryAcks.size >= MAX_PENDING_DELIVERY_ACKS
+    ) {
+      let evictKey: string | null = null;
+      for (const [queuedKey, queued] of pendingDeliveryAcks.entries()) {
+        if (queued.params.stage === 'received') {
+          evictKey = queuedKey;
+          break;
+        }
+      }
+      if (evictKey !== null) {
+        pendingDeliveryAcks.delete(evictKey);
+      } else if (params.stage === 'received') {
+        return;
+      } else {
+        throw new CanopyOperationError({
+          kind: 'resource_exhausted',
+          message:
+            'Too many pending watcher delivery acknowledgements are queued.',
+          retry: { kind: 'never' },
+        });
+      }
+    }
+  }
+  if (!activeControlHandler) return;
+  const current = pendingDeliveryAcks.get(key);
+  if (
+    current &&
+    current.token === token &&
+    current.params.stage !== 'received' &&
+    params.stage === 'received'
+  ) {
+    return;
+  }
+  pendingDeliveryAcks.delete(key);
+  pendingDeliveryAcks.set(key, { params, token });
+}
+
+async function sendDeliveryAck(
+  params: WatcherDeliveryAcknowledgeParams,
+  signal?: AbortSignal,
+): Promise<WatcherDeliveryAcknowledgeResult> {
+  await ensureWatcherControlOwnerReady(signal);
+  const client = await connectControl(signal);
+  return sendStore(
+    () =>
+      client.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        params,
+        signal ? { signal } : undefined,
+      ),
+    signal,
+  );
+}
+
+async function flushPendingDeliveryAcks(): Promise<void> {
+  if (
+    flushingPendingDeliveryAcks ||
+    pendingDeliveryAcks.size === 0 ||
+    !activeControlHandler
+  ) {
+    return;
+  }
+  flushingPendingDeliveryAcks = true;
+  let transientFailure = false;
+  let skippedLive = false;
+  try {
+    for (const [key, entry] of Array.from(pendingDeliveryAcks.entries())) {
+      if (!activeControlHandler) break;
+      if (pendingDeliveryAcks.get(key) !== entry) continue;
+      if ((inFlightLiveAckCountByKey.get(key) ?? 0) > 0) {
+        skippedLive = true;
+        continue;
+      }
+      const activeToken = await currentPendingDeliveryToken(
+        entry.params.watcherId,
+        entry.params.deliveryId,
+      );
+      if (activeToken !== entry.token) {
+        if (pendingDeliveryAcks.get(key) === entry) {
+          pendingDeliveryAcks.delete(key);
+        }
+        continue;
+      }
+      if (!activeControlHandler) break;
+      if (pendingDeliveryAcks.get(key) !== entry) continue;
+      activeReplayAckTokenByKey.set(key, entry.token);
+      try {
+        await sendDeliveryAck(entry.params);
+        if (pendingDeliveryAcks.get(key) === entry) {
+          pendingDeliveryAcks.delete(key);
+        }
+      } catch (error) {
+        if (!isRetryableReleaseError(error)) {
+          if (pendingDeliveryAcks.get(key) === entry) {
+            pendingDeliveryAcks.delete(key);
+          }
+          continue;
+        }
+        transientFailure = true;
+        armWatchersOwnerRetry?.();
+        break;
+      } finally {
+        if (activeReplayAckTokenByKey.get(key) === entry.token) {
+          activeReplayAckTokenByKey.delete(key);
+        }
+      }
+    }
+  } finally {
+    flushingPendingDeliveryAcks = false;
+    if (
+      !transientFailure &&
+      !skippedLive &&
+      pendingDeliveryAcks.size > 0 &&
+      activeControlHandler
+    ) {
+      void flushPendingDeliveryAcks();
+    }
+  }
+}
+
+async function ensureWatcherControlOwnerReady(
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!activeControlHandler) {
+    serveWatcherControlRequests(createDefaultWatcherControlHandler());
+  }
+  try {
+    await awaitWithSignal(ensureDaemonPipelineOwnerSettlement(), signal);
+  } catch (error) {
+    if (isAbortError(error, signal)) throw error;
+    throw new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+        message: 'The desktop watcher owner is not connected.',
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+}
+
+export async function listWatchersInDaemon(
+  params: WatcherListParams,
+  signal?: AbortSignal,
+): Promise<WatcherReport> {
+  await ensureWatcherControlOwnerReady(signal);
+  const client = await connectControl(signal);
+  return sendStore(
+    () =>
+      client.query(
+        'core.initiatedWork.watcher.list',
+        params,
+        signal ? { signal } : undefined,
+      ),
+    signal,
+  );
+}
+
+export async function createWatcherInDaemon(
+  params: WatcherCreateParams,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+  markDispatched?: () => void,
+): Promise<WatcherReport> {
+  await ensureWatcherControlOwnerReady(signal);
+  const client = await connectControl(signal);
+  return sendStore(
+    () =>
+      client.instruction('core.initiatedWork.watcher.create', params, {
+        metadata: { idempotencyKey },
+        ...(signal ? { signal } : {}),
+        ...(markDispatched ? { markDispatched } : {}),
+      }),
+    signal,
+  );
+}
+
+export async function deleteWatchersInDaemon(
+  params: WatcherDeleteParams,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+  markDispatched?: () => void,
+): Promise<WatcherReport> {
+  await ensureWatcherControlOwnerReady(signal);
+  const client = await connectControl(signal);
+  return sendStore(
+    () =>
+      client.instruction('core.initiatedWork.watcher.delete', params, {
+        metadata: { idempotencyKey },
+        ...(signal ? { signal } : {}),
+        ...(markDispatched ? { markDispatched } : {}),
+      }),
+    signal,
+  );
+}
+
+export async function holdWatcherFiringInDaemon(
+  params: WatcherFiringHoldParams,
+  signal?: AbortSignal,
+): Promise<WatcherFiringHoldResult> {
+  const key = firingHoldRouteKey(params);
+  const endOp = beginHoldOp(key);
+  try {
+    firingHoldIntentGenByKey.set(key, ++firingHoldIntentSeq);
+    pendingFiringReleases.delete(key);
+    await ensureWatcherControlOwnerReady(signal);
+    const client = await connectControl(signal);
+    return await sendStore(
+      () =>
+        client.instruction(
+          'core.initiatedWork.watcher.firingHold.set',
+          params,
+          signal ? { signal } : undefined,
+        ),
+      signal,
+    );
+  } finally {
+    endOp();
+  }
+}
+
+export async function releaseWatcherFiringInDaemon(
+  params: WatcherFiringHoldParams,
+  signal?: AbortSignal,
+  onSettled?: () => void,
+): Promise<WatcherFiringHoldResult> {
+  const key = firingHoldRouteKey(params);
+  const endOp = beginHoldOp(key);
+  const gen = ++firingHoldIntentSeq;
+  try {
+    firingHoldIntentGenByKey.set(key, gen);
+    pendingFiringReleases.delete(key);
+    if (!activeControlHandler) {
+      serveWatcherControlRequests(createDefaultWatcherControlHandler());
+    }
+    try {
+      const result = await sendFiringRelease(params, signal, { key, gen });
+      if (pendingFiringReleases.get(key)?.gen === gen) {
+        pendingFiringReleases.delete(key);
+      }
+      if (isReleaseIntentCurrent(key, gen)) {
+        onSettled?.();
+      }
+      return result;
+    } catch (error) {
+      if (isRetryableReleaseError(error) && isReleaseIntentCurrent(key, gen)) {
+        if (
+          !pendingFiringReleases.has(key) &&
+          pendingFiringReleases.size >= MAX_PENDING_FIRING_RELEASES
+        ) {
+          throw new CanopyOperationError(
+            {
+              kind: 'resource_exhausted',
+              code: LOCAL_RELEASE_QUEUE_FULL_CODE,
+              message: 'Too many pending watcher firing releases are queued.',
+              retry: { kind: 'never' },
+            },
+            error,
+          );
+        }
+        pendingFiringReleases.set(key, {
+          params,
+          gen,
+          ...(onSettled ? { onSettled } : {}),
+        });
+        armWatchersOwnerRetry?.();
+      }
+      throw error;
+    }
+  } finally {
+    endOp();
+  }
+}
+
+export async function acknowledgeWatcherMessageDeliveryInDaemon(
+  params: WatcherDeliveryAcknowledgeParams,
+  signal?: AbortSignal,
+): Promise<WatcherDeliveryAcknowledgeResult> {
+  const key = deliveryAckRouteKey(params);
+  if (!activeControlHandler) {
+    serveWatcherControlRequests(createDefaultWatcherControlHandler());
+  }
+  const initialToken = await currentPendingDeliveryToken(
+    params.watcherId,
+    params.deliveryId,
+  );
+  const queued = pendingDeliveryAcks.get(key);
+  if (queued && initialToken !== null && queued.token !== initialToken) {
+    pendingDeliveryAcks.delete(key);
+  }
+  inFlightLiveAckCountByKey.set(
+    key,
+    (inFlightLiveAckCountByKey.get(key) ?? 0) + 1,
+  );
+  let queuedHere = false;
+  try {
+    const result = await sendDeliveryAck(params, signal);
+    const after = pendingDeliveryAcks.get(key);
+    if (
+      after &&
+      (params.stage !== 'received' ||
+        after.params === params ||
+        (initialToken !== null && after.token !== initialToken))
+    ) {
+      pendingDeliveryAcks.delete(key);
+    }
+    return result;
+  } catch (error) {
+    if (
+      isRetryableReleaseError(error) &&
+      activeControlHandler !== null &&
+      initialToken !== null
+    ) {
+      const currentToken = await currentPendingDeliveryToken(
+        params.watcherId,
+        params.deliveryId,
+      );
+      if (currentToken === initialToken) {
+        await queuePendingDeliveryAck(params, initialToken);
+        queuedHere = true;
+        armWatchersOwnerRetry?.();
+      }
+    }
+    throw error;
+  } finally {
+    const remaining = (inFlightLiveAckCountByKey.get(key) ?? 1) - 1;
+    if (remaining <= 0) {
+      inFlightLiveAckCountByKey.delete(key);
+      if (!queuedHere && pendingDeliveryAcks.has(key) && activeControlHandler) {
+        void flushPendingDeliveryAcks();
+      }
+    } else {
+      inFlightLiveAckCountByKey.set(key, remaining);
+    }
+  }
 }

@@ -9,7 +9,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 
 import { CanopyTransportError } from './errors';
-import { canopyLostReply } from './lost-reply';
+import { canopyLostReply, markCanopyPreWriteRefusal } from './lost-reply';
 import type { CanopyByteChannel, CanopyFramedConnection } from './types';
 
 export interface CanopyHttpConnectOptions {
@@ -338,7 +338,9 @@ class HttpConnection implements CanopyFramedConnection {
     options?: Parameters<CanopyFramedConnection['send']>[1],
   ): Promise<void> {
     if (this.signal.aborted)
-      return Promise.reject(new CanopyTransportError(this.reason));
+      return Promise.reject(
+        markCanopyPreWriteRefusal(new CanopyTransportError(this.reason)),
+      );
     try {
       options?.beforeWrite?.();
     } catch (error) {
@@ -417,7 +419,9 @@ class HttpConnection implements CanopyFramedConnection {
     const queued = this.inbox.shift();
     if (queued) return Promise.resolve(queued);
     if (this.signal.aborted)
-      return Promise.reject(new CanopyTransportError(this.reason));
+      return Promise.reject(
+        markCanopyPreWriteRefusal(new CanopyTransportError(this.reason)),
+      );
     if (options?.signal?.aborted)
       return Promise.reject(new CanopyTransportError(CLOSED));
     return new Promise((resolve, reject) => {

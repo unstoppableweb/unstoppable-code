@@ -17,6 +17,7 @@ import { writeStoreFileDurably } from '../../lib/durable-store-write';
 import { getBotImportsPendingFilePath } from '../../lib/paths';
 import { readBotSettingsForArchive, updateBotSettings } from '../bot-settings';
 import { isBotsExperimentEnabled } from '../gate';
+import { validateAutomationCreateRequest } from '@canopy/desktop-shared/lib/automations';
 import type {
   AutomationCreateRequest,
   ScheduledActivity,
@@ -51,7 +52,7 @@ import type { SharedBotPluginOutcome } from '@canopy/protocol/bots/share-desktop
  * Unknown (null) when the skill lock is damaged or refused, or when a
  * plugin is shared and the marketplace catalog was never refreshed here.
  */
-async function resolveSharedBotPluginsCacheOnly(
+export async function resolveSharedBotPluginsCacheOnly(
   refs: readonly ShareablePluginRef[],
 ): Promise<SharedBotPluginsOnComputer | null> {
   if (refs.length === 0)
@@ -101,9 +102,20 @@ async function resolveSharedBotPluginsCacheOnly(
  * a skill already in its folder. Never rejects: what didn't install is a
  * `failed` outcome.
  */
-async function installSharedBotPlugins(
+export async function installSharedBotPlugins(
   refs: readonly ShareablePluginRef[],
+  signal?: AbortSignal,
 ): Promise<readonly SharedBotPluginOutcome[]> {
+  if (refs.length === 0) return [];
+  if (signal?.aborted) {
+    return refs.map(
+      (ref): SharedBotPluginOutcome => ({
+        key: getShareablePluginRefKey(ref),
+        outcome: 'failed',
+        reason: 'install_failed',
+      }),
+    );
+  }
   const [prepare, handlers, plugins, skills, inventory, skillEvents] =
     await Promise.all([
       import('../../plugins/workspace-template-import'),
@@ -113,13 +125,27 @@ async function installSharedBotPlugins(
       import('../../plugins/invocable-inventory-service'),
       import('../../skills/skill-change-events'),
     ]);
+  if (signal?.aborted) {
+    return refs.map(
+      (ref): SharedBotPluginOutcome => ({
+        key: getShareablePluginRefKey(ref),
+        outcome: 'failed',
+        reason: 'install_failed',
+      }),
+    );
+  }
+  const abortError = (): Error => new Error('Plugin installation cancelled.');
   const outcomes: readonly SharedBotPluginOutcome[] = await prepare
     .prepareDesktopWorkspaceTemplateRefs(
       refs,
       {
-        addMarketplace: (repo) => handlers.addMarketplaceForCaller(repo),
-        installPlugin: (marketplaceId, pluginName, sourceUrl, revision) =>
-          handlers.installPluginForImport({
+        addMarketplace: (repo) => {
+          if (signal?.aborted) return Promise.reject(abortError());
+          return handlers.addMarketplaceForCaller(repo);
+        },
+        installPlugin: (marketplaceId, pluginName, sourceUrl, revision) => {
+          if (signal?.aborted) return Promise.reject(abortError());
+          return handlers.installPluginForImport({
             marketplaceId,
             pluginName,
             sourceUrl,
@@ -127,9 +153,16 @@ async function installSharedBotPlugins(
             // The sharer chose the marketplace, and its manifest the
             // address: hold it to the strict source rule (CAN-9924).
             remote: true,
-          }),
-        installSkills: skills.installSkillsReporting,
-        recordShared: plugins.recordSharedPluginRefs,
+          });
+        },
+        installSkills: (...args) => {
+          if (signal?.aborted) return Promise.reject(abortError());
+          return skills.installSkillsReporting(...args);
+        },
+        recordShared: (...args) => {
+          if (signal?.aborted) return Promise.reject(abortError());
+          return plugins.recordSharedPluginRefs(...args);
+        },
       },
       { keepExistingSkills: true },
     )
@@ -431,6 +464,27 @@ export function createMainSharedBotImporter(
   });
 }
 
+function isValidatedAutomationCreateRequest(
+  value: unknown,
+): value is AutomationCreateRequest {
+  return validateAutomationCreateRequest(value) === null;
+}
+
+/**
+ * Validates a wire routine create request from `core-daemon`
+ * (`owner.bots.shareImport.createRoutine`) before passing it to
+ * `createSharedBotRoutine`.
+ */
+export async function createSharedBotRoutineFromWire(
+  rawRequest: unknown,
+  key: SharedBotRoutineKey,
+  signal?: AbortSignal,
+): Promise<SharedBotRoutineCreate> {
+  if (signal?.aborted) return 'refused';
+  if (!isValidatedAutomationCreateRequest(rawRequest)) return 'refused';
+  return createSharedBotRoutine(rawRequest, key, signal);
+}
+
 /**
  * CAN-9833: one routine of an Add, saved as the person (no agent author),
  * off and held under its key; Bots in Labs is checked again inside the
@@ -440,22 +494,27 @@ export function createMainSharedBotImporter(
 export async function createSharedBotRoutine(
   request: AutomationCreateRequest,
   key: SharedBotRoutineKey,
+  signal?: AbortSignal,
 ): Promise<SharedBotRoutineCreate> {
+  if (signal?.aborted) return 'refused';
   // Loaded on use, as the other Bot hosts do: the service's module graph
   // imports this one's.
   const { getAutomationsService } = await import('../../automations/service');
+  if (signal?.aborted) return 'refused';
   let labsOff = false;
   const created = await getAutomationsService().create(request, {
     agentAuthor: null,
     sharedBotImport: key,
-    // Inside the service's queued write: Bots off at the write is Labs off.
+    // Inside the service's queued write: abort/withdrawal or Bots off refuses
+    // before committing.
     authorize: () => {
+      if (signal?.aborted) return Promise.resolve(false);
       labsOff = !isBotsExperimentEnabled();
       return Promise.resolve(!labsOff);
     },
   });
   if (!created.ok) return labsOff ? 'labs_off' : 'refused';
-  if (key.turnOn === true) {
+  if (key.turnOn === true && !signal?.aborted) {
     const { convertCreatedSharedBotRoutine } =
       await import('../../automations/chat-automation-save');
     // A failed conversion keeps the saved routine, as the form's does.

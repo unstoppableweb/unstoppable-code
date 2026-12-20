@@ -64,7 +64,9 @@ export function isAutoDeleteIsoTimestamp(v: unknown, b = true): v is string {
   const m = isStr(v, 20, b ? 64 : undefined) ? ISO_RE.exec(v) : null;
   if (!m) return false;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const dt = new Date(Date.UTC(y, mo - 1, d));
+  // setUTCFullYear keeps years 0-99 literal; Date.UTC maps them to 1900-1999.
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, mo - 1, d);
   return dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 function projectPins(raw: unknown, b: boolean): BranchPin[] | null | undefined {

@@ -1,54 +1,40 @@
-import { runHelperThroughWorker } from '../helper-runs/helper-runs';
 import { randomUUID } from 'node:crypto';
-import { app } from 'electron';
-import {
-  type AgentProviderType,
-  type ThinkingLevel,
-} from '@canopy/desktop-shared/types';
-import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import {
-  buildHelperInjectedPrompts,
-  type HelperTranscriptObserver,
-} from '@canopy/desktop-shared/lib/helper-transcript';
-import {
-  readHelperUsage,
-  type HelperUsage,
-} from '@canopy/execution-engine/lib/helper-usage';
 import { isRecord } from '../lib/type-guards';
 import {
   finalizeObservedHelperTask,
   startObservedHelperTask,
+  type ObservedHelperUsage,
 } from '../lib/helper-observed-task';
-import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
-import {
-  codexStructuredHelperRunner,
-  runDesktopClaudeStructuredHelperQuery,
-} from '../integration/structured-helper-dispatch';
-import { spawnClaudeCodeProcessOffMain } from '../agents/claude-process-host-runner';
-import {
-  resolveHelperInvocation,
-  type HelperInvocation,
-} from '../ollama/helper-invocation';
-import { markObservedHelperTaskAiCreditsRouted } from '../lib/helper-observed-task';
+import { runPortableHelper } from '../lib/daemon-helper-request-route';
+
+/*
+ * CAN-9910: the automation editor's If command generator. Like the cron
+ * generator, `automation_if_command_generation` is in `HELPER_DAEMON_KINDS`:
+ * core-daemon runs the model call from one plain-data
+ * `worker.agent.helper.request`, and main checks the answer. The shell
+ * guidance names this computer's platform, which is also the daemon's. On a
+ * route whose loopback env stays in main the shared route runs it in main.
+ * Main keeps the observed task with its route and usage, but no transcript.
+ */
 
 export interface GenerateIfCommandInput {
   description: string;
   currentCommand?: string;
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: StandardThinkingLevel;
 }
 
 export interface GenerateIfCommandResult {
   command: string;
 }
 
-interface IfCommandProviderResult extends GenerateIfCommandResult {
-  usage: HelperUsage;
-}
+/** How long one generation may take on the helper host. */
+const IF_COMMAND_GENERATION_TIMEOUT_MS = 180_000;
 
-const IF_COMMAND_SCHEMA: Record<string, JsonValue> = {
+const IF_COMMAND_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
@@ -59,7 +45,7 @@ const IF_COMMAND_SCHEMA: Record<string, JsonValue> = {
     },
   },
   required: ['command'],
-};
+} as const;
 
 function shellEnvironmentPrompt(): string {
   if (process.platform === 'win32') {
@@ -116,44 +102,6 @@ function isIfCommandResult(value: unknown): value is GenerateIfCommandResult {
   return isRecord(value) && typeof value.command === 'string';
 }
 
-function seedTranscript(
-  taskKey: string,
-  provider: AgentProviderType,
-  originalText: string,
-  submittedText: string,
-  prompt: string,
-): void {
-  getExecutionObservabilityIngest().seedTranscript(taskKey, {
-    provider,
-    originalText,
-    submittedText,
-    planMode: false,
-    injectedPrompts: buildHelperInjectedPrompts(provider, prompt),
-  });
-}
-
-function appendTranscriptEvent(taskKey: string, event: unknown): void {
-  getExecutionObservabilityIngest().appendTranscriptRecord(taskKey, event);
-}
-
-function ifCommandTranscriptObserver(
-  taskKey: string,
-): HelperTranscriptObserver {
-  return {
-    seed: (): void => undefined,
-    appendEvent: (event: unknown): void =>
-      appendTranscriptEvent(taskKey, event),
-    markAttempt: (attempt: number): void =>
-      getExecutionObservabilityIngest().updateObservedTask(taskKey, {
-        attempt,
-      }),
-    markSessionId: (sdkSessionId: string): void =>
-      getExecutionObservabilityIngest().updateObservedTask(taskKey, {
-        sdkSessionId,
-      }),
-  };
-}
-
 export async function generateAutomationIfCommand(
   input: GenerateIfCommandInput,
 ): Promise<GenerateIfCommandResult> {
@@ -170,120 +118,45 @@ export async function generateAutomationIfCommand(
     model: input.model,
   });
 
-  let disposeInvocation: (() => void) | undefined;
+  let usage: ObservedHelperUsage | undefined;
   try {
-    const invocation = await resolveHelperInvocation(input.model);
-    disposeInvocation = invocation.dispose;
-    markObservedHelperTaskAiCreditsRouted(
-      taskKey,
-      invocation.aiCreditsRouted,
-      invocation.accountProxyRouted === true,
+    const result = await runPortableHelper(
+      {
+        kind: 'automation_if_command_generation',
+        label: 'If Command Generation',
+        model: input.model,
+        thinkingLevel: input.thinkingLevel,
+        systemPrompt: systemPrompt(),
+        userMessage: userPrompt(description, input.currentCommand),
+        schema: IF_COMMAND_SCHEMA,
+        maxTurns: 1,
+        timeoutMs: IF_COMMAND_GENERATION_TIMEOUT_MS,
+        localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+        routing: { onDeviceOnly: false },
+      },
+      isIfCommandResult,
+      new AbortController().signal,
+      {
+        taskKey,
+        onUsage: (reported): void => {
+          usage = reported;
+        },
+      },
     );
-    const result = await runHelperThroughWorker({
-      kind: 'automation_if_command_generation',
-      model: input.model,
-      scope: {},
-      origin: 'client',
-      launch: async () =>
-        invocation.harness === 'codex'
-          ? await generateWithCodex(input, description, taskKey, invocation)
-          : await generateWithClaude(input, description, taskKey, invocation),
-      usageOf: (r) => r.usage,
-    });
+    if (!result) {
+      throw new Error('If Command generator did not return a command.');
+    }
 
     const command = result.command.trim();
     if (!command) {
       throw new Error('If Command generator returned an empty command.');
     }
 
-    finalizeObservedHelperTask(taskKey, 'success', undefined, result.usage);
+    finalizeObservedHelperTask(taskKey, 'success', undefined, usage);
     return { command };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    finalizeObservedHelperTask(
-      taskKey,
-      'failure',
-      detail,
-      readHelperUsage(error),
-    );
+    finalizeObservedHelperTask(taskKey, 'failure', detail, usage);
     throw error;
-  } finally {
-    disposeInvocation?.();
   }
-}
-
-async function generateWithClaude(
-  input: GenerateIfCommandInput,
-  description: string,
-  taskKey: string,
-  invocation: HelperInvocation,
-): Promise<IfCommandProviderResult> {
-  const shellPrompt = systemPrompt();
-  const prompt = userPrompt(description, input.currentCommand);
-  seedTranscript(
-    taskKey,
-    invocation.providerType,
-    description,
-    prompt,
-    shellPrompt,
-  );
-
-  const queryResult = await runDesktopClaudeStructuredHelperQuery({
-    spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
-    repoPath: app.getPath('userData'),
-    model: invocation.sdkModel ?? input.model,
-    provider: invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-    maxTurns: 1,
-    systemPrompt: shellPrompt,
-    userMessage: prompt,
-    thinkingLevel: input.thinkingLevel,
-    localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-    schema: IF_COMMAND_SCHEMA,
-    isResult: isIfCommandResult,
-    transcriptObserver: ifCommandTranscriptObserver(taskKey),
-    claudeEnvOverride: invocation.envOverride,
-    waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-  });
-  if (!queryResult.value) {
-    throw new Error('If Command generator did not return a command.');
-  }
-  return { ...queryResult.value, usage: queryResult.usage };
-}
-
-async function generateWithCodex(
-  input: GenerateIfCommandInput,
-  description: string,
-  taskKey: string,
-  invocation: HelperInvocation,
-): Promise<IfCommandProviderResult> {
-  const shellPrompt = systemPrompt();
-  const prompt = userPrompt(description, input.currentCommand);
-  seedTranscript(
-    taskKey,
-    invocation.providerType,
-    description,
-    prompt,
-    shellPrompt,
-  );
-  const outcome = await codexStructuredHelperRunner.run({
-    repoPath: app.getPath('userData'),
-    model: invocation.sdkModel ?? input.model,
-    systemPrompt: shellPrompt,
-    userMessage: prompt,
-    combinedPrompt: prompt,
-    schema: IF_COMMAND_SCHEMA,
-    thinkingLevel: input.thinkingLevel,
-    localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-    transcriptObserver: ifCommandTranscriptObserver(taskKey),
-    isResult: isIfCommandResult,
-    codexConfigOverride: invocation.codexConfig,
-    waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-  });
-  if (!outcome.value) {
-    throw new Error('If Command generator did not return a command.');
-  }
-  return {
-    ...outcome.value,
-    usage: outcome.usage,
-  };
 }

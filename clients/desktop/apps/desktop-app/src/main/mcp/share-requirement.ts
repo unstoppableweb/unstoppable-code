@@ -1,10 +1,9 @@
-import { readFile } from 'node:fs/promises';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
-import {
-  isMcpServersIndexFile,
-  type McpServerRef,
+import type {
+  McpServerRef,
+  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { getMcpServersIndexFilePath } from '../lib/paths';
+import { deviceIndexOnce } from '../lib/daemon-mcp-server-route';
 
 interface PortableMcpMetadata {
   name: string;
@@ -15,24 +14,36 @@ type PortableMcpMetadataLookup = (
   serverId: string,
 ) => Promise<PortableMcpMetadata | undefined>;
 
-async function readPortableMcpMetadata(
+function portableMcpMetadataFrom(
+  index: McpServersIndexFile,
   serverId: string,
-): Promise<PortableMcpMetadata | undefined> {
-  try {
-    const value: unknown = JSON.parse(
-      await readFile(getMcpServersIndexFilePath(), 'utf8'),
-    );
-    if (!isMcpServersIndexFile(value)) return undefined;
-    const entry = value.servers.find((candidate) => candidate.id === serverId);
-    return entry
-      ? {
-          name: entry.name,
-          ...(entry.curatedKey ? { curatedKey: entry.curatedKey } : {}),
-        }
-      : undefined;
-  } catch {
-    return undefined;
-  }
+): PortableMcpMetadata | undefined {
+  const entry = index.servers.find((candidate) => candidate.id === serverId);
+  return entry
+    ? {
+        name: entry.name,
+        ...(entry.curatedKey ? { curatedKey: entry.curatedKey } : {}),
+      }
+    : undefined;
+}
+
+/**
+ * One lookup for a batch of selections, over the device index the daemon
+ * reads once, on first use (CAN-10595). A refused read refuses every call:
+ * falling back to the raw server id would publish a worse requirement than
+ * the person has. An unusable index lists no servers, so a selection keeps
+ * its raw id, as develop's file read did.
+ */
+export function portableMcpMetadataLookupOnce(
+  signal?: AbortSignal,
+): PortableMcpMetadataLookup {
+  const index = deviceIndexOnce(signal ? { signal } : undefined);
+  return async (serverId) => {
+    const read = await index();
+    return read.state === 'unusable'
+      ? undefined
+      : portableMcpMetadataFrom(read.index, serverId);
+  };
 }
 
 /**
@@ -42,7 +53,7 @@ async function readPortableMcpMetadata(
  */
 export async function mcpSelectionToEnvironmentRequirement(
   selection: McpServerRef,
-  lookup: PortableMcpMetadataLookup = readPortableMcpMetadata,
+  lookup: PortableMcpMetadataLookup,
 ): Promise<PipelinePackageEnvironmentRequirement> {
   const metadata = await lookup(selection.serverId);
   const displayName =
@@ -60,7 +71,7 @@ export async function mcpSelectionToEnvironmentRequirement(
 
 export async function mcpSelectionToPortableIdentity(
   selection: McpServerRef,
-  lookup: PortableMcpMetadataLookup = readPortableMcpMetadata,
+  lookup: PortableMcpMetadataLookup,
 ): Promise<{ name: string; catalogId?: string }> {
   const metadata = await lookup(selection.serverId);
   return {

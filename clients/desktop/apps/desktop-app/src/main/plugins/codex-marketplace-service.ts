@@ -12,6 +12,7 @@ import {
   type CodexRuntimeAdmin,
 } from '@canopy/execution-engine/node/codex-runtime';
 import { isPathInside } from '../lib/path-safety';
+import { getCodexSharedMarketplacesDir } from '../lib/paths';
 import { codexMarketplaceRootFromPath } from './codex-marketplace-paths';
 import type { MarketplaceAddParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/MarketplaceAddParams';
 import type { MarketplaceRemoveParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/MarketplaceRemoveParams';
@@ -413,6 +414,31 @@ const INSTALL_ANSWER_LIMIT_MS = 30_000;
 /** Names (lowercase) of plugins whose install was sent and isn't over. */
 const installsInFlight = new Set<string>();
 
+/**
+ * Cross-process CAN-7546 install fence for core-daemon's shared Codex
+ * checkout updates: while Electron main has any Codex install in flight,
+ * keep a per-PID marker under `codex-shared-marketplaces/` so the daemon
+ * leaves existing shared checkouts in place until the install settles.
+ */
+let installFenceChain: Promise<void> = Promise.resolve();
+function syncCodexInstallFence(): void {
+  const open = installsInFlight.size > 0;
+  installFenceChain = installFenceChain.then(async () => {
+    try {
+      const root = getCodexSharedMarketplacesDir();
+      const marker = path.join(root, `.codex-install-open-${process.pid}`);
+      if (open) {
+        await fs.promises.mkdir(root, { recursive: true });
+        await fs.promises.writeFile(marker, `${process.pid}\n`, 'utf8');
+      } else {
+        await fs.promises.rm(marker, { force: true });
+      }
+    } catch {
+      // Best-effort cross-process hint; never block installs.
+    }
+  });
+}
+
 export const codexInstallOpen = (): boolean => installsInFlight.size > 0;
 
 /** Why the plugin can't be installed or uninstalled in Codex right now. */
@@ -453,7 +479,10 @@ export function installCodexPlugin(
     const finish = (outcome: CodexPluginInstallOutcome): void => {
       if (state === 'over') return;
       const late = state === 'unanswered';
-      if (state !== 'waiting') installsInFlight.delete(name);
+      if (state !== 'waiting') {
+        installsInFlight.delete(name);
+        syncCodexInstallFence();
+      }
       state = 'over';
       clearTimeout(timer);
       resolve(outcome);
@@ -470,6 +499,7 @@ export function installCodexPlugin(
         throw new Error("Codex restarted, so this wasn't added. Try again.");
       state = 'sent';
       installsInFlight.add(name);
+      syncCodexInstallFence();
       clearTimeout(timer);
       // Its own clock: the connection's stops while Codex's output is paused.
       timer = setTimeout(() => {

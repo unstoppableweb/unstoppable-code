@@ -1,16 +1,15 @@
-import '../../lib/chat-storage-host-ports';
-import {
-  createCommandOutputSpools,
-  type DelegationCommandSpools,
-} from '@canopy/core-runtime/node/chat/storage/command-output-spools';
-import { getDelegationTranscriptSpoolRootDir } from '../../lib/paths';
+import type { CodexDelegationCommandSpoolsContract } from '@canopy/core-runtime/node/agent/providers/codex';
+import { createDaemonCommandSpools } from '../../canopy-runtime/daemon-command-spool-route';
 
-export * from '@canopy/core-runtime/node/chat/storage/command-output-spools';
+/** The spool owner the Codex host port hands each delegated run. */
+export type DelegationCommandSpools = CodexDelegationCommandSpoolsContract;
 
-/** Default desktop owner; construction performs no filesystem work. */
+/**
+ * Default desktop owner for one delegated run generation. core-daemon is the
+ * spools' single writer (CAN-9909): this owner keeps them there and never
+ * writes the spool directory, failing closed while the daemon is down.
+ * Construction sends nothing.
+ */
 export function createDefaultCommandOutputSpools(): DelegationCommandSpools {
-  return createCommandOutputSpools({
-    root: getDelegationTranscriptSpoolRootDir,
-    principal: 'electron_main',
-  });
+  return createDaemonCommandSpools();
 }

@@ -13,11 +13,15 @@ import {
   type UpdateTrackedPlanRequest,
   type UsageInitiationSource,
 } from '@canopy/desktop-shared/types';
-import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
+import {
+  PLAN_ERROR_CODES,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 import {
   createTrackedPlan,
   deleteTrackedPlan,
   getTrackedPlan,
+  importTrackedPlan,
   listTrackedPlansWithSkipped,
   updateTrackedPlan,
 } from '../lib/plan-persistence';
@@ -53,6 +57,13 @@ export interface ImportTrackedPlanInput {
   initiationSource?: UsageInitiationSource;
 }
 
+export interface ImportTrackedPlanOptions {
+  readonly caller?: Pick<CanopyCallerDescriptor, 'principalId'>;
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+  readonly deadlineAt?: string;
+}
+
 export interface DesktopPlanOperations {
   list(
     request: TrackedPlanListRequest,
@@ -63,7 +74,10 @@ export interface DesktopPlanOperations {
   /** False when the worktree did not have the plan. */
   delete(request: DeleteTrackedPlanRequest): Promise<boolean>;
   /** A new plan from a plan document in the worktree, every time. */
-  import(request: ImportTrackedPlanInput): Promise<TrackedPlanData>;
+  import(
+    request: ImportTrackedPlanInput,
+    options?: ImportTrackedPlanOptions,
+  ): Promise<TrackedPlanData>;
   /**
    * A scope with no detected plans, or a file that can't be read, has none.
    * Aborting `signal` drops the daemon request still pending (CAN-9910).
@@ -233,16 +247,14 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     return deleted;
   },
 
-  async import(request) {
+  async import(request, options) {
     validateScope(request);
     // Before the file is read: a scope that refuses the write never reads it.
     assertWritable(request.projectId);
     assertPlanScope(request);
-    // Deferred: plan-import reaches this module through plans-service.
-    const { importTrackedPlanFromPath } = await import('../lib/plan-import');
     try {
       return withCurrentTrackedPlanOwner(
-        (await importTrackedPlanFromPath(request)).plan,
+        await importTrackedPlan(request, options),
       );
     } catch (cause) {
       throw importPathError(cause);

@@ -12,6 +12,33 @@ import { getDataDir } from '../../lib/paths';
 import type * as FsPromises from 'node:fs/promises';
 import type * as AtomicFile from '@canopy/execution-engine/node/lib/atomic-file';
 import type * as LockFile from '../lock-file';
+import type * as SkillMutations from '@canopy/core-runtime/node/catalog/skill-store/skill-mutations';
+import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
+
+// CAN-9911: `<data>/skills` writes route through core-daemon; this lock
+// qualification suite runs without a daemon socket and drives core-runtime's
+// skill store in process via the test stand-in.
+jest.mock('../../lib/daemon-skill-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessSkillWriteRoute
+    >('./in-process-skill-write-route')
+    .inProcessSkillWriteRouteModule(),
+);
+
+// CAN-9911: this suite qualifies the store under its owner, core-daemon, so
+// every fresh module graph claims the recovery and migration role the daemon
+// claims at startup. The reader case below drops it to act as Electron main.
+jest.mock(
+  '@canopy/core-runtime/node/catalog/skill-store/skill-mutations',
+  () => {
+    const actual = jest.requireActual<typeof SkillMutations>(
+      '@canopy/core-runtime/node/catalog/skill-store/skill-mutations',
+    );
+    actual.claimSkillStoreMaintenance();
+    return actual;
+  },
+);
 
 const mockHttpsGetBuffer = jest.fn(
   (): Promise<Buffer> => Promise.reject(new Error('offline')),
@@ -667,6 +694,59 @@ describe('lock writes from user actions only', () => {
   }, 30_000);
 });
 
+describe('Electron main reads change nothing (CAN-9911)', () => {
+  test('a main-side list leaves a paused daemon save, an uninstall record and a version 1 lock as found', async () => {
+    const v1 = seedV1(['x']);
+    jest.resetModules();
+    const { CUSTOM_SOURCE_ID, getSourceDir } = await import('../paths');
+    const service = await import('../skill-service');
+    const mutations =
+      await import('@canopy/core-runtime/node/catalog/skill-store/skill-mutations');
+    // Electron main never claims the store: it acts only as a reader.
+    mutations.resetSkillStoreMaintenanceForTests();
+    const id = '0f0e0d0c-0b0a-4909-8807-060504030201';
+    const customDir = getSourceDir(CUSTOM_SOURCE_ID);
+    const stage = join(customDir, `.canopy-skill-stage-${id}`);
+    const swap = join(customDir, `.canopy-skill-swap-${id}`);
+    writeSkill(stage, 'paused');
+    writeSkill(swap, 'paused');
+    const intent = join(skillsDir(), `.canopy-uninstall-${id}.json`);
+    fs.writeFileSync(intent, '{}');
+
+    const listed = service.loadSkills();
+    // Two turns of the queue: any recovery a list queued would have run.
+    await mutations.runSkillMutation(() => Promise.resolve());
+    await mutations.runSkillMutation(() => Promise.resolve());
+
+    expect(listed.success).toBe(true);
+    expect(fs.existsSync(stage)).toBe(true);
+    expect(fs.existsSync(swap)).toBe(true);
+    expect(fs.existsSync(intent)).toBe(true);
+    expect(fs.readFileSync(lockPath(), 'utf8')).toBe(v1);
+    expect(fs.existsSync(flatDir('x'))).toBe(true);
+    expect(fs.existsSync(await nestedDir('x'))).toBe(false);
+  }, 30_000);
+
+  test("the owner's maintenance pass migrates the version 1 lock the reader left", async () => {
+    seedV1(['x']);
+    jest.resetModules();
+    const mutations =
+      await import('@canopy/core-runtime/node/catalog/skill-store/skill-mutations');
+    mutations.resetSkillStoreMaintenanceForTests();
+    const lock = await import('../lock-file');
+    expect(lock.readLockFileStatus().status).toBe('refused');
+    expect(fs.existsSync(flatDir('x'))).toBe(true);
+
+    mutations.claimSkillStoreMaintenance();
+    const service =
+      await import('@canopy/core-runtime/node/catalog/skill-store/skill-service');
+    await service.recoverSkillStore();
+
+    expect(storedLock().version).toBe(2);
+    expect(fs.existsSync(await nestedDir('x'))).toBe(true);
+  }, 30_000);
+});
+
 describe('v1 directory and source-metadata migration', () => {
   test('moves every directory, writes source metadata, commits v2 and removes its backup', async () => {
     seedV1(['a', 'b']);
@@ -1216,7 +1296,10 @@ describe('v1 directory and source-metadata migration', () => {
       };
     });
     try {
-      const { installSkillsReporting } = await import('../skill-service');
+      // The writer's own abort/lease fence (main's facade routes to it).
+      await import('../skill-service');
+      const { installSkillsReporting } =
+        await import('@canopy/core-runtime/node/catalog/skill-store/skill-service');
       const { getSourceMetadataPath } = await import('../paths');
       sourceMetaPath = getSourceMetadataPath(SOURCE);
       const beforeCommit = jest.fn();
@@ -1280,4 +1363,208 @@ describe('v1 directory and source-metadata migration', () => {
       linkLog.walkSkillLinkMoves(`${SOURCE}/untouched`, evictedCursor).live,
     ).toBe(false);
   });
+});
+
+describe('skill store maintenance prep, queue, and fail-closed reads (CAN-9911 S5a-1)', () => {
+  const gate = (): PromiseWithResolvers<void> => Promise.withResolvers<void>();
+  const wipe = (): void =>
+    fs.rmSync(skillsDir(), { recursive: true, force: true });
+  const reseed = (n: string): void => (wipe(), void seedV1([n]));
+  const atomic = (): Promise<typeof AtomicFile> =>
+    import('@canopy/execution-engine/node/lib/atomic-file');
+  const statusFile = (): string => join(skillsDir(), 'update-status.json');
+
+  test('Imp 1 + Imp 2 + fresh-snapshot checkUpdates merge', async () => {
+    seedV1(['a']);
+    jest.resetModules();
+    const w = jest.spyOn(await atomic(), 'writeFileAtomically');
+    w.mockRejectedValue(new Error('disk full'));
+    const lock1 = await import('../lock-file');
+    expect((await lock1.readCommittedLockStatus()).status).toBe('refused');
+    await lock1.skillLockMigrationSettled();
+    expect(w).toHaveBeenCalledTimes(2);
+    jest.restoreAllMocks();
+    reseed('b');
+    jest.resetModules();
+    const aw = jest.spyOn(await atomic(), 'writeFileAtomically');
+    const lock2 = await import('../lock-file');
+    lock2.addLockEntry(SOURCE, 'z', { ...entry('z'), sourceId: SOURCE });
+    const ks = Object.keys(storedLock().skills).sort();
+    expect([storedLock().version, aw.mock.calls.length]).toEqual([2, 0]);
+    expect(ks).toEqual([`${SOURCE}/b`, `${SOURCE}/z`]);
+    await lock2.skillLockMigrationSettled();
+    const seeds: Array<() => unknown> = [
+      () => writeLock({ version: 3, skills: {} }),
+      () => writeLock('{ not json'),
+      async () => (seedV1(['x']), writeSkill(await nestedDir('x'), 'conflict')),
+    ];
+    for (const seed of seeds) {
+      wipe();
+      await seed();
+      jest.resetModules();
+      const [svc, st] = [await import('../skill-service'), [] as string[]];
+      const a = await svc.fetchAvailable('o/r');
+      const c = await svc.checkUpdates((e) => st.push(e.status));
+      expect([a.success, a.data, c.success]).toEqual([false, undefined, false]);
+      expect(st).toEqual(['running', 'error']);
+      expect(fs.existsSync(statusFile())).toBe(false);
+    }
+    reseed('x');
+    jest.resetModules();
+    const [blocked, rejectFlush] = [gate(), gate()];
+    const spy = jest.spyOn(await atomic(), 'writeFileAtomically');
+    spy.mockImplementation(async () => {
+      blocked.resolve();
+      await rejectFlush.promise;
+      throw new Error('disk full');
+    });
+    const [svc, st] = [await import('../skill-service'), [] as string[]];
+    const chk = svc.checkUpdates((e) => st.push(e.status));
+    await blocked.promise;
+    rejectFlush.resolve();
+    expect([(await chk).success, st]).toEqual([false, ['running', 'error']]);
+    expect((await svc.fetchAvailable('o/r')).success).toBe(false);
+    jest.restoreAllMocks();
+    const base = { ...entry('x'), sourceId: SOURCE, skillPath: '.' };
+    const updated = { ...base, skillFolderHash: 'root' };
+    wipe();
+    writeLock({ version: 2, skills: { [`${SOURCE}/x`]: base } });
+    fs.writeFileSync(statusFile(), JSON.stringify({ [`${SOURCE}/x`]: true }));
+    const atomicMod = await atomic();
+    const realWriteAtomically = atomicMod.writeFileAtomically;
+    const [migBlocked, releaseMig] = [gate(), gate()];
+    const migSpy = jest.spyOn(atomicMod, 'writeFileAtomically');
+    migSpy.mockImplementationOnce(async (...args) => {
+      migBlocked.resolve();
+      await releaseMig.promise;
+      return realWriteAtomically(...args);
+    });
+    try {
+      const lock3 = await import('../lock-file');
+      mockBeforeTree.mockImplementationOnce(() => {
+        seedV1(['x']);
+        lock3.readLockFileStatus();
+      });
+      const waitCheck = svc.checkUpdates();
+      await migBlocked.promise;
+      await new Promise((r) => setTimeout(r, 0));
+      lock3.addLockEntry(SOURCE, 'x', updated);
+      fs.writeFileSync(statusFile(), '{}');
+      releaseMig.resolve();
+      const fresh = await waitCheck;
+      expect(fresh).toEqual({ success: true, data: {} });
+      const freshBody: unknown = JSON.parse(
+        fs.readFileSync(statusFile(), 'utf8'),
+      );
+      expect(freshBody).toEqual({});
+    } finally {
+      releaseMig.resolve();
+      jest.restoreAllMocks();
+    }
+    wipe();
+    writeLock({ version: 2, skills: { [`${SOURCE}/x`]: base } });
+    fs.writeFileSync(statusFile(), JSON.stringify({ [`${SOURCE}/x`]: true }));
+    jest.resetModules();
+    let [afterTree, mutated] = [false, false];
+    const statusWrites: string[] = [];
+    let lock!: LockModule;
+    mockBeforeTree.mockImplementationOnce(() => (afterTree = true));
+    jest.doMock('fs', (): typeof fs => {
+      const actual = jest.requireActual<typeof fs>('fs');
+      const readFileSync = new Proxy(actual.readFileSync, {
+        apply(fn, self, a: Parameters<typeof fs.readFileSync>): unknown {
+          const out: unknown = Reflect.apply(fn, self, a);
+          if (afterTree && a[0] === lockPath()) {
+            [afterTree, mutated] = [false, true];
+            queueMicrotask(() => {
+              lock.addLockEntry(SOURCE, 'x', updated);
+              fs.writeFileSync(statusFile(), '{}');
+              statusWrites.push('writer:{}');
+            });
+          }
+          return out;
+        },
+      });
+      const writeFileSync = new Proxy(actual.writeFileSync, {
+        apply(fn, self, a: Parameters<typeof fs.writeFileSync>): unknown {
+          if (a[0] === statusFile() && typeof a[1] === 'string') {
+            const parsed: unknown = JSON.parse(a[1]);
+            statusWrites.push(`check:${JSON.stringify(parsed)}`);
+          }
+          return Reflect.apply(fn, self, a);
+        },
+      });
+      return { ...actual, readFileSync, writeFileSync };
+    });
+    try {
+      lock = await import('../lock-file');
+      const svc2 = await import('../skill-service');
+      expect((await svc2.checkUpdates()).success).toBe(true);
+      await new Promise((r) => setTimeout(r, 0));
+      const body = fs.readFileSync(statusFile(), 'utf8');
+      expect(statusWrites).toEqual([
+        `check:${JSON.stringify({ [`${SOURCE}/x`]: true })}`,
+        'writer:{}',
+      ]);
+      expect([mutated, body]).toEqual([true, '{}']);
+    } finally {
+      jest.dontMock('fs');
+    }
+  }, 30_000);
+
+  test('queueing, refusal checks, M2 nested fail-fast, and maintenance APIs', async () => {
+    seedV1(['x']);
+    mockHttpsGetBuffer.mockResolvedValue(Buffer.from('---\nname: x\n---\n'));
+    jest.resetModules();
+    // The store owner's queue and recovery (main's facade routes to it).
+    await import('../skill-service');
+    const svc =
+      await import('@canopy/core-runtime/node/catalog/skill-store/skill-service');
+    const mut = await import('../skill-mutations');
+    const queued = async <T>(start: () => Promise<T>): Promise<T> => {
+      const [inG, outG] = [gate(), gate()];
+      let [heldIn, early, released] = [false, false, false];
+      mockBeforeTree.mockImplementation(() => {
+        early ||= !released;
+        heldIn = mut.skillMutationHeld();
+      });
+      const held = mut.runSkillMutation(() => (inG.resolve(), outG.promise));
+      await inG.promise;
+      const op = start();
+      await new Promise((r) => setTimeout(r, 15));
+      released = true;
+      outG.resolve();
+      const [, res] = await Promise.all([held, op]);
+      expect([early, heldIn]).toEqual([false, true]);
+      return res;
+    };
+    const ins = await queued(() => svc.installSkills('o/r', ['x']));
+    const upd = await queued(() => svc.updateSkill(SOURCE, 'x'));
+    expect(ins.success && upd.success && storedLock().version === 2).toBe(true);
+    writeLock({ version: 3, skills: {} });
+    mockBeforeTree.mockReset();
+    const u = await svc.updateSkill(SOURCE, 'x');
+    expect(mockBeforeTree).not.toHaveBeenCalled();
+    const i = await svc.installSkills('o/r', ['x']);
+    expect([u.success, i.success]).toEqual([false, false]);
+    for (const r of [u, i]) expect(r.error).toMatch(/newer version/i);
+    await mut.runSkillMutation(async () => {
+      const n = mut.runSkillMutation(() => Promise.resolve(0));
+      await expect(n).rejects.toThrow(/nested/i);
+    });
+    expect(await mut.runSkillMutation(() => Promise.resolve(1))).toBe(1);
+    reseed('x');
+    mut.resetSkillStoreMaintenanceForTests();
+    await svc.recoverSkillStore();
+    expect(storedLock().version).toBe(1);
+    const onC = jest.fn();
+    mut.notifySkillStoreChanged();
+    mut.claimSkillStoreMaintenance(onC);
+    mut.notifySkillStoreChanged();
+    await svc.recoverSkillStore();
+    expect(mut.ownsSkillStoreMaintenance()).toBe(true);
+    // The explicit notify, then the claimed owner's recovery pass refreshing
+    // the list once it finishes (FU-L5-S5A-1 (3)).
+    expect([onC.mock.calls.length, storedLock().version]).toEqual([2, 2]);
+  }, 30_000);
 });

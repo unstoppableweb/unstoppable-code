@@ -1,4 +1,4 @@
-import { Badge } from '@canopy/ui-shared/components';
+import { Badge, clearProjectAppearance } from '@canopy/ui-shared/components';
 import { resolveHookComposerContext } from '@/lib/configurationComposerTargets';
 import { detailsFor, failureDetails, type FailureDetails } from '@/lib/errors';
 import {
@@ -1574,6 +1574,7 @@ export function ProjectSettingsModal({
       },
       onOpen: () => setManageError(''),
       onDeleted: () => {
+        clearProjectAppearance(project.id);
         void loadProjects();
         onClose();
       },
@@ -1621,6 +1622,7 @@ export function ProjectSettingsModal({
       await window.api.deleteProject({
         projectId: project.id,
       });
+      clearProjectAppearance(project.id);
       await loadProjects();
       onClose();
     } catch (cause) {
@@ -2780,6 +2782,7 @@ export function ProjectSettingsModal({
   return (
     <ProjectSettingsFrame
       projectName={project.name}
+      workspaceId={project.id}
       projectColor={project.color}
       repoPath={project.repoPath}
       pages={visiblePages}

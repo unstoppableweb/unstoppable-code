@@ -24,17 +24,14 @@ import { createDesktopCatalogHost } from './core-catalog-host';
 import { createDesktopCatalogMutationHost } from './core-catalog-mutation-host';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import { createDesktopSkillCatalogHost } from './core-skill-catalog-host';
-import {
-  createDesktopMcpProxyHandlers,
-  createDesktopMcpProxyHost,
-  type DesktopMcpProxyHost,
-} from './core-mcp-proxy-host';
+import { createDaemonMcpProxyHandlers } from '../lib/daemon-mcp-proxy-route';
 import { createDesktopCollectionEntryHost } from './core-collection-entry-host';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import {
   withDaemonSkillCatalogList,
   withDaemonSkillReads,
 } from '../lib/daemon-skill-catalog-route';
+import { createDaemonSkillCatalogWriteHandlers } from '../lib/daemon-skill-write-route';
 import { listRemovalCandidatesInDaemon } from '../lib/daemon-mcp-curated-route';
 import { withDaemonMcpHarnessInstalls } from '../lib/daemon-mcp-harness-install-route';
 import {
@@ -57,6 +54,7 @@ import {
 import {
   defaultCatalogSourceWriteSteps,
   withDaemonCatalogSourceDelete,
+  withDaemonCatalogSourceRefresh,
   withDaemonCatalogSourceUpsert,
 } from './daemon-catalog-source-write-route';
 
@@ -67,8 +65,6 @@ export function createCoreCatalogAdapter(options: {
   /** Host behind `core.catalog.skill.*` (CAN-4124); tests may inject one. */
   skillHost?: CoreSkillCatalogHost;
   mcpRemovalHost?: CoreMcpRemovalHost;
-  /** Host behind the in-process `core.catalog.mcpServer.proxy.*` (CAN-9911); tests may inject one. */
-  mcpProxyHost?: DesktopMcpProxyHost;
   /** Host behind the local `core.catalog.entry.*` (CAN-4170); tests may inject one. */
   collectionEntryHost?: CoreCollectionEntryHost;
 }): DesktopDomainAdapter {
@@ -87,9 +83,9 @@ export function createCoreCatalogAdapter(options: {
   const removal = options.mcpRemovalHost
     ? createCoreMcpRemovalHandlers(options.mcpRemovalHost)
     : undefined;
-  const proxy = createDesktopMcpProxyHandlers(
-    options.mcpProxyHost ?? createDesktopMcpProxyHost(),
-  );
+  // CAN-9911: served by core-daemon, which owns the port preference; main
+  // keeps only the listener, answering the daemon's proxy host requests.
+  const proxy = createDaemonMcpProxyHandlers();
   const collectionEntries = createCoreCollectionEntryHandlers({
     host: options.collectionEntryHost ?? createDesktopCollectionEntryHost(),
     runs,
@@ -109,7 +105,16 @@ export function createCoreCatalogAdapter(options: {
       (await runs.receiptState({ kind, context, params })) !== 'none',
     async (sourceId) =>
       (await host.listSources()).some((source) => source.sourceId === sourceId),
+    (operationId, signal) =>
+      options.operations.waitForTerminal(operationId, signal),
+    (params, context) =>
+      runs.lookupReceipt({
+        kind: 'core.catalog.source.refresh',
+        context,
+        params,
+      }),
   );
+  const daemonSkillWrites = createDaemonSkillCatalogWriteHandlers();
   return {
     queries: {
       // Both production reads use the daemon, which keeps the one-use pin
@@ -207,8 +212,9 @@ export function createCoreCatalogAdapter(options: {
             handlers.instructions['core.catalog.source.delete'],
             sourceSteps,
           ),
-      'core.catalog.source.refresh': (params, context) =>
-        handlers.instructions['core.catalog.source.refresh'](params, context),
+      'core.catalog.source.refresh': options.host
+        ? handlers.instructions['core.catalog.source.refresh']
+        : withDaemonCatalogSourceRefresh(sourceSteps),
       // CAN-9911 I3: on core-daemon's install service; main keeps the Portal
       // side and runs it when the daemon declines.
       'core.catalog.plugin.install': options.host
@@ -243,31 +249,21 @@ export function createCoreCatalogAdapter(options: {
           params,
           context,
         ),
-      'core.catalog.skill.install': (params, context) =>
-        skillHandlers.instructions['core.catalog.skill.install'](
-          params,
-          context,
-        ),
-      'core.catalog.skill.update': (params, context) =>
-        skillHandlers.instructions['core.catalog.skill.update'](
-          params,
-          context,
-        ),
-      'core.catalog.skill.remove': (params, context) =>
-        skillHandlers.instructions['core.catalog.skill.remove'](
-          params,
-          context,
-        ),
-      'core.catalog.skill.custom.save': (params, context) =>
-        skillHandlers.instructions['core.catalog.skill.custom.save'](
-          params,
-          context,
-        ),
-      'core.catalog.skill.updates.check': (params, context) =>
-        skillHandlers.instructions['core.catalog.skill.updates.check'](
-          params,
-          context,
-        ),
+      'core.catalog.skill.install': options.skillHost
+        ? skillHandlers.instructions['core.catalog.skill.install']
+        : daemonSkillWrites['core.catalog.skill.install'],
+      'core.catalog.skill.update': options.skillHost
+        ? skillHandlers.instructions['core.catalog.skill.update']
+        : daemonSkillWrites['core.catalog.skill.update'],
+      'core.catalog.skill.remove': options.skillHost
+        ? skillHandlers.instructions['core.catalog.skill.remove']
+        : daemonSkillWrites['core.catalog.skill.remove'],
+      'core.catalog.skill.custom.save': options.skillHost
+        ? skillHandlers.instructions['core.catalog.skill.custom.save']
+        : daemonSkillWrites['core.catalog.skill.custom.save'],
+      'core.catalog.skill.updates.check': options.skillHost
+        ? skillHandlers.instructions['core.catalog.skill.updates.check']
+        : daemonSkillWrites['core.catalog.skill.updates.check'],
     },
   };
 }

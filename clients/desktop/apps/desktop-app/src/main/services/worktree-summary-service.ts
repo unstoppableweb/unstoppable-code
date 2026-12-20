@@ -8,8 +8,8 @@ export function refreshWorktreeSummary(
   getWindow: () => BrowserWindow | null,
   /** Checked again as the run is admitted; a throw admits nothing. */
   beforeAdmit?: () => void,
-): void {
+): Promise<void> {
   validateId(projectId, 'projectId');
   validateId(worktreeId, 'worktreeId');
-  triggerManualRefresh(projectId, worktreeId, getWindow, beforeAdmit);
+  return triggerManualRefresh(projectId, worktreeId, getWindow, beforeAdmit);
 }

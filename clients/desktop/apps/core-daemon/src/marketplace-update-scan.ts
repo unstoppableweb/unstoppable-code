@@ -42,6 +42,12 @@ const NON_GIT_SOURCE_TYPES = new Set([
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value ? value : undefined;
 
+const isStructuralFailure = (error?: string): boolean =>
+  !!error &&
+  /((?:did not contain|missing)[^\n]*\.codex-plugin\/plugin\.json|no Codex plugins (?:were )?detected|did not report any plugins)/i.test(
+    error,
+  );
+
 /** The `plugin/list` fields the scan reads. */
 export interface CodexListing {
   readonly name: string;
@@ -145,8 +151,18 @@ export function createMarketplaceUpdateScan(deps: {
       text(prior?.marketplaceName) ??
       text(existing?.name);
     const error = outcome.alreadySatisfied ? undefined : outcome.error;
+    const preservedInvalid =
+      outcome.structurallyInvalidAtRevision ??
+      outcome.structuralRevisionFallback;
     if (!name)
-      return { accepted: false, locations: [], ...(error && { error }) };
+      return {
+        accepted: false,
+        locations: [],
+        ...(error && { error }),
+        ...(preservedInvalid && {
+          structurallyInvalidAtRevision: preservedInvalid,
+        }),
+      };
     const installLocation = text(prior?.installLocation);
     let entry: CodexListing | undefined;
     try {
@@ -157,6 +173,9 @@ export function createMarketplaceUpdateScan(deps: {
         marketplaceName: name,
         locations: [],
         error: failure instanceof Error ? failure.message : String(failure),
+        ...(preservedInvalid && {
+          structurallyInvalidAtRevision: preservedInvalid,
+        }),
       };
     }
     const locations = outcome.accepted
@@ -165,6 +184,13 @@ export function createMarketplaceUpdateScan(deps: {
     const detail =
       error ??
       (locations.length === 0 ? 'No Codex plugins were detected.' : undefined);
+    const structuralEvidence =
+      isStructuralFailure(error) ||
+      (outcome.accepted && entry !== undefined && entry.plugins.length === 0);
+    const invalid =
+      outcome.structurallyInvalidAtRevision ??
+      (structuralEvidence ? outcome.structuralFailureRevision : undefined) ??
+      (locations.length > 0 ? undefined : outcome.structuralRevisionFallback);
     return {
       accepted: outcome.accepted,
       marketplaceName: name,
@@ -172,6 +198,7 @@ export function createMarketplaceUpdateScan(deps: {
       ...(entry?.path && { marketplacePath: entry.path }),
       ...(installLocation && { installLocation }),
       ...(detail && { error: detail }),
+      ...(invalid && { structurallyInvalidAtRevision: invalid }),
     };
   };
   const bySource = (

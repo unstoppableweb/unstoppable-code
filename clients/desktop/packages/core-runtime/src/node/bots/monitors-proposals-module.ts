@@ -10,6 +10,7 @@ import {
   BotIdSchema,
   BotSetPinsParamsSchema,
   BotUpdateParamsSchema,
+  type BotHeldTasksListResult,
   type BotMonitorNotifyParams,
   CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
   type BotMonitorNotifyResult,
@@ -26,6 +27,9 @@ import {
   type BotProposalGetResult,
   type BotProposalView,
   type BotRecord,
+  type BotRoutineUndo,
+  type BotRoutineUndoEntry,
+  type BotRoutineUndoView,
 } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -107,6 +111,7 @@ import type {
 /** What the daemon serves for Slice B2 (CAN-9910). */
 export const CORE_BOTS_B2_QUERY_DEFINITIONS = {
   'core.bots.monitors.list': BOT_QUERY_DEFINITIONS['core.bots.monitors.list'],
+  'core.bots.heldTasks.list': BOT_QUERY_DEFINITIONS['core.bots.heldTasks.list'],
   'core.bots.proposals.get': BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
 } as const;
 
@@ -177,6 +182,18 @@ export interface CoreBotsTaskResultHost {
   }): Promise<AppendOutcome>;
 }
 
+export interface CoreBotsRoutineUndoHost {
+  canResume(
+    botId: BotId,
+    routineId: string,
+  ): Promise<'available' | 'open' | null>;
+  restore(
+    entry: Omit<BotRoutineUndoEntry, 'undo'> & {
+      readonly undo: BotRoutineUndo;
+    },
+  ): Promise<'done' | 'undo_changed' | 'undo_gone' | 'try_again'>;
+}
+
 export interface CoreBotsMonitorsProposalsModuleOptions {
   readonly dataRoot: string;
   readonly isEnabled: () => boolean;
@@ -212,6 +229,8 @@ export interface CoreBotsMonitorsProposalsModuleOptions {
   readonly onInstructionsChanged?: (botId: BotId) => Promise<void>;
   readonly wakeChecks?: CoreBotsWakeCheckHost;
   readonly taskResultHost?: CoreBotsTaskResultHost;
+  readonly readHeldTasks?: () => Promise<BotHeldTasksListResult['tasks']>;
+  readonly routineUndo?: CoreBotsRoutineUndoHost;
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
@@ -717,6 +736,13 @@ export function createCoreBotsMonitorsProposalsModule(
             }
             return { monitors: list };
           }),
+        'core.bots.heldTasks.list': async (): Promise<BotHeldTasksListResult> =>
+          withMonitorErrors(async () => {
+            if (!options.readHeldTasks) {
+              throw new BotRegistryError('storage_failed');
+            }
+            return { tasks: await options.readHeldTasks() };
+          }),
         'core.bots.proposals.get': async (
           params: BotProposalGetParams,
         ): Promise<BotProposalGetResult> => {
@@ -727,6 +753,50 @@ export function createCoreBotsMonitorsProposalsModule(
                 kind: 'always_allow',
                 enabled: await proposals.alwaysAllowBotChanges(),
               };
+            if (params.kind === 'routine_undo') {
+              if (!options.isEnabled()) {
+                return {
+                  kind: 'routine_undo',
+                  view: { state: null, error: null },
+                };
+              }
+              const { entry } = await proposalStore.run((tx) => {
+                const found = tx.routineUndoEntries.find(
+                  (candidate) =>
+                    candidate.undoId === params.undoId &&
+                    candidate.chatId === params.chatId,
+                );
+                return Promise.resolve({ entry: found });
+              });
+              if (entry === undefined) {
+                return {
+                  kind: 'routine_undo',
+                  view: { state: null, error: null },
+                };
+              }
+              if (entry.undo === null) {
+                return {
+                  kind: 'routine_undo',
+                  view: { state: 'undone', error: null },
+                };
+              }
+              if (entry.undo.kind !== 'pause') {
+                return {
+                  kind: 'routine_undo',
+                  view: { state: 'available', error: null },
+                };
+              }
+              const state = options.routineUndo
+                ? await options.routineUndo.canResume(
+                    entry.botId,
+                    entry.routineId,
+                  )
+                : null;
+              return {
+                kind: 'routine_undo',
+                view: { state, error: null },
+              };
+            }
             const view = await viewOfProposal(params.chatId, params.proposalId);
             return { kind: 'view', view };
           } catch (error) {
@@ -831,6 +901,77 @@ export function createCoreBotsMonitorsProposalsModule(
             if (params.answer === 'set_always_allow') {
               await proposals.setAlwaysAllowBotChanges(params.enabled);
               return { view: null, error: null };
+            }
+            if (params.answer === 'undo_routine') {
+              const reply = (
+                routineUndo: BotRoutineUndoView,
+              ): BotProposalAnswerResult => ({
+                view: null,
+                error: routineUndo.error,
+                routineUndo,
+              });
+              if (!options.isEnabled()) {
+                return reply({ state: null, error: 'unavailable' });
+              }
+              try {
+                const { entry, newer, readable } = await proposalStore.run(
+                  (tx) => {
+                    const entries = tx.routineUndoEntries;
+                    const at = entries.findIndex(
+                      (candidate) =>
+                        candidate.undoId === params.undoId &&
+                        candidate.chatId === params.chatId,
+                    );
+                    const found = entries[at];
+                    return Promise.resolve({
+                      entry: found,
+                      newer:
+                        found !== undefined &&
+                        entries
+                          .slice(at + 1)
+                          .some(
+                            (other) =>
+                              other.routineId === found.routineId &&
+                              other.undo !== null,
+                          ),
+                      readable: tx.undoReadable,
+                    });
+                  },
+                );
+                if (entry === undefined) {
+                  return reply({
+                    state: null,
+                    error: readable ? 'undo_gone' : 'try_again',
+                  });
+                }
+                if (entry.undo === null) {
+                  return reply({ state: 'undone', error: null });
+                }
+                const outcome = newer
+                  ? 'undo_changed'
+                  : options.routineUndo
+                    ? await options.routineUndo.restore({
+                        ...entry,
+                        undo: entry.undo,
+                      })
+                    : 'try_again';
+                if (outcome !== 'done') {
+                  return reply({ state: 'available', error: outcome });
+                }
+                await proposalStore.run((tx) =>
+                  tx.writeRoutineUndoEntries(
+                    tx.routineUndoEntries.map((candidate) =>
+                      candidate.undoId === params.undoId
+                        ? { ...candidate, undo: null }
+                        : candidate,
+                    ),
+                  ),
+                );
+                return reply({ state: 'undone', error: null });
+              } catch (undoError) {
+                log('[bots] Could not undo a routine change', undoError);
+                return reply({ state: 'available', error: 'try_again' });
+              }
             }
             const { chatId, proposalId } = params;
             const before = await readProposalForChat(chatId, proposalId);

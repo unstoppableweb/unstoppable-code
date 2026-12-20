@@ -9,6 +9,7 @@ import {
 import { isTrackedPlanData } from '@canopy/desktop-shared/types';
 import type {
   ArchivedContainerIdentityRequest,
+  ArchivedContainerListAttachmentsResponse,
   ArchivedContainerListExecutionsResponse,
   ArchivedContainerListPlansResponse,
   ArchivedContainerReadExecutionReportRequest,
@@ -17,12 +18,14 @@ import type {
   ArchivedContainerReadExecutionResponse,
   ArchivedContainerReadExecutionStepLogRequest,
   ArchivedContainerReadExecutionStepLogResponse,
+  WorkspaceAttachmentItem,
 } from '@canopy/desktop-shared/types';
 import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
 import {
   ARCHIVE_EXECUTION_OPERATION_VERSION,
   CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS,
   archiveRelativeOutputPath,
+  isArchiveAttachmentFilename,
   isArchiveRelativePath,
   mapArchiveExecutionArtifactPaths,
   mapArchiveExecutionOutputDirEnv,
@@ -40,6 +43,7 @@ import {
   selectDaemonArchiveListRead,
 } from './daemon-archive-list-route';
 import {
+  getArchivedContainerAttachmentsDir,
   getArchivedContainerExecutionsDir,
   isAppManagedChatWorkspace,
 } from './paths';
@@ -78,6 +82,7 @@ export const ARCHIVED_EXECUTION_WAITING_TOTAL = 16;
 export const ARCHIVED_EXECUTION_READ_DEADLINE_MS = 30_000;
 
 export type ArchivedExecutionOperation =
+  | 'core.archive.attachment.list'
   | 'core.archive.execution.list'
   | 'core.archive.execution.get'
   | 'core.archive.execution.report.read'
@@ -660,6 +665,73 @@ export async function readArchivedExecutionStepLogOnDaemon(
       ? { truncated: true as const, truncatedBytes: result.prefixBytes }
       : {}),
   };
+}
+
+/** An attachment file path under the container's attachments folder; null when invalid. */
+export function archivedAttachmentFilePath(
+  attachmentsDir: string,
+  filename: string,
+  pathApi: PathApi = nodePath,
+): string | null {
+  if (!isArchiveAttachmentFilename(filename)) return null;
+  const path = pathApi.join(attachmentsDir, filename);
+  return isInside(attachmentsDir, path, pathApi) ? path : null;
+}
+
+/** `archived-containers:list-attachments` (CAN-9908), validated by the IPC handler. */
+export async function listArchivedAttachmentsOnDaemon(
+  sender: Sender,
+  request: ArchivedContainerIdentityRequest,
+): Promise<ArchivedContainerListAttachmentsResponse> {
+  const attachmentsDir = getArchivedContainerAttachmentsDir(
+    request.projectId,
+    request.containerId,
+  );
+  const params = checked(
+    'core.archive.attachment.list',
+    containerParams(request),
+  );
+  const result = await readOnDaemon(
+    archivedExecutionReadCallerOf(sender),
+    request.projectId,
+    'core.archive.attachment.list',
+    (session, options) =>
+      session.query('core.archive.attachment.list', params, options),
+  );
+  if (!result || !Array.isArray(result.attachments)) {
+    throw internalError('The daemon answered with an invalid attachment list.');
+  }
+  const attachments: WorkspaceAttachmentItem[] = [];
+  for (const entry of result.attachments) {
+    if (typeof entry !== 'object' || entry === null) {
+      throw internalError(
+        'The daemon answered with an invalid attachment entry.',
+      );
+    }
+    const absolutePath =
+      typeof entry.filename === 'string'
+        ? archivedAttachmentFilePath(attachmentsDir, entry.filename)
+        : null;
+    if (
+      absolutePath === null ||
+      typeof entry.sizeBytes !== 'number' ||
+      !Number.isSafeInteger(entry.sizeBytes) ||
+      entry.sizeBytes < 0 ||
+      typeof entry.createdAt !== 'string' ||
+      !Number.isFinite(Date.parse(entry.createdAt))
+    ) {
+      throw internalError(
+        'The daemon answered with an invalid attachment entry.',
+      );
+    }
+    attachments.push({
+      filename: entry.filename,
+      absolutePath,
+      sizeBytes: entry.sizeBytes,
+      createdAt: entry.createdAt,
+    });
+  }
+  return { attachments };
 }
 
 /** `archived-containers:list-plans` (CAN-9910 S-AP), validated by the IPC handler. */

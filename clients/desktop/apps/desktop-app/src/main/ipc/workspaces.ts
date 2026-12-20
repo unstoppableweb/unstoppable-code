@@ -534,6 +534,7 @@ export function registerWorkspaceHandlers(
             () =>
               createWorkspace({
                 source: 'remote',
+                privateMemory: request.privateMemory === true,
                 variant: {
                   kind: 'remote-clone',
                   remoteUrl,
@@ -599,7 +600,7 @@ export function registerWorkspaceHandlers(
     IPC_CHANNELS.workspaceCreate,
     async (
       event,
-      request: CreateNewWorkspaceRequest,
+      request: CreateNewWorkspaceRequest & { privateMemory?: boolean },
     ): Promise<MultiRepoSidebarItem & ScriptActionsAddMetadata> => {
       // Created and indexed in one commit; the renderer no longer completes
       // the create with projects:save (CAN-3799 D11).
@@ -610,6 +611,7 @@ export function registerWorkspaceHandlers(
         () =>
           createWorkspace({
             source: 'new_multi_repo',
+            privateMemory: request.privateMemory === true,
             variant: { kind: 'new-multi-repo', name: request.name },
           }),
       );

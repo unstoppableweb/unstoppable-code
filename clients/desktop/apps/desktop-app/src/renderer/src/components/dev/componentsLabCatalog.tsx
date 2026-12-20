@@ -58,6 +58,8 @@ import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
+import { BotEmptyStateSpecimen } from './componentsLabBotEmptyState';
+import { BotSetupChatSpecimen } from './componentsLabBotSetupChat';
 import { BotTargetSpecimen } from './componentsLabBotTarget';
 import { BotTileAvatarsSpecimen } from './componentsLabBotTileAvatars';
 import { OnboardingBotIdentitySpecimen } from './componentsLabOnboardingBotIdentity';
@@ -567,7 +569,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'bot-triggers',
     name: 'Bot triggers',
     group: 'Unified',
-    note: "A custom Bot's Triggers tab: Linear, GitHub and Webhook tabs; a source not set up with its one button; one switch per event with copy chips; the ⋯ menu (Change label, Remove); the webhook's Available soon line; a failed save, loading and a failed load.",
+    note: "A custom Bot's Triggers tab: Linear, GitHub and Webhook tabs; a source not set up with its one button; one switch per event with copy chips; the ⋯ menu (Change label, Remove); the webhook's Available soon line; a failed save, loading and a failed load; the Telegram tab's setup steps (set up this computer, Connect Telegram, Send Telegram here, Turn on), its worked example, and two live samples that walk every step over an in-memory cloud.",
     source: 'packages/ui-app/src/bots/triggers/BotTriggersPanel.tsx',
     prs: [],
     View: BotTriggersSpecimen,
@@ -616,6 +618,30 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotCreatorMark.tsx',
     prs: [11314],
     View: BotCreatorMarkSpecimen,
+  },
+  {
+    id: 'bot-empty-state',
+    name: 'Bot empty state',
+    group: 'Unified',
+    note: "An empty Bot chat on desktop and the web Portal (CAN-10615): the Bot's job, when it starts, where it works, its mode and where it answers, with pencils into settings where the Bot can be changed.",
+    source: 'packages/ui-app/src/bots/BotEmptyState.tsx',
+    prs: [],
+    View: BotEmptyStateSpecimen,
+  },
+  {
+    id: 'bot-setup-chat',
+    name: 'New Bot setup',
+    group: 'Unified',
+    note: 'The conversational New Bot (CAN-10617): numbered steps in the gutter that turn into checks, the first card (avatar with its picker, the onboarding identity fields, Continue), the named header with its pencil, and every template as a bubble.',
+    source: 'packages/ui-app/src/bots/BotSetupChat.tsx',
+    components: [
+      'BotSetupStep',
+      'BotSetupCard',
+      'BotNamedHeader',
+      'BotTemplateBubbles',
+    ],
+    prs: [],
+    View: BotSetupChatSpecimen,
   },
   {
     id: 'customize-sidebar',

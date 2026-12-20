@@ -271,6 +271,20 @@ const createPorts: WorkspaceImportPorts<
   },
 };
 
+// Scope the choice to this one publication, including a clone whose
+// manifest expands into several workspaces. Never mutate the shared ports.
+function personalCreationPorts(privateMemory: boolean): typeof createPorts {
+  if (!privateMemory) return createPorts;
+  return {
+    ...createPorts,
+    decisions: {
+      ...createPorts.decisions,
+      applyWorkspaceCreationDecision: (decision, beforeEffects) =>
+        applyWorkspaceCreationDecision(decision, beforeEffects, true),
+    },
+  };
+}
+
 function isVisibleWorkspaceItem(item: SidebarItem): boolean {
   return !isRetiredTemporaryWorkspace(item);
 }
@@ -910,8 +924,14 @@ function addAdmittedWorkspaceFromRemote(
   remoteUrl: string,
   destinationDir: string,
   progress?: AddWorkspaceFromRemoteProgress,
+  privateMemory = false,
 ): Promise<SidebarItem> {
-  return cloneRemoteWorkspace(createPorts, remoteUrl, destinationDir, progress);
+  return cloneRemoteWorkspace(
+    personalCreationPorts(privateMemory),
+    remoteUrl,
+    destinationDir,
+    progress,
+  );
 }
 
 /**
@@ -1311,13 +1331,14 @@ export function createAndPersistNewMultiRepoWorkspace(
 
 async function createAndPersistAdmittedMultiRepoWorkspace(
   name: string,
+  privateMemory = false,
 ): Promise<MultiRepoSidebarItem> {
   const normalizedName = name.trim();
   if (!normalizedName) {
     refuseWorkspaceCreation('name-required', 'Project name is required');
   }
   return commitNewWorkspace(
-    createPorts,
+    personalCreationPorts(privateMemory),
     async (items) => {
       const id = await buildAvailableWorkspaceId(normalizedName, items);
       const sourceRepoPath = await ensureUniqueDestination(

@@ -29,6 +29,7 @@ import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
 import type { W5CommitLogHostPort } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import type { W5ReceiptStore } from '@canopy/core-runtime/node/w5/keyed-operation';
 import { createW5DaemonMetadataBinding } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
+import type { W5AccountMcpRefs } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
 import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
 import {
   CORE_CATALOG_PLUGIN_WRITE_CODES,
@@ -323,6 +324,37 @@ async function withAccountSelections(
   return connections
     ? normalizeAccountMcpSelectionRefs(value, connections).selections
     : value;
+}
+
+/**
+ * CAN-10590: the W5 plugins and Cowork saves' legacy account refs, mapped
+ * with main's rule (`normalizeAccountMcpSelectionRefs`) over one read of the
+ * daemon's own account list. Here because this file is the daemon's only
+ * importer of effective-plugin-selections.
+ */
+export function daemonAccountMcpRefs(
+  readList: (
+    accountId: string,
+  ) => Promise<Parameters<typeof normalizeAccountMcpSelectionRefs>[1] | null>,
+): W5AccountMcpRefs {
+  return {
+    async load(accountId) {
+      const connections = await readList(accountId);
+      if (connections === null) return null;
+      return {
+        mapRefs: (refs) =>
+          normalizeAccountMcpSelectionRefs(
+            {
+              collectionIds: [],
+              skillRefs: [],
+              pluginRefs: [],
+              mcpServerRefs: [...refs],
+            },
+            connections,
+          ).selections.mcpServerRefs ?? [],
+      };
+    },
+  };
 }
 
 /** The daemon's ports over its own owners and main's facts. */

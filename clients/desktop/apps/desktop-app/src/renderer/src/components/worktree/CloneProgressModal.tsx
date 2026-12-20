@@ -19,6 +19,11 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { formatElapsed } from '@/lib/pipelineTiming';
+import {
+  forgetRemovedCloneJobs,
+  jobsWithoutDrafts,
+  useProjectCloneDrafts,
+} from '@/stores/projectCloneDrafts';
 import { announceBackgroundCloneOutcomes } from '@/lib/cloneJobOutcomes';
 import { backgroundCloneJobs } from '@canopy/protocol/clone-jobs';
 import {
@@ -242,15 +247,20 @@ export function CloneProgressModal(): JSX.Element | null {
     let disposed = false;
     const { apply, hydrate } = useCloneJobsStore.getState();
     const unsubscribe = window.api.onCloneJobsChanged((next): void => {
+      forgetRemovedCloneJobs(useCloneJobsStore.getState().jobs, next);
       apply(next);
-      announceBackgroundCloneOutcomes(next);
+      announceBackgroundCloneOutcomes(
+        jobsWithoutDrafts(next, useProjectCloneDrafts.getState().rows),
+      );
     });
     void window.api
       .listCloneJobs()
       .then((initial): void => {
         if (disposed) return;
         hydrate(initial);
-        announceBackgroundCloneOutcomes(initial);
+        announceBackgroundCloneOutcomes(
+          jobsWithoutDrafts(initial, useProjectCloneDrafts.getState().rows),
+        );
       })
       .catch((error: unknown): void => {
         // The subscription above still delivers every later change.

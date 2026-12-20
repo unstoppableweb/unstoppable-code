@@ -17,6 +17,8 @@ export const INTEGRATIONS_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.orgProject.folder.inspect',
     // CAN-8939: the review read, which may lazily fetch under it.
     'core.review.get',
+    // CAN-9910: runs:unshare deletes the hosted run under the cloud credential.
+    'core.publication.run.unshare',
   ],
   leaseBoundPrefixes: [
     // CAN-9911: org shared connections act under the cloud credential.

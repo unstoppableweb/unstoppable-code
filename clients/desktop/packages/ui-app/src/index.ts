@@ -589,6 +589,7 @@ export {
   type WorktreeRowOverrides,
   pickWorktreeRowOverrides,
 } from './code/shell/WorkspacesSidebarSections';
+export { FailedProjectRow } from './code/shell/FailedProjectRow';
 export {
   PendingProjectRow,
   PendingProjectRows,

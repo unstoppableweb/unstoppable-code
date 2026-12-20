@@ -16,6 +16,8 @@ import {
 } from './skills';
 
 const empty = z.strictObject({});
+/** Matches `CATALOG_SKILL_PACKAGE_MAX_RESOURCES` (skill-store-writes). */
+const PACKAGE_PUBLISH_MAX_FOLDERS = 500;
 const count = z.int().nonnegative();
 const correlation = { parentId: count, requestId: count };
 const noSecret = (value: string): boolean =>
@@ -315,6 +317,26 @@ const calls = [
   call('recordSharedItemLocalUninstallDurably', local, empty),
   // Only the original request number crosses. Main retains the rollback closure.
   call('undoSharedSkillInstall', z.strictObject({ recordId: count }), empty),
+  // CAN-9911: once the daemon holds its write turn and has reserved a
+  // package's skill folders (empty, so never listed), and before it copies
+  // any file, main rechecks the share and records each folder's receipt.
+  // `gateId` names the main-side install that sent the materialize request.
+  call(
+    'approvePackagePublish',
+    z.strictObject({
+      gateId: z.uuid(),
+      folders: z
+        .array(
+          z.strictObject({
+            resourceId: z.string().min(1).max(512),
+            localName: z.string().min(1).max(255),
+            created: z.boolean(),
+          }),
+        )
+        .max(PACKAGE_PUBLISH_MAX_FOLDERS),
+    }),
+    empty,
+  ),
   call('skillResourceContextEnabled', empty, z.boolean()),
   call('skillContextSnapshot', empty, snapshot),
   call('assertSkillContextSnapshot', z.strictObject({ snapshot }), empty),
@@ -332,7 +354,12 @@ const calls = [
   ),
   call(
     'prepareSkillUninstall',
-    local.extend({ context: context.optional() }),
+    local.extend({
+      context: context.optional(),
+      // CAN-9911: the remove request's own key, so main binds this callback
+      // to that request's admission and never to a later remove's.
+      admission: z.string().min(1).max(512).optional(),
+    }),
     binding.nullable(),
   ),
   call('hasSkillInstallReceipt', local, z.boolean()),

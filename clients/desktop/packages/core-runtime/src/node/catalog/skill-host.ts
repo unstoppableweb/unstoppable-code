@@ -50,7 +50,16 @@ export interface CoreSkillCatalogHost {
     abort?: CatalogSkillAbort,
   ): Promise<{ sourceId: string; skillNames: string[] }>;
   update(ref: CatalogSkillRef, abort?: CatalogSkillAbort): Promise<void>;
-  remove(ref: CatalogSkillRef): Promise<void>;
+  /**
+   * `admission` is the remove request's own key: the host binds its
+   * uninstall callbacks to it, so a late callback from another request is
+   * refused (CAN-9911).
+   */
+  remove(
+    ref: CatalogSkillRef,
+    abort?: CatalogSkillAbort,
+    admission?: string,
+  ): Promise<void>;
   saveCustom(
     request: CatalogSkillCustomSaveRequest,
   ): Promise<{ skillName: string }>;

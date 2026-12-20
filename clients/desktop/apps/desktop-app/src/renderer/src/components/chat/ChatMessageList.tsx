@@ -133,6 +133,7 @@ import {
   resolveDelegationTranscriptSource,
 } from './delegated-agent-transcript';
 import { PinUserMessagesContext } from './pin-user-messages-context';
+import { TranscriptFooterContext } from './transcriptFooterContext';
 import { placeSafetyDenialReceipts } from './safety-denial-placement';
 import { omitLegacySetupAnnotations } from './legacy-setup-annotation';
 
@@ -1327,6 +1328,9 @@ export function ChatMessageList({
   );
   const cloudAttachmentInteraction =
     useCloudChatAttachmentInteraction(cloudFileTarget);
+  // A host's rows after the last message (the New Bot setup); null without
+  // a provider.
+  const transcriptFooter = useContext(TranscriptFooterContext);
   const trailingTurnSettled = useChatTabRenderState(
     chatTarget,
     ({ tab, runtime }) =>
@@ -4598,6 +4602,7 @@ export function ChatMessageList({
                     })}
                   </div>
                 )}
+                {transcriptFooter}
                 {/* A Claude Mod's log lines: shown here only, never saved. A
                   cloud chat runs in the web core, which draws no Mod surface. */}
                 {worktreeTarget &&

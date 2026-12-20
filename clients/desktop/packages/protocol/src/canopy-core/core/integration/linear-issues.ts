@@ -7,6 +7,10 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
+import {
+  CanopyErrorPayloadSchema,
+  CanopyQueryRetryDirectiveSchema,
+} from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 
 /*
@@ -95,6 +99,32 @@ export const CORE_INTEGRATION_LINEAR_CREDENTIAL_CHECK_ERROR_CODES = [
   'core.integration.linear.credentialStale',
 ] as const;
 
+/*
+ * CAN-10593: whether core-daemon holds the saved Linear token, read through
+ * the family's authority without the token. Main asks it once the token is
+ * in owned custody (`settings:load-linear-token`, the connection state), so
+ * a key the user cleared or never saved reads `absent`, and one the daemon
+ * can't read reads `unreadable`. The same peer-only grant as issue search.
+ */
+export const CoreIntegrationLinearCredentialPresenceParamsSchema =
+  z.strictObject({});
+
+export const CoreIntegrationLinearCredentialPresenceResultSchema =
+  z.strictObject({
+    state: z.enum(['stored', 'absent', 'unreadable']),
+    // Present only when the Linear kind's active row is owned custody, so
+    // the desktop can tell the owned copy answered, not an older build's
+    // mirror.
+    custody: z.literal('owned').optional(),
+  });
+
+export type CoreIntegrationLinearCredentialPresenceParams = z.output<
+  typeof CoreIntegrationLinearCredentialPresenceParamsSchema
+>;
+export type CoreIntegrationLinearCredentialPresenceResult = z.output<
+  typeof CoreIntegrationLinearCredentialPresenceResultSchema
+>;
+
 export type CoreIntegrationLinearCredentialCheckParams = z.output<
   typeof CoreIntegrationLinearCredentialCheckParamsSchema
 >;
@@ -146,6 +176,26 @@ export const CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS =
       ),
       idempotency: 'inherent',
       // The issue-search grant: the same launching-desktop peer, same token use.
+      requiredGrants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
+    }),
+  });
+
+/** CAN-10593: its own registry, so the search module's stays as it was. */
+export const CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.integration.linear.credential.presence': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreIntegrationLinearCredentialPresenceParamsSchema,
+      result: CoreIntegrationLinearCredentialPresenceResultSchema,
+      // No domain code: an unreadable copy is a result, not an error.
+      error: CanopyErrorPayloadSchema.extend({
+        code: z.never().optional(),
+        retry: CanopyQueryRetryDirectiveSchema,
+      }),
+      idempotency: 'inherent',
       requiredGrants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
     }),
   });

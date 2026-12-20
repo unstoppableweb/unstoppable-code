@@ -3409,6 +3409,7 @@ export function WorkspacesSidebarSections({
                       // The header's own glyph: avatar or kind badge.
                       projectIcon: (
                         <ProjectAvatarBadge
+                          workspaceId={workspace.localId}
                           kind={workspaceType}
                           color={workspace.color}
                           temporary={workspace.temporary}
@@ -4080,7 +4081,9 @@ export function WorkspacesSidebarSections({
         // count-gated default.
         canToggleCollapse={workspaceNameTogglesCollapse ? true : undefined}
         name={workspace.name}
-        colorHex={workspaceColor(workspace)}
+        workspaceId={workspace.localId}
+        colorHex={workspace.temporary ? undefined : workspace.color}
+        fallbackColorHex={workspaceColor(workspace)}
         workspaceType={workspaceType}
         avatarUrl={workspace.avatarUrl}
         backend={

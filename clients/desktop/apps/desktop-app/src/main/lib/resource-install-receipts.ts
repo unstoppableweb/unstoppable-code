@@ -23,6 +23,77 @@ import {
 import { writeStoreFileDurably } from './durable-store-write';
 import { getDataDir } from './paths';
 
+function hasHostAttribution(receipt: InstallReceipt): boolean {
+  return (
+    receipt.sourceKind !== undefined ||
+    receipt.sharedByName !== undefined ||
+    receipt.ownerName !== undefined ||
+    receipt.teamName !== undefined
+  );
+}
+
+function hostAttributionOf(
+  receipt: InstallReceipt,
+): Pick<
+  InstallReceipt,
+  'sourceKind' | 'sharedByName' | 'ownerName' | 'teamName'
+> {
+  return {
+    ...(receipt.sourceKind !== undefined
+      ? { sourceKind: receipt.sourceKind }
+      : {}),
+    ...(receipt.sharedByName !== undefined
+      ? { sharedByName: receipt.sharedByName }
+      : {}),
+    ...(receipt.ownerName !== undefined
+      ? { ownerName: receipt.ownerName }
+      : {}),
+    ...(receipt.teamName !== undefined ? { teamName: receipt.teamName } : {}),
+  };
+}
+
+function sortedStringRecord<T extends string>(
+  record: Record<string, T> | undefined,
+): Record<string, T> | undefined {
+  if (record === undefined) return undefined;
+  return Object.fromEntries(
+    Object.entries(record).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+}
+
+function rollbackComparisonSnapshot(
+  receipt: InstallReceipt,
+  wireSafeOnly: boolean,
+): string {
+  const normalized = normalizeReceipt({ ...receipt, localResourceIds: [] });
+  return JSON.stringify({
+    family: normalized.family,
+    remoteId: normalized.remoteId,
+    shareScope: normalized.shareScope,
+    ownerContext: normalized.ownerContext,
+    hash: normalized.hash,
+    authorizedAt: normalized.authorizedAt,
+    ...(normalized.uninstalledLocalResourceIds !== undefined
+      ? {
+          uninstalledLocalResourceIds: [
+            ...normalized.uninstalledLocalResourceIds,
+          ].sort(),
+        }
+      : {}),
+    ...(normalized.localContentHashes !== undefined
+      ? {
+          localContentHashes: sortedStringRecord(normalized.localContentHashes),
+        }
+      : {}),
+    ...(normalized.localResourceRoles !== undefined
+      ? {
+          localResourceRoles: sortedStringRecord(normalized.localResourceRoles),
+        }
+      : {}),
+    ...(wireSafeOnly ? {} : hostAttributionOf(normalized)),
+  });
+}
+
 function mergedUninstalledIds(
   previous: InstallReceipt[],
   receipt: InstallReceipt,
@@ -279,42 +350,53 @@ export function createResourceInstallReceiptsStore(
             // installed hash or attribution: the organization content check
             // reads a workflow's hash (CAN-5678). Compare the whole attempted
             // snapshot so rollback cannot erase a later update; aliases are
-            // reconciled separately.
+            // reconciled separately. Wire-projected skill origin-copy plans
+            // strip host-only attribution before crossing the wire, so when
+            // neither `receipt` nor `previous` carries host-only attribution,
+            // compare the wire-safe fields and preserve `row`'s attribution.
             if (
               (row.family === 'skills' || row.family === 'pipelines') &&
-              previous &&
-              JSON.stringify(
-                normalizeReceipt({ ...row, localResourceIds: [] }),
-              ) ===
-                JSON.stringify(
-                  normalizeReceipt({
-                    ...receipt,
-                    localResourceIds: [],
-                    uninstalledLocalResourceIds: mergedUninstalledIds(
-                      [previous],
-                      receipt,
-                    ),
-                    localContentHashes:
-                      receipt.localContentHashes || previous.localContentHashes
-                        ? {
-                            ...previous.localContentHashes,
-                            ...receipt.localContentHashes,
-                          }
-                        : undefined,
-                    localResourceRoles:
-                      receipt.localResourceRoles || previous.localResourceRoles
-                        ? {
-                            ...previous.localResourceRoles,
-                            ...receipt.localResourceRoles,
-                          }
-                        : undefined,
-                  }),
-                )
+              previous
             ) {
-              return {
-                ...normalizeReceipt(previous),
-                localResourceIds: aliases,
+              const wireSafeSkillRollback =
+                row.family === 'skills' &&
+                !hasHostAttribution(receipt) &&
+                !hasHostAttribution(previous);
+              const attempted: InstallReceipt = {
+                ...receipt,
+                localResourceIds: [],
+                uninstalledLocalResourceIds: mergedUninstalledIds(
+                  [previous],
+                  receipt,
+                ),
+                localContentHashes:
+                  receipt.localContentHashes || previous.localContentHashes
+                    ? {
+                        ...previous.localContentHashes,
+                        ...receipt.localContentHashes,
+                      }
+                    : undefined,
+                localResourceRoles:
+                  receipt.localResourceRoles || previous.localResourceRoles
+                    ? {
+                        ...previous.localResourceRoles,
+                        ...receipt.localResourceRoles,
+                      }
+                    : undefined,
               };
+              if (
+                rollbackComparisonSnapshot(row, wireSafeSkillRollback) ===
+                rollbackComparisonSnapshot(attempted, wireSafeSkillRollback)
+              ) {
+                return {
+                  ...normalizeReceipt(
+                    wireSafeSkillRollback
+                      ? { ...previous, ...hostAttributionOf(row) }
+                      : previous,
+                  ),
+                  localResourceIds: aliases,
+                };
+              }
             }
             // A later update keeps the row, but an alias the attempt revived
             // from removed is removed again: its copy didn't stay.

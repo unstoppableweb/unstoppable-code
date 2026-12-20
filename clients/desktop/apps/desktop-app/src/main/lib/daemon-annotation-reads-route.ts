@@ -68,13 +68,13 @@ import { getWorkspaceType } from './workspace-registry';
  * in-process write.
  */
 
-/** Which hosts read annotations from the daemon. Windows stays in process. */
+/** Which hosts read annotations from the daemon. */
 export const DAEMON_ANNOTATION_READS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
 };
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -268,7 +268,7 @@ export async function readAnnotationsInDaemon<T>(
     : answer;
 }
 
-/** Whether the daemon writes annotations on this host: outside Windows since the turn-on. */
+/** Whether the daemon writes annotations on this host. */
 function daemonOwnsAnnotations(): boolean {
   return isDaemonAnnotationsWriter(
     STORAGE_OWNERSHIP,

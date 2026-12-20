@@ -114,7 +114,7 @@ export function ModelGatewayKeyBanner({
           gatewayId,
         );
         if (cancelled) return;
-        if (!record.apiKey.trim()) {
+        if (!record.hasKey) {
           setKeyState({
             status: record.keyForOtherUrl ? 'stale-endpoint' : 'missing',
           });

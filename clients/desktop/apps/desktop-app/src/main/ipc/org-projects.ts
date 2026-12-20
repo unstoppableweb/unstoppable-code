@@ -238,14 +238,22 @@ function parseCheckRepositoriesRequest(
   value: unknown,
 ): OrgMultiRepoRepositoryCheckRequest {
   if (!isRecord(value)) throw new Error('Invalid repository check request');
-  validateId(value.workspaceId, 'workspace id');
   const repoPaths = parseCheckedStrings(value.repoPaths, true);
   const remoteUrls = parseCheckedStrings(value.remoteUrls, false);
-  return {
-    workspaceId: value.workspaceId,
+  const sources = {
     ...(repoPaths ? { repoPaths } : {}),
     ...(remoteUrls ? { remoteUrls } : {}),
   };
+  if (value.organizationId !== undefined) {
+    if (value.workspaceId !== undefined)
+      throw new Error('Invalid repository check request');
+    return {
+      organizationId: parseOrganizationId(value.organizationId),
+      ...sources,
+    };
+  }
+  validateId(value.workspaceId, 'workspace id');
+  return { workspaceId: value.workspaceId, ...sources };
 }
 
 let stopMaterializationOwnershipBroadcast: (() => void) | undefined;
@@ -339,10 +347,17 @@ export function registerOrgProjectsHandlers(): void {
   );
   registerIpcHandler<[unknown], OrgMultiRepoRepositoryCheckResult>(
     IPC_CHANNELS.orgProjectsCheckRepositories,
-    async (_event, request) =>
-      getOrgMemberMultiRepoSync().checkRepositories(
-        parseCheckRepositoriesRequest(request),
-      ),
+    async (_event, request) => {
+      const parsed = parseCheckRepositoriesRequest(request);
+      if (
+        parsed.organizationId !== undefined &&
+        (await getOrgMemberCodeEligibility(parsed.organizationId)) !==
+          'eligible'
+      ) {
+        return { kind: 'not-organization' };
+      }
+      return getOrgMemberMultiRepoSync().checkRepositories(parsed);
+    },
   );
   registerIpcHandler<[unknown], OrgProjectSetupProgress>(
     IPC_CHANNELS.orgProjectsSetupFromFolder,

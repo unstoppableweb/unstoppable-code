@@ -6,6 +6,10 @@ import {
   type ActivityBgProcessOutputEvent,
 } from '@canopy/desktop-shared/types';
 import { sendToAllWindows } from './window-send';
+import {
+  flushAndStopDaemonOutputPollingForSession,
+  stopAllDaemonOutputPolling,
+} from './daemon-activity-output-polling-route';
 
 const POLL_INTERVAL_MS = 1500;
 /**
@@ -288,7 +292,10 @@ export async function flushAndStopOutputPollingForSession(
   const matching = Array.from(pollers.values()).filter(
     (state) => state.sessionKey === sessionKey,
   );
-  if (matching.length === 0) return;
+  if (matching.length === 0) {
+    await flushAndStopDaemonOutputPollingForSession(sessionKey);
+    return;
+  }
 
   // Stop the timers first so no new interval poll starts behind the final read.
   for (const state of matching) {
@@ -296,17 +303,20 @@ export async function flushAndStopOutputPollingForSession(
   }
 
   try {
-    await withFlushTimeout(
-      Promise.all(
-        matching.map(async (state) => {
-          // Join a read already underway, then take a fresh one so the tail
-          // written after that read started is not lost.
-          await state.inFlightPoll;
-          await drainOutputTail(state);
-          emitPartialLine(state);
-        }),
+    await Promise.all([
+      withFlushTimeout(
+        Promise.all(
+          matching.map(async (state) => {
+            // Join a read already underway, then take a fresh one so the tail
+            // written after that read started is not lost.
+            await state.inFlightPoll;
+            await drainOutputTail(state);
+            emitPartialLine(state);
+          }),
+        ),
       ),
-    );
+      flushAndStopDaemonOutputPollingForSession(sessionKey),
+    ]);
   } finally {
     for (const state of matching) {
       state.stopped = true;
@@ -321,4 +331,5 @@ export function stopAllOutputPolling(): void {
     clearInterval(state.intervalId);
   }
   pollers.clear();
+  stopAllDaemonOutputPolling();
 }

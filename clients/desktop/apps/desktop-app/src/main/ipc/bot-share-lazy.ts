@@ -1,27 +1,19 @@
 /**
- * Bot sharing's channels in Electron main (CAN-10047).
+ * Bot sharing's channels in Electron main (CAN-10047, CAN-9910).
  *
- * - Share, Publish update and Stop sharing (`bots:share:get-state`,
- *   `bots:share:publish`, `bots:share:stop`) are core-daemon's (CAN-9910):
- *   the daemon is the share record's one writer, on every OS, and main never
- *   makes share handlers of its own. A daemon that can't be reached, or an
- *   E2E build without its Cloud-account fixture
- *   (`CANOPY_E2E_DAEMON_CLOUD_ACCOUNT=1`), refuses the call; nothing runs in
- *   process.
- * - The Add of a shared Bot (CAN-9527) stays in main. Its handlers
- *   (`bot-share.ts`) are built as their own file,
- *   `out/main/bot-share-handlers.js` (electron.vite.config.ts), and loaded on
- *   the first call, so they stay out of main's bundle and startup runs none
- *   of their code. `check:main-bundle-eviction` refuses a static import of
- *   `bot-share.ts` (MAIN_BUNDLE_FORBIDDEN_INPUTS).
+ * - Share, Publish update, Stop sharing (`bots:share:get-state`,
+ *   `bots:share:publish`, `bots:share:stop`) and Add of a shared Bot
+ *   (`bots:share:inspect-import`, `bots:share:import`) are core-daemon's
+ *   (CAN-9910): the daemon is the share record's and pending-import store's
+ *   one writer, on every OS, and main never makes share or import handlers of
+ *   its own. A daemon that can't be reached, or an E2E build without its
+ *   Cloud-account fixture (`CANOPY_E2E_DAEMON_CLOUD_ACCOUNT=1`), refuses the
+ *   call; nothing runs in process.
+ * - The sender is admitted here (only the live main frame of this computer's
+ *   own app window); the daemon serves the rest. The route loads on the first
+ *   call.
  * - Channel names, payloads and answers are the same as before.
- * - The import handlers are made once, on the first call that loads the
- *   module. A load that throws rejects that call with the load's own error
- *   and leaves nothing cached, so the next call loads again. `require` is
- *   synchronous, so two calls can't both start a load.
  */
-import { createRequire } from 'node:module';
-import { join } from 'node:path';
 import type {
   BotShareImportResponse,
   BotShareInspectImportResponse,
@@ -32,63 +24,46 @@ import type {
 } from '@canopy/protocol/bots/share-desktop';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { IpcMainInvokeEvent } from 'electron';
-import type * as BotShareModule from './bot-share';
-import type {
-  BotShareImportHandlerDependencies,
-  BotShareImportHandlers,
-} from './bot-share';
 import { registerIpcHandler } from './register';
 import type * as DaemonBotShareRoute from '../lib/daemon-bots-share-route';
 
-export type BotShareModuleLoader = () => typeof BotShareModule;
-
-function isBotShareModule(value: unknown): value is typeof BotShareModule {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'createBotShareImportHandlers' in value &&
-    typeof value.createBotShareImportHandlers === 'function'
-  );
+export interface BotShareImportHandlerDependencies {
+  /** True only for the live main frame of this computer's own app window. */
+  readonly isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
+  /**
+   * Called once each Add has answered, whatever the outcome (CAN-9818): the
+   * organization's suggested Bots are narrowed again by the copies now here.
+   */
+  readonly onImportAnswered?: () => void;
 }
 
-function loadBuiltBotShareModule(): typeof BotShareModule {
-  const built: unknown = createRequire(__filename)(
-    join(__dirname, 'bot-share-handlers'),
-  );
-  if (!isBotShareModule(built)) {
-    throw new Error('The Bot sharing handlers file is missing its handlers.');
-  }
-  return built;
-}
-
-/** `create(load())` on the first call that succeeds, then the same value. */
-function onFirstCall<T>(
-  load: BotShareModuleLoader,
-  create: (module: typeof BotShareModule) => T,
-): () => T {
-  let made: { readonly value: T } | null = null;
-  return () => {
-    made ??= { value: create(load()) };
-    return made.value;
-  };
-}
-
+/**
+ * CAN-9910: the Add-shared-Bot channels (`bots:share:inspect-import` and
+ * `bots:share:import`), on core-daemon. Main admits only the live main frame
+ * of this computer's own app window; the daemon runs the review and import.
+ */
 export function registerBotShareImportHandlers(
   dependencies: BotShareImportHandlerDependencies,
-  load: BotShareModuleLoader = loadBuiltBotShareModule,
 ): void {
-  const handlers = onFirstCall<BotShareImportHandlers>(load, (module) =>
-    module.createBotShareImportHandlers(dependencies),
-  );
+  const admitted = async (
+    event: IpcMainInvokeEvent,
+  ): Promise<typeof DaemonBotShareRoute> => {
+    if (!dependencies.isTrustedSender(event))
+      throw new Error(
+        'Shared Bots are added only in this computer’s app window.',
+      );
+    return import('../lib/daemon-bots-share-route');
+  };
   registerIpcHandler<[unknown], BotShareInspectImportResponse>(
     IPC_CHANNELS.botsShareInspectImport,
-    async (event, request) => handlers().inspect(event, request),
+    async (event, request) =>
+      (await admitted(event)).inspectSharedBotImportInDaemon(request),
   );
   registerIpcHandler<[unknown], BotShareImportResponse>(
     IPC_CHANNELS.botsShareImport,
     async (event, request) => {
       try {
-        return await handlers().importBot(event, request);
+        return await (await admitted(event)).importSharedBotInDaemon(request);
       } finally {
         dependencies.onImportAnswered?.();
       }

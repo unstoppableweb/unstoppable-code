@@ -1,3 +1,4 @@
+import type { McpAccountSelectionRef } from '@canopy/protocol/mcp-servers';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { WorkspacePlanDetectionConfig } from '@canopy/protocol/plan-detection';
 import type { ScriptOverrides } from '@canopy/protocol/scripts';
@@ -122,6 +123,69 @@ export interface W5WorkspaceCommandHost<Source extends string> {
   paths: W5CompositionPaths;
   /** Throws the host's identifier refusal. */
   validateId: (value: unknown, label: string) => asserts value is string;
+}
+
+/**
+ * Legacy `account:<connectionId>` MCP refs mapped with one read of an
+ * account's MCP connection list (CAN-10590): a ref the account still has
+ * becomes `{ serverId: serverKey, configId }`, a ref to a deleted connection
+ * is dropped, and selections without one are returned as they are.
+ */
+export interface W5AccountMcpRefMapper {
+  mapRefs(refs: readonly McpAccountSelectionRef[]): McpAccountSelectionRef[];
+}
+
+/** The host's account MCP list, as a mapper per call (CAN-10590). */
+export interface W5AccountMcpRefs {
+  /**
+   * Null when the list can't be read in time, the account isn't the host's,
+   * or the host has no account connections: every ref is then kept. Never
+   * throws, and never runs under a commit or manifest lock.
+   */
+  load(accountId: string): Promise<W5AccountMcpRefMapper | null>;
+}
+
+interface WithMcpServerRefs {
+  readonly mcpServerRefs?: readonly McpAccountSelectionRef[];
+}
+
+/** Whether `selections` holds an unowned legacy `account:` MCP ref. */
+export function hasLegacyAccountMcpRef(
+  selections: WithMcpServerRefs | undefined,
+): boolean {
+  return (selections?.mcpServerRefs ?? []).some(
+    (ref) => ref.owner === undefined && ref.serverId.startsWith('account:'),
+  );
+}
+
+/** `selections` with its legacy account refs mapped; unchanged without one. */
+export function withMappedAccountMcpRefs<T extends WithMcpServerRefs>(
+  selections: T,
+  mapper: W5AccountMcpRefMapper | null,
+): T {
+  if (mapper === null || !hasLegacyAccountMcpRef(selections)) return selections;
+  return {
+    ...selections,
+    mcpServerRefs: mapper.mapRefs(selections.mcpServerRefs ?? []),
+  };
+}
+
+/**
+ * The mapper for one call: none without the account the caller names or a
+ * host list, or when nothing holds a legacy ref (no list read).
+ */
+export async function loadAccountMcpRefMapper(
+  refs: W5AccountMcpRefs | undefined,
+  accountId: string | undefined,
+  involved: boolean,
+): Promise<W5AccountMcpRefMapper | null> {
+  const account = accountId?.trim();
+  if (!refs || !account || !involved) return null;
+  try {
+    return await refs.load(account);
+  } catch {
+    return null;
+  }
 }
 
 /** The host's writer principals for the files the commands write. */

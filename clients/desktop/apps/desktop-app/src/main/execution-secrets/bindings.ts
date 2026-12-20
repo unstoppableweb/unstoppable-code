@@ -1,5 +1,7 @@
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
 import { resolveLinearToken } from '../lib/linear-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   EXECUTION_SECRET_BINDINGS_MAX,
   type ExecutionSecretBinding,
@@ -14,6 +16,25 @@ import { userEnvironmentSecretBindings } from '@canopy/core-runtime/node/vault';
 import type { ResolveEnvironmentRequest } from '@canopy/execution-engine/types/user-environment';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
+
+/**
+ * Whether to bind the Linear key. Under owned custody (CAN-10593) the
+ * daemon's typed presence read decides, so the key itself reaches main only
+ * through the run's q-10 read. Only `stored` binds it: a bound source that
+ * reads `missing` refuses the run. An unreadable key was always left out; it
+ * now also logs.
+ */
+async function linearTokenConfigured(): Promise<boolean> {
+  if (!LINEAR_TOKEN_OWNED_CUSTODY) return Boolean(await resolveLinearToken());
+  const { readLinearCredentialPresenceOnDaemon } =
+    await import('../canopy-runtime/daemon-linear-token-route');
+  const state = await readLinearCredentialPresenceOnDaemon();
+  if (state === 'unreadable')
+    logMainProcessWarn(
+      '[execution-secrets] Linear key unreadable; the run starts without it',
+    );
+  return state === 'stored';
+}
 
 async function environmentBindings(
   request: ResolveEnvironmentRequest,
@@ -94,7 +115,7 @@ export async function buildPipelineSecretBindings(args: {
         : {}),
     })),
   );
-  if (await resolveLinearToken())
+  if (await linearTokenConfigured())
     bindings.push({
       name: brandEnvName('LINEAR_API_KEY'),
       source: { kind: 'integration-token', provider: 'linear' },

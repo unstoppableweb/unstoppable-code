@@ -22,6 +22,7 @@ export function renderDesktopWorkspaceOption(
 ): JSX.Element {
   return (
     <ProjectIcon
+      workspaceId={option.id}
       kind={option.isMultiRepo ? 'multi-repo' : 'single-repo'}
       temporary={option.temporary === true}
       color={option.color}

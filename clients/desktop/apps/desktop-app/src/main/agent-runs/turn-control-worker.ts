@@ -116,6 +116,14 @@ export const desktopTurnControlWorker: TurnControlWorker = {
               throw controlRevisionStaleError();
             const session = sessionFor(run);
             if (!session) throw turnRunNotFoundError();
+            refuseUnguardedApprovalMode(
+              buildSessionKey(
+                run.scope.workspaceId,
+                run.scope.worktreeId,
+                run.scope.chatId,
+              ),
+              control.mode,
+            );
             await session.setApprovalMode(control.mode);
             appliedApprovalRevisions.set(run, control.authorityRevision);
             return { kind: 'approvalMode', mode: control.mode };
@@ -125,12 +133,75 @@ export const desktopTurnControlWorker: TurnControlWorker = {
   },
 };
 
-/** The newest approval-mode change started for each chat's provider session. */
-const startedChanges = new WeakMap<AgentSession, number>();
+/**
+ * The newest approval-mode change started for each chat, keyed by session key
+ * so a late idle fallback never lands over a newer change even if the chat's
+ * provider session was replaced.
+ */
+const startedChanges = new Map<string, number>();
+const activeChanges = new Map<string, number>();
+let approvalModeChangeCounter = 0;
+
+/**
+ * Apply-time guards of the approval-mode changes still in flight for each
+ * chat, by mode. Keyed by chat session key rather than provider session
+ * instance so a widening queued on a live run still re-checks pairing at apply
+ * time even if the chat's provider session was replaced while it waited
+ * (CAN-9909).
+ */
+const applyGuards = new Map<string, Map<ApprovalMode, Set<() => boolean>>>();
+
+function refuseUnguardedApprovalMode(
+  sessionKey: string,
+  mode: ApprovalMode,
+): void {
+  for (const guard of applyGuards.get(sessionKey)?.get(mode) ?? []) {
+    if (!guard()) {
+      throw new Error(
+        'Remote pairing ended before the approval mode change applied',
+      );
+    }
+  }
+}
+
+function addApplyGuard(
+  sessionKey: string,
+  mode: ApprovalMode,
+  guard: () => boolean,
+): () => void {
+  let byMode = applyGuards.get(sessionKey);
+  if (!byMode) {
+    byMode = new Map();
+    applyGuards.set(sessionKey, byMode);
+  }
+  let guards = byMode.get(mode);
+  if (!guards) {
+    guards = new Set();
+    byMode.set(mode, guards);
+  }
+  guards.add(guard);
+  const registered = guards;
+  return () => {
+    registered.delete(guard);
+    if (registered.size === 0 && byMode.get(mode) === registered) {
+      byMode.delete(mode);
+      if (byMode.size === 0 && applyGuards.get(sessionKey) === byMode)
+        applyGuards.delete(sessionKey);
+    }
+  };
+}
 
 /** A live approval-mode change for one chat's provider session (CAN-9115). */
 export interface ApprovalModeHandle {
-  setApprovalMode(mode: ApprovalMode): Promise<void>;
+  /**
+   * `applyGuard`, when given, is checked again right where the mode applies to
+   * the provider session, also when the change waited in a live run's queue;
+   * the change is refused once it returns false.
+   */
+  setApprovalMode(
+    mode: ApprovalMode,
+    applyGuard?: () => boolean,
+  ): Promise<void>;
 }
 
 /**
@@ -144,12 +215,18 @@ export function approvalModeHandle(
   worktreeId: string,
   chatId: string,
 ): ApprovalModeHandle | undefined {
-  const session = getSession(projectId, worktreeId, chatId);
-  if (!session) return undefined;
-  return {
-    setApprovalMode: async (mode): Promise<void> => {
-      const change = (startedChanges.get(session) ?? 0) + 1;
-      startedChanges.set(session, change);
+  const initialSession = getSession(projectId, worktreeId, chatId);
+  if (!initialSession) return undefined;
+  const sessionKey = buildSessionKey(projectId, worktreeId, chatId);
+  const applyApprovalMode = async (mode: ApprovalMode): Promise<void> => {
+    // The provider session this change was made for. A replacement opened
+    // while it waited is seeded from the chat's saved mode, so a late
+    // fallback never applies this change to it (CAN-9909).
+    const startedSession = getSession(projectId, worktreeId, chatId);
+    const change = ++approvalModeChangeCounter;
+    startedChanges.set(sessionKey, change);
+    activeChanges.set(sessionKey, (activeChanges.get(sessionKey) ?? 0) + 1);
+    try {
       const turnRunId = servedTurnRunIdForChat({
         workspaceId: projectId,
         worktreeId,
@@ -172,17 +249,24 @@ export function approvalModeHandle(
               randomUUID(),
             ) ?? null);
       if (!control) {
-        await session.setApprovalMode(mode);
+        refuseUnguardedApprovalMode(sessionKey, mode);
+        const currentSession = getSession(projectId, worktreeId, chatId);
+        if (!currentSession) return;
+        await currentSession.setApprovalMode(mode);
         return;
       }
       const { operation } = await control;
       // The turn settled before the worker took the change: no run holds the
-      // session now, so it applies to the idle session as with no run,
+      // session now, so it applies to the current idle session as with no run,
       // unless a newer change has started since: that one wins, so an older
       // mode never lands after it.
       if (operation.error?.code === 'worker.agent.runNotFound') {
-        if (startedChanges.get(session) === change)
-          await session.setApprovalMode(mode);
+        if (startedChanges.get(sessionKey) === change) {
+          refuseUnguardedApprovalMode(sessionKey, mode);
+          const currentSession = getSession(projectId, worktreeId, chatId);
+          if (!currentSession || currentSession !== startedSession) return;
+          await currentSession.setApprovalMode(mode);
+        }
         return;
       }
       if (operation.status !== 'completed')
@@ -190,6 +274,25 @@ export function approvalModeHandle(
           operation.error?.message ??
             'The approval mode change did not reach the chat turn.',
         );
+    } finally {
+      const remaining = (activeChanges.get(sessionKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        activeChanges.delete(sessionKey);
+        startedChanges.delete(sessionKey);
+      } else {
+        activeChanges.set(sessionKey, remaining);
+      }
+    }
+  };
+  return {
+    setApprovalMode: async (mode, applyGuard): Promise<void> => {
+      if (applyGuard === undefined) return applyApprovalMode(mode);
+      const removeGuard = addApplyGuard(sessionKey, mode, applyGuard);
+      try {
+        await applyApprovalMode(mode);
+      } finally {
+        removeGuard();
+      }
     },
   };
 }

@@ -61,7 +61,6 @@ jest.mock('../../lib/approvals-persistence', (): unknown => ({
   readWorkspaceApprovalsResult: (): Promise<unknown> =>
     mockWorkspaceRead?.() ??
     Promise.resolve({ file: { version: 1, rules: [] }, status: 'ok' }),
-  addWorkspaceApprovalRule: jest.fn(() => Promise.resolve()),
   getWorkspaceApprovalsFilePath: (): string => mockApprovalsFilePath,
 }));
 jest.mock('../../lib/workspace-approvals-manifest', (): unknown => ({
@@ -88,12 +87,10 @@ jest.mock('../../lib/preferences-store', (): unknown => ({
   updatePreferencesFile: jest.fn(() => mockPreferencesSave),
 }));
 
+// The core daemon is the only approvals writer (CAN-9909): a remembered
+// rule's save settles when the daemon's does.
 jest.mock('../../canopy-runtime/daemon-approvals-route', (): unknown => ({
-  addApprovalRuleInDaemon: (
-    _req: unknown,
-    _sender: unknown,
-    inProcess: () => Promise<void>,
-  ): Promise<void> => inProcess(),
+  addApprovalRuleInDaemon: jest.fn(() => mockPreferencesSave),
 }));
 
 jest.mock('../../observability', (): unknown => ({
@@ -1691,22 +1688,20 @@ describe('a remembered global allow while the daemon cannot take it (CAN-9909)',
   });
 
   it('refuses the rule save and denies the check: the allow is never queued', async () => {
+    const { addApprovalRuleInDaemon } =
+      await import('../../canopy-runtime/daemon-approvals-route');
     const { updatePreferencesFile } =
       await import('../../lib/preferences-store');
-    // As the daemon-owned outbox answers while its owner connection is down
-    // (Windows, in process): a plain save is queued and reported saved; a
-    // conditional one is refused with a typed error and queues nothing.
-    jest
-      .mocked(updatePreferencesFile)
-      .mockImplementationOnce((_updater, _onCommitted, options) =>
-        options?.conditional === true
-          ? Promise.reject(
-              Object.assign(new Error("Couldn't save preferences."), {
-                code: 'PREFERENCES_CONDITIONAL_SAVE_UNSENT',
-              }),
-            )
-          : Promise.resolve(undefined as never),
-      );
+    // As the route answers on every platform while the daemon is down: the
+    // save is refused with a typed error and nothing is written in process.
+    jest.mocked(addApprovalRuleInDaemon).mockImplementationOnce(() =>
+      Promise.reject(
+        Object.assign(new Error('Core daemon is unavailable.'), {
+          payload: { kind: 'unavailable', retry: { kind: 'never' } },
+        }),
+      ),
+    );
+    jest.mocked(updatePreferencesFile).mockClear();
     const handle = openSession();
     bridgeResolves({
       kind: 'decision',
@@ -1721,10 +1716,16 @@ describe('a remembered global allow while the daemon cannot take it (CAN-9909)',
       decision: 'deny',
       message: FAIL_CLOSED_MESSAGE,
     });
-    expect(jest.mocked(updatePreferencesFile)).toHaveBeenLastCalledWith(
-      expect.any(Function),
-      undefined,
-      { route: 'internal', conditional: true },
-    );
+    const [request, sender] = jest.mocked(addApprovalRuleInDaemon).mock
+      .lastCall ?? [undefined, undefined];
+    expect(request).toMatchObject({
+      scope: 'global',
+      rule: {
+        behavior: 'allow',
+        target: { kind: 'tool', toolName: 'NotebookEdit' },
+      },
+    });
+    expect(sender).toEqual({});
+    expect(jest.mocked(updatePreferencesFile)).not.toHaveBeenCalled();
   });
 });

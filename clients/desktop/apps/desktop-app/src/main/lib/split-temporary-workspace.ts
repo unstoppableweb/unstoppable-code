@@ -42,8 +42,11 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   analyzeSplitWorktreeItems,
+  clearPendingDaemonSplitRecord,
   deleteSplitPipelineExecutions,
   hasSplitWorktreeStoredItems,
+  listPendingDaemonSplitWorktreeIds,
+  reconcilePendingDaemonSplitItems,
   type SplitItemsMigrationTarget,
   type SplitWorktreeRepoItems,
 } from './split-temporary-workspace-items';
@@ -1158,6 +1161,126 @@ function buildNavigationTarget(
  *    retention, which also reports the empty temporary workspace for removal.
  * 5. Complete — fire `onComplete` with the final results and warnings.
  */
+/**
+ * CAN-9908 J4: reconcile an interrupted daemon chat split for one source
+ * worktree using its durably persisted original idempotency key and request
+ * params. Removes destination reservations and empty created workspaces only
+ * after daemon reconciliation confirms and undoes the split (preserving any
+ * destination with diverged or post-split user data). Throws fail-closed if
+ * reconciliation cannot settle, blocking any new split of the same source.
+ */
+export async function reconcilePendingDaemonSplitWorktree(
+  workspaceId: string,
+  worktreeId: string,
+  hooks?: SplitTemporaryWorkspaceExecutionHooks,
+): Promise<'none' | 'reconciled'> {
+  const reconciled = await reconcilePendingDaemonSplitItems(
+    workspaceId,
+    worktreeId,
+  );
+  if (!reconciled) {
+    return 'none';
+  }
+  const { record, preservedDestinationKeys } = reconciled;
+  if (reconciled.finalized) {
+    // The split was kept; its destinations are live data.
+    if (reconciled.retained) {
+      // A Stage 2 restoration failed: keep the recovery copy and its record
+      // for repair; the affected rows are already marked splitRecoveryRequired.
+      process.stderr.write(
+        `[split-temporary-workspace] Split ${record.idempotencyKey} kept its recovery copy for repair after a failed Stage 2 restoration.\n`,
+      );
+      return 'reconciled';
+    }
+    await clearPendingDaemonSplitRecord(workspaceId, worktreeId);
+    return 'reconciled';
+  }
+  const preservedReservations: SplitDestinationReservation[] = [];
+  for (const res of [...record.reservations].reverse()) {
+    const destKey = `${res.workspaceId}\0${res.worktreeId}`;
+    const keepDestination =
+      preservedDestinationKeys.has(destKey) ||
+      (await hasSplitWorktreeStoredItems(res.workspaceId, res.worktreeId).catch(
+        () => true,
+      ));
+    if (keepDestination) {
+      preservedReservations.push({
+        workspaceId: res.workspaceId,
+        worktreeId: res.worktreeId,
+        createdAt: res.createdAt,
+      });
+      continue;
+    }
+    await removeSplitDestinationRecord({
+      source: 'temporary_split',
+      workspaceId: res.workspaceId,
+      worktreeId: res.worktreeId,
+      createdAt: res.createdAt,
+    });
+  }
+  if (preservedReservations.length > 0) {
+    await markSplitRecoveryReservations(
+      preservedReservations,
+      hooks,
+      new Error(
+        `Interrupted split (${record.idempotencyKey}) reconciled, but some destinations contain user data and were retained for recovery.`,
+      ),
+    );
+  }
+  if (record.createdWorkspaceIds.length > 0) {
+    const syntheticTargets: SplitItemsMigrationTarget[] =
+      record.reservations.map((res) => ({
+        repoId: '',
+        destinationWorkspaceId: res.workspaceId,
+        destinationWorktreeId: res.worktreeId,
+        oldCheckoutPath: '',
+        newCheckoutPath: '',
+      }));
+    await removeCreatedWorkspaces(record.createdWorkspaceIds, {
+      preserveRollbackData: true,
+      rollbackTargets: syntheticTargets,
+    });
+  }
+  await clearPendingDaemonSplitRecord(workspaceId, worktreeId);
+  return 'reconciled';
+}
+
+/**
+ * Startup sweep for persisted uncertain daemon split records across all
+ * workspaces (CAN-9908 J4). Reconciles every pending record before boot
+ * recovery exposes `splitRecoveryRequired` reservations; failures stay
+ * persisted and fail closed without removing any reservations or data.
+ */
+export async function reconcilePendingDaemonSplitsForStartup(
+  workspaceIds: readonly string[],
+): Promise<void> {
+  for (const workspaceId of workspaceIds) {
+    let worktreeIds: string[];
+    try {
+      worktreeIds = await listPendingDaemonSplitWorktreeIds(workspaceId);
+    } catch {
+      continue;
+    }
+    for (const worktreeId of worktreeIds) {
+      const inFlightKey = `${workspaceId}/${worktreeId}`;
+      if (inFlightSplits.has(inFlightKey)) continue;
+      let lockAcquired = false;
+      try {
+        await acquireSplitLock(workspaceId, worktreeId);
+        lockAcquired = true;
+        await reconcilePendingDaemonSplitWorktree(workspaceId, worktreeId);
+      } catch {
+        // Fail closed: keep the pending record and reservations intact so a
+        // later restart or split attempt retries reconciliation.
+      } finally {
+        if (lockAcquired) {
+          releaseSplitLock(workspaceId, worktreeId);
+        }
+      }
+    }
+  }
+}
+
 async function splitTemporaryWorkspaceWorktreeAdmitted(
   request: SplitTemporaryWorkspaceRequest,
   hooks: SplitTemporaryWorkspaceExecutionHooks | undefined,
@@ -1197,6 +1320,14 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
   try {
     await acquireSplitLock(request.workspaceId, request.worktreeId);
     lockAcquired = true;
+    // CAN-9908 J4: if a previous split for this source left an uncertain
+    // daemon request, reconcile it with the original idempotency key and
+    // params BEFORE starting any new split attempt.
+    await reconcilePendingDaemonSplitWorktree(
+      request.workspaceId,
+      request.worktreeId,
+      hooks,
+    );
     const { worktree, repos } = await loadSplitSourceContext(
       request.workspaceId,
       request.worktreeId,
@@ -1448,6 +1579,8 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
           analysis,
           targets,
           hardDeleteRepoIds,
+          reservations: reservedRecords,
+          createdWorkspaceIds,
         }),
       );
     } catch (error) {
@@ -1911,6 +2044,10 @@ async function runSplitBackgroundPhase(args: {
         branchName: event.branchName,
       });
     }
+    // CAN-9908 R4 I1: the kept split must be durable before the Ledger or any
+    // ready event learns of it; otherwise a restart would undo a promoted
+    // split. A failed write is a promotion failure.
+    await itemsRelocation.markKept?.({ retainRecovery: false });
   } catch (error) {
     if (ledgerMoveRecorded) discardLedgerIntentOfSplitMove(ledgerMove);
     await rollbackReversibleStage(error);
@@ -1922,18 +2059,42 @@ async function runSplitBackgroundPhase(args: {
   // below removes the source row.
   notifyLedgerOfSplitMove(ledgerMove);
 
-  // Only now is it safe to discard the source attachment backup; cleanup
-  // failure leaves a recoverable duplicate and must not undo promoted
-  // destinations or delete their surviving attachment copies.
-  try {
-    await itemsRelocation.commit();
-  } catch (error) {
-    warnings.push(
-      `The temporary attachment backup could not be removed and was retained for recovery: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
+  // Keep split recovery copies and undo handles alive until Stage 2 archive
+  // processing and any target restoration settle; discarding them early would
+  // strip archive-target rollback of its daemon recovery handle.
+  let itemsRelocationFinalized = false;
+  let stage2RestorationFailed = false;
+  let itemsRecoveryRetained = false;
+  // A failed Stage 2 restoration keeps the split recovery copy for repair;
+  // record that so startup never discards it.
+  const retainItemsRecovery = async (): Promise<void> => {
+    if (itemsRecoveryRetained) return;
+    itemsRecoveryRetained = true;
+    try {
+      await itemsRelocation.markKept?.({ retainRecovery: true });
+    } catch (error) {
+      warnings.push(
+        `The split recovery backup could not be marked as retained: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+  const finalizeItemsRelocation = async (): Promise<void> => {
+    if (itemsRelocationFinalized || stage2RestorationFailed) {
+      return;
+    }
+    itemsRelocationFinalized = true;
+    try {
+      await itemsRelocation.commit();
+    } catch (error) {
+      warnings.push(
+        `The temporary split recovery backup could not be removed and was retained for recovery: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
 
   for (const event of readyEvents) {
     try {
@@ -1968,17 +2129,60 @@ async function runSplitBackgroundPhase(args: {
       }
       try {
         const pendingDestination = splitRelocationDestination(pendingTarget);
-        await settleAll([
+        const [itemsOutcome, executionsOutcome] = await settleAll([
           itemsRelocation.revertDestination(pendingDestination),
           executionsRelocation.revertDestination(pendingDestination),
         ]);
-        await removeSplitDestinationRecord({
-          source: 'temporary_split',
-          workspaceId: pendingTarget.destinationWorkspaceId,
-          worktreeId: pendingTarget.destinationWorktreeId,
-          createdAt: worktree.createdAt,
-        });
+        const destinationPreserved =
+          itemsOutcome?.preserved === true ||
+          executionsOutcome?.preserved === true ||
+          (await hasSplitWorktreeStoredItems(
+            pendingTarget.destinationWorkspaceId,
+            pendingTarget.destinationWorktreeId,
+          ).catch(() => true));
+        if (destinationPreserved) {
+          const recoveryReservation =
+            recoveryReservations.find(
+              (reservation) =>
+                reservation.workspaceId ===
+                  pendingTarget.destinationWorkspaceId &&
+                reservation.worktreeId === pendingTarget.destinationWorktreeId,
+            ) ?? buildSplitRecoveryReservations([pendingPlan], worktree, [])[0];
+          const retainedError = new Error(
+            `Destination for unprocessed repo "${pendingPlan.repo.name}" contains data created after the split started and was retained.`,
+          );
+          const markingErrors = recoveryReservation
+            ? await markSplitRecoveryReservations(
+                [recoveryReservation],
+                hooks,
+                retainedError,
+              )
+            : [new Error('Archive recovery reservation was not found.')];
+          warnings.push(
+            `Destination for unprocessed repo "${pendingPlan.repo.name}" was retained because it contains data created after the split started.`,
+          );
+          if (markingErrors.length > 0) {
+            warnings.push(
+              `The retained archive destination for repo "${pendingPlan.repo.name}" could not be marked for recovery: ${markingErrors
+                .map((markingError) =>
+                  markingError instanceof Error
+                    ? markingError.message
+                    : String(markingError),
+                )
+                .join('; ')}`,
+            );
+          }
+        } else {
+          await removeSplitDestinationRecord({
+            source: 'temporary_split',
+            workspaceId: pendingTarget.destinationWorkspaceId,
+            worktreeId: pendingTarget.destinationWorktreeId,
+            createdAt: worktree.createdAt,
+          });
+        }
       } catch (restorationError) {
+        stage2RestorationFailed = true;
+        await retainItemsRecovery();
         const recoveryReservation =
           recoveryReservations.find(
             (reservation) =>
@@ -2041,6 +2245,7 @@ async function runSplitBackgroundPhase(args: {
         );
       } catch (error) {
         await restorePendingArchiveTargets(planIndex + 1);
+        await finalizeItemsRelocation();
         complete({
           workspaceId: request.workspaceId,
           worktreeId: request.worktreeId,
@@ -2090,6 +2295,12 @@ async function runSplitBackgroundPhase(args: {
         }
       }
       if (archived.recoveryError) {
+        stage2RestorationFailed = true;
+        await retainItemsRecovery();
+      }
+      const reservationMarkError =
+        archived.recoveryError ?? archived.preservedDestinationError;
+      if (reservationMarkError) {
         const recoveryReservation =
           recoveryReservations.find(
             (reservation) =>
@@ -2100,7 +2311,7 @@ async function runSplitBackgroundPhase(args: {
           ? await markSplitRecoveryReservations(
               [recoveryReservation],
               hooks,
-              archived.recoveryError,
+              reservationMarkError,
             )
           : [new Error('Archive recovery reservation was not found.')];
         if (markingErrors.length > 0) {
@@ -2117,6 +2328,7 @@ async function runSplitBackgroundPhase(args: {
       }
       if (archived.fatalError) {
         await restorePendingArchiveTargets(planIndex + 1);
+        await finalizeItemsRelocation();
         complete({
           workspaceId: request.workspaceId,
           worktreeId: request.worktreeId,
@@ -2131,6 +2343,10 @@ async function runSplitBackgroundPhase(args: {
     }
     results.push(plannedResultEntry(plan));
   }
+
+  // Stage 2 archive processing and target restorations have settled; now it
+  // is safe to discard split recovery copies and source attachment backups.
+  await finalizeItemsRelocation();
 
   // Stage 3: tear down the source worktree. Repo-owned items already moved
   // to their destinations, so the source stores now hold only root-tied
@@ -2218,6 +2434,8 @@ async function archiveRemovedRepo(params: {
   fatalError?: string;
   /** Present when destination state survived an incomplete source rollback. */
   recoveryError?: Error;
+  /** Present when target rollback succeeded but preserved diverged destination data (CAN-9908 J5). */
+  preservedDestinationError?: Error;
 }> {
   const { worktree, plan, target, itemsRelocation, executionsRelocation } =
     params;
@@ -2236,12 +2454,22 @@ async function archiveRemovedRepo(params: {
   const destinationName = plan.destinationWorktreeName ?? destinationWorktreeId;
 
   let movedIn = false;
-  const rollbackTargetItems = async (): Promise<void> => {
+  const rollbackTargetItems = async (): Promise<{
+    readonly preserved: boolean;
+  }> => {
     const targetDestination = splitRelocationDestination(target);
-    await settleAll([
+    const [itemsOutcome, executionsOutcome] = await settleAll([
       itemsRelocation.revertDestination(targetDestination),
       executionsRelocation.revertDestination(targetDestination),
     ]);
+    const preserved =
+      itemsOutcome?.preserved === true ||
+      executionsOutcome?.preserved === true ||
+      (await hasSplitWorktreeStoredItems(
+        destination.id,
+        destinationWorktreeId,
+      ).catch(() => true));
+    return { preserved };
   };
   try {
     const destinationPath = getWorkspaceWorktreeDir(
@@ -2331,13 +2559,14 @@ async function archiveRemovedRepo(params: {
           persistenceError instanceof Error
             ? persistenceError.message
             : String(persistenceError);
+        let rollbackOutcome: { readonly preserved: boolean };
         try {
           await moveWorktreeWithRetry(
             plan.repo.repoPath,
             destinationPath,
             plan.sourcePath,
           );
-          await rollbackTargetItems();
+          rollbackOutcome = await rollbackTargetItems();
         } catch (rollbackError) {
           const rollbackMessage =
             rollbackError instanceof Error
@@ -2350,6 +2579,15 @@ async function archiveRemovedRepo(params: {
             recoveryError: new Error(fatalError),
           };
         }
+        if (rollbackOutcome.preserved) {
+          const retainedMessage = `Destination for repo "${plan.repo.name}" was retained because it contains data created after the split started.`;
+          warnings.push(retainedMessage);
+          return {
+            warnings,
+            fatalError: `Repo "${plan.repo.name}" could not be archived because its destination row was not durable: ${persistenceMessage}. Its checkout and migrated items were restored to the source worktree, and the destination was retained because it contains data created after the split started.`,
+            preservedDestinationError: new Error(retainedMessage),
+          };
+        }
         return {
           warnings,
           fatalError: `Repo "${plan.repo.name}" could not be archived because its destination row was not durable: ${persistenceMessage}. Its checkout and migrated items were restored to the source worktree.`,
@@ -2360,8 +2598,9 @@ async function archiveRemovedRepo(params: {
       // The archive removed the checkout before throwing. Do not reinterpret
       // the explicit Archive request as a successful deletion, and do not
       // tear down the source's remaining data.
+      let rollbackOutcome: { readonly preserved: boolean };
       try {
-        await rollbackTargetItems();
+        rollbackOutcome = await rollbackTargetItems();
       } catch (rollbackError) {
         const rollbackMessage =
           rollbackError instanceof Error
@@ -2374,6 +2613,15 @@ async function archiveRemovedRepo(params: {
           recoveryError: new Error(fatalError),
         };
       }
+      if (rollbackOutcome.preserved) {
+        const retainedMessage = `Destination for repo "${plan.repo.name}" was retained because it contains data created after the split started.`;
+        warnings.push(retainedMessage);
+        return {
+          warnings,
+          fatalError: `Archive of repo "${plan.repo.name}" did not complete after removing its checkout: ${message}. Migrated items were restored, the destination was retained because it contains data created after the split started, and source teardown was stopped.`,
+          preservedDestinationError: new Error(retainedMessage),
+        };
+      }
       return {
         warnings,
         fatalError: `Archive of repo "${plan.repo.name}" did not complete after removing its checkout: ${message}. Migrated items were restored and source teardown was stopped.`,
@@ -2382,7 +2630,16 @@ async function archiveRemovedRepo(params: {
     // The checkout never left the source. Restore every item type for this
     // target and stop before the source teardown can turn Archive into Delete.
     try {
-      await rollbackTargetItems();
+      const rollbackOutcome = await rollbackTargetItems();
+      if (rollbackOutcome.preserved) {
+        const retainedMessage = `Destination for repo "${plan.repo.name}" was retained because it contains data created after the split started.`;
+        warnings.push(retainedMessage);
+        return {
+          warnings,
+          fatalError: `Failed to archive repo "${plan.repo.name}" in project "${destination.name}": ${message}. Its checkout and migrated items remain with the source worktree, and the destination was retained because it contains data created after the split started.`,
+          preservedDestinationError: new Error(retainedMessage),
+        };
+      }
       await removeSplitDestinationRecord({
         source: 'temporary_split',
         workspaceId: destination.id,

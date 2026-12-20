@@ -2001,8 +2001,9 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
     await page.getByTestId('remote-control-add-workspace').click();
     const dialog = page.getByTestId('chat-add-workspace-dialog');
     await expect(dialog).toBeVisible();
-    await dialog.getByTestId('chat-add-workspace-destination-device').click();
-    await dialog.getByTestId('chat-add-workspace-value').fill(remoteUrl);
+    // Only the paired device is available, so the URL field opens directly.
+    await expect(dialog.getByLabel('Git repository URL')).toBeFocused();
+    await dialog.getByLabel('Git repository URL').fill(remoteUrl);
     await dialog.getByTestId('chat-add-workspace-submit').click();
     await expect(dialog).toBeHidden({ timeout: 90_000 });
     const notice = page
@@ -2067,8 +2068,9 @@ test('New Task base branches: the browser lists the computer’s branches, start
     await page.getByTestId('remote-control-add-workspace').click();
     const dialog = page.getByTestId('chat-add-workspace-dialog');
     await expect(dialog).toBeVisible();
-    await dialog.getByTestId('chat-add-workspace-destination-device').click();
-    await dialog.getByTestId('chat-add-workspace-value').fill(seeded.url);
+    // Only the paired device is available, so the URL field opens directly.
+    await expect(dialog.getByLabel('Git repository URL')).toBeFocused();
+    await dialog.getByLabel('Git repository URL').fill(seeded.url);
     await dialog.getByTestId('chat-add-workspace-submit').click();
     await expect(dialog).toBeHidden({ timeout: 90_000 });
     const desktopWorkspace = () =>

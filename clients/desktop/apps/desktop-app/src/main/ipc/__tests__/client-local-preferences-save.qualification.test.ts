@@ -39,6 +39,10 @@ import type * as CursorRuntimeStatusModule from '../../cursor/runtime-status';
 import type * as CursorRuntimeAvailabilityModule from '../../cursor/runtime-availability';
 import type * as ProviderSetupStatusModule from '../../remote-projection/provider-setup-status';
 import type { CursorConnectionStatus } from '@canopy/desktop-shared/types';
+import type { RuntimeModule } from '@canopy/core-runtime';
+import type { CanopyControlConnectionIdentity } from '@canopy/core-runtime/node/daemon/control-plane';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { ModelGatewayDeviceUseClient } from '../../canopy-runtime/electron-daemon-model-gateway-device-use-access';
 
 // The in-process preferences store under legacy rows, as a build before the
 // flip has them; the compiled rows make the daemon the writer (CAN-8422).
@@ -816,7 +820,9 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
       jest.doMock('../../cursor/runtime-installer', () => ({
         CursorRuntimeInstaller: class {
           install = installRuntime;
-          verify = jest.fn();
+          verify = jest.fn(() =>
+            Promise.resolve({ command: '/fake/cursor', prefix: [] }),
+          );
         },
       }));
       jest.doMock(
@@ -1030,9 +1036,23 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
   it("a direct production status reader (models, usage, pipeline preflight) goes through the shared commit: its newer failure ends Remote Control's ready", async () => {
     const publishes = jest.fn();
     let answer: () => Promise<{
+      supported: boolean;
+      installed: boolean;
       enabled: boolean;
       setupActive: boolean;
-    }> = () => Promise.resolve({ enabled: true, setupActive: false });
+      version: string;
+      phase: 'idle' | 'connected';
+      archiveBytes?: number;
+    }> = () =>
+      Promise.resolve({
+        supported: true,
+        installed: true,
+        enabled: true,
+        setupActive: false,
+        version: '2026.12.01',
+        phase: 'connected',
+        archiveBytes: 1,
+      });
     class Unavailable extends Error {}
     const mockedPaths = [
       '../../cursor/daemon-cursor-route',
@@ -1126,12 +1146,44 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
         expect(publishes.mock.calls.length).toBeGreaterThan(before);
 
         // And a direct reader's newer "off" answer is committed the same way.
-        answer = (): Promise<{ enabled: boolean; setupActive: boolean }> =>
-          Promise.resolve({ enabled: true, setupActive: false });
+        answer = (): Promise<{
+          supported: boolean;
+          installed: boolean;
+          enabled: boolean;
+          setupActive: boolean;
+          version: string;
+          phase: 'idle' | 'connected';
+          archiveBytes?: number;
+        }> =>
+          Promise.resolve({
+            supported: true,
+            installed: true,
+            enabled: true,
+            setupActive: false,
+            version: '2026.12.01',
+            phase: 'connected',
+            archiveBytes: 1,
+          });
         await setup.refreshCursorSetupFacts();
         expect(readiness()).toBe('ready');
-        answer = (): Promise<{ enabled: boolean; setupActive: boolean }> =>
-          Promise.resolve({ enabled: false, setupActive: false });
+        answer = (): Promise<{
+          supported: boolean;
+          installed: boolean;
+          enabled: boolean;
+          setupActive: boolean;
+          version: string;
+          phase: 'idle' | 'connected';
+          archiveBytes?: number;
+        }> =>
+          Promise.resolve({
+            supported: true,
+            installed: true,
+            enabled: false,
+            setupActive: false,
+            version: '2026.12.01',
+            phase: 'idle',
+            archiveBytes: 1,
+          });
         await expect(
           runtimeStatusModule.cursorConnectionStatus(),
         ).resolves.toMatchObject({ enabled: false });
@@ -1588,8 +1640,16 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
   });
 
   it('a pending pre-upgrade Disconnect in the outbox keeps every status read, the pipeline preflight included, disconnected', async () => {
-    cursorRoute.answer.set('core.cursor.connection.status.get', () =>
-      Promise.resolve({ enabled: true, setupActive: false }),
+    cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
+      Promise.resolve({
+        supported: true,
+        installed: true,
+        enabled: true,
+        setupActive: false,
+        version: '2026.12.01',
+        phase: 'connected',
+        archiveBytes: 1024,
+      }),
     );
     queuedTurnOff = true;
     await expect(runtimeStatus.cursorConnectionStatus()).resolves.toMatchObject(
@@ -1737,20 +1797,28 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     ]);
   });
 
-  it("reads cursorEnabled from core-daemon's status.get, and main's read-only preferences only when nothing could be sent", async () => {
+  it("reads runtime status from core-daemon's runtimeStatus.get, and main's read-only view only when nothing could be sent", async () => {
     storedPreferences.cursorEnabled = false;
-    cursorRoute.answer.set('core.cursor.connection.status.get', () =>
-      Promise.resolve({ enabled: true, setupActive: false }),
+    cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
+      Promise.resolve({
+        supported: true,
+        installed: true,
+        enabled: true,
+        setupActive: false,
+        version: '2026.12.01',
+        phase: 'connected',
+        archiveBytes: 1024,
+      }),
     );
     await expect(runtimeStatus.cursorConnectionStatus()).resolves.toMatchObject(
       { enabled: true, installed: true, phase: 'connected' },
     );
     expect(cursorRoute.sent).toEqual([
-      { operation: 'core.cursor.connection.status.get', params: {} },
+      { operation: 'core.cursor.connection.runtimeStatus.get', params: {} },
     ]);
 
     // The daemon could not take the call (nothing sent): main's read-only view.
-    cursorRoute.answer.set('core.cursor.connection.status.get', () =>
+    cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
       Promise.reject(new FakeCursorDaemonUnavailableError('unavailable')),
     );
     storedPreferences.cursorEnabled = true;
@@ -1763,7 +1831,7 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     );
 
     // Any other daemon failure is not papered over with a local read.
-    cursorRoute.answer.set('core.cursor.connection.status.get', () =>
+    cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
       Promise.reject(new Error('refused')),
     );
     storedPreferences.cursorEnabled = true;
@@ -1772,7 +1840,147 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     );
   });
 
-  it('cursor-connection:status, :connect, :cancel and :disconnect reach core.cursor.connection.* through the IPC handlers', async () => {
+  it('routes readCursorAccount to core.cursor.connection.account.get with no local CLI fallback', async () => {
+    cursor.invalidateCursorAccountCache();
+    cursorRoute.answer.set('core.cursor.connection.account.get', () =>
+      Promise.resolve({ account: { email: 'daemon@example.com' } }),
+    );
+    await expect(
+      cursor.readCursorAccount(new AbortController().signal),
+    ).resolves.toEqual({ email: 'daemon@example.com' });
+    expect(cursorRoute.sent).toEqual([
+      { operation: 'core.cursor.connection.account.get', params: {} },
+    ]);
+    expect(runCli).not.toHaveBeenCalled();
+    expect(cursor.peekCursorAccount()).toEqual({ email: 'daemon@example.com' });
+
+    // An unavailable daemon fails closed instead of running main's CLI.
+    cursor.invalidateCursorAccountCache();
+    cursorRoute.sent.length = 0;
+    cursorRoute.answer.set('core.cursor.connection.account.get', () =>
+      Promise.reject(new FakeCursorDaemonUnavailableError('unavailable')),
+    );
+    await expect(
+      cursor.readCursorAccount(new AbortController().signal),
+    ).rejects.toThrow('unavailable');
+    expect(runCli).not.toHaveBeenCalled();
+  });
+
+  it('changeCursorAccount stands down daemon probes via accountChange.reserve before logout and releases in finally', async () => {
+    cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
+      Promise.resolve({
+        supported: true,
+        installed: true,
+        enabled: true,
+        setupActive: false,
+        version: '2026.12.01',
+        phase: 'connected',
+        archiveBytes: 1024,
+      }),
+    );
+
+    // When daemon refuses accountChange.reserve, onBeforeChange and logout never run.
+    const onBeforeChange = jest.fn((): Promise<void> => Promise.resolve());
+    cursorRoute.answer.set('core.cursor.connection.accountChange.reserve', () =>
+      Promise.reject(new FakeCursorDaemonRefusal('busy')),
+    );
+    await expect(
+      cursor.changeCursorAccount(
+        new AbortController().signal,
+        () => undefined,
+        'change',
+        onBeforeChange,
+      ),
+    ).rejects.toThrow('busy');
+    expect(onBeforeChange).not.toHaveBeenCalled();
+    expect(runCli).not.toHaveBeenCalled();
+    expect(cursorRoute.sent.map((entry) => entry.operation)).toEqual([
+      'core.cursor.connection.runtimeStatus.get',
+      'core.cursor.connection.accountChange.reserve',
+    ]);
+
+    // When reserve succeeds and logout fails, reserve ran before logout and release runs in finally.
+    cursorRoute.sent.length = 0;
+    cursorRoute.answer.delete('core.cursor.connection.accountChange.reserve');
+    const order: string[] = [];
+    cursorRoute.answer.set(
+      'core.cursor.connection.accountChange.reserve',
+      (params) => {
+        order.push('reserve');
+        return Promise.resolve({
+          changeId: (params as { changeId: string }).changeId,
+          setupActive: true,
+        });
+      },
+    );
+    cursorRoute.answer.set(
+      'core.cursor.connection.accountChange.release',
+      () => {
+        order.push('release');
+        return Promise.resolve({});
+      },
+    );
+    runCli.mockImplementation((_launch: unknown, args: string[]) => {
+      order.push(`cli:${args[0] ?? ''}`);
+      if (args[0] === 'status') {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            isAuthenticated: true,
+            userInfo: { email: 'before@example.com' },
+          }),
+          stderr: '',
+        });
+      }
+      if (args[0] === 'logout') {
+        return Promise.resolve({ code: 1, stdout: '', stderr: 'logout fail' });
+      }
+      return Promise.resolve({ code: 0, stdout: '', stderr: '' });
+    });
+    await expect(
+      cursor.changeCursorAccount(
+        new AbortController().signal,
+        () => undefined,
+        'change',
+        onBeforeChange,
+      ),
+    ).rejects.toThrow(/Could not sign out of Cursor/);
+    expect(order).toEqual(['reserve', 'cli:status', 'cli:logout', 'release']);
+    const reserveCall = cursorRoute.sent.find(
+      (entry) =>
+        entry.operation === 'core.cursor.connection.accountChange.reserve',
+    );
+    const releaseCall = cursorRoute.sent.find(
+      (entry) =>
+        entry.operation === 'core.cursor.connection.accountChange.release',
+    );
+    expect(reserveCall?.params).toEqual(releaseCall?.params);
+
+    // An unconfirmed reserve reply still releases the same changeId in finally.
+    cursorRoute.sent.length = 0;
+    cursorRoute.answer.set('core.cursor.connection.accountChange.reserve', () =>
+      Promise.reject(new Error('reserve reply lost')),
+    );
+    await expect(
+      cursor.changeCursorAccount(
+        new AbortController().signal,
+        () => undefined,
+        'change',
+        onBeforeChange,
+      ),
+    ).rejects.toThrow('reserve reply lost');
+    const unconfirmedReserve = cursorRoute.sent.find(
+      (entry) =>
+        entry.operation === 'core.cursor.connection.accountChange.reserve',
+    );
+    const unconfirmedRelease = cursorRoute.sent.find(
+      (entry) =>
+        entry.operation === 'core.cursor.connection.accountChange.release',
+    );
+    expect(unconfirmedReserve?.params).toEqual(unconfirmedRelease?.params);
+  });
+
+  it('cursor-connection:status, :account, :connect, :cancel and :disconnect reach core.cursor.connection.* through the IPC handlers', async () => {
     const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
     const handlers = new Map<
       string,
@@ -1788,6 +1996,7 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
       '../../remote-control/host/bridge-window',
       '../../lib/web-contents-send',
       '../../cursor/connection',
+      '../../cursor/runtime-status',
       '../../cursor/runtime-availability',
       '../../cursor/sign-in-link',
       '../../remote-projection/provider-setup-status',
@@ -1847,6 +2056,7 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
           sendToWebContents: (): void => undefined,
         }));
         jest.doMock('../../cursor/connection', () => cursor);
+        jest.doMock('../../cursor/runtime-status', () => runtimeStatus);
         jest.doMock('../../cursor/runtime-availability', () => ({
           probeCursorRuntimeStatus: (): Promise<CursorConnectionStatus> =>
             runtimeStatus.cursorConnectionStatus(),
@@ -1888,15 +2098,35 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
         const operations = (): string[] =>
           cursorRoute.sent.map((entry) => entry.operation);
 
-        cursorRoute.answer.set('core.cursor.connection.status.get', () =>
-          Promise.resolve({ enabled: true, setupActive: false }),
+        cursorRoute.answer.set('core.cursor.connection.runtimeStatus.get', () =>
+          Promise.resolve({
+            supported: true,
+            installed: true,
+            enabled: true,
+            setupActive: false,
+            version: '2026.12.01',
+            phase: 'connected',
+            archiveBytes: 1024,
+          }),
         );
         await expect(
           invoke(IPC_CHANNELS.cursorConnectionStatus),
         ).resolves.toMatchObject({ enabled: true });
-        expect(operations()).toEqual(['core.cursor.connection.status.get']);
+        expect(operations()).toEqual([
+          'core.cursor.connection.runtimeStatus.get',
+        ]);
         // A status read publishes Cursor's readiness if it moved.
         expect(statusPublishes).toHaveBeenCalledTimes(1);
+
+        cursor.invalidateCursorAccountCache();
+        cursorRoute.sent.length = 0;
+        cursorRoute.answer.set('core.cursor.connection.account.get', () =>
+          Promise.resolve({ account: { email: 'ipc@example.com' } }),
+        );
+        await expect(
+          invoke(IPC_CHANNELS.cursorConnectionAccount),
+        ).resolves.toEqual({ email: 'ipc@example.com' });
+        expect(operations()).toEqual(['core.cursor.connection.account.get']);
 
         cursorRoute.sent.length = 0;
         expect(
@@ -5667,3 +5897,976 @@ describe("the daemon's preferences save on Windows (CAN-9905)", () => {
 import { registerUsageDataPolicyRouteSuite } from './usage-data-policy-route-suite';
 
 registerUsageDataPolicyRouteSuite();
+
+describe('CAN-9913: model-gateway-device-use daemon module and Electron route', () => {
+  const ORG_A = '11111111-1111-4111-8111-111111111111';
+  const ORG_B = '22222222-2222-4222-8222-222222222222';
+  const ORG_C = '33333333-3333-4333-8333-333333333333';
+
+  async function makeModuleClient(
+    dataRoot: string,
+    opts: {
+      latch?: { admit: (writer: 'host' | 'client') => void };
+      isStopped?: () => boolean;
+      advertised?: ReadonlySet<string>;
+    } = {},
+  ): Promise<{
+    mod: RuntimeModule;
+    client: ModelGatewayDeviceUseClient;
+  }> {
+    const { createDaemonModelGatewayDeviceUseModule } =
+      await import('../../../../../core-daemon/src/model-gateway-device-use');
+    const mod = createDaemonModelGatewayDeviceUseModule({
+      dataRoot,
+      ...(opts.latch ? { latch: opts.latch } : {}),
+      ...(opts.isStopped ? { isStopped: opts.isStopped } : {}),
+    });
+    const getHandler =
+      mod.handlers.queries['core.config.modelGatewayDeviceUse.get'];
+    const setHandler =
+      mod.handlers.instructions['core.config.modelGatewayDeviceUse.set'];
+    if (!getHandler || !setHandler) {
+      throw new Error('Expected model-gateway-device-use daemon handlers');
+    }
+    const advertised =
+      opts.advertised ??
+      new Set([
+        'core.config.modelGatewayDeviceUse.get',
+        'core.config.modelGatewayDeviceUse.set',
+      ]);
+    const ctx = {
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:model-gateway-device-use',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop' as const,
+        grants: [
+          'core.config.modelGatewayDeviceUse.read' as const,
+          'core.config.modelGatewayDeviceUse.write' as const,
+        ],
+      },
+      signal: new AbortController().signal,
+      metadata: {},
+      requestId: 'test-req',
+      operation: 'core.config.modelGatewayDeviceUse',
+    };
+    const query = ((name: string, params: Record<string, never>): unknown => {
+      if (name !== 'core.config.modelGatewayDeviceUse.get') {
+        return Promise.reject(new Error(`Unexpected query ${name}`));
+      }
+      return Promise.resolve().then(() => getHandler(params, ctx));
+    }) as ModelGatewayDeviceUseClient['query'];
+    const instruction = ((
+      name: string,
+      params: { organizationId: string; used: boolean },
+    ): unknown => {
+      if (name !== 'core.config.modelGatewayDeviceUse.set') {
+        return Promise.reject(new Error(`Unexpected instruction ${name}`));
+      }
+      return Promise.resolve().then(() => setHandler(params, ctx));
+    }) as ModelGatewayDeviceUseClient['instruction'];
+    const client: ModelGatewayDeviceUseClient = {
+      manifest: {
+        has: (_kind, name) => advertised.has(name),
+      },
+      query,
+      instruction,
+    };
+    return { mod, client };
+  }
+
+  it('persists sorted lowercase UUIDs atomically, handles missing/malformed files, and serializes concurrent writes', async () => {
+    const fsPromises =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-'));
+    try {
+      const { client } = await makeModuleClient(tempDir);
+      const filePath = path.join(tempDir, 'model-gateway-device-use.json');
+
+      await expect(
+        client.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).resolves.toEqual({ offOrganizationIds: [] });
+
+      // No-op enable does not create the file.
+      await expect(
+        client.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: true,
+        }),
+      ).resolves.toEqual({ changed: false, offOrganizationIds: [] });
+      await expect(fsPromises.stat(filePath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+
+      // Concurrent opt-outs serialize without losing either update.
+      const [first, second] = await Promise.all([
+        client.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_B.toUpperCase(),
+          used: false,
+        }),
+        client.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: false,
+        }),
+      ]);
+      expect(first.changed).toBe(true);
+      expect(second.changed).toBe(true);
+      await expect(
+        client.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).resolves.toEqual({ offOrganizationIds: [ORG_A, ORG_B] });
+
+      const persisted: unknown = JSON.parse(await readFile(filePath, 'utf8'));
+      expect(persisted).toEqual({
+        version: 1,
+        offOrganizationIds: [ORG_A, ORG_B],
+      });
+      if (process.platform !== 'win32') {
+        const info = await fsPromises.stat(filePath);
+        expect(info.mode & 0o777).toBe(0o600);
+      }
+
+      // Fresh module reads back persisted state; malformed JSON defaults to empty.
+      const { client: reloaded } = await makeModuleClient(tempDir);
+      await expect(
+        reloaded.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).resolves.toEqual({ offOrganizationIds: [ORG_A, ORG_B] });
+
+      await writeFile(filePath, '{not valid json', 'utf8');
+      const { client: afterCorrupt } = await makeModuleClient(tempDir);
+      await expect(
+        afterCorrupt.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).resolves.toEqual({ offOrganizationIds: [] });
+      await expect(
+        afterCorrupt.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_C,
+          used: false,
+        }),
+      ).resolves.toEqual({ changed: true, offOrganizationIds: [ORG_C] });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses symlinks, directories, oversized files, limit overflow, closed write latch, and stopping daemon', async () => {
+    const fsPromises =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const { createWriteLatch } =
+      await import('../../../../../core-daemon/src/write-latch');
+    const { MAX_MODEL_GATEWAY_DEVICE_OPT_OUTS } =
+      await import('@canopy/protocol/canopy-core');
+
+    // Directory at target path
+    const dirCase = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-dir-'));
+    try {
+      await mkdir(path.join(dirCase, 'model-gateway-device-use.json'));
+      const { client } = await makeModuleClient(dirCase);
+      await expect(
+        client.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+      await expect(
+        client.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: false,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+    } finally {
+      await rm(dirCase, { recursive: true, force: true });
+    }
+
+    // Symlink at target path (POSIX)
+    if (process.platform !== 'win32') {
+      const symCase = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-sym-'));
+      try {
+        const realTarget = path.join(symCase, 'outside.json');
+        await writeFile(
+          realTarget,
+          JSON.stringify({ version: 1, offOrganizationIds: [ORG_A] }),
+          'utf8',
+        );
+        await fsPromises.symlink(
+          realTarget,
+          path.join(symCase, 'model-gateway-device-use.json'),
+        );
+        const { client } = await makeModuleClient(symCase);
+        await expect(
+          client.query('core.config.modelGatewayDeviceUse.get', {}),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.config.modelGatewayDeviceUse.unavailable',
+          },
+        });
+        await expect(
+          client.instruction('core.config.modelGatewayDeviceUse.set', {
+            organizationId: ORG_B,
+            used: false,
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.config.modelGatewayDeviceUse.unavailable',
+          },
+        });
+      } finally {
+        await rm(symCase, { recursive: true, force: true });
+      }
+    }
+
+    // Oversized file + max opt-outs cap + closed latch + stopping daemon
+    const guardCase = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-guard-'));
+    try {
+      const filePath = path.join(guardCase, 'model-gateway-device-use.json');
+      await writeFile(filePath, 'x'.repeat(200 * 1024), 'utf8');
+      const { client: oversizeClient } = await makeModuleClient(guardCase);
+      await expect(
+        oversizeClient.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+
+      const fullIds = Array.from(
+        { length: MAX_MODEL_GATEWAY_DEVICE_OPT_OUTS },
+        (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`,
+      );
+      await writeFile(
+        filePath,
+        JSON.stringify({ version: 1, offOrganizationIds: fullIds }),
+        'utf8',
+      );
+      const { client: fullClient } = await makeModuleClient(guardCase);
+      await expect(
+        fullClient.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: false,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.config.modelGatewayDeviceUse.limitExceeded',
+        },
+      });
+
+      await rm(filePath, { force: true });
+      const latch = createWriteLatch({
+        message: 'Daemon write latch closed',
+        reason: 'latch_closed',
+      });
+      let stopping = false;
+      const { client: fencedClient, mod } = await makeModuleClient(guardCase, {
+        latch,
+        isStopped: (): boolean => stopping,
+      });
+      await expect(
+        fencedClient.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: false,
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      latch.open();
+      await expect(
+        fencedClient.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: false,
+        }),
+      ).resolves.toEqual({ changed: true, offOrganizationIds: [ORG_A] });
+
+      stopping = true;
+      await expect(
+        fencedClient.query('core.config.modelGatewayDeviceUse.get', {}),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          code: 'core.runtime.notAdmitted',
+        },
+      });
+      stopping = false;
+      const stopHook = mod.services?.[0]?.stop?.[3];
+      await stopHook?.(new AbortController().signal);
+      await expect(
+        fencedClient.instruction('core.config.modelGatewayDeviceUse.set', {
+          organizationId: ORG_A,
+          used: true,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          code: 'core.runtime.notAdmitted',
+        },
+      });
+    } finally {
+      await rm(guardCase, { recursive: true, force: true });
+    }
+  });
+
+  it('routes desktop access on darwin/linux/win32, fails closed on outage/unadvertised, retains confirmed opt-outs for background reads, and keeps main disk-free', async () => {
+    const access =
+      await import('../../canopy-runtime/electron-daemon-model-gateway-device-use-access');
+    const { CONFIG_ROUTE_REGISTRY } =
+      await import('../../../../../core-daemon/src/route-registry/config');
+    const { DESKTOP_QUERY_DEFINITIONS } =
+      await import('../../canopy-runtime/desktop-query-definitions');
+    const { DESKTOP_INSTRUCTION_DEFINITIONS } =
+      await import('../../canopy-runtime/desktop-instruction-definitions');
+
+    expect(access.DAEMON_MODEL_GATEWAY_DEVICE_USE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(CONFIG_ROUTE_REGISTRY.leaseBoundOperations).toEqual(
+      expect.arrayContaining([
+        'core.config.modelGatewayDeviceUse.get',
+        'core.config.modelGatewayDeviceUse.set',
+      ]),
+    );
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        DESKTOP_QUERY_DEFINITIONS,
+        'core.config.modelGatewayDeviceUse.get',
+      ),
+    ).toBe(false);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        DESKTOP_INSTRUCTION_DEFINITIONS,
+        'core.config.modelGatewayDeviceUse.set',
+      ),
+    ).toBe(false);
+
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-route-'));
+    try {
+      access.resetModelGatewayDeviceUseCacheForTests();
+      const { client } = await makeModuleClient(tempDir);
+      let latched = false;
+      let notifications = 0;
+      const route = {
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.resolve(client),
+        isLatched: (): boolean => latched,
+        notifyChanged: (): void => {
+          notifications += 1;
+        },
+      };
+
+      await expect(
+        access.readModelGatewayDeviceOptOutsStrict(route),
+      ).resolves.toEqual(new Set());
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, false, route),
+      ).resolves.toBe(true);
+      expect(notifications).toBe(1);
+      // Idempotent repeat does not re-broadcast.
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, false, route),
+      ).resolves.toBe(false);
+      expect(notifications).toBe(1);
+
+      // Latched daemon refuses strict read and write with zero fallback,
+      // while background reader retains last daemon-confirmed opt-outs.
+      latched = true;
+      await expect(
+        access.readModelGatewayDeviceOptOutsStrict(route),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, true, route),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set([ORG_A]));
+
+      // Unadvertised operation refuses strictly.
+      latched = false;
+      const { client: unadvertised } = await makeModuleClient(tempDir, {
+        advertised: new Set(),
+      });
+      await expect(
+        access.readModelGatewayDeviceOptOutsStrict({
+          client: (): Promise<ModelGatewayDeviceUseClient> =>
+            Promise.resolve(unadvertised),
+          isLatched: (): boolean => false,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+        },
+      });
+
+      // Reconciling an enforced personal gateway clears the opt-out via daemon.
+      await expect(
+        access.reconcileModelGatewayDeviceOptOuts(
+          {
+            personalModelGateway: {
+              organizationId: ORG_A,
+              kind: 'model-gateway',
+              enforced: true,
+              models: [],
+              baseUrl: 'https://gateway.example',
+              displayName: 'Personal',
+              promptCachePassthrough: false,
+            },
+            personalModelGatewayConfig: undefined,
+          },
+          route,
+        ),
+      ).resolves.toEqual(new Set());
+      expect(notifications).toBe(2);
+
+      // Invalid UUID is refused before reaching daemon.
+      await expect(
+        access.setModelGatewayUsedOnThisComputer('not-a-uuid', false, route),
+      ).rejects.toThrow('Invalid organization');
+
+      // Eviction boundary: main/lib shim and daemon access perform zero disk I/O.
+      const shimSource = await readFile(
+        path.resolve(__dirname, '../../lib/model-gateway-device-use.ts'),
+        'utf8',
+      );
+      expect(shimSource).not.toMatch(
+        /node:fs|writeFileAtomically|getModelGatewayDeviceUseFilePath/,
+      );
+      const accessSource = await readFile(
+        path.resolve(
+          __dirname,
+          '../../canopy-runtime/electron-daemon-model-gateway-device-use-access.ts',
+        ),
+        'utf8',
+      );
+      expect(accessSource).not.toMatch(/node:fs|writeFileAtomically/);
+    } finally {
+      access.resetModelGatewayDeviceUseCacheForTests();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when the device choice is unknown, answers warm reads from the confirmed set, keeps the newest answer, and never writes after the lease ends', async () => {
+    const access =
+      await import('../../canopy-runtime/electron-daemon-model-gateway-device-use-access');
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-closed-'));
+    const unavailable = {
+      payload: {
+        kind: 'unavailable',
+        code: 'core.config.modelGatewayDeviceUse.unavailable',
+      },
+    };
+    try {
+      access.resetModelGatewayDeviceUseCacheForTests();
+      // The user opted out on this computer before main ever reached the
+      // daemon in this run.
+      await writeFile(
+        path.join(tempDir, 'model-gateway-device-use.json'),
+        JSON.stringify({ version: 1, offOrganizationIds: [ORG_A] }),
+        'utf8',
+      );
+      const { client } = await makeModuleClient(tempDir);
+      let latched = true;
+      let queries = 0;
+      const counted: ModelGatewayDeviceUseClient = {
+        manifest: client.manifest,
+        query: ((): unknown => {
+          queries += 1;
+          return client.query('core.config.modelGatewayDeviceUse.get', {});
+        }) as ModelGatewayDeviceUseClient['query'],
+        instruction: client.instruction,
+      };
+      const route = {
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.resolve(counted),
+        isLatched: (): boolean => latched,
+        notifyChanged: (): void => undefined,
+      };
+
+      const hostedPersonal = {
+        personalModelGateway: {
+          organizationId: ORG_A,
+          kind: 'model-gateway' as const,
+          enforced: false,
+          models: [],
+          baseUrl: 'https://gateway.example',
+          displayName: 'Personal',
+          promptCachePassthrough: false,
+        },
+        personalModelGatewayConfig: undefined,
+      };
+
+      // Never confirmed + latched daemon: unknown is not "used". Strict and
+      // background reads refuse; routing readers count the optional hosted
+      // Personal gateway as off and keep every other policy.
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).rejects.toMatchObject(unavailable);
+      await expect(
+        access.isModelGatewayUsedOnThisComputer(ORG_A, route),
+      ).rejects.toMatchObject(unavailable);
+      let drifts = 0;
+      const stopDrift = access.onModelGatewayDeviceUseDrift(() => {
+        drifts += 1;
+      });
+      await expect(
+        access.readModelGatewayDeviceOptOutsForRouting(hostedPersonal, route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      await expect(
+        access.reconcileModelGatewayDeviceOptOuts(hostedPersonal, route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      await expect(
+        access.reconcileModelGatewayDeviceOptOuts(null, route),
+      ).resolves.toEqual(new Set());
+
+      // A host setup error carrying a native path reaches callers as fixed text.
+      const setupFailure = access.readModelGatewayDeviceOptOutsStrict({
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.reject(
+            new Error("EACCES: permission denied, mkdir '/Users/someone/x'"),
+          ),
+        isLatched: (): boolean => false,
+      });
+      const setupError: unknown = await setupFailure.catch(
+        (error: unknown) => error,
+      );
+      expect(setupError).toMatchObject(unavailable);
+      expect(setupError instanceof Error ? setupError.message : '').not.toMatch(
+        /Users|EACCES/,
+      );
+
+      // While a re-read is pending, background readers answer at once instead
+      // of queueing behind a daemon that is not answering.
+      latched = false;
+      await expect(
+        access.isModelGatewayUsedOnThisComputer(ORG_A, route),
+      ).rejects.toMatchObject(unavailable);
+      expect(queries).toBe(0);
+
+      // The re-read confirms the choice; the first answer after an unknown one
+      // reaches windows and policy. Background reads then keep the opt-out
+      // without a round trip, through a later outage too.
+      await expect(
+        access.readModelGatewayDeviceOptOutsStrict(route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      expect(drifts).toBe(1);
+      await expect(
+        access.isModelGatewayUsedOnThisComputer(ORG_A, route),
+      ).resolves.toBe(false);
+      expect(queries).toBe(1);
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      latched = true;
+      await expect(
+        access.isModelGatewayUsedOnThisComputer(ORG_A, route),
+      ).resolves.toBe(false);
+      expect(queries).toBe(1);
+
+      // Reads and saves reach the daemon one at a time, so the newest answer
+      // main keeps is the daemon's latest.
+      latched = false;
+      let releaseRead: () => void = () => undefined;
+      const slowRoute = {
+        ...route,
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.resolve({
+            ...counted,
+            query: ((): unknown =>
+              new Promise<{ offOrganizationIds: string[] }>((resolve) => {
+                releaseRead = (): void =>
+                  resolve({ offOrganizationIds: [ORG_A] });
+              })) as ModelGatewayDeviceUseClient['query'],
+          }),
+      };
+      const earlierRead = access.readModelGatewayDeviceOptOutsStrict(slowRoute);
+      await new Promise((resolve) => setImmediate(resolve));
+      const laterSave = access.setModelGatewayUsedOnThisComputer(
+        ORG_A,
+        true,
+        route,
+      );
+      releaseRead();
+      await expect(earlierRead).resolves.toEqual(new Set([ORG_A]));
+      await expect(laterSave).resolves.toBe(true);
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set());
+
+      // A save whose reply was lost may have committed: the choice is unknown
+      // until the daemon answers again, so routing counts the hosted Personal
+      // gateway as off meanwhile. A save refused before sending changes
+      // nothing main knows.
+      latched = true;
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, false, route),
+      ).rejects.toMatchObject(unavailable);
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set());
+      latched = false;
+      const driftsBefore = drifts;
+      const lostReply = {
+        ...route,
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.resolve({
+            ...counted,
+            instruction: (async (
+              name: 'core.config.modelGatewayDeviceUse.set',
+              params: { organizationId: string; used: boolean },
+            ): Promise<never> => {
+              await client.instruction(name, params);
+              throw new Error('socket closed');
+            }) as ModelGatewayDeviceUseClient['instruction'],
+          }),
+      };
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, false, lostReply),
+      ).rejects.toThrow('socket closed');
+      // Policy re-resolves at once with the hosted Personal gateway off.
+      expect(drifts).toBe(driftsBefore + 1);
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).rejects.toMatchObject(unavailable);
+      await expect(
+        access.readModelGatewayDeviceOptOutsForRouting(hostedPersonal, route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      // The user retries the toggle: the daemon already holds it, so the save
+      // answers unchanged, yet it is the first answer since the choice became
+      // unknown, so windows and policy hear of it.
+      await expect(
+        access.setModelGatewayUsedOnThisComputer(ORG_A, false, route),
+      ).resolves.toBe(true);
+      expect(drifts).toBe(driftsBefore + 1);
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set([ORG_A]));
+      stopDrift();
+
+      // A set whose lease ended before it left the queue, or while its file
+      // was written, never changes the stored choice.
+      const { createDaemonModelGatewayDeviceUseModule } =
+        await import('../../../../../core-daemon/src/model-gateway-device-use');
+      const mod = createDaemonModelGatewayDeviceUseModule({
+        dataRoot: tempDir,
+      });
+      const setHandler =
+        mod.handlers.instructions['core.config.modelGatewayDeviceUse.set'];
+      const getHandler =
+        mod.handlers.queries['core.config.modelGatewayDeviceUse.get'];
+      if (!setHandler || !getHandler) throw new Error('Expected handlers');
+      const baseContext = {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:model-gateway-device-use',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop' as const,
+          grants: [
+            'core.config.modelGatewayDeviceUse.read' as const,
+            'core.config.modelGatewayDeviceUse.write' as const,
+          ],
+        },
+        metadata: {},
+        requestId: 'lease-test',
+        operation: 'core.config.modelGatewayDeviceUse',
+      };
+      const contextWith = (
+        signal: AbortSignal,
+      ): typeof baseContext & { signal: AbortSignal } => ({
+        ...baseContext,
+        signal,
+      });
+      const live = new AbortController();
+      const ended = new AbortController();
+      const first = setHandler(
+        { organizationId: ORG_B, used: false },
+        contextWith(live.signal),
+      );
+      const queued = setHandler(
+        { organizationId: ORG_C, used: false },
+        contextWith(ended.signal),
+      );
+      ended.abort();
+      await expect(first).resolves.toMatchObject({ changed: true });
+      await expect(queued).rejects.toMatchObject({
+        payload: { code: 'core.runtime.notAdmitted' },
+      });
+      // The lease ends once the save left the queue and passed the write
+      // latch: the check before the rename refuses it.
+      const midWrite = new AbortController();
+      let admits = 0;
+      const fenced = createDaemonModelGatewayDeviceUseModule({
+        dataRoot: tempDir,
+        latch: {
+          admit: (): void => {
+            admits += 1;
+            if (admits === 2) midWrite.abort();
+          },
+        },
+      });
+      const fencedSet =
+        fenced.handlers.instructions['core.config.modelGatewayDeviceUse.set'];
+      if (!fencedSet) throw new Error('Expected handlers');
+      const writing = fencedSet(
+        { organizationId: ORG_C, used: false },
+        contextWith(midWrite.signal),
+      );
+      await expect(writing).rejects.toMatchObject({
+        payload: { code: 'core.runtime.notAdmitted' },
+      });
+      await expect(getHandler({}, contextWith(live.signal))).resolves.toEqual({
+        offOrganizationIds: [ORG_A, ORG_B],
+      });
+      const persisted: unknown = JSON.parse(
+        await readFile(
+          path.join(tempDir, 'model-gateway-device-use.json'),
+          'utf8',
+        ),
+      );
+      expect(persisted).toEqual({
+        version: 1,
+        offOrganizationIds: [ORG_A, ORG_B],
+      });
+      // A save that committed while main never saw its reply: the next
+      // daemon read finds it, tells windows and policy, and later saves agree.
+      let directDrifts = 0;
+      let broadcasts = 0;
+      const stopDirectDrift = access.onModelGatewayDeviceUseDrift(() => {
+        directDrifts += 1;
+      });
+      const { client: restarted } = await makeModuleClient(tempDir);
+      const driftRoute = {
+        client: (): Promise<ModelGatewayDeviceUseClient> =>
+          Promise.resolve(restarted),
+        isLatched: (): boolean => false,
+        notifyChanged: (): void => {
+          broadcasts += 1;
+        },
+      };
+      await expect(
+        access.readModelGatewayDeviceOptOutsStrict(driftRoute),
+      ).resolves.toEqual(new Set([ORG_A, ORG_B]));
+      expect({ directDrifts, broadcasts }).toEqual({
+        directDrifts: 1,
+        broadcasts: 1,
+      });
+      await expect(
+        access.readModelGatewayDeviceOptOuts(route),
+      ).resolves.toEqual(new Set([ORG_A, ORG_B]));
+      stopDirectDrift();
+      const leftovers = (
+        await jest
+          .requireActual<typeof FsPromises>('node:fs/promises')
+          .readdir(tempDir)
+      ).filter((name) => name.endsWith('.tmp'));
+      expect(leftovers).toEqual([]);
+    } finally {
+      access.resetModelGatewayDeviceUseCacheForTests();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('grants core.config.modelGatewayDeviceUse.{read,write} only to the proven desktop peer and wires model-gateway-device-use IPC handlers', async () => {
+    const { connectionCaller } =
+      await import('../../../../../core-daemon/src/daemon');
+    const { CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS } =
+      await import('@canopy/protocol/canopy-core');
+
+    const baseIdentity: CanopyControlConnectionIdentity = {
+      connectionId: 'conn-1',
+      lease: {
+        clientInstanceId: 'electron-main:model-gateway-device-use',
+        interfaceKind: 'desktop',
+        principalId: 'local-desktop-user',
+        leaseId: 'lease-1',
+        label: 'Electron main',
+        interactive: false,
+        foreground: false,
+        renewAfterMs: 30_000,
+        revision: 1,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      owner: false,
+      peer: true,
+      window: null,
+    };
+    const call = (
+      identity: CanopyControlConnectionIdentity,
+      preferenceGrants: readonly (
+        | `core.${string}.${string}`
+        | `worker.${string}.${string}`
+      )[],
+    ): CanopyCallerDescriptor =>
+      connectionCaller(
+        identity,
+        'local-desktop',
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        preferenceGrants,
+        [],
+        [],
+      );
+
+    // Proven launching desktop peer when preferences are daemon-hosted gets both grants.
+    const provenPeer = call(baseIdentity, ['core.config.read']);
+    expect(provenPeer.grants).toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.read,
+    );
+    expect(provenPeer.grants).toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.write,
+    );
+
+    // Ordinary same-user peer gets neither.
+    const ordinaryPeer = call({ ...baseIdentity, peer: false }, [
+      'core.config.read',
+    ]);
+    expect(ordinaryPeer.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.read,
+    );
+    expect(ordinaryPeer.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.write,
+    );
+
+    // Renderer window gets neither.
+    const windowCaller = call(
+      {
+        ...baseIdentity,
+        window: {
+          windowInstanceId: 'win-1',
+          issuerLeaseId: 'lease-1',
+        },
+      },
+      ['core.config.read'],
+    );
+    expect(windowCaller.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.read,
+    );
+    expect(windowCaller.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.write,
+    );
+
+    // Daemon without preferences hosted grants neither.
+    const noPrefs = call(baseIdentity, []);
+    expect(noPrefs.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.read,
+    );
+    expect(noPrefs.grants).not.toContain(
+      CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.write,
+    );
+
+    // End-to-end IPC registration check via registerModelGatewayDeviceUseHandlers().
+    const { ipcMain } = await import('electron');
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const access =
+      await import('../../canopy-runtime/electron-daemon-model-gateway-device-use-access');
+    const { registerModelGatewayDeviceUseHandlers } =
+      await import('../model-gateway-device-use');
+
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'canopy-mgdu-ipc-'));
+    const registered = new Map<string, (...args: unknown[]) => unknown>();
+    const handleSpy = jest
+      .spyOn(ipcMain, 'handle')
+      .mockImplementation((channel, listener) => {
+        registered.set(channel, (...args) =>
+          (listener as (...callArgs: unknown[]) => unknown)(...args),
+        );
+      });
+    const refreshPolicy = jest.fn((): Promise<void> => Promise.resolve());
+    const { client } = await makeModuleClient(tempDir);
+    let latched = false;
+
+    try {
+      access.resetModelGatewayDeviceUseCacheForTests();
+      registerModelGatewayDeviceUseHandlers({
+        route: {
+          client: (): Promise<ModelGatewayDeviceUseClient> =>
+            Promise.resolve(client),
+          isLatched: (): boolean => latched,
+          notifyChanged: (): void => undefined,
+        },
+        refreshPolicy,
+      });
+      const readHandler = registered.get(
+        IPC_CHANNELS.modelGatewayDeviceUseRead,
+      );
+      const setHandler = registered.get(IPC_CHANNELS.modelGatewayDeviceUseSet);
+      if (!readHandler || !setHandler) {
+        throw new Error('Expected model-gateway-device-use IPC handlers');
+      }
+
+      await expect(readHandler({})).resolves.toEqual([]);
+      await setHandler({}, { organizationId: ORG_A, used: false });
+      await expect(readHandler({})).resolves.toEqual([ORG_A]);
+      expect(refreshPolicy).toHaveBeenCalledTimes(1);
+
+      // Idempotent set does not trigger another policy refresh.
+      await setHandler({}, { organizationId: ORG_A, used: false });
+      expect(refreshPolicy).toHaveBeenCalledTimes(1);
+
+      // Latched daemon rejects both IPC channels with typed operationFailure and zero fallback.
+      latched = true;
+      const readRejection: unknown = await Promise.resolve()
+        .then(() => readHandler({}))
+        .catch((error: unknown) => error);
+      expect(readRejection).toBeInstanceOf(Error);
+      expect(
+        JSON.parse(
+          readRejection instanceof Error ? readRejection.message : '{}',
+        ),
+      ).toMatchObject({
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+      const setRejection: unknown = await Promise.resolve()
+        .then(() => setHandler({}, { organizationId: ORG_A, used: true }))
+        .catch((error: unknown) => error);
+      expect(setRejection).toBeInstanceOf(Error);
+      expect(
+        JSON.parse(setRejection instanceof Error ? setRejection.message : '{}'),
+      ).toMatchObject({
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.modelGatewayDeviceUse.unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+      latched = false;
+
+      // Malformed payload throws before contacting daemon.
+      await expect(
+        setHandler({}, { organizationId: 'bad', used: false }),
+      ).rejects.toThrow('Invalid AI gateway choice');
+    } finally {
+      handleSpy.mockRestore();
+      access.resetModelGatewayDeviceUseCacheForTests();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 15_000);
+});

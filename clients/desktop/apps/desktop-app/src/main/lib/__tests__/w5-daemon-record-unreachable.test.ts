@@ -171,8 +171,10 @@ import {
   prepareDaemonLegacyAccountSave,
   prepareDaemonPluginDefaultsSave,
   setBeforeProjectPluginDefaultsChangeHandler,
+  NORMALIZE_PROJECT_CHATS,
   PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
 } from '../workspace-persistence';
+import { prepareCoworkSettingsDaemonSave } from '../cowork-workspace-crud';
 import {
   prepareLegacyMcpAccountAdd,
   type WorkspacePluginsChange,
@@ -180,6 +182,7 @@ import {
 import {
   createDaemonWorktreeSettingsRoute,
   registerDaemonWorktreeSettingsRoute,
+  routeCoworkSettingsUpdate,
   routeWorkspacePluginDefaultsUpdate,
   type DaemonWorktreeSettingsClient,
 } from '../daemon-worktree-settings-route';
@@ -2376,6 +2379,211 @@ describe('recommended connector use here with legacy account refs (CAN-9911)', (
       linear,
     ]);
     expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+});
+
+describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
+  // A daemon advertising the operation's revision resolves legacy
+  // `account:` refs from its own list for the account main names; main then
+  // sends them raw and always normalizes the chats on them. An older daemon,
+  // or main reading the list in process, keeps main's canonicalization.
+  const legacyRef = { serverId: 'account:conn-1', configId: 'default' };
+  const linear = { serverId: 'linear', configId: 'cfg-1' };
+  const legacy = {
+    collectionIds: [],
+    skillRefs: [],
+    pluginRefs: [],
+    mcpServerRefs: [legacyRef],
+  };
+  const mapped = { ...legacy, mcpServerRefs: [linear] };
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const resolveLegacy = (selections: unknown): unknown => {
+    const value = selections as { mcpServerRefs?: unknown[] } | undefined;
+    return value === undefined
+      ? value
+      : {
+          ...value,
+          mcpServerRefs: (value.mcpServerRefs ?? []).map((ref) =>
+            (ref as { serverId: string }).serverId === legacyRef.serverId
+              ? linear
+              : ref,
+          ),
+        };
+  };
+  const session = (
+    instruction: jest.Mock,
+    revisions: [string, number][] = [],
+  ): DaemonWorktreeSettingsClient => ({
+    instruction,
+    signal: new AbortController().signal,
+    manifest: { has: (): boolean => true, schemaRevisions: new Map(revisions) },
+  });
+
+  afterEach(() => {
+    mockResolveAccountMcpRefs = null;
+  });
+
+  it("always normalizes the chats on stored legacy refs a resolving daemon's add decides on, with the preimage of those bytes", async () => {
+    await installGuardedStore();
+    await writeWorkspaceConfig('a', {
+      version: 1,
+      type: 'multi-repo',
+      repos: [],
+      defaultPluginSelections: legacy,
+    });
+    const path = join(root, 'a', 'workspace.json');
+    const original = readFileSync(path, 'utf8');
+    const normalize = jest.fn((): Promise<void> => Promise.resolve());
+    setBeforeProjectPluginDefaultsChangeHandler(normalize);
+    const seen: boolean[] = [];
+    // Main's list maps the ref, so its own decision would skip: the stored
+    // bytes still hold it, and the daemon's list may decide otherwise.
+    mockResolveAccountMcpRefs = resolveLegacy;
+    await expect(
+      prepareDaemonPluginDefaultsSave('a', (config, stored) => {
+        seen.push(stored.holdsLegacyAccountMcpRefs);
+        expect(config.defaultPluginSelections?.mcpServerRefs).toEqual([linear]);
+        return stored.holdsLegacyAccountMcpRefs
+          ? NORMALIZE_PROJECT_CHATS
+          : null;
+      }),
+    ).resolves.toBe(createHash('sha256').update(original).digest('hex'));
+    expect(seen).toEqual([true]);
+    expect(normalize).toHaveBeenCalledTimes(1);
+    expect(readFileSync(path, 'utf8')).toBe(original);
+    // Without a stored legacy ref, the callback decides as before.
+    await writeWorkspaceConfig('a', {
+      version: 1,
+      type: 'multi-repo',
+      repos: [],
+      defaultPluginSelections: mapped,
+    });
+    normalize.mockClear();
+    await prepareDaemonPluginDefaultsSave('a', (_config, stored) => {
+      seen.push(stored.holdsLegacyAccountMcpRefs);
+      return null;
+    });
+    expect(seen).toEqual([true, false]);
+    expect(normalize).not.toHaveBeenCalled();
+  });
+
+  it('leaves incoming Cowork presets raw for a resolving daemon and always normalizes on a selected legacy preset; canonicalizes them for an older daemon', async () => {
+    await installGuardedStore();
+    const preset = { id: 'p1', name: 'One', pluginSelections: legacy };
+    await writeWorkspaceConfig('c', {
+      version: 1,
+      type: 'cowork',
+      repos: [],
+      cowork: { defaultPresetId: 'p1', presets: [preset] },
+      defaultPluginSelections: mapped,
+    });
+    const normalize = jest.fn((): Promise<void> => Promise.resolve());
+    setBeforeProjectPluginDefaultsChangeHandler(normalize);
+    mockResolveAccountMcpRefs = resolveLegacy;
+    const settings = { defaultPresetId: 'p1', presets: [preset] };
+    // Main's list maps the preset to the stored defaults: today's rule sees
+    // no change. A resolving daemon compares the stored raw preset with the
+    // one its list maps, so main normalizes whatever it predicts.
+    const resolving = await prepareCoworkSettingsDaemonSave(
+      'c',
+      settings,
+      {
+        stampsWorkEntryBaseline: true,
+        resolvesAccountMcpRefsFor: 'acct-1',
+      },
+      'acct-1',
+    );
+    expect(resolving.presets?.[0]?.pluginSelections).toMatchObject({
+      mcpServerRefs: [legacyRef],
+    });
+    expect(normalize).toHaveBeenCalledTimes(1);
+    normalize.mockClear();
+    const older = await prepareCoworkSettingsDaemonSave(
+      'c',
+      settings,
+      {
+        stampsWorkEntryBaseline: true,
+        resolvesAccountMcpRefsFor: null,
+      },
+      'acct-1',
+    );
+    expect(older.presets?.[0]?.pluginSelections).toMatchObject({
+      mcpServerRefs: [linear],
+    });
+    // Stored raw (legacy) against main's canonical next: the preset changed,
+    // and the mapped stored defaults equal it, so no normalization.
+    expect(normalize).not.toHaveBeenCalled();
+  });
+
+  it('names the account on a Cowork save for a resolving daemon, and a resend to an older one keeps the first settings and account', async () => {
+    const instruction = jest
+      .fn<Promise<unknown>, unknown[]>()
+      .mockRejectedValueOnce(new Error('reply lost'))
+      .mockResolvedValue({ workspaceId: 'c' });
+    let revision = 4;
+    const clear = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'darwin',
+        session: () =>
+          Promise.resolve(
+            session(instruction, [['core.workspace.cowork.update', revision]]),
+          ),
+        unreachableReason: () => null,
+        readWorktreeRevision: () => Promise.resolve(null),
+      }),
+    );
+    const prepareSettings = jest.fn(
+      (daemon: { readonly resolvesAccountMcpRefsFor: string | null }) =>
+        Promise.resolve({
+          description: daemon.resolvesAccountMcpRefsFor ?? '',
+        }),
+    );
+    const request = {
+      workspaceId: 'c',
+      settings: { description: 'x' },
+      prepareSettings,
+      accountMcpRefsAccount: (
+        client: DaemonWorktreeSettingsClient,
+      ): Promise<string | null> =>
+        Promise.resolve(
+          (client.manifest.schemaRevisions?.get(
+            'core.workspace.cowork.update',
+          ) ?? 1) >= 4
+            ? 'acct-1'
+            : null,
+        ),
+    };
+    const refused = (_reason: string, message: string): Error =>
+      new Error(message);
+    try {
+      await expect(
+        routeCoworkSettingsUpdate(request, caller, refused),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      revision = 3;
+      await expect(
+        routeCoworkSettingsUpdate(request, caller, refused),
+      ).resolves.toEqual({ workspaceId: 'c' });
+      expect(prepareSettings).toHaveBeenCalledTimes(1);
+      expect(prepareSettings).toHaveBeenCalledWith({
+        stampsWorkEntryBaseline: true,
+        resolvesAccountMcpRefsFor: 'acct-1',
+      });
+      expect(instruction.mock.calls[1]).toEqual(instruction.mock.calls[0]);
+      expect(instruction.mock.calls[0]?.[1]).toMatchObject({
+        settings: { description: 'acct-1' },
+      });
+      expect(instruction.mock.calls[0]?.[2]).toMatchObject({
+        metadata: { expectedCloudAccountId: 'acct-1' },
+      });
+    } finally {
+      clear();
+    }
   });
 });
 

@@ -30,13 +30,13 @@ import {
   type StandaloneProjectFile,
 } from '@canopy/desktop-shared/types';
 import { hasMigrationRun, markMigrationRun } from './migrations';
+import { relocateChatPluginDir } from './daemon-chat-plugin-route';
 import {
   loadCoworkMigrationMapCache,
   readCoworkMigrationMap,
   writeCoworkMigrationMap,
 } from './cowork-migration-map';
 import {
-  getChatPluginsRootDir,
   getChatProjectChatTabsFilePath,
   getChatProjectDir,
   getChatProjectHistoryDir,
@@ -865,29 +865,13 @@ async function moveChatPluginsDir(
   legacyId: string,
   workspaceId: string,
 ): Promise<void> {
-  const source = join(
-    getChatPluginsRootDir(),
-    STANDALONE_CHAT_PROJECT_ID,
-    legacyId,
+  // Core-daemon owns `<data>/chat-plugins` (CAN-9911). Best-effort: installed
+  // chat capability assets re-resolve on next use if this move is skipped.
+  await relocateChatPluginDir(
+    [STANDALONE_CHAT_PROJECT_ID, legacyId],
+    [workspaceId, COWORK_HOME_WORKTREE_ID],
+    'merge',
   );
-  const destination = join(
-    getChatPluginsRootDir(),
-    workspaceId,
-    COWORK_HOME_WORKTREE_ID,
-  );
-  try {
-    if (!(await pathExists(source))) {
-      return;
-    }
-    if (await pathExists(destination)) {
-      await mergeMissingEntries(source, destination);
-      return;
-    }
-    await movePath(source, destination);
-  } catch {
-    // Best-effort: installed chat capability assets re-resolve on next use if
-    // this move fails.
-  }
 }
 
 // ---------------------------------------------------------------------------

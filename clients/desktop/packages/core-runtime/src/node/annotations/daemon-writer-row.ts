@@ -1,5 +1,5 @@
-import { constants } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
+import { constants, type BigIntStats } from 'node:fs';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isReservedProjectId } from '@canopy/protocol/chat-targets';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
@@ -17,14 +17,10 @@ import {
  * importing it.
  */
 
-/**
- * Where the daemon writes annotations once the rows name it. Windows reads
- * annotations in process and Electron's engine refuses a version 2 file, so
- * Electron main keeps the store there.
- */
+/** Where the daemon writes annotations once the rows name it. */
 export const DAEMON_ANNOTATION_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
-> = { darwin: true, linux: true, win32: false };
+> = { darwin: true, linux: true, win32: true };
 
 /** Whether `ownership` makes the daemon file_annotations' writer on `os`. */
 export function isDaemonAnnotationsWriter(
@@ -60,37 +56,65 @@ export function isDaemonAnnotationScope(
  */
 type IndexedProject = 'served' | 'unlisted' | 'refused';
 
+function isMissingEntry(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
 /**
  * Places each project in `<dataRoot>/workspaces/index.json` as the daemon's
- * scope reader does. The index is opened without following a final link and
- * read from the open handle, so nothing swaps it between a check and the
- * read. A missing index lists none. A link, anything but a regular file or
- * an unreadable index is `undefined`: the owner flip stops, and Electron
- * main sends a write to the daemon.
+ * scope reader does. Both `workspaces` and `index.json` are checked with
+ * `lstat` before opening (covering Windows where `O_NOFOLLOW` is absent),
+ * opened without following a final link on POSIX, and verified by `dev`/`ino`
+ * on the open handle so nothing swaps them between the check and the read. A
+ * missing index lists none. A link, anything but a regular file or an
+ * unreadable index is `undefined`: the owner flip stops, and Electron main
+ * sends a write to the daemon.
  */
 export async function readIndexedProjects(
   dataRoot: string,
 ): Promise<((projectId: string) => IndexedProject) | undefined> {
+  const workspacesDir = join(dataRoot, 'workspaces');
+  const indexPath = join(workspacesDir, 'index.json');
+  let dirStats: BigIntStats;
+  let fileStats: BigIntStats;
+  try {
+    dirStats = await lstat(workspacesDir, { bigint: true });
+  } catch (error) {
+    return isMissingEntry(error) ? () => 'unlisted' : undefined;
+  }
+  if (!dirStats.isDirectory()) return undefined;
+  try {
+    fileStats = await lstat(indexPath, { bigint: true });
+  } catch (error) {
+    return isMissingEntry(error) ? () => 'unlisted' : undefined;
+  }
+  if (!fileStats.isFile()) return undefined;
   let handle: FileHandle;
   try {
     handle = await open(
-      join(dataRoot, 'workspaces', 'index.json'),
-      // Both are undefined on Windows, where the daemon writes no annotations.
+      indexPath,
       constants.O_RDONLY |
         (constants.O_NOFOLLOW ?? 0) |
         (constants.O_NONBLOCK ?? 0),
     );
   } catch (error) {
-    const missing =
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      error.code === 'ENOENT';
-    return missing ? () => 'unlisted' : undefined;
+    return isMissingEntry(error) ? () => 'unlisted' : undefined;
   }
   let raw: string;
   try {
-    if (!(await handle.stat()).isFile()) return undefined;
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile()) return undefined;
+    if (
+      fileStats.ino !== BigInt(0) &&
+      opened.ino !== BigInt(0) &&
+      (opened.dev !== fileStats.dev || opened.ino !== fileStats.ino)
+    )
+      return undefined;
     raw = await handle.readFile('utf8');
   } catch {
     return undefined;

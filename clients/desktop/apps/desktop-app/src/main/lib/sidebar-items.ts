@@ -1447,6 +1447,7 @@ export function toSidebarItemWorkspaceConfig(
 async function writeSidebarItemConfig(
   item: SidebarItem,
   ownership: WorkspaceConfigOwnershipWrite,
+  privateMemory: boolean,
 ): Promise<boolean> {
   const itemConfig = toSidebarItemWorkspaceConfig(item);
   try {
@@ -1454,6 +1455,7 @@ async function writeSidebarItemConfig(
       item.id,
       (config): void => {
         Object.assign(config, itemConfig);
+        if (privateMemory) config.privateMemory = true;
         // Binding a workspace sets its whole ownership, transfer included.
         if (ownership === 'replace') config.ownershipTransfer = undefined;
       },
@@ -1478,6 +1480,8 @@ export function writeAllSidebarItems(
 async function writeAdmittedSidebarItems(
   items: SidebarItem[],
   options?: SidebarItemsSaveOptions & {
+    /** Internal creation decision only. Ordinary sidebar saves preserve memory policy. */
+    privateMemoryForNewProject?: string;
     preserveEmptyTemporary?: boolean;
     deletedWorkspaceIds?: readonly string[];
     preserveUnmentionedWorkspaceIds?: boolean;
@@ -1535,7 +1539,11 @@ async function writeAdmittedSidebarItems(
         return;
       }
       const ownership = replaceOwnership.has(item.id) ? 'replace' : 'preserve';
-      const configWritten = await writeSidebarItemConfig(item, ownership);
+      const configWritten = await writeSidebarItemConfig(
+        item,
+        ownership,
+        options?.privateMemoryForNewProject === item.id,
+      );
       if (!configWritten) {
         // The config became unreadable after the check above.
         preserveWorkspaceIds.add(item.id);

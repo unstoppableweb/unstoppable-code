@@ -1,4 +1,7 @@
-import type { TerminalSession } from '@canopy/protocol/terminal';
+import type {
+  ManagedTerminalCommand,
+  TerminalSession,
+} from '@canopy/protocol/terminal';
 import type { TerminalEnvironment } from '../ports';
 import type { ResolvedTerminalShell } from '../shells';
 
@@ -20,7 +23,11 @@ export interface TerminalHostLaunch {
   cwd: string;
   /** The terminal's whole environment; the host adds nothing of its own. */
   environment: TerminalEnvironment;
+  /** Pass `environment` verbatim to the PTY without rewriting TERM/COLORTERM/LANG. */
+  exactEnvironment?: boolean;
   shell: ResolvedTerminalShell;
+  /** A managed command to run instead of a user shell (CAN-9909 B4). */
+  managedCommand?: ManagedTerminalCommand;
   initialCommand?: string;
   /**
    * The terminal's output belongs in its worktree record (CAN-7051): the
@@ -75,6 +82,8 @@ export interface TerminalHostTerminal {
   lifetimeId?: number;
   session: TerminalSession;
   pid: number | null;
+  /** Spawn-time verified POSIX process-group members (`[pid, startTime]`). */
+  processGroupMembers?: ReadonlyArray<readonly [number, string]>;
   cols: number;
   rows: number;
   /** Offset just past the last byte the terminal has written. */

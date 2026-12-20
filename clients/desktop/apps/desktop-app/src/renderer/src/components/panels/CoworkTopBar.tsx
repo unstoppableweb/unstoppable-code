@@ -147,7 +147,11 @@ export const CoworkTopBar = memo(function CoworkTopBar({
           presentation="project-settings-titlebar"
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
-            <ProjectIcon kind="cowork" color={workspaceColor} />
+            <ProjectIcon
+              workspaceId={workspaceId}
+              kind="cowork"
+              color={workspaceColor}
+            />
           </span>
           <span
             data-testid="cowork-top-workspace-name"

@@ -68,7 +68,6 @@ import { BotUpdateHost } from '@/components/bots/share/BotUpdateHost';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { WorktreeGitActionError } from '@/components/github/WorktreeGitActionError';
 import { AppAdvisorFloatingSurface } from '@/components/app-advisor/AppAdvisorFloatingSurface';
-import { useAppAdvisorDockedBrowserFallback } from '@/components/app-advisor/useAppAdvisorDockedBrowserFallback';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
 import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
@@ -458,9 +457,8 @@ export function AppAdvisorWorkspaceSurface({
       // The shown Bot only; another Bot's browser is handled above.
       if (target.projectId !== botProjectId) return;
       if (target.focus !== false && useAppAdvisorStore.getState().open) {
-        // Browser panels show in the separate window, which hosts their
-        // native views.
-        useAppAdvisorStore.getState().openSeparateWindow();
+        // Browser panels show on the docked page, which mounts the grid.
+        useAppAdvisorStore.getState().expandDialog();
         return;
       }
       // Floating mounts no grid, so load the entry's panel layout for the
@@ -470,10 +468,6 @@ export function AppAdvisorWorkspaceSurface({
       ).catch(() => undefined);
     });
   }, [floating, botProjectId]);
-
-  // Docked, the grid lands a browser panel, but its native view lives in the
-  // separate window: a browser the person asks to see moves App Advisor there.
-  useAppAdvisorDockedBrowserFallback(docked, botProjectId, activeWorkEntryId);
 
   // A file tab the person selects in the open chat while floating expands
   // App Advisor to the full layout, where its panel shows. A file an agent

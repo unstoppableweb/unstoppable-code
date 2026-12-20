@@ -37,7 +37,10 @@ import {
   toTrackedPlan,
 } from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
+import {
+  PLAN_ERROR_CODES,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { resolveTrackedPlansFilePath } from './resolve-worktree';
 import {
@@ -52,6 +55,7 @@ import { getExecutionObservabilityIngest } from '../observability/ingest';
 import {
   createPlanOnDaemon,
   deletePlanOnDaemon,
+  importPlanOnDaemon,
   refreshCommentsOnDaemon,
   saveCommentsOnDaemon,
   updatePlanOnDaemon,
@@ -645,6 +649,54 @@ export async function createTrackedPlan(
       if (!written) return writtenPlan(undefined);
       const plan = findPlan(after, written.id);
       announcePlanWrite(scope, previous(written.id), plan, after, request);
+      return writtenPlan(plan);
+    },
+  );
+}
+
+/**
+ * Import a worktree-confined plan document through `core.plan.import` on
+ * core-daemon (CAN-9910), announcing the resulting plan write to main's
+ * listeners identically to {@link createTrackedPlan}.
+ */
+export async function importTrackedPlan(
+  request: {
+    projectId: string;
+    worktreeId: string;
+    repoId: string;
+    filePath: string;
+    initiationSource?: UsageInitiationSource;
+  },
+  options?: {
+    caller?: Pick<CanopyCallerDescriptor, 'principalId'>;
+    idempotencyKey?: string;
+    signal?: AbortSignal;
+    deadlineAt?: string;
+  },
+): Promise<TrackedPlanData> {
+  const scope = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  return lifecycleWrite(
+    scope,
+    () =>
+      importPlanOnDaemon(
+        {
+          scope,
+          repoId: request.repoId,
+          path: request.filePath,
+          ...(request.initiationSource
+            ? { initiationSource: request.initiationSource }
+            : {}),
+        },
+        options,
+      ),
+    ({ plan: written }, previous, after) => {
+      const plan = findPlan(after, written.id);
+      announcePlanWrite(scope, previous(written.id), plan, after, {
+        initiationSource: request.initiationSource ?? 'user',
+      });
       return writtenPlan(plan);
     },
   );

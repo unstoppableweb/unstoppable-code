@@ -175,9 +175,14 @@ export {
   type ReviewHoldUpdateRequest,
 } from './share/review-hold';
 export {
+  checkSharedBotDocumentInstallable,
   copyBaseline,
   installSharedBotRoutines,
   installSharedBotWorkflowRoutine,
+  localSharedBotPromptModelFields,
+  passesSharedBotWorkflowGate,
+  validateSharedBotRoutineCreateRequest,
+  type SharedBotLocalModelFields,
   provenance,
   routineProjectionHash,
   SHARED_WORKFLOW_OWNER,

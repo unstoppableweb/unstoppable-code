@@ -520,13 +520,21 @@ export function createCorePlanAdapter({
         }),
       'core.plan.import': (params, context) =>
         imports.run(context, params, async () => {
-          const stored = await operations.import({
-            projectId: params.scope.projectId,
-            worktreeId: params.scope.worktreeId,
-            repoId: params.repoId,
-            filePath: params.path,
-            initiationSource: params.initiationSource,
-          });
+          const stored = await operations.import(
+            {
+              projectId: params.scope.projectId,
+              worktreeId: params.scope.worktreeId,
+              repoId: params.repoId,
+              filePath: params.path,
+              initiationSource: params.initiationSource,
+            },
+            {
+              caller: context.caller,
+              idempotencyKey: context.metadata.idempotencyKey,
+              signal: context.signal,
+              deadlineAt: context.metadata.deadlineAt,
+            },
+          );
           const plan = writtenRecord(stored);
           publish({ kind: 'upserted', scope: params.scope, plan: stored });
           return { plan };

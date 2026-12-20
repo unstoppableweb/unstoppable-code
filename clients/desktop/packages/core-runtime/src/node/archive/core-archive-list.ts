@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   ArchiveContainerSummary,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
@@ -120,6 +121,64 @@ export function createCoreArchiveListQueries(
       },
     },
   };
+}
+
+const STRIPPED_ARCHIVE_GIT_ENV_RE =
+  /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG|CONFIG_COUNT|CONFIG_PARAMETERS|CONFIG_KEY_\d+|CONFIG_VALUE_\d+|ATTR_SOURCE)$/i;
+
+/**
+ * Isolated read-only Git environment shared by archive diff/snapshot readers
+ * (CAN-9912). Mirrors Electron main's `archiveGitEnv`: strips inherited Git
+ * discovery, private-index, config-injection, and attribute-source variables,
+ * disables replace objects and interactive prompts, and preserves global and
+ * system config (including `safe.directory` on Windows/network/WSL checkouts).
+ */
+export function archiveGitEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const isolated: NodeJS.ProcessEnv = {
+    ...env,
+    LC_ALL: 'C',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+  for (const name of Object.keys(isolated)) {
+    if (STRIPPED_ARCHIVE_GIT_ENV_RE.test(name)) {
+      delete isolated[name];
+    }
+  }
+  return isolated;
+}
+
+/**
+ * Canonical SHA-256 fingerprint for a v2 archived worktree's Git state,
+ * byte-for-byte identical to Electron main's `archiveFingerprint` so cursors
+ * stay interchangeable across daemon and in-process reads (CAN-9912).
+ */
+export function archiveChangesFingerprint(gitState: {
+  readonly version: number;
+  readonly diffFormatVersion: number;
+  readonly repositories: readonly {
+    readonly repoId: string;
+    readonly comparisonBaseCommit: string;
+    readonly worktreeSnapshotCommit: string;
+    readonly snapshotRef: string;
+  }[];
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        version: gitState.version,
+        diffFormatVersion: gitState.diffFormatVersion,
+        repositories: gitState.repositories.map((repository) => ({
+          repoId: repository.repoId,
+          comparisonBaseCommit: repository.comparisonBaseCommit,
+          worktreeSnapshotCommit: repository.worktreeSnapshotCommit,
+          snapshotRef: repository.snapshotRef,
+        })),
+      }),
+    )
+    .digest('hex');
 }
 
 export { notServed, validWorkspaceId, nameOf };

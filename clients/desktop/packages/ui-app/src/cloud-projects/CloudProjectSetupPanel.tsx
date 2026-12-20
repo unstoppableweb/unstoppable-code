@@ -4,6 +4,7 @@ import {
   ChoiceList,
   ChoiceField,
   FormField,
+  Inline,
   Surface,
 } from '@canopy/ui-shared/components';
 import {
@@ -248,7 +249,7 @@ function ProjectList({
               aria-labelledby={`cloud-project-setup-choose-${entry.projectId} cloud-project-setup-name-${entry.projectId}`}
               data-testid={`cloud-project-setup-choose-${entry.projectId}`}
             >
-              {entry.state === 'available' ? 'Set up' : 'Set up again'}
+              {entry.state === 'available' ? 'Choose' : 'Set up again'}
             </Button>
           ) : null}
         </li>
@@ -286,10 +287,12 @@ export function CloudProjectSetupPanel({
   if (state.kind === 'list')
     return (
       <div className="flex flex-col gap-3" data-testid="cloud-project-setup">
-        <p className="text-s fg-secondary">
-          Set up a project you use on another computer. You choose which of its
-          repositories to clone.
-        </p>
+        {state.projects.length > 0 && (
+          <p className="text-s text-pretty fg-secondary">
+            Choose a project you use on another computer. Next, pick which
+            repositories to clone here.
+          </p>
+        )}
         <ProjectList projects={state.projects} onChoose={onChoose} />
       </div>
     );
@@ -353,22 +356,25 @@ export function CloudProjectSetupPanel({
           size="field"
           disabled={state.busy}
           onClick={onChangeDestination}
-          className="w-full justify-between text-left"
+          className="w-full"
         >
-          {/* A local path names the user's account folder; its tooltip too. */}
-          <span
-            id={DESTINATION_PATH_ID}
-            className={`min-w-0 truncate font-mono ${state.destinationRoot === null ? '' : REPLAY_BLOCK_CLASS}`}
-            dir="rtl"
-            title={state.destinationRoot ?? undefined}
-          >
-            <bdi dir="ltr">{state.destinationRoot ?? 'Choose folder'}</bdi>
-          </span>
-          <span className="shrink-0 fg-secondary">Change</span>
+          <Inline as="span" justify="between" className="w-full min-w-0">
+            {/* A local path names the user's account folder; its tooltip too. */}
+            <span
+              id={DESTINATION_PATH_ID}
+              className={`min-w-0 truncate font-mono ${state.destinationRoot === null ? '' : REPLAY_BLOCK_CLASS}`}
+              dir="rtl"
+              title={state.destinationRoot ?? undefined}
+            >
+              <bdi dir="ltr">{state.destinationRoot ?? 'Choose folder'}</bdi>
+            </span>
+            <span className="shrink-0 fg-secondary">Change</span>
+          </Inline>
         </Button>
       </FormField>
       <p className="text-s fg-secondary">
-        Cloned with your Git credentials. No scripts run until you open a task.
+        Cloning uses your Git credentials. Unpushed changes stay on the other
+        computer. No scripts run until you open a task.
       </p>
       {state.progress !== null ? (
         <p
@@ -403,7 +409,7 @@ export function CloudProjectSetupPanel({
           disabled={state.busy}
           data-testid="cloud-project-setup-back"
         >
-          Back
+          Change project
         </Button>
         <Button
           variant="primary"

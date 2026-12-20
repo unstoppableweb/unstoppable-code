@@ -3,10 +3,15 @@ import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-fa
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 import {
   McpRefRewriteResultSchema,
+  McpServerDeleteResultSchema,
   type McpRefRewriteCode,
   type McpRefRewritePhase,
   type McpRefRewriteResult,
+  type McpServerDeleteResult,
 } from '@canopy/protocol/canopy-core/core';
+
+/** The MCP catalog operations that report a typed outcome. */
+type McpCatalogOperation = 'rewrite' | 'delete';
 
 interface Failure {
   phase: McpRefRewritePhase;
@@ -14,6 +19,7 @@ interface Failure {
   phases: McpRefRewritePhase[];
 }
 interface Execution {
+  operation: McpCatalogOperation;
   failures: Map<unknown, Failure>;
   active: boolean;
 }
@@ -40,10 +46,75 @@ const retirementPhases = new Set<McpRefRewritePhase>([
   'indexUpdate',
 ]);
 
-export type McpRefRewriteOutcome =
-  | { ok: true; value: McpRefRewriteResult }
+/** Each operation's failure messages and the code for an unfinished removal. */
+const OPERATIONS: Readonly<
+  Record<
+    McpCatalogOperation,
+    {
+      phase: McpRefRewritePhase;
+      removalIncomplete: McpRefRewriteCode;
+      /** The definition is removed; its sign-ins were not cleared after it. */
+      signInNotCleared: McpRefRewriteCode;
+      failed: string;
+      invalid: string;
+      incomplete: string;
+    }
+  >
+> = {
+  rewrite: {
+    phase: 'rewrite',
+    removalIncomplete: 'retirementFailed',
+    signInNotCleared: 'retirementFailed',
+    failed: 'MCP reference rewrite failed.',
+    invalid: 'Invalid MCP reference rewrite request.',
+    incomplete: 'MCP reference rewrite could not complete.',
+  },
+  delete: {
+    phase: 'delete',
+    removalIncomplete: 'deleteIncomplete',
+    signInNotCleared: 'signInNotCleared',
+    failed: 'MCP server delete failed.',
+    invalid: 'Invalid MCP server delete request.',
+    incomplete: 'MCP server delete could not complete.',
+  },
+};
+
+type McpCatalogOutcome<Result> =
+  | { ok: true; value: Result }
   | { ok: false; error: CanopyErrorPayload; legacyError: unknown }
-  | { ok: false; error: CanopyErrorPayload; legacyValue: McpRefRewriteResult };
+  | { ok: false; error: CanopyErrorPayload; legacyValue: Result };
+
+export type McpRefRewriteOutcome = McpCatalogOutcome<McpRefRewriteResult>;
+export type McpServerDeleteOutcome = McpCatalogOutcome<McpServerDeleteResult>;
+
+function removalIncompleteCode(
+  operation: McpCatalogOperation,
+  phase: McpRefRewritePhase,
+  serverUnlinked = false,
+): McpRefRewriteCode {
+  const entry = OPERATIONS[operation];
+  return phase === 'tokenClear' && serverUnlinked
+    ? entry.signInNotCleared
+    : entry.removalIncomplete;
+}
+
+/**
+ * The code an unfinished device removal reports at this step of the running
+ * operation. A daemon delete removes the server before main clears its
+ * sign-ins (CAN-10242), so a delete's `signInNotCleared` means "removed;
+ * sign-in not cleared"; an in-process clear that fails first removed
+ * nothing and reports `deleteIncomplete`.
+ */
+export function mcpRemovalIncompleteCode(
+  phase: McpRefRewritePhase,
+  serverUnlinked: boolean,
+): McpRefRewriteCode {
+  return removalIncompleteCode(
+    execution.getStore()?.operation ?? 'rewrite',
+    phase,
+    serverUnlinked,
+  );
+}
 
 /** Associate evidence with the rejection, never with unrelated caught work. */
 export function recordMcpRefRewriteFailure<T>(
@@ -69,7 +140,7 @@ export function recordMcpRefRewriteFailure<T>(
       code ??
       (identified
         ? retirementPhases.has(phase)
-          ? 'retirementFailed'
+          ? removalIncompleteCode(context.operation, phase)
           : 'rewriteFailed'
         : undefined),
   });
@@ -89,7 +160,11 @@ export async function inMcpRefRewritePhase<T>(
   }
 }
 
-function failurePayload(failure?: Failure): CanopyErrorPayload {
+function failurePayload(
+  operation: McpCatalogOperation,
+  failure?: Failure,
+): CanopyErrorPayload {
+  const messages = OPERATIONS[operation];
   const code = failure?.code;
   const invalid = code === 'invalidRef' || code === 'retireNotRewritten';
   const refused = code === 'removalRefused';
@@ -103,15 +178,15 @@ function failurePayload(failure?: Failure): CanopyErrorPayload {
         ? 'invalid_argument'
         : 'unavailable',
     message: !code
-      ? 'MCP reference rewrite failed.'
+      ? messages.failed
       : refused
         ? "Couldn't delete this MCP server safely, so nothing changed. Use repair to check it and remove it."
         : invalid
-          ? 'Invalid MCP reference rewrite request.'
-          : 'MCP reference rewrite could not complete.',
+          ? messages.invalid
+          : messages.incomplete,
     ...(operationCode ? { code: operationCode } : {}),
     details: {
-      phase: failure?.phase ?? 'rewrite',
+      phase: failure?.phase ?? messages.phase,
       phases: failure?.phases ?? [],
       // Rejections cannot prove durability or which token clears applied.
       effects: invalid || refused ? 'none' : 'unknown',
@@ -120,38 +195,72 @@ function failurePayload(failure?: Failure): CanopyErrorPayload {
   };
 }
 
-/** Internal representation; the legacy adapter keeps its rejection and only
- * marks it so IPC can carry the retry directive and effects beside the text. */
-export async function captureMcpRefRewriteOutcome(
-  run: () => Promise<McpRefRewriteResult>,
-): Promise<McpRefRewriteOutcome> {
-  const context: Execution = { failures: new Map(), active: true };
-  return execution.run(context, async (): Promise<McpRefRewriteOutcome> => {
-    try {
-      const value = await run();
-      // Validation cannot turn a successful legacy mutation into a rejection.
+/** One run of an operation; validation follows it and never repeats a step. */
+async function captureMcpCatalogOutcome<Result>(
+  operation: McpCatalogOperation,
+  validate: (value: Result) => unknown,
+  run: () => Promise<Result>,
+): Promise<McpCatalogOutcome<Result>> {
+  const context: Execution = {
+    operation,
+    failures: new Map(),
+    active: true,
+  };
+  return execution.run(
+    context,
+    async (): Promise<McpCatalogOutcome<Result>> => {
       try {
-        McpRefRewriteResultSchema.parse(value);
-      } catch {
+        const value = await run();
+        // Validation cannot turn a successful legacy mutation into a rejection.
+        try {
+          validate(value);
+        } catch {
+          return {
+            ok: false,
+            legacyValue: value,
+            error: failurePayload(operation, {
+              phase: 'result',
+              phases: ['result'],
+            }),
+          };
+        }
+        return { ok: true, value };
+      } catch (legacyError) {
         return {
           ok: false,
-          legacyValue: value,
-          error: failurePayload({ phase: 'result', phases: ['result'] }),
+          legacyError,
+          error: failurePayload(operation, context.failures.get(legacyError)),
         };
+      } finally {
+        // Detached work can retain the ALS store after the response has settled.
+        context.active = false;
+        context.failures.clear();
       }
-      return { ok: true, value };
-    } catch (legacyError) {
-      return {
-        ok: false,
-        legacyError,
-        error: failurePayload(context.failures.get(legacyError)),
-      };
-    } finally {
-      // Detached work can retain the ALS store after the response has settled.
-      context.active = false;
-      context.failures.clear();
-    }
-  });
+    },
+  );
+}
+
+/** Internal representation; the legacy adapter keeps its rejection and only
+ * marks it so IPC can carry the retry directive and effects beside the text. */
+export function captureMcpRefRewriteOutcome(
+  run: () => Promise<McpRefRewriteResult>,
+): Promise<McpRefRewriteOutcome> {
+  return captureMcpCatalogOutcome(
+    'rewrite',
+    (value) => McpRefRewriteResultSchema.parse(value),
+    run,
+  );
+}
+
+/** A device delete's typed outcome (CAN-8607); the legacy result is unchanged. */
+export function captureMcpServerDeleteOutcome(
+  run: () => Promise<McpServerDeleteResult>,
+): Promise<McpServerDeleteOutcome> {
+  return captureMcpCatalogOutcome(
+    'delete',
+    (value) => McpServerDeleteResultSchema.parse(value),
+    run,
+  );
 }
 
 export function unwrapMcpRefRewriteOutcome(

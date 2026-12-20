@@ -415,8 +415,10 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { createDesktopAgentActionSurface } from '../desktop-surface';
 import { desktopAgentActionCapabilities } from '../desktop-surface';
 import { desktopChatWatcherPort } from '../desktop-watcher-port';
-import { seedEmptyApprovalRuleSources } from '../../__tests__/helpers/approval-rule-sources';
-import { writeWorkspaceApprovals } from '../../lib/approvals-persistence';
+import {
+  seedEmptyApprovalRuleSources,
+  seedWorkspaceApprovals,
+} from '../../__tests__/helpers/approval-rule-sources';
 import type { DesktopCanopyDispatcher } from '../../canopy-runtime/desktop-runtime';
 import type {
   ApprovalMode,
@@ -1738,7 +1740,7 @@ describe('shared run comments desktop boundaries', () => {
   }
 
   beforeAll(async () => {
-    await writeWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
+    await seedWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
       version: 1,
       rules: [
         {
@@ -2535,7 +2537,7 @@ describe('installed item removal approvals in the calling chat', () => {
   }
 
   beforeAll(async () => {
-    await writeWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
+    await seedWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
       version: 1,
       rules: removals.map(({ toolName }) => ({
         id: `removals-saved-allow-${toolName}`,

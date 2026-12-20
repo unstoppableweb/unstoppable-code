@@ -8629,14 +8629,31 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       removeApprovalRuleInDaemon,
       resolveApprovalDefaultInDaemon,
       setApprovalModeInDaemon,
+      DAEMON_APPROVAL_MODE_PLATFORMS,
       DAEMON_APPROVAL_RULES_PLATFORMS,
+      selectDaemonApprovalMode,
+      selectDaemonApprovalRules,
     } = await import('../daemon-approvals-route');
-    // Windows keeps the retained callback until the live enforcement cutover.
+    // All five approval operations route on macOS, Linux and Windows; Electron
+    // main no longer writes workspace_approvals anywhere (CAN-9909).
     expect(DAEMON_APPROVAL_RULES_PLATFORMS).toEqual({
       darwin: true,
       linux: true,
-      win32: false,
+      win32: true,
     });
+    expect(DAEMON_APPROVAL_MODE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(selectDaemonApprovalRules('darwin')).toBe(true);
+    expect(selectDaemonApprovalRules('linux')).toBe(true);
+    expect(selectDaemonApprovalRules('win32')).toBe(true);
+    expect(selectDaemonApprovalRules(null)).toBe(false);
+    expect(selectDaemonApprovalMode('darwin')).toBe(true);
+    expect(selectDaemonApprovalMode('linux')).toBe(true);
+    expect(selectDaemonApprovalMode('win32')).toBe(true);
+    expect(selectDaemonApprovalMode(null)).toBe(false);
     const {
       getGlobalApprovalRulesRevision,
       getWorkspaceApprovalRulesRevision,
@@ -8724,11 +8741,9 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     expect(modeInProcess).not.toHaveBeenCalled();
 
     const wsRevBefore = getWorkspaceApprovalRulesRevision('ws-1');
-    const addInProcess = jest.fn(() => Promise.resolve(undefined));
     await addApprovalRuleInDaemon(
       { scope: 'project', workspaceId: 'ws-1', rule },
       localSender,
-      addInProcess,
       () => Promise.resolve(session),
     );
     expect(instruction).toHaveBeenCalledWith(
@@ -8740,17 +8755,14 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       }),
       expect.any(Object),
     );
-    expect(addInProcess).not.toHaveBeenCalled();
     expect(getWorkspaceApprovalRulesRevision('ws-1')).toBeGreaterThan(
       wsRevBefore,
     );
 
     const globRevBefore = getGlobalApprovalRulesRevision();
-    const removeInProcess = jest.fn(() => Promise.resolve(undefined));
     await removeApprovalRuleInDaemon(
       { scope: 'global', ruleId: rule.id },
       localSender,
-      removeInProcess,
       () => Promise.resolve(session),
     );
     expect(instruction).toHaveBeenCalledWith(
@@ -8761,10 +8773,13 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       }),
       expect.any(Object),
     );
-    expect(removeInProcess).not.toHaveBeenCalled();
     expect(getGlobalApprovalRulesRevision()).toBeGreaterThan(globRevBefore);
 
-    const applyLocalMode = jest.fn(() => Promise.resolve(undefined));
+    const appliedModes: string[] = [];
+    const applyLocalMode = jest.fn((request: { mode: string }) => {
+      appliedModes.push(request.mode);
+      return Promise.resolve();
+    });
     await setApprovalModeInDaemon(
       {
         projectId: 'ws-1',
@@ -8786,7 +8801,8 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       }),
       expect.any(Object),
     );
-    expect(applyLocalMode).toHaveBeenCalledTimes(1);
+    // A chat with no live mode: Ask locally first, Auto after the daemon.
+    expect(appliedModes).toEqual(['ask', 'auto']);
   });
 
   it('keeps a removed global allow out of enforcement until a re-read succeeds when the committed removal is not adopted (CAN-9909)', async () => {
@@ -8850,7 +8866,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       await removeApprovalRuleInDaemon(
         { scope: 'global', ruleId: rule.id },
         localSender,
-        jest.fn(() => Promise.resolve(undefined)),
         () => Promise.resolve(makeSession({ instruction })),
       );
       expect(instruction).toHaveBeenCalledTimes(1);
@@ -8890,13 +8905,11 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       await addApprovalRuleInDaemon(
         { scope: 'project', workspaceId: 'ws-1', rule },
         { id: 777 },
-        inProcess,
         sessionProvider,
       );
       await removeApprovalRuleInDaemon(
         { scope: 'project', workspaceId: 'ws-1', ruleId: rule.id },
         { id: 777 },
-        inProcess,
         sessionProvider,
       );
       await setApprovalModeInDaemon(
@@ -8931,14 +8944,12 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
         return Promise.reject(new Error('socket closed'));
       }),
     });
-    const inProcess = jest.fn(() => Promise.resolve(undefined));
     const revBefore = getWorkspaceApprovalRulesRevision('ws-abort');
 
     await expect(
       addApprovalRuleInDaemon(
         { scope: 'project', workspaceId: 'ws-abort', rule },
         localSender,
-        inProcess,
         () => Promise.resolve(session),
       ),
     ).rejects.toMatchObject({
@@ -8947,7 +8958,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
         retry: { kind: 'same_idempotency_key' },
       },
     });
-    expect(inProcess).not.toHaveBeenCalled();
     expect(getWorkspaceApprovalRulesRevision('ws-abort')).toBeGreaterThan(
       revBefore,
     );
@@ -8972,12 +8982,10 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     const session = makeSession({
       instruction: jest.fn(() => daemonPromise),
     });
-    const inProcess = jest.fn(() => Promise.resolve(undefined));
 
     const pending = removeApprovalRuleInDaemon(
       { scope: 'project', workspaceId: 'ws-narrow', ruleId: 'rule-allow-fw' },
       localSender,
-      inProcess,
       () => Promise.resolve(session),
     );
     expect(isWorkspaceApprovalRulesSettled('ws-narrow')).toBe(false);
@@ -9057,7 +9065,9 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
         revokesFullAccess: false,
         policyRevision: 8,
       });
-      await escalationPromise;
+      await expect(escalationPromise).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
 
       expect(applyEscalation).not.toHaveBeenCalled();
       expect(sentModes).toEqual(['full-access', 'ask']);
@@ -9239,12 +9249,10 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
         return addGate;
       }),
     });
-    const inProcess = jest.fn(() => Promise.resolve(undefined));
 
     const removePromise = removeApprovalRuleInDaemon(
       { scope: 'global', ruleId: 'rule-fw-allow' },
       localSender,
-      inProcess,
       () => Promise.resolve(session),
     );
     expect(isFileWriteNarrowingInFlight('ws-overlap')).toBe(true);
@@ -9254,7 +9262,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     const addPromise = addApprovalRuleInDaemon(
       { scope: 'global', rule },
       localSender,
-      inProcess,
       () => Promise.resolve(session),
     );
     // Narrowing guard must remain active until the removal settles.
@@ -9279,7 +9286,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     });
     await addPromise;
     expect(isGlobalApprovalRulesSettled()).toBe(true);
-    expect(inProcess).not.toHaveBeenCalled();
   });
 
   it('blocks readWorkspaceApprovalsResult until an in-flight daemon workspace mutation settles', async () => {
@@ -9295,12 +9301,10 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     const session = makeSession({
       instruction: jest.fn(() => daemonGate),
     });
-    const inProcess = jest.fn(() => Promise.resolve(undefined));
 
     const removePromise = removeApprovalRuleInDaemon(
       { scope: 'project', workspaceId: 'ws-barrier', ruleId: 'rule-1' },
       localSender,
-      inProcess,
       () => Promise.resolve(session),
     );
 
@@ -9342,7 +9346,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       await import('../../approvals/live-approval-modes');
 
     const noSession = (): Promise<null> => Promise.resolve(null);
-    const inProcess = jest.fn(() => Promise.resolve(undefined));
     const listInProcess = jest.fn(() =>
       Promise.resolve({ project: [], global: [] }),
     );
@@ -9352,7 +9355,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       addApprovalRuleInDaemon(
         { scope: 'project', workspaceId: 'ws-no-daemon', rule },
         localSender,
-        inProcess,
         noSession,
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
@@ -9360,7 +9362,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       addApprovalRuleInDaemon(
         { scope: 'global', rule },
         localSender,
-        inProcess,
         noSession,
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
@@ -9368,7 +9369,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       removeApprovalRuleInDaemon(
         { scope: 'global', ruleId: rule.id },
         localSender,
-        inProcess,
         noSession,
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
@@ -9389,7 +9389,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
 
-    expect(inProcess).not.toHaveBeenCalled();
     expect(listInProcess).not.toHaveBeenCalled();
     expect(defaultInProcess).not.toHaveBeenCalled();
 
@@ -9515,7 +9514,6 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
         removeApprovalRuleInDaemon(
           { scope: 'global', ruleId: seededRule.id },
           localSender,
-          () => Promise.resolve(),
           sessionProvider,
         ),
       ).rejects.toMatchObject({
@@ -9664,6 +9662,2254 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
     } finally {
       forgetDoMock(ACCESS);
       fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('routes all five approval operations to the daemon on win32 and fails closed without it, never writing in process (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const {
+      addApprovalRuleInDaemon,
+      listApprovalRulesInDaemon,
+      removeApprovalRuleInDaemon,
+      resolveApprovalDefaultInDaemon,
+      setApprovalModeInDaemon,
+    } = await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode, setLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    const query = jest.fn((name: string) => {
+      if (name === 'core.approval.defaultMode.resolve') {
+        return Promise.resolve({
+          mode: 'auto',
+          resolvedProjectId: 'ws-win32',
+          surface: 'worktree',
+        });
+      }
+      if (name === 'core.approval.rules.list') {
+        return Promise.resolve({ project: [rule], global: [] });
+      }
+      return Promise.reject(new Error(`Unexpected query on win32: ${name}`));
+    });
+    const instruction = jest.fn((name: string) => {
+      if (name === 'core.approval.mode.set') {
+        return Promise.resolve({
+          projectId: 'ws-win32',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'auto',
+          isDowngrade: false,
+          revokesFullAccess: false,
+          policyRevision: 1,
+        });
+      }
+      if (
+        name === 'core.approval.rule.add' ||
+        name === 'core.approval.rule.remove'
+      ) {
+        return Promise.resolve({ revision: 1 });
+      }
+      return Promise.reject(
+        new Error(`Unexpected instruction on win32: ${name}`),
+      );
+    });
+    const session = makeSession({ query, instruction });
+    const sessionProvider = jest.fn(() => Promise.resolve(session));
+    const noSession = (): Promise<null> => Promise.resolve(null);
+
+    try {
+      // defaultMode.resolve routes to the daemon on win32 without calling inProcess.
+      const defaultInProcess = jest.fn(() => Promise.resolve('ask' as const));
+      await expect(
+        resolveApprovalDefaultInDaemon(
+          { projectId: 'ws-win32' },
+          localSender,
+          defaultInProcess,
+          sessionProvider,
+        ),
+      ).resolves.toBe('auto');
+      expect(defaultInProcess).not.toHaveBeenCalled();
+      expect(query).toHaveBeenCalledWith(
+        'core.approval.defaultMode.resolve',
+        { projectId: 'ws-win32' },
+        expect.any(Object),
+      );
+
+      // mode.set routes to the daemon on win32 and applies locally after daemon approval.
+      const appliedModes: string[] = [];
+      const applyLocalMode = jest.fn((request: { mode: string }) => {
+        appliedModes.push(request.mode);
+        return Promise.resolve();
+      });
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-win32',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'auto',
+        },
+        localSender,
+        applyLocalMode,
+        sessionProvider,
+      );
+      expect(instruction).toHaveBeenCalledWith(
+        'core.approval.mode.set',
+        expect.objectContaining({
+          projectId: 'ws-win32',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'auto',
+        }),
+        expect.any(Object),
+      );
+      // A chat with no live mode: Ask locally first, Auto after the daemon.
+      expect(appliedModes).toEqual(['ask', 'auto']);
+
+      // Unavailable daemon fails closed on win32 for both mode ops.
+      await expect(
+        resolveApprovalDefaultInDaemon(
+          { projectId: 'ws-win32' },
+          localSender,
+          defaultInProcess,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(defaultInProcess).not.toHaveBeenCalled();
+
+      setLiveApprovalMode('ws-win32', 'wt-1', 'chat-1', 'ask');
+      const blockedEscalation = jest.fn(() => Promise.resolve());
+      await expect(
+        setApprovalModeInDaemon(
+          {
+            projectId: 'ws-win32',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            mode: 'full-access',
+          },
+          localSender,
+          blockedEscalation,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(blockedEscalation).not.toHaveBeenCalled();
+
+      // Trusted live downgrade on win32 restricts local runtimes BEFORE
+      // dispatching to the daemon, and still restricts locally if daemon is
+      // unavailable. Escalation runs daemon BEFORE local.
+      const order: string[] = [];
+      setLiveApprovalMode('ws-win32', 'wt-1', 'chat-1', 'full-access');
+      const orderedInstruction = jest.fn(
+        (_name: string, params: { mode: string; previousMode?: string }) => {
+          order.push(`daemon:${params.mode}:${params.previousMode ?? 'none'}`);
+          return Promise.resolve({
+            projectId: 'ws-win32',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            mode: params.mode,
+            isDowngrade: params.mode === 'ask',
+            revokesFullAccess: params.mode === 'ask',
+            policyRevision: 2,
+          });
+        },
+      );
+      const orderedSession = makeSession({ instruction: orderedInstruction });
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-win32',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'ask',
+        },
+        localSender,
+        () => {
+          order.push('local:ask');
+          return Promise.resolve();
+        },
+        () => Promise.resolve(orderedSession),
+      );
+      expect(order).toEqual(['local:ask', 'daemon:ask:full-access']);
+
+      const unavailableWin32DowngradeLocal = jest.fn(() => Promise.resolve());
+      await expect(
+        setApprovalModeInDaemon(
+          {
+            projectId: 'ws-win32',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            mode: 'ask',
+          },
+          localSender,
+          unavailableWin32DowngradeLocal,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(unavailableWin32DowngradeLocal).toHaveBeenCalledTimes(1);
+
+      order.length = 0;
+      setLiveApprovalMode('ws-win32', 'wt-1', 'chat-1', 'ask');
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-win32',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'full-access',
+        },
+        localSender,
+        () => {
+          order.push('local:full-access');
+          return Promise.resolve();
+        },
+        () => Promise.resolve(orderedSession),
+      );
+      expect(order).toEqual(['daemon:full-access:ask', 'local:full-access']);
+
+      // The three rule operations route to the daemon on win32 too: list reads
+      // there, and add/remove are sent there with no in-process writer left.
+      sessionProvider.mockClear();
+      const listInProcess = jest.fn(() =>
+        Promise.resolve({ project: [], global: [] }),
+      );
+      await expect(
+        listApprovalRulesInDaemon(
+          { workspaceId: 'ws-win32' },
+          localSender,
+          listInProcess,
+          sessionProvider,
+        ),
+      ).resolves.toEqual({ project: [rule], global: [] });
+      await addApprovalRuleInDaemon(
+        { scope: 'project', workspaceId: 'ws-win32', rule },
+        localSender,
+        sessionProvider,
+      );
+      await removeApprovalRuleInDaemon(
+        { scope: 'project', workspaceId: 'ws-win32', ruleId: rule.id },
+        localSender,
+        sessionProvider,
+      );
+      expect(listInProcess).not.toHaveBeenCalled();
+      expect(query).toHaveBeenCalledWith(
+        'core.approval.rules.list',
+        { workspaceId: 'ws-win32' },
+        expect.any(Object),
+      );
+      expect(instruction).toHaveBeenCalledWith(
+        'core.approval.rule.add',
+        expect.objectContaining({ scope: 'project', workspaceId: 'ws-win32' }),
+        expect.any(Object),
+      );
+      expect(instruction).toHaveBeenCalledWith(
+        'core.approval.rule.remove',
+        expect.objectContaining({
+          scope: 'project',
+          workspaceId: 'ws-win32',
+          ruleId: rule.id,
+        }),
+        expect.any(Object),
+      );
+
+      // Without the daemon, every rule operation fails closed on win32.
+      await expect(
+        listApprovalRulesInDaemon(
+          { workspaceId: 'ws-win32' },
+          localSender,
+          listInProcess,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        addApprovalRuleInDaemon(
+          { scope: 'global', rule },
+          localSender,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        removeApprovalRuleInDaemon(
+          { scope: 'project', workspaceId: 'ws-win32', ruleId: rule.id },
+          localSender,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(listInProcess).not.toHaveBeenCalled();
+    } finally {
+      clearLiveApprovalMode('ws-win32', 'wt-1', 'chat-1');
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('never trusts caller-supplied previousMode: disguised escalations without a live entry require daemon approval before applyLocalMode (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const {
+      beginApprovalModeTransition,
+      clearLiveApprovalMode,
+      endApprovalModeTransition,
+    } = await import('../../approvals/live-approval-modes');
+
+    const noSession = (): Promise<null> => Promise.resolve(null);
+    clearLiveApprovalMode('ws-disguised', 'wt-1', 'chat-1');
+
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      // Caller lies that previousMode is 'full-access' while setting 'auto' on
+      // a chat with no live entry. Must NOT be classified as a downgrade.
+      // Without the daemon the chat may only be restricted to Ask locally,
+      // never set to the requested Auto.
+      const blockedModeList: string[] = [];
+      const blockedLocal = jest.fn((request: { mode: string }) => {
+        blockedModeList.push(request.mode);
+        return Promise.resolve();
+      });
+      const blockedModes = (): string[] => [...blockedModeList];
+      await expect(
+        setApprovalModeInDaemon(
+          {
+            projectId: 'ws-disguised',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            mode: 'auto',
+            previousMode: 'full-access',
+          },
+          localSender,
+          blockedLocal,
+          noSession,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(blockedModes()).toEqual(['ask']);
+
+      // Even if an earlier escalation to 'full-access' is pending with no live
+      // entry, a disguised 'auto' request must still wait for daemon approval.
+      const pendingGen = beginApprovalModeTransition(
+        'ws-disguised',
+        'wt-1',
+        'chat-1',
+        'full-access',
+      );
+      try {
+        await expect(
+          setApprovalModeInDaemon(
+            {
+              projectId: 'ws-disguised',
+              worktreeId: 'wt-1',
+              chatId: 'chat-1',
+              mode: 'auto',
+              previousMode: 'full-access',
+            },
+            localSender,
+            blockedLocal,
+            noSession,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(blockedModes()).toEqual(['ask', 'ask']);
+      } finally {
+        endApprovalModeTransition('ws-disguised', 'wt-1', 'chat-1', pendingGen);
+      }
+
+      // When the daemon is available, daemon approval runs BEFORE applyLocalMode
+      // and never forwards caller-supplied previousMode.
+      const order: string[] = [];
+      const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+      const session = makeSession({
+        instruction: jest.fn(
+          (_name: string, params: { mode: string; previousMode?: string }) => {
+            order.push('daemon');
+            sentPayloads.push({
+              mode: params.mode,
+              ...(params.previousMode !== undefined && {
+                previousMode: params.previousMode,
+              }),
+            });
+            return Promise.resolve({
+              projectId: 'ws-disguised',
+              worktreeId: 'wt-1',
+              chatId: 'chat-1',
+              mode: params.mode,
+              isDowngrade: false,
+              revokesFullAccess: false,
+              policyRevision: 1,
+            });
+          },
+        ),
+      });
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-disguised',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'auto',
+          previousMode: 'full-access',
+        },
+        localSender,
+        (request) => {
+          order.push(`local:${request.mode}`);
+          return Promise.resolve();
+        },
+        () => Promise.resolve(session),
+      );
+      // Restricted to Ask locally first, then Auto only after the daemon.
+      expect(order).toEqual(['local:ask', 'daemon', 'local:auto']);
+      expect(sentPayloads).toEqual([{ mode: 'auto' }]);
+
+      // If applyLocalMode rejects on a no-live-entry escalation, daemon rolls
+      // back fail-closed to 'ask'.
+      sentPayloads.length = 0;
+      await expect(
+        setApprovalModeInDaemon(
+          {
+            projectId: 'ws-disguised',
+            worktreeId: 'wt-1',
+            chatId: 'chat-1',
+            mode: 'auto',
+            previousMode: 'full-access',
+          },
+          localSender,
+          (request) =>
+            request.mode === 'auto'
+              ? Promise.reject(new Error('local apply failed'))
+              : Promise.resolve(),
+          () => Promise.resolve(session),
+        ),
+      ).rejects.toThrow('local apply failed');
+      expect(sentPayloads).toEqual([
+        { mode: 'auto' },
+        { mode: 'ask', previousMode: 'auto' },
+      ]);
+    } finally {
+      clearLiveApprovalMode('ws-disguised', 'wt-1', 'chat-1');
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('refuses mid-flight pairing revocation before daemon dispatch and before applyLocalMode on escalation (CAN-9909)', async () => {
+    const bridgeWindow =
+      await import('../../remote-control/host/bridge-window');
+    const { resolveApprovalDefaultInDaemon, setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode, setLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    let authorized = true;
+    const guardSpy = jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockReturnValue(() => authorized);
+    const remoteSender = { id: 888 };
+
+    try {
+      // (a) Escalation: pairing revoked between entry check and daemon dispatch.
+      setLiveApprovalMode('ws-revoke', 'wt-1', 'chat-1', 'ask');
+      const instructionBeforeDispatch = jest.fn(() => Promise.resolve({}));
+      const sessionBeforeDispatch = makeSession({
+        instruction: instructionBeforeDispatch,
+      });
+      const applyBeforeDispatch = jest.fn(() => Promise.resolve());
+      authorized = true;
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-revoke',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'full-access',
+        },
+        remoteSender,
+        applyBeforeDispatch,
+        async () => {
+          await Promise.resolve();
+          authorized = false;
+          return sessionBeforeDispatch;
+        },
+      );
+      expect(instructionBeforeDispatch).not.toHaveBeenCalled();
+      expect(applyBeforeDispatch).not.toHaveBeenCalled();
+
+      // (b) Escalation: pairing revoked while daemon dispatch is in flight
+      // (before applyLocalMode). Local escalation must NOT apply and daemon
+      // rolls back to prior trusted mode.
+      authorized = true;
+      const sentModes: string[] = [];
+      const sessionDuringDispatch = makeSession({
+        instruction: jest.fn(
+          async (_name: string, params: { mode: string }) => {
+            sentModes.push(params.mode);
+            await Promise.resolve();
+            if (params.mode === 'full-access') {
+              authorized = false;
+            }
+            return {
+              projectId: 'ws-revoke',
+              worktreeId: 'wt-1',
+              chatId: 'chat-1',
+              mode: params.mode,
+              isDowngrade: params.mode === 'ask',
+              revokesFullAccess: params.mode === 'ask',
+              policyRevision: sentModes.length,
+            };
+          },
+        ),
+      });
+      const applyAfterRevoke = jest.fn(() => Promise.resolve());
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-revoke',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'full-access',
+        },
+        remoteSender,
+        applyAfterRevoke,
+        () => Promise.resolve(sessionDuringDispatch),
+      );
+      expect(applyAfterRevoke).not.toHaveBeenCalled();
+      expect(sentModes).toEqual(['full-access', 'ask']);
+
+      // (c) Downgrade: pairing revoked between entry check and daemon dispatch
+      // skips daemon dispatch cleanly.
+      authorized = true;
+      setLiveApprovalMode('ws-revoke', 'wt-1', 'chat-1', 'full-access');
+      const downgradeInstruction = jest.fn(() => Promise.resolve({}));
+      const downgradeSession = makeSession({
+        instruction: downgradeInstruction,
+      });
+      const downgradeLocal = jest.fn(() => Promise.resolve());
+      await setApprovalModeInDaemon(
+        {
+          projectId: 'ws-revoke',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          mode: 'ask',
+        },
+        remoteSender,
+        downgradeLocal,
+        async () => {
+          await Promise.resolve();
+          authorized = false;
+          return downgradeSession;
+        },
+      );
+      expect(downgradeInstruction).not.toHaveBeenCalled();
+
+      // (d) defaultMode.resolve: pairing revoked between entry check and daemon
+      // dispatch returns fail-closed 'ask' without querying daemon.
+      authorized = true;
+      const defaultQuery = jest.fn(() =>
+        Promise.resolve({
+          mode: 'full-access',
+          resolvedProjectId: 'ws-revoke',
+          surface: 'worktree',
+        }),
+      );
+      const defaultSession = makeSession({ query: defaultQuery });
+      const defaultInProcess = jest.fn(() => Promise.resolve('ask' as const));
+      await expect(
+        resolveApprovalDefaultInDaemon(
+          { projectId: 'ws-revoke' },
+          remoteSender,
+          defaultInProcess,
+          async () => {
+            await Promise.resolve();
+            authorized = false;
+            return defaultSession;
+          },
+        ),
+      ).resolves.toBe('ask');
+      expect(defaultQuery).not.toHaveBeenCalled();
+      expect(defaultInProcess).not.toHaveBeenCalled();
+    } finally {
+      clearLiveApprovalMode('ws-revoke', 'wt-1', 'chat-1');
+      guardSpy.mockRestore();
+    }
+  });
+
+  it('rolls the daemon back to the previously saved mode only while no newer request was accepted, and when the local applier refuses the widening (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const bridgeWindow =
+      await import('../../remote-control/host/bridge-window');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+    type Applier = NonNullable<Parameters<typeof setApprovalModeInDaemon>[2]>;
+
+    const target = {
+      projectId: 'ws-rollback-cas',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+    const session = makeSession({
+      instruction: jest.fn(
+        (_name: string, params: { mode: string; previousMode?: string }) => {
+          sentPayloads.push({
+            mode: params.mode,
+            ...(params.previousMode !== undefined && {
+              previousMode: params.previousMode,
+            }),
+          });
+          return Promise.resolve({
+            ...target,
+            mode: params.mode,
+            isDowngrade: false,
+            revokesFullAccess: false,
+            policyRevision: sentPayloads.length,
+          });
+        },
+      ),
+    });
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    let paired = true;
+    const guardSpy = jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockImplementation((sender) =>
+        sender.id === 889 ? (): boolean => paired : undefined,
+      );
+    try {
+      // (a) Local apply fails: the daemon returns to the chat's previously
+      // saved mode ('auto'), never unconditionally to 'ask'.
+      const failsAfterReadingSaved: Applier = (_req, options) => {
+        options?.onPreviousMode?.('auto');
+        return Promise.reject(new Error('local apply failed'));
+      };
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'full-access' },
+          localSender,
+          failsAfterReadingSaved,
+          () => Promise.resolve(session),
+        ),
+      ).rejects.toThrow('local apply failed');
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access' },
+        { mode: 'auto', previousMode: 'full-access' },
+      ]);
+
+      // (b) A newer request is accepted while the older one applies locally:
+      // the older one's failure must not roll the daemon back over it.
+      sentPayloads.length = 0;
+      let failOlder: (() => void) | undefined;
+      const olderApplied = new Promise<void>((_resolve, reject) => {
+        failOlder = (): void => reject(new Error('older local apply failed'));
+      });
+      let olderReachedLocal: (() => void) | undefined;
+      const olderAtLocal = new Promise<void>((resolve) => {
+        olderReachedLocal = resolve;
+      });
+      const older = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        (_req, options) => {
+          options?.onPreviousMode?.('ask');
+          olderReachedLocal?.();
+          return olderApplied;
+        },
+        () => Promise.resolve(session),
+      );
+      await olderAtLocal;
+      await setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(session),
+      );
+      failOlder?.();
+      await expect(older).rejects.toThrow('older local apply failed');
+      expect(sentPayloads).toEqual([{ mode: 'full-access' }, { mode: 'auto' }]);
+
+      // (c) The applier refuses the widening because the pairing ended while
+      // it waited: the daemon returns to the saved mode.
+      sentPayloads.length = 0;
+      paired = true;
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'full-access' },
+          { id: 889 },
+          (_req, options) => {
+            options?.onPreviousMode?.('auto');
+            paired = false;
+            if (options?.commitGuard?.() === false) {
+              options.onAbandoned?.();
+            }
+            return Promise.resolve();
+          },
+          () => Promise.resolve(session),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access' },
+        { mode: 'auto', previousMode: 'full-access' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      guardSpy.mockRestore();
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('still rolls the daemon back when a newer request for the chat exits before it is sent to the daemon (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    const target = {
+      projectId: 'ws-rollback-unsent',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+    const session = makeSession({
+      instruction: jest.fn(
+        (_name: string, params: { mode: string; previousMode?: string }) => {
+          sentPayloads.push({
+            mode: params.mode,
+            ...(params.previousMode !== undefined && {
+              previousMode: params.previousMode,
+            }),
+          });
+          return Promise.resolve({
+            ...target,
+            mode: params.mode,
+            isDowngrade: false,
+            revokesFullAccess: false,
+            policyRevision: sentPayloads.length,
+          });
+        },
+      ),
+    });
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      let failOlder: (() => void) | undefined;
+      const olderApplied = new Promise<void>((_resolve, reject) => {
+        failOlder = (): void => reject(new Error('older local apply failed'));
+      });
+      let olderReachedLocal: (() => void) | undefined;
+      const olderAtLocal = new Promise<void>((resolve) => {
+        olderReachedLocal = resolve;
+      });
+      const older = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        (_req, options) => {
+          options?.onPreviousMode?.('auto');
+          olderReachedLocal?.();
+          return olderApplied;
+        },
+        () => Promise.resolve(session),
+      );
+      await olderAtLocal;
+      // The newer request finds no daemon session and never sends
+      // core.approval.mode.set: it must not count as newer.
+      // Its chat has no live mode, so it is only restricted to Ask locally.
+      const newerModes: string[] = [];
+      const newerApplier = jest.fn((request: { mode: string }) => {
+        newerModes.push(request.mode);
+        return Promise.resolve();
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'auto' },
+          localSender,
+          newerApplier,
+          () => Promise.resolve(null),
+        ),
+      ).rejects.toThrow();
+      expect(newerModes).toEqual(['ask']);
+      failOlder?.();
+      await expect(older).rejects.toThrow('older local apply failed');
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access' },
+        { mode: 'auto', previousMode: 'full-access' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('a delayed older downgrade sending late never overwrites a newer request marker or blocks its rollback after unpairing (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const bridgeWindow =
+      await import('../../remote-control/host/bridge-window');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode, setLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    const target = {
+      projectId: 'ws-rollback-delayed-older',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+    const session = makeSession({
+      instruction: jest.fn(
+        (
+          _name: string,
+          params: { mode: string; previousMode?: string },
+          options?: { markDispatched?: () => void },
+        ) => {
+          options?.markDispatched?.();
+          sentPayloads.push({
+            mode: params.mode,
+            ...(params.previousMode !== undefined && {
+              previousMode: params.previousMode,
+            }),
+          });
+          return Promise.resolve({
+            ...target,
+            mode: params.mode,
+            isDowngrade: params.mode !== 'full-access',
+            revokesFullAccess: params.mode !== 'full-access',
+            policyRevision: sentPayloads.length,
+          });
+        },
+      ),
+    });
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    let paired = true;
+    const guardSpy = jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockImplementation((sender) =>
+        sender.id === 891 ? (): boolean => paired : undefined,
+      );
+    try {
+      // 1. Live mode starts at full-access; an older Auto downgrade stalls
+      //    before session acquisition after applying locally.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'full-access',
+      );
+      let releaseOlderSession: (() => void) | undefined;
+      const olderSessionGate = new Promise<void>((resolve) => {
+        releaseOlderSession = resolve;
+      });
+      const olderAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        () => {
+          setLiveApprovalMode(
+            target.projectId,
+            target.worktreeId,
+            target.chatId,
+            'auto',
+          );
+          return Promise.resolve();
+        },
+        async () => {
+          await olderSessionGate;
+          return session;
+        },
+      );
+
+      // 2. Ask commits locally and on the daemon.
+      await setApprovalModeInDaemon(
+        { ...target, mode: 'ask' },
+        localSender,
+        () => {
+          setLiveApprovalMode(
+            target.projectId,
+            target.worktreeId,
+            target.chatId,
+            'ask',
+          );
+          return Promise.resolve();
+        },
+        () => Promise.resolve(session),
+      );
+
+      // 3. A newer remote Full Access request reaches the daemon and waits in
+      //    applyLocalMode.
+      let releaseRemoteLocal: (() => void) | undefined;
+      const remoteLocalGate = new Promise<void>((resolve) => {
+        releaseRemoteLocal = resolve;
+      });
+      let remoteAtLocal: (() => void) | undefined;
+      const waitRemoteAtLocal = new Promise<void>((resolve) => {
+        remoteAtLocal = resolve;
+      });
+      const remoteFullAccess = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        { id: 891 },
+        async (_req, options) => {
+          options?.onPreviousMode?.('ask');
+          remoteAtLocal?.();
+          await remoteLocalGate;
+          if (options?.commitGuard?.() === false) {
+            options.onAbandoned?.();
+          }
+        },
+        () => Promise.resolve(session),
+      );
+      await waitRemoteAtLocal;
+
+      // 4. The delayed older Auto downgrade finally gets its session. Newer
+      //    requests already reached the daemon, so it never sends Auto over
+      //    them; it still restricted the machine locally first.
+      releaseOlderSession?.();
+      await expect(olderAuto).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+
+      // 5. Pairing ends: the newer Full Access request must still roll the
+      //    daemon back to Ask.
+      paired = false;
+      releaseRemoteLocal?.();
+      await expect(remoteFullAccess).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+
+      expect(sentPayloads).toEqual([
+        { mode: 'ask', previousMode: 'auto' },
+        { mode: 'full-access', previousMode: 'ask' },
+        { mode: 'ask', previousMode: 'full-access' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      guardSpy.mockRestore();
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('marks a mode request sent only once transport accepts the write, so pre-write rejections never block an older rollback (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    const target = {
+      projectId: 'ws-rollback-prewrite',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+    const session = makeSession({
+      instruction: jest.fn(
+        (
+          _name: string,
+          params: { mode: string; previousMode?: string },
+          options?: { signal?: AbortSignal; markDispatched?: () => void },
+        ) => {
+          if (options?.signal?.aborted) {
+            return Promise.reject(new Error('Client signal aborted'));
+          }
+          options?.markDispatched?.();
+          sentPayloads.push({
+            mode: params.mode,
+            ...(params.previousMode !== undefined && {
+              previousMode: params.previousMode,
+            }),
+          });
+          return Promise.resolve({
+            ...target,
+            mode: params.mode,
+            isDowngrade: false,
+            revokesFullAccess: false,
+            policyRevision: sentPayloads.length,
+          });
+        },
+      ),
+    });
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      // (a) A newer request rejected before transport write (aborted client
+      //     signal, markDispatched never invoked) must NOT block the older
+      //     Full Access rollback.
+      let failOlder: (() => void) | undefined;
+      const olderApplied = new Promise<void>((_resolve, reject) => {
+        failOlder = (): void => reject(new Error('older local apply failed'));
+      });
+      let olderReachedLocal: (() => void) | undefined;
+      const olderAtLocal = new Promise<void>((resolve) => {
+        olderReachedLocal = resolve;
+      });
+      const older = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        (_req, options) => {
+          options?.onPreviousMode?.('auto');
+          olderReachedLocal?.();
+          return olderApplied;
+        },
+        () => Promise.resolve(session),
+      );
+      await olderAtLocal;
+
+      const abortedController = new AbortController();
+      abortedController.abort();
+      const abortedSession = makeSession({
+        controller: abortedController,
+        instruction: jest.fn(
+          (
+            _name: string,
+            _params: unknown,
+            options?: { signal?: AbortSignal; markDispatched?: () => void },
+          ) => {
+            if (options?.signal?.aborted) {
+              return Promise.reject(new Error('Client signal aborted'));
+            }
+            options?.markDispatched?.();
+            return Promise.resolve({});
+          },
+        ),
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'auto' },
+          localSender,
+          () => Promise.resolve(),
+          () => Promise.resolve(abortedSession),
+        ),
+      ).rejects.toThrow();
+
+      failOlder?.();
+      await expect(older).rejects.toThrow('older local apply failed');
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access' },
+        { mode: 'auto', previousMode: 'full-access' },
+      ]);
+
+      // (b) Once transport HAS accepted the write (markDispatched ran), even
+      //     if the reply subsequently fails mid-flight, the newer request
+      //     blocks the older rollback.
+      sentPayloads.length = 0;
+      let failOlder2: (() => void) | undefined;
+      const olderApplied2 = new Promise<void>((_resolve, reject) => {
+        failOlder2 = (): void => reject(new Error('older local apply failed'));
+      });
+      let olderReachedLocal2: (() => void) | undefined;
+      const olderAtLocal2 = new Promise<void>((resolve) => {
+        olderReachedLocal2 = resolve;
+      });
+      const older2 = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        (_req, options) => {
+          options?.onPreviousMode?.('ask');
+          olderReachedLocal2?.();
+          return olderApplied2;
+        },
+        () => Promise.resolve(session),
+      );
+      await olderAtLocal2;
+
+      const midFlightDropSession = makeSession({
+        instruction: jest.fn(
+          (
+            _name: string,
+            params: { mode: string },
+            options?: { markDispatched?: () => void },
+          ) => {
+            options?.markDispatched?.();
+            sentPayloads.push({ mode: params.mode });
+            return Promise.reject(new Error('socket closed after write'));
+          },
+        ),
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'auto' },
+          localSender,
+          () => Promise.resolve(),
+          () => Promise.resolve(midFlightDropSession),
+        ),
+      ).rejects.toThrow();
+
+      failOlder2?.();
+      await expect(older2).rejects.toThrow('older local apply failed');
+      expect(sentPayloads).toEqual([{ mode: 'full-access' }, { mode: 'auto' }]);
+
+      // (c) A newer downgrade rejected before transport write (aborted client
+      //     signal) also must NOT block the older Full Access rollback.
+      sentPayloads.length = 0;
+      const { setLiveApprovalMode } =
+        await import('../../approvals/live-approval-modes');
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'auto',
+      );
+      let failOlder3: (() => void) | undefined;
+      const olderApplied3 = new Promise<void>((_resolve, reject) => {
+        failOlder3 = (): void => reject(new Error('older local apply failed'));
+      });
+      let olderReachedLocal3: (() => void) | undefined;
+      const olderAtLocal3 = new Promise<void>((resolve) => {
+        olderReachedLocal3 = resolve;
+      });
+      const older3 = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        (_req, options) => {
+          options?.onPreviousMode?.('auto');
+          olderReachedLocal3?.();
+          return olderApplied3;
+        },
+        () => Promise.resolve(session),
+      );
+      await olderAtLocal3;
+
+      const abortedDowngradeController = new AbortController();
+      abortedDowngradeController.abort();
+      const abortedDowngradeSession = makeSession({
+        controller: abortedDowngradeController,
+        instruction: jest.fn(
+          (
+            _name: string,
+            _params: unknown,
+            options?: { signal?: AbortSignal; markDispatched?: () => void },
+          ) => {
+            if (options?.signal?.aborted) {
+              return Promise.reject(new Error('Client signal aborted'));
+            }
+            options?.markDispatched?.();
+            return Promise.resolve({});
+          },
+        ),
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'ask' },
+          localSender,
+          () => Promise.resolve(),
+          () => Promise.resolve(abortedDowngradeSession),
+        ),
+      ).rejects.toThrow();
+
+      failOlder3?.();
+      await expect(older3).rejects.toThrow('older local apply failed');
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access', previousMode: 'auto' },
+        { mode: 'auto', previousMode: 'full-access' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('supersession never carries an uncommitted pending widening grant to the daemon when a newer remote full-access request unpairs before dispatch (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const bridgeWindow =
+      await import('../../remote-control/host/bridge-window');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const {
+      beginApprovalModeTransition,
+      clearLiveApprovalMode,
+      setLiveApprovalMode,
+    } = await import('../../approvals/live-approval-modes');
+
+    const target = {
+      projectId: 'ws-supersede-unpaired',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    let paired = true;
+    const guardSpy = jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockImplementation((sender) =>
+        sender.id === 892 ? (): boolean => paired : undefined,
+      );
+    try {
+      // (a) Live mode is Ask; an older Auto request is in flight on the daemon.
+      //     A newer remote Full Access request registers its pending mode while
+      //     paired, then unpairs before its post-session pairing check. The
+      //     superseded older request must NOT copy pending Full Access to the
+      //     daemon; it reconciles back to Ask.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'ask',
+      );
+      let resolveOlderDaemon: ((value: unknown) => void) | undefined;
+      const olderDaemonGate = new Promise<unknown>((resolve) => {
+        resolveOlderDaemon = resolve;
+      });
+      const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+      const session = makeSession({
+        instruction: jest.fn(
+          (
+            _name: string,
+            params: { mode: string; previousMode?: string },
+            options?: { markDispatched?: () => void },
+          ) => {
+            options?.markDispatched?.();
+            sentPayloads.push({
+              mode: params.mode,
+              ...(params.previousMode !== undefined && {
+                previousMode: params.previousMode,
+              }),
+            });
+            if (sentPayloads.length === 1) {
+              return olderDaemonGate;
+            }
+            return Promise.resolve({
+              ...target,
+              mode: params.mode,
+              isDowngrade: params.mode !== 'full-access',
+              revokesFullAccess: params.mode !== 'full-access',
+              policyRevision: sentPayloads.length,
+            });
+          },
+        ),
+      });
+      const olderApplier = jest.fn(() => Promise.resolve());
+      const olderAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        olderApplier,
+        () => Promise.resolve(session),
+      );
+      await Promise.resolve();
+      expect(sentPayloads).toEqual([{ mode: 'auto', previousMode: 'ask' }]);
+
+      let releaseNewerSession: (() => void) | undefined;
+      const newerSessionGate = new Promise<void>((resolve) => {
+        releaseNewerSession = resolve;
+      });
+      const newerApplier = jest.fn(() => Promise.resolve());
+      const newerRemoteFullAccess = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        { id: 892 },
+        newerApplier,
+        async () => {
+          await newerSessionGate;
+          return session;
+        },
+      );
+
+      // Pairing ends before the newer request acquires its session and runs its
+      // pre-dispatch pairing check.
+      paired = false;
+
+      resolveOlderDaemon?.({
+        ...target,
+        mode: 'auto',
+        isDowngrade: false,
+        revokesFullAccess: false,
+        policyRevision: 1,
+      });
+      await expect(olderAuto).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+
+      releaseNewerSession?.();
+      await newerRemoteFullAccess;
+
+      expect(olderApplier).not.toHaveBeenCalled();
+      expect(newerApplier).not.toHaveBeenCalled();
+      expect(sentPayloads).toEqual([
+        { mode: 'auto', previousMode: 'ask' },
+        { mode: 'ask', previousMode: 'auto' },
+      ]);
+
+      // (b) Cold chat (no live mode yet): an older Ask request superseded by an
+      //     unpaired pending Full Access request must not escalate the daemon.
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      sentPayloads.length = 0;
+      paired = true;
+      let resolveColdOlder: ((value: unknown) => void) | undefined;
+      const coldOlderGate = new Promise<unknown>((resolve) => {
+        resolveColdOlder = resolve;
+      });
+      const coldSession = makeSession({
+        instruction: jest.fn(
+          (
+            _name: string,
+            params: { mode: string; previousMode?: string },
+            options?: { markDispatched?: () => void },
+          ) => {
+            options?.markDispatched?.();
+            sentPayloads.push({
+              mode: params.mode,
+              ...(params.previousMode !== undefined && {
+                previousMode: params.previousMode,
+              }),
+            });
+            if (sentPayloads.length === 1) {
+              return coldOlderGate;
+            }
+            return Promise.resolve({
+              ...target,
+              mode: params.mode,
+              isDowngrade: false,
+              revokesFullAccess: false,
+              policyRevision: sentPayloads.length,
+            });
+          },
+        ),
+      });
+      const coldOlderAsk = setApprovalModeInDaemon(
+        { ...target, mode: 'ask' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(coldSession),
+      );
+      await Promise.resolve();
+
+      let releaseColdNewer: (() => void) | undefined;
+      const coldNewerGate = new Promise<void>((resolve) => {
+        releaseColdNewer = resolve;
+      });
+      const coldNewerRemote = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        { id: 892 },
+        () => Promise.resolve(),
+        async () => {
+          await coldNewerGate;
+          return coldSession;
+        },
+      );
+      paired = false;
+      resolveColdOlder?.({
+        ...target,
+        mode: 'ask',
+        isDowngrade: false,
+        revokesFullAccess: false,
+        policyRevision: 1,
+      });
+      await coldOlderAsk;
+      releaseColdNewer?.();
+      await coldNewerRemote;
+      expect(sentPayloads).toEqual([{ mode: 'ask' }]);
+
+      // (c) A stricter pending downgrade (Ask while live mode is still Auto)
+      //     continues to reconcile an in-flight Full Access request down to Ask.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'auto',
+      );
+      sentPayloads.length = 0;
+      let resolveDowngradeOlder: ((value: unknown) => void) | undefined;
+      const downgradeOlderGate = new Promise<unknown>((resolve) => {
+        resolveDowngradeOlder = resolve;
+      });
+      const downgradeSession = makeSession({
+        instruction: jest.fn(
+          (
+            _name: string,
+            params: { mode: string; previousMode?: string },
+            options?: { markDispatched?: () => void },
+          ) => {
+            options?.markDispatched?.();
+            sentPayloads.push({
+              mode: params.mode,
+              ...(params.previousMode !== undefined && {
+                previousMode: params.previousMode,
+              }),
+            });
+            if (sentPayloads.length === 1) {
+              return downgradeOlderGate;
+            }
+            return Promise.resolve({
+              ...target,
+              mode: params.mode,
+              isDowngrade: true,
+              revokesFullAccess: true,
+              policyRevision: sentPayloads.length,
+            });
+          },
+        ),
+      });
+      const olderFullAccess = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(downgradeSession),
+      );
+      await Promise.resolve();
+      beginApprovalModeTransition(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'ask',
+      );
+      resolveDowngradeOlder?.({
+        ...target,
+        mode: 'full-access',
+        isDowngrade: false,
+        revokesFullAccess: false,
+        policyRevision: 1,
+      });
+      await expect(olderFullAccess).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      expect(sentPayloads).toEqual([
+        { mode: 'full-access', previousMode: 'auto' },
+        { mode: 'ask', previousMode: 'full-access' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      guardSpy.mockRestore();
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('a superseded older escalation never reconciles the daemon below a newer request already sent to it (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode, setLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+
+    const target = {
+      projectId: 'ws-supersede-sent',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'ask',
+      );
+      let resolveOlderDaemon: ((value: unknown) => void) | undefined;
+      const olderDaemonGate = new Promise<unknown>((resolve) => {
+        resolveOlderDaemon = resolve;
+      });
+      let newerSent: (() => void) | undefined;
+      const newerSentGate = new Promise<void>((resolve) => {
+        newerSent = resolve;
+      });
+      const sentPayloads: Array<{ mode: string; previousMode?: string }> = [];
+      const session = makeSession({
+        instruction: jest.fn(
+          (
+            _name: string,
+            params: { mode: string; previousMode?: string },
+            options?: { markDispatched?: () => void },
+          ) => {
+            options?.markDispatched?.();
+            sentPayloads.push({
+              mode: params.mode,
+              ...(params.previousMode !== undefined && {
+                previousMode: params.previousMode,
+              }),
+            });
+            if (sentPayloads.length === 1) {
+              return olderDaemonGate;
+            }
+            if (params.mode === 'full-access') {
+              newerSent?.();
+            }
+            return Promise.resolve({
+              ...target,
+              mode: params.mode,
+              isDowngrade: params.mode === 'ask',
+              revokesFullAccess: params.mode === 'ask',
+              policyRevision: sentPayloads.length,
+            });
+          },
+        ),
+      });
+
+      // An older Auto request is in flight on the daemon.
+      const olderApplier = jest.fn(() => Promise.resolve());
+      const olderAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        olderApplier,
+        () => Promise.resolve(session),
+      );
+      await Promise.resolve();
+
+      // A newer Full Access request supersedes it and reaches the daemon
+      // first; its local apply is still pending.
+      let releaseNewerApply: (() => void) | undefined;
+      const newerApplyGate = new Promise<void>((resolve) => {
+        releaseNewerApply = resolve;
+      });
+      const newerApplier = jest.fn(() => newerApplyGate);
+      const newerFullAccess = setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        newerApplier,
+        () => Promise.resolve(session),
+      );
+      await newerSentGate;
+
+      // The older reply arrives late. It must not send Ask over the newer
+      // request the daemon already holds.
+      resolveOlderDaemon?.({
+        ...target,
+        mode: 'auto',
+        isDowngrade: false,
+        revokesFullAccess: false,
+        policyRevision: 1,
+      });
+      await expect(olderAuto).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      releaseNewerApply?.();
+      await newerFullAccess;
+
+      expect(olderApplier).not.toHaveBeenCalled();
+      expect(newerApplier).toHaveBeenCalledTimes(1);
+      expect(sentPayloads).toEqual([
+        { mode: 'auto', previousMode: 'ask' },
+        { mode: 'full-access', previousMode: 'ask' },
+      ]);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('sends no rule change once Remote Control pairing ends during the authority snapshot read (CAN-9909)', async () => {
+    const bridgeWindow =
+      await import('../../remote-control/host/bridge-window');
+    const { addApprovalRuleInDaemon, removeApprovalRuleInDaemon } =
+      await import('../daemon-approvals-route');
+    const instruction = jest.fn(() => Promise.resolve({ revision: 1 }));
+    const sessionProvider = jest.fn(() =>
+      Promise.resolve(makeSession({ instruction })),
+    );
+    // Paired at IPC entry, before the session and right after it; the pairing
+    // ends while the route reads the authority snapshot it keeps for an
+    // uncertain outcome, so the next check refuses.
+    let checks = 0;
+    const guardSpy = jest
+      .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+      .mockImplementation((sender) =>
+        sender.id === 893
+          ? (): boolean => {
+              checks += 1;
+              return checks <= 3;
+            }
+          : undefined,
+      );
+    try {
+      await addApprovalRuleInDaemon(
+        { scope: 'project', workspaceId: 'ws-unpair-snapshot', rule },
+        { id: 893 },
+        sessionProvider,
+      );
+      checks = 0;
+      await addApprovalRuleInDaemon(
+        { scope: 'global', rule },
+        { id: 893 },
+        sessionProvider,
+      );
+      checks = 0;
+      await removeApprovalRuleInDaemon(
+        { scope: 'global', ruleId: rule.id },
+        { id: 893 },
+        sessionProvider,
+      );
+      expect(sessionProvider).toHaveBeenCalledTimes(3);
+      expect(instruction).not.toHaveBeenCalled();
+    } finally {
+      guardSpy.mockRestore();
+    }
+  });
+
+  it('refuses a rule change as certainly unsent when its session closed before the send, queuing no replay (CAN-9909)', async () => {
+    const { addApprovalRuleInDaemon } =
+      await import('../daemon-approvals-route');
+    const controller = new AbortController();
+    controller.abort();
+    const instruction = jest.fn(() =>
+      Promise.reject(new Error('session closed')),
+    );
+    const closedSession = makeSession({ instruction, controller });
+    await expect(
+      addApprovalRuleInDaemon({ scope: 'global', rule }, localSender, () =>
+        Promise.resolve(closedSession),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    await expect(
+      addApprovalRuleInDaemon(
+        { scope: 'project', workspaceId: 'ws-closed-session', rule },
+        localSender,
+        () => Promise.resolve(closedSession),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['before settlement starts', false],
+    ['while settlement acquires its session', true],
+  ])(
+    'settles an uncertain global rule change from a Remote Control sender unpaired %s by re-reading only, never replaying it (CAN-9909)',
+    async (_when, unpairDuringSession) => {
+      const bridgeWindow =
+        await import('../../remote-control/host/bridge-window');
+      const { addApprovalRuleInDaemon } =
+        await import('../daemon-approvals-route');
+      const {
+        hasUnsettledDaemonPreferencesWrite,
+        readPreferencesFile,
+        resetPreferencesLoadErrorForTests,
+        updatePreferencesFile,
+      } = await import('../../lib/preferences-store');
+
+      const remoteAllow = { ...rule, id: 'rule-unpaired-replay-allow' };
+      resetPreferencesLoadErrorForTests();
+      await updatePreferencesFile(() => ({
+        localMemoryEnabled: false,
+        globalApprovalRules: [],
+      }));
+
+      const seenKeys: string[] = [];
+      const dropController = new AbortController();
+      const droppingSession = makeSession({
+        controller: dropController,
+        instruction: jest.fn((_name: string, params: unknown) => {
+          const meta = (params as { _meta?: { idempotencyKey?: string } })
+            ._meta;
+          if (meta?.idempotencyKey) seenKeys.push(meta.idempotencyKey);
+          dropController.abort();
+          return Promise.reject(new Error('socket closed mid-write'));
+        }),
+      });
+      const replayInstruction = jest.fn((_name: string, params: unknown) => {
+        const meta = (params as { _meta?: { idempotencyKey?: string } })._meta;
+        if (meta?.idempotencyKey) seenKeys.push(meta.idempotencyKey);
+        return Promise.resolve({
+          scope: 'global',
+          workspaceId: null,
+          ruleId: remoteAllow.id,
+          policyRevision: 1,
+        });
+      });
+      const reconnectedSession = makeSession({
+        instruction: replayInstruction,
+      });
+      let paired = true;
+      let firstCall = true;
+      const sessionProvider = (): Promise<typeof droppingSession> => {
+        if (firstCall) {
+          firstCall = false;
+          return Promise.resolve(droppingSession);
+        }
+        if (unpairDuringSession) paired = false;
+        return Promise.resolve(reconnectedSession);
+      };
+      const guardSpy = jest
+        .spyOn(bridgeWindow, 'remoteBridgeCommitGuard')
+        .mockImplementation((sender) =>
+          sender.id === 894 ? (): boolean => paired : undefined,
+        );
+      try {
+        await expect(
+          addApprovalRuleInDaemon(
+            { scope: 'global', rule: remoteAllow },
+            { id: 894 },
+            sessionProvider,
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          },
+        });
+        expect(hasUnsettledDaemonPreferencesWrite()).toBe(true);
+
+        // The controller unpairs; the next local save settles the latch by
+        // re-reading the daemon's committed document without replaying.
+        if (!unpairDuringSession) paired = false;
+        await updatePreferencesFile(() => ({ localMemoryEnabled: true }));
+        expect(replayInstruction).not.toHaveBeenCalled();
+        expect(seenKeys).toHaveLength(1);
+        expect(hasUnsettledDaemonPreferencesWrite()).toBe(false);
+        const persisted = await readPreferencesFile();
+        expect(persisted.localMemoryEnabled).toBe(true);
+        expect(
+          persisted.globalApprovalRules.some(
+            (item) => item.id === remoteAllow.id,
+          ),
+        ).toBe(false);
+      } finally {
+        guardSpy.mockRestore();
+        resetPreferencesLoadErrorForTests();
+      }
+    },
+  );
+
+  it('restricts a chat with no live mode to Ask locally first, even while the daemon is unavailable (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+    const target = {
+      projectId: 'ws-cold-ask',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      const applyLocalMode = jest.fn(() => Promise.resolve());
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'ask' },
+          localSender,
+          applyLocalMode,
+          () => Promise.resolve(null),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(applyLocalMode).toHaveBeenCalledTimes(1);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('restricts a chat with no live mode to Ask locally when its Auto change fails without the daemon (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+    const target = {
+      projectId: 'ws-cold-auto',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      const appliedModes: string[] = [];
+      const applyLocalMode = jest.fn((req: { mode: string }) => {
+        appliedModes.push(req.mode);
+        return Promise.resolve();
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'auto' },
+          localSender,
+          applyLocalMode,
+          () => Promise.resolve(null),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      const failingSession = makeSession({
+        instruction: jest.fn(() =>
+          Promise.reject(new Error('socket closed mid-write')),
+        ),
+      });
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'auto' },
+          localSender,
+          applyLocalMode,
+          () => Promise.resolve(failingSession),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(appliedModes).toEqual(['ask', 'ask']);
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('leaves a chat to a newer change when its older no-live Auto change fails, and reports an overtaken escalation as not applied (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const {
+      beginApprovalModeTransition,
+      clearLiveApprovalMode,
+      endApprovalModeTransition,
+      setLiveApprovalMode,
+    } = await import('../../approvals/live-approval-modes');
+    const target = {
+      projectId: 'ws-overtaken-auto',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    try {
+      // (a) The older no-live Auto change fails after a newer change began:
+      //     nothing more is applied over that newer change.
+      let rejectOlder: ((error: Error) => void) | undefined;
+      let olderSent: (() => void) | undefined;
+      const olderSentGate = new Promise<void>((resolve) => {
+        olderSent = resolve;
+      });
+      const failingSession = makeSession({
+        instruction: jest.fn(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectOlder = reject;
+              olderSent?.();
+            }),
+        ),
+      });
+      const applyLocalMode = jest.fn(() => Promise.resolve());
+      const olderAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        applyLocalMode,
+        () => Promise.resolve(failingSession),
+      );
+      await olderSentGate;
+      const newerGeneration = beginApprovalModeTransition(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'full-access',
+      );
+      rejectOlder?.(new Error('socket closed mid-write'));
+      await expect(olderAuto).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      // Only the Ask restriction made before the daemon call: nothing is
+      // applied over the newer change after the failure.
+      expect(applyLocalMode).toHaveBeenCalledTimes(1);
+      endApprovalModeTransition(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        newerGeneration,
+      );
+
+      // (b) An escalation overtaken while the daemon held it never applies
+      //     and is reported as not applied.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'ask',
+      );
+      let resolveOlder: ((value: unknown) => void) | undefined;
+      let gatedSent: (() => void) | undefined;
+      const gatedSentGate = new Promise<void>((resolve) => {
+        gatedSent = resolve;
+      });
+      const gatedModes: string[] = [];
+      const gatedSession = makeSession({
+        instruction: jest.fn((_name: string, params: { mode: string }) => {
+          gatedModes.push(params.mode);
+          if (gatedModes.length > 1) {
+            return Promise.resolve({
+              ...target,
+              mode: params.mode,
+              isDowngrade: true,
+              revokesFullAccess: false,
+              policyRevision: gatedModes.length,
+            });
+          }
+          return new Promise((resolve) => {
+            resolveOlder = resolve;
+            gatedSent?.();
+          });
+        }),
+      });
+      const overtakenApplier = jest.fn(() => Promise.resolve());
+      const overtaken = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        overtakenApplier,
+        () => Promise.resolve(gatedSession),
+      );
+      await gatedSentGate;
+      const fullAccessGeneration = beginApprovalModeTransition(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'full-access',
+      );
+      resolveOlder?.({
+        ...target,
+        mode: 'auto',
+        isDowngrade: false,
+        revokesFullAccess: false,
+        policyRevision: 1,
+      });
+      await expect(overtaken).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      expect(overtakenApplier).not.toHaveBeenCalled();
+      // The daemon is reconciled back to the chat's committed Ask.
+      expect(gatedModes).toEqual(['auto', 'ask']);
+      endApprovalModeTransition(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        fullAccessGeneration,
+      );
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('fails a restriction the local applier abandoned rather than report it applied (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+    const target = {
+      projectId: 'ws-cold-ask-abandoned',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const instruction = jest.fn(() =>
+      Promise.resolve({
+        ...target,
+        mode: 'ask',
+        isDowngrade: true,
+        revokesFullAccess: true,
+        policyRevision: 1,
+      }),
+    );
+    try {
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'ask' },
+          localSender,
+          (_req, options) => {
+            options?.onAbandoned?.();
+            return Promise.resolve();
+          },
+          () => Promise.resolve(makeSession({ instruction })),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('reports an older change as not applied once a newer one for the chat started while it waited (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const { setApprovalModeInDaemon } =
+      await import('../daemon-approvals-route');
+    const { clearLiveApprovalMode, setLiveApprovalMode } =
+      await import('../../approvals/live-approval-modes');
+    const target = {
+      projectId: 'ws-newer-started',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+    };
+    clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const reply = (mode: string): unknown => ({
+      ...target,
+      mode,
+      isDowngrade: mode !== 'full-access',
+      revokesFullAccess: mode !== 'full-access',
+      policyRevision: 1,
+    });
+    try {
+      // (a) An Ask downgrade's daemon reply stalls while a newer Full Access
+      //     change completes: the older Ask is not reported as applied.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'auto',
+      );
+      let releaseAsk: (() => void) | undefined;
+      let askSent: (() => void) | undefined;
+      const askSentGate = new Promise<void>((resolve) => {
+        askSent = resolve;
+      });
+      const sentModes: string[] = [];
+      const session = makeSession({
+        instruction: jest.fn((_name: string, params: { mode: string }) => {
+          sentModes.push(params.mode);
+          if (params.mode === 'ask' && releaseAsk === undefined) {
+            return new Promise((resolve) => {
+              releaseAsk = (): void => resolve(reply('ask'));
+              askSent?.();
+            });
+          }
+          return Promise.resolve(reply(params.mode));
+        }),
+      });
+      const olderAsk = setApprovalModeInDaemon(
+        { ...target, mode: 'ask' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(session),
+      );
+      await askSentGate;
+      await setApprovalModeInDaemon(
+        { ...target, mode: 'full-access' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(session),
+      );
+      releaseAsk?.();
+      await expect(olderAsk).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+
+      // (b) A no-live Auto change waits on its Ask restriction while a newer
+      //     Ask request starts: the older Auto never reaches the daemon.
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      sentModes.length = 0;
+      let releaseRestriction: (() => void) | undefined;
+      let restricting: (() => void) | undefined;
+      const restrictingGate = new Promise<void>((resolve) => {
+        restricting = resolve;
+      });
+      const olderAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        (request) => {
+          if (request.mode !== 'ask') return Promise.resolve();
+          return new Promise<void>((resolve) => {
+            releaseRestriction = resolve;
+            restricting?.();
+          });
+        },
+        () => Promise.resolve(session),
+      );
+      await restrictingGate;
+      const newerAsk = setApprovalModeInDaemon(
+        { ...target, mode: 'ask' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(session),
+      );
+      releaseRestriction?.();
+      await expect(olderAuto).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      await newerAsk;
+      expect(sentModes).not.toContain('auto');
+
+      // (c) An Auto downgrade's reply arrives after a newer Ask restricted
+      //     this machine but before that Ask reached the daemon: the Auto is
+      //     not reported as applied.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'full-access',
+      );
+      let releaseAuto: (() => void) | undefined;
+      let autoSent: (() => void) | undefined;
+      const autoSentGate = new Promise<void>((resolve) => {
+        autoSent = resolve;
+      });
+      const autoSession = makeSession({
+        instruction: jest.fn((_name: string, params: { mode: string }) => {
+          if (params.mode === 'auto') {
+            return new Promise((resolve) => {
+              releaseAuto = (): void => resolve(reply('auto'));
+              autoSent?.();
+            });
+          }
+          return Promise.resolve(reply(params.mode));
+        }),
+      });
+      const olderAutoDowngrade = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(autoSession),
+      );
+      await autoSentGate;
+      let releaseNewerSession: (() => void) | undefined;
+      const newerSessionGate = new Promise<void>((resolve) => {
+        releaseNewerSession = resolve;
+      });
+      const newerLocalAsk = setApprovalModeInDaemon(
+        { ...target, mode: 'ask' },
+        localSender,
+        () => Promise.resolve(),
+        async () => {
+          await newerSessionGate;
+          return autoSession;
+        },
+      );
+      releaseAuto?.();
+      await expect(olderAutoDowngrade).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+      releaseNewerSession?.();
+      await newerLocalAsk;
+
+      // (d) The newer Ask restricts this machine and fails without the daemon
+      //     before the older Auto reply arrives: the Auto is still not
+      //     reported as applied.
+      setLiveApprovalMode(
+        target.projectId,
+        target.worktreeId,
+        target.chatId,
+        'full-access',
+      );
+      let releaseLateAuto: (() => void) | undefined;
+      let lateAutoSent: (() => void) | undefined;
+      const lateAutoSentGate = new Promise<void>((resolve) => {
+        lateAutoSent = resolve;
+      });
+      const lateSession = makeSession({
+        instruction: jest.fn((_name: string, params: { mode: string }) => {
+          if (params.mode === 'auto') {
+            return new Promise((resolve) => {
+              releaseLateAuto = (): void => resolve(reply('auto'));
+              lateAutoSent?.();
+            });
+          }
+          return Promise.resolve(reply(params.mode));
+        }),
+      });
+      const lateAuto = setApprovalModeInDaemon(
+        { ...target, mode: 'auto' },
+        localSender,
+        () => Promise.resolve(),
+        () => Promise.resolve(lateSession),
+      );
+      await lateAutoSentGate;
+      await expect(
+        setApprovalModeInDaemon(
+          { ...target, mode: 'ask' },
+          localSender,
+          () => Promise.resolve(),
+          () => Promise.resolve(null),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      releaseLateAuto?.();
+      await expect(lateAuto).rejects.toMatchObject({
+        payload: { kind: 'conflict' },
+      });
+    } finally {
+      clearLiveApprovalMode(target.projectId, target.worktreeId, target.chatId);
+      platformSpy.mockRestore();
+    }
+  });
+
+  it('never resends an uncertain widening global rule change: it is only adopted if the daemon committed it (CAN-9909)', async () => {
+    const { addApprovalRuleInDaemon } =
+      await import('../daemon-approvals-route');
+    const {
+      hasUnsettledDaemonPreferencesWrite,
+      resetPreferencesLoadErrorForTests,
+      updatePreferencesFile,
+    } = await import('../../lib/preferences-store');
+    const rememberedAllow = { ...rule, id: 'rule-uncertain-allow' };
+    resetPreferencesLoadErrorForTests();
+    await updatePreferencesFile(() => ({
+      localMemoryEnabled: false,
+      globalApprovalRules: [],
+    }));
+    const dropController = new AbortController();
+    const droppingSession = makeSession({
+      controller: dropController,
+      instruction: jest.fn(() => {
+        dropController.abort();
+        return Promise.reject(new Error('socket closed mid-write'));
+      }),
+    });
+    const replayInstruction = jest.fn(() =>
+      Promise.resolve({
+        scope: 'global',
+        workspaceId: null,
+        ruleId: rememberedAllow.id,
+        policyRevision: 1,
+      }),
+    );
+    let firstCall = true;
+    const sessionProvider = (): Promise<typeof droppingSession> => {
+      if (firstCall) {
+        firstCall = false;
+        return Promise.resolve(droppingSession);
+      }
+      return Promise.resolve(makeSession({ instruction: replayInstruction }));
+    };
+    try {
+      await expect(
+        addApprovalRuleInDaemon(
+          { scope: 'global', rule: rememberedAllow },
+          localSender,
+          sessionProvider,
+        ),
+      ).rejects.toMatchObject({
+        payload: { retry: { kind: 'same_idempotency_key' } },
+      });
+      expect(hasUnsettledDaemonPreferencesWrite()).toBe(true);
+      await updatePreferencesFile(() => ({ localMemoryEnabled: true }));
+      expect(replayInstruction).not.toHaveBeenCalled();
+      expect(hasUnsettledDaemonPreferencesWrite()).toBe(false);
+    } finally {
+      resetPreferencesLoadErrorForTests();
+    }
+  });
+
+  it('refuses rule add and remove on a host it cannot identify, with no in-process writer (CAN-9909)', async () => {
+    const platform = await import('@canopy/core-platform');
+    const platformSpy = jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockImplementation(() => {
+        throw new Error('unknown host');
+      });
+    const { addApprovalRuleInDaemon, removeApprovalRuleInDaemon } =
+      await import('../daemon-approvals-route');
+    const sessionProvider = jest.fn(() => Promise.resolve(makeSession({})));
+    try {
+      await expect(
+        addApprovalRuleInDaemon(
+          { scope: 'project', workspaceId: 'ws-unknown', rule },
+          localSender,
+          sessionProvider,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        removeApprovalRuleInDaemon(
+          { scope: 'global', ruleId: rule.id },
+          localSender,
+          sessionProvider,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(sessionProvider).not.toHaveBeenCalled();
+    } finally {
+      platformSpy.mockRestore();
     }
   });
 });
@@ -18218,7 +20464,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
       ),
     };
 
-    const inProcess = jest.fn();
     const result = await runHookInDaemon(
       {
         target: 'project',
@@ -18241,14 +20486,13 @@ describe('daemon hook runs route (CAN-3166)', () => {
           seenComplete.push({ hook, result: res });
         },
       },
-      inProcess,
       {
         select: () => true,
         session: () =>
           Promise.resolve(
             fakeSession as unknown as Parameters<
               typeof runHookInDaemon
-            >[4] extends { session?: () => Promise<infer C> }
+            >[3] extends { session?: () => Promise<infer C> }
               ? C
               : never,
           ),
@@ -18262,7 +20506,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
       'openStream',
       'instruction:core.initiatedWork.hookRun.start',
     ]);
-    expect(inProcess).not.toHaveBeenCalled();
     expect(result).toEqual({
       success: true,
       stopped: false,
@@ -18283,7 +20526,7 @@ describe('daemon hook runs route (CAN-3166)', () => {
     expect(close).toHaveBeenCalled();
   });
 
-  it('selects Windows (CAN-9905), and on Windows a desktop attached to a daemon it did not spawn runs the hook in process before anything is sent', async () => {
+  it('selects Windows (CAN-9905), and on Windows a desktop attached to a daemon it did not spawn fails closed before anything is sent (CAN-9909)', async () => {
     const { DAEMON_HOOK_RUNS_PLATFORMS, runHookInDaemon } =
       await import('../daemon-hooks-route');
     expect(DAEMON_HOOK_RUNS_PLATFORMS).toEqual({
@@ -18300,16 +20543,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
       instruction: jest.fn(),
       openStream: jest.fn(),
     };
-    const inProcess = jest.fn(() =>
-      Promise.resolve({
-        success: true,
-        stopped: false,
-        exitCode: 0,
-        output: 'in-process',
-        timedOut: false,
-        durationMs: 1,
-      }),
-    );
     await expect(
       runHookInDaemon(
         {
@@ -18320,41 +20553,29 @@ describe('daemon hook runs route (CAN-3166)', () => {
         },
         WINDOW_CALLER,
         {},
-        inProcess,
         {
           select: () => DAEMON_HOOK_RUNS_PLATFORMS.win32,
           session: () =>
             Promise.resolve(
               attached as unknown as Parameters<
                 typeof runHookInDaemon
-              >[4] extends { session?: () => Promise<infer C> }
+              >[3] extends { session?: () => Promise<infer C> }
                 ? C
                 : never,
             ),
           assertGates: () => undefined,
         },
       ),
-    ).resolves.toMatchObject({ output: 'in-process' });
-    expect(inProcess).toHaveBeenCalledTimes(1);
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
     expect(attached.instruction).not.toHaveBeenCalled();
     expect(attached.openStream).not.toHaveBeenCalled();
   });
 
-  it('falls back to in-process on hostActionRequired, and never falls back after disconnect mid-run', async () => {
+  it('refuses on hostActionRequired with nothing run in process (CAN-9909), and fails a run disconnected mid-run as outcome unknown', async () => {
     const { runHookInDaemon } = await import('../daemon-hooks-route');
     const { CanopyClientError } = await import('@canopy/core-client');
 
-    // hostActionRequired falls back cleanly before any side effects.
-    const hostActionFallback = jest.fn(() =>
-      Promise.resolve({
-        success: true,
-        stopped: false,
-        exitCode: 0,
-        output: 'chat-fallback',
-        timedOut: false,
-        durationMs: 2,
-      }),
-    );
+    // hostActionRequired: the daemon's refusal stands; main runs nothing.
     const hostActionSession = {
       signal: new AbortController().signal,
       manifest: {
@@ -18391,14 +20612,13 @@ describe('daemon hook runs route (CAN-3166)', () => {
         },
         WINDOW_CALLER,
         {},
-        hostActionFallback,
         {
           select: () => true,
           session: () =>
             Promise.resolve(
               hostActionSession as unknown as Parameters<
                 typeof runHookInDaemon
-              >[4] extends { session?: () => Promise<infer C> }
+              >[3] extends { session?: () => Promise<infer C> }
                 ? C
                 : never,
             ),
@@ -18407,12 +20627,13 @@ describe('daemon hook runs route (CAN-3166)', () => {
           assertGates: () => undefined,
         },
       ),
-    ).resolves.toMatchObject({ output: 'chat-fallback' });
-    expect(hostActionFallback).toHaveBeenCalledTimes(1);
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+    });
+    expect(hostActionSession.instruction).toHaveBeenCalledTimes(1);
 
-    // Mid-run disconnect does NOT fall back (prevents double command execution).
+    // Mid-run disconnect is never re-run (prevents double command execution).
     const disconnectedController = new AbortController();
-    const midRunFallback = jest.fn();
     const midRunSession = {
       signal: disconnectedController.signal,
       manifest: {
@@ -18443,14 +20664,13 @@ describe('daemon hook runs route (CAN-3166)', () => {
         },
         WINDOW_CALLER,
         {},
-        midRunFallback,
         {
           select: () => true,
           session: () =>
             Promise.resolve(
               midRunSession as unknown as Parameters<
                 typeof runHookInDaemon
-              >[4] extends { session?: () => Promise<infer C> }
+              >[3] extends { session?: () => Promise<infer C> }
                 ? C
                 : never,
             ),
@@ -18460,7 +20680,7 @@ describe('daemon hook runs route (CAN-3166)', () => {
         },
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    expect(midRunFallback).not.toHaveBeenCalled();
+    expect(midRunSession.instruction).toHaveBeenCalledTimes(1);
   });
 
   describe('H1b manual firings (CAN-9913)', () => {
@@ -18604,18 +20824,15 @@ describe('daemon hook runs route (CAN-3166)', () => {
           );
           return { runId: params.runId, result: OK };
         });
-        const inProcess = jest.fn();
         const window = { id: 1 };
         await expect(
           runHookInDaemon(
             REQUEST,
             WINDOW_CALLER,
             { getWindow: () => window as never },
-            inProcess,
             manualDeps(session) as never,
           ),
         ).resolves.toMatchObject({ success: true });
-        expect(inProcess).not.toHaveBeenCalled();
         expect(session.instruction).toHaveBeenCalledWith(
           'core.initiatedWork.hookRun.start',
           expect.objectContaining({
@@ -18713,13 +20930,11 @@ describe('daemon hook runs route (CAN-3166)', () => {
             answers.push(await running);
             return { runId: params.runId, result: OK };
           });
-          const inProcess = jest.fn();
           await expect(
             runHookInDaemon(
               REQUEST,
               REMOTE_CALLER,
               {},
-              inProcess,
               manualDeps(session, {
                 manualRunOptions: (): Promise<unknown> =>
                   Promise.resolve({
@@ -18734,7 +20949,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
               }) as never,
             ),
           ).resolves.toMatchObject({ success: true });
-          expect(inProcess).not.toHaveBeenCalled();
           expect(ptys).toHaveLength(1);
           expect(ptys[0].opts).toMatchObject({
             script: 'vim',
@@ -18823,7 +21037,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
             REQUEST,
             REMOTE_CALLER,
             {},
-            jest.fn(),
             manualDeps(session, {
               manualRunOptions: (): Promise<unknown> =>
                 Promise.resolve(hookWith(reads++ === 0 ? 'vim' : 'rm -rf x')),
@@ -18891,7 +21104,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
             REQUEST,
             REMOTE_CALLER,
             {},
-            jest.fn(),
             manualDeps(session, {
               manualRunOptions: (): Promise<unknown> =>
                 Promise.resolve({
@@ -18920,7 +21132,7 @@ describe('daemon hook runs route (CAN-3166)', () => {
       });
     });
 
-    it('an older daemon gets no manual firing and its hostActionRequired still runs the hook in process (R5); an unreadable owner sends none', async () => {
+    it('an older daemon gets no manual firing, and its hostActionRequired is refused with nothing run in process (CAN-9909); an unreadable owner sends none', async () => {
       const { runHookInDaemon } = await import('../daemon-hooks-route');
       const { CanopyClientError } = await import('@canopy/core-client');
       const refuse = (): Promise<never> =>
@@ -18944,19 +21156,16 @@ describe('daemon hook runs route (CAN-3166)', () => {
         ],
       ] as const) {
         const session = manualSession(revision, refuse);
-        const inProcess = jest.fn(() =>
-          Promise.resolve({ ...OK, output: 'in-process' }),
-        );
         await expect(
           runHookInDaemon(
             REQUEST,
             WINDOW_CALLER,
             {},
-            inProcess,
             manualDeps(session, extra) as never,
           ),
-        ).resolves.toMatchObject({ output: 'in-process' });
-        expect(inProcess).toHaveBeenCalledTimes(1);
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+        });
         const [, params] = session.instruction.mock.calls[0] as [
           string,
           object,
@@ -19047,26 +21256,17 @@ describe('daemon hook runs route (CAN-3166)', () => {
     ).resolves.toMatchObject({ stopped: true });
     expect(stopFallback).toHaveBeenCalledTimes(1);
 
-    const listFallback = jest.fn();
     const runs = await loadWorktreeHookRunsInDaemon(
       { projectId: 'proj-1', worktreeId: 'wt-1' },
       WINDOW_CALLER,
-      listFallback,
-      {
-        ...deps,
-        liveRunIds: (): string[] => ['electron-live-run-1'],
-      },
+      deps,
     );
-    expect(listFallback).not.toHaveBeenCalled();
     expect(runs).toHaveLength(1);
     expect(runs[0]?.hook.hookKey).toBe('project:pr:create');
+    // Main runs no hook (CAN-9909), so it names no live runs of its own.
     expect(fakeSession.query).toHaveBeenCalledWith(
       'core.initiatedWork.hookRun.list',
-      expect.objectContaining({
-        workspaceId: 'proj-1',
-        worktreeId: 'wt-1',
-        liveRunIds: ['electron-live-run-1'],
-      }),
+      { workspaceId: 'proj-1', worktreeId: 'wt-1' },
     );
 
     const depsFallback = jest.fn();
@@ -19196,7 +21396,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
           triggerName: 'pr:create',
         },
         {},
-        jest.fn(),
         {
           select: () => true,
           session: () =>
@@ -19227,16 +21426,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
       // in process, and the outage is still recorded on daemon health.
       const health = getElectronDaemonHealth();
       health.setConsumerEnabled('hook_runs', true);
-      const unreachableFallback = jest.fn(() =>
-        Promise.resolve({
-          success: true,
-          stopped: false,
-          exitCode: 0,
-          output: 'fallback-telemetry',
-          timedOut: false,
-          durationMs: 1,
-        }),
-      );
       const { markUnreachable } = await import('../electron-daemon-connection');
       const unreachableRun = runHookThroughCore(
         dispatcher,
@@ -19248,7 +21437,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
           triggerName: 'pr:create',
         },
         {},
-        unreachableFallback,
         {
           select: () => true,
           session: () => {
@@ -19265,7 +21453,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
           retry: { kind: 'same_idempotency_key' },
         },
       });
-      expect(unreachableFallback).not.toHaveBeenCalled();
       expect(health.isLatched()).toBe(true);
       expect(health.getStatus().state).toBe('unavailable');
 
@@ -19314,6 +21501,18 @@ describe('daemon hook runs route (CAN-3166)', () => {
       await expect(
         dispatcher.query(
           'core.initiatedWork.hookRun.inspectChatPluginDependencies',
+          { workspaceId: 'proj-disp', worktreeId: 'wt-disp' },
+          { caller: grantedWindowCaller },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+      await expect(
+        dispatcher.query(
+          'core.initiatedWork.hookRun.history',
           { workspaceId: 'proj-disp', worktreeId: 'wt-disp' },
           { caller: grantedWindowCaller },
         ),
@@ -19431,7 +21630,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
       buildEnv: () => NodeJS.ProcessEnv;
       assertGates: () => void;
       loadCatalogSummary: () => Promise<{ skills: []; marketplaces: [] }>;
-      liveRunIds: () => string[];
     } {
       return {
         select: () => true,
@@ -19442,7 +21640,6 @@ describe('daemon hook runs route (CAN-3166)', () => {
         assertGates: () => undefined,
         loadCatalogSummary: () =>
           Promise.resolve({ skills: [], marketplaces: [] }),
-        liveRunIds: () => [],
       };
     }
 
@@ -19459,25 +21656,20 @@ describe('daemon hook runs route (CAN-3166)', () => {
         const route = await import('../daemon-hooks-route');
         const session = daemonSession();
         const deps = routeDeps(() => Promise.resolve(session));
-        const runInProcess = jest.fn(() => Promise.resolve(result('local')));
         await expect(
-          route.runHookInDaemon(RUN_REQUEST, caller, {}, runInProcess, deps),
+          route.runHookInDaemon(RUN_REQUEST, caller, {}, deps),
         ).resolves.toMatchObject({ output: 'daemon' });
-        expect(runInProcess).not.toHaveBeenCalled();
         expect(session.instruction).toHaveBeenCalledWith(
           'core.initiatedWork.hookRun.start',
           expect.anything(),
           expect.anything(),
         );
 
-        const listInProcess = jest.fn(() => Promise.resolve([]));
         const runs = await route.loadWorktreeHookRunsInDaemon(
           { projectId: 'proj-1', worktreeId: 'wt-1' },
           caller,
-          listInProcess,
           deps,
         );
-        expect(listInProcess).not.toHaveBeenCalled();
         expect(runs.map((run) => run.outputLines)).toEqual([['daemon']]);
 
         const inspectInProcess = jest.fn();
@@ -19503,13 +21695,18 @@ describe('daemon hook runs route (CAN-3166)', () => {
         ]) {
           const inProcess = jest.fn();
           await expect(
-            route.runHookInDaemon(RUN_REQUEST, caller, {}, inProcess, deps),
+            route.runHookInDaemon(RUN_REQUEST, caller, {}, deps),
           ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
           await expect(
             route.loadWorktreeHookRunsInDaemon(
               { projectId: 'proj-1', worktreeId: 'wt-1' },
               caller,
-              inProcess,
+              deps,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          await expect(
+            route.readHookRunHistoryInDaemon(
+              { projectId: 'proj-1', worktreeId: 'wt-1' },
               deps,
             ),
           ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
@@ -19526,7 +21723,7 @@ describe('daemon hook runs route (CAN-3166)', () => {
       },
     );
 
-    it('a non-window run stays in process only on hostActionRequired or an older/unproven-peer daemon', async () => {
+    it('a non-window run is refused, never run in process, on hostActionRequired, an older or unproven-peer daemon or an unselected host (CAN-9909)', async () => {
       const route = await import('../daemon-hooks-route');
       const { CanopyClientError } = await import('@canopy/core-client');
       const hostAction = daemonSession({
@@ -19541,34 +21738,50 @@ describe('daemon hook runs route (CAN-3166)', () => {
           ),
         ),
       });
-      const hostActionInProcess = jest.fn(() =>
-        Promise.resolve(result('host-action')),
-      );
       await expect(
         route.runHookInDaemon(
           RUN_REQUEST,
           REMOTE_CALLER,
           {},
-          hostActionInProcess,
           routeDeps(() => Promise.resolve(hostAction)),
         ),
-      ).resolves.toMatchObject({ output: 'host-action' });
+      ).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+      });
       expect(hostAction.instruction).toHaveBeenCalledTimes(1);
-      expect(hostActionInProcess).toHaveBeenCalledTimes(1);
 
       const olderDaemon = daemonSession({ has: (): boolean => false });
-      const olderInProcess = jest.fn(() => Promise.resolve(result('older')));
       await expect(
         route.runHookInDaemon(
           RUN_REQUEST,
           REMOTE_CALLER,
           {},
-          olderInProcess,
           routeDeps(() => Promise.resolve(olderDaemon)),
         ),
-      ).resolves.toMatchObject({ output: 'older' });
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
       expect(olderDaemon.instruction).not.toHaveBeenCalled();
-      expect(olderInProcess).toHaveBeenCalledTimes(1);
+      await expect(
+        route.loadWorktreeHookRunsInDaemon(
+          { projectId: 'proj-1', worktreeId: 'wt-1' },
+          REMOTE_CALLER,
+          routeDeps(() => Promise.resolve(olderDaemon)),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(olderDaemon.query).not.toHaveBeenCalled();
+
+      const unselected = daemonSession();
+      await expect(
+        route.runHookInDaemon(
+          RUN_REQUEST,
+          REMOTE_CALLER,
+          {},
+          {
+            ...routeDeps(() => Promise.resolve(unselected)),
+            select: () => false,
+          },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(unselected.instruction).not.toHaveBeenCalled();
     });
 
     it.each([WINDOW_CALLER, ...NON_WINDOW_CALLERS])(
@@ -19627,6 +21840,421 @@ describe('daemon hook runs route (CAN-3166)', () => {
         }
       },
     );
+  });
+});
+
+import type * as StorageOwnershipModule from '@canopy/core-runtime/storage';
+import type * as ProtocolCanopyCoreModule from '@canopy/protocol/canopy-core';
+import type * as HookRecoveryErrorsModule from '@canopy/core-runtime/runtime/errors';
+
+describe('core-daemon is the sole writer and reader of hook_invocations (CAN-9909)', () => {
+  const HOOK = {
+    hookKey: 'project:pr:create',
+    triggerName: 'pr:create',
+    label: 'PR Created',
+    actions: [{ type: 'command' as const, command: 'echo hi' }],
+    target: 'project' as const,
+  };
+
+  it('no Electron main module holds a hook run store, writer or path to hook-invocations', () => {
+    const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+    const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+    const mainRoot = path.resolve(__dirname, '..', '..');
+    const forbidden = [
+      /\bHookInvocationStore\b/,
+      /\bgetHookInvocationsDir\b/,
+      /\bgetHookInvocationDir\b/,
+      /['"`]hook-invocations['"`]/,
+      /initiated-work\/hook-invocation-store['"]/,
+    ];
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          if (entry.name === '__tests__' || entry.name === '__scratch__')
+            continue;
+          walk(path.join(dir, entry.name));
+          continue;
+        }
+        if (!/\.tsx?$/.test(entry.name) || entry.name.endsWith('.d.ts'))
+          continue;
+        const file = path.join(dir, entry.name);
+        const text = fs.readFileSync(file, 'utf8');
+        for (const pattern of forbidden) {
+          if (pattern.test(text))
+            offenders.push(
+              `${path.relative(mainRoot, file)} ${String(pattern)}`,
+            );
+        }
+      }
+    };
+    walk(mainRoot);
+    expect(offenders).toEqual([]);
+  });
+
+  it('the compiled storage row names core-daemon as the only writer', () => {
+    const { STORAGE_OWNERSHIP } = jest.requireActual<
+      typeof StorageOwnershipModule
+    >('@canopy/core-runtime/storage');
+    const row: unknown = STORAGE_OWNERSHIP.find(
+      (candidate: { readonly id: string }) =>
+        candidate.id === 'hook_invocations',
+    );
+    expect(row).toMatchObject({
+      transitionOwner: 'daemon',
+      currentWriters: ['daemon'],
+    });
+  });
+
+  it('main reads run history only from the daemon, with the read grant session, and refuses an older daemon', async () => {
+    const { CORE_HOOK_RUN_QUERY_DEFINITIONS } = jest.requireActual<
+      typeof ProtocolCanopyCoreModule
+    >('@canopy/protocol/canopy-core');
+    expect(Object.keys(CORE_HOOK_RUN_QUERY_DEFINITIONS)).toContain(
+      'core.initiatedWork.hookRun.history',
+    );
+    const { readHookRunHistoryInDaemon } =
+      await import('../daemon-hooks-route');
+    const record = {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      hook: HOOK,
+      status: 'cancelled',
+      outputLines: ['gate said no'],
+      exitCode: 2,
+      timedOut: false,
+      durationMs: 4,
+      startedAt: '2026-12-19T00:00:00.000Z',
+      completedAt: '2026-12-19T00:00:01.000Z',
+      runId: 'run-1',
+      invocation: 'automatic',
+      operationId: 'op-1',
+      stoppedBy: 'commandGate',
+    };
+    const session = {
+      signal: new AbortController().signal,
+      manifest: { has: (): boolean => true },
+      query: jest.fn(() =>
+        Promise.resolve({
+          runs: [
+            record,
+            {
+              ...record,
+              runId: 'run-2',
+              hook: { ...HOOK, actions: [{ type: 'unknown-action' }] },
+            },
+          ],
+        }),
+      ),
+      openStream: jest.fn(),
+      instruction: jest.fn(),
+    };
+    const runs = await readHookRunHistoryInDaemon(
+      { projectId: 'proj-1', worktreeId: 'wt-1', operationId: 'op-1' },
+      {
+        select: () => true,
+        latched: () => false,
+        session: () => Promise.resolve(session as never),
+      },
+    );
+    expect(session.query).toHaveBeenCalledWith(
+      'core.initiatedWork.hookRun.history',
+      { workspaceId: 'proj-1', worktreeId: 'wt-1', operationId: 'op-1' },
+    );
+    // A run of an action this build can't show stays out of the list.
+    expect(runs).toEqual([
+      expect.objectContaining({
+        runId: 'run-1',
+        invocation: 'automatic',
+        operationId: 'op-1',
+        stoppedBy: 'commandGate',
+        status: 'cancelled',
+        outputLines: ['gate said no'],
+      }),
+    ]);
+
+    const older = {
+      ...session,
+      manifest: { has: (): boolean => false },
+      query: jest.fn(),
+    };
+    await expect(
+      readHookRunHistoryInDaemon(
+        { projectId: 'proj-1', worktreeId: 'wt-1' },
+        {
+          select: () => true,
+          latched: () => false,
+          session: () => Promise.resolve(older as never),
+        },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(older.query).not.toHaveBeenCalled();
+    await expect(
+      readHookRunHistoryInDaemon(
+        { projectId: 'proj-1', worktreeId: 'wt-1', runId: '../escape' },
+        {
+          select: () => true,
+          session: () => Promise.resolve(session as never),
+        },
+      ),
+    ).rejects.toThrow();
+  });
+
+  it('restart recovery waits through a daemon outage and records a finished run as completed, never as interrupted', async () => {
+    const { CanopyOperationError } = jest.requireActual<
+      typeof HookRecoveryErrorsModule
+    >('@canopy/core-runtime/runtime/errors');
+    const outage = (): Error =>
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The background service is unavailable.',
+        retry: { kind: 'same_request' },
+      });
+    const finished = {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      hook: HOOK,
+      status: 'success',
+      outputLines: [],
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 7,
+      startedAt: '2026-12-19T00:00:00.000Z',
+      completedAt: '2026-12-19T00:00:01.000Z',
+      runId: 'run-done',
+      invocation: 'automatic',
+      operationId: 'op-done',
+    };
+    const reads = jest.fn<Promise<unknown[]>, [unknown]>();
+    jest.doMock('../daemon-hooks-route', () => ({
+      readHookRunHistoryInDaemon: (request: unknown): Promise<unknown[]> =>
+        reads(request),
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createHookResumer } = await import('../../lib/hook-recovery');
+        const operation = {
+          operationId: 'op-done',
+          scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+          origin: {
+            kind: 'hook',
+            context: {
+              triggerName: 'pr:create',
+              target: 'project',
+              invocation: 'automatic',
+              projectOwner: { kind: 'personal' },
+            },
+          },
+        } as never;
+        const retry = { initialMs: 5, maxMs: 10, totalMs: 5_000 };
+        const resumer = createHookResumer(() => null, undefined, retry);
+
+        // The daemon is down twice, then answers: the run it finished before
+        // the restart is completed. A rejection here is what the engine
+        // records as lost (failed, interrupted) for good.
+        reads
+          .mockRejectedValueOnce(outage())
+          .mockRejectedValueOnce(outage())
+          .mockResolvedValueOnce([finished]);
+        await expect(resumer.reconcile(operation)).resolves.toMatchObject({
+          status: 'completed',
+          outcome: {
+            disposition: 'ran',
+            artifacts: [{ kind: 'runLog', id: 'run-done' }],
+            result: { status: 'succeeded' },
+          },
+        });
+        expect(reads).toHaveBeenCalledTimes(3);
+        expect(reads).toHaveBeenLastCalledWith({
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          operationId: 'op-done',
+          maxLines: 0,
+        });
+
+        // A failure that is not an outage is not waited for.
+        reads.mockReset().mockRejectedValueOnce(new Error('bad record'));
+        await expect(resumer.reconcile(operation)).rejects.toThrow(
+          'bad record',
+        );
+        expect(reads).toHaveBeenCalledTimes(1);
+
+        // An outage longer than the bound gives up as before.
+        const shortResumer = createHookResumer(() => null, undefined, {
+          initialMs: 5,
+          maxMs: 5,
+          totalMs: 12,
+        });
+        reads.mockReset().mockImplementation(() => Promise.reject(outage()));
+        await expect(shortResumer.reconcile(operation)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+      });
+    } finally {
+      forgetDoMock('../daemon-hooks-route');
+    }
+  });
+
+  it("the daemon's hookRun.history serves kept runs with their ids from its own store, by run and by operation", async () => {
+    const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+    const os = jest.requireActual<typeof CatalogOsModule>('node:os');
+    const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+    const { createDaemonHookRunsService } = jest.requireActual<{
+      createDaemonHookRunsService: (options: unknown) => {
+        history: (params: unknown) => Promise<{ runs: unknown[] }>;
+        shutdown: () => Promise<void>;
+      };
+    }>('@canopy/core-runtime/node/initiated-work/daemon-hook-runs');
+    const { worktreeStorageKey } = jest.requireActual<{
+      worktreeStorageKey: (workspaceId: string, worktreeId: string) => string;
+    }>('@canopy/core-runtime/node/w5/worktree-storage-keys');
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-history-'));
+    try {
+      const runsDir = path.join(
+        dataRoot,
+        'workspaces',
+        'proj-1',
+        'worktree-data',
+        worktreeStorageKey('proj-1', 'wt-1'),
+        'hook-invocations',
+      );
+      const writeRun = (
+        runId: string,
+        meta: Record<string, unknown>,
+        output: string,
+      ): void => {
+        fs.mkdirSync(path.join(runsDir, runId), { recursive: true });
+        fs.writeFileSync(
+          path.join(runsDir, runId, 'meta.json'),
+          JSON.stringify({
+            version: 1,
+            runId,
+            hook: HOOK,
+            invocation: 'automatic',
+            status: 'success',
+            startedAt: '2026-12-19T00:00:00.000Z',
+            updatedAt: '2026-12-19T00:00:01.000Z',
+            completedAt: '2026-12-19T00:00:01.000Z',
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 5,
+            ...meta,
+          }),
+        );
+        fs.writeFileSync(path.join(runsDir, runId, 'output.log'), output);
+      };
+      writeRun('run-a', { operationId: 'op-a' }, 'first\n');
+      // A run a crash left running: listed as cancelled, but answered as
+      // persisted to restart recovery's lookup by operation.
+      writeRun(
+        'run-c',
+        {
+          operationId: 'op-c',
+          status: 'running',
+          completedAt: undefined,
+          exitCode: null,
+          ownerPid: 2_147_483_646,
+          startedAt: '2026-12-19T00:00:04.000Z',
+        },
+        'half\n',
+      );
+      writeRun(
+        'run-b',
+        {
+          operationId: 'op-b',
+          invocation: 'manual',
+          status: 'cancelled',
+          stoppedBy: 'commandGate',
+          exitCode: 2,
+          startedAt: '2026-12-19T00:00:02.000Z',
+        },
+        'gate\n',
+      );
+      const service = createDaemonHookRunsService({
+        dataRoot,
+        canopyJson: {},
+        normalizer: {},
+        processHost: {},
+        environment: {},
+      });
+      try {
+        const all = await service.history({
+          workspaceId: 'proj-1',
+          worktreeId: 'wt-1',
+        });
+        expect(all.runs).toEqual([
+          expect.objectContaining({
+            runId: 'run-a',
+            invocation: 'automatic',
+            operationId: 'op-a',
+            status: 'success',
+            outputLines: ['first'],
+          }),
+          expect.objectContaining({
+            runId: 'run-b',
+            invocation: 'manual',
+            operationId: 'op-b',
+            status: 'cancelled',
+            stoppedBy: 'commandGate',
+            outputLines: ['gate'],
+          }),
+          expect.objectContaining({ runId: 'run-c', status: 'cancelled' }),
+        ]);
+        await expect(
+          service.history({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            operationId: 'op-c',
+          }),
+        ).resolves.toEqual({
+          runs: [
+            expect.objectContaining({
+              runId: 'run-c',
+              status: 'running',
+              outputLines: ['half'],
+            }),
+          ],
+        });
+        await expect(
+          service.history({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            operationId: 'op-b',
+            maxLines: 0,
+          }),
+        ).resolves.toEqual({
+          runs: [expect.objectContaining({ runId: 'run-b', outputLines: [] })],
+        });
+        await expect(
+          service.history({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            runId: 'run-a',
+          }),
+        ).resolves.toEqual({
+          runs: [expect.objectContaining({ runId: 'run-a' })],
+        });
+        await expect(
+          service.history({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            runId: 'run-a',
+            operationId: 'op-b',
+          }),
+        ).resolves.toEqual({ runs: [] });
+        await expect(
+          service.history({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+            runId: '../run-a',
+          }),
+        ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+      } finally {
+        await service.shutdown();
+      }
+    } finally {
+      fs.rmSync(dataRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -19879,14 +22507,71 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
     );
   });
 
-  it('an older daemon without the firing revision runs the firing in process before anything is sent', async () => {
+  it('CAN-9909: an older daemon without the firing revision, or an unselected host, refuses the firing before anything is sent and nothing runs in process', async () => {
     const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
     const session = fakeSession({});
     await expect(
       runFiredHookInDaemon(options(), control().value, deps(session)),
-    ).resolves.toBeNull();
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
     expect(session.openStream).not.toHaveBeenCalled();
     expect(session.instruction).not.toHaveBeenCalled();
+    const sessionFactory = jest.fn();
+    await expect(
+      runFiredHookInDaemon(
+        options(),
+        control().value,
+        deps(null, { select: () => false, session: sessionFactory }),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(sessionFactory).not.toHaveBeenCalled();
+  });
+
+  it('CAN-9909: a hostActionRequired refusal of a firing stands; nothing runs in process', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const session = fakeSession({
+      revision: 2,
+      start: () =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'core.initiatedWork.hookRun.hostActionRequired',
+            message: 'Needs host',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const ctl = control();
+    await expect(
+      runFiredHookInDaemon(options(), ctl.value, deps(session)),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+    });
+    expect(session.instruction).toHaveBeenCalledTimes(1);
+    expect(ctl.artifacts).toEqual([]);
+  });
+
+  it('CAN-9909: a timeout preference outside the wire bounds is clamped and the firing still runs on the daemon', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    for (const [timeoutSeconds, sent] of [
+      [100_000, 86_400],
+      [0, 1],
+      [90.4, 90],
+    ] as const) {
+      const session = fakeSession({ revision: 2 });
+      await expect(
+        runFiredHookInDaemon(
+          options({ timeoutSeconds }),
+          control().value,
+          deps(session),
+        ),
+      ).resolves.toMatchObject({ output: 'ran on daemon' });
+      expect(session.instruction).toHaveBeenCalledWith(
+        'core.initiatedWork.hookRun.start',
+        expect.objectContaining({ timeoutSeconds: sent }),
+        expect.anything(),
+      );
+    }
   });
 
   it('a firing that reaches the daemon route after the shutdown hold starts nothing and does not fall back in process', async () => {
@@ -19918,7 +22603,7 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
     });
   });
 
-  it('G4, H2b: an interactive hook now runs on the daemon; only an empty hook stays in process without opening a session', async () => {
+  it('G4, H2b: an interactive hook now runs on the daemon; an empty hook does nothing and records no run, without opening a session (CAN-9909)', async () => {
     const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
     for (const actions of [
       [{ type: 'command', command: 'vim', interactive: true }],
@@ -19948,7 +22633,14 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
         control().value,
         deps(null, { session }),
       ),
-    ).resolves.toBeNull();
+    ).resolves.toEqual({
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output: '',
+      timedOut: false,
+      durationMs: 0,
+    });
     expect(session).not.toHaveBeenCalled();
   });
 
@@ -20706,7 +23398,7 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
     }
   });
 
-  it("the daemon's pre-start hostActionRequired refusal runs the firing in process", async () => {
+  it("the daemon's pre-start hostActionRequired refusal fails the firing as refused, never in process (CAN-9909)", async () => {
     const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
     const { CanopyOperationError } =
       await import('@canopy/core-runtime/runtime/errors');
@@ -20725,7 +23417,12 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
     const run = control();
     await expect(
       runFiredHookInDaemon(options(), run.value, deps(session)),
-    ).resolves.toBeNull();
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.hookRun.hostActionRequired',
+      },
+    });
     expect(run.artifacts).toEqual([]);
   });
 
@@ -34443,6 +37140,311 @@ describe('CAN-9911 L5: catalog source upsert and delete routed to the daemon', (
     });
     expect(h.instruction).not.toHaveBeenCalled();
     expect(h.steps.prune).not.toHaveBeenCalled();
+  });
+
+  describe('CAN-9911 L5: core.catalog.source.refresh routed fail-closed to core-daemon', () => {
+    const refreshParams = {
+      sourceIds: ['tools'],
+      providers: ['claude', 'codex'],
+      mode: 'update_then_scan',
+      _meta: { idempotencyKey: 'l5-refresh-key-00000000000000000' },
+    };
+    const refreshAck = {
+      operationId: 'op-refresh-1',
+      acceptedSources: ['tools'],
+      scanOnlySources: [],
+    };
+
+    it('routes window, App Advisor and Remote Control callers with principal-scoped keys and settles token+inventory', async () => {
+      const settled = Promise.withResolvers<void>();
+      const h = await harness(() => Promise.resolve(refreshAck));
+      h.steps.onRefreshSettled = jest.fn(() => settled.promise);
+      const handler = h.route.withDaemonCatalogSourceRefresh(h.steps as never);
+
+      const remoteCtx = {
+        ...ctx,
+        caller: {
+          ...ctx.caller,
+          principalId: 'remote-device-1',
+          clientInstanceId: 'remote-control:device-1',
+          interfaceKind: 'remote',
+        },
+      };
+      const advisorCtx = {
+        ...ctx,
+        caller: {
+          ...ctx.caller,
+          clientInstanceId: 'agent-action:chat-1',
+          interfaceKind: 'mcp',
+        },
+      };
+
+      await expect(handler(refreshParams as never, ctx)).resolves.toEqual(
+        refreshAck,
+      );
+      await expect(
+        handler(refreshParams as never, remoteCtx as never),
+      ).resolves.toEqual(refreshAck);
+      await expect(
+        handler(refreshParams as never, advisorCtx as never),
+      ).resolves.toEqual(refreshAck);
+
+      expect(h.instruction).toHaveBeenCalledTimes(3);
+      const sentKeys = h.instruction.mock.calls.map(
+        (call: unknown[]) =>
+          (call[1] as { _meta: { idempotencyKey: string } })._meta
+            .idempotencyKey,
+      );
+      expect(sentKeys[0]).toBe(sentKeys[2]);
+      expect(sentKeys[0]).not.toBe(sentKeys[1]);
+      expect(h.steps.onRefreshSettled).toHaveBeenCalledTimes(1);
+      expect(h.steps.onRefreshSettled).toHaveBeenCalledWith('op-refresh-1');
+      expect(h.steps.afterSend).not.toHaveBeenCalled();
+      expect(h.steps.refreshInventory).not.toHaveBeenCalled();
+
+      settled.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(h.steps.afterSend).toHaveBeenCalledTimes(1);
+      expect(h.steps.refreshInventory).toHaveBeenCalledWith(
+        'core.catalog.source.refresh',
+      );
+    });
+
+    it('fails closed with typed unavailable when the daemon session is unavailable (no main fallback)', async () => {
+      const h = await harness(() => Promise.resolve(refreshAck));
+      h.steps.session = jest.fn(() => Promise.resolve(null));
+      h.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      const handler = h.route.withDaemonCatalogSourceRefresh(h.steps as never);
+
+      await expect(handler(refreshParams as never, ctx)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(h.instruction).not.toHaveBeenCalled();
+      expect(h.steps.onRefreshSettled).not.toHaveBeenCalled();
+    });
+
+    it('surfaces daemon refusals and lost replies without falling back to main', async () => {
+      const h1 = await harness(() =>
+        Promise.reject(refused('not_found', 'core.catalog.sourceNotFound')),
+      );
+      h1.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      const handler1 = h1.route.withDaemonCatalogSourceRefresh(
+        h1.steps as never,
+      );
+      await expect(handler1(refreshParams as never, ctx)).rejects.toMatchObject(
+        {
+          payload: { kind: 'not_found', code: 'core.catalog.sourceNotFound' },
+        },
+      );
+
+      const lost = Object.assign(new Error('socket closed'), {
+        code: 'ECONNRESET',
+      });
+      const connection = await import('../electron-daemon-connection');
+      const h2 = await harness(() =>
+        Promise.reject(connection.markUnreachable(lost, 'connection_lost')),
+      );
+      h2.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      const handler2 = h2.route.withDaemonCatalogSourceRefresh(
+        h2.steps as never,
+      );
+      await expect(handler2(refreshParams as never, ctx)).rejects.toMatchObject(
+        {
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          },
+        },
+      );
+      expect(h2.steps.onRefreshSettled).not.toHaveBeenCalled();
+    });
+
+    it('honors caller cancellation before dispatch and forwards signal and markDispatched to the daemon client', async () => {
+      const sessionReady = Promise.withResolvers<unknown>();
+      const h1 = await harness(() => Promise.resolve(refreshAck));
+      h1.steps.session = jest.fn(() => sessionReady.promise);
+      const handler1 = h1.route.withDaemonCatalogSourceRefresh(
+        h1.steps as never,
+      );
+      const abort1 = new AbortController();
+      const pending = handler1(refreshParams as never, {
+        ...ctx,
+        signal: abort1.signal,
+      });
+      abort1.abort();
+      sessionReady.resolve({
+        instruction: h1.instruction,
+        signal: new AbortController().signal,
+      });
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      expect(h1.instruction).not.toHaveBeenCalled();
+
+      const markDispatched = jest.fn();
+      const h2 = await harness(() => Promise.resolve(refreshAck));
+      h2.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      const handler2 = h2.route.withDaemonCatalogSourceRefresh(
+        h2.steps as never,
+      );
+      const abort2 = new AbortController();
+      await expect(
+        handler2(refreshParams as never, {
+          ...ctx,
+          signal: abort2.signal,
+          markDispatched,
+        }),
+      ).resolves.toEqual(refreshAck);
+      expect(h2.instruction).toHaveBeenCalledWith(
+        'core.catalog.source.refresh',
+        expect.anything(),
+        expect.objectContaining({
+          signal: abort2.signal,
+          markDispatched,
+        }),
+      );
+    });
+
+    it('keeps a stable session owner across concurrent requests and races caller abort immediately', async () => {
+      const seenOwners: AbortSignal[] = [];
+      const gate = Promise.withResolvers<{ client: unknown }>();
+      const instruction = jest.fn(() => Promise.resolve(refreshAck));
+      const client = {
+        instruction,
+        signal: new AbortController().signal,
+        manifest: { has: (): boolean => true },
+      };
+      let handler!: ReturnType<
+        typeof SourceWriteRouteModule.withDaemonCatalogSourceRefresh
+      >;
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
+          selectDaemonMcpCurated: (): boolean => true,
+        }));
+        jest.doMock('../../lib/paths', () => ({
+          ...jest.requireActual<Record<string, unknown>>('../../lib/paths'),
+          getDataDir: (): string => '/tmp/canopy-test-data',
+          isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+        }));
+        jest.doMock('../electron-daemon-health', () => ({
+          getElectronDaemonHealth: (): {
+            setConsumerEnabled: jest.Mock;
+            noteFallback: jest.Mock;
+          } => ({
+            setConsumerEnabled: jest.fn(),
+            noteFallback: jest.fn(),
+          }),
+        }));
+        jest.doMock('../electron-daemon-access', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../electron-daemon-access',
+          ),
+          getElectronDaemonFilesContext: (): Promise<{
+            canonicalDataRoot: string;
+            authorityId: string;
+          }> =>
+            Promise.resolve({
+              canonicalDataRoot: '/tmp/canopy-test-data',
+              authorityId: 'auth-1',
+            }),
+          getElectronDaemonConnections: (): {
+            get: (
+              _caller: unknown,
+              ownerSignal: AbortSignal,
+            ) => Promise<{ client: unknown }>;
+          } => ({
+            get: (
+              _caller: unknown,
+              ownerSignal: AbortSignal,
+            ): Promise<{ client: unknown }> => {
+              seenOwners.push(ownerSignal);
+              return gate.promise;
+            },
+          }),
+        }));
+        const route = await import('../daemon-catalog-source-write-route');
+        const steps = route.defaultCatalogSourceWriteSteps(
+          () => Promise.resolve(false),
+          () => Promise.resolve(true),
+        );
+        handler = route.withDaemonCatalogSourceRefresh(steps);
+      });
+      // doMock factories outlive the isolated registry; drop them so later
+      // suites in this file load the real modules.
+      for (const path of [
+        '../../lib/daemon-mcp-curated-route',
+        '../../lib/paths',
+        '../electron-daemon-health',
+        '../electron-daemon-access',
+      ]) {
+        forgetDoMock(path);
+      }
+
+      const abortA = new AbortController();
+      const abortB = new AbortController();
+      const callA = handler(refreshParams as never, {
+        ...ctx,
+        signal: abortA.signal,
+      });
+      const callB = handler(refreshParams as never, {
+        ...ctx,
+        signal: abortB.signal,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(seenOwners).toHaveLength(2);
+      expect(seenOwners[0]).toBe(seenOwners[1]);
+
+      // Aborting caller A must reject A immediately without aborting the
+      // shared session owner or cancelling caller B.
+      abortA.abort();
+      await expect(callA).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      expect(seenOwners[0]?.aborted).toBe(false);
+
+      gate.resolve({ client });
+      await expect(callB).resolves.toEqual(refreshAck);
+      expect(instruction).toHaveBeenCalledTimes(1);
+    });
+
+    it('replays or conflicts pre-cutover unscoped receipts from the shared ledger without double-admitting', async () => {
+      const h1 = await harness(() => Promise.resolve(refreshAck));
+      h1.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      h1.steps.preCutoverReceipt = jest.fn(() =>
+        Promise.resolve({
+          status: 'recorded',
+          operationId: 'op-pre-cutover-1',
+          context: { acceptedSources: ['tools'], scanOnlySources: [] },
+        }),
+      );
+      const handler1 = h1.route.withDaemonCatalogSourceRefresh(
+        h1.steps as never,
+      );
+      await expect(handler1(refreshParams as never, ctx)).resolves.toEqual({
+        operationId: 'op-pre-cutover-1',
+        acceptedSources: ['tools'],
+        scanOnlySources: [],
+      });
+      expect(h1.instruction).not.toHaveBeenCalled();
+      expect(h1.steps.onRefreshSettled).toHaveBeenCalledWith(
+        'op-pre-cutover-1',
+      );
+
+      const h2 = await harness(() => Promise.resolve(refreshAck));
+      h2.steps.onRefreshSettled = jest.fn(() => Promise.resolve());
+      h2.steps.preCutoverReceipt = jest.fn(() =>
+        Promise.resolve({ status: 'key-reused' }),
+      );
+      const handler2 = h2.route.withDaemonCatalogSourceRefresh(
+        h2.steps as never,
+      );
+      await expect(handler2(refreshParams as never, ctx)).rejects.toMatchObject(
+        {
+          payload: { kind: 'conflict' },
+        },
+      );
+      expect(h2.instruction).not.toHaveBeenCalled();
+    });
   });
 });
 

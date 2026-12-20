@@ -10,6 +10,7 @@ import {
   type WirePlanCommentThread,
 } from '@canopy/protocol/plans';
 import {
+  MAX_PLAN_COMMENT_THREADS,
   PlanCommentThreadsSchema,
   PlanRecordSchema,
   type PlanRecord,
@@ -72,6 +73,8 @@ export interface TrackedPlanShareState {
   /** Server-generated external id of the shared-plan copy. */
   remoteId: string;
   shareScope: 'private' | 'team' | 'organization';
+  /** Canopy Cloud account id that created/owns this hosted share. */
+  ownerAccountId?: string;
   /** Team target id for team-owned shares, retained for 404 recreate recovery. */
   teamId?: string;
   /** Organization target id for organization-owned shares, retained for 404 recreate recovery. */
@@ -223,6 +226,8 @@ function isTrackedPlanShareState(
     (value.shareScope === 'private' ||
       value.shareScope === 'team' ||
       value.shareScope === 'organization') &&
+    (value.ownerAccountId === undefined ||
+      typeof value.ownerAccountId === 'string') &&
     (value.teamId === undefined || typeof value.teamId === 'string') &&
     (value.organizationId === undefined ||
       typeof value.organizationId === 'string') &&
@@ -641,7 +646,7 @@ function salvageCommentThreads(value: unknown): PlanCommentThread[] | null {
   const threads: PlanCommentThread[] = [];
   const ids = new Set<string>();
   // The schema's own bound on threads.
-  for (const entry of value.slice(0, 1_000)) {
+  for (const entry of value.slice(0, MAX_PLAN_COMMENT_THREADS)) {
     const thread = salvageCommentThread(entry);
     if (!thread || ids.has(thread.id)) continue;
     ids.add(thread.id);

@@ -1,4 +1,6 @@
 import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-golden-store';
+import { registerArchivedWorkEntriesDaemonSuite } from './archived-work-entries-daemon-suite';
+import { registerActivityOutputPollingIpcSuite } from './activity-output-polling-ipc-suite';
 // CAN-9912: the conversion to single-repo has two deciders. Electron main
 // converts in process when the daemon is not selected, for keyed dispatcher
 // calls and on every fallback before the send; the daemon's W5 host converts
@@ -27,7 +29,11 @@ import {
 import { startW5TestCommitLogHost } from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 
-jest.mock('../lib/window-send', () => ({ sendToWindow: (): number => 0 }));
+jest.mock('../lib/window-send', () => ({
+  __esModule: true,
+  sendToWindow: (): number => 0,
+  sendToAllWindows: (): void => undefined,
+}));
 // CAN-9912: the reference repository owner is the daemon's; main's client
 // sends nothing here.
 jest.mock('../lib/workspace-reference-repo', () => ({
@@ -350,3 +356,301 @@ describe("the daemon's conversion to single-repo is refused when a worktree land
     expect(readJson(listPath)).toEqual({ version: 2, worktrees: [row] });
   });
 });
+
+describe('CAN-9912 archived-containers list, list-changes and read-change-diff route to core-daemon', () => {
+  type IpcHandler = (event: unknown, request: unknown) => Promise<unknown>;
+  const PROJECT = 'archived-route-project';
+  const ARCHIVE_ID = 'archived-route-v2';
+
+  let dataDir: string;
+  let previousDataDir: string | undefined;
+  let handlers: Map<string, IpcHandler>;
+  let sent: Array<{ op: string; params: Record<string, unknown> }>;
+  let advertisedOps: Set<string>;
+  let latched: boolean;
+  let localListChangesCalls: number;
+  let localReadDiffCalls: number;
+
+  const windowEvent = { sender: { id: 101 } };
+  const bridgeEvent = { sender: { id: 202 } };
+
+  beforeEach(async () => {
+    dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'archived-route-')));
+    previousDataDir = process.env['CANOPY_DATA_DIR'];
+    process.env['CANOPY_DATA_DIR'] = dataDir;
+    handlers = new Map();
+    sent = [];
+    advertisedOps = new Set([
+      'core.archive.container.summaries.list',
+      'core.archive.container.changes.list',
+      'core.archive.container.changeDiff.read',
+    ]);
+    latched = false;
+    localListChangesCalls = 0;
+    localReadDiffCalls = 0;
+
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../ipc/register', () => ({
+        registerIpcHandler: (channel: string, handler: IpcHandler): void => {
+          handlers.set(channel, handler);
+        },
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): {
+          isLatched: () => boolean;
+          setConsumerEnabled: () => undefined;
+          noteFallback: () => undefined;
+        } => ({
+          isLatched: (): boolean => latched,
+          setConsumerEnabled: (): undefined => undefined,
+          noteFallback: (): undefined => undefined,
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+          Promise.resolve({ authorityId: 'desktop-auth' }),
+        getElectronDaemonConnections: (): {
+          get: () => Promise<{
+            client: {
+              signal: AbortSignal;
+              manifest: { has: (_kind: string, op: string) => boolean };
+              query: (
+                op: string,
+                params: Record<string, unknown>,
+              ) => Promise<unknown>;
+            };
+          }>;
+        } => ({
+          get: (): Promise<{
+            client: {
+              signal: AbortSignal;
+              manifest: { has: (_kind: string, op: string) => boolean };
+              query: (
+                op: string,
+                params: Record<string, unknown>,
+              ) => Promise<unknown>;
+            };
+          }> =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (_kind: string, op: string): boolean =>
+                    advertisedOps.has(op),
+                },
+                query: (
+                  op: string,
+                  params: Record<string, unknown>,
+                ): Promise<unknown> => {
+                  sent.push({ op, params });
+                  if (op === 'core.archive.container.summaries.list') {
+                    return Promise.resolve({
+                      workspaceId: PROJECT,
+                      containers: [
+                        {
+                          version: 1,
+                          kind: 'work-entry',
+                          id: ARCHIVE_ID,
+                          projectId: PROJECT,
+                          name: 'from-daemon',
+                          createdAt: '2026-12-01T00:00:00.000Z',
+                          archivedAt: '2026-12-01T00:00:00.000Z',
+                          retentionDays: 30,
+                          expiresAt: '2099-01-01T00:00:00.000Z',
+                          chatCount: 0,
+                          archivedChatCount: 0,
+                          executionCount: 0,
+                        },
+                      ],
+                      expiredIds: [],
+                    });
+                  }
+                  if (op === 'core.archive.container.changes.list') {
+                    return Promise.resolve({
+                      workspaceId: PROJECT,
+                      archiveId: ARCHIVE_ID,
+                      files: [
+                        {
+                          path: 'src/app.ts',
+                          status: 'modified',
+                          insertions: 3,
+                          deletions: 1,
+                          repoId: '__single_repo__',
+                          repoName: 'app',
+                        },
+                      ],
+                      totalCount: 1,
+                      nextCursor: null,
+                      truncated: false,
+                    });
+                  }
+                  if (op === 'core.archive.container.changeDiff.read') {
+                    return Promise.resolve({
+                      workspaceId: PROJECT,
+                      archiveId: ARCHIVE_ID,
+                      oldValue: 'old\n',
+                      newValue: 'new\n',
+                      filePath: 'src/app.ts',
+                      source: 'combined',
+                      truncated: false,
+                      binary: false,
+                    });
+                  }
+                  return Promise.reject(new Error(`Unexpected op ${op}`));
+                },
+              },
+            }),
+        }),
+      }));
+      jest.doMock('../cost-index/lifecycle', () => ({
+        ...jest.requireActual<Record<string, unknown>>(
+          '../cost-index/lifecycle',
+        ),
+        readRetainedEntryCost: (): Promise<{ observedCostUsd: number }> =>
+          Promise.resolve({ observedCostUsd: 1.25 }),
+      }));
+      jest.doMock('../lib/archived-container-git', () => ({
+        ...jest.requireActual<Record<string, unknown>>(
+          '../lib/archived-container-git',
+        ),
+        getArchivedContainerChangesService: (): {
+          listChanges: () => Promise<Record<string, unknown>>;
+          readChangeDiff: () => Promise<Record<string, unknown>>;
+        } => ({
+          listChanges: (): Promise<Record<string, unknown>> => {
+            localListChangesCalls += 1;
+            return Promise.resolve({
+              files: [],
+              totalCount: 0,
+              nextCursor: null,
+              truncated: false,
+            });
+          },
+          readChangeDiff: (): Promise<Record<string, unknown>> => {
+            localReadDiffCalls += 1;
+            return Promise.resolve({
+              oldValue: 'local-old',
+              newValue: 'local-new',
+              filePath: 'src/app.ts',
+              source: 'combined',
+              truncated: false,
+              binary: false,
+            });
+          },
+        }),
+      }));
+      const { registerArchivedContainerHandlers } =
+        await import('../ipc/archived-containers');
+      const { LOCAL_DESKTOP_AUTHORITY_ID } =
+        await import('../canopy-runtime/desktop-runtime-identity');
+      registerArchivedContainerHandlers({
+        dispatcher: {
+          instruction: () => Promise.reject(new Error('unused')),
+        },
+        resolveCaller: (event) => {
+          const senderId = (event as { sender?: { id?: number } }).sender?.id;
+          return {
+            principalId:
+              senderId === 202 ? 'remote-device:ctrl-1' : 'local-desktop-user',
+            clientInstanceId:
+              senderId === 202
+                ? 'remote-control-bridge:1'
+                : 'electron-web-contents:101',
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            interfaceKind: 'desktop',
+            grants: [],
+          };
+        },
+      });
+    });
+  });
+
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env['CANOPY_DATA_DIR'];
+    else process.env['CANOPY_DATA_DIR'] = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('routes local desktop windows for list, list-changes and read-change-diff to core-daemon and fails closed when latched', async () => {
+    const listHandler = handlers.get('archived-containers:list');
+    const changesHandler = handlers.get('archived-containers:list-changes');
+    const diffHandler = handlers.get('archived-containers:read-change-diff');
+    if (!listHandler || !changesHandler || !diffHandler) {
+      throw new Error('Expected archived container IPC handlers to register');
+    }
+
+    const listed = await listHandler(windowEvent, { projectId: PROJECT });
+    expect(listed).toEqual([
+      expect.objectContaining({
+        id: ARCHIVE_ID,
+        name: 'from-daemon',
+        observedCostUsd: 1.25,
+      }),
+    ]);
+
+    const changes = await changesHandler(windowEvent, {
+      projectId: PROJECT,
+      containerId: ARCHIVE_ID,
+    });
+    expect(changes).toMatchObject({
+      totalCount: 1,
+      files: [expect.objectContaining({ path: 'src/app.ts' })],
+    });
+
+    const diff = await diffHandler(windowEvent, {
+      projectId: PROJECT,
+      containerId: ARCHIVE_ID,
+      repoId: '__single_repo__',
+      filePath: 'src/app.ts',
+    });
+    expect(diff).toMatchObject({
+      oldValue: 'old\n',
+      newValue: 'new\n',
+      filePath: 'src/app.ts',
+    });
+
+    expect(sent.map((entry) => entry.op)).toEqual([
+      'core.archive.container.summaries.list',
+      'core.archive.container.changes.list',
+      'core.archive.container.changeDiff.read',
+    ]);
+    expect(localListChangesCalls).toBe(0);
+    expect(localReadDiffCalls).toBe(0);
+
+    // Latched daemon fails closed with zero in-process fallback.
+    latched = true;
+    await expect(
+      listHandler(windowEvent, { projectId: PROJECT }),
+    ).rejects.toThrow(/background service is unavailable/i);
+    await expect(
+      changesHandler(windowEvent, {
+        projectId: PROJECT,
+        containerId: ARCHIVE_ID,
+      }),
+    ).rejects.toThrow(/background service is unavailable/i);
+    await expect(
+      diffHandler(windowEvent, {
+        projectId: PROJECT,
+        containerId: ARCHIVE_ID,
+        repoId: '__single_repo__',
+        filePath: 'src/app.ts',
+      }),
+    ).rejects.toThrow(/background service is unavailable/i);
+    expect(localListChangesCalls).toBe(0);
+    expect(localReadDiffCalls).toBe(0);
+
+    // Remote Control bridge stays in-process even while daemon is latched.
+    await expect(
+      changesHandler(bridgeEvent, {
+        projectId: PROJECT,
+        containerId: ARCHIVE_ID,
+      }),
+    ).resolves.toMatchObject({ totalCount: 0 });
+    expect(localListChangesCalls).toBe(1);
+  });
+});
+
+// CAN-9912: work-entries:list-archived, main's and the daemon's overview.
+registerArchivedWorkEntriesDaemonSuite();
+// CAN-9912: activity:start-output-polling and activity:stop-output-polling on core-daemon.
+registerActivityOutputPollingIpcSuite();

@@ -5297,6 +5297,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   const SOURCE = 'custom:app/review';
   const RAW = '---\nname: review\n---\nReview the diff.\n';
   const link = jest.fn<void, unknown[]>();
+  const unlink = jest.fn<void, unknown[]>();
   const actual = <T extends object>(path: string): T =>
     jest.requireActual<T>(path);
 
@@ -5467,6 +5468,13 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
           link(...args);
           return Promise.resolve();
         },
+        // CAN-9911: main's link clear goes to core-daemon's skills writer,
+        // which this connection fake does not serve; main's links are
+        // observed here, as its link writes are.
+        clearSkillRemoteMetadataByRemoteId: (...args: unknown[]) => {
+          unlink(...args);
+          return Promise.resolve(0);
+        },
       }),
     ],
   ];
@@ -5516,7 +5524,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     Object.assign(sk, initial, { platform });
     callers.length = 0;
     sent.length = 0;
-    for (const fn of [...Object.values(cloud), capability, link])
+    for (const fn of [...Object.values(cloud), capability, link, unlink])
       fn.mockReset();
     for (const fn of Object.values(cloud))
       fn.mockRejectedValue(new Error('in-process cloud call'));
@@ -5919,6 +5927,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       // after the same check, then clears main's own links.
       await ipc(SKILLS_CHANNELS.SHARED_DELETE, { skillId: 'sk-1' });
     });
+    expect(unlink).toHaveBeenCalledWith('sk-1');
     expect(sent.map(([op]) => op.split('.').pop())).toEqual([
       'list',
       'get',

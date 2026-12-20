@@ -6,10 +6,14 @@ import {
   CORE_AGENT_DEFERRED_TOOLS_GRANTS,
   CORE_AGENT_PROCESS_PIDS_GRANTS,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS,
+  CORE_AGENT_CLAUDE_WORKER_GRANTS,
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS,
+  CORE_AGENT_COMMAND_SPOOL_GRANTS,
+  CHAT_PLUGIN_WRITE_GRANT,
   CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS,
   CORE_CATALOG_SKILL_SUGGESTION_GRANTS,
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
+  CORE_INITIATED_WORK_WATCHER_GRANTS,
   WATCHER_STORE_GRANT,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
@@ -141,14 +145,22 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS.host,
   // Electron main's own Claude worker folders (CAN-9909 W-a1'): its peer only.
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS.host,
+  // Electron main's own delegated command spools (CAN-9909): its peer only.
+  CORE_AGENT_COMMAND_SPOOL_GRANTS.host,
+  // Electron main's own generated chat plugin folders (CAN-9911): its peer only.
+  CHAT_PLUGIN_WRITE_GRANT,
+  // Electron main's own daemon Claude worker runner (CAN-9909 B4): owner only.
+  CORE_AGENT_CLAUDE_WORKER_GRANTS.host,
   // Electron main's own skill share nudges (CAN-9911): its peer only.
   CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS.host,
   // Electron main's own skill suggestions (CAN-9911): its peer only.
   CORE_CATALOG_SKILL_SUGGESTION_GRANTS.host,
   // Electron main's PR watcher refresh ledger (CAN-9912): its proven peer only.
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS.host,
-  // Electron main's App Advisor watcher store port (CAN-9910 advwatch S2): proven peer only.
+  // Electron main's App Advisor watcher store and agent control port (CAN-9910): proven peer only.
   WATCHER_STORE_GRANT,
+  CORE_INITIATED_WORK_WATCHER_GRANTS.read,
+  CORE_INITIATED_WORK_WATCHER_GRANTS.write,
   // Electron main's external project imports ledger (CAN-9912 L6): its proven peer only.
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS.host,
   // CAN-9911 T03: plugin catalog publication is Electron main's own caller.

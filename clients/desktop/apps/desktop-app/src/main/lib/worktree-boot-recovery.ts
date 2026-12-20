@@ -521,6 +521,16 @@ export async function reconcileGitPendingWorktrees(
         record.workspaceId === workspaceId &&
         (record.worktreeId === undefined || record.worktreeId === worktreeId),
     );
+  const initialWorkspaces = await listWorkspaceItems({
+    includeEmptyTemporary: true,
+  });
+  const { reconcilePendingDaemonSplitsForStartup } =
+    await import('./split-temporary-workspace');
+  await reconcilePendingDaemonSplitsForStartup(
+    initialWorkspaces
+      .filter((workspace) => workspace.type !== 'cowork')
+      .map((workspace) => workspace.id),
+  );
   const workspaces = await listWorkspaceItems();
 
   for (const workspace of workspaces) {

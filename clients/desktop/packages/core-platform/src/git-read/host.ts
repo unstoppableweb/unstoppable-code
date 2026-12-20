@@ -715,8 +715,55 @@ export function createGitReadHostWith(
     };
   }
 
+  async function readRepositoryToplevel(request: {
+    readonly cwd: string;
+    readonly readSavedExecutablePath: (signal: AbortSignal) => Promise<string>;
+    readonly signal: AbortSignal;
+  }): Promise<string | null> {
+    const signal = fieldOf(request, 'signal');
+    if (!(signal instanceof AbortSignal))
+      throw new GitRepositoryReadError('invalid_request');
+    const target = fieldOf(request, 'cwd');
+    if (typeof target !== 'string')
+      throw new GitRepositoryReadError('invalid_request');
+    const readSaved = fieldOf(request, 'readSavedExecutablePath');
+    if (typeof readSaved !== 'function')
+      throw new GitRepositoryReadError('invalid_request');
+    if (typeof probeDirectory !== 'string')
+      throw new GitRepositoryReadError('invalid_request');
+    try {
+      const stdout = await readRepository({
+        cwd: probeDirectory,
+        read: { kind: 'toplevel', directory: target },
+        readSavedExecutablePath: request.readSavedExecutablePath,
+        signal,
+      });
+      const toplevel = stdout.replace(/(?:\r?\n)+$/, '');
+      return toplevel.length > 0 ? toplevel : null;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof GitRepositoryReadError &&
+        error.code === 'exit_status' &&
+        error.exitCode === 128 &&
+        !error.directoryUnentered
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  const operatingSystem =
+    os === 'darwin' || os === 'linux' || os === 'win32' ? os : undefined;
+
   return Object.freeze({
-    port: Object.freeze({ checkIgnoredPaths, listIgnoredPathEntries }),
+    port: Object.freeze({
+      checkIgnoredPaths,
+      listIgnoredPathEntries,
+      readRepositoryToplevel,
+      ...(operatingSystem !== undefined && { operatingSystem }),
+    }),
     repository: Object.freeze({
       readRepository,
       readRepositoryBytes,

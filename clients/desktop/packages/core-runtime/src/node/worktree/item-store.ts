@@ -71,16 +71,34 @@ export interface CoreItemStoreRelocateRequest<
   readonly plan: Plan;
 }
 
+/** Outcome of reverting one destination's relocated items. */
+export interface CoreItemStoreRelocationDestinationRevertResult {
+  /**
+   * True when the destination retained diverged or post-relocation user data
+   * and its destination worktree record must remain reachable rather than be
+   * unlinked.
+   */
+  readonly preserved: boolean;
+}
+
 /** A relocation that can still be taken back. */
 export interface CoreItemStoreRelocation {
   /** Keep the relocation and release what taking it back needed. */
   commit(): Promise<void>;
   /** Return the source to its state before the relocation. */
   revert(): Promise<void>;
+  /**
+   * Durably record that the relocation is kept (its destinations were
+   * promoted) before anything outside the store learns of it. After this a
+   * restart must never take the relocation back as a whole; `retainRecovery`
+   * additionally keeps what a later per-destination repair needs. Optional:
+   * relocations with nothing durable to record omit it.
+   */
+  markKept?(options: { readonly retainRecovery: boolean }): Promise<void>;
   /** Return to the source what went to one destination. */
   revertDestination(
     destination: CoreItemStoreRelocationDestination,
-  ): Promise<void>;
+  ): Promise<CoreItemStoreRelocationDestinationRevertResult | void>;
 }
 
 /** What `relocate` returns when the source is untouched, as after a copy. */
@@ -88,7 +106,9 @@ export const CORE_ITEM_STORE_SOURCE_UNCHANGED: CoreItemStoreRelocation =
   Object.freeze({
     commit: (): Promise<void> => Promise.resolve(),
     revert: (): Promise<void> => Promise.resolve(),
-    revertDestination: (): Promise<void> => Promise.resolve(),
+    revertDestination:
+      (): Promise<CoreItemStoreRelocationDestinationRevertResult> =>
+        Promise.resolve({ preserved: false }),
   });
 
 export interface CoreItemStore<Plan> {
@@ -173,13 +193,33 @@ function composeRelocations(
         reverted.map((relocation) => () => relocation.revert()),
         'Item store relocation revert failed',
       ),
-    revertDestination: (destination) =>
+    markKept: (options) =>
       runEvery(
-        reverted.map(
-          (relocation) => () => relocation.revertDestination(destination),
+        [host, ...participants].map(
+          (relocation) => () =>
+            relocation.markKept?.(options) ?? Promise.resolve(),
         ),
-        'Item store relocation revert failed',
+        'Item store relocation keep failed',
       ),
+    revertDestination: async (destination) => {
+      const errors: unknown[] = [];
+      let preserved = false;
+      for (const relocation of reverted) {
+        try {
+          const outcome = await relocation.revertDestination(destination);
+          if (outcome?.preserved === true) preserved = true;
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1)
+        throw new CoreItemStoreErrors(
+          errors,
+          'Item store relocation revert failed',
+        );
+      return { preserved };
+    },
   };
 }
 

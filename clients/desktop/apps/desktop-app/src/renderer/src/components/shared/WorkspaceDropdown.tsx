@@ -61,6 +61,7 @@ function WorkspaceSwatch({ item }: WorkspaceSwatchProps): JSX.Element {
     item.type === 'multi-repo' && item.temporary === true;
   return (
     <ProjectIcon
+      workspaceId={item.id}
       kind={getWorkspaceKind(item)}
       temporary={isTemporaryMultiRepo}
       color={item.color}

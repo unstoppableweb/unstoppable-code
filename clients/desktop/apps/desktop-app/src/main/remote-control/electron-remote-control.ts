@@ -182,11 +182,9 @@ import {
 import {
   PairedComputerWindowApi,
   ownWindowCheck,
+  type PairedComputerWindowService,
 } from './client/paired-computer-window-api';
-import {
-  createLocalProjectFactsReader,
-  localProjectFactsHandler,
-} from './client/local-project-facts';
+import { handleLocalProjectFacts } from './client/local-project-facts';
 import {
   openExternalIfSafe,
   RemoteMachineWindows,
@@ -1090,16 +1088,41 @@ export function initializeRemoteControl(options: {
   return runtime;
 }
 
+function bindProjectFactsSenderLifetime(sender: WebContents): {
+  readonly signal: AbortSignal;
+  readonly dispose: () => void;
+} {
+  const controller = new AbortController();
+  if (sender.isDestroyed()) {
+    controller.abort(new Error('Requesting window closed.'));
+    return { signal: controller.signal, dispose: (): void => undefined };
+  }
+  const onGone = (): void => {
+    controller.abort(new Error('Requesting window closed or navigated.'));
+  };
+  sender.once('destroyed', onGone);
+  sender.once('render-process-gone', onGone);
+  sender.once('did-navigate', onGone);
+  return {
+    signal: controller.signal,
+    dispose: (): void => {
+      sender.removeListener('destroyed', onGone);
+      sender.removeListener('render-process-gone', onGone);
+      sender.removeListener('did-navigate', onGone);
+    },
+  };
+}
+
 /**
  * The main window's per-computer API (CAN-7761). Only this computer's own
  * windows may use it: a bridge window (a paired computer acting here) and a
  * window showing another computer are refused, so no paired computer reaches
  * a third one through this one.
  */
-function registerPairedComputerIpc(
-  service: RemoteControlService,
-  windows: RemoteMachineWindows,
-  oneWindow: OneWindowSwitch | undefined,
+export function registerPairedComputerIpc(
+  service: PairedComputerWindowService,
+  windows: Pick<RemoteMachineWindows, 'surfaceForSender'>,
+  oneWindow: Pick<OneWindowSwitch, 'isEnabled'> | undefined,
 ): void {
   const isOwnWindow = ownWindowCheck<WebContents>({
     bridgeController: resolveRemoteBridgeSender,
@@ -1149,14 +1172,25 @@ function registerPairedComputerIpc(
   );
   // This computer's own project facts (CAN-7766), for the same windows and
   // only while the switch is on: nothing reads them for anyone else.
-  const projectFacts = localProjectFactsHandler<WebContents>({
+  const projectFactsGate = {
     isOwnWindow,
     isOneWindowEnabled: (): boolean => oneWindow?.isEnabled() === true,
-    reader: createLocalProjectFactsReader(),
-  });
+  };
   registerIpcHandler(
     IPC_CHANNELS.remoteControlComputerProjectFacts,
-    (event, projectIds: unknown) => projectFacts(event.sender, projectIds),
+    async (event, projectIds: unknown) => {
+      const lifetime = bindProjectFactsSenderLifetime(event.sender);
+      try {
+        return await handleLocalProjectFacts(
+          projectFactsGate,
+          event.sender,
+          projectIds,
+          lifetime.signal,
+        );
+      } finally {
+        lifetime.dispose();
+      }
+    },
   );
   ipcMain.removeAllListeners(IPC_CHANNELS.remoteControlComputerSend);
   ipcMain.on(

@@ -26,6 +26,7 @@ import { PageContent } from '../shared/PageContent';
 import { PageTitlebar } from '../shared/PageTitlebar';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
+import { startNewBotDraft } from '@/stores/newBotSetupStore';
 
 /** Clears a sidebar row's Archive request once the list has read it. */
 const clearArchiveRequest = (): void =>
@@ -133,7 +134,9 @@ export function BotsPage(): JSX.Element {
           {...(archiveStopSharing === undefined ? {} : { archiveStopSharing })}
           workflowCounts={workflowCounts}
           onOpenBotWorkflows={onOpenBotWorkflows}
-          {...(newBot.available ? { onNewBot: newBot.open } : {})}
+          // New Bot opens the conversational setup (CAN-10617); the dialog
+          // stays, opened by nothing, until CAN-10611's B7 removes it.
+          {...(newBot.available ? { onNewBot: startNewBotDraft } : {})}
         />
         <NewBotDialog
           dialog={newBot}

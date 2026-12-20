@@ -1855,6 +1855,454 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     text: 'Run the checks',
   };
 
+  it('classifies approval mode transitions from trusted live/saved state and ignores caller-supplied previousMode (CAN-9909)', async () => {
+    const approvals = await import('../ipc/approvals');
+    const liveModes = await import('../approvals/live-approval-modes');
+    const setterSpy = jest.spyOn(approvals, 'setApprovalModeSetter');
+    const defaultChatStateCommand =
+      mockChatStateCommand.getMockImplementation();
+    const defaultGetCompatibilityTabs =
+      mockGetCompatibilityTabs.getMockImplementation();
+    try {
+      registerChatHandlers(makeWindowAccessors());
+      const applyMode = setterSpy.mock.calls.at(-1)?.[0];
+      if (!applyMode) {
+        throw new Error('Expected registerChatHandlers to register setter');
+      }
+
+      const chatId = 'chat-disguised-escalation';
+      liveModes.clearLiveApprovalMode('proj', 'worktree', chatId);
+      mockGetCompatibilityTabs.mockResolvedValue({
+        version: 1,
+        activeTabId: chatId,
+        tabs: [
+          {
+            id: chatId,
+            title: 'Disguised escalation',
+            messages: [],
+            createdAt: '2026-12-18T00:00:00.000Z',
+            approvalMode: 'ask',
+          },
+        ],
+      });
+
+      // (1) Without a live entry, a caller lying previousMode='full-access' to
+      // disguise an escalation to 'auto' must NOT take the downgrade fast-path
+      // (which updates live mode before durable commit). When canonical commit
+      // fails, live mode remains unset.
+      mockChatStateCommand.mockResolvedValueOnce({
+        commandId: 'cmd-reject',
+        outcome: 'rejected',
+        revision: 1,
+        reason: 'canonical write rejected',
+      });
+      await expect(
+        applyMode({
+          projectId: 'proj',
+          worktreeId: 'worktree',
+          chatId,
+          mode: 'auto',
+          previousMode: 'full-access',
+        }),
+      ).rejects.toThrow('Canonical approval mode change was rejected');
+      expect(
+        liveModes.getLiveApprovalMode('proj', 'worktree', chatId),
+      ).toBeUndefined();
+
+      // (2) When canonical commit succeeds but a runtime update fails, the
+      // setter classifies the change as an escalation from trusted saved 'ask'
+      // (never caller's lying 'full-access') and rolls canonical mode back to 'ask'.
+      const committedModes: string[] = [];
+      mockChatStateCommand.mockImplementation((envelope: unknown) => {
+        if (
+          typeof envelope === 'object' &&
+          envelope !== null &&
+          'command' in envelope &&
+          typeof envelope.command === 'object' &&
+          envelope.command !== null &&
+          'type' in envelope.command &&
+          envelope.command.type === 'chat.set_approval_mode' &&
+          'approvalMode' in envelope.command &&
+          typeof envelope.command.approvalMode === 'string'
+        ) {
+          committedModes.push(envelope.command.approvalMode);
+        }
+        return Promise.resolve({
+          commandId: `cmd-apply-${committedModes.length}`,
+          outcome: 'applied',
+          revision: committedModes.length,
+        });
+      });
+      mockClaudeTerminalSetApprovalMode
+        .mockRejectedValueOnce(new Error('terminal runtime failed'))
+        .mockResolvedValueOnce(undefined);
+      await expect(
+        applyMode({
+          projectId: 'proj',
+          worktreeId: 'worktree',
+          chatId,
+          mode: 'auto',
+          previousMode: 'full-access',
+        }),
+      ).rejects.toThrow('terminal runtime failed');
+      expect(committedModes).toEqual(['auto', 'ask']);
+      expect(liveModes.getLiveApprovalMode('proj', 'worktree', chatId)).toBe(
+        'ask',
+      );
+    } finally {
+      liveModes.clearLiveApprovalMode(
+        'proj',
+        'worktree',
+        'chat-disguised-escalation',
+      );
+      setterSpy.mockRestore();
+      if (defaultChatStateCommand) {
+        mockChatStateCommand.mockImplementation(defaultChatStateCommand);
+      }
+      if (defaultGetCompatibilityTabs) {
+        mockGetCompatibilityTabs.mockImplementation(
+          defaultGetCompatibilityTabs,
+        );
+      }
+    }
+  });
+
+  it('restricts a restored chat with no live mode, and its terminal, before a stalled canonical save (CAN-9909)', async () => {
+    const approvals = await import('../ipc/approvals');
+    const liveModes = await import('../approvals/live-approval-modes');
+    const setterSpy = jest.spyOn(approvals, 'setApprovalModeSetter');
+    const defaultChatStateCommand =
+      mockChatStateCommand.getMockImplementation();
+    const defaultGetCompatibilityTabs =
+      mockGetCompatibilityTabs.getMockImplementation();
+    const chatId = 'chat-restored-full-access';
+    try {
+      registerChatHandlers(makeWindowAccessors());
+      const applyMode = setterSpy.mock.calls.at(-1)?.[0];
+      if (!applyMode) {
+        throw new Error('Expected registerChatHandlers to register setter');
+      }
+      mockGetCompatibilityTabs.mockResolvedValue({
+        version: 1,
+        activeTabId: chatId,
+        tabs: [
+          {
+            id: chatId,
+            title: 'Restored terminal',
+            messages: [],
+            createdAt: '2026-12-19T00:00:00.000Z',
+            approvalMode: 'full-access',
+          },
+        ],
+      });
+      const releases: Array<() => void> = [];
+      mockChatStateCommand.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            releases.push(() =>
+              resolve({
+                commandId: `cmd-stalled-${releases.length}`,
+                outcome: 'applied',
+                revision: 1,
+              }),
+            );
+          }),
+      );
+      const terminalModes = (): unknown[] =>
+        mockClaudeTerminalSetApprovalMode.mock.calls
+          .filter((call: unknown[]) => call[2] === chatId)
+          .map((call: unknown[]) => call[3]);
+
+      for (const mode of ['auto', 'ask'] as const) {
+        liveModes.clearLiveApprovalMode('proj', 'worktree', chatId);
+        mockClaudeTerminalSetApprovalMode.mockClear();
+        const pending = applyMode({
+          projectId: 'proj',
+          worktreeId: 'worktree',
+          chatId,
+          mode,
+        });
+        for (
+          let attempt = 0;
+          attempt < 200 && !terminalModes().includes(mode);
+          attempt += 1
+        )
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        // The save is still stalled, yet the terminal already holds the
+        // narrower mode.
+        expect(terminalModes()).toContain(mode);
+        while (releases.length > 0) releases.shift()?.();
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          while (releases.length > 0) releases.shift()?.();
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        await pending;
+      }
+    } finally {
+      liveModes.clearLiveApprovalMode('proj', 'worktree', chatId);
+      setterSpy.mockRestore();
+      if (defaultChatStateCommand) {
+        mockChatStateCommand.mockImplementation(defaultChatStateCommand);
+      }
+      if (defaultGetCompatibilityTabs) {
+        mockGetCompatibilityTabs.mockImplementation(
+          defaultGetCompatibilityTabs,
+        );
+      }
+    }
+  });
+
+  describe('approval mode escalations refused or overtaken mid-request (CAN-9909)', () => {
+    const projectId = 'proj';
+    const worktreeId = 'worktree';
+    let committedModes: string[];
+    let duringCommit: ((mode: string) => void) | undefined;
+    let defaultChatStateCommand: ReturnType<
+      typeof mockChatStateCommand.getMockImplementation
+    >;
+    let defaultGetCompatibilityTabs: ReturnType<
+      typeof mockGetCompatibilityTabs.getMockImplementation
+    >;
+
+    function savedTabs(chatId: string, approvalMode: 'ask' | 'auto') {
+      return {
+        version: 1 as const,
+        activeTabId: chatId,
+        tabs: [
+          {
+            id: chatId,
+            title: 'Mode change',
+            messages: [],
+            createdAt: '2026-12-18T00:00:00.000Z',
+            approvalMode,
+          },
+        ],
+      };
+    }
+
+    async function registeredSetter() {
+      const approvals = await import('../ipc/approvals');
+      const setterSpy = jest.spyOn(approvals, 'setApprovalModeSetter');
+      try {
+        registerChatHandlers(makeWindowAccessors());
+        const applyMode = setterSpy.mock.calls.at(-1)?.[0];
+        if (!applyMode) {
+          throw new Error('Expected registerChatHandlers to register setter');
+        }
+        return applyMode;
+      } finally {
+        setterSpy.mockRestore();
+      }
+    }
+
+    beforeEach(() => {
+      committedModes = [];
+      duringCommit = undefined;
+      defaultChatStateCommand = mockChatStateCommand.getMockImplementation();
+      defaultGetCompatibilityTabs =
+        mockGetCompatibilityTabs.getMockImplementation();
+      mockChatStateCommand.mockImplementation((envelope: unknown) => {
+        if (
+          typeof envelope === 'object' &&
+          envelope !== null &&
+          'command' in envelope &&
+          typeof envelope.command === 'object' &&
+          envelope.command !== null &&
+          'type' in envelope.command &&
+          envelope.command.type === 'chat.set_approval_mode' &&
+          'approvalMode' in envelope.command &&
+          typeof envelope.command.approvalMode === 'string'
+        ) {
+          committedModes.push(envelope.command.approvalMode);
+          duringCommit?.(envelope.command.approvalMode);
+        }
+        return Promise.resolve({
+          commandId: `cmd-mode-${committedModes.length}`,
+          outcome: 'applied',
+          revision: committedModes.length,
+        });
+      });
+    });
+
+    afterEach(async () => {
+      const liveModes = await import('../approvals/live-approval-modes');
+      for (const chatId of [
+        'chat-revoked-before-save',
+        'chat-revoked-during-save',
+        'chat-overtaken-during-save',
+        'chat-revoked-and-overtaken-during-save',
+      ]) {
+        liveModes.clearLiveApprovalMode(projectId, worktreeId, chatId);
+      }
+      if (defaultChatStateCommand) {
+        mockChatStateCommand.mockImplementation(defaultChatStateCommand);
+      }
+      if (defaultGetCompatibilityTabs) {
+        mockGetCompatibilityTabs.mockImplementation(
+          defaultGetCompatibilityTabs,
+        );
+      }
+    });
+
+    it('never saves a wider mode once the pairing is revoked while the request waits', async () => {
+      const liveModes = await import('../approvals/live-approval-modes');
+      const applyMode = await registeredSetter();
+      const chatId = 'chat-revoked-before-save';
+      let paired = true;
+      mockGetCompatibilityTabs.mockImplementation(() => {
+        // The remote controller is unpaired while the saved mode is read.
+        paired = false;
+        return Promise.resolve(savedTabs(chatId, 'ask'));
+      });
+      const onAbandoned = jest.fn();
+      const onPreviousMode = jest.fn();
+
+      await applyMode(
+        { projectId, worktreeId, chatId, mode: 'full-access' },
+        { commitGuard: () => paired, onAbandoned, onPreviousMode },
+      );
+
+      expect(committedModes).toEqual([]);
+      expect(onPreviousMode).toHaveBeenCalledWith('ask');
+      expect(onAbandoned).toHaveBeenCalledTimes(1);
+      expect(
+        liveModes.getLiveApprovalMode(projectId, worktreeId, chatId),
+      ).toBeUndefined();
+      expect(mockClaudeTerminalSetApprovalMode).not.toHaveBeenCalledWith(
+        projectId,
+        worktreeId,
+        chatId,
+        'full-access',
+      );
+    });
+
+    it('restores the saved mode when the pairing is revoked while the wider mode is being saved', async () => {
+      const liveModes = await import('../approvals/live-approval-modes');
+      const applyMode = await registeredSetter();
+      const chatId = 'chat-revoked-during-save';
+      let paired = true;
+      mockGetCompatibilityTabs.mockResolvedValue(savedTabs(chatId, 'auto'));
+      duringCommit = (mode) => {
+        if (mode === 'full-access') paired = false;
+      };
+
+      await expect(
+        applyMode(
+          { projectId, worktreeId, chatId, mode: 'full-access' },
+          { commitGuard: () => paired },
+        ),
+      ).rejects.toThrow('Remote pairing ended');
+
+      expect(committedModes).toEqual(['full-access', 'auto']);
+      expect(liveModes.getLiveApprovalMode(projectId, worktreeId, chatId)).toBe(
+        'auto',
+      );
+      expect(mockClaudeTerminalSetApprovalMode).not.toHaveBeenCalledWith(
+        projectId,
+        worktreeId,
+        chatId,
+        'full-access',
+      );
+    });
+
+    it('an escalation overtaken while it saves restores the saved mode, so the wider mode is not left saved', async () => {
+      const liveModes = await import('../approvals/live-approval-modes');
+      const applyMode = await registeredSetter();
+      const chatId = 'chat-overtaken-during-save';
+      mockGetCompatibilityTabs.mockResolvedValue(savedTabs(chatId, 'ask'));
+      let newerGeneration: number | undefined;
+      duringCommit = (mode) => {
+        // A newer request for this chat starts while the wider mode saves,
+        // and never commits (e.g. its own daemon dispatch is refused).
+        if (mode === 'full-access' && newerGeneration === undefined) {
+          newerGeneration = liveModes.beginApprovalModeTransition(
+            projectId,
+            worktreeId,
+            chatId,
+            'auto',
+          );
+        }
+      };
+      const onAbandoned = jest.fn();
+
+      try {
+        await applyMode(
+          { projectId, worktreeId, chatId, mode: 'full-access' },
+          { onAbandoned },
+        );
+      } finally {
+        if (newerGeneration !== undefined) {
+          liveModes.endApprovalModeTransition(
+            projectId,
+            worktreeId,
+            chatId,
+            newerGeneration,
+          );
+        }
+      }
+
+      expect(committedModes).toEqual(['full-access', 'ask']);
+      expect(onAbandoned).toHaveBeenCalledTimes(1);
+      expect(
+        liveModes.getLiveApprovalMode(projectId, worktreeId, chatId),
+      ).toBeUndefined();
+      expect(mockClaudeTerminalSetApprovalMode).not.toHaveBeenCalledWith(
+        projectId,
+        worktreeId,
+        chatId,
+        'full-access',
+      );
+    });
+
+    it('restores the saved mode when the pairing is revoked and a newer request overtakes the save', async () => {
+      const liveModes = await import('../approvals/live-approval-modes');
+      const applyMode = await registeredSetter();
+      const chatId = 'chat-revoked-and-overtaken-during-save';
+      let paired = true;
+      mockGetCompatibilityTabs.mockResolvedValue(savedTabs(chatId, 'auto'));
+      let newerGeneration: number | undefined;
+      duringCommit = (mode) => {
+        // While the wider mode saves, the remote controller unpairs and a
+        // newer request for this chat starts that never commits.
+        if (mode === 'full-access' && newerGeneration === undefined) {
+          paired = false;
+          newerGeneration = liveModes.beginApprovalModeTransition(
+            projectId,
+            worktreeId,
+            chatId,
+            'ask',
+          );
+        }
+      };
+
+      try {
+        await expect(
+          applyMode(
+            { projectId, worktreeId, chatId, mode: 'full-access' },
+            { commitGuard: () => paired },
+          ),
+        ).rejects.toThrow('Remote pairing ended');
+      } finally {
+        if (newerGeneration !== undefined) {
+          liveModes.endApprovalModeTransition(
+            projectId,
+            worktreeId,
+            chatId,
+            newerGeneration,
+          );
+        }
+      }
+
+      expect(committedModes).toEqual(['full-access', 'auto']);
+      expect(mockClaudeTerminalSetApprovalMode).not.toHaveBeenCalledWith(
+        projectId,
+        worktreeId,
+        chatId,
+        'full-access',
+      );
+    });
+  });
+
   // CAN-10287: a worktree send records the turn a typed steer reads, as a
   // Cowork send does: its request, with the instructions the session used
   // rather than the renderer's copy.

@@ -23,17 +23,18 @@ import type {
   McpServerHealthCheckResult,
   McpServerToolsCacheEntry,
   McpServerToolsCacheFile,
-  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import {
-  isMcpServersIndexFile,
-  normalizeMcpServerFile,
-} from '@canopy/execution-engine/types/mcp-servers';
+import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import {
   getMcpServerFilePath,
-  getMcpServersIndexFilePath,
   getMcpServerToolsCacheFilePath,
 } from '../lib/paths';
+import {
+  isMcpServerReadRefusal,
+  readMcpServerIndexFromDaemon,
+  type McpServerIndexRead,
+} from '../lib/daemon-mcp-server-route';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { getValidMcpAccessToken } from './oauth-client';
 import { getMcpOAuthTokenRevision } from './oauth-token-store';
@@ -1005,22 +1006,34 @@ function entryIsStale(
   return !Number.isFinite(discoveredAt) || nowMs - discoveredAt >= maxAgeMs;
 }
 
-/** Sequentially refresh stale authoritative HTTP tool entries with isolation. */
+/**
+ * Sequentially refresh stale authoritative HTTP tool entries with isolation.
+ * Enumerates the device index through the daemon (CAN-10589); a cycle that
+ * can't read it skips with one warning. Each probe rereads routing itself.
+ */
 export async function refreshStaleMcpTools(
   now: Date = new Date(),
   maxAgeMs: number = MCP_TOOLS_MAX_AGE_MS,
 ): Promise<void> {
-  let index: McpServersIndexFile;
+  let read: McpServerIndexRead;
   try {
-    const parsed: unknown = JSON.parse(
-      await readFile(getMcpServersIndexFilePath(), 'utf8'),
-    );
-    if (!isMcpServersIndexFile(parsed)) return;
-    index = parsed;
-  } catch {
+    read = await readMcpServerIndexFromDaemon();
+  } catch (error) {
+    // The seam already logged its own refusal: one warning per cycle.
+    if (isMcpServerReadRefusal(error)) return;
+    logMainProcessWarn('MCP tool refresh skipped', {
+      reason: 'failed',
+      error: error instanceof Error ? error.message : String(error),
+    });
     return;
   }
-  if (index.version !== 1 || !Array.isArray(index.servers)) return;
+  // A salvaged (presentation) index refreshes the rows it lists, as the
+  // status lookups list them; a row it leaves out isn't refreshed.
+  if (read.state === 'unusable') {
+    logMainProcessWarn('MCP tool refresh skipped', { reason: read.state });
+    return;
+  }
+  const index = read.index;
   const cache = await readMcpToolsCache();
   for (const indexed of index.servers) {
     if (indexed.type !== 'http') continue;

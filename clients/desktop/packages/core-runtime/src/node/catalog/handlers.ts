@@ -26,7 +26,10 @@ import {
   type CatalogEntry,
   type CatalogSelectionRefs,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  canopyCancelledError,
+  CanopyOperationError,
+} from '../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
@@ -721,15 +724,20 @@ export function createCoreCatalogHandlers(options: {
             'capability_unavailable',
             'This core refreshes both providers of a source.',
           );
+        if (context.signal.aborted) throw canopyCancelledError();
         // A retry of a recorded refresh replays its recorded acknowledgement
-        // without reading the sources; only a new request reads and checks them.
-        const recorded = await runs.recordedOperationId({
+        // without reading the sources; a reused key conflicts before reading
+        // current sources so a deleted source cannot mask the conflict.
+        const receiptState = await runs.receiptState({
           kind: 'core.catalog.source.refresh',
           context,
           params,
         });
+        if (context.signal.aborted) throw canopyCancelledError();
+        if (receiptState === 'key-reused') throw keyReusedConflict();
+        const recorded = receiptState === 'recorded';
         let sources: Awaited<ReturnType<CoreCatalogHost['listSources']>> = [];
-        if (recorded === null)
+        if (!recorded)
           try {
             sources = await host.listSources();
           } catch (error) {
@@ -738,6 +746,7 @@ export function createCoreCatalogHandlers(options: {
               cause: error,
             });
           }
+        if (context.signal.aborted) throw canopyCancelledError();
         const byId = new Map(
           sources.map((source) => [source.sourceId, source]),
         );
@@ -751,7 +760,7 @@ export function createCoreCatalogHandlers(options: {
             { code: 'core.catalog.refreshTooLarge' },
           );
         const unknown = requested.find((id) => !byId.has(id));
-        if (unknown !== undefined && recorded === null)
+        if (unknown !== undefined && !recorded)
           throw fail('not_found', 'This source is not registered.', {
             code: 'core.catalog.sourceNotFound',
           });
@@ -774,7 +783,7 @@ export function createCoreCatalogHandlers(options: {
         // CAN-5898: the acknowledgement records at admission, and the
         // outcome names no more than it, so both fit the ledger. A recorded
         // request replays what it recorded, so only a new one is checked.
-        if (recorded === null && !isBoundedCanopyJsonValue(acknowledgement))
+        if (!recorded && !isBoundedCanopyJsonValue(acknowledgement))
           throw fail(
             'resource_exhausted',
             'These sources are too many to record in one refresh.',

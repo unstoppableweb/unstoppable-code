@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { createSharedBotUpdateReporter } from '@canopy/core-runtime/node/bots/bot-home';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import type {
+  BotSharedUpdateApplyResult,
   BotSharedUpdateReviewResult,
   CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -604,6 +605,8 @@ function withChangeNotices(
       else record({ [botId]: await checker.check(botId) });
       return result;
     },
+    applyRead: (botId, expectedLatestContentHash, options) =>
+      checker.applyRead(botId, expectedLatestContentHash, options),
   };
 }
 
@@ -733,6 +736,43 @@ export async function reviewSharedBotUpdateForDaemon(
   };
 }
 
+export interface SharedBotApplyAnswer {
+  readonly result: BotSharedUpdateApplyResult;
+  readonly read: SharedBotReviewAnswer['read'];
+}
+
+/**
+ * Apply update for core-daemon (`owner.bots.sharedUpdates.apply`, CAN-9910):
+ * runs the update (including main-owned routines) and returns the result plus
+ * what its read found so core-daemon updates its cache and announces
+ * `updates_changed`.
+ */
+export async function applySharedBotUpdateForDaemon(
+  botId: BotId,
+  expectedLatestContentHash: string,
+  signal?: AbortSignal,
+): Promise<SharedBotApplyAnswer> {
+  const { result, read } = await getMainSharedBotUpdateChecker().applyRead(
+    botId,
+    expectedLatestContentHash,
+    signal === undefined ? undefined : { signal },
+  );
+  if (read === null) return { result, read: null };
+  const key = read.reader === 'public' ? null : readerKey(read.reader);
+  return {
+    result,
+    read:
+      read.outcome === 'gone'
+        ? { outcome: 'gone', readerKey: key }
+        : {
+            outcome: 'read',
+            contentHash: read.contentHash,
+            installedContentHash: read.installedContentHash,
+            readerKey: key,
+          },
+  };
+}
+
 let mainChecker: SharedBotUpdateChecker | null = null;
 
 /**
@@ -765,12 +805,20 @@ function createMainChecker(): SharedBotUpdateChecker {
     readLocalCopy,
     dismiss: (botId, expected, contentHash) =>
       getBotSettingsStore().dismissUpdate(botId, expected, contentHash),
-    apply: (botId, installed, target) =>
+    apply: (botId, installed, target, options) =>
       sharedBotUpdateLogic().applySharedBotUpdate(
         botId,
         installed,
         target,
-        applyDependencies,
+        {
+          ...applyDependencies,
+          verifyReader: async (expectedReader) => {
+            const current = await currentPersonAccount();
+            if (current === null) return 'login_required';
+            return current === expectedReader ? 'ok' : 'failed';
+          },
+        },
+        options,
       ),
     logCheckFailure: (error) => {
       logMainProcessWarn(

@@ -1,9 +1,14 @@
 import {
+  CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS,
   CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  CANOPY_OVERLOAD_MESSAGE,
   canopyErrorSchemaDeclaresCode,
+  safeParseCanopySchema,
   type CanopyInstructionDefinition,
   type CanopyInstructionDefinitionMap,
   type CanopyQueryDefinitionMap,
+  type CanopyRetryDirective,
   type CanopyStreamDefinitionMap,
 } from '@canopy/protocol/canopy-core';
 import { paramsDeclareMeta } from '../runtime/request-metadata';
@@ -27,6 +32,79 @@ export interface RuntimeOperation {
    * before admission carries it.
    */
   declaresNotAdmitted: boolean;
+  /** Error schema declares `core.runtime.outcomeUnknown`. */
+  declaresOutcomeUnknown?: boolean;
+  /** Instruction idempotency mode; absent for queries and streams. */
+  idempotency?: CanopyInstructionDefinition['idempotency'];
+  /**
+   * The schema-valid refusal kind and retry the control plane answers with
+   * when a connection is saturated.
+   */
+  overload?: CanopyOverloadShape;
+}
+
+/** The kind and retry of a connection-overload refusal. */
+export interface CanopyOverloadShape {
+  readonly kind: 'resource_exhausted' | 'unavailable';
+  readonly retry: Readonly<CanopyRetryDirective>;
+}
+
+const OVERLOAD_SAME_REQUEST: CanopyRetryDirective = Object.freeze({
+  kind: 'same_request',
+  delayMs: 100,
+});
+const OVERLOAD_SAME_KEY: CanopyRetryDirective = Object.freeze({
+  kind: 'same_idempotency_key',
+  delayMs: 100,
+});
+const OVERLOAD_NEVER: CanopyRetryDirective = Object.freeze({ kind: 'never' });
+const OVERLOAD_LEGACY: CanopyOverloadShape = Object.freeze({
+  kind: 'resource_exhausted',
+  retry: OVERLOAD_SAME_REQUEST,
+});
+const OVERLOAD_KINDS: readonly CanopyOverloadShape['kind'][] = [
+  'resource_exhausted',
+  'unavailable',
+];
+
+function overloadFor(
+  name: string,
+  errorSchema: CanopyInstructionDefinition['error'],
+  idempotency: CanopyInstructionDefinition['idempotency'] | undefined,
+  declaresNotAdmitted: boolean,
+): CanopyOverloadShape {
+  const accepts = (shape: CanopyOverloadShape): boolean =>
+    safeParseCanopySchema(errorSchema, {
+      kind: shape.kind,
+      message: CANOPY_OVERLOAD_MESSAGE,
+      retry: shape.retry,
+      ...(declaresNotAdmitted ? { code: CANOPY_NOT_ADMITTED_CODE } : {}),
+    }).success;
+  // A legacy keyed write keeps the exact pre-admission refusal its clients
+  // pin, even where the operation's own schema has no `same_request`: those
+  // clients accept that one payload explicitly and read it as "nothing was
+  // admitted", never as "may have been saved".
+  if (
+    idempotency === 'keyed' &&
+    CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS.has(name)
+  )
+    return OVERLOAD_LEGACY;
+  const retries: readonly CanopyRetryDirective[] =
+    idempotency === 'keyed'
+      ? [OVERLOAD_SAME_KEY, OVERLOAD_NEVER]
+      : [OVERLOAD_SAME_REQUEST, OVERLOAD_NEVER];
+  // A schema that reserves `resource_exhausted` for its own refusal (a
+  // hosted cap, say) still declares a plain `unavailable` for refusals
+  // before anything ran; the overload is one of those.
+  for (const kind of OVERLOAD_KINDS)
+    for (const retry of retries) {
+      const shape = Object.freeze({ kind, retry });
+      if (accepts(shape)) return shape;
+    }
+  return Object.freeze({
+    kind: 'resource_exhausted',
+    retry: idempotency === 'keyed' ? OVERLOAD_NEVER : OVERLOAD_SAME_REQUEST,
+  });
 }
 
 export interface OperationRegistryOptions {
@@ -78,6 +156,7 @@ export function createOperationRegistry(
           plane: RuntimeOperation['plane'];
           params: unknown;
           error: CanopyInstructionDefinition['error'];
+          idempotency?: CanopyInstructionDefinition['idempotency'];
         }
       >
     >,
@@ -104,6 +183,16 @@ export function createOperationRegistry(
         throw new Error(
           `Module ${owner} cannot register ${definition.plane} operation ${name}`,
         );
+      const declaresNotAdmitted = canopyErrorSchemaDeclaresCode(
+        definition.error,
+        CANOPY_NOT_ADMITTED_CODE,
+      );
+      const declaresOutcomeUnknown = canopyErrorSchemaDeclaresCode(
+        definition.error,
+        CANOPY_OUTCOME_UNKNOWN_CODE,
+      );
+      const idempotency =
+        kind === 'instruction' ? definition.idempotency : undefined;
       operations.push(
         Object.freeze({
           name,
@@ -111,10 +200,15 @@ export function createOperationRegistry(
           plane: definition.plane,
           owner,
           declaresMeta: paramsDeclareMeta(definition.params),
-          declaresNotAdmitted: canopyErrorSchemaDeclaresCode(
+          declaresNotAdmitted,
+          declaresOutcomeUnknown,
+          overload: overloadFor(
+            name,
             definition.error,
-            CANOPY_NOT_ADMITTED_CODE,
+            idempotency,
+            declaresNotAdmitted,
           ),
+          ...(idempotency !== undefined ? { idempotency } : {}),
         }),
       );
     }

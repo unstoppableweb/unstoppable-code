@@ -17,7 +17,10 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as Electron from 'electron';
-import { createCanopyDispatcher } from '@canopy/core-runtime';
+import {
+  createCanopyDispatcher,
+  type CanopyDispatcher,
+} from '@canopy/core-runtime';
 import { CoworkFolderMissingError } from '@canopy/core-runtime/node/workspace/cowork-folder';
 import { createCoreWorkspaceItemsDaemonModule } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
 import { BRAND } from '@canopy/brand/current';
@@ -35,7 +38,9 @@ import { registerWorkspaceItemHandlers } from '../../ipc/workspace-items';
 import { registerWorktreeAttachmentHandlers } from '../../ipc/worktree-attachments';
 import {
   deleteAttachment,
-  promoteStagedCoworkAttachment,
+  importAttachment,
+  importClipboardAttachment,
+  saveNote,
   writeStagedOrPromotedAttachment,
 } from '../../lib/standalone-workspace-files';
 import {
@@ -44,6 +49,7 @@ import {
   resetWorkspaceRegistry,
 } from '../../lib/workspace-registry';
 import { createCoreWorkspaceItemsAdapter } from '../core-workspace-items-adapter';
+import { createDesktopWorkspaceTextItemProviders } from '../core-workspace-note-items-host';
 import {
   COWORK_ATTACHMENTS_CAPABILITY_OPERATION,
   createDaemonWorkspaceItemsRoute,
@@ -52,8 +58,22 @@ import {
   type DaemonWorkspaceItemsClient,
   type DaemonWorkspaceItemsRoute,
 } from '../daemon-workspace-items-route';
+import {
+  cleanupOrphanedEphemeralCoworkStages,
+  committedCoworkImportReceipts,
+  coworkAttachmentDispatchTestExports,
+  deleteAttachmentForIpc,
+  importAttachmentsForIpc,
+  listAttachmentsForIpc,
+} from '../workspace-item-attachments-dispatch';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
+import {
+  deriveDesktopIpcCaller,
+  remoteBridgeCaller as makeRemoteBridgeCaller,
+} from '../desktop-ipc-caller';
 import { preserveRuntimeCauseError } from '../runtime-cause-error';
-import { deriveDesktopIpcCaller } from '../desktop-ipc-caller';
+import { encodeWorkspaceItemId } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
+import { coworkMigrationMapTestExports } from '../../lib/cowork-migration-map';
 import type * as SidebarModule from '../../lib/sidebar-items';
 import type * as W5FileStoreModule from '../../lib/w5-commit-log-file-store';
 import type * as CorePlatform from '@canopy/core-platform';
@@ -79,6 +99,7 @@ import {
   CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
   CORE_WORKSPACE_ITEM_QUERIES,
+  CoreWorkspaceItemImportParamsSchema,
   type CanopyCallerDescriptor,
   type CoreWorkspaceItemDeleteResult,
   type CoreWorkspaceItemListResult,
@@ -2964,9 +2985,22 @@ test.each([IPC_CHANNELS.workspaceNotesSave, IPC_CHANNELS.workspacePromptsSave])(
 function createInMemoryCoworkRollbackRoute(
   dataRoot: string,
   options?: {
-    readonly onCall?: (operation: string) => void;
+    readonly onCall?: (
+      operation: string,
+      params?: unknown,
+      metadata?: { idempotencyKey?: string; deadlineAt?: string },
+    ) => void;
     readonly advertiseRollback?: boolean;
+    readonly advertiseCoworkIo?: boolean;
+    readonly coworkIoRevision?: number;
     readonly omitManifest?: boolean;
+    readonly isLatched?: boolean;
+    readonly delaySession?: (signal: AbortSignal) => Promise<void>;
+    readonly onCommitVerified?: (operation: string) => Promise<void> | void;
+    readonly dropReplyAfterCommit?: (
+      operation: string,
+      params: unknown,
+    ) => boolean;
   },
 ): DaemonWorkspaceItemsRoute {
   const mod = createCoreWorkspaceItemsDaemonModule({
@@ -2985,6 +3019,7 @@ function createInMemoryCoworkRollbackRoute(
         }
         if (operation === 'mkdir') {
           await mkdir(fromPath, { mode: 0o700 });
+          await options?.onCommitVerified?.(operation);
           return;
         }
         const dirInfo = await lstat(fromPath, { bigint: true });
@@ -2997,6 +3032,7 @@ function createInMemoryCoworkRollbackRoute(
           });
         }
         await rmdir(fromPath);
+        await options?.onCommitVerified?.(operation);
         return;
       }
       const [fromFolderInfo, fromEntryInfo] = await Promise.all([
@@ -3013,6 +3049,7 @@ function createInMemoryCoworkRollbackRoute(
       }
       if (operation === 'unlink') {
         await unlink(fromPath);
+        await options?.onCommitVerified?.(operation);
         return;
       }
       if (!to) throw new Error('Missing rename destination');
@@ -3035,6 +3072,7 @@ function createInMemoryCoworkRollbackRoute(
         }
       }
       await rename(fromPath, toPath);
+      await options?.onCommitVerified?.(operation);
     },
   });
   const daemonDispatcher = createCanopyDispatcher({
@@ -3043,6 +3081,18 @@ function createInMemoryCoworkRollbackRoute(
     handlers: mod.handlers,
   });
   const advertiseRollback = options?.advertiseRollback ?? true;
+  const advertiseCoworkIo = options?.advertiseCoworkIo ?? true;
+  const coworkIoRevision =
+    options?.coworkIoRevision ??
+    (advertiseCoworkIo
+      ? CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION
+      : 1);
+  const v1AttachmentOps = new Set([
+    'core.workspace.item.get',
+    'core.workspace.item.list',
+    'core.workspace.item.import',
+    'core.workspace.item.delete',
+  ]);
   const toClientError = (error: unknown): never => {
     if (error instanceof CanopyOperationError) {
       throw new CanopyClientError(error.payload);
@@ -3051,12 +3101,21 @@ function createInMemoryCoworkRollbackRoute(
   };
   return createDaemonWorkspaceItemsRoute({
     failClosed: true,
-    platform: () => 'darwin',
-    isLatched: () => false,
+    platform: () => hostPlatformOperatingSystem(),
+    isLatched: () => options?.isLatched ?? false,
     setConsumerEnabled: () => undefined,
     getFilesContext: () => Promise.resolve({ authorityId: 'test-authority' }),
-    getSession: (sessionCaller) => {
+    getSession: async (sessionCaller, sessionSignal) => {
+      if (options?.delaySession) {
+        await options.delaySession(sessionSignal);
+      }
       const controller = new AbortController();
+      const schemaRevisions = new Map<string, number>();
+      if (coworkIoRevision > 1) {
+        for (const op of v1AttachmentOps) {
+          schemaRevisions.set(op, coworkIoRevision);
+        }
+      }
       const client: DaemonWorkspaceItemsClient = {
         signal: controller.signal,
         ...(options?.omitManifest
@@ -3066,12 +3125,14 @@ function createInMemoryCoworkRollbackRoute(
                 has: (kind, name) =>
                   kind === 'operations' &&
                   (name === 'core.workspace.context.get' ||
+                    v1AttachmentOps.has(name) ||
                     (advertiseRollback &&
                       name === COWORK_ATTACHMENTS_CAPABILITY_OPERATION)),
+                schemaRevisions,
               },
             }),
         query: (async (name: string, params: unknown) => {
-          options?.onCall?.(name);
+          options?.onCall?.(name, params);
           try {
             return await daemonDispatcher.query(name as never, params, {
               caller: sessionCaller,
@@ -3083,16 +3144,34 @@ function createInMemoryCoworkRollbackRoute(
         instruction: (async (
           name: string,
           params: unknown,
-          callOptions?: { metadata?: { idempotencyKey?: string } },
+          callOptions?: {
+            signal?: AbortSignal;
+            markDispatched?: () => void;
+            metadata?: { idempotencyKey?: string; deadlineAt?: string };
+          },
         ) => {
-          options?.onCall?.(name);
+          callOptions?.markDispatched?.();
+          options?.onCall?.(name, params, callOptions?.metadata);
           try {
-            return await daemonDispatcher.instruction(name as never, params, {
-              caller: sessionCaller,
-              ...(callOptions?.metadata
-                ? { metadata: callOptions.metadata }
-                : {}),
-            });
+            const result = await daemonDispatcher.instruction(
+              name as never,
+              params,
+              {
+                caller: sessionCaller,
+                ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+                ...(callOptions?.metadata
+                  ? { metadata: callOptions.metadata }
+                  : {}),
+              },
+            );
+            if (options?.dropReplyAfterCommit?.(name, params)) {
+              throw new CanopyClientError({
+                kind: 'unavailable',
+                message: 'Simulated lost reply after daemon commit',
+                retry: { kind: 'same_idempotency_key' },
+              });
+            }
+            return result;
           } catch (error) {
             return toClientError(error);
           }
@@ -3100,11 +3179,11 @@ function createInMemoryCoworkRollbackRoute(
         openStream: () =>
           Promise.reject(new Error('Streams not expected in unit test')),
       };
-      return Promise.resolve({
+      return {
         signal: controller.signal,
         client,
         lease: { register: () => () => undefined },
-      });
+      };
     },
   });
 }
@@ -3146,7 +3225,11 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
       new Map([[projectId, project]]),
       { completeIndex: true },
     );
-    const adapter = createCoreWorkspaceItemsAdapter();
+    const daemonCalls: string[] = [];
+    const daemonRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => daemonCalls.push(op),
+    });
+    const adapter = createCoreWorkspaceItemsAdapter({ daemonRoute });
     const listPage = adapter.queries['core.workspace.item.list'];
     const pagesRead: Array<string | null> = [];
     const dispatcher = createCanopyDispatcher({
@@ -3188,10 +3271,6 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
         ],
         packagedRendererUrls: [url],
       });
-    const daemonCalls: string[] = [];
-    const daemonRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
-      onCall: (op) => daemonCalls.push(op),
-    });
     const runtime = {
       dispatcher,
       resolveCaller,
@@ -3376,6 +3455,9 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
       removed: [promotedName],
       kept: [],
     });
+    expect(daemonCalls).toContain('core.workspace.item.list');
+    expect(daemonCalls).toContain('core.workspace.item.import');
+    expect(daemonCalls).toContain('core.workspace.item.delete');
     expect(daemonCalls).toContain('core.workspace.item.rollbackPromoted');
     await expect(rollback([receipt])).resolves.toEqual({
       removed: [promotedName],
@@ -3673,10 +3755,10 @@ test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daem
     ).rejects.toThrow();
     expect(ipcGuardCalls).toEqual([]);
 
-    // 5. Electron main's retained Cowork attachment mutations (deleteAttachment,
-    // promoteStagedCoworkAttachment) and core-daemon's rollbackPromoted share the
-    // exact same cross-process canonical store lockfile so rollback never unlinks
-    // a concurrently installed replacement.
+    // 5. Electron main's retired Cowork attachment writers refuse Cowork
+    // workspaces (Bot-only guard), while core-daemon's delete, import, and
+    // rollbackPromoted all serialize on the cross-process canonical store
+    // lockfile and re-verify W5 workspace bindings inside the lock.
     const managedId = 'cowork-org-99999999-8888-7777-6666-555555555555';
     const managedWsDir = join(appDataDir, 'workspaces', managedId);
     const managedAttDir = getCoworkManagedSubdir(
@@ -3722,14 +3804,24 @@ test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daem
     const stagedSourceDir = join(base, 'staged');
     await mkdir(stagedSourceDir, { recursive: true });
     const replacementSource = join(stagedSourceDir, 'race.pdf');
-    await writeFile(replacementSource, 'electron-replacement-bytes-v2');
+    await writeFile(replacementSource, 'daemon-replacement-bytes-v2');
 
-    // Verify real cross-process lockfile exclusion: spawn a separate Node process
-    // holding the canonical store lockfile under `<appDataDir>/.cowork-attachment-locks/`
-    // (a distinct PID, so in-process mutexes cannot satisfy exclusion). Both
-    // Electron main's deleteAttachment + promoteStagedCoworkAttachment AND
-    // core-daemon's rollbackPromotedAttachments must wait on the on-disk lockfile
-    // and rollback must preserve the replacement installed before release.
+    // Retired main-process Cowork attachment writers fail loudly for Cowork workspaces.
+    await expect(deleteAttachment(managedId, 'race.pdf')).rejects.toThrow(
+      /background service/,
+    );
+    await expect(
+      importAttachment(managedId, replacementSource),
+    ).rejects.toThrow(/background service/);
+    await expect(
+      importClipboardAttachment(managedId, {
+        filename: 'clip.txt',
+        data: Buffer.from('nope'),
+      }),
+    ).rejects.toThrow(/background service/);
+
+    // Verify real cross-process lockfile exclusion across daemon delete,
+    // import, and rollbackPromoted.
     const canonicalAppDataDir = realpathSync(appDataDir);
     const canonicalManagedAttDir = realpathSync(managedAttDir);
     const lockKey =
@@ -3799,23 +3891,56 @@ test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daem
       };
     };
 
+    const raceItemId = encodeWorkspaceItemId({
+      workspaceId: managedId,
+      worktreeId: null,
+      kind: 'attachment',
+      name: 'race.pdf',
+    });
+    if (!raceItemId) throw new Error('Expected race item ID');
+
     const events: string[] = [];
     const holder = await spawnLockHolder();
     try {
-      // Launch BOTH Electron main's delete+promote AND daemon's rollback while the
-      // separate OS process holds the on-disk lockfile.
-      const electronDeleteAndPromote = (async (): Promise<void> => {
-        await deleteAttachment(managedId, 'race.pdf');
-        events.push('electron:deleted');
-        await promoteStagedCoworkAttachment(managedId, replacementSource);
-        events.push('electron:promoted');
+      const daemonDeleteAndImport = (async (): Promise<void> => {
+        await route.deleteCoworkAttachment(
+          { itemId: raceItemId, expectedRevision: 0 },
+          {
+            metadata: { idempotencyKey: randomUUID() },
+            signal: new AbortController().signal,
+            markDispatched: () => undefined,
+          },
+        );
+        events.push('daemon:deleted');
+        await route.importCoworkAttachments(
+          {
+            workspaceId: managedId,
+            worktreeId: null,
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'race.pdf',
+                dataBase64: Buffer.from('daemon-replacement-bytes-v2').toString(
+                  'base64',
+                ),
+              },
+            ],
+          },
+          {
+            metadata: { idempotencyKey: randomUUID() },
+            signal: new AbortController().signal,
+            markDispatched: () => undefined,
+          },
+        );
+        events.push('daemon:imported');
       })();
       await new Promise((resolveTick) => setTimeout(resolveTick, 60));
       expect(events).toEqual([]);
 
       await holder.release();
-      await electronDeleteAndPromote;
-      expect(events).toEqual(['electron:deleted', 'electron:promoted']);
+      await daemonDeleteAndImport;
+      expect(events).toEqual(['daemon:deleted', 'daemon:imported']);
     } finally {
       holder.kill();
     }
@@ -3841,44 +3966,56 @@ test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daem
       const rollbackResult = await rollbackPromise;
       expect(rollbackResult).toEqual({ removed: [], kept: ['race.pdf'] });
       await expect(readFile(originalPath, 'utf8')).resolves.toBe(
-        'electron-replacement-bytes-v2',
+        'daemon-replacement-bytes-v2',
       );
     } finally {
       holder2.kill();
     }
 
-    // CAN-9912 S1 closer fix 4a: a retained Electron writer is bound to the
-    // folder whose lock it holds. A project rebound to another folder while
-    // the write waits for the lock is refused, and nothing is written into
-    // the new folder under the old folder's lock.
+    // Rebinding the W5 workspace manifest while a daemon import waits for the
+    // cross-process lock refuses the write before touching the new folder.
     const reboundRoot = join(base, 'rebound-cowork-folder');
     await mkdir(reboundRoot, { recursive: true });
     const holder3 = await spawnLockHolder();
     try {
-      const promoted = promoteStagedCoworkAttachment(
-        managedId,
-        replacementSource,
-      ).then(
-        () => 'written',
-        (error: unknown) => error,
-      );
+      const pendingImport = route
+        .importCoworkAttachments(
+          {
+            workspaceId: managedId,
+            worktreeId: null,
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'rebound.txt',
+                dataBase64: Buffer.from('rebound').toString('base64'),
+              },
+            ],
+          },
+          {
+            metadata: { idempotencyKey: randomUUID() },
+            signal: new AbortController().signal,
+            markDispatched: () => undefined,
+          },
+        )
+        .then(
+          () => 'written',
+          (error: unknown) => error,
+        );
       await new Promise((resolveTick) => setTimeout(resolveTick, 60));
-      publishWorkspaceRegistry(
-        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
-        new Map([
-          [projectId, 'cowork'],
-          [managedId, 'cowork'],
-        ]),
-        new Map<string, string | null>([
-          [projectId, missingProject],
-          [managedId, reboundRoot],
-        ]),
-        { completeIndex: true },
+      await writeFile(
+        join(managedWsDir, 'workspace.json'),
+        JSON.stringify({
+          version: 1,
+          type: 'cowork',
+          externalPath: reboundRoot,
+        }),
       );
       await holder3.release();
-      const outcome = await promoted;
-      expect(outcome).toBeInstanceOf(Error);
-      expect(String(outcome)).toMatch(/changed while waiting/);
+      const outcome = await pendingImport;
+      expect(outcome).toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
       await expect(
         stat(getCoworkManagedSubdir(reboundRoot, 'attachments')),
       ).rejects.toMatchObject({ code: 'ENOENT' });
@@ -3891,6 +4028,1530 @@ test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daem
     resetWorkspaceRegistry();
     await rm(base, { recursive: true, force: true });
   }
+});
+
+test('Cowork S2 attachment I/O enforces pre-cutover capability gate, uniform caller admission, retry-safe >4 MiB staging, migration-aware scope, mixed-kind pagination, and idempotent delete', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'cowork-s2-route-'));
+  const oldDataDir = process.env.CANOPY_DATA_DIR;
+  const appDataDir = join(base, 'app-data');
+  process.env.CANOPY_DATA_DIR = appDataDir;
+  coworkMigrationMapTestExports.resetCache();
+  resetWorkspaceRegistry();
+  try {
+    const wsId = orgDefaultCoworkWorkspaceId('s2-org');
+    const externalFolder = join(base, 'cowork-ext');
+    const externalAttachments = getCoworkManagedSubdir(
+      externalFolder,
+      'attachments',
+    );
+    await mkdir(externalAttachments, { recursive: true });
+    await mkdir(join(appDataDir, 'workspaces', wsId), { recursive: true });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [{ id: wsId, name: 'S2', type: 'cowork', color: '#000' }],
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'workspaces', wsId, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'cowork',
+        externalPath: externalFolder,
+      }),
+    );
+    const legacyId = 'legacy-s2-chat-project';
+    await writeFile(
+      join(appDataDir, 'cowork-migration.json'),
+      JSON.stringify({ version: 1, idMap: { [legacyId]: wsId } }),
+    );
+    // Intentionally leave workspace-registry and cowork-migration-map caches
+    // cold for the first assertions to prove disk-backed migration resolution.
+
+    const localCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:42',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: [
+        CORE_WORKSPACE_ITEM_GRANTS.read,
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+      ],
+    };
+    const bridgeCaller = makeRemoteBridgeCaller(
+      { controllerDeviceId: 'phone-s2', bridgeId: 77 },
+      [CORE_WORKSPACE_ITEM_GRANTS.read, CORE_WORKSPACE_ITEM_GRANTS.write],
+    );
+    const mcpCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'agent-action:chat-1',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'mcp',
+      grants: [
+        CORE_WORKSPACE_ITEM_GRANTS.read,
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+      ],
+    };
+    const unbridgedRemoteCaller: CanopyCallerDescriptor = {
+      principalId: 'remote-device:unbridged-phone',
+      clientInstanceId: 'remote-session:1',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: [
+        CORE_WORKSPACE_ITEM_GRANTS.read,
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+      ],
+    };
+
+    const makeDispatcher = (
+      daemonRoute: DaemonWorkspaceItemsRoute,
+    ): CanopyDispatcher<
+      typeof CORE_WORKSPACE_ITEM_QUERIES,
+      typeof CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+      Record<string, never>
+    > =>
+      createCanopyDispatcher({
+        profile: 'core+worker',
+        definitions: {
+          queries: CORE_WORKSPACE_ITEM_QUERIES,
+          instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          ...createCoreWorkspaceItemsAdapter({
+            daemonRoute,
+            providers: createDesktopWorkspaceTextItemProviders(),
+          }),
+          streams: {},
+        },
+      });
+
+    // 1. Pre-S1 daemon, S1-only daemon (rev 1), and latched daemon MUST fail
+    // loudly with `unavailable` on list/get/import/delete (NEVER silently []).
+    for (const variant of [
+      { label: 'pre-S1', advertiseRollback: false, advertiseCoworkIo: false },
+      { label: 'S1-only', advertiseRollback: true, advertiseCoworkIo: false },
+      { label: 'latched', isLatched: true },
+    ]) {
+      const sentCalls: string[] = [];
+      const gatedRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+        ...variant,
+        onCall: (op) => sentCalls.push(op),
+      });
+      const gatedDispatcher = makeDispatcher(gatedRoute);
+      const probeId = encodeWorkspaceItemId({
+        workspaceId: wsId,
+        worktreeId: null,
+        kind: 'attachment',
+        name: 'probe.txt',
+      });
+      if (!probeId) throw new Error('Expected probe item ID');
+      await expect(
+        gatedDispatcher.query(
+          'core.workspace.item.list',
+          {
+            workspaceId: wsId,
+            worktreeId: null,
+            kinds: ['attachment'],
+            cursor: null,
+            limit: 50,
+          },
+          { caller: localCaller },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        gatedDispatcher.query(
+          'core.workspace.item.get',
+          { itemId: probeId },
+          { caller: localCaller },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        gatedDispatcher.instruction(
+          'core.workspace.item.import',
+          {
+            workspaceId: wsId,
+            worktreeId: null,
+            kind: 'attachment',
+            sources: [
+              {
+                kind: 'inline',
+                filename: 'blocked.txt',
+                dataBase64: Buffer.from('x').toString('base64'),
+              },
+            ],
+          },
+          {
+            caller: localCaller,
+            metadata: { idempotencyKey: randomUUID() },
+          },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        gatedDispatcher.instruction(
+          'core.workspace.item.delete',
+          { itemId: probeId, expectedRevision: 0 },
+          {
+            caller: localCaller,
+            metadata: { idempotencyKey: randomUUID() },
+          },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(sentCalls).toEqual([]);
+    }
+
+    // 2. Live S2 daemon route: track calls + simulate lost reply on targeted >4 MiB import.
+    const recordedImports: Array<{
+      readonly key: string | undefined;
+      readonly itemId: string | undefined;
+    }> = [];
+    let dropLargeImportAtOrdinal = -1;
+    let largeImportOrdinal = 0;
+    const liveRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op, params, metadata) => {
+        if (op === 'core.workspace.item.import') {
+          const parsed = CoreWorkspaceItemImportParamsSchema.safeParse(params);
+          const firstSource = parsed.success
+            ? parsed.data.sources[0]
+            : undefined;
+          recordedImports.push({
+            key: metadata?.idempotencyKey,
+            itemId:
+              firstSource?.kind === 'item' ? firstSource.itemId : undefined,
+          });
+        }
+      },
+      dropReplyAfterCommit: (op, params) => {
+        if (op !== 'core.workspace.item.import' || dropLargeImportAtOrdinal < 0)
+          return false;
+        const parsed = CoreWorkspaceItemImportParamsSchema.safeParse(params);
+        const firstSource = parsed.success ? parsed.data.sources[0] : undefined;
+        if (firstSource?.kind === 'item') {
+          largeImportOrdinal += 1;
+          if (largeImportOrdinal === dropLargeImportAtOrdinal) {
+            dropLargeImportAtOrdinal = -1;
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+    const liveDispatcher = makeDispatcher(liveRoute);
+
+    // 3. Migration-aware legacy ID resolution with cold in-memory caches:
+    // exercise workspace-items:list-attachments, workspace-items:import-attachments,
+    // and workspace-items:delete-attachment via IPC_CHANNELS as well as direct dispatch.
+    const ipcUrl = 'file:///trusted/s2.html';
+    const ipcFrame = {
+      url: ipcUrl,
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    const ipcSender = {
+      id: 42,
+      mainFrame: ipcFrame,
+      getURL: (): string => ipcUrl,
+      isDestroyed: (): boolean => false,
+    };
+    const ipcEvent = { sender: ipcSender, senderFrame: ipcFrame };
+    registerWorkspaceItemHandlers({
+      dispatcher: liveDispatcher,
+      resolveCaller: (input) =>
+        deriveDesktopIpcCaller(input, {
+          getAppWindows: () => [
+            { isDestroyed: (): boolean => false, webContents: ipcSender },
+          ],
+          packagedRendererUrls: [ipcUrl],
+        }),
+    });
+    const ipcListHandler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsList,
+    );
+    const ipcDeleteHandler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsDelete,
+    );
+    if (!ipcListHandler || !ipcDeleteHandler) {
+      throw new Error('Expected workspace attachment IPC handlers');
+    }
+
+    const smallFile = join(base, 'migrated.txt');
+    await writeFile(smallFile, 'migrated-content');
+    const migratedImported = await importAttachmentsForIpc(
+      liveDispatcher,
+      localCaller,
+      {
+        scope: { workspaceId: legacyId, worktreeId: 'home' },
+        filePaths: [smallFile],
+        clipboardItems: [],
+      },
+    );
+    expect(migratedImported).toHaveLength(1);
+    expect(migratedImported[0]).toMatchObject({
+      filename: 'migrated.txt',
+      absolutePath: join(externalAttachments, 'migrated.txt'),
+      sizeBytes: 16,
+    });
+    const migratedListed = await listAttachmentsForIpc(
+      liveDispatcher,
+      localCaller,
+      legacyId,
+      'home',
+    );
+    expect(migratedListed).toHaveLength(1);
+    expect(migratedListed[0].absolutePath).toBe(
+      join(externalAttachments, 'migrated.txt'),
+    );
+    await expect(
+      ipcListHandler(ipcEvent, { projectId: legacyId, worktreeId: 'home' }),
+    ).resolves.toEqual(migratedListed);
+    // Delete via IPC channel + daemon, then repeat delete -> idempotent void (no CanopyClientError leak).
+    await ipcDeleteHandler(ipcEvent, {
+      projectId: legacyId,
+      worktreeId: 'home',
+      filename: 'migrated.txt',
+    });
+    await expect(
+      deleteAttachmentForIpc(
+        liveDispatcher,
+        localCaller,
+        legacyId,
+        'home',
+        'migrated.txt',
+      ),
+    ).resolves.toBeUndefined();
+
+    // 4. Uniform caller / Remote Control admission across inline, >4 MiB, and delete.
+    const largeFile = join(base, 'large-s2.bin');
+    const largePayload = Buffer.alloc(4 * 1024 * 1024 + 128, 0x41);
+    await writeFile(largeFile, largePayload);
+
+    for (const deniedCaller of [mcpCaller, unbridgedRemoteCaller]) {
+      await expect(
+        importAttachmentsForIpc(liveDispatcher, deniedCaller, {
+          scope: { workspaceId: wsId, worktreeId: null },
+          filePaths: [smallFile],
+          clipboardItems: [],
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        importAttachmentsForIpc(liveDispatcher, deniedCaller, {
+          scope: { workspaceId: wsId, worktreeId: null },
+          filePaths: [largeFile],
+          clipboardItems: [],
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      const deniedDeleteId = encodeWorkspaceItemId({
+        workspaceId: wsId,
+        worktreeId: null,
+        kind: 'attachment',
+        name: 'any.txt',
+      });
+      if (!deniedDeleteId) throw new Error('Expected item ID');
+      await expect(
+        liveDispatcher.instruction(
+          'core.workspace.item.delete',
+          { itemId: deniedDeleteId, expectedRevision: 0 },
+          { caller: deniedCaller, metadata: { idempotencyKey: randomUUID() } },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    }
+    // No ephemeral staging directory was created for denied callers.
+    await expect(
+      readdir(join(appDataDir, 'chat-draft-attachments')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Paired Remote Control bridge is admitted uniformly for inline, >4 MiB, and delete.
+    const bridgeInline = await importAttachmentsForIpc(
+      liveDispatcher,
+      bridgeCaller,
+      {
+        scope: { workspaceId: wsId, worktreeId: null },
+        filePaths: [smallFile],
+        clipboardItems: [],
+      },
+    );
+    expect(bridgeInline).toHaveLength(1);
+    await deleteAttachmentForIpc(
+      liveDispatcher,
+      bridgeCaller,
+      wsId,
+      'home',
+      bridgeInline[0].filename,
+    );
+
+    // 5. Retry-safe 2-large-file (>4 MiB) sequence on lost reply after daemon commit:
+    // file 1 succeeds (its ephemeral stage is deleted immediately), file 2
+    // commits then loses its reply; retrying the whole 2-file request reuses
+    // file 1's completed receipt WITHOUT re-sending file 1, replays file 2
+    // with its exact original itemId + idempotencyKey, creates zero duplicates,
+    // and cleans up all ephemeral stage dirs after retry succeeds.
+    const largeFile2 = join(base, 'large-s2-second.bin');
+    const largePayload2 = Buffer.alloc(4 * 1024 * 1024 + 256, 0x42);
+    await writeFile(largeFile2, largePayload2);
+    recordedImports.length = 0;
+    largeImportOrdinal = 0;
+    dropLargeImportAtOrdinal = 2;
+    await expect(
+      importAttachmentsForIpc(liveDispatcher, bridgeCaller, {
+        scope: { workspaceId: wsId, worktreeId: null },
+        filePaths: [largeFile, largeFile2],
+        clipboardItems: [],
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    // Only file 2's ephemeral stage stays on disk while retry is pending (file 1 was cleaned).
+    const draftWsDir = join(appDataDir, 'chat-draft-attachments', wsId);
+    expect((await readdir(draftWsDir)).length).toBe(1);
+
+    const retried = await importAttachmentsForIpc(
+      liveDispatcher,
+      bridgeCaller,
+      {
+        scope: { workspaceId: wsId, worktreeId: null },
+        filePaths: [largeFile, largeFile2],
+        clipboardItems: [],
+      },
+    );
+    expect(retried).toHaveLength(2);
+    expect(retried[0]).toMatchObject({
+      filename: 'large-s2.bin',
+      sizeBytes: largePayload.byteLength,
+    });
+    expect(retried[1]).toMatchObject({
+      filename: 'large-s2-second.bin',
+      sizeBytes: largePayload2.byteLength,
+    });
+    // 3 daemon import sends total: 1 for file 1 (NOT re-sent on retry), 2 for file 2 sharing key + itemId.
+    expect(recordedImports).toHaveLength(3);
+    expect(recordedImports[1].key).toBeTruthy();
+    expect(recordedImports[2].key).toBe(recordedImports[1].key);
+    expect(recordedImports[2].itemId).toBe(recordedImports[1].itemId);
+    // Exactly ONE copy of each file landed in Cowork attachments (zero duplicates).
+    expect((await readdir(externalAttachments)).sort()).toEqual([
+      'large-s2-second.bin',
+      'large-s2.bin',
+    ]);
+    // All ephemeral stage dirs were cleaned up once the retry succeeded.
+    expect(await readdir(draftWsDir)).toEqual([]);
+
+    // 6. Mixed-kind list (`['note', 'prompt', 'attachment']`) paginates Cowork
+    // notes from Electron main + Cowork attachments from core-daemon seamlessly.
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([[wsId, 'cowork']]),
+      new Map([[wsId, externalFolder]]),
+      { completeIndex: true },
+    );
+    await saveNote(wsId, 'Mixed Note', '# Mixed Note\nBody');
+    const seenKinds: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: CoreWorkspaceItemListResult = await liveDispatcher.query(
+        'core.workspace.item.list',
+        {
+          workspaceId: wsId,
+          worktreeId: null,
+          kinds: ['note', 'prompt', 'attachment'],
+          cursor,
+          limit: 1,
+        },
+        { caller: localCaller },
+      );
+      for (const item of page.items)
+        seenKinds.push(`${item.kind}:${item.title}`);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(seenKinds).toEqual([
+      'note:Mixed Note',
+      'attachment:large-s2-second.bin',
+      'attachment:large-s2.bin',
+    ]);
+
+    // 7. Missing external Cowork folder round-trips as real CoworkFolderMissingError
+    // on list, import, and delete IPC channels.
+    await rm(externalFolder, { recursive: true, force: true });
+    await expect(
+      listAttachmentsForIpc(liveDispatcher, localCaller, wsId, 'home'),
+    ).rejects.toBeInstanceOf(CoworkFolderMissingError);
+    await expect(
+      importAttachmentsForIpc(liveDispatcher, localCaller, {
+        scope: { workspaceId: wsId, worktreeId: null },
+        filePaths: [smallFile],
+        clipboardItems: [],
+      }),
+    ).rejects.toBeInstanceOf(CoworkFolderMissingError);
+    await expect(
+      deleteAttachmentForIpc(
+        liveDispatcher,
+        localCaller,
+        wsId,
+        'home',
+        'large-s2.bin',
+      ),
+    ).rejects.toBeInstanceOf(CoworkFolderMissingError);
+  } finally {
+    if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = oldDataDir;
+    coworkMigrationMapTestExports.resetCache();
+    coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+    await coworkAttachmentDispatchTestExports.resetInterruptedImports();
+    resetWorkspaceRegistry();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('Cowork S2 cold-cache gating, deadline/cancel pre-send fencing, ephemeral stage cleanup, and mid-batch CoworkFolderMissingError recovery', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'cowork-s2-fix1-'));
+  const oldDataDir = process.env.CANOPY_DATA_DIR;
+  const appDataDir = join(base, 'app-data');
+  process.env.CANOPY_DATA_DIR = appDataDir;
+  coworkMigrationMapTestExports.resetCache();
+  coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+  await coworkAttachmentDispatchTestExports.resetInterruptedImports();
+  resetWorkspaceRegistry();
+  try {
+    // Non-org-default Cowork workspace ID + legacy alias so in-memory caches
+    // cannot infer Cowork from ID prefix alone.
+    const coldWsId = 'cowork-cold-s2-workspace';
+    const legacyColdId = 'legacy-cold-s2-chat';
+    const coldExternal = join(base, 'cold-ext-folder');
+    const coldAttachments = getCoworkManagedSubdir(coldExternal, 'attachments');
+    const coldNotes = getCoworkManagedSubdir(coldExternal, 'notes');
+    await mkdir(coldAttachments, { recursive: true });
+    await mkdir(coldNotes, { recursive: true });
+    await writeFile(join(coldAttachments, 'seeded.txt'), 'seeded-attachment');
+    await writeFile(
+      join(coldNotes, 'cold-note.md'),
+      '# Cold Note\nPersisted body',
+    );
+
+    await mkdir(join(appDataDir, 'workspaces', coldWsId), { recursive: true });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          { id: coldWsId, name: 'Cold Cowork', type: 'cowork', color: '#000' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'workspaces', coldWsId, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'cowork',
+        externalPath: coldExternal,
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'cowork-migration.json'),
+      JSON.stringify({ version: 1, idMap: { [legacyColdId]: coldWsId } }),
+    );
+
+    const localCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:99',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: [
+        CORE_WORKSPACE_ITEM_GRANTS.read,
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+      ],
+    };
+    const makeDispatcher = (
+      daemonRoute: DaemonWorkspaceItemsRoute,
+    ): CanopyDispatcher<
+      typeof CORE_WORKSPACE_ITEM_QUERIES,
+      typeof CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+      Record<string, never>
+    > =>
+      createCanopyDispatcher({
+        profile: 'core+worker',
+        definitions: {
+          queries: CORE_WORKSPACE_ITEM_QUERIES,
+          instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          ...createCoreWorkspaceItemsAdapter({
+            daemonRoute,
+            providers: createDesktopWorkspaceTextItemProviders(),
+          }),
+          streams: {},
+        },
+      });
+
+    const uploadFile = join(base, 'work-entry-upload.txt');
+    await writeFile(uploadFile, 'work-entry-bytes');
+    const largeUploadFile = join(base, 'large-cold.bin');
+    await writeFile(largeUploadFile, Buffer.alloc(4 * 1024 * 1024 + 64, 0x43));
+
+    // 1. S1-only daemon with COLD registry + COLD migration cache:
+    // - Work Entry worktreeId import via IPC and direct dispatch MUST fail with
+    //   `unavailable` and write ZERO files to any code worktree folder.
+    // - Duplicate kinds `['attachment', 'attachment']` MUST fail with `unavailable` (never `[]`).
+    // - Mixed-kind `['note', 'prompt', 'attachment']` MUST fail with `unavailable` (never route to code text items).
+    // - >4 MiB import refused pre-dispatch MUST immediately delete its ephemeral stage dir.
+    const s1Calls: string[] = [];
+    const s1Route = createInMemoryCoworkRollbackRoute(appDataDir, {
+      advertiseRollback: true,
+      advertiseCoworkIo: false,
+      onCall: (op) => s1Calls.push(op),
+    });
+    const s1Dispatcher = makeDispatcher(s1Route);
+    const ipcUrl = 'file:///trusted/s2-fix1.html';
+    const ipcFrame = {
+      url: ipcUrl,
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    const ipcSender = {
+      id: 99,
+      mainFrame: ipcFrame,
+      getURL: (): string => ipcUrl,
+      isDestroyed: (): boolean => false,
+    };
+    const ipcEvent = { sender: ipcSender, senderFrame: ipcFrame };
+    registerWorkspaceItemHandlers({
+      dispatcher: s1Dispatcher,
+      resolveCaller: (input) =>
+        deriveDesktopIpcCaller(input, {
+          getAppWindows: () => [
+            { isDestroyed: (): boolean => false, webContents: ipcSender },
+          ],
+          packagedRendererUrls: [ipcUrl],
+        }),
+    });
+    const ipcImportHandler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsImport,
+    );
+    if (!ipcImportHandler) throw new Error('Missing import IPC handler');
+
+    const ipcS1Error = await ipcImportHandler(ipcEvent, {
+      projectId: coldWsId,
+      worktreeId: 'we-work-entry-1',
+      filePaths: [uploadFile],
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(
+      decodeIpcAppError(
+        `Error invoking remote method '${IPC_CHANNELS.workspaceAttachmentsImport}': ${String(ipcS1Error)}`,
+      ),
+    ).toMatchObject({
+      operationFailure: { status: 'unavailable' },
+    });
+    await expect(
+      importAttachmentsForIpc(s1Dispatcher, localCaller, {
+        scope: { workspaceId: legacyColdId, worktreeId: 'we-work-entry-2' },
+        filePaths: [uploadFile],
+        clipboardItems: [],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    // Verify zero writes escaped to code-worktree attachment storage.
+    await expect(
+      readdir(join(appDataDir, 'workspaces', coldWsId, 'attachments')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await expect(
+      s1Dispatcher.query(
+        'core.workspace.item.list',
+        {
+          workspaceId: coldWsId,
+          worktreeId: null,
+          kinds: ['attachment', 'attachment'],
+          cursor: null,
+          limit: 50,
+        },
+        { caller: localCaller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    await expect(
+      s1Dispatcher.query(
+        'core.workspace.item.list',
+        {
+          workspaceId: legacyColdId,
+          worktreeId: null,
+          kinds: ['note', 'prompt', 'attachment'],
+          cursor: null,
+          limit: 50,
+        },
+        { caller: localCaller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+    // Pre-dispatch capability refusal on >4 MiB import cleans up ephemeral stage immediately.
+    await expect(
+      importAttachmentsForIpc(s1Dispatcher, localCaller, {
+        scope: { workspaceId: coldWsId, worktreeId: null },
+        filePaths: [largeUploadFile],
+        clipboardItems: [],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    const coldDraftWsDir = join(appDataDir, 'chat-draft-attachments', coldWsId);
+    expect(await readdir(coldDraftWsDir).catch(() => [])).toEqual([]);
+    expect(s1Calls).toEqual([]);
+
+    // 2. S2 daemon with COLD registry + COLD migration cache:
+    // - Work Entry worktreeId import succeeds into Cowork store.
+    // - Duplicate kinds `['attachment', 'attachment']` returns persisted Cowork attachments.
+    // - Mixed-kind `['note', 'prompt', 'attachment']` returns BOTH notes and attachments
+    //   with cursor pagination for both canonical and legacy IDs before cache hydration.
+    // - Staged draft stored under legacy ID promotes into canonical Cowork workspace.
+    const s2Route = createInMemoryCoworkRollbackRoute(appDataDir);
+    const s2Dispatcher = makeDispatcher(s2Route);
+    registerWorkspaceItemHandlers({
+      dispatcher: s2Dispatcher,
+      resolveCaller: (input) =>
+        deriveDesktopIpcCaller(input, {
+          getAppWindows: () => [
+            { isDestroyed: (): boolean => false, webContents: ipcSender },
+          ],
+          packagedRendererUrls: [ipcUrl],
+        }),
+    });
+    const s2ImportHandler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsImport,
+    );
+    if (!s2ImportHandler) throw new Error('Missing S2 import IPC handler');
+
+    await expect(
+      s2ImportHandler(ipcEvent, {
+        projectId: coldWsId,
+        worktreeId: 'we-work-entry-1',
+        filePaths: [uploadFile],
+      }),
+    ).resolves.toMatchObject({
+      attachments: [
+        {
+          filename: 'work-entry-upload.txt',
+          absolutePath: join(coldAttachments, 'work-entry-upload.txt'),
+        },
+      ],
+    });
+
+    const dupKindsList = await s2Dispatcher.query(
+      'core.workspace.item.list',
+      {
+        workspaceId: coldWsId,
+        worktreeId: null,
+        kinds: ['attachment', 'attachment'],
+        cursor: null,
+        limit: 50,
+      },
+      { caller: localCaller },
+    );
+    expect(dupKindsList.items.map((item) => item.title).sort()).toEqual([
+      'seeded.txt',
+      'work-entry-upload.txt',
+    ]);
+
+    for (const targetWorkspaceId of [coldWsId, legacyColdId]) {
+      const mixedColdItems: string[] = [];
+      let mixedCursor: string | null = null;
+      do {
+        const page: CoreWorkspaceItemListResult = await s2Dispatcher.query(
+          'core.workspace.item.list',
+          {
+            workspaceId: targetWorkspaceId,
+            worktreeId: null,
+            kinds: ['note', 'prompt', 'attachment'],
+            cursor: mixedCursor,
+            limit: 1,
+          },
+          { caller: localCaller },
+        );
+        for (const item of page.items) {
+          mixedColdItems.push(`${item.kind}:${item.title}`);
+        }
+        mixedCursor = page.nextCursor;
+      } while (mixedCursor !== null);
+      expect(mixedColdItems[0]).toBe('note:Cold Note');
+      expect(mixedColdItems.slice(1).sort()).toEqual([
+        'attachment:seeded.txt',
+        'attachment:work-entry-upload.txt',
+      ]);
+    }
+
+    // Staged draft under legacyColdId promotes into coldWsId while migration cache is cold.
+    const legacyDraftDir = join(
+      appDataDir,
+      'chat-draft-attachments',
+      legacyColdId,
+      'cold-draft-chat',
+    );
+    await mkdir(legacyDraftDir, { recursive: true });
+    const legacyDraftFile = join(legacyDraftDir, 'from-legacy-draft.txt');
+    await writeFile(legacyDraftFile, 'legacy-draft-bytes');
+    const promotedLegacy = await importAttachmentsForIpc(
+      s2Dispatcher,
+      localCaller,
+      {
+        scope: { workspaceId: coldWsId, worktreeId: null },
+        filePaths: [legacyDraftFile],
+        clipboardItems: [],
+      },
+    );
+    expect(promotedLegacy).toHaveLength(1);
+    expect(promotedLegacy[0]).toMatchObject({
+      filename: 'from-legacy-draft.txt',
+      absolutePath: join(coldAttachments, 'from-legacy-draft.txt'),
+    });
+    await expect(
+      readFile(join(coldAttachments, 'from-legacy-draft.txt'), 'utf8'),
+    ).resolves.toBe('legacy-draft-bytes');
+
+    // 3. Cancellation and deadline expiry while the session is being acquired
+    // => ZERO daemon sends. Each call waits at an explicit session gate: the
+    // test waits for the call to arrive there, cancels it or lets its deadline
+    // pass, releases the gate, and awaits the route handler itself before it
+    // checks sends and files, so a late send cannot be missed.
+    const expiredCalls: string[] = [];
+    let gate: { arrive: () => void; released: Promise<void> } | null = null;
+    const delayedRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => expiredCalls.push(op),
+      delaySession: async () => {
+        const current = gate;
+        if (current === null) return;
+        current.arrive();
+        await current.released;
+      },
+    });
+    const armGate = (): {
+      readonly arrived: Promise<void>;
+      readonly release: () => void;
+    } => {
+      let arrive = (): void => undefined;
+      let release = (): void => undefined;
+      const arrived = new Promise<void>((resolveArrive) => {
+        arrive = resolveArrive;
+      });
+      const released = new Promise<void>((resolveRelease) => {
+        release = resolveRelease;
+      });
+      gate = { arrive, released };
+      return { arrived, release };
+    };
+    const seededItemId = encodeWorkspaceItemId({
+      workspaceId: coldWsId,
+      worktreeId: null,
+      kind: 'attachment',
+      name: 'seeded.txt',
+    });
+    if (!seededItemId) throw new Error('Expected seeded item ID');
+    const lateImport = {
+      workspaceId: coldWsId,
+      worktreeId: null,
+      kind: 'attachment' as const,
+      sources: [
+        {
+          kind: 'inline' as const,
+          filename: 'expired.txt',
+          dataBase64: Buffer.from('late').toString('base64'),
+        },
+      ],
+    };
+    const gatedCalls: ReadonlyArray<{
+      readonly expire: 'deadline' | 'cancel';
+      readonly run: (context: {
+        readonly signal: AbortSignal;
+        readonly metadata: {
+          readonly idempotencyKey: string;
+          readonly deadlineAt?: string;
+        };
+        readonly markDispatched: () => void;
+      }) => Promise<unknown>;
+    }> = [
+      {
+        expire: 'deadline',
+        run: (context) =>
+          delayedRoute.importCoworkAttachments(lateImport, context),
+      },
+      {
+        expire: 'deadline',
+        run: (context) =>
+          delayedRoute.deleteCoworkAttachment(
+            { itemId: seededItemId, expectedRevision: 0 },
+            context,
+          ),
+      },
+      {
+        expire: 'cancel',
+        run: (context) =>
+          delayedRoute.importCoworkAttachments(lateImport, context),
+      },
+      {
+        expire: 'cancel',
+        run: (context) =>
+          delayedRoute.deleteCoworkAttachment(
+            { itemId: seededItemId, expectedRevision: 0 },
+            context,
+          ),
+      },
+    ];
+    for (const gated of gatedCalls) {
+      const { arrived, release } = armGate();
+      const controller = new AbortController();
+      const deadlineMs = Date.now() + 500;
+      const settled = gated
+        .run({
+          signal: controller.signal,
+          metadata: {
+            idempotencyKey: randomUUID(),
+            ...(gated.expire === 'deadline'
+              ? { deadlineAt: new Date(deadlineMs).toISOString() }
+              : {}),
+          },
+          markDispatched: () => undefined,
+        })
+        .then(
+          () => 'resolved',
+          (error: unknown) => error,
+        );
+      await arrived;
+      if (gated.expire === 'cancel') controller.abort();
+      else
+        while (Date.now() <= deadlineMs)
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+      release();
+      await expect(settled).resolves.toMatchObject({
+        payload: {
+          kind: gated.expire === 'cancel' ? 'cancelled' : 'deadline_exceeded',
+        },
+      });
+    }
+    gate = null;
+    expect(expiredCalls).toEqual([]);
+    await expect(
+      stat(join(coldAttachments, 'expired.txt')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      readFile(join(coldAttachments, 'seeded.txt'), 'utf8'),
+    ).resolves.toBe('seeded-attachment');
+
+    // 4. Ambiguous ephemeral stage timed expiry + startup orphan cleanup
+    // independent of any future import call.
+    coworkAttachmentDispatchTestExports.setEphemeralStageTtlMs(50);
+    let dropOnce = true;
+    const dropRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      dropReplyAfterCommit: (op) => {
+        if (op === 'core.workspace.item.import' && dropOnce) {
+          dropOnce = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    const dropDispatcher = makeDispatcher(dropRoute);
+    await expect(
+      importAttachmentsForIpc(dropDispatcher, localCaller, {
+        scope: { workspaceId: coldWsId, worktreeId: null },
+        filePaths: [largeUploadFile],
+        clipboardItems: [],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect((await readdir(coldDraftWsDir)).length).toBe(1);
+    // Wait past TTL without triggering any new import; timer removes the stage.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 120));
+    expect(await readdir(coldDraftWsDir)).toEqual([]);
+    coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+
+    // Startup cleanup removes orphaned stages recorded in the reserved
+    // staging namespace while preserving user drafts.
+    const orphanStageDir = join(
+      appDataDir,
+      'chat-draft-attachments',
+      coldWsId,
+      'ephemeral-stage-leftover123',
+    );
+    await mkdir(join(appDataDir, 'cowork-import-staging'), { recursive: true });
+    await writeFile(
+      join(
+        appDataDir,
+        'cowork-import-staging',
+        'ephemeral-stage-leftover123.json',
+      ),
+      JSON.stringify({ workspaceId: coldWsId }),
+    );
+    const userDraftDir = join(
+      appDataDir,
+      'chat-draft-attachments',
+      coldWsId,
+      'user-chat-keep',
+    );
+    await mkdir(orphanStageDir, { recursive: true });
+    await mkdir(userDraftDir, { recursive: true });
+    await writeFile(join(orphanStageDir, 'stale.bin'), 'stale');
+    await writeFile(join(userDraftDir, 'keep.txt'), 'keep');
+    await cleanupOrphanedEphemeralCoworkStages();
+    await expect(stat(orphanStageDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(
+      readFile(join(userDraftDir, 'keep.txt'), 'utf8'),
+    ).resolves.toBe('keep');
+
+    // 5. Mid-batch external folder loss reconstructs typed CoworkFolderMissingError
+    // in desktop IPC while retaining the committed first file on disk.
+    const midFile1 = join(base, 'mid-1.txt');
+    const midFile2 = join(base, 'mid-2.txt');
+    await writeFile(midFile1, 'first-mid');
+    await writeFile(midFile2, 'second-mid');
+    let removedMidBatch = false;
+    let rmdirCount = 0;
+    const midBatchRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCommitVerified: async (operation) => {
+        if (operation === 'rmdir') {
+          rmdirCount += 1;
+          if (!removedMidBatch && rmdirCount === 1) {
+            removedMidBatch = true;
+            await rm(coldExternal, { recursive: true, force: true });
+          }
+        }
+      },
+    });
+    const midBatchDispatcher = makeDispatcher(midBatchRoute);
+    let midBatchCaught: unknown;
+    try {
+      await importAttachmentsForIpc(midBatchDispatcher, localCaller, {
+        scope: { workspaceId: coldWsId, worktreeId: null },
+        filePaths: [midFile1, midFile2],
+        clipboardItems: [],
+      });
+    } catch (error) {
+      midBatchCaught = error;
+    }
+    expect(midBatchCaught).toBeInstanceOf(CoworkFolderMissingError);
+    expect(midBatchCaught).toMatchObject({
+      code: COWORK_FOLDER_MISSING_CODE,
+      workspaceId: coldWsId,
+      folderName: 'cold-ext-folder',
+    });
+    expect(removedMidBatch).toBe(true);
+  } finally {
+    if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = oldDataDir;
+    coworkMigrationMapTestExports.resetCache();
+    coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+    await coworkAttachmentDispatchTestExports.resetInterruptedImports();
+    resetWorkspaceRegistry();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+describe('Cowork S2 closer fixes (CAN-9912)', () => {
+  /** A persisted Cowork workspace on an external folder, with cold caches. */
+  async function withCloserWorkspace(
+    run: (env: CloserWorkspace) => Promise<void>,
+  ): Promise<void> {
+    const base = await mkdtemp(join(tmpdir(), 'cowork-s2-closer-'));
+    const oldDataDir = process.env.CANOPY_DATA_DIR;
+    const appDataDir = join(base, 'app-data');
+    process.env.CANOPY_DATA_DIR = appDataDir;
+    coworkMigrationMapTestExports.resetCache();
+    coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+    await coworkAttachmentDispatchTestExports.resetInterruptedImports();
+    resetWorkspaceRegistry();
+    try {
+      await run(await setupCloserWorkspace(base, appDataDir));
+    } finally {
+      if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = oldDataDir;
+      coworkMigrationMapTestExports.resetCache();
+      coworkAttachmentDispatchTestExports.resetEphemeralStageTtlMs();
+      await coworkAttachmentDispatchTestExports.resetInterruptedImports();
+      resetWorkspaceRegistry();
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+
+  type CloserItemsDispatcher = CanopyDispatcher<
+    typeof CORE_WORKSPACE_ITEM_QUERIES,
+    typeof CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+    Record<string, never>
+  >;
+  interface CloserControl {
+    isLatched: boolean;
+    dropReply: (params: unknown) => boolean;
+    onCommitVerified?: (operation: string) => Promise<void>;
+  }
+  interface CloserWorkspace {
+    readonly base: string;
+    readonly appDataDir: string;
+    readonly wsId: string;
+    readonly external: string;
+    readonly attachments: string;
+    readonly localCaller: CanopyCallerDescriptor;
+    readonly makeDispatcher: (
+      daemonRoute: DaemonWorkspaceItemsRoute,
+    ) => CloserItemsDispatcher;
+    readonly scope: { readonly workspaceId: string; readonly worktreeId: null };
+    readonly listAttachments: () => Promise<string[]>;
+    readonly draftDir: string;
+    readonly stagingRoot: string;
+    readonly large: (name: string, fill: number) => Buffer;
+    readonly control: CloserControl;
+    readonly importCalls: Array<{ key: string | undefined; params: unknown }>;
+    readonly dispatcher: CloserItemsDispatcher;
+    readonly importFiles: (filePaths: string[]) => Promise<unknown[]>;
+    readonly dropOnce: (match: (params: unknown) => boolean) => void;
+    readonly isStagedSend: (params: unknown) => boolean;
+  }
+
+  async function setupCloserWorkspace(
+    base: string,
+    appDataDir: string,
+  ): Promise<CloserWorkspace> {
+    const wsId = 'cowork-closer-workspace';
+    const external = join(base, 'closer-ext');
+    const attachments = getCoworkManagedSubdir(external, 'attachments');
+    await mkdir(attachments, { recursive: true });
+    await mkdir(join(appDataDir, 'workspaces', wsId), { recursive: true });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          { id: wsId, name: 'Closer Cowork', type: 'cowork', color: '#000' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'workspaces', wsId, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork', externalPath: external }),
+    );
+    const localCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:98',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: [
+        CORE_WORKSPACE_ITEM_GRANTS.read,
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+      ],
+    };
+    const makeDispatcher = (
+      daemonRoute: DaemonWorkspaceItemsRoute,
+    ): CanopyDispatcher<
+      typeof CORE_WORKSPACE_ITEM_QUERIES,
+      typeof CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+      Record<string, never>
+    > =>
+      createCanopyDispatcher({
+        profile: 'core+worker',
+        definitions: {
+          queries: CORE_WORKSPACE_ITEM_QUERIES,
+          instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          ...createCoreWorkspaceItemsAdapter({
+            daemonRoute,
+            providers: createDesktopWorkspaceTextItemProviders(),
+          }),
+          streams: {},
+        },
+      });
+    const scope = { workspaceId: wsId, worktreeId: null };
+    const listAttachments = async (): Promise<string[]> =>
+      (await readdir(attachments)).sort();
+    const draftDir = join(appDataDir, 'chat-draft-attachments', wsId);
+    const stagingRoot = join(appDataDir, 'cowork-import-staging');
+    const large = (name: string, fill: number): Buffer =>
+      Buffer.alloc(4 * 1024 * 1024 + 64, fill).fill(name, 0, name.length);
+    // One daemon serves every retry below, so its replay cache is shared.
+    const control: CloserControl = {
+      isLatched: false,
+      dropReply: (): boolean => false,
+    };
+    const importCalls: Array<{ key: string | undefined; params: unknown }> = [];
+    const route = createInMemoryCoworkRollbackRoute(appDataDir, {
+      get isLatched() {
+        return control.isLatched;
+      },
+      dropReplyAfterCommit: (op, params) =>
+        op === 'core.workspace.item.import' && control.dropReply(params),
+      onCall: (op, params, metadata) => {
+        if (op === 'core.workspace.item.import')
+          importCalls.push({ key: metadata?.idempotencyKey, params });
+      },
+      onCommitVerified: async (operation) => {
+        await control.onCommitVerified?.(operation);
+      },
+    });
+    const dispatcher = makeDispatcher(route);
+    const importFiles = (filePaths: string[]): Promise<unknown[]> =>
+      importAttachmentsForIpc(dispatcher, localCaller, {
+        scope,
+        filePaths,
+        clipboardItems: [],
+      });
+    const dropOnce = (match: (params: unknown) => boolean): void => {
+      let dropped = false;
+      control.dropReply = (params): boolean => {
+        if (dropped || !match(params)) return false;
+        dropped = true;
+        return true;
+      };
+    };
+    const isStagedSend = (params: unknown): boolean =>
+      JSON.stringify(params).includes('"kind":"item"');
+    return {
+      base,
+      appDataDir,
+      wsId,
+      external,
+      attachments,
+      localCaller,
+      makeDispatcher,
+      scope,
+      listAttachments,
+      draftDir,
+      stagingRoot,
+      large,
+      control,
+      importCalls,
+      dispatcher,
+      importFiles,
+      dropOnce,
+      isStagedSend,
+    };
+  }
+
+  it('refuses a Work Entry or worktree ID on a persisted Cowork workspace before choosing a route (SEC-1)', () =>
+    withCloserWorkspace(
+      async ({ appDataDir, wsId, localCaller, makeDispatcher }) => {
+        // SEC-1: with the registry cold, a Work Entry or worktree ID on a
+        // persisted Cowork workspace is refused before any route is chosen, even
+        // against an S1 daemon, and nothing lands in a code-worktree store.
+        const s1Calls: string[] = [];
+        const s1 = makeDispatcher(
+          createInMemoryCoworkRollbackRoute(appDataDir, {
+            advertiseCoworkIo: false,
+            onCall: (op) => s1Calls.push(op),
+          }),
+        );
+        const unsupported = {
+          payload: {
+            kind: 'failed_precondition',
+            code: 'core.workspace.item.unsupportedScope',
+          },
+        };
+        const worktreeScoped = { workspaceId: wsId, worktreeId: 'we-entry-1' };
+        await expect(
+          s1.instruction(
+            'core.workspace.item.import',
+            {
+              ...worktreeScoped,
+              kind: 'attachment',
+              sources: [
+                {
+                  kind: 'inline',
+                  filename: 'escape.txt',
+                  dataBase64: Buffer.from('escape').toString('base64'),
+                },
+              ],
+            },
+            { caller: localCaller, metadata: { idempotencyKey: randomUUID() } },
+          ),
+        ).rejects.toMatchObject(unsupported);
+        await expect(
+          s1.query(
+            'core.workspace.item.list',
+            {
+              ...worktreeScoped,
+              kinds: ['attachment'],
+              cursor: null,
+              limit: 50,
+            },
+            { caller: localCaller },
+          ),
+        ).rejects.toMatchObject(unsupported);
+        const scopedId = encodeWorkspaceItemId({
+          ...worktreeScoped,
+          kind: 'attachment',
+          name: 'escape.txt',
+        });
+        if (!scopedId) throw new Error('Expected worktree-scoped item ID');
+        await expect(
+          s1.query(
+            'core.workspace.item.get',
+            { itemId: scopedId },
+            { caller: localCaller },
+          ),
+        ).rejects.toMatchObject(unsupported);
+        await expect(
+          s1.instruction(
+            'core.workspace.item.delete',
+            { itemId: scopedId, expectedRevision: 0 },
+            { caller: localCaller, metadata: { idempotencyKey: randomUUID() } },
+          ),
+        ).rejects.toMatchObject(unsupported);
+        expect(s1Calls).toEqual([]);
+        const workspaceFiles = await readdir(join(appDataDir, 'workspaces'), {
+          recursive: true,
+        });
+        expect(
+          workspaceFiles.filter((name) => name.endsWith('escape.txt')),
+        ).toEqual([]);
+      },
+    ));
+
+  it('keeps a replayed stage and key across a pre-dispatch refusal, so the next retry imports once (SEC-2)', () =>
+    withCloserWorkspace(
+      async ({
+        base,
+        control,
+        importCalls,
+        importFiles,
+        dropOnce,
+        isStagedSend,
+        listAttachments,
+        large,
+        draftDir,
+        stagingRoot,
+      }) => {
+        // SEC-2: a lost reply leaves a committed `> 4 MiB` import; a retry
+        // refused before dispatch keeps its stage and key, and the next retry
+        // replays it instead of importing a copy.
+        const largeA = join(base, 'large-a.bin');
+        await writeFile(largeA, large('large-a', 0x41));
+        dropOnce(isStagedSend);
+        await expect(importFiles([largeA])).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        control.dropReply = (): boolean => false;
+        control.isLatched = true;
+        await expect(importFiles([largeA])).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        control.isLatched = false;
+        await expect(importFiles([largeA])).resolves.toMatchObject([
+          { filename: 'large-a.bin' },
+        ]);
+        expect(await listAttachments()).toEqual(['large-a.bin']);
+        const largeAKeys = importCalls.map((call) => call.key);
+        expect(new Set(largeAKeys).size).toBe(1);
+        expect(await readdir(draftDir).catch((): string[] => [])).toEqual([]);
+        expect(await readdir(stagingRoot).catch((): string[] => [])).toEqual(
+          [],
+        );
+      },
+    ));
+
+  it('returns committed receipts without resending an edited earlier source (METH-1)', () =>
+    withCloserWorkspace(
+      async ({
+        base,
+        control,
+        importCalls,
+        importFiles,
+        dropOnce,
+        isStagedSend,
+        listAttachments,
+        large,
+        attachments,
+      }) => {
+        // METH-1: the first batch lands, a later staged send loses its reply, and
+        // the earlier source is edited before the retry. The retry returns the
+        // committed receipt without resending it and replays the staged send.
+        const editA = join(base, 'edit-a.txt');
+        const largeB = join(base, 'large-b.bin');
+        await writeFile(editA, 'original-edit-a');
+        await writeFile(largeB, large('large-b', 0x42));
+        dropOnce(isStagedSend);
+        await expect(importFiles([editA, largeB])).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        control.dropReply = (): boolean => false;
+        await writeFile(editA, 'edited-after-commit');
+        importCalls.length = 0;
+        await expect(importFiles([editA, largeB])).resolves.toMatchObject([
+          { filename: 'edit-a.txt' },
+          { filename: 'large-b.bin' },
+        ]);
+        expect(importCalls).toHaveLength(1);
+        expect(isStagedSend(importCalls[0].params)).toBe(true);
+        expect(await listAttachments()).toEqual(['edit-a.txt', 'large-b.bin']);
+        await expect(
+          readFile(join(attachments, 'edit-a.txt'), 'utf8'),
+        ).resolves.toBe('original-edit-a');
+      },
+    ));
+
+  it('reports the committed prefix with a mid-batch failure and resends only the rest (SEC-3)', () =>
+    withCloserWorkspace(
+      async ({
+        base,
+        control,
+        external,
+        importCalls,
+        importFiles,
+        listAttachments,
+      }) => {
+        // SEC-3: a batch whose second source fails reports the committed first
+        // receipt with the failure, and a retry sends only the remaining source.
+        const midOne = join(base, 'mid-one.txt');
+        const midTwo = join(base, 'mid-two.txt');
+        await writeFile(midOne, 'mid-one');
+        await writeFile(midTwo, 'mid-two');
+        const awayExternal = `${external}-away`;
+        let movedAway = false;
+        control.onCommitVerified = async (operation): Promise<void> => {
+          if (operation === 'rmdir' && !movedAway) {
+            movedAway = true;
+            await rename(external, awayExternal);
+          }
+        };
+        let midFailure: unknown;
+        try {
+          await importFiles([midOne, midTwo]);
+        } catch (error) {
+          midFailure = error;
+        }
+        control.onCommitVerified = undefined;
+        expect(movedAway).toBe(true);
+        expect(midFailure).toBeInstanceOf(CoworkFolderMissingError);
+        expect(committedCoworkImportReceipts(midFailure)).toMatchObject([
+          { filename: 'mid-one.txt' },
+        ]);
+        await rename(awayExternal, external);
+        importCalls.length = 0;
+        await expect(importFiles([midOne, midTwo])).resolves.toMatchObject([
+          { filename: 'mid-one.txt' },
+          { filename: 'mid-two.txt' },
+        ]);
+        expect(importCalls).toHaveLength(1);
+        expect(JSON.stringify(importCalls[0].params)).not.toContain(
+          Buffer.from('mid-one').toString('base64'),
+        );
+        expect(
+          (await listAttachments()).filter((name) => name.startsWith('mid-')),
+        ).toEqual(['mid-one.txt', 'mid-two.txt']);
+      },
+    ));
+
+  it('replays a pending stage without reading a moved source, then releases it (SEC-4)', () =>
+    withCloserWorkspace(
+      async ({
+        base,
+        importFiles,
+        dropOnce,
+        isStagedSend,
+        listAttachments,
+        large,
+        draftDir,
+        stagingRoot,
+      }) => {
+        // SEC-4: the source of a pending staged send moves away before the retry.
+        // The retry replays the stage under its key without reading the moved
+        // file, and the stage is released once that replay settles.
+        const largeC = join(base, 'large-c.bin');
+        await writeFile(largeC, large('large-c', 0x43));
+        dropOnce(isStagedSend);
+        await expect(importFiles([largeC])).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect((await readdir(draftDir)).length).toBe(1);
+        expect((await readdir(stagingRoot)).length).toBe(1);
+        await rename(largeC, join(base, 'large-c-moved.bin'));
+        await expect(importFiles([largeC])).resolves.toMatchObject([
+          { filename: 'large-c.bin' },
+        ]);
+        expect(
+          (await listAttachments()).filter((name) =>
+            name.startsWith('large-c'),
+          ),
+        ).toEqual(['large-c.bin']);
+        expect(await readdir(draftDir)).toEqual([]);
+        expect(await readdir(stagingRoot)).toEqual([]);
+      },
+    ));
+
+  it('sweeps only stages recorded in the reserved namespace and never a live or user draft (SEC-4 / METH-M2)', () =>
+    withCloserWorkspace(
+      async ({
+        base,
+        appDataDir,
+        wsId,
+        localCaller,
+        makeDispatcher,
+        scope,
+        large,
+        draftDir,
+        stagingRoot,
+      }) => {
+        // SEC-4 / METH minor: the startup sweep removes only stages recorded in
+        // the reserved namespace, never a user draft whose ID shares the prefix,
+        // and skips a stage this process owns at the moment of removal.
+        const userDraft = join(draftDir, 'ephemeral-stage-user-chat');
+        await mkdir(userDraft, { recursive: true });
+        await writeFile(join(userDraft, 'keep.txt'), 'keep');
+        const orphan = join(draftDir, 'ephemeral-stage-orphan1');
+        await mkdir(orphan, { recursive: true });
+        await writeFile(join(orphan, 'stale.bin'), 'stale');
+        await mkdir(stagingRoot, { recursive: true });
+        await writeFile(
+          join(stagingRoot, 'ephemeral-stage-orphan1.json'),
+          JSON.stringify({ workspaceId: wsId }),
+        );
+        let releaseSession = (): void => undefined;
+        const sessionReleased = new Promise<void>((resolveRelease) => {
+          releaseSession = resolveRelease;
+        });
+        let sessionArrived = (): void => undefined;
+        const arrived = new Promise<void>((resolveArrive) => {
+          sessionArrived = resolveArrive;
+        });
+        const heldDispatcher = makeDispatcher(
+          createInMemoryCoworkRollbackRoute(appDataDir, {
+            delaySession: async () => {
+              sessionArrived();
+              await sessionReleased;
+            },
+          }),
+        );
+        const largeD = join(base, 'large-d.bin');
+        await writeFile(largeD, large('large-d', 0x44));
+        const heldImport = importAttachmentsForIpc(
+          heldDispatcher,
+          localCaller,
+          {
+            scope,
+            filePaths: [largeD],
+            clipboardItems: [],
+          },
+        );
+        await arrived;
+        const liveStages = (await readdir(draftDir)).filter(
+          (name) =>
+            name.startsWith('ephemeral-stage-') &&
+            name !== 'ephemeral-stage-user-chat' &&
+            name !== 'ephemeral-stage-orphan1',
+        );
+        expect(liveStages).toHaveLength(1);
+        await cleanupOrphanedEphemeralCoworkStages();
+        await expect(
+          readFile(join(userDraft, 'keep.txt'), 'utf8'),
+        ).resolves.toBe('keep');
+        await expect(stat(orphan)).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(stat(join(draftDir, liveStages[0]))).resolves.toBeTruthy();
+        releaseSession();
+        await expect(heldImport).resolves.toMatchObject([
+          { filename: 'large-d.bin' },
+        ]);
+        expect((await readdir(draftDir)).sort()).toEqual([
+          'ephemeral-stage-user-chat',
+        ]);
+        expect(await readdir(stagingRoot)).toEqual([]);
+      },
+    ));
 });
 
 // CAN-9913 PR 7.11n (Ruling 17:00 option b): this computer's own windows'

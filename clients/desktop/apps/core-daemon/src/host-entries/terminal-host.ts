@@ -8,6 +8,12 @@ import type {
   TerminalPtyPort,
 } from '@canopy/core-runtime/node/terminal';
 import { serveTerminalHost } from '@canopy/core-runtime/node/terminal/host/server';
+import {
+  armTerminalHostStopHandshake,
+  createTerminalHostProcessGroupTracker,
+  createWindowsDrainOwned,
+  windowsTaskkillPath,
+} from '../terminal-host-processes';
 
 // The daemon's terminal host (CAN-5088): the terminal engine over the
 // daemon's own Node-ABI node-pty, staged beside the executable as node-pty/
@@ -52,55 +58,53 @@ function lowerPriority(pid: number): void {
   }
 }
 
-const posixProcesses: TerminalProcessPort = {
-  killWindowsTree: (_pid, onFailure) => onFailure(),
-  drainOwned: async (pid, isOwned) => {
-    assertPid(pid);
-    for (const target of [-pid, pid]) {
-      if (!isOwned())
-        throw new Error('The terminal process ownership changed.');
-      try {
-        process.kill(target, 'SIGKILL');
-      } catch (error) {
-        if (errnoCode(error) !== 'ESRCH') throw error;
+function createPosixProcesses(
+  releaseDrained: (pid: number) => void,
+): TerminalProcessPort {
+  return {
+    killWindowsTree: (_pid, onFailure) => onFailure(),
+    drainOwned: async (pid, isOwned) => {
+      assertPid(pid);
+      for (const target of [-pid, pid]) {
+        if (!isOwned())
+          throw new Error('The terminal process ownership changed.');
+        try {
+          process.kill(target, 'SIGKILL');
+        } catch (error) {
+          if (errnoCode(error) !== 'ESRCH') throw error;
+        }
       }
-    }
-    const deadline = Date.now() + 5_000;
-    let ownershipReleased = false;
-    const groupExists = (): boolean => {
-      try {
-        return exists(-pid);
-      } catch (error) {
-        // An unsignalable group member leaves nothing waitable by this host.
-        if (errnoCode(error) === 'EPERM') return false;
-        throw error;
+      const deadline = Date.now() + 5_000;
+      let ownershipReleased = false;
+      const groupExists = (): boolean => {
+        try {
+          return exists(-pid);
+        } catch (error) {
+          // An unsignalable group member leaves nothing waitable by this host.
+          if (errnoCode(error) === 'EPERM') return false;
+          throw error;
+        }
+      };
+      while (true) {
+        // Root exit can precede descendant exit. Stop probing the reusable root
+        // PID once ownership is released, but keep waiting for its process group.
+        ownershipReleased ||= !isOwned();
+        if ((ownershipReleased || !exists(pid)) && !groupExists()) {
+          releaseDrained(pid);
+          break;
+        }
+        if (Date.now() >= deadline) {
+          // Unreaped zombies can retain the group ID after the root has exited.
+          if (ownershipReleased) return;
+          throw new Error('An owned terminal process did not exit.');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
-    };
-    while (true) {
-      // Root exit can precede descendant exit. Stop probing the reusable root
-      // PID once ownership is released, but keep waiting for its process group.
-      ownershipReleased ||= !isOwned();
-      if ((ownershipReleased || !exists(pid)) && !groupExists()) break;
-      if (Date.now() >= deadline) {
-        // Unreaped zombies can retain the group ID after the root has exited.
-        if (ownershipReleased) return;
-        throw new Error('An owned terminal process did not exit.');
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  },
-  lowerPriority,
-  // Only Windows probes a terminal's foreground process.
-  probe: () => Promise.resolve(null),
-};
-
-/** taskkill from System32, never a PATH lookup. */
-function taskkill(): string {
-  return join(
-    process.env.SystemRoot ?? 'C:\\Windows',
-    'System32',
-    'taskkill.exe',
-  );
+    },
+    lowerPriority,
+    // Only Windows probes a terminal's foreground process.
+    probe: () => Promise.resolve(null),
+  };
 }
 
 // taskkill /t without /f fails on hidden-console children, so Windows always
@@ -114,10 +118,14 @@ const windowsProcesses: TerminalProcessPort = {
       onFailure();
     };
     try {
-      const child = spawn(taskkill(), ['/pid', String(pid), '/t', '/f'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
+      const child = spawn(
+        windowsTaskkillPath(),
+        ['/pid', String(pid), '/t', '/f'],
+        {
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      );
       child.once('error', fail);
       child.once('exit', (code) => {
         if (code !== 0) fail();
@@ -126,26 +134,7 @@ const windowsProcesses: TerminalProcessPort = {
       fail();
     }
   },
-  drainOwned: async (pid, isOwned) => {
-    assertPid(pid);
-    if (!isOwned()) throw new Error('The terminal process ownership changed.');
-    // taskkill's exit code never proves absence; only the probe after it does.
-    await new Promise<void>((settle) => {
-      execFile(
-        taskkill(),
-        ['/pid', String(pid), '/t', '/f'],
-        { windowsHide: true, timeout: 5_000 },
-        () => settle(),
-      );
-    });
-    const deadline = Date.now() + 5_000;
-    // Once the root reports exit, never probe a possibly reused PID.
-    while (isOwned() && exists(pid)) {
-      if (Date.now() >= deadline)
-        throw new Error('An owned terminal process did not exit.');
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  },
+  drainOwned: createWindowsDrainOwned(),
   lowerPriority,
   probe: (file, args, timeoutMs) =>
     new Promise((resolve) => {
@@ -172,12 +161,28 @@ if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32')
 const directory = join(__dirname, '..', 'node-pty');
 const pty: unknown = createRequire(join(directory, 'package.json'))(directory);
 if (!isPtyModule(pty)) throw new Error('The staged node-pty is unusable.');
+const tracker = createTerminalHostProcessGroupTracker({
+  platform,
+  log: (message) => {
+    process.stderr.write(`${JSON.stringify({ level: 'warn', message })}\n`);
+  },
+});
+armTerminalHostStopHandshake(tracker, { platform });
 serveTerminalHost({
   channel,
-  pty,
-  processes: platform === 'win32' ? windowsProcesses : posixProcesses,
+  pty: tracker.wrapPty(pty),
+  processes:
+    platform === 'win32'
+      ? windowsProcesses
+      : createPosixProcesses((pid) => tracker.releaseDrained(pid)),
   platform,
   variable: (name) => process.env[name],
+  ...(platform !== 'win32' && {
+    proveProcessGroup: (
+      pid: number,
+    ): Promise<ReadonlyArray<readonly [number, string]>> =>
+      tracker.proveProcessGroup(pid),
+  }),
   log: {
     warn: (message, details) => {
       process.stderr.write(

@@ -17,16 +17,22 @@ import {
 import { WORKSPACE_LABEL } from '@canopy/protocol';
 import { Button } from '../primitives/Button';
 import { ColorSwatchPicker } from './ColorSwatchPicker';
-import { DialogModal } from '../primitives/DialogModal';
+import { ProjectSettingsWindow } from './ProjectSettingsWindow';
+import type { ProjectAvatarBadgeProps } from './ProjectAvatarBadge';
+import { ProjectAvatarBadge } from './ProjectAvatarBadge';
+import { SettingsPageColumn } from './settings/SettingsPageColumn';
+import { PageHeader } from '../primitives/PageHeader';
 import { InstructionsEditor } from './InstructionsEditor';
 import { FieldError, Select, TextArea, TextInput } from '../primitives/Field';
-import { SegmentedControl } from '../primitives/SegmentedControl';
-import { Surface } from '../primitives/Surface';
 import { SettingsDangerConfirmBlock } from './SettingsDangerConfirmBlock';
 import { SettingsSaveStatus } from './SettingsSaveStatus';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 import { StatusLabel } from '../primitives/StatusLabel';
 import { SettingsRowsGroup, SettingsRowsRow } from './settings/SettingsRows';
+import {
+  useProjectAppearance,
+  saveProjectAppearance,
+} from './project-badge-preference';
 import { WORKSPACE_COLOR_PALETTE } from './workspace-color-palette';
 
 export { WORKSPACE_COLOR_PALETTE };
@@ -106,6 +112,7 @@ export interface WorkspaceSettingsDialogProps {
    * user-authored name out of session replay.
    */
   readonly workspaceName: ReactNode;
+  readonly projectIdentity?: Omit<ProjectAvatarBadgeProps, 'color'>;
   readonly initialValues: WorkspaceSettingsValues;
   /**
    * What the deletion retention field keeps: chats (the default, for chat
@@ -198,19 +205,52 @@ function failureFrom(error: unknown, fallback: string): DialogFailure {
     : { message };
 }
 
-/**
- * The dialog's resting height, never more than DialogModal lets its card be
- * (min(80vh, 85dvh)), so Save stays on a short screen. The built-in pages
- * fit inside it, so switching between them does not resize the dialog.
- */
-export const WORKSPACE_SETTINGS_DIALOG_MIN_HEIGHT = 'min(30rem, 80vh, 85dvh)';
-
+// Keep the full page in place while hosted projects resolve their settings.
+export function WorkspaceSettingsPending({
+  onClose,
+  error,
+  dataTestId,
+  name,
+}: {
+  readonly onClose: () => void;
+  readonly error: DialogFailure | null;
+  readonly dataTestId: string;
+  readonly name?: string;
+}): JSX.Element {
+  return (
+    <ProjectSettingsWindow
+      onClose={onClose}
+      projectName={name ?? 'Project settings'}
+      projectIcon={null}
+      pages={[]}
+      activePage="details"
+      onNavigate={() => {}}
+      dataTestId={dataTestId}
+    >
+      <SettingsPageColumn>
+        {error ? (
+          <ErrorBanner
+            errorSource={dataTestId + '-load'}
+            className=""
+            error={error.message}
+            details={error.details}
+          />
+        ) : (
+          <div role="status" className="text-s fg-secondary">
+            Loading project settings…
+          </div>
+        )}
+      </SettingsPageColumn>
+    </ProjectSettingsWindow>
+  );
+}
 export function WorkspaceSettingsDialog({
   workspaceName,
+  projectIdentity = { kind: 'cowork' },
   modelOptions,
   modelsLoading = false,
   modelsError,
-  initialValues,
+  initialValues: storedValues,
   retentionNoun = 'chats',
   tabs = DEFAULT_TABS,
   showDescription = false,
@@ -229,6 +269,11 @@ export function WorkspaceSettingsDialog({
   onClose,
   testIds,
 }: WorkspaceSettingsDialogProps): JSX.Element {
+  const appearance = useProjectAppearance(projectIdentity.workspaceId);
+  const initialValues = {
+    ...storedValues,
+    color: storedValues.color ?? appearance?.color,
+  };
   const validExtraTabs = extraTabs.filter((tab) => !isBuiltInTabId(tab.id));
   const builtInTabs = tabs
     .filter((tab) => tab !== 'danger')
@@ -253,7 +298,6 @@ export function WorkspaceSettingsDialog({
   const descriptionInputId = `${idPrefix}-description`;
   const retentionInputId = `${idPrefix}-retention`;
   const retentionErrorId = `${idPrefix}-retention-error`;
-  const panelId = `${idPrefix}-panel`;
   const scriptInputIdPrefix = `${idPrefix}-script`;
   const [defaultModelDefinitionId, setDefaultModelDefinitionId] = useState(
     initialValues.defaultModelDefinitionId ?? null,
@@ -346,7 +390,7 @@ export function WorkspaceSettingsDialog({
   // Saving deliberately does NOT close the dialog. These settings span several
   // tabs and switching tabs does not persist anything, so closing on Save made
   // every multi-tab edit a reopen-and-save-again loop. The dialog stays put and
-  // confirms in place; Done is the only thing that dismisses it.
+  // confirms in place until the user goes back.
   const save = async (): Promise<void> => {
     if (working || !trimmedName) return;
     if (retentionInvalid) {
@@ -376,6 +420,16 @@ export function WorkspaceSettingsDialog({
           ? { deletionRetentionDays }
           : {}),
       });
+      // Once metadata owns the color, a cleared swatch must stay cleared.
+      if (
+        projectIdentity.workspaceId &&
+        appearance?.color &&
+        (color !== appearance.color || storedValues.color !== undefined)
+      ) {
+        saveProjectAppearance(projectIdentity.workspaceId, {
+          glyph: appearance.glyph ?? 'folder',
+        });
+      }
       if (nameEditVersionRef.current === nameEditVersion) {
         nameDirtyRef.current = false;
         if (metadataBaselineRef.current.name !== metadataBaseline.name) {
@@ -518,63 +572,51 @@ export function WorkspaceSettingsDialog({
   ) : null;
 
   return (
-    <DialogModal
-      inset="flush"
+    <ProjectSettingsWindow
+      projectName={workspaceName}
+      projectIcon={<ProjectAvatarBadge {...projectIdentity} color={color} />}
+      pages={visibleTabs}
+      activePage={activeTab}
+      onNavigate={(next) => {
+        setActiveTab(next);
+        setConfirming(false);
+        setSecondaryConfirming(false);
+      }}
       onClose={working ? (): void => undefined : onClose}
-      closeOnBackdrop={!working}
-      closeOnEscape={!working}
-      title={`${WORKSPACE_LABEL} settings`}
-      subtitle={workspaceName}
-      maxWidth="2xl"
-      minHeight={WORKSPACE_SETTINGS_DIALOG_MIN_HEIGHT}
-      headerBorder={false}
-      headerSpacing="tight"
-      scrollableBody={false}
       dataTestId={testIds?.dialog}
     >
-      {/* Pages are simple tabs under the title; a phone-width screen scrolls
-          them sideways rather than wrapping. */}
-      {visibleTabs.length > 1 ? (
-        <Surface
-          variant="section"
-          boundary="bottom"
-          className="shrink-0 overflow-x-auto"
-          data-testid="workspace-settings-pages"
-        >
-          <div className="px-6 pb-3 pt-1">
-            <SegmentedControl
-              semantics="tabs"
-              label={`${WORKSPACE_LABEL} settings pages`}
-              width="content"
-              value={activeTab}
-              options={visibleTabs.map((tab) => ({
-                value: tab.id,
-                label: tab.label,
-                id: `${idPrefix}-tab-${tab.id}`,
-                controls: panelId,
-              }))}
-              onChange={(next): void => {
-                setActiveTab(next);
-                setConfirming(false);
-                setSecondaryConfirming(false);
-              }}
-            />
-          </div>
-        </Surface>
-      ) : null}
-      <div
-        id={panelId}
-        {...(visibleTabs.length > 1
-          ? {
-              role: 'tabpanel',
-              'aria-labelledby': `${idPrefix}-tab-${activeTab}`,
-            }
-          : {})}
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-6 py-2"
-      >
-        <div className="flex flex-1 flex-col gap-4">
+      <SettingsPageColumn>
+        <PageHeader
+          inset="none"
+          headingLevel="h1"
+          reserveActions
+          title={
+            visibleTabs.find((tab) => tab.id === activeTab)?.label ?? 'General'
+          }
+          actions={
+            <div className="flex items-center justify-end gap-3">
+              <span className="mr-auto">
+                <SettingsSaveStatus
+                  state={saving ? 'saving' : justSaved ? 'saved' : 'idle'}
+                  idleLabel={null}
+                  dataTestId={testIds?.saved ?? 'workspace-settings-saved'}
+                />
+              </span>
+              <Button
+                size="compact"
+                variant="primary"
+                onClick={() => void save()}
+                disabled={working || !trimmedName}
+                data-testid={testIds?.save}
+              >
+                Save
+              </Button>
+            </div>
+          }
+        />
+        <div className="flex flex-1 flex-col gap-6">
           {activeTab === 'details' && (
-            <SettingsRowsGroup surface="plain">
+            <SettingsRowsGroup>
               <SettingsRowsRow
                 label="Name"
                 htmlFor={nameInputId}
@@ -749,7 +791,7 @@ export function WorkspaceSettingsDialog({
             </div>
           )}
           {activeTab === 'scripts' && (
-            <SettingsRowsGroup surface="plain">
+            <SettingsRowsGroup>
               {scriptPhases.map(({ key, label }) => (
                 <SettingsRowsRow
                   key={key}
@@ -786,7 +828,7 @@ export function WorkspaceSettingsDialog({
               ? activeExtraTab.content(currentValues)
               : activeExtraTab.content)}
           {activeTab !== 'details' && removeRows && (
-            <SettingsRowsGroup surface="plain">{removeRows}</SettingsRowsGroup>
+            <SettingsRowsGroup>{removeRows}</SettingsRowsGroup>
           )}
           <ErrorBanner
             errorSource="workspace-settings-dialog"
@@ -796,34 +838,7 @@ export function WorkspaceSettingsDialog({
             testId={testIds?.error}
           />
         </div>
-      </div>
-      {/* One action: Save writes every page at once and keeps the dialog
-          open; the title bar's close button leaves. */}
-      <Surface
-        variant="section"
-        boundary="top"
-        padding="dialog-footer"
-        className="shrink-0"
-      >
-        <div className="flex items-center justify-end gap-3">
-          <span className="mr-auto">
-            <SettingsSaveStatus
-              state={saving ? 'saving' : justSaved ? 'saved' : 'idle'}
-              idleLabel={null}
-              dataTestId={testIds?.saved ?? 'workspace-settings-saved'}
-            />
-          </span>
-          <Button
-            size="compact"
-            variant="primary"
-            onClick={() => void save()}
-            disabled={working || !trimmedName}
-            data-testid={testIds?.save}
-          >
-            Save
-          </Button>
-        </div>
-      </Surface>
-    </DialogModal>
+      </SettingsPageColumn>
+    </ProjectSettingsWindow>
   );
 }

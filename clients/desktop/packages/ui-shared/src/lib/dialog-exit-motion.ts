@@ -3,9 +3,8 @@
  *
  * A dialog nearly always leaves by being unmounted, so it cannot animate
  * itself out: its owner removes it in one frame. Instead, as it unmounts, a
- * copy of what it last showed is drawn where it was, and that copy fades and
- * settles away in 150ms, then is removed. Every dialog gets the same exit
- * without its owner keeping it mounted.
+ * copy of its last frame plays the exit. Standalone dialogs fade and settle
+ * away. A stacked sheet slides down to reveal the live form underneath.
  *
  * The copy is a picture, not a dialog. It lives in a closed shadow root, so
  * no query, test, or assistive technology sees it, and nothing in it can be
@@ -22,6 +21,41 @@ const EXIT_MS = 150;
 const EXIT_SCALE = 0.97;
 /** The app's entrance curve (`--ease-drawer`), when the token can't be read. */
 const FALLBACK_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+// Half the viewport plus half the centered sheet clears its entire card.
+// The last 24px clear its shadow. The stack base uses the same timings.
+const SHEET_OFFSCREEN = '0 calc(50dvh + 50% + 1.5rem)';
+const SHEET_ENTER_MS = 400;
+const SHEET_EXIT_MS = 300;
+const leavingSheets = new WeakMap<
+  HTMLElement,
+  { card: Element; slide: Animation }
+>();
+
+function drawerEase(doc: Document): string {
+  return (
+    doc.defaultView
+      ?.getComputedStyle(doc.documentElement)
+      .getPropertyValue('--ease-drawer')
+      .trim() || FALLBACK_EASE
+  );
+}
+
+/** Reopening a sheet takes over the outgoing copy at its current position. */
+export function enterDialogSheet(card: HTMLElement, base: HTMLElement): void {
+  const view = card.ownerDocument.defaultView;
+  if (!view || typeof card.animate !== 'function') return;
+  const previous = leavingSheets.get(base);
+  const from = previous
+    ? view.getComputedStyle(previous.card).translate
+    : SHEET_OFFSCREEN;
+  previous?.slide.cancel();
+  if (view.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  card.animate([{ translate: from }, { translate: '0 0' }], {
+    duration: SHEET_ENTER_MS,
+    easing: drawerEase(card.ownerDocument),
+  });
+}
 
 interface StyleCacheEntry {
   readonly key: string;
@@ -137,6 +171,7 @@ export interface DialogExitSnapshot {
     readonly opacity: string;
     readonly cardOpacity: string;
     readonly cardScale: number;
+    readonly cardTranslate: string;
   };
   /**
    * Where the overlay sat in its parent (computed `position`, `top`, `left`,
@@ -178,6 +213,7 @@ export function snapshotDialog(
   const start = {
     opacity: shown.opacity,
     cardOpacity: cardShown?.opacity ?? '1',
+    cardTranslate: cardShown?.translate ?? 'none',
     cardScale: cardShown ? scaleOf(cardShown.scale) : 1,
   };
   const copy = overlay.cloneNode(true);
@@ -239,12 +275,12 @@ export function snapshotDialog(
 }
 
 /**
- * Draw the copy in `parent` (where the dialog was) and let it go: the scrim
- * and card fade out together while the card settles to 97%.
+ * Draw the copy in `parent` (where the dialog was) for the exit.
  */
 export function playDialogExit(
   snapshot: DialogExitSnapshot,
   parent: Node,
+  stackBase?: HTMLElement | null,
 ): void {
   const doc = parent.ownerDocument;
   const view = doc?.defaultView;
@@ -292,21 +328,31 @@ export function playDialogExit(
     element.scrollTop = top;
     element.scrollLeft = left;
   }
-  const easing =
-    view
-      .getComputedStyle(doc.documentElement)
-      .getPropertyValue('--ease-drawer')
-      .trim() || FALLBACK_EASE;
+  const easing = drawerEase(doc);
+  const card = copy.querySelector('[data-dialog-card]');
   const remove = (): void => {
+    if (stackBase && leavingSheets.get(stackBase)?.card === card) {
+      leavingSheets.delete(stackBase);
+    }
     host.remove();
     cover.remove();
   };
+  if (card && stackBase) {
+    // The form stays opaque behind the sliding card, even on a reversal.
+    const slide = card.animate(
+      [{ translate: start.cardTranslate }, { translate: SHEET_OFFSCREEN }],
+      { duration: SHEET_EXIT_MS, easing, fill: 'forwards' },
+    );
+    leavingSheets.set(stackBase, { card, slide });
+    slide.finished.then(remove, remove);
+    view.setTimeout(remove, SHEET_EXIT_MS * 4);
+    return;
+  }
   const fade = copy.animate([{ opacity: start.opacity }, { opacity: 0 }], {
     duration: EXIT_MS,
     easing,
     fill: 'forwards',
   });
-  const card = copy.querySelector('[data-dialog-card]');
   if (card)
     card.animate(
       [

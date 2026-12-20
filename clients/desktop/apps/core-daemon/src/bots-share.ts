@@ -27,6 +27,8 @@ const BOT_SHARED_UPDATES_SEEN_DEADLINE_MS = 10_000;
 const BOT_SHARE_READ_DEADLINE_MS = 30_000;
 /** Review: the same read, then the install gate and the copy's own files. */
 const BOT_SHARED_UPDATE_REVIEW_DEADLINE_MS = 60_000;
+/** Apply: fetches the share, writes instructions/routines/provenance and flushes. */
+const BOT_SHARED_UPDATE_APPLY_DEADLINE_MS = 120_000;
 
 type ShareOwnerRequest = Extract<
   WorkerPipelineHostRequest['request'],
@@ -34,6 +36,7 @@ type ShareOwnerRequest = Extract<
     action:
       | 'owner.bots.sharedUpdates.seen'
       | 'owner.bots.sharedUpdates.review'
+      | 'owner.bots.sharedUpdates.apply'
       | 'owner.bots.share.account'
       | 'owner.bots.share.read';
   }
@@ -46,6 +49,7 @@ export interface DaemonBotsShareModuleOptions {
   readonly seenDeadlineMs?: number;
   readonly readDeadlineMs?: number;
   readonly reviewDeadlineMs?: number;
+  readonly applyDeadlineMs?: number;
   readonly now?: () => number;
 }
 
@@ -104,6 +108,8 @@ export function createDaemonBotsShareModule(
   const readDeadlineMs = options.readDeadlineMs ?? BOT_SHARE_READ_DEADLINE_MS;
   const reviewDeadlineMs =
     options.reviewDeadlineMs ?? BOT_SHARED_UPDATE_REVIEW_DEADLINE_MS;
+  const applyDeadlineMs =
+    options.applyDeadlineMs ?? BOT_SHARED_UPDATE_APPLY_DEADLINE_MS;
   const { owner } = options;
 
   /**
@@ -252,6 +258,37 @@ export function createDaemonBotsShareModule(
     };
   };
 
+  const ownerApply: NonNullable<
+    CoreBotsSharedUpdatesModuleOptions['ownerApply']
+  > = async (botId, expectedLatestContentHash) => {
+    const answer = await raise(
+      {
+        action: 'owner.bots.sharedUpdates.apply',
+        botId,
+        expectedLatestContentHash,
+      },
+      applyDeadlineMs,
+    );
+    if (answer === null) return null;
+    if (answer.kind !== 'bots.sharedUpdates.apply')
+      throw unexpected('owner.bots.sharedUpdates.apply');
+    const { result, read } = answer;
+    if (read === null) return { result, read: null };
+    const reader = read.readerKey ?? 'public';
+    return {
+      result,
+      read:
+        read.outcome === 'gone'
+          ? { gone: true, reader }
+          : {
+              gone: false,
+              reader,
+              contentHash: read.contentHash,
+              installedContentHash: read.installedContentHash,
+            },
+    };
+  };
+
   return createCoreBotsSharedUpdatesModule({
     bots: options.botsBundle.core,
     isEnabled: options.botsBundle.gate.isEnabled,
@@ -259,6 +296,7 @@ export function createDaemonBotsShareModule(
     cloud: { currentAccount, fetch: readShare, cloudStatus },
     ownerSeen,
     ownerReview,
+    ownerApply,
     logCheckFailure,
     ...(options.now && { now: options.now }),
   });

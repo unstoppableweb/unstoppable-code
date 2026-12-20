@@ -54,14 +54,8 @@ export const DEFAULT_MEMORY_PRESSURE_CRITICAL_THRESHOLD_BYTES =
 /**
  * Unified sidebar width bounds, shared by the main-process preference
  * normalizer and the renderer store so the two cannot drift.
- *
- * `DEFAULT_SIDEBAR_WIDTH` was previously an alias for `SIDEBAR_MIN_WIDTH`,
- * which opened every new install at the narrowest supported width. It is now
- * deliberately clear of the floor. Raising it only affects installs with no
- * persisted `sidebarWidth`; 220 remains a legal width that users can drag back
- * to, so layout must still work there.
  */
-export const SIDEBAR_MIN_WIDTH = 220;
+export { SIDEBAR_MIN_WIDTH } from '../ui-layout';
 export const SIDEBAR_MAX_WIDTH = 480;
 // Shared with the web rail through the protocol package so the two cannot drift.
 export const DEFAULT_SIDEBAR_WIDTH = DEFAULT_SIDEBAR_WIDTH_PX;

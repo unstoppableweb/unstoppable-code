@@ -1694,8 +1694,8 @@ describe('bounded block projection regression', () => {
 describe('chat scope lifecycle stays off the renderer relay (CAN-9176)', () => {
   const operations = Object.keys(CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS);
 
-  it('covers all eight scope operations', () => {
-    expect(operations).toHaveLength(8);
+  it('covers all ten scope operations', () => {
+    expect(operations).toHaveLength(10);
   });
 
   // A relay built with its own `allows` override still drops admin methods,

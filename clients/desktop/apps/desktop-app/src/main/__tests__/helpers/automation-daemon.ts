@@ -11,8 +11,12 @@ import {
   staleRunCandidates,
 } from '@canopy/core-runtime/node/automation/settlement';
 import {
+  AUTOMATION_MANAGE_GRANT,
   AUTOMATION_STORE_GRANT,
   AUTOMATION_GRANTS,
+  AutomationManageResultSchema,
+  WorkerPipelineOwnerRequestSchema,
+  WorkerPipelineOwnerResultSchema,
   AutomationStateResultSchema,
   AutomationSettlementSchema,
   AutomationCommitResultSchema,
@@ -26,6 +30,16 @@ import { z } from 'zod';
 import { getDataDir } from '../../lib/paths';
 import type * as Store from '../../lib/daemon-automation-store-route';
 import type * as Runs from '../../lib/daemon-automation-run-route';
+import type * as Manage from '../../automations/daemon-automation-manage-route';
+import {
+  automationManageDeleteParams,
+  automationManageMoveParams,
+  readAutomationManageList,
+  readAutomationManageMove,
+  readAutomationManageMutation,
+  toAutomationManageCreateRequest,
+  withAutomationManageTicket,
+} from '../../automations/automation-manage-route-core';
 
 // The in-process dispatcher always reaches the store; nothing throws this.
 export class AutomationStoreNotSent extends CanopyOperationError {}
@@ -80,6 +94,26 @@ function trackedDispatcher(d: CanopyDispatcher): CanopyDispatcher {
   };
 }
 
+const manageCaller: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  authorityId: 'desktop',
+  clientInstanceId: 'electron-main:automation-manage',
+  interfaceKind: 'desktop',
+  grants: [AUTOMATION_MANAGE_GRANT],
+};
+
+/**
+ * CAN-9910 (W611): the owner main serves for the Automations page. The
+ * daemon's own handlers raise it here, through the owner request and result
+ * schemas the stream carries, as core-daemon's owner channel would.
+ */
+let manageOwner: Parameters<typeof Store.serveAutomationManage>[0] = null;
+export const serveAutomationManage: typeof Store.serveAutomationManage = (
+  owner,
+) => {
+  manageOwner = owner;
+};
+
 const dispatchers = new Map<string, CanopyDispatcher>();
 function dispatcher(): CanopyDispatcher {
   const root = getDataDir();
@@ -90,6 +124,20 @@ function dispatcher(): CanopyDispatcher {
       root,
       flushDirectory,
       process.platform === 'win32',
+      undefined,
+      {
+        async raise(request) {
+          const owner = manageOwner;
+          if (!owner) return null;
+          const envelope = WorkerPipelineOwnerRequestSchema.parse(request);
+          if (envelope.action !== 'owner.automation.manage') return null;
+          const value = WorkerPipelineOwnerResultSchema.parse({
+            kind: 'automation.manage',
+            response: await owner(envelope),
+          });
+          return value.kind === 'automation.manage' ? value.response : null;
+        },
+      },
     );
     d = createCanopyDispatcher({
       profile: 'core+worker',
@@ -266,3 +314,60 @@ export async function endRunsNotLive(
   }
   return ended;
 }
+
+async function manage(
+  operation: string,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  const result =
+    operation === 'core.automation.manage.list'
+      ? await dispatcher().query(operation, params, { caller: manageCaller })
+      : await dispatcher().instruction(operation, params, {
+          caller: manageCaller,
+        });
+  return AutomationManageResultSchema.parse(result).response;
+}
+
+/** The Automations page's route, served in process by the daemon's handlers. */
+export const automationManageDaemon: typeof Manage.automationManageDaemon = {
+  async list(request) {
+    return readAutomationManageList(
+      await manage('core.automation.manage.list', { ...request }),
+    );
+  },
+  create(request, caller) {
+    return withAutomationManageTicket('create', caller, async (callerTicket) =>
+      readAutomationManageMutation(
+        await manage('core.automation.manage.create', {
+          request: toAutomationManageCreateRequest(request),
+          callerTicket,
+        }),
+      ),
+    );
+  },
+  delete(request, caller) {
+    return withAutomationManageTicket('delete', caller, async (callerTicket) =>
+      readAutomationManageMutation(
+        await manage(
+          'core.automation.manage.delete',
+          automationManageDeleteParams(request, callerTicket),
+        ),
+      ),
+    );
+  },
+  async runNow(request) {
+    return readAutomationManageMutation(
+      await manage('core.automation.manage.runNow', { id: request.id }),
+    );
+  },
+  async moveSchedule(request) {
+    return readAutomationManageMove(
+      await manage(
+        'core.automation.manage.moveSchedule',
+        automationManageMoveParams(request),
+      ),
+    );
+  },
+};
+export const DAEMON_AUTOMATION_MANAGE_PLATFORMS: typeof Manage.DAEMON_AUTOMATION_MANAGE_PLATFORMS =
+  { darwin: true, linux: true, win32: true };

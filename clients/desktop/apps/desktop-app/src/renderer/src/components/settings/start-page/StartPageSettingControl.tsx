@@ -198,7 +198,7 @@ export function StartPageSettingControl({
           htmlFor="start-page-choice"
           label={layout === 'row' ? 'Open on start' : 'Start page'}
           description={
-            layout === 'row'
+            layout === 'row' && projectType !== 'cowork'
               ? 'The first tab in each new worktree.'
               : 'Choose what opens first in each new work area.'
           }

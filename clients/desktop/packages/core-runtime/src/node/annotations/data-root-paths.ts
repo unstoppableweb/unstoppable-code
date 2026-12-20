@@ -7,11 +7,11 @@ import type { AnnotationFileRoot } from './paths';
 
 /**
  * Match only a directory prefix that is the data root itself. Never realpath
- * the annotated file or its checkout: either may be missing, and a symlink
- * below the root is part of the document key. Cache probes for one operation
- * only, so a later call never relies on an old symlink target. `platform` is
- * the host's operating system (`PlatformServices.os`); Windows paths are kept
- * as recorded.
+ * the annotated file or its checkout: either may be missing, and a symlink or
+ * junction below the root is part of the document key. Cache probes for one
+ * operation only, so a later call never relies on an old symlink target.
+ * Works across macOS, Linux, and Windows (including Windows junctions and
+ * case-variant spellings of the same NTFS data root).
  */
 export function annotationDataRootPaths(
   dataRoot: string,
@@ -39,18 +39,22 @@ export function annotationDataRootPaths(
     }
   }
 
+  const normalizedRoot = normalize(dataRoot);
+  const rootPrefix =
+    normalizedRoot.endsWith(sep) &&
+    normalizedRoot !== parse(normalizedRoot).root
+      ? normalizedRoot.slice(0, -sep.length)
+      : normalizedRoot;
+
   async function project(recorded: string, directory = false): Promise<string> {
     // Entity paths can include redundant separators or dot components.
     // Never collapse a parent step across a possible symlink, or change
     // unrecognized host paths and free-form text.
-    if (
-      platform === 'win32' ||
-      !isAbsolute(recorded) ||
-      recorded.split(sep).includes('..')
-    )
-      return recorded;
+    const segments =
+      platform === 'win32' ? recorded.split(/[\\/]/) : recorded.split(sep);
+    if (!isAbsolute(recorded) || segments.includes('..')) return recorded;
     const path = normalize(recorded);
-    if (path === dataRoot || path.startsWith(dataRoot + sep)) return path;
+    if (path === rootPrefix || path.startsWith(rootPrefix + sep)) return path;
     const parent = directory ? path : dirname(path);
     let prefix = parse(parent).root;
     for (const part of parent.slice(prefix.length).split(sep)) {
@@ -61,7 +65,7 @@ export function annotationDataRootPaths(
         match = sameDirectory(prefix);
         identities.set(prefix, match);
       }
-      if (await match) return join(dataRoot, path.slice(prefix.length));
+      if (await match) return join(rootPrefix, path.slice(prefix.length));
     }
     return recorded;
   }

@@ -5,6 +5,8 @@ import {
 import {
   CORE_APPROVAL_GRANTS,
   CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
+  CoreApprovalStoredRuleSchema,
+  type CoreApprovalStoredRule,
   CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
   type CoreApprovalModeSetParams,
   type CoreApprovalModeSetResult,
@@ -50,6 +52,47 @@ import {
   GlobalApprovalRulesWriteUnavailableError,
   type PreferencesApprovalsStore,
 } from './preferences-approvals-store';
+
+/** The longest command pattern the approval rules protocol carries. */
+const LISTED_COMMAND_PATTERN_MAX = 16384;
+
+/**
+ * The stored rules a `core.approval.rules.list` answer carries. A command
+ * pattern an older writer saved past the protocol's bound (Electron main once
+ * wrote any length on Windows) is listed cut to the bound and marked with a
+ * trailing ellipsis, so the row stays visible and removable by its id while
+ * enforcement keeps reading the full pattern from the file. Only a rule that
+ * still cannot be carried is left out, rather than failing every rule
+ * (CAN-9909).
+ */
+export function portableRulesForList(
+  rules: readonly Parameters<typeof toPortableApprovalRule>[0][],
+): CoreApprovalStoredRule[] {
+  const listed: CoreApprovalStoredRule[] = [];
+  for (const rule of rules) {
+    let portable: CoreApprovalStoredRule;
+    try {
+      portable = toPortableApprovalRule(rule);
+    } catch {
+      continue;
+    }
+    if (
+      portable.target.kind === 'command' &&
+      portable.target.pattern.length > LISTED_COMMAND_PATTERN_MAX
+    ) {
+      portable = {
+        ...portable,
+        target: {
+          kind: 'command',
+          pattern: `${portable.target.pattern.slice(0, LISTED_COMMAND_PATTERN_MAX - 1)}\u2026`,
+        },
+      };
+    }
+    if (CoreApprovalStoredRuleSchema.safeParse(portable).success)
+      listed.push(portable);
+  }
+  return listed;
+}
 
 /** Grants required by a leased peer calling approval rules and mode operations. */
 export const CORE_APPROVAL_RULES_CALLER_GRANTS = [
@@ -384,14 +427,14 @@ export function createCoreApprovalRulesHandlers(
         ]);
         return {
           project: project
-            ? [
+            ? portableRulesForList([
                 ...project.rules,
                 ...(manifest?.rules.filter(
                   (rule) => rule.behavior === 'deny',
                 ) ?? []),
-              ].map(toPortableApprovalRule)
+              ])
             : [],
-          global: preferences.globalApprovalRules.map(toPortableApprovalRule),
+          global: portableRulesForList(preferences.globalApprovalRules),
         };
       },
 

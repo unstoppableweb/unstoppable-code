@@ -33,6 +33,8 @@ import {
 import {
   answerBotProposalInDaemon,
   getBotProposalViewInDaemon,
+  getBotRoutineUndoInDaemon,
+  undoBotRoutineChangeInDaemon,
 } from '../lib/daemon-bots-route';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
@@ -137,9 +139,10 @@ export function createBotProposalHandlers(
       const routine = routineUndoSchema.safeParse(request);
       if (routine.success) {
         if (!dependencies.isEnabled()) return { state: null, error: null };
-        const { readRoutineUndo } =
-          await import('../automations/routine-change-undo');
-        return readRoutineUndo(routine.data.chatId, routine.data.undoId);
+        return getBotRoutineUndoInDaemon(
+          routine.data.chatId,
+          routine.data.undoId,
+        );
       }
       const parsed = getRequestSchema.safeParse(request);
       if (!parsed.success) throw new Error('Invalid Bot proposal request.');
@@ -156,9 +159,10 @@ export function createBotProposalHandlers(
       if (routine.success) {
         if (!dependencies.isEnabled())
           return { state: null, error: 'unavailable' };
-        const { undoRoutineChange } =
-          await import('../automations/routine-change-undo');
-        return undoRoutineChange(routine.data.chatId, routine.data.undoId);
+        return undoBotRoutineChangeInDaemon(
+          routine.data.chatId,
+          routine.data.undoId,
+        );
       }
       const parsed = answerRequestSchema.safeParse(request);
       if (!parsed.success) throw new Error('Invalid Bot proposal answer.');

@@ -49,6 +49,7 @@ import {
   CursorDaemonUnavailableError,
   cancelCursorSetupOnDaemon,
   instructCursorConnectionOnDaemon,
+  queryCursorConnectionOnDaemon,
 } from './daemon-cursor-route';
 
 // One message for one condition: `runtime()` runs before the artifact read on
@@ -678,11 +679,15 @@ export function invalidateCursorAccountCache(): void {
   accountGeneration += 1;
 }
 
+/** Cold full-tree verification plus CLI status read can exceed 15 s. */
+const DAEMON_ACCOUNT_READ_TIMEOUT_MS = 65_000;
+
 /**
  * The account the installed runtime is signed in as, or `null` when signed
- * out. Verifies the runtime before running it, like every managed launch.
- * Rejects when the sign-in cannot be read, so callers report that rather than
- * showing a failed read as a sign-out.
+ * out. Routed to `core.cursor.connection.account.get` on core-daemon, which
+ * verifies the pinned runtime and probes the CLI with isolated HOME/caches and
+ * the shared private sign-in profile; never falls back to spawning the CLI in
+ * Electron main.
  */
 export async function readCursorAccount(
   signal: AbortSignal,
@@ -690,15 +695,17 @@ export async function readCursorAccount(
   if (cachedAccount && Date.now() - cachedAccount.readAt < ACCOUNT_CACHE_MS)
     return cachedAccount.account;
   const generation = accountGeneration;
-  const { launch, env } = await getManagedCursorRuntime(signal);
-  const signIn = await readCursorSignIn(launch, env, signal);
-  if (signIn.state === 'unknown')
-    throw new Error('Could not check the Cursor sign-in.');
+  const result = await queryCursorConnectionOnDaemon(
+    'core.cursor.connection.account.get',
+    {},
+    signal,
+    { timeoutMs: DAEMON_ACCOUNT_READ_TIMEOUT_MS },
+  );
   if (generation === accountGeneration) {
-    cachedAccount = { account: signIn.account, readAt: Date.now() };
-    confirmCursorAccount(signIn.account, 'read');
+    cachedAccount = { account: result.account, readAt: Date.now() };
+    confirmCursorAccount(result.account, 'read');
   }
-  return signIn.account;
+  return result.account;
 }
 
 async function revokeCursorDelegations(): Promise<void> {
@@ -761,56 +768,91 @@ async function changeCursorAccountImpl(
   const base = await cursorConnectionStatus();
   if (!base.enabled || !base.installed)
     throw new Error('Connect Cursor before changing its account.');
-  const { launch, env } = await getManagedCursorRuntime(signal);
-  const current = await readCursorSignIn(launch, env, signal);
-  if (current.state === 'unknown')
-    throw new Error('Could not check the Cursor sign-in. Try again.');
-  if (intent === 'sign-in' && current.state === 'signed-in')
-    throw new Error('Cursor is already signed in. Try Change account.');
-  // Anything past this point can change who is signed in.
-  await onBeforeChange();
-  invalidateCursorAccountCache();
-  await revokeCursorDelegations();
-  const generation = accountGeneration;
-  const status: CursorConnectionStatus = { ...base, phase: 'signing-in' };
-  if (current.state === 'signed-in') {
-    // Announced here rather than at the click: the pre-flight read above can
-    // take seconds and can refuse, and a status line must not report a
-    // sign-out that never ran.
-    progress({ ...base, phase: 'signing-out' });
-    const signedOut = await runCursorRuntimeCommand(
+  // Stand down any in-flight daemon account probes and refuse new ones before
+  // reading sign-in or running `logout`/`login`, so a daemon CLI status probe
+  // can never race logout/login or write an old refreshed token back.
+  const changeId = randomUUID();
+  let reserveSent = false;
+  try {
+    reserveSent = true;
+    try {
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.accountChange.reserve',
+        { changeId },
+        { signal },
+      );
+    } catch (error) {
+      if (
+        error instanceof CursorDaemonUnavailableError ||
+        error instanceof CursorDaemonRefusal
+      )
+        reserveSent = false;
+      throw error;
+    }
+    const { launch, env } = await getManagedCursorRuntime(signal);
+    const current = await readCursorSignIn(launch, env, signal);
+    if (current.state === 'unknown')
+      throw new Error('Could not check the Cursor sign-in. Try again.');
+    if (intent === 'sign-in' && current.state === 'signed-in')
+      throw new Error('Cursor is already signed in. Try Change account.');
+    // Anything past this point can change who is signed in.
+    await onBeforeChange();
+    invalidateCursorAccountCache();
+    await revokeCursorDelegations();
+    const generation = accountGeneration;
+    const status: CursorConnectionStatus = { ...base, phase: 'signing-in' };
+    if (current.state === 'signed-in') {
+      // Announced here rather than at the click: the pre-flight read above can
+      // take seconds and can refuse, and a status line must not report a
+      // sign-out that never ran.
+      progress({ ...base, phase: 'signing-out' });
+      const signedOut = await runCursorRuntimeCommand(
+        launch,
+        ['logout'],
+        env,
+        AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      );
+      if (signedOut.code !== 0)
+        throw new Error('Could not sign out of Cursor. Try again.');
+    }
+    progress(status);
+    await signInWithBrowser(
       launch,
-      ['logout'],
       env,
-      AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      signal,
+      cursorSignInLinkOpener(options, (signInUrl) =>
+        progress({ ...status, signInUrl }),
+      ),
     );
-    if (signedOut.code !== 0)
-      throw new Error('Could not sign out of Cursor. Try again.');
+    const signIn = await readCursorSignIn(launch, env, signal);
+    if (signIn.state !== 'signed-in')
+      throw signInDidNotFinish('Cursor sign-in did not finish. Try again.');
+    signal.throwIfAborted();
+    const connected: CursorConnectionStatus = {
+      ...status,
+      phase: 'connected',
+      account: signIn.account,
+    };
+    if (generation === accountGeneration) {
+      cachedAccount = { account: signIn.account, readAt: Date.now() };
+      confirmCursorAccount(signIn.account, 'in_app');
+    }
+    progress(connected);
+    return connected;
+  } finally {
+    if (reserveSent) {
+      await instructCursorConnectionOnDaemon(
+        'core.cursor.connection.accountChange.release',
+        { changeId },
+        { bypassLatch: true },
+      ).catch((error) => {
+        logMainProcessWarn(
+          '[cursor] Releasing Cursor account-change reservation failed',
+          error,
+        );
+      });
+    }
   }
-  progress(status);
-  await signInWithBrowser(
-    launch,
-    env,
-    signal,
-    cursorSignInLinkOpener(options, (signInUrl) =>
-      progress({ ...status, signInUrl }),
-    ),
-  );
-  const signIn = await readCursorSignIn(launch, env, signal);
-  if (signIn.state !== 'signed-in')
-    throw signInDidNotFinish('Cursor sign-in did not finish. Try again.');
-  signal.throwIfAborted();
-  const connected: CursorConnectionStatus = {
-    ...status,
-    phase: 'connected',
-    account: signIn.account,
-  };
-  if (generation === accountGeneration) {
-    cachedAccount = { account: signIn.account, readAt: Date.now() };
-    confirmCursorAccount(signIn.account, 'in_app');
-  }
-  progress(connected);
-  return connected;
 }
 export async function disconnectCursor(): Promise<void> {
   invalidateCursorAccountCache();

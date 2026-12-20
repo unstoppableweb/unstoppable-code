@@ -43,6 +43,15 @@ import {
   PlanListResultSchema,
   PlanRecordWriteParamsSchema,
   PlanRecordWriteResultSchema,
+  PLAN_SHARE_CLOUD_ERROR_CODES,
+  PLAN_SHARE_FAILURE_STAGES,
+  PlanShareEventSchema,
+  PlanShareEventsParamsSchema,
+  PlanShareParamsSchema,
+  PlanShareResultSchema,
+  PlanShareSyncParamsSchema,
+  PlanShareSyncResultSchema,
+  PlanUnshareParamsSchema,
   PlanUpdateParamsSchema,
   PlanWriteResultSchema,
 } from './schemas';
@@ -107,6 +116,29 @@ export const PlanQueryErrorSchema = CanopyErrorPayloadSchema.extend({
 export const PlanInstructionErrorSchema = CanopyErrorPayloadSchema.extend({
   code: planErrorCode,
   details: PlanOperationErrorDetailsSchema.optional(),
+  retry: CanopyKeyedRetryDirectiveSchema,
+});
+
+export const PlanShareErrorDetailsSchema = z.strictObject({
+  reason: z.enum(PLAN_ERROR_REASONS).optional(),
+  currentRevision: z.number().int().min(1).optional(),
+  httpStatus: z.number().int().min(100).max(599).optional(),
+  serverCode: z.string().min(1).max(128).optional(),
+  serverReason: z.string().min(1).max(128).optional(),
+  requestId: z.string().min(1).max(128).optional(),
+  retryAfterMs: z.number().int().min(0).optional(),
+  isValidatedServerError: z.boolean().optional(),
+  writeSent: z.boolean().optional(),
+  cloudCode: z.enum(PLAN_SHARE_CLOUD_ERROR_CODES).optional(),
+  stage: z.enum(PLAN_SHARE_FAILURE_STAGES).optional(),
+});
+export type PlanShareErrorDetails = z.output<
+  typeof PlanShareErrorDetailsSchema
+>;
+
+export const PlanShareErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: planErrorCode,
+  details: PlanShareErrorDetailsSchema.optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
@@ -326,3 +358,54 @@ export const CORE_PLAN_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {
     error: PlanQueryErrorSchema,
   }),
 });
+
+/**
+ * Shared-plan publication, unshare, and debounced background sync (CAN-9910).
+ * Only the bundled daemon serves these, and only to the launching desktop's
+ * proven peer (excluded from the renderer relay; main's `tracked-plans:share`
+ * and `tracked-plans:unshare` IPC channels preserve their existing Remote
+ * Control dispositions).
+ */
+export const CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.plan.share': defineCanopyInstruction({
+      ...plan,
+      params: PlanShareParamsSchema,
+      result: PlanShareResultSchema,
+      error: PlanShareErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [PLAN_GRANTS.write],
+    }),
+    'core.plan.unshare': defineCanopyInstruction({
+      ...plan,
+      params: PlanUnshareParamsSchema,
+      result: PlanShareResultSchema,
+      error: PlanShareErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [PLAN_GRANTS.write],
+    }),
+    'core.plan.share.sync': defineCanopyInstruction({
+      ...plan,
+      params: PlanShareSyncParamsSchema,
+      result: PlanShareSyncResultSchema,
+      error: PlanInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [PLAN_GRANTS.write],
+    }),
+  });
+
+export const CORE_PLAN_SHARE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
+  'core',
+  {
+    'core.plan.share.events': defineCanopyStream({
+      ...plan,
+      idempotency: 'inherent',
+      requiredGrants: [PLAN_GRANTS.write],
+      params: PlanShareEventsParamsSchema,
+      openResult: PlanEventsOpenResultSchema,
+      item: PlanShareEventSchema,
+      end: PlanEventsEndSchema,
+      error: PlanQueryErrorSchema,
+    }),
+  },
+);

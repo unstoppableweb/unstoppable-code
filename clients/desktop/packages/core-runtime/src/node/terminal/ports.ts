@@ -181,6 +181,12 @@ export interface TerminalCreateRequest extends TerminalWorktreeScope {
   initialCommand?: string;
   /** Replaces the host's base and worktree environment. */
   environment?: TerminalEnvironment;
+  /**
+   * When true alongside `environment`, pass `environment` verbatim to the PTY
+   * without merging `host.environment`, rewriting `TERM`/`COLORTERM`/`LANG`,
+   * sanitizing, or prepending `managedCommand.pathPrepend` (CAN-9909 B4).
+   */
+  exactEnvironment?: boolean;
 }
 
 export interface TerminalRestoreRequest {

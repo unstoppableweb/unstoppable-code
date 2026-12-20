@@ -25,6 +25,7 @@ export const SUMMARY_GENERATION_FAILED: CanopyErrorPayload = {
 export const SUMMARY_SCHEDULE_SOURCE_ID = 'summary-schedule';
 
 export type SummaryMode = 'incremental' | 'full';
+export type SummaryCadence = 'debounce' | 'ledger';
 
 export interface SummaryScope {
   workspaceId: string;
@@ -46,8 +47,20 @@ export interface CoreSummaryScheduleHost {
   /** False in E2E builds: completed turns schedule nothing and nothing resumes. */
   isAutomaticSchedulingEnabled(): boolean;
   /** `ledger` while Summary publication is enabled, else `debounce`. Read per schedule. */
-  cadence(): 'debounce' | 'ledger';
-  hasActiveTurns(scope: SummaryScope): boolean;
+  cadence(): SummaryCadence;
+  hasActiveTurns(scope: SummaryScope): boolean | Promise<boolean>;
+  /**
+   * Optional readiness check before starting a ready queued generation (e.g.
+   * daemon waiting for a compatible desktop owner to attach after restart).
+   * When false, the scope stays queued-ready until `kickReady()` is called.
+   */
+  canStart?(): boolean;
+  /**
+   * Optional scope eligibility filter during restart recovery. Returns false
+   * for sentinel or unsupported workspaces this host cannot execute, so
+   * recovery cancels them rather than stranding or rejecting them on run.
+   */
+  canRecoverScope?(scope: SummaryScope): boolean;
   now(): number;
   setTimer(callback: () => void, delayMs: number): SummaryTimerHandle;
   /** One generation. Resolves with what it did; rejects when it failed. */
@@ -62,6 +75,7 @@ export interface CoreSummaryScheduleHost {
 interface QueuedGeneration {
   operationId: string;
   mode: SummaryMode;
+  cadence?: SummaryCadence;
   timer?: SummaryTimerHandle;
   ready: boolean;
   firstDeferredAt?: number;
@@ -70,6 +84,7 @@ interface QueuedGeneration {
 interface RunningGeneration {
   operationId: string;
   controller: AbortController;
+  execution?: Promise<void>;
 }
 
 interface ScopeState {
@@ -99,6 +114,14 @@ function summaryModeOf(operation: OperationRecord): SummaryMode | null {
   return mode === 'incremental' || mode === 'full' ? mode : null;
 }
 
+function summaryCadenceOf(operation: OperationRecord): SummaryCadence | null {
+  const context = operation.origin.context;
+  if (typeof context !== 'object' || context === null || Array.isArray(context))
+    return null;
+  const cadence = context.cadence;
+  return cadence === 'debounce' || cadence === 'ledger' ? cadence : null;
+}
+
 /**
  * Worktree summary generations as `core.summary.regenerate` operations
  * (CAN-4114). The schedule owns the debounce and Ledger cadence, coalescing,
@@ -111,19 +134,45 @@ export class CoreSummarySchedule {
   private readonly owner: { kind: 'system'; id: string };
   private readonly scopes = new Map<string, ScopeState>();
   private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly activeExecutions = new Set<Promise<void>>();
   private readonly pendingRecoveries: PendingRecovery[] = [];
   private host: CoreSummaryScheduleHost | null = null;
+  private closed = false;
 
-  constructor(options: { operations: OperationServicePort; ownerId: string }) {
+  constructor(options: {
+    operations: OperationServicePort;
+    ownerId: string;
+    /**
+     * When false, the caller leaves domain registration to another process
+     * (e.g. Electron main when core-daemon already owns `core.summary` in the
+     * shared operation ledger). Defaults to true.
+     */
+    registerDomain?: boolean;
+    /**
+     * When true, unfinished rows are reconciled on this process's ledger open
+     * even when admitted under a surviving remote `ownerRun` (daemon-only restart).
+     */
+    reconcileOnProcessStart?: boolean;
+  }) {
     this.operations = options.operations;
     this.owner = { kind: 'system', id: options.ownerId };
-    this.operations.registerDomain({
-      domain: CORE_SUMMARY_DOMAIN,
-      kinds: [CORE_SUMMARY_REGENERATE_KIND],
-      restartClass: 'resumable',
-      cancel: (operation) => this.cancelOperation(operation),
-      recover: (operation) => this.recover(operation),
-    });
+    if (options.registerDomain !== false) {
+      this.operations.registerDomain({
+        domain: CORE_SUMMARY_DOMAIN,
+        kinds: [CORE_SUMMARY_REGENERATE_KIND],
+        restartClass: 'resumable',
+        ...(options.reconcileOnProcessStart
+          ? {
+              reconcileOnProcessStart: true,
+              reconcileProcessStartFilter: (
+                operation: OperationRecord,
+              ): boolean => operation.owner.id === this.owner.id,
+            }
+          : {}),
+        cancel: (operation) => this.cancelOperation(operation),
+        recover: (operation) => this.recover(operation),
+      });
+    }
   }
 
   /** Recoveries wait for the host, as HookQueue's do. Call once. */
@@ -135,12 +184,22 @@ export class CoreSummarySchedule {
   }
 
   /** A completed turn: arm the debounce or Ledger cadence for the scope. */
-  schedule(scope: SummaryScope): Promise<void> {
+  schedule(
+    scope: SummaryScope,
+    options?: {
+      readonly cadence?: SummaryCadence;
+      readonly beforeCommit?: () => void;
+    },
+  ): Promise<void> {
     const host = this.requireHost();
-    if (!host.isAutomaticSchedulingEnabled()) return Promise.resolve();
+    if (this.closed || !host.isAutomaticSchedulingEnabled())
+      return Promise.resolve();
     const key = scopeKey(scope);
     return this.withScopeLock(key, async () => {
+      if (this.closed) return;
+      options?.beforeCommit?.();
       const state = this.stateOf(key);
+      const cadence = options?.cadence ?? host.cadence();
       if (!state.queued) {
         const accepted = await this.operations.admit({
           kind: CORE_SUMMARY_REGENERATE_KIND,
@@ -148,7 +207,7 @@ export class CoreSummarySchedule {
           origin: {
             kind: 'system',
             sourceId: SUMMARY_SCHEDULE_SOURCE_ID,
-            context: { mode: 'incremental' },
+            context: { mode: 'incremental', cadence },
           },
           owner: this.owner,
           scope: { ...scope },
@@ -156,13 +215,15 @@ export class CoreSummarySchedule {
         state.queued = {
           operationId: accepted.operation.operationId,
           mode: 'incremental',
+          cadence,
           ready: false,
         };
       }
       const queued = state.queued;
+      queued.cadence = cadence;
       queued.timer?.cancel();
       queued.timer = undefined;
-      if (host.cadence() === 'ledger') {
+      if (cadence === 'ledger') {
         queued.firstDeferredAt ??= host.now();
         this.armLedgerCadence(host, scope, queued, SUMMARY_LEDGER_QUIET_MS);
         return;
@@ -183,28 +244,33 @@ export class CoreSummarySchedule {
     scope: SummaryScope,
     origin: OperationOrigin,
     precondition?: () => Promise<void>,
+    beforeCommit?: () => void,
   ): Promise<OperationRecord> {
-    return this.request(scope, origin, undefined, precondition);
+    return this.request(scope, origin, undefined, precondition, beforeCommit);
   }
 
   /**
    * A keyed request (core.summary.regenerate, PR3); same as refresh,
    * deduplicated by the receipt. `precondition` runs after the receipt lookup
-   * finds no earlier request and before admission; a throw admits nothing.
+   * finds no earlier request and before admission; `beforeCommit` runs
+   * synchronously immediately before the first durable mutation. A throw
+   * admits nothing.
    */
   regenerate(
     scope: SummaryScope,
     origin: OperationOrigin,
     receipt: OperationReceiptInput,
     precondition?: () => Promise<void>,
+    beforeCommit?: () => void,
   ): Promise<OperationRecord> {
-    return this.request(scope, origin, receipt, precondition);
+    return this.request(scope, origin, receipt, precondition, beforeCommit);
   }
 
-  /** Worktree cleanup: drop the queued run and stop the running one. */
-  cancel(scope: SummaryScope): Promise<void> {
+  /** Worktree cleanup: drop the queued run, stop the running one, and wait for it to settle. */
+  async cancel(scope: SummaryScope): Promise<void> {
     const key = scopeKey(scope);
-    return this.withScopeLock(key, async () => {
+    let runningExecution: Promise<void> | undefined;
+    await this.withScopeLock(key, async () => {
       const state = this.stateOf(key);
       const queued = state.queued;
       if (queued) {
@@ -215,8 +281,12 @@ export class CoreSummarySchedule {
         });
       }
       state.running?.controller.abort();
+      runningExecution = state.running?.execution;
       this.release(key);
     });
+    if (runningExecution) {
+      await runningExecution;
+    }
   }
 
   isRunning(scope: SummaryScope): boolean {
@@ -229,11 +299,106 @@ export class CoreSummarySchedule {
     return state?.queued !== undefined || state?.running !== undefined;
   }
 
+  /** Whether this schedule currently tracks `operationId` (queued or running). */
+  hasOperation(operationId: string): boolean {
+    for (const state of this.scopes.values()) {
+      if (
+        state.queued?.operationId === operationId ||
+        state.running?.operationId === operationId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Cancels an operation owned by this schedule instance directly (e.g. a
+   * local fallback/sentinel run in Electron main when `core.summary` is
+   * registered on core-daemon). Returns `null` if this schedule does not own
+   * `operationId`.
+   */
+  async cancelOwnedOperation(
+    operationId: string,
+  ): Promise<'cancelled' | 'requested' | null> {
+    for (const [key, state] of this.scopes.entries()) {
+      if (
+        state.queued?.operationId !== operationId &&
+        state.running?.operationId !== operationId
+      ) {
+        continue;
+      }
+      return this.withScopeLock(key, async () => {
+        const current = this.scopes.get(key);
+        if (current?.queued?.operationId === operationId) {
+          current.queued.timer?.cancel();
+          current.queued = undefined;
+          await this.operations.finish(operationId, { status: 'cancelled' });
+          this.release(key);
+          return 'cancelled';
+        }
+        if (current?.running?.operationId === operationId) {
+          current.running.controller.abort();
+          return 'requested';
+        }
+        this.release(key);
+        return null;
+      });
+    }
+    return null;
+  }
+
+  /** Starts any queued-ready scopes that were waiting for host readiness. */
+  kickReady(): void {
+    if (this.closed || !this.host) return;
+    if (this.host.canStart && !this.host.canStart()) return;
+    for (const [key, state] of Array.from(this.scopes.entries())) {
+      if (!state.queued?.ready || state.running) continue;
+      const sep = key.indexOf('\u0000');
+      if (sep <= 0) continue;
+      const scope: SummaryScope = {
+        workspaceId: key.slice(0, sep),
+        worktreeId: key.slice(sep + 1),
+      };
+      void this.withScopeLock(key, () => this.start(scope)).catch(
+        (error: unknown) => {
+          this.host?.onError(error, 'summary-kick');
+        },
+      );
+    }
+  }
+
+  /** Stop all timers, abort running generations, and drain active executions. */
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const recovery of this.pendingRecoveries.splice(0)) {
+      recovery.resolve({ status: 'lost' });
+    }
+    for (const state of this.scopes.values()) {
+      state.queued?.timer?.cancel();
+      state.queued = undefined;
+      state.running?.controller.abort();
+    }
+    while (this.activeExecutions.size > 0 || this.chains.size > 0) {
+      for (const state of this.scopes.values()) {
+        state.queued?.timer?.cancel();
+        state.queued = undefined;
+        state.running?.controller.abort();
+      }
+      await Promise.allSettled([
+        ...Array.from(this.activeExecutions),
+        ...Array.from(this.chains.values()),
+      ]);
+    }
+    this.scopes.clear();
+  }
+
   private request(
     scope: SummaryScope,
     origin: OperationOrigin,
     receipt: OperationReceiptInput | undefined,
     precondition: (() => Promise<void>) | undefined,
+    beforeCommit: (() => void) | undefined,
   ): Promise<OperationRecord> {
     this.requireHost();
     const key = scopeKey(scope);
@@ -251,6 +416,7 @@ export class CoreSummarySchedule {
         if (lookup.status !== 'none') return lookup.operation;
       }
       await precondition?.();
+      beforeCommit?.();
       const state = this.stateOf(key);
       const superseded = state.queued;
       if (superseded) {
@@ -330,7 +496,7 @@ export class CoreSummarySchedule {
     deadline: number,
   ): Promise<void> {
     const remainingMs = deadline - host.now();
-    if (remainingMs > 0 && host.hasActiveTurns(scope)) {
+    if (remainingMs > 0 && (await host.hasActiveTurns(scope))) {
       this.armLedgerCadence(host, scope, queued, remainingMs);
       return;
     }
@@ -349,10 +515,25 @@ export class CoreSummarySchedule {
   /** Runs under the scope lock: moves the ready queued run to running. */
   private async start(scope: SummaryScope): Promise<void> {
     const host = this.requireHost();
+    if (this.closed) return;
+    if (host.canStart && !host.canStart()) return;
     const key = scopeKey(scope);
     const state = this.stateOf(key);
     const queued = state.queued;
     if (!queued?.ready || state.running) return;
+    if (queued.cadence === 'ledger') {
+      const deadline =
+        (queued.firstDeferredAt ?? host.now()) + SUMMARY_LEDGER_MAX_WAIT_MS;
+      const remainingMs = deadline - host.now();
+      if (remainingMs > 0 && (await host.hasActiveTurns(scope))) {
+        if (this.closed || state.queued !== queued) return;
+        queued.ready = false;
+        this.armLedgerCadence(host, scope, queued, remainingMs);
+        return;
+      }
+      if (this.closed || state.queued !== queued) return;
+      if (host.canStart && !host.canStart()) return;
+    }
     queued.timer?.cancel();
     state.queued = undefined;
     const running: RunningGeneration = {
@@ -368,7 +549,24 @@ export class CoreSummarySchedule {
       this.release(key);
       return;
     }
-    void this.execute(host, scope, running, queued.mode);
+    if (this.closed) {
+      state.running = undefined;
+      try {
+        await this.operations.finish(queued.operationId, {
+          status: 'cancelled',
+        });
+      } catch (error) {
+        host.onError(error, 'summary-settle');
+      }
+      this.release(key);
+      return;
+    }
+    const execution = this.execute(host, scope, running, queued.mode);
+    running.execution = execution;
+    this.activeExecutions.add(execution);
+    void execution.finally(() => {
+      this.activeExecutions.delete(execution);
+    });
   }
 
   private async execute(
@@ -481,12 +679,18 @@ export class CoreSummarySchedule {
     void (async (): Promise<OperationRecovery> => {
       const scope = summaryScopeOf(operation);
       const mode = summaryModeOf(operation);
-      if (!scope || !mode || !host.isAutomaticSchedulingEnabled())
+      if (
+        !scope ||
+        !mode ||
+        !host.isAutomaticSchedulingEnabled() ||
+        (host.canRecoverScope && !host.canRecoverScope(scope))
+      )
         return { status: 'cancelled' };
       const before = await this.operations.statusBeforeRestart(
         operation.operationId,
       );
       if (before !== 'queued') return { status: 'lost' };
+      const recoveredCadence = summaryCadenceOf(operation) ?? host.cadence();
       const key = scopeKey(scope);
       return this.withScopeLock(key, (): Promise<OperationRecovery> => {
         const state = this.stateOf(key);
@@ -494,12 +698,13 @@ export class CoreSummarySchedule {
         const queued: QueuedGeneration = {
           operationId: operation.operationId,
           mode,
+          cadence: recoveredCadence,
           ready: false,
           firstDeferredAt: host.now(),
         };
         state.queued = queued;
         this.armTimer(host, scope, queued, SUMMARY_RECOVERY_DELAY_MS, () =>
-          host.cadence() === 'ledger'
+          recoveredCadence === 'ledger'
             ? this.ledgerCadenceFired(
                 host,
                 scope,

@@ -44,11 +44,12 @@ export interface FileAnnotationEngineOptions {
   statePath(this: void, scope: AnnotationScope): string;
   /** The data root holding that file; a write makes its folders durable up to it. */
   dataRoot(this: void): string;
-  /** The host's operating system (`PlatformServices.os`); paths under the data root project off Windows. */
+  /** The host's operating system (`PlatformServices.os`). */
   platform: PlatformOperatingSystem;
   /**
-   * The host's folder flush (default: POSIX `fsync`). A Windows host must pass
-   * one; the desktop passes core-platform's `flushDirectory`.
+   * The host's folder flush (default: platform-aware `fsync`, opening `'r+'`
+   * on Windows and `'r'` on POSIX). The desktop passes core-platform's
+   * `flushDirectory`.
    */
   flushDirectory?: AnnotationFolderFlush;
   /**
@@ -336,6 +337,7 @@ export function createFileAnnotationEngine(
         bytes,
         options.dataRoot(),
         options.flushDirectory,
+        { platform: options.platform },
       ))
     )
       return false;
@@ -416,6 +418,7 @@ export function createFileAnnotationEngine(
           upgrading,
           options.dataRoot(),
           options.flushDirectory,
+          { platform: options.platform },
         ).catch((cause: unknown) => {
           throw unkeptCopyError(cause);
         });
@@ -425,6 +428,7 @@ export function createFileAnnotationEngine(
           serializeFileAnnotationsState(persisted, stateVersion),
           options.dataRoot(),
           options.flushDirectory,
+          { platform: options.platform },
         );
       } catch (error) {
         throw isStorageOutcomeUnknownError(error)

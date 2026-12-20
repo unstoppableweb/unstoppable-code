@@ -3277,6 +3277,22 @@ export class AutomationsService {
     return [...ids];
   }
 
+  /**
+   * CAN-9910 (W611): core-daemon admitted an Automations page request
+   * against `revision` of the automation store. A cache read at another
+   * revision reloads before the request reads it, as a due pass does.
+   */
+  syncStoreRevision(revision: string | null): Promise<void> {
+    // The common case: the cache is from that revision, or not read yet.
+    if (this.file === null || revision === this.storeRevision)
+      return Promise.resolve();
+    return this.enqueueMutation(() => {
+      if (this.file !== null && revision !== this.storeRevision)
+        this.discardLiveState();
+      return Promise.resolve();
+    });
+  }
+
   /** Resolves once a start (first attempt or a retry) has succeeded. */
   whenStarted(): Promise<void> {
     return this.started;

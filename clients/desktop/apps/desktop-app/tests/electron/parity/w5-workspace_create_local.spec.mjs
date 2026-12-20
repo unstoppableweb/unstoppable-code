@@ -68,13 +68,24 @@ test.afterEach(async ({}, testInfo) => {
   }
 });
 
-async function openCreateProjectForm(window) {
+async function openMultiRepoProjectForm(window) {
   await window.getByTestId('sidebar-section-code-toggle').hover();
-  await window.getByTestId('sidebar-section-code-add').click();
+  await window.getByTestId('sidebar-section-code-more').click();
+  await window.getByTestId('add-workspace-multi-repo').click();
   await expect(
-    window.getByRole('heading', { name: 'Add project' }),
+    window.getByRole('heading', { name: 'New multi-repo project' }),
   ).toBeVisible();
-  await window.getByRole('button', { name: 'Create new' }).click();
+  await expect(window.getByLabel('Project name')).toBeFocused();
+}
+
+async function openGitProjectForm(window) {
+  await window.getByTestId('sidebar-section-code-toggle').hover();
+  await window.getByTestId('sidebar-section-code-more').click();
+  await window.getByTestId('add-workspace-single-repo').click();
+  await expect(
+    window.getByRole('heading', { name: 'New Git project' }),
+  ).toBeVisible();
+  await expect(window.getByLabel('Project name')).toBeFocused();
 }
 
 /**
@@ -123,7 +134,7 @@ test('workspace_create_local/normal: workspace:create-new and workspace:create f
   const launched = await launchW5App();
   const { window, userDataDir } = launched;
   try {
-    await openCreateProjectForm(window);
+    await openGitProjectForm(window);
     await window.getByLabel('Project name').fill('Single One');
     await window.getByRole('button', { name: 'Create project' }).click();
 
@@ -153,8 +164,7 @@ test('workspace_create_local/normal: workspace:create-new and workspace:create f
     });
     expect(existsSync(path.join(singleRepoPath, 'canopy.json'))).toBe(true);
 
-    await openCreateProjectForm(window);
-    await window.getByRole('button', { name: 'Multi-Repo' }).click();
+    await openMultiRepoProjectForm(window);
     await window.getByLabel('Project name').fill('Multi One');
     await window.getByRole('button', { name: 'Create project' }).click();
 
@@ -200,8 +210,7 @@ test('workspace_create_local/normal: an empty multi-repo project created by the 
   const launched = await launchW5App();
   const { window, userDataDir } = launched;
   try {
-    await openCreateProjectForm(window);
-    await window.getByRole('button', { name: 'Multi-Repo' }).click();
+    await openMultiRepoProjectForm(window);
     await window.getByLabel('Project name').fill('Multi One');
     await window.getByRole('button', { name: 'Create project' }).click();
     await expect.poll(() => readIndexIds(userDataDir)).toContain('multi-one');
@@ -262,6 +271,18 @@ test('workspace_create_local/normal: workspace:add-from-folder indexes a repo or
     const remote = initBareRemote(fixtures, 'beta');
     const clones = path.join(fixtures, 'clones');
     const suite = manifestRepoWithChild('suite');
+
+    // org-projects:check-repositories must reject an unrelated organization
+    // before a local workspace exists, even for an importable checkout.
+    const eligibility = await window.evaluate(
+      (folder) =>
+        window.api.orgProjects.checkRepositories({
+          organizationId: '11111111-1111-4111-8111-111111111111',
+          repoPaths: [folder],
+        }),
+      repoPath,
+    );
+    expect(eligibility).toEqual({ kind: 'not-organization' });
 
     const alpha = await window.evaluate(
       (request) => window.api.addWorkspaceFromFolder(request),

@@ -1,10 +1,7 @@
-import { copyFile, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  getHookActionLogLabel,
   getHookTriggerDisplayName,
   interpolateHookPrompt,
-  type ChatHookAction,
   type PipelineHookAction,
 } from '@canopy/desktop-shared/hooks';
 import { setBrandEnv } from '@canopy/execution-engine/brand/env';
@@ -18,13 +15,7 @@ import {
   type HookStopRequest,
 } from '@canopy/desktop-shared/types';
 import { buildWorktreeDataEnv } from './worktree-data-env';
-import {
-  appendHookRunLogLines,
-  completeHookRunLog,
-  startHookRunLog,
-  type HookRunLogRef,
-} from './hook-log-store';
-import { getHookInvocationDir } from './paths';
+import type { HookRunLogRef } from './hook-log-store';
 import { runShellScript } from './script-runner';
 import type { PipelineTriggerSource } from '@canopy/execution-engine/node/pipelines/executor';
 import type {
@@ -195,201 +186,6 @@ function toHookRunResponse(result: HookRunResponse): HookRunResponse {
     ...result,
     stopped: result.stopped ?? (result.exitCode === null && !result.timedOut),
   };
-}
-
-async function emitHookOutput(args: {
-  ref: Awaited<ReturnType<typeof startHookRunLog>>;
-  hook: HookDescriptor;
-  lines: string[];
-  onOutput?: (
-    hook: HookDescriptor,
-    lines: string[],
-    ref?: HookRunLogRef,
-    activeActionIndex?: number,
-  ) => void;
-  activeActionIndex?: number;
-}): Promise<void> {
-  await appendHookRunLogLines({
-    ref: args.ref,
-    lines: args.lines,
-    activeActionIndex: args.activeActionIndex,
-  }).catch(() => {});
-  args.onOutput?.(args.hook, args.lines, args.ref, args.activeActionIndex);
-}
-
-function buildChatIfCommandStopResponse(args: {
-  result: HookRunResponse;
-  durationMs: number;
-}): HookRunResponse {
-  const message =
-    args.result.output.trim().length > 0
-      ? args.result.output
-      : 'Chat if-command exited with code 2 and intentionally stopped the hook.';
-
-  return {
-    success: false,
-    stopped: true,
-    exitCode: 2,
-    output: message,
-    timedOut: false,
-    durationMs: args.durationMs,
-  };
-}
-
-function buildChatIfCommandFailureResponse(args: {
-  result: HookRunResponse;
-  durationMs: number;
-}): HookRunResponse {
-  const fallbackMessage = args.result.timedOut
-    ? 'Chat if-command timed out.'
-    : args.result.stopped
-      ? 'Chat if-command was cancelled before completion.'
-      : args.result.exitCode === null
-        ? 'Chat if-command failed without an exit code.'
-        : `Chat if-command failed with exit code ${args.result.exitCode}.`;
-  const message =
-    args.result.output.trim().length > 0 ? args.result.output : fallbackMessage;
-
-  return {
-    ...args.result,
-    output: message,
-    durationMs: args.durationMs,
-  };
-}
-
-async function runChatIfCommand(args: {
-  projectId: string;
-  worktreeId: string;
-  hook: HookDescriptor;
-  action: ChatHookAction;
-  cwd: string;
-  timeoutSeconds?: number | null;
-  signal: AbortSignal;
-  env: NodeJS.ProcessEnv;
-  logRef: Awaited<ReturnType<typeof startHookRunLog>>;
-  onOutput?: (
-    hook: HookDescriptor,
-    lines: string[],
-    ref?: HookRunLogRef,
-    activeActionIndex?: number,
-  ) => void;
-  activeActionIndex: number;
-  control: InitiatedWorkRunControl;
-}): Promise<HookRunResponse | null> {
-  const ifCommand = args.action['if-command'];
-  if (!ifCommand) {
-    return null;
-  }
-  const recordGate = (
-    decision: 'passed' | 'skipped' | 'failed' | 'cancelled',
-    message?: string,
-  ): void =>
-    args.control.recordGate('commandGate', decision, {
-      actionIndex: args.activeActionIndex,
-      ...(message !== undefined ? { message } : {}),
-    });
-
-  await emitHookOutput({
-    ref: args.logRef,
-    hook: args.hook,
-    lines: ['Running chat if-command gate.'],
-    onOutput: args.onOutput,
-    activeActionIndex: args.activeActionIndex,
-  });
-
-  const startedAt = Date.now();
-  const gateResult = toHookRunResponse(
-    await runShellScript({
-      script: ifCommand,
-      cwd: args.cwd,
-      timeoutSeconds: args.timeoutSeconds,
-      signal: args.signal,
-      env: args.env,
-      onChunk: (lines: string[]): void => {
-        void emitHookOutput({
-          ref: args.logRef,
-          hook: args.hook,
-          lines,
-          onOutput: args.onOutput,
-          activeActionIndex: args.activeActionIndex,
-        }).catch(() => {});
-      },
-      tracking: {
-        projectId: args.projectId,
-        worktreeId: args.worktreeId,
-        scriptKey: args.hook.hookKey,
-      },
-    }),
-  );
-
-  const durationMs = Date.now() - startedAt;
-  if (gateResult.success) {
-    recordGate('passed');
-    return null;
-  }
-
-  if (!gateResult.timedOut && gateResult.exitCode === 2) {
-    const stoppedResult = buildChatIfCommandStopResponse({
-      result: gateResult,
-      durationMs,
-    });
-    recordGate('skipped', stoppedResult.output);
-    if (stoppedResult.output !== gateResult.output) {
-      await emitHookOutput({
-        ref: args.logRef,
-        hook: args.hook,
-        lines: [stoppedResult.output],
-        onOutput: args.onOutput,
-        activeActionIndex: args.activeActionIndex,
-      });
-    }
-    return stoppedResult;
-  }
-
-  const failedResult = buildChatIfCommandFailureResponse({
-    result: gateResult,
-    durationMs,
-  });
-  recordGate(args.signal.aborted ? 'cancelled' : 'failed', failedResult.output);
-  if (failedResult.output !== gateResult.output) {
-    await emitHookOutput({
-      ref: args.logRef,
-      hook: args.hook,
-      lines: [failedResult.output],
-      onOutput: args.onOutput,
-      activeActionIndex: args.activeActionIndex,
-    });
-  }
-  return failedResult;
-}
-
-async function runPipelineAction(args: {
-  projectId: string;
-  worktreeId: string;
-  hook: HookDescriptor;
-  action: PipelineHookAction;
-  actionIndex: number;
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  getWindow: () => BrowserWindow | null;
-  logRef: Awaited<ReturnType<typeof startHookRunLog>>;
-  onOutput?: (
-    hook: HookDescriptor,
-    lines: string[],
-    ref?: HookRunLogRef,
-    activeActionIndex?: number,
-  ) => void;
-  control: InitiatedWorkRunControl;
-}): Promise<HookRunResponse> {
-  const { response, line } = await launchPipelineAction(args);
-  await emitHookOutput({
-    ref: args.logRef,
-    hook: args.hook,
-    lines: [line],
-    onOutput: args.onOutput,
-    activeActionIndex: args.actionIndex,
-  });
-  return response;
 }
 
 async function launchPipelineAction(args: {
@@ -611,60 +407,6 @@ function buildHookEnv(
   });
 }
 
-async function prepareInvocationSnapshotFiles(args: {
-  projectId: string;
-  worktreeId: string;
-  runId: string;
-  currentSnapshot: PersistedPrSnapshotFileV1;
-  currentSnapshotPath?: string;
-  previousSnapshotPath?: string;
-}): Promise<{
-  currentSnapshotPath: string;
-  previousSnapshotPath?: string;
-}> {
-  const invocationDir = getHookInvocationDir(
-    args.projectId,
-    args.worktreeId,
-    args.runId,
-  );
-  const snapshotsDir = join(invocationDir, 'snapshots');
-  await mkdir(snapshotsDir, { recursive: true });
-
-  const copiedCurrentSnapshotPath = join(snapshotsDir, 'current.json');
-  if (args.currentSnapshotPath) {
-    try {
-      await copyFile(args.currentSnapshotPath, copiedCurrentSnapshotPath);
-    } catch {
-      await writeFile(
-        copiedCurrentSnapshotPath,
-        JSON.stringify(args.currentSnapshot, null, 2),
-        'utf8',
-      );
-    }
-  } else {
-    await writeFile(
-      copiedCurrentSnapshotPath,
-      JSON.stringify(args.currentSnapshot, null, 2),
-      'utf8',
-    );
-  }
-
-  let copiedPreviousSnapshotPath: string | undefined;
-  if (args.previousSnapshotPath) {
-    copiedPreviousSnapshotPath = join(snapshotsDir, 'previous.json');
-    try {
-      await copyFile(args.previousSnapshotPath, copiedPreviousSnapshotPath);
-    } catch {
-      copiedPreviousSnapshotPath = undefined;
-    }
-  }
-
-  return {
-    currentSnapshotPath: copiedCurrentSnapshotPath,
-    previousSnapshotPath: copiedPreviousSnapshotPath,
-  };
-}
-
 function toRunResult(response: HookRunResponse): InitiatedWorkRunResult {
   return {
     status: response.timedOut
@@ -728,16 +470,17 @@ const daemonHookTeardowns = new Set<DaemonHookTeardownHandlers>();
 
 /**
  * Runs an admitted firing on `core-daemon` (CAN-9909 H1), already inside its
- * target's turn. `null` means nothing was sent and it runs in process.
+ * target's turn. It rejects, before anything is sent, a run the daemon can't
+ * take: no hook runs in process (CAN-9909).
  */
 export type DaemonHookExecutor = (
   options: RunHookOptions,
   control: InitiatedWorkRunControl,
-) => Promise<HookRunResponse | null>;
+) => Promise<HookRunResponse>;
 
 let daemonHookExecutor: DaemonHookExecutor | null = null;
 
-/** Connects the daemon hook route as the executor of automatic firings. */
+/** Connects the daemon hook route as the executor of every hook run. */
 export function registerDaemonHookExecutor(
   executor: DaemonHookExecutor,
 ): () => void {
@@ -783,231 +526,21 @@ async function executeHookActionsSerialized(
   control: InitiatedWorkRunControl,
   registeredRun: ActiveHookRun,
 ): Promise<HookRunResponse> {
-  const { signal } = control;
   registeredRun.running = true;
   notifyActiveHookRunsChanged();
-
-  // Automatic firings run on the daemon; manual and Portal runs stay here.
-  if (options.invocation === 'automatic' && daemonHookExecutor) {
-    const onDaemon = await daemonHookExecutor(options, control);
-    if (onDaemon !== null) return onDaemon;
-  }
-
-  let hookLogRef: Awaited<ReturnType<typeof startHookRunLog>> | null = null;
-  let stoppedBy: 'commandGate' | undefined;
-
-  let finalResult: HookRunResponse = {
-    success: true,
-    stopped: false,
-    exitCode: 0,
-    output: '',
-    timedOut: false,
-    durationMs: 0,
-  };
-
-  try {
-    const logRef = await startHookRunLog({
-      projectId: options.projectId,
-      worktreeId: options.worktreeId,
-      hook: options.hook,
-      invocation: options.invocation,
-      operationId: control.operationId,
+  // core-daemon runs every hook and is the only writer of its run log
+  // (CAN-9909): automatic firings, and manual runs a restart resumes under
+  // their recorded operation. Main never runs one itself; the executor
+  // refuses, before anything is sent, a run the daemon can't take.
+  if (!daemonHookExecutor) {
+    throw new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "The app's background service is unavailable. Try again in a moment.",
+      retry: { kind: 'same_request' },
     });
-    hookLogRef = logRef;
-    control.recordArtifact({ kind: 'runLog', id: logRef.runId });
-    const copiedSnapshots = options.currentSnapshot
-      ? await prepareInvocationSnapshotFiles({
-          projectId: options.projectId,
-          worktreeId: options.worktreeId,
-          runId: logRef.runId,
-          currentSnapshot: options.currentSnapshot,
-          currentSnapshotPath: options.currentSnapshotPath,
-          previousSnapshotPath: options.previousSnapshotPath,
-        })
-      : undefined;
-    options.onStarted?.(options.hook, logRef);
-
-    const totalActions = options.hook.actions.length;
-    const env = buildHookEnv(
-      options.projectId,
-      options.worktreeId,
-      options.hook,
-      options.currentSnapshot,
-      copiedSnapshots?.currentSnapshotPath,
-      copiedSnapshots?.previousSnapshotPath,
-      options.env,
-    );
-
-    if (signal.aborted) {
-      finalResult = buildCancelledHookRunResponse('Hook run cancelled.');
-      return finalResult;
-    }
-
-    for (let index = 0; index < totalActions; index++) {
-      const action = options.hook.actions[index];
-      const boundary = `$ [${index + 1}/${totalActions}] ${getHookActionLogLabel(action)}`;
-      await emitHookOutput({
-        ref: logRef,
-        hook: options.hook,
-        lines: [boundary],
-        onOutput: options.onOutput,
-        activeActionIndex: index,
-      });
-
-      let result: HookRunResponse;
-      if (action.type === 'command') {
-        result = toHookRunResponse(
-          await runShellScript({
-            script: action.command,
-            cwd: options.cwd,
-            shell: action.shell,
-            timeoutSeconds:
-              action.interactive === true ? null : options.timeoutSeconds,
-            signal,
-            env,
-            interactive: action.interactive === true,
-            terminalTitle: options.hook.label,
-            focusOnSpawn: options.invocation === 'manual',
-            onChunk: (lines: string[]): void => {
-              void emitHookOutput({
-                ref: logRef,
-                hook: options.hook,
-                lines,
-                onOutput: options.onOutput,
-                activeActionIndex: index,
-              }).catch(() => {});
-            },
-            tracking: {
-              projectId: options.projectId,
-              worktreeId: options.worktreeId,
-              scriptKey: options.hook.hookKey,
-              kind: 'hook',
-            },
-          }),
-        );
-      } else if (action.type === 'chat') {
-        result = await (async (): Promise<HookRunResponse> => {
-          if (signal.aborted) {
-            return buildCancelledHookRunResponse('Hook run cancelled.');
-          }
-
-          const ifCommandResult = await runChatIfCommand({
-            projectId: options.projectId,
-            worktreeId: options.worktreeId,
-            hook: options.hook,
-            action,
-            cwd: options.cwd,
-            timeoutSeconds: options.timeoutSeconds,
-            signal,
-            env,
-            logRef,
-            onOutput: options.onOutput,
-            activeActionIndex: index,
-            control,
-          });
-          if (ifCommandResult) {
-            if (
-              ifCommandResult.stopped &&
-              ifCommandResult.exitCode === 2 &&
-              !ifCommandResult.timedOut
-            )
-              stoppedBy = 'commandGate';
-            return ifCommandResult;
-          }
-
-          const { launchHookChat } = await import('./hook-chat');
-          const startedAt = Date.now();
-          const launched = await launchHookChat({
-            identity: { operationId: control.operationId, actionIndex: index },
-            projectId: options.projectId,
-            worktreeId: options.worktreeId,
-            action,
-            prompt: action.promptReferences?.length
-              ? action.prompt
-              : interpolateHookPrompt(action.prompt, env),
-            ...(action.promptReferences?.length
-              ? {
-                  interpolateText: (text: string): string =>
-                    interpolateHookPrompt(text, env),
-                }
-              : {}),
-            triggerName: options.hook.triggerName,
-            getWindow: options.getWindow,
-            ...(options.hook.target === 'workspace-repo' && options.hook.repoId
-              ? { selectedRepoId: options.hook.repoId }
-              : {}),
-          });
-          if (launched.status !== 'removed')
-            control.recordArtifact({
-              kind: 'chat',
-              id: launched.chatId,
-              actionIndex: index,
-            });
-          return {
-            success: true,
-            stopped: false,
-            exitCode: 0,
-            output: '',
-            timedOut: false,
-            durationMs: Date.now() - startedAt,
-          };
-        })();
-      } else {
-        if (signal.aborted) {
-          result = buildCancelledHookRunResponse('Hook run cancelled.');
-        } else {
-          result = await runPipelineAction({
-            projectId: options.projectId,
-            worktreeId: options.worktreeId,
-            hook: options.hook,
-            action,
-            actionIndex: index,
-            cwd: options.cwd,
-            env,
-            getWindow: options.getWindow,
-            logRef,
-            onOutput: options.onOutput,
-            control,
-          });
-        }
-      }
-      finalResult = result;
-      if (!result.success) {
-        break;
-      }
-    }
-  } catch (error) {
-    finalResult = {
-      success: false,
-      stopped: false,
-      exitCode: 1,
-      output: error instanceof Error ? error.message : String(error),
-      timedOut: false,
-      durationMs: 0,
-    };
-    if (hookLogRef) {
-      await appendHookRunLogLines({
-        ref: hookLogRef,
-        lines: [finalResult.output],
-      }).catch(() => {});
-    }
-    options.onOutput?.(
-      options.hook,
-      [finalResult.output],
-      hookLogRef ?? undefined,
-    );
-  } finally {
-    if (hookLogRef) {
-      await completeHookRunLog({
-        ref: hookLogRef,
-        response: finalResult,
-        ...(stoppedBy && finalResult.stopped ? { stoppedBy } : {}),
-      }).catch(() => {});
-      options.onComplete?.(options.hook, finalResult, hookLogRef);
-    }
   }
-
-  return finalResult;
+  return daemonHookExecutor(options, control);
 }
 
 /** A repeated firing answers with the run its first firing recorded. */
@@ -1170,7 +703,7 @@ function registerHookRun(
 }
 
 /** What a firing names before its hook's configuration is read. */
-export interface HookFiringRequest {
+interface HookFiringRequest {
   projectId: string;
   worktreeId: string;
   hook: HookIdentity;
@@ -1184,7 +717,7 @@ export interface HookFiringRequest {
 }
 
 /** A source's answer once a firing's configuration-free gates let it in. */
-export type HookRunPreparation =
+type HookRunPreparation =
   | { kind: 'unconfigured'; response: HookRunResponse }
   | { kind: 'refused'; gate: InitiatedWorkGate; error: Error }
   | { kind: 'ready'; options: RunHookOptions };
@@ -1196,7 +729,7 @@ export type HookRunPreparation =
  * target of a worktree run one at a time in the order they were fired. The
  * promise rejects with the host's error for a refused run.
  */
-export function fireHook(
+function fireHook(
   request: HookFiringRequest,
   prepare: () => Promise<HookRunPreparation>,
 ): Promise<HookRunResponse> {

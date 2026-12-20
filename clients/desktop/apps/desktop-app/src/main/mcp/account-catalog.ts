@@ -15,6 +15,7 @@ import {
 import { mergeAccountMcpInventory } from '@canopy/ui-app/capability/accountMcpRows';
 import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
+import { peekCanopyCloudAccountId } from '../lib/canopy-cloud-account-store';
 import type * as AccountMcpMainRoute from './account-mcp-main-route';
 
 export {
@@ -40,23 +41,22 @@ function mainRoute(): Promise<typeof AccountMcpMainRoute> {
 interface AccountMcpRefLoadOptions {
   /** Loaders on hydration paths give up after this long and keep the refs. */
   waitMs?: number;
+  /**
+   * The account the refs resolve for, sampled when a save arrived (CAN-10590).
+   * While another account, or none, is signed in before or after the read,
+   * the list isn't that account's, so the refs are kept.
+   */
+  accountId?: string | null;
 }
 
-/**
- * Null when account connections are off or the list cannot be read, on the
- * daemon route (an outage or any daemon answer) as in process (CAN-9911 S2).
- */
-export async function loadAccountMcpRefConnections(
-  options: AccountMcpRefLoadOptions = {},
+async function withinWait(
+  request: Promise<AccountMcpConnection[] | null>,
+  waitMs: number | undefined,
 ): Promise<AccountMcpConnection[] | null> {
-  if (!accountMcpConnectionsAvailable()) return null;
-  const request = mainRoute()
-    .then((route) => route.listAccountMcpConnectionsOnMain())
-    .catch((): AccountMcpConnection[] | null => null);
-  if (options.waitMs === undefined) return request;
+  if (waitMs === undefined) return request;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<null>((resolve): void => {
-    timer = setTimeout((): void => resolve(null), options.waitMs);
+    timer = setTimeout((): void => resolve(null), waitMs);
     timer.unref?.();
   });
   try {
@@ -64,6 +64,26 @@ export async function loadAccountMcpRefConnections(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Null when account connections are off or the list cannot be read, on the
+ * daemon route (an outage or any daemon answer) as in process (CAN-9911 S2),
+ * or isn't `options.accountId`'s.
+ */
+export async function loadAccountMcpRefConnections(
+  options: AccountMcpRefLoadOptions = {},
+): Promise<AccountMcpConnection[] | null> {
+  const { accountId } = options;
+  const signedInAsExpected = (): boolean =>
+    accountId === undefined ||
+    (peekCanopyCloudAccountId() ?? null) === accountId;
+  if (!accountMcpConnectionsAvailable() || !signedInAsExpected()) return null;
+  const request = mainRoute()
+    .then((route) => route.listAccountMcpConnectionsOnMain())
+    .catch((): AccountMcpConnection[] | null => null);
+  const connections = await withinWait(request, options.waitMs);
+  return signedInAsExpected() ? connections : null;
 }
 
 /** Selection loaders feeding pickers wait briefly, never for a slow cloud. */

@@ -9,6 +9,7 @@ import type { ExecutionSecretSourceRef } from '@canopy/protocol/canopy-core';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
 import { resolveLinearToken } from '../lib/linear-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { storedSecretRef } from '../lib/stored-secrets';
 import { getMcpServerFilePath } from '../lib/paths';
 import { getChatSecretStore } from '../agent-secrets/chat-secret-store';
@@ -79,8 +80,28 @@ async function storedValues(
   return values;
 }
 
+async function readIntegrationToken(
+  provider: 'linear' | 'github-pat',
+  signal: AbortSignal,
+): Promise<ExecutionSecretRead> {
+  // CAN-10593: under owned custody only the daemon holds the Linear key; a
+  // refusal or an unreachable daemon throws, which the grants report.
+  if (provider === 'linear' && LINEAR_TOKEN_OWNED_CUSTODY) {
+    const { readLinearTokenForExecutionOnDaemon } =
+      await import('../canopy-runtime/daemon-linear-token-route');
+    return readLinearTokenForExecutionOnDaemon(signal);
+  }
+  const value =
+    provider === 'linear'
+      ? await resolveLinearToken()
+      : readGitHubPatForExecution();
+  return value === null || (provider === 'linear' && value === '')
+    ? { status: 'missing' }
+    : { status: 'ok', value };
+}
+
 export const desktopExecutionSecretReader: ExecutionSecretReader = {
-  read: async (bindings): Promise<readonly ExecutionSecretRead[]> => {
+  read: async (bindings, signal): Promise<readonly ExecutionSecretRead[]> => {
     const stored = new Map<string, Promise<ReadonlyMap<string, string>>>();
     const tokens = new Map<string, ExecutionSecretRead>();
     const reads: ExecutionSecretRead[] = [];
@@ -92,14 +113,7 @@ export const desktopExecutionSecretReader: ExecutionSecretReader = {
       if (source.kind === 'integration-token') {
         let read = tokens.get(source.provider);
         if (!read) {
-          const value =
-            source.provider === 'linear'
-              ? await resolveLinearToken()
-              : readGitHubPatForExecution();
-          read =
-            value === null || (source.provider === 'linear' && value === '')
-              ? { status: 'missing' }
-              : { status: 'ok', value };
+          read = await readIntegrationToken(source.provider, signal);
           tokens.set(source.provider, read);
         }
         reads.push(read);

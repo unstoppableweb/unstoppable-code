@@ -26,6 +26,7 @@ import {
   CORE_HOOK_RUN_GATE_OUTCOME_REVISION,
   CORE_HOOK_RUN_GRANTS,
   CORE_HOOK_RUN_MANUAL_FIRING_REVISION,
+  CORE_HOOK_RUN_TIMEOUT_MAX_SECONDS,
   type CanopyCallerDescriptor,
   type CanopyHostExecution,
   type CoreHookDescriptor,
@@ -33,15 +34,13 @@ import {
   type CoreHookQueueHostAnswer,
   type CoreHookQueueHostRequest,
   type CoreHookRunEvent,
+  type CoreHookRunRecord,
+  type CoreHookRunSnapshot,
   type CoreHookRunStartResult,
   type CoreHookRunTarget,
   type InitiatedWorkHookOriginContext,
 } from '@canopy/protocol/canopy-core';
-import {
-  getLiveHookRunIds,
-  registerExternalLiveHookRunChecker,
-  type HookRunLogRef,
-} from '../lib/hook-log-store';
+import type { HookRunLogRef } from '../lib/hook-log-store';
 import {
   isHooksHeldForShutdown,
   launchDaemonHookAction,
@@ -96,18 +95,19 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * - Every caller main's dispatcher admitted (window, Remote Control, relay,
  *   agent action, wire) and admitted automatic firings route to the daemon on
  *   main's own proven-peer session (R1 DEBT, CAN-9913).
- * - `hook:run` falls back to in-process execution ONLY before the start
- *   instruction is sent when the daemon doesn't offer hook runs to this
- *   desktop (older daemon manifest, attached unproven peer), or on an explicit
- *   pre-start `hostActionRequired` refusal (hooks containing chat, workflow or
- *   interactive terminal actions). Once `hookRun.start` is in flight, a
- *   dropped connection never retries in process.
- * - On a selected host a latched or unreachable daemon, or a lapsed lease,
- *   fails `hook:run`, `hook:load-worktree-runs` and
- *   `hook:inspect-chat-plugin-dependencies` closed as `unavailable`, before
- *   anything is sent, and nothing runs in process (CAN-9913 PR 7.11d).
- *   `hook:stop` always cancels in-process runs too; on an outage it cancels
- *   them first, then fails as `unavailable`.
+ * - core-daemon is the only writer of the `hook_invocations` run logs
+ *   (CAN-9909): no hook runs in Electron main. A daemon that doesn't offer
+ *   hook runs to this desktop (older manifest, attached unproven peer), a
+ *   `hostActionRequired` refusal, an environment the daemon can't carry, an
+ *   unselected host, a latched or unreachable daemon and a lapsed lease all
+ *   fail `hook:run` and automatic firings closed before anything is sent.
+ *   Once `hookRun.start` is in flight, a dropped connection fails the run as
+ *   outcome unknown, never re-run.
+ * - `hook:load-worktree-runs`, run history (`hookRun.history`) and
+ *   `hook:inspect-chat-plugin-dependencies` fail closed as `unavailable` on
+ *   an outage (CAN-9913 PR 7.11d); run history is never read from disk here.
+ *   `hook:stop` still cancels main's engine registrations of daemon runs; on
+ *   an outage it cancels them first, then fails as `unavailable`.
  */
 
 /** Which hosts route hook runs to the daemon. */
@@ -117,7 +117,9 @@ export const DAEMON_HOOK_RUNS_PLATFORMS: Readonly<
   darwin: true,
   linux: true,
   // CAN-9905: Windows main is the proven peer of the daemon it spawned
-  // (CAN-5771 D19, #13001); an attached desktop is no peer and falls back pre-send.
+  // (CAN-5771 D19, #13001). An attached desktop is no peer: the daemon
+  // offers it no hook runs, so on every OS it is refused before anything is
+  // sent and runs no hook at all (CAN-9909, accepted).
   win32: true,
 };
 
@@ -214,11 +216,6 @@ function clearUncertainDaemonHookScopes(args: {
   }
 }
 
-/** Returns whether `runId` is currently live on `core-daemon` from this desktop host. */
-export function isDaemonHookRunActive(runId: string): boolean {
-  return activeDaemonHookRuns.has(runId);
-}
-
 function buildHookKeyForTarget(
   target: CoreHookRunTarget,
   triggerName: string,
@@ -250,7 +247,6 @@ let hookRunBindingsRegistered = false;
 export function ensureDaemonHookRunBindings(): void {
   if (hookRunBindingsRegistered) return;
   hookRunBindingsRegistered = true;
-  registerExternalLiveHookRunChecker(isDaemonHookRunActive);
   registerExternalActiveHookRunProvider(() =>
     Array.from(activeDaemonHookRuns.values(), (run) => ({
       projectId: run.projectId,
@@ -305,6 +301,19 @@ function hookRunsUnavailable(): CanopyOperationError {
       "The app's background service is unavailable. Try again in a moment.",
     retry: { kind: 'same_request' },
   });
+}
+
+/**
+ * The daemon can't take this run and main never runs hooks itself
+ * (CAN-9909): nothing was sent or run, and nothing was written.
+ */
+function hookRunRefused(
+  operation: string,
+  reason: string,
+  code?: string,
+): CanopyOperationError {
+  logUnavailable(operation, reason, code);
+  return hookRunsUnavailable();
 }
 
 /** The daemon may still be running the hook: never re-run it here. */
@@ -415,6 +424,7 @@ function errorPayloadOf(error: unknown): {
   return null;
 }
 
+/** Stop and plugin-dependency inspection only; hook runs never fall back. */
 function logFallback(operation: string, reason: string, code?: string): void {
   logMainProcessWarn(
     `[hook-runs] ${operation} fell back to in-process`,
@@ -569,7 +579,6 @@ export interface DaemonHookRouteDependencies {
   ) => NodeJS.ProcessEnv;
   readonly assertGates?: (projectId: string, worktreeId: string) => void;
   readonly loadCatalogSummary?: () => Promise<CoreHookInstalledCatalogSummary>;
-  readonly liveRunIds?: () => string[];
   readonly projectOwner?: (
     projectId: string,
     worktreeId: string,
@@ -582,19 +591,18 @@ export interface DaemonHookRouteDependencies {
 
 /**
  * `hook:run` routed to `core-daemon` (`core.initiatedWork.hookRun.start` +
- * `core.initiatedWork.hookRun.events`). Falls back to `inProcess` only before
- * execution starts or when the daemon refuses with `hostActionRequired`.
+ * `core.initiatedWork.hookRun.events`), the only host that runs hooks and
+ * writes their logs (CAN-9909). Every refusal fails closed.
  */
 export async function runHookInDaemon(
   request: HookRunRequest,
   _caller: CanopyCallerDescriptor,
   callbacks: DaemonHookRunCallbacks,
-  inProcess: () => Promise<HookRunResponse>,
   deps: DaemonHookRouteDependencies = {},
 ): Promise<HookRunResponse> {
   ensureDaemonHookRunBindings();
   const select = deps.select ?? selectDaemonHookRuns;
-  if (!select()) return inProcess();
+  if (!select()) throw hookRunRefused('hookRun', 'host_unselected');
   // DEBT(R1, CAN-9913): main forwards every caller its dispatcher already
   // admitted (window, Remote Control, relay, agent action, wire) on its own
   // proven-peer session; the daemon does not see the original caller.
@@ -625,9 +633,8 @@ export async function runHookInDaemon(
     !session.manifest.has('operations', 'core.initiatedWork.hookRun.start') ||
     !session.manifest.has('streams', 'core.initiatedWork.hookRun.events')
   ) {
-    // R5 host selection (Ruling 9812): older daemon or unproven peer.
-    logFallback('hookRun', 'capability_unavailable');
-    return inProcess();
+    // Older daemon or unproven peer (R5, Ruling 9812): no in-process run.
+    throw hookRunRefused('hookRun', 'capability_unavailable');
   }
 
   const runId = randomUUID();
@@ -644,9 +651,10 @@ export async function runHookInDaemon(
   activeDaemonHookRuns.set(runId, trackedRun);
   notifyExternalActiveHookRunsChanged();
 
-  type SerializedOutcome =
-    | { readonly kind: 'done'; readonly response: HookRunResponse }
-    | { readonly kind: 'fallback' };
+  type SerializedOutcome = {
+    readonly kind: 'done';
+    readonly response: HookRunResponse;
+  };
 
   let outcome: SerializedOutcome;
   try {
@@ -738,8 +746,7 @@ export async function runHookInDaemon(
             throw hookRunsUnavailable();
           }
           if (payload?.kind === 'capability_unavailable') {
-            logFallback('hookRun', payload.kind, payload.code);
-            return { kind: 'fallback' };
+            throw hookRunRefused('hookRun', payload.kind, payload.code);
           }
           throw error instanceof CanopyClientError
             ? new CanopyOperationError(error.payload, error)
@@ -872,16 +879,17 @@ export async function runHookInDaemon(
           return { kind: 'done', response: response.result };
         } catch (error) {
           const payload = errorPayloadOf(error);
-          // R5 (Ruling 9812): refused before any log or process by a daemon
-          // without manual firings or with no owner that launches
-          // `hookAction` steps (revision 3 for a terminal): the whole hook
-          // runs here, as before.
+          // Refused before any log or process by a daemon without manual
+          // firings or with no owner that launches `hookAction` steps
+          // (revision 3 for a terminal): the refusal stands; main never runs
+          // the hook itself (CAN-9909).
           if (
             payload?.code === 'core.initiatedWork.hookRun.hostActionRequired'
           ) {
-            closeStream();
-            logFallback('hookRun', 'host_action_required', payload.code);
-            return { kind: 'fallback' };
+            logUnavailable('hookRun', 'host_action_required', payload.code);
+            throw error instanceof CanopyClientError
+              ? new CanopyOperationError(error.payload, error)
+              : error;
           }
           if (payload?.code === 'core.initiatedWork.hookRun.noActivePr') {
             throw new RemoteControlServiceError(
@@ -927,16 +935,18 @@ export async function runHookInDaemon(
     notifyExternalActiveHookRunsChanged();
   }
 
-  if (outcome.kind === 'fallback') {
-    return inProcess();
-  }
   return outcome.response;
 }
 
-/** Chats, workflows (H1) and terminals (H2b) launch here on the daemon's ask. */
-function isDaemonFiredHook(hook: HookDescriptor): boolean {
-  return hook.actions.length > 0;
-}
+/** A hook with no actions does nothing and records no run. */
+const NO_ACTION_FIRING: HookRunResponse = {
+  success: true,
+  stopped: false,
+  exitCode: 0,
+  output: '',
+  timedOut: false,
+  durationMs: 0,
+};
 
 interface DaemonFiring {
   readonly options: RunHookOptions;
@@ -1134,17 +1144,21 @@ function firedHookTarget(options: RunHookOptions): CoreHookRunTarget {
   return { kind: hook.target, workspaceId, worktreeId };
 }
 
-/** The wire timeout, or `undefined` when the wire cannot carry it. */
+/**
+ * The firing's timeout as `hookRun.start` takes it: whole seconds within the
+ * protocol's bounds. A preference outside them is clamped rather than run in
+ * process (CAN-9909); a value that isn't a number uses the daemon default.
+ */
 function firedHookTimeout(
   timeoutSeconds: number | null | undefined,
-): { readonly value: number | null | undefined } | undefined {
+): number | null | undefined {
   if (timeoutSeconds === undefined || timeoutSeconds === null)
-    return { value: timeoutSeconds };
-  return Number.isInteger(timeoutSeconds) &&
-    timeoutSeconds >= 1 &&
-    timeoutSeconds <= 86_400
-    ? { value: timeoutSeconds }
-    : undefined;
+    return timeoutSeconds;
+  if (!Number.isFinite(timeoutSeconds)) return undefined;
+  return Math.min(
+    CORE_HOOK_RUN_TIMEOUT_MAX_SECONDS,
+    Math.max(1, Math.round(timeoutSeconds)),
+  );
 }
 
 function cancelledFiring(message: string): HookRunResponse {
@@ -1165,21 +1179,23 @@ function cancelledFiring(message: string): HookRunResponse {
  * operation and asks main to launch its chats and workflows (CAN-9913 H1)
  * and its interactive terminals (H2b).
  *
- * Failure contract (as manual runs, CAN-9913 PR 7.11d): `null` (run in
- * process) only before anything is sent and the daemon cannot take it (older
- * daemon, unrepresentable environment, `hostActionRequired`). A latched or
- * unreachable daemon fails closed as `unavailable`. A connection lost after
- * `hookRun.start` was sent fails the run as outcome unknown, never re-run.
+ * Failure contract (as manual runs, CAN-9913 PR 7.11d; CAN-9909): core-daemon
+ * is the only host that runs a hook and writes its log, so a firing it can't
+ * take (unselected host, older daemon, unproven peer, unrepresentable
+ * environment, `hostActionRequired`, latched or unreachable daemon) fails
+ * closed before anything is sent, and nothing runs in process. A connection
+ * lost after `hookRun.start` was sent fails the run as outcome unknown, never
+ * re-run. A hook with no actions does nothing and records no run.
  */
 export async function runFiredHookInDaemon(
   options: RunHookOptions,
   control: InitiatedWorkRunControl,
   deps: DaemonHookRouteDependencies = {},
-): Promise<HookRunResponse | null> {
+): Promise<HookRunResponse> {
   const select = deps.select ?? selectDaemonHookRuns;
-  if (!select() || !isDaemonFiredHook(options.hook)) return null;
-  const timeout = firedHookTimeout(options.timeoutSeconds);
-  if (!timeout) return null;
+  if (!select()) throw hookRunRefused('hookFire', 'host_unselected');
+  if (options.hook.actions.length === 0) return NO_ACTION_FIRING;
+  const timeoutSeconds = firedHookTimeout(options.timeoutSeconds);
   const target = firedHookTarget(options);
   const { projectId, worktreeId, hook } = options;
 
@@ -1191,8 +1207,8 @@ export async function runFiredHookInDaemon(
       'core.initiatedWork.hookRun.start',
     ) ?? 1) < CORE_HOOK_RUN_FIRING_REVISION
   ) {
-    logFallback('hookFire', 'capability_unavailable');
-    return null;
+    // Older daemon or unproven peer (R5, Ruling 9812): no in-process run.
+    throw hookRunRefused('hookFire', 'capability_unavailable');
   }
   const execution = hostExecutionFromEnv(
     deps.buildEnv
@@ -1202,8 +1218,7 @@ export async function runFiredHookInDaemon(
         }),
   );
   if (!execution) {
-    logFallback('hookFire', 'environment_unrepresentable');
-    return null;
+    throw hookRunRefused('hookFire', 'environment_unrepresentable');
   }
   if (control.signal.aborted)
     return cancelledFiring('Hook run cancelled before start.');
@@ -1300,8 +1315,7 @@ export async function runFiredHookInDaemon(
         throw hookRunsUnavailable();
       }
       if (payload?.kind === 'capability_unavailable') {
-        logFallback('hookFire', payload.kind, payload.code);
-        return null;
+        throw hookRunRefused('hookFire', payload.kind, payload.code);
       }
       throw error instanceof CanopyClientError
         ? new CanopyOperationError(error.payload, error)
@@ -1319,9 +1333,7 @@ export async function runFiredHookInDaemon(
           runId,
           target,
           triggerName: hook.triggerName,
-          ...(timeout.value !== undefined
-            ? { timeoutSeconds: timeout.value }
-            : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
           firing: {
             invocation: 'automatic',
             operationId: control.operationId,
@@ -1341,10 +1353,12 @@ export async function runFiredHookInDaemon(
       const payload = errorPayloadOf(error);
       if (payload?.code === 'core.initiatedWork.hookRun.hostActionRequired') {
         // Refused before any log or process (an older daemon, or no owner
-        // that launches `hookAction` steps): the whole hook runs here.
-        // DEBT(R1, CAN-9913): R5 host fallback; H3 removes it for chats.
-        logFallback('hookFire', 'host_action_required', payload.code);
-        return null;
+        // that launches `hookAction` steps): the refusal stands, and main
+        // never runs the hook itself (CAN-9909).
+        logUnavailable('hookFire', 'host_action_required', payload.code);
+        throw error instanceof CanopyClientError
+          ? new CanopyOperationError(error.payload, error)
+          : error;
       }
       if (
         (session.signal.aborted && !owner.signal.aborted) ||
@@ -1608,96 +1622,171 @@ export async function stopHookInDaemon(
 }
 
 /**
+ * Opens main's session for a hook run read. Every read fails closed: core-daemon
+ * owns `hook_invocations` (CAN-9909) and main never reads the store itself.
+ */
+async function openHookRunReadSession(
+  operation: string,
+  name:
+    | 'core.initiatedWork.hookRun.list'
+    | 'core.initiatedWork.hookRun.history',
+  deps: DaemonHookRouteDependencies,
+): Promise<DaemonHookRunsClient> {
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (!select()) throw hookRunRefused(operation, 'host_unselected');
+  // DEBT(R1, CAN-9913): every caller main admitted reads from the daemon on
+  // main's own proven-peer session; an outage fails closed for all of them.
+  const session = await openFailClosedSession(operation, deps);
+  if (!session.manifest.has('operations', name)) {
+    // Older daemon or unproven peer (R5, Ruling 9812): no read from disk.
+    throw hookRunRefused(operation, 'capability_unavailable');
+  }
+  return session;
+}
+
+/** A failed hook run read: an outage or a refusal, never a read from disk. */
+function hookRunReadFailure(operation: string, error: unknown): unknown {
+  const reason = daemonUnreachableReason(error);
+  if (reason !== null) {
+    getElectronDaemonHealth().noteFallback('hook_runs', reason);
+    return hookRunRefused(operation, reason);
+  }
+  const payload = errorPayloadOf(error);
+  if (
+    payload?.kind === 'not_found' ||
+    payload?.kind === 'capability_unavailable'
+  ) {
+    return hookRunRefused(operation, payload.kind, payload.code);
+  }
+  return error instanceof CanopyClientError
+    ? new CanopyOperationError(error.payload, error)
+    : error;
+}
+
+function toHostHookRunSnapshot(
+  operation: string,
+  run: CoreHookRunSnapshot,
+): HookRunSnapshot | null {
+  const hook = toHostHookDescriptor(run.hook);
+  if (!hook) {
+    // A run of an action this build can't show stays out of its list.
+    logUnavailable(operation, 'normalizer_mismatch');
+    return null;
+  }
+  return {
+    projectId: run.projectId,
+    worktreeId: run.worktreeId,
+    hook,
+    status: run.status,
+    outputLines: run.outputLines,
+    exitCode: run.exitCode,
+    timedOut: run.timedOut,
+    durationMs: run.durationMs,
+    startedAt: run.startedAt,
+    ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
+    ...(run.activeActionIndex !== undefined
+      ? { activeActionIndex: run.activeActionIndex }
+      : {}),
+  };
+}
+
+/**
  * `hook:load-worktree-runs` routed to `core-daemon`
- * (`core.initiatedWork.hookRun.list`). Pure read: fails closed on an outage;
- * falls back to `inProcess` only on an incompatible daemon.
+ * (`core.initiatedWork.hookRun.list`). Pure read; fails closed on an outage,
+ * an older daemon or an unselected host, and never reads the run logs from
+ * disk (CAN-9909).
  */
 export async function loadWorktreeHookRunsInDaemon(
   request: LoadWorktreeHookRunsRequest,
   _caller: CanopyCallerDescriptor,
-  inProcess: () => Promise<HookRunSnapshot[]>,
   deps: DaemonHookRouteDependencies = {},
 ): Promise<HookRunSnapshot[]> {
   ensureDaemonHookRunBindings();
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
-
-  const select = deps.select ?? selectDaemonHookRuns;
-  if (!select()) return inProcess();
-  // DEBT(R1, CAN-9913): every caller main admitted reads from the daemon on
-  // main's own proven-peer session; an outage fails closed for all of them.
-
-  const session = await openFailClosedSession('hookLoadWorktreeRuns', deps);
-
-  if (!session.manifest.has('operations', 'core.initiatedWork.hookRun.list')) {
-    // R5 host selection (Ruling 9812): older daemon or unproven peer.
-    logFallback('hookLoadWorktreeRuns', 'capability_unavailable');
-    return inProcess();
-  }
-
-  // A normalizer mismatch falls back after the try, so an in-process failure
-  // is never classified as a daemon error.
-  let daemonSnapshots: HookRunSnapshot[] | null;
+  const operation = 'hookLoadWorktreeRuns';
+  const session = await openHookRunReadSession(
+    operation,
+    'core.initiatedWork.hookRun.list',
+    deps,
+  );
+  let runs: readonly CoreHookRunSnapshot[];
   try {
-    const liveRunIds = (deps.liveRunIds ?? getLiveHookRunIds)().slice(0, 200);
-    const answer = await session.query('core.initiatedWork.hookRun.list', {
+    ({ runs } = await session.query('core.initiatedWork.hookRun.list', {
       workspaceId: request.projectId,
       worktreeId: request.worktreeId,
       ...(request.maxLines !== undefined ? { maxLines: request.maxLines } : {}),
-      liveRunIds,
-    });
-    const snapshots: HookRunSnapshot[] = [];
-    let mismatch = false;
-    for (const run of answer.runs) {
-      const hook = toHostHookDescriptor(run.hook);
-      if (!hook) {
-        logFallback('hookLoadWorktreeRuns', 'normalizer_mismatch');
-        mismatch = true;
-        break;
-      }
-      snapshots.push({
-        projectId: run.projectId,
-        worktreeId: run.worktreeId,
-        hook,
-        status: run.status,
-        outputLines: run.outputLines,
-        exitCode: run.exitCode,
-        timedOut: run.timedOut,
-        durationMs: run.durationMs,
-        startedAt: run.startedAt,
-        ...(run.completedAt !== undefined
-          ? { completedAt: run.completedAt }
-          : {}),
-        ...(run.activeActionIndex !== undefined
-          ? { activeActionIndex: run.activeActionIndex }
-          : {}),
-      });
-    }
-    daemonSnapshots = mismatch ? null : snapshots;
+    }));
   } catch (error) {
-    const reason = daemonUnreachableReason(error);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('hook_runs', reason);
-      logUnavailable('hookLoadWorktreeRuns', reason);
-      throw hookRunsUnavailable();
-    }
-    const payload = errorPayloadOf(error);
-    if (payload?.kind === 'not_found') {
-      logUnavailable('hookLoadWorktreeRuns', payload.kind, payload.code);
-      throw hookRunsUnavailable();
-    }
-    if (
-      payload?.kind === 'capability_unavailable' ||
-      payload?.kind === 'internal'
-    ) {
-      logFallback('hookLoadWorktreeRuns', payload.kind, payload.code);
-      return inProcess();
-    }
-    throw error instanceof CanopyClientError
-      ? new CanopyOperationError(error.payload, error)
-      : error;
+    throw hookRunReadFailure(operation, error);
   }
-  return daemonSnapshots ?? inProcess();
+  return runs.flatMap((run) => toHostHookRunSnapshot(operation, run) ?? []);
+}
+
+/** One kept hook run, as main's readers use it (CAN-9909). */
+export interface HookRunHistoryRecord extends HookRunSnapshot {
+  readonly runId: string;
+  readonly invocation: 'automatic' | 'manual';
+  readonly operationId?: string;
+  readonly stoppedBy?: 'commandGate';
+}
+
+/**
+ * Kept hook runs of a worktree from `core-daemon`
+ * (`core.initiatedWork.hookRun.history`), the only reader of the
+ * `hook_invocations` store (CAN-9909): Remote Control's run list and tails,
+ * restart recovery's run lookup and the feedback bundle read here. `runId`
+ * reads one run and `operationId` the run started under that operation.
+ * Fails closed on an outage, an older daemon or an unselected host.
+ */
+export async function readHookRunHistoryInDaemon(
+  request: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly runId?: string;
+    readonly operationId?: string;
+    readonly maxLines?: number;
+  },
+  deps: DaemonHookRouteDependencies = {},
+): Promise<HookRunHistoryRecord[]> {
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+  if (request.runId !== undefined) validateId(request.runId, 'runId');
+  const operation = 'hookRunHistory';
+  const session = await openHookRunReadSession(
+    operation,
+    'core.initiatedWork.hookRun.history',
+    deps,
+  );
+  let runs: readonly CoreHookRunRecord[];
+  try {
+    ({ runs } = await session.query('core.initiatedWork.hookRun.history', {
+      workspaceId: request.projectId,
+      worktreeId: request.worktreeId,
+      ...(request.runId !== undefined ? { runId: request.runId } : {}),
+      ...(request.operationId !== undefined
+        ? { operationId: request.operationId }
+        : {}),
+      ...(request.maxLines !== undefined ? { maxLines: request.maxLines } : {}),
+    }));
+  } catch (error) {
+    throw hookRunReadFailure(operation, error);
+  }
+  return runs.flatMap((run): HookRunHistoryRecord[] => {
+    const snapshot = toHostHookRunSnapshot(operation, run);
+    if (!snapshot) return [];
+    return [
+      {
+        ...snapshot,
+        runId: run.runId,
+        invocation: run.invocation,
+        ...(run.operationId !== undefined
+          ? { operationId: run.operationId }
+          : {}),
+        ...(run.stoppedBy !== undefined ? { stoppedBy: run.stoppedBy } : {}),
+      },
+    ];
+  });
 }
 
 /**

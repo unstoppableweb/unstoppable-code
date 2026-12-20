@@ -793,7 +793,9 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     expect(text('bot-schedules-empty')).toContain(
       'Have this Bot start work on its own, like a summary every weekday at 09:00.',
     );
-    expect(text('bot-schedules-time-zone')).toBe('Times are in Asia/Tokyo.');
+    expect(text('bot-schedules-time-zone')).toBe(
+      'Times are in Tokyo time (UTC+9).',
+    );
     expect(byId('bot-schedules-read-only')).toBeNull();
     click('bot-schedules-new');
     expect(edit.create).toHaveBeenCalledTimes(1);
@@ -961,7 +963,9 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     expect(text(`${row('shared')}-status`)).toBe(
       'Off · Came with a shared Bot',
     );
-    expect(text('bot-schedules-time-zone')).toBe('Times are in Asia/Tokyo.');
+    expect(text('bot-schedules-time-zone')).toBe(
+      'Times are in Tokyo time (UTC+9).',
+    );
     const offered = document.body.querySelectorAll(
       '[data-testid$="-switch"], [data-testid$="-review"], [data-testid$="-more"], [data-testid="bot-schedules-new"]',
     );
@@ -1377,8 +1381,9 @@ describe('New Bot template gallery (CAN-10494)', () => {
     );
     expect(text('new-bot-template-name')).toBe(`From the ${ci.name} template`);
     expect(text('new-bot-comes-with')).toContain('GitHub: CI failed');
+    // One item: the singular line (CAN-10616 P3).
     expect(text('new-bot-comes-with')).toContain(
-      'Each one stays off until you turn it on.',
+      'It stays off until you turn it on.',
     );
     type('new-bot-name', 'Build doctor');
     expect(value('new-bot-instructions')).toBe(

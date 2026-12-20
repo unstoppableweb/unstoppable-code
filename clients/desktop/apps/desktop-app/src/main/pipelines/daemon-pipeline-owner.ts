@@ -502,6 +502,16 @@ function resendableAnswer(
         value: { kind: 'bots.memory.checkAdmission', admitted: false },
       },
     };
+  if (
+    answer.result.status === 'owner' &&
+    answer.result.value.kind === 'summary.checkAdmission'
+  )
+    return {
+      result: {
+        status: 'owner',
+        value: { kind: 'summary.checkAdmission', authorized: false },
+      },
+    };
   if (answer.execution?.pipelineOwnerValues?.mcpAuthorization === undefined)
     return answer;
   return {

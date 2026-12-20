@@ -25,6 +25,7 @@ export function shutdownBackgroundHelperQueue(): void {
 export function enqueueBackgroundHelperTask<T>(options: {
   priority: BackgroundHelperPriority;
   task: () => Promise<T>;
+  signal?: AbortSignal;
 }): Promise<T> {
   return backgroundHelperQueue.enqueue(options);
 }

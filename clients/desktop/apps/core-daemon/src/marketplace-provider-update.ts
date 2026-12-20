@@ -1,5 +1,8 @@
 import type { CodexAdminClient } from '@canopy/core-runtime/node/catalog/codex-admin-client';
-import type { MarketplaceProviderPort } from '@canopy/core-runtime/node/catalog/marketplace-service';
+import type {
+  MarketplaceProviderOutcome,
+  MarketplaceProviderPort,
+} from '@canopy/core-runtime/node/catalog/marketplace-service';
 import {
   PROVIDER_CLI_TIMEOUT_MS,
   type ProviderLaunchPort,
@@ -9,8 +12,10 @@ import { validateMarketplaceRepoInput } from '@canopy/core-runtime/node/catalog/
 /*
  * CAN-9911: the provider `update` leg of the daemon's marketplace writes, as
  * Electron main's updateClaudeMarketplace and upgradeCodexMarketplace run
- * them, through the bundled CLIs. Callers decline share-named sources first:
- * main fetches those without Git LFS, and this leg does not.
+ * them, through the bundled CLIs. Explicit marketplace writes decline
+ * share-named sources before launch; `core.catalog.source.refresh` supplies
+ * `skipLfsSmudge` and `codexUpdateGuard` so Claude runs with Git LFS smudging
+ * off and Codex never fetches a share-named remote.
  */
 
 async function text(stream?: NodeJS.ReadableStream): Promise<string> {
@@ -27,13 +32,21 @@ export function createMarketplaceProviderUpdate(options: {
   readonly codex: CodexAdminClient;
   /** Refresh's client: pins every other Git marketplace (S2). */
   readonly pinned?: (name: string) => CodexAdminClient;
+  /** CAN-9985: returns true when Claude's update must disable Git LFS smudge. */
+  readonly skipLfsSmudge?: (name: string) => Promise<boolean>;
+  /** CAN-10103: returns an immediate Codex outcome when a share guard skips upgrade. */
+  readonly codexUpdateGuard?: (
+    name: string,
+  ) => Promise<MarketplaceProviderOutcome | null>;
 }): MarketplaceProviderPort['update'] {
   const claude: MarketplaceProviderPort['update'] = async (_, name, caller) => {
     if (caller === 'refresh') validateMarketplaceRepoInput(name);
+    const skipLfs = (await options.skipLfsSmudge?.(name)) === true;
     const child = await options.launcher.launch({
       provider: 'claude',
       args: ['plugin', 'marketplace', 'update', name],
       timeoutMs: PROVIDER_CLI_TIMEOUT_MS,
+      ...(skipLfs && { environment: { GIT_LFS_SKIP_SMUDGE: '1' } }),
     });
     child.stdin.end();
     const [out, err, exit] = await Promise.all([
@@ -48,6 +61,8 @@ export function createMarketplaceProviderUpdate(options: {
     };
   };
   const codex: MarketplaceProviderPort['update'] = async (_, name, caller) => {
+    const guarded = await options.codexUpdateGuard?.(name);
+    if (guarded) return guarded;
     const upgraded = await ((caller && options.pinned?.(name)) || options.codex)
       .request('marketplace/upgrade', { marketplaceName: name })
       .then(

@@ -36,6 +36,23 @@ export interface ReferenceRepoProbePorts {
   ) => Promise<WorkerGitRepoShadowEnsureResult>;
   /** The baseline index's origin read and `index` ensure (CAN-9912 G3). */
   readonly baseline: Pick<BaselineFileIndexPorts, 'origin' | 'ensureShadow'>;
+  /**
+   * Reads a recorded repository's `origin` URL (strict: null when absent,
+   * rejects when not a repository or Git fails) for `core.workspace.projectFacts.read`.
+   */
+  readonly readOriginUrl: (
+    repoPath: string,
+    signal?: AbortSignal,
+  ) => Promise<string | null>;
+  /**
+   * Optional override for reading the Git checkout top-level (`git rev-parse
+   * --show-toplevel`); in production `reference-repo-module` uses the daemon's
+   * `fileIndexInputs.readRepositoryToplevel` on the shared Git read host.
+   */
+  readonly readToplevel?: (
+    repoPath: string,
+    signal?: AbortSignal,
+  ) => Promise<string | null>;
 }
 
 // Legacy callers surfaced the host error itself; the in-process binding
@@ -130,6 +147,15 @@ export function createReferenceRepoProbePorts(options: {
             { caller: context.caller, signal: context.signal },
           )) as WorkerGitRepoShadowEnsureResult,
     },
+    readOriginUrl: (repoPath, signal) =>
+      remote
+        .reads(repoPath, {
+          requestId: `project-facts:${repoPath}`,
+          caller,
+          metadata: {},
+          signal: signal ?? new AbortController().signal,
+        })
+        .readOriginUrl(),
   };
 }
 

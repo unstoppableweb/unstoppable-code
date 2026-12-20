@@ -96,7 +96,7 @@ import {
   readLocalModelGatewayProjection,
   readLocalModelGatewayProjectionStatus,
 } from '../lib/model-gateway-state';
-import { readModelGatewayDeviceOptOuts } from '../lib/model-gateway-device-use';
+import { readModelGatewayDeviceOptOutsForRouting } from '../lib/model-gateway-device-use';
 import {
   isModelBlockedByCurrentPolicy,
   readModelPolicyDecision,
@@ -1453,7 +1453,7 @@ export async function resolveOrgGatewayCredential(
       ? effectivePersonalModelGateway(
           account,
           await readLocalModelGatewayProjection(),
-          await readModelGatewayDeviceOptOuts(),
+          await readModelGatewayDeviceOptOutsForRouting(account),
         ).personalModelGateway?.organizationId
       : owner?.kind === 'organization'
         ? owner.organizationId

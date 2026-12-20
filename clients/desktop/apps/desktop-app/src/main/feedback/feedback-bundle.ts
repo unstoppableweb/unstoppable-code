@@ -100,7 +100,6 @@ import {
   getChatProjectProjectFilePath,
   getChatProjectsFilePath,
   getDataDir,
-  getHookInvocationsDir,
   getMcpServersIndexFilePath,
   getPipelinePluginPreferencesFilePath,
   getWorkspaceChatHistoryConversationFilePath,
@@ -1654,17 +1653,89 @@ async function includeWorkspaceDiagnostics(
             { sourceRoot: dataDir },
             'process-output',
           );
-          await builder.addDirectoryIfSafe(
-            getHookInvocationsDir(selection.workspaceId, worktreeId),
-            dataRelativeZipPath(
-              getHookInvocationsDir(selection.workspaceId, worktreeId),
-            ),
-            { sourceRoot: dataDir },
-            'process-output',
-          );
+          await includeHookRuns(builder, selection.workspaceId, worktreeId);
         }),
       );
     }),
+  );
+}
+
+/** Output lines kept per hook run in a feedback bundle. */
+const FEEDBACK_HOOK_RUN_MAX_LINES = 1_000;
+
+/** The bundle path of a worktree's hook runs; never a path on disk. */
+function feedbackHookRunsZipPath(
+  workspaceId: string,
+  worktreeId: string,
+): string {
+  return `hook-runs/${workspaceId}/${worktreeId}.json`;
+}
+
+/**
+ * A worktree's hook runs as core-daemon reads them (CAN-9909): the daemon is
+ * the only reader and writer of the run logs, so main never copies the
+ * folder. A run's output is withheld whole when any of it holds a credential,
+ * as the copied output file was (CAN-7623); actions are listed by type only,
+ * so no command, prompt or PR snapshot text leaves. Never fails the bundle: a
+ * refused or failed read writes a marker in its place.
+ */
+async function includeHookRuns(
+  builder: FeedbackBundleBuilder,
+  workspaceId: string,
+  worktreeId: string,
+): Promise<void> {
+  let entry: Record<string, unknown>;
+  try {
+    // Loaded on use: the hook route's graph stays out of the bundle's own.
+    const { readHookRunHistoryInDaemon } =
+      await import('../canopy-runtime/daemon-hooks-route');
+    const runs = await readHookRunHistoryInDaemon({
+      projectId: workspaceId,
+      worktreeId,
+      maxLines: FEEDBACK_HOOK_RUN_MAX_LINES,
+    });
+    if (runs.length === 0) return;
+    entry = {
+      runs: runs.map((run) => {
+        const output = withheldIfCredential(run.outputLines.join('\n'));
+        return {
+          runId: run.runId,
+          invocation: run.invocation,
+          ...(run.operationId !== undefined
+            ? { operationId: run.operationId }
+            : {}),
+          hookKey: withheldIfCredential(run.hook.hookKey),
+          triggerName: withheldIfCredential(run.hook.triggerName),
+          label: withheldIfCredential(run.hook.label),
+          target: run.hook.target,
+          actions: run.hook.actions.map((action) => action.type),
+          status: run.status,
+          ...(run.stoppedBy !== undefined ? { stoppedBy: run.stoppedBy } : {}),
+          exitCode: run.exitCode,
+          timedOut: run.timedOut,
+          durationMs: run.durationMs,
+          startedAt: run.startedAt,
+          ...(run.completedAt !== undefined
+            ? { completedAt: run.completedAt }
+            : {}),
+          outputLines:
+            output === undefined || output === run.outputLines.join('\n')
+              ? run.outputLines
+              : [output],
+        };
+      }),
+    };
+  } catch {
+    entry = { unavailable: true, reason: 'background_service_unavailable' };
+  }
+  // Added outside the read's catch, as the MCP index: a size-limit error must
+  // reach the bounded build's retry.
+  builder.addGeneratedJson(
+    feedbackHookRunsZipPath(workspaceId, worktreeId),
+    entry,
+    {
+      maxBytes: MAX_FILE_BYTES,
+    },
   );
 }
 

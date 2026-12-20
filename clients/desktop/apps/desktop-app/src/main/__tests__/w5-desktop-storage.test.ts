@@ -43,7 +43,7 @@ import {
 } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 as win32Path } from 'node:path';
 import type * as CoreAnnotations from '@canopy/core-runtime/node/annotations';
 import type * as CoreStorage from '@canopy/core-runtime/storage';
 import type * as CorePlatform from '@canopy/core-platform';
@@ -128,6 +128,12 @@ const mockFs = {
   beforeRenameTo: undefined as
     | { path: string; run: () => Promise<void> }
     | undefined,
+  /** Fails the next renames onto `path` with each errno code in order. */
+  failRenamesTo: undefined as { path: string; codes: string[] } | undefined,
+  /** Fails the next `rm` calls whose path matches `pattern`. */
+  failRmMatching: undefined as { pattern: RegExp; codes: string[] } | undefined,
+  /** Simulates Windows `r+` directory open on POSIX hosts while recording `r+`. */
+  allowDirWriteOpen: false,
   /** Runs once, just before a handle opened on `path` writes it, and is awaited. */
   beforeWriteTo: undefined as
     | { path: string; run: () => Promise<void> }
@@ -154,9 +160,28 @@ jest.mock('node:fs/promises', () => {
   const before: Record<string, (args: unknown[]) => Promise<void>> = {
     rename: async ([, target]) => {
       const hook = mockFs.beforeRenameTo;
-      if (hook === undefined || hook.path !== target) return;
-      mockFs.beforeRenameTo = undefined;
-      await hook.run();
+      if (hook !== undefined && hook.path === target) {
+        mockFs.beforeRenameTo = undefined;
+        await hook.run();
+      }
+      const fail = mockFs.failRenamesTo;
+      if (fail !== undefined && fail.path === target && fail.codes.length > 0) {
+        const nextCode = fail.codes.shift();
+        if (nextCode !== undefined) throw injected(nextCode);
+      }
+    },
+    rm: ([target]): Promise<void> => {
+      const fail = mockFs.failRmMatching;
+      if (
+        fail !== undefined &&
+        typeof target === 'string' &&
+        fail.pattern.test(target) &&
+        fail.codes.length > 0
+      ) {
+        const nextCode = fail.codes.shift();
+        if (nextCode !== undefined) return Promise.reject(injected(nextCode));
+      }
+      return Promise.resolve();
     },
   };
   const after: Record<string, (args: unknown[]) => void> = {
@@ -225,13 +250,26 @@ jest.mock('node:fs/promises', () => {
       ...args: Parameters<typeof actual.open>
     ): ReturnType<typeof actual.open> => {
       touch(args);
+      const [path, flags] = args;
+      const emulateWinDirOpen =
+        mockFs.allowDirWriteOpen &&
+        typeof path === 'string' &&
+        flags === 'r+' &&
+        ((): boolean => {
+          try {
+            return statSync(path).isDirectory();
+          } catch {
+            return false;
+          }
+        })();
       let handle: Awaited<ReturnType<typeof actual.open>>;
       try {
-        handle = await actual.open(...args);
+        handle = emulateWinDirOpen
+          ? await actual.open(path, 'r')
+          : await actual.open(...args);
       } catch (error) {
         throw sameRealm(error);
       }
-      const [path, flags] = args;
       if (typeof path !== 'string') return handle;
       mockFs.opens.push({ path, flags });
       if (flags === 'wx') mockFs.order.push({ op: 'create', path });
@@ -316,8 +354,11 @@ import {
 } from '../canopy-runtime/core-annotation-adapter';
 import {
   createAnnotationOperations,
+  createAnnotationPathProjection,
   createFileAnnotationEngine,
 } from '@canopy/core-runtime/node/annotations';
+import { activateFileAnnotationsOwnerFlip } from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
+import { readIndexedProjects } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
@@ -464,6 +505,9 @@ beforeEach(async () => {
   mockFs.renames.length = 0;
   mockFs.failFileSyncIn = undefined;
   mockFs.beforeRenameTo = undefined;
+  mockFs.failRenamesTo = undefined;
+  mockFs.failRmMatching = undefined;
+  mockFs.allowDirWriteOpen = false;
   mockFs.beforeWriteTo = undefined;
   closeW5Store = await installRoutedW5GoldenStore();
 });
@@ -1265,10 +1309,12 @@ describe('file annotation write admission (CAN-4735)', () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
-  // Gate item 3: Windows keeps annotations with Electron main even where the
-  // row names the daemon, so main's own write is still admitted there.
-  it("admits a Windows host's own write where the row names the daemon", async () => {
+  // CAN-9905: Windows routes daemon-served annotations through core-daemon
+  // alongside macOS and Linux, so main refuses its own in-process write once
+  // the row names the daemon.
+  it("refuses a Windows host's own in-process write for a daemon-served scope where the row names the daemon", async () => {
     const scope = { projectId: 'project-windows', worktreeId: 'windows' };
+    registerWorkspaceTypes(new Map([[scope.projectId, 'single-repo']]));
     setDaemonOwned('file_annotations');
     mockPlatform = 'win32';
     await expect(
@@ -1278,7 +1324,12 @@ describe('file annotation write admission (CAN-4735)', () => {
         annotations: [annotation],
         commentThreads: [],
       }),
-    ).resolves.toMatchObject({ document: { revision: 1 } });
+    ).rejects.toMatchObject({
+      name: 'StorageWriteRefusedError',
+      namespaceId: 'file_annotations',
+      writer: 'electron_main',
+      reason: 'daemon_owned',
+    });
   });
 
   // Windows skips the check only for the daemon_owned refusal.
@@ -3071,21 +3122,361 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     expect(inProcess).not.toHaveBeenCalled();
   });
 
-  // Gate item 3: on Windows the window's write stays in process.
-  it('writes in process on Windows, never opening a daemon session, even where the row names the daemon', async () => {
+  // CAN-9905: Windows routes all seven annotation operations (reads and
+  // writes) to core-daemon for a saved project's scope, returning each
+  // operation's own daemon answer without running in process.
+  it('routes all seven annotation operations to the daemon on Windows, running nothing in process', async () => {
     setDaemonOwned('file_annotations');
     mockPlatform = 'win32';
-    const instruction = daemonSession();
-    const inProcess = jest.fn(() => Promise.resolve(SAVED));
-    await expect(
-      withSave(inProcess).instructions['core.annotation.document.save'](
-        SAVE,
-        context(WINDOW_CALLER),
+    jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false);
+    const threadEntry = {
+      file: FILE,
+      revision: 3,
+      thread: threadAt(FILE),
+    };
+    const responses: Record<string, unknown> = {
+      'core.annotation.document.get': {
+        document: { ...SAVED.document, revision: 2 },
+      },
+      'core.annotation.thread.get': threadEntry,
+      'core.annotation.thread.list': { threads: [threadEntry] },
+      'core.annotation.document.save': {
+        document: { ...SAVED.document, revision: 4 },
+      },
+      'core.annotation.document.append': {
+        document: { ...SAVED.document, revision: 5 },
+      },
+      'core.annotation.document.dismiss': {
+        document: { ...SAVED.document, revision: 6 },
+      },
+      'core.annotation.thread.reply': {
+        resolved: true,
+        document: { ...SAVED.document, revision: 7 },
+      },
+    };
+    const query = jest.fn((name: string) => Promise.resolve(responses[name]));
+    const instruction = jest.fn((name: string) =>
+      Promise.resolve(responses[name]),
+    );
+    const local = jest.fn(() => Promise.resolve(SAVED));
+    mockDaemon = {
+      get: jest.fn(() =>
+        Promise.resolve({
+          client: {
+            query,
+            instruction,
+            signal: new AbortController().signal,
+          },
+        }),
       ),
-    ).resolves.toEqual(SAVED);
-    expect(inProcess).toHaveBeenCalledWith(SAVE, context(WINDOW_CALLER));
-    expect(mockDaemon?.get).not.toHaveBeenCalled();
-    expect(instruction).not.toHaveBeenCalled();
+      filesContext: (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
+        Promise.resolve({
+          authorityId: 'local',
+          canonicalDataRoot: getDataDir(),
+        }),
+    };
+    const { queries, instructions } = withDaemonAnnotationReads(
+      {
+        queries: {
+          'core.annotation.document.get': local,
+          'core.annotation.thread.get': local,
+          'core.annotation.thread.list': local,
+        },
+        instructions: {
+          'core.annotation.document.save': local,
+          'core.annotation.document.append': local,
+          'core.annotation.document.dismiss': local,
+          'core.annotation.thread.reply': local,
+        },
+      } as unknown as CoreAnnotationAdapter,
+      roots,
+    );
+    const ctx = context(WINDOW_CALLER);
+    const fileParams = { scope: SCOPE, file: FILE };
+    const threadParams = { scope: SCOPE, threadId: 'thread-1' };
+    await expect(
+      queries['core.annotation.document.get'](fileParams, ctx),
+    ).resolves.toEqual(responses['core.annotation.document.get']);
+    await expect(
+      queries['core.annotation.thread.get'](threadParams, ctx),
+    ).resolves.toEqual(responses['core.annotation.thread.get']);
+    await expect(
+      queries['core.annotation.thread.list']({ scope: SCOPE }, ctx),
+    ).resolves.toEqual(responses['core.annotation.thread.list']);
+    await expect(
+      instructions['core.annotation.document.save'](SAVE, ctx),
+    ).resolves.toEqual(responses['core.annotation.document.save']);
+    await expect(
+      instructions['core.annotation.document.append'](
+        { ...fileParams, annotations: [], commentThreads: [] },
+        ctx,
+      ),
+    ).resolves.toEqual(responses['core.annotation.document.append']);
+    await expect(
+      instructions['core.annotation.document.dismiss'](
+        { ...fileParams, annotationId: 'note-1' },
+        ctx,
+      ),
+    ).resolves.toEqual(responses['core.annotation.document.dismiss']);
+    await expect(
+      instructions['core.annotation.thread.reply'](
+        { ...threadParams, body: 'Done', resolve: true },
+        ctx,
+      ),
+    ).resolves.toEqual(responses['core.annotation.thread.reply']);
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(instruction).toHaveBeenCalledTimes(4);
+    expect(local).not.toHaveBeenCalled();
+  });
+
+  it('projects Windows drive paths including turn-diff mixed separators with path.win32 and rejects backslash wire paths', () => {
+    const winRoot = 'C:\\Users\\dev\\repo';
+    const projection = createAnnotationPathProjection(
+      SCOPE,
+      [{ id: 'repo-win', absolutePath: winRoot }],
+      win32Path,
+    );
+    const inside = 'C:\\Users\\dev\\repo\\src\\feature\\panel.ts';
+    const projected = projection.fileRef(inside);
+    expect(projected).toEqual({
+      kind: 'root',
+      rootId: 'repo-win',
+      path: 'src/feature/panel.ts',
+    });
+    expect(projection.resolveFile(projected)).toBe(inside);
+
+    // TurnDiffSummary builds mixed-separator Windows paths (`<worktree>/<rel>`).
+    const mixed = 'C:\\Users\\dev\\repo/src/feature/panel.ts';
+    expect(projection.fileRef(mixed)).toEqual(projected);
+    expect(projection.entityPath(mixed)).toEqual(projected);
+    expect(
+      projection.fileRef('c:\\Users\\dev\\repo/src/feature/panel.ts'),
+    ).toEqual(projected);
+
+    // Parent traversals never collapse into a root ref.
+    const traversal = 'C:\\Users\\dev\\repo\\..\\other\\secret.ts';
+    expect(projection.fileRef(traversal)).toMatchObject({ kind: 'host' });
+
+    const outside = 'D:\\outside\\notes.md';
+    const hostRef = projection.fileRef(outside);
+    expect(hostRef).toMatchObject({ kind: 'host' });
+    expect(projection.resolveFile(hostRef)).toBe(outside);
+
+    expect(() =>
+      projection.resolveFile({
+        kind: 'root',
+        rootId: 'repo-win',
+        path: 'src\\..\\secret.ts',
+      }),
+    ).toThrow(CanopyOperationError);
+    expect(() =>
+      projection.resolveFile({
+        kind: 'root',
+        rootId: 'repo-win',
+        path: 'src\\panel.ts',
+      }),
+    ).toThrow(CanopyOperationError);
+  });
+
+  it('preserves one revision chain on win32 across a data root alias and refuses collisions', async () => {
+    const { canonical, alias } = linkedDataRoot();
+    const statePath = join(canonical, 'file-annotations.json');
+    const aliasedFile = join(alias, 'repo', 'a.ts');
+    const canonicalFile = join(canonical, 'repo', 'a.ts');
+    json(statePath, {
+      version: 1,
+      files: [
+        {
+          filePath: aliasedFile,
+          revision: 4,
+          annotations: [noteAt(aliasedFile)],
+          commentThreads: [threadAt(aliasedFile)],
+        },
+      ],
+    });
+    const engine = createFileAnnotationEngine({
+      dataRoot: () => canonical,
+      platform: 'win32',
+      statePath: () => statePath,
+      stateVersion: 2,
+      flushDirectory: () => Promise.resolve(),
+    });
+    const read = await engine.readDocument(SCOPE, canonicalFile);
+    expect(read).toMatchObject({
+      filePath: canonicalFile,
+      revision: 4,
+      annotations: [{ filePath: canonicalFile }],
+      commentThreads: [{ anchor: { filePath: canonicalFile } }],
+    });
+    const saved = await engine.saveDocument({
+      scope: SCOPE,
+      document: {
+        filePath: canonicalFile,
+        annotations: [],
+        commentThreads: [],
+      },
+      baseCommentThreadIds: [],
+      expectedRevision: 4,
+    });
+    expect(saved.revision).toBe(5);
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toMatchObject({
+      version: 2,
+      files: [{ filePath: canonicalFile, revision: 5 }],
+    });
+
+    // Colliding canonical + aliased documents are refused without modifying disk.
+    json(statePath, {
+      version: 2,
+      files: [
+        {
+          filePath: aliasedFile,
+          revision: 5,
+          annotations: [],
+          commentThreads: [],
+        },
+        {
+          filePath: canonicalFile,
+          revision: 2,
+          annotations: [],
+          commentThreads: [],
+        },
+      ],
+    });
+    const beforeCollision = readFileSync(statePath, 'utf8');
+    await expect(
+      engine.readDocument(SCOPE, canonicalFile),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.annotation.damagedState' },
+    });
+    expect(readFileSync(statePath, 'utf8')).toBe(beforeCollision);
+  });
+
+  it('completes the file_annotations owner flip on win32 even if restore-test scratch cleanup hits EBUSY', async () => {
+    const dataRoot = getDataDir();
+    indexOnDisk([SCOPE.projectId]);
+    const statePath = getFileAnnotationsStateFilePath(
+      SCOPE.projectId,
+      SCOPE.worktreeId,
+    );
+    json(statePath, {
+      version: 1,
+      files: [
+        {
+          filePath: join(root, 'checkout', 'src', 'a.ts'),
+          revision: 2,
+          annotations: [],
+          commentThreads: [],
+        },
+      ],
+    });
+    mockFs.failRmMatching = {
+      pattern: /\.restore-test$/,
+      codes: ['EBUSY', 'EPERM', 'EACCES', 'EBUSY', 'EBUSY', 'EBUSY'],
+    };
+    const logged: unknown[] = [];
+    const daemonRows = jest
+      .requireActual<typeof CoreStorage>('@canopy/core-runtime/storage')
+      .STORAGE_OWNERSHIP.map(
+        (row): CoreStorage.StorageOwnershipRow =>
+          row.id === 'file_annotations'
+            ? { ...row, transitionOwner: 'daemon' }
+            : row,
+      );
+    const outcome = await activateFileAnnotationsOwnerFlip({
+      dataRoot,
+      ownership: daemonRows,
+      preFlipWriters: () => Promise.resolve([]),
+      syncDirectory: () => Promise.resolve('flushed'),
+      flushRequiresWriteHandle: true,
+      log: {
+        error: (message, error): void => {
+          logged.push([message, error]);
+        },
+      },
+    });
+    expect(outcome.kind).toBe('activated');
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toMatchObject({
+      version: 2,
+    });
+    expect(logged.length).toBeGreaterThan(0);
+  });
+
+  it('opens directories with r+, retries transient Windows rename sharing violations, and fails bounded when blocked on win32', async () => {
+    const dataRoot = getDataDir();
+    const statePath = join(
+      dataRoot,
+      'workspaces',
+      SCOPE.projectId,
+      'worktree-data',
+      SCOPE.worktreeId,
+      'file-annotations.json',
+    );
+    mockFs.allowDirWriteOpen = true;
+    mockFs.failRenamesTo = {
+      path: statePath,
+      codes: ['EPERM', 'EBUSY', 'EACCES'],
+    };
+    const engine = createFileAnnotationEngine({
+      statePath: () => statePath,
+      dataRoot: () => dataRoot,
+      platform: 'win32',
+      stateVersion: 2,
+    });
+    const saved = await engine.saveDocument({
+      scope: SCOPE,
+      document: {
+        filePath: join(root, 'checkout', 'src', 'win.ts'),
+        annotations: [],
+        commentThreads: [],
+      },
+      baseCommentThreadIds: [],
+    });
+    expect(saved.revision).toBe(1);
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toMatchObject({
+      version: 2,
+    });
+    expect(mockFs.failRenamesTo.codes).toEqual([]);
+    expect(
+      mockFs.opens.some(
+        (entry) => entry.path === dirname(statePath) && entry.flags === 'r+',
+      ),
+    ).toBe(true);
+
+    // Exhausted retries fail with the underlying error, leaving the state file
+    // intact and cleaning up the staged temp file.
+    const before = readFileSync(statePath, 'utf8');
+    mockFs.failRenamesTo = {
+      path: statePath,
+      codes: Array<string>(10).fill('EBUSY'),
+    };
+    await expect(
+      engine.saveDocument({
+        scope: SCOPE,
+        document: {
+          filePath: join(root, 'checkout', 'src', 'win.ts'),
+          annotations: [],
+          commentThreads: [],
+        },
+        baseCommentThreadIds: [],
+        expectedRevision: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'EBUSY' });
+    expect(readFileSync(statePath, 'utf8')).toBe(before);
+    expect(
+      readdirSync(dirname(statePath)).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([]);
+  });
+
+  it('refuses a linked workspaces folder in readIndexedProjects without relying on O_NOFOLLOW', async () => {
+    const outsideWorkspaces = join(root, 'outside-workspaces');
+    const linkedRoot = join(root, 'linked-index-data');
+    indexOnDisk(['project-linked'], join(outsideWorkspaces, 'index.json'));
+    mkdirSync(linkedRoot, { recursive: true });
+    symlinkSync(outsideWorkspaces, join(linkedRoot, 'workspaces'), 'junction');
+    expect(await readIndexedProjects(linkedRoot)).toBeUndefined();
   });
 
   it.each([

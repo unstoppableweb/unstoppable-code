@@ -12,7 +12,9 @@ import {
   type AutomationRunSettled,
   type AutomationStateCommit,
   type AutomationStateResult,
+  type CanopyJsonValue,
   type CoreAutomationRunRecord,
+  type WorkerPipelineHostRequest,
 } from '@canopy/protocol/canopy-core';
 import {
   getElectronDaemonConnections,
@@ -216,34 +218,82 @@ export type AutomationDuePass = (request: {
   revision: string | null;
 }) => Promise<AutomationDuePassResult>;
 
+/** One Automations page request core-daemon admitted (CAN-9910 W611). */
+export type AutomationManageOwnerRequest = Extract<
+  WorkerPipelineHostRequest['request'],
+  { action: 'owner.automation.manage' }
+>;
+/** Main's answer to one, as JSON the daemon checks and returns. */
+export type AutomationManageOwner = (
+  request: AutomationManageOwnerRequest,
+) => Promise<Record<string, CanopyJsonValue>>;
+
+let duePass: AutomationDuePass | null = null;
+let manageOwner: AutomationManageOwner | null = null;
+
+function ownerFailure(message: string): DaemonPipelineOwnerAnswer {
+  return {
+    result: {
+      status: 'failure',
+      failureReason: null,
+      message,
+      outputs: {},
+    },
+  };
+}
+
+/**
+ * The one `core:automation` scope handler: the due passes the daemon's clock
+ * asks for, and the Automations page requests it admitted. A kind main has
+ * no server for now fails, as an unserved scope does.
+ */
+function serveAutomationOwnerScope(): void {
+  setDaemonPipelineOwnerScopeHandler('core:automation', null);
+  if (!duePass && !manageOwner) return;
+  setDaemonPipelineOwnerScopeHandler(
+    'core:automation',
+    async ({ request }): Promise<DaemonPipelineOwnerAnswer> => {
+      if (request.action === 'owner.automation.run.execute' && duePass) {
+        const answer = await duePass(request);
+        return {
+          result: {
+            status: 'owner',
+            value: { kind: 'automation.run.execute', ...answer },
+          },
+        };
+      }
+      if (request.action === 'owner.automation.manage' && manageOwner) {
+        const response = await manageOwner(request);
+        return {
+          result: {
+            status: 'owner',
+            value: { kind: 'automation.manage', response },
+          },
+        };
+      }
+      return ownerFailure(`Unsupported automation request ${request.action}.`);
+    },
+  );
+  void ensureDaemonPipelineOwnerSettlement().catch(() => undefined);
+}
+
 /**
  * Serves `owner.automation.run.execute` (scope `core:automation`): the
  * daemon's clock names what is due and main runs it. No daemon, no runs:
  * main keeps no timer of its own.
  */
 export function serveAutomationDuePasses(pass: AutomationDuePass | null): void {
-  setDaemonPipelineOwnerScopeHandler('core:automation', null);
-  if (!pass) return;
-  setDaemonPipelineOwnerScopeHandler(
-    'core:automation',
-    async ({ request }): Promise<DaemonPipelineOwnerAnswer> => {
-      if (request.action !== 'owner.automation.run.execute')
-        return {
-          result: {
-            status: 'failure',
-            failureReason: null,
-            message: `Unsupported automation request ${request.action}.`,
-            outputs: {},
-          },
-        };
-      const answer = await pass(request);
-      return {
-        result: {
-          status: 'owner',
-          value: { kind: 'automation.run.execute', ...answer },
-        },
-      };
-    },
-  );
-  void ensureDaemonPipelineOwnerSettlement().catch(() => undefined);
+  duePass = pass;
+  serveAutomationOwnerScope();
+}
+
+/**
+ * Serves `owner.automation.manage` (scope `core:automation`, CAN-9910 W611):
+ * the Automations page requests core-daemon admitted against its store.
+ */
+export function serveAutomationManage(
+  owner: AutomationManageOwner | null,
+): void {
+  manageOwner = owner;
+  serveAutomationOwnerScope();
 }

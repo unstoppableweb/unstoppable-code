@@ -4,7 +4,10 @@ import type {
   PlatformOperatingSystem,
   RuntimeModule,
 } from '@canopy/core-runtime';
-import { createCoreBotsMonitorsProposalsModule } from '@canopy/core-runtime/node/bots/monitors-proposals-module';
+import {
+  createCoreBotsMonitorsProposalsModule,
+  type CoreBotsRoutineUndoHost,
+} from '@canopy/core-runtime/node/bots/monitors-proposals-module';
 import { BotInstructionsConflictError } from '@canopy/core-runtime/node/bots/bot-home';
 import type { BotInstructionsIo } from '@canopy/core-runtime/node/bots/instructions-change';
 import {
@@ -40,9 +43,12 @@ import {
   type PipelineOwnerChannel,
 } from '@canopy/core-runtime/node/pipeline';
 import { UnsupportedInstructionLayoutError } from '@canopy/core-runtime/node/workspace/instruction-files';
-import type {
-  WorkerPipelineOwnerRequest,
-  WorkerPipelineOwnerResult,
+import {
+  canopyJsonObjectSchemaWithin,
+  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  type BotHeldTasksListResult,
+  type WorkerPipelineOwnerRequest,
+  type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 import { isBotId, type BotId } from '@canopy/protocol/chat-targets';
 import type { DaemonBotsCoreBundle } from './bots';
@@ -678,6 +684,146 @@ export function createDaemonBotsMonitorsProposalsModule(
       }
     : undefined;
 
+  const readHeldTasks:
+    | (() => Promise<BotHeldTasksListResult['tasks']>)
+    | undefined = owner
+    ? async () => {
+        if (
+          !owner.ownerSubscribed() ||
+          !owner.broker.servesOwner(
+            'owner.bots.heldTasks.list',
+            WORKER_PIPELINE_OWNER_SERVED_REVISIONS['owner.bots.heldTasks.list'],
+          )
+        ) {
+          throw new BotRegistryError('storage_failed');
+        }
+        try {
+          const answer = await raiseOwner(
+            owner,
+            { action: 'owner.bots.heldTasks.list' },
+            deadlineMs,
+          );
+          if (answer.kind !== 'bots.heldTasks.list') {
+            throw new Error(
+              'Unexpected owner response for owner.bots.heldTasks.list.',
+            );
+          }
+          return answer.tasks;
+        } catch (error) {
+          if (error instanceof PipelineHostUnavailableError) {
+            throw new BotRegistryError('storage_failed');
+          }
+          throw error;
+        }
+      }
+    : undefined;
+
+  const routineUndo: CoreBotsRoutineUndoHost | undefined = owner
+    ? {
+        canResume: async (botId, routineId) => {
+          if (
+            !owner.ownerSubscribed() ||
+            !owner.broker.servesOwner(
+              'owner.bots.routineUndo.canResume',
+              WORKER_PIPELINE_OWNER_SERVED_REVISIONS[
+                'owner.bots.routineUndo.canResume'
+              ],
+            )
+          ) {
+            return null;
+          }
+          try {
+            const answer = await raiseOwner(
+              owner,
+              { action: 'owner.bots.routineUndo.canResume', botId, routineId },
+              deadlineMs,
+            );
+            if (answer.kind !== 'bots.routineUndo.canResume') {
+              throw new Error(
+                'Unexpected owner response for owner.bots.routineUndo.canResume.',
+              );
+            }
+            return answer.state;
+          } catch (error) {
+            if (error instanceof PipelineHostUnavailableError) return null;
+            throw error;
+          }
+        },
+        restore: async (entry) => {
+          if (
+            !owner.ownerSubscribed() ||
+            !owner.broker.servesOwner(
+              'owner.bots.routineUndo.restore',
+              WORKER_PIPELINE_OWNER_SERVED_REVISIONS[
+                'owner.bots.routineUndo.restore'
+              ],
+            )
+          ) {
+            return 'try_again';
+          }
+          try {
+            const scheduleSchema = canopyJsonObjectSchemaWithin(64 * 1024);
+            const actionSchema = canopyJsonObjectSchemaWithin(256 * 1024);
+            const wireUndo =
+              entry.undo.kind === 'update'
+                ? {
+                    kind: 'update' as const,
+                    definitionSha256: entry.undo.definitionSha256,
+                    before: {
+                      ...(entry.undo.before.name !== undefined
+                        ? { name: entry.undo.before.name }
+                        : {}),
+                      ...(entry.undo.before.enabled !== undefined
+                        ? { enabled: entry.undo.before.enabled }
+                        : {}),
+                      ...(entry.undo.before.schedule !== undefined
+                        ? {
+                            schedule: scheduleSchema.parse(
+                              entry.undo.before.schedule,
+                            ),
+                          }
+                        : {}),
+                      ...(entry.undo.before.action !== undefined
+                        ? {
+                            action: actionSchema.parse(
+                              entry.undo.before.action,
+                            ),
+                          }
+                        : {}),
+                    },
+                  }
+                : entry.undo;
+            const answer = await raiseOwner(
+              owner,
+              {
+                action: 'owner.bots.routineUndo.restore',
+                entry: {
+                  undoId: entry.undoId,
+                  chatId: entry.chatId,
+                  botId: entry.botId,
+                  routineId: entry.routineId,
+                  appliedAt: entry.appliedAt,
+                  undo: wireUndo,
+                },
+              },
+              deadlineMs,
+            );
+            if (answer.kind !== 'bots.routineUndo.restore') {
+              throw new Error(
+                'Unexpected owner response for owner.bots.routineUndo.restore.',
+              );
+            }
+            return answer.outcome;
+          } catch (error) {
+            if (error instanceof PipelineHostUnavailableError) {
+              return 'try_again';
+            }
+            throw error;
+          }
+        },
+      }
+    : undefined;
+
   const composed = createCoreBotsMonitorsProposalsModule({
     dataRoot: options.dataRoot,
     isEnabled: options.botsBundle.gate.isEnabled,
@@ -700,6 +846,8 @@ export function createDaemonBotsMonitorsProposalsModule(
     ...(onInstructionsChanged ? { onInstructionsChanged } : {}),
     ...(wakeChecks ? { wakeChecks } : {}),
     ...(taskResultHost ? { taskResultHost } : {}),
+    ...(readHeldTasks ? { readHeldTasks } : {}),
+    ...(routineUndo ? { routineUndo } : {}),
     syncDirectory: async (directoryPath) => {
       await flushDirectory(directoryPath, { os: options.os });
     },

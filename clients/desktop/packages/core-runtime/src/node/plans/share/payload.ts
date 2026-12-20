@@ -192,11 +192,14 @@ export function shareFromRemote(
   };
 }
 
-// Main stops on these configuration refusals without an HTTP status
-// (cloud-not-configured, missing-api-key, unsupported-capability).
+// Main stops on these account/configuration/auth refusals without an HTTP status
+// (cloud-not-configured, missing-api-key, unsupported-capability, unauthenticated).
 const STOP_KINDS: ReadonlySet<CanopyErrorKind> = new Set<CanopyErrorKind>([
   'failed_precondition',
   'capability_unavailable',
+  'unauthenticated',
+  'permission_denied',
+  'conflict',
 ]);
 
 /**
@@ -211,6 +214,14 @@ export function shouldStopRetryingShareError(
 ): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const { kind, details } = error.payload;
+  const cloudCode = isRecord(details) ? details['cloudCode'] : undefined;
+  if (
+    cloudCode === 'missing-api-key' ||
+    cloudCode === 'cloud-not-configured' ||
+    cloudCode === 'unsupported-capability'
+  ) {
+    return true;
+  }
   const raw = isRecord(details) ? details['httpStatus'] : undefined;
   const status = typeof raw === 'number' ? raw : undefined;
   if (status === 404 || (status === undefined && kind === 'not_found'))

@@ -15,8 +15,10 @@ import {
 import {
   AgentHostRequestBroker,
   createAgentHostOwnerPorts,
+  createClaudeWorkerToolApprovalPort,
   createOwnerHelperPorts,
   type AgentHostOwnerPorts,
+  type ClaudeWorkerToolApprovalPort,
   type OwnerHelperPorts,
 } from '@canopy/core-runtime/node/agent/host-requests';
 import type { DaemonAgentHelperUsage } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
@@ -196,6 +198,8 @@ export interface DaemonHelperHost {
   readonly owner: AgentHostOwnerPorts;
   /** Owner-backed stored model-policy port (`helper.policy.check`, CAN-9909 S4-MP). */
   readonly ownerPorts: Pick<OwnerHelperPorts, 'policy'>;
+  /** Owner-backed Claude worker tool approval port (`claudeWorker.approval.*`, CAN-9909 B2). */
+  readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
   /**
    * Gates and raises an agent-host model routing/invocation request over the
    * owner channel, settling to route flags only (CAN-9909 PR 7a).
@@ -228,6 +232,7 @@ export function createDaemonHelperHost(options: {
   const broker = new AgentHostRequestBroker();
   const ownerPorts = createOwnerHelperPorts(broker);
   const hostOwnerPorts = createAgentHostOwnerPorts(broker);
+  const claudeWorkerApprovals = createClaudeWorkerToolApprovalPort(broker);
   const modelOwnerDeps = createAgentOwnerModelRoutingDeps(
     hostOwnerPorts.modelRouting,
   );
@@ -304,10 +309,12 @@ export function createDaemonHelperHost(options: {
     module,
     owner: hostOwnerPorts,
     ownerPorts: { policy: ownerPorts.policy },
+    claudeWorkerApprovals,
     raiseModelOwnerRequest: (post, signal) =>
       raiseAgentOwnerRequest(modelOwnerDeps, post, signal),
     ownerSubscribed: () => broker.ownerSubscribed(),
     close: async () => {
+      claudeWorkerApprovals.close();
       hostOwnerPorts.close();
       broker.close();
       queue.shutdown();

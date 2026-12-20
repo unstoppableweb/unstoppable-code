@@ -3,6 +3,7 @@ import { BotModeHeaderButton, BotModeDialog } from '@canopy/ui-app/bots';
 import {
   useDesktopBotMode,
   useDesktopBotModesEnabled,
+  type DesktopBotModeState,
 } from '@/lib/bots/desktop-bot-mode';
 import { openBotModeImpactSchedule } from '@/lib/bots/bot-mode-schedule-impact';
 import { DesktopBotModeImpact } from './DesktopBotModeReviewHost';
@@ -46,28 +47,53 @@ function DesktopBotModeControlBody({
         />
       )}
       {open ? (
-        <BotModeDialog
+        <DesktopBotModeDialog
+          botId={botId}
           botName={botName}
-          view={state.view}
-          loadFailed={state.loadFailed}
-          saving={state.saving}
-          saveFailed={state.saveFailed}
-          onRetry={state.retry}
-          onChange={state.save}
+          state={state}
           onClose={(): void => setOpen(false)}
-          context={
-            // CAN-10162 R5: what the chosen mode keeps from running alone.
-            <DesktopBotModeImpact
-              botId={botId}
-              mode={state.view?.effective.mode ?? null}
-              onOpenSchedule={(id): void => {
-                setOpen(false);
-                openBotModeImpactSchedule(id);
-              }}
-            />
-          }
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * The Bot mode dialog the chat header's badge opens, also opened by the
+ * Mode tile of a Bot's empty chat (CAN-10615).
+ */
+export function DesktopBotModeDialog({
+  botId,
+  botName,
+  state,
+  onClose,
+}: {
+  readonly botId: string;
+  readonly botName: string;
+  readonly state: DesktopBotModeState;
+  readonly onClose: () => void;
+}): JSX.Element {
+  return (
+    <BotModeDialog
+      botName={botName}
+      view={state.view}
+      loadFailed={state.loadFailed}
+      saving={state.saving}
+      saveFailed={state.saveFailed}
+      onRetry={state.retry}
+      onChange={state.save}
+      onClose={onClose}
+      context={
+        // CAN-10162 R5: what the chosen mode keeps from running alone.
+        <DesktopBotModeImpact
+          botId={botId}
+          mode={state.view?.effective.mode ?? null}
+          onOpenSchedule={(id): void => {
+            onClose();
+            openBotModeImpactSchedule(id);
+          }}
+        />
+      }
+    />
   );
 }

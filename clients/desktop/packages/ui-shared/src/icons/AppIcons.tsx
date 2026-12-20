@@ -292,6 +292,13 @@ import { OllamaLogo } from './OllamaLogo';
 
 // The shared SVG root for app-local glyphs (Canopy-authored and banner art).
 export { AppIconBase, type AppIconBaseProps } from './AppIconBase';
+export { FolderDropIllustration } from './FolderDropIllustration';
+export {
+  ProjectMarkIcon,
+  projectMarks,
+  isProjectMark,
+  type ProjectMark,
+} from './ProjectGlyphs';
 
 export { DEFAULT_ICON_SIZE, ICON_SIZE_PX, type IconSize } from './icon-size';
 

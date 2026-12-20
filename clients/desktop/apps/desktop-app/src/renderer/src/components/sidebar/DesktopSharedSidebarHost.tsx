@@ -253,6 +253,7 @@ import {
 } from './SidebarSortMenuItems';
 import { canDragSidebarRow } from '@/lib/sidebar-ordering';
 import { resolveTrackedBaseBranchFallback } from '@canopy/desktop-shared/lib/worktree-grouping';
+import { SidebarProjectCreationMenuItems } from './SidebarProjectCreationMenuItems';
 import {
   OrgProjectPlaceholderRow,
   OrgProjectPlaceholderSection,
@@ -2390,8 +2391,10 @@ export function DesktopSharedSidebarHost({
           else endChatIntent(target);
         }}
         {...spaceNotificationProps}
-        onOpenCreateWorkspaceOverride={() => {
-          useNavigationStore.getState().openAddWorkspaceModal();
+        onOpenCreateWorkspaceOverride={(sidebarAnchor) => {
+          useNavigationStore
+            .getState()
+            .openAddWorkspaceModal({ sidebarAnchor });
           return true;
         }}
         onOpenWorkspaceSettingsOverride={(workspaceId, initialTab) => {
@@ -3128,6 +3131,17 @@ export function DesktopSharedSidebarHost({
         addWorkspaceButtonDataAttrs={{
           'data-onboarding-anchor': 'workspace-add',
         }}
+        renderProjectCreationMenuItems={(closeMenu) => (
+          <SidebarProjectCreationMenuItems
+            organizationId={
+              scopingContext?.kind === 'organization'
+                ? scopingContext.organizationId
+                : null
+            }
+            projects={model.sortedProjects}
+            closeMenu={closeMenu}
+          />
+        )}
         chatsSectionPending={chatsWorkspaceState.pending}
         renderChatsSectionRows={({
           collapsed,

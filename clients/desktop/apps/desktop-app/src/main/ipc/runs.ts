@@ -25,11 +25,10 @@ import {
   type UnshareRunRequest,
   type UnshareRunResponse,
 } from '@canopy/desktop-shared/types';
-import {
-  getShareRunEligibility,
-  shareRun,
-  unshareRun,
-} from '../lib/shared-run-sync';
+import { shareRun } from '../lib/shared-run-sync';
+import { getShareRunEligibilityInDaemon } from '../lib/daemon-telemetry-sync-route';
+import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import { getObservabilityService } from '../observability';
 import { getSharedRunAutoUpdater } from '../services/shared-run-auto-updater';
 import {
   normalizeCount,
@@ -43,6 +42,7 @@ import {
   isNotWatchedMark,
   requestPublicationCommentPoll,
   sendPublicationCommentWrite,
+  unsharePublicationRun,
 } from '../lib/daemon-publication-comment-route';
 import { registerIpcHandler } from './register';
 
@@ -77,6 +77,46 @@ function validateCommentThreadId(threadId: string): void {
   }
 }
 
+/**
+ * Whether a chat's run can be shared (CAN-9910), asked of core-daemon, which
+ * judges the owner org's policy and the chat's audit history the share itself
+ * is built from. Finished turns main still buffers are flushed to the audit
+ * day files first (best effort: a failed flush still asks), so a just-finished
+ * chat is not reported as having no activity. The selected workspace context
+ * is sent with the probe, as it is with the share.
+ */
+export async function shareRunEligibilityForWindow(
+  request: ShareRunEligibilityRequest,
+): Promise<ShareRunEligibilityResponse> {
+  validateSessionRef(request);
+  await getObservabilityService()
+    .flush()
+    .catch(() => undefined);
+  const { context } = getWorkspaceContextService().getState();
+  const result = await getShareRunEligibilityInDaemon({
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+    chatId: request.chatId,
+    selectedOrganizationId:
+      context.kind === 'organization' ? context.organizationId : null,
+  });
+  if (result.shareable) {
+    return { shareable: true, auditRetentionDays: result.auditRetentionDays };
+  }
+  return result.reason === 'blocked-by-org-policy'
+    ? {
+        shareable: false,
+        reason: result.reason,
+        auditRetentionDays: result.auditRetentionDays,
+        blockedByOrganizationNames: result.blockedByOrganizationNames,
+      }
+    : {
+        shareable: false,
+        reason: result.reason,
+        auditRetentionDays: result.auditRetentionDays,
+      };
+}
+
 /** The window's run share, which App Advisor's runs.share shares (CAN-6003). */
 export async function shareRunForWindow(
   request: ShareRunRequest,
@@ -103,7 +143,13 @@ export async function unshareRunForWindow(
     request.worktreeId,
     request.chatId,
   );
-  return unshareRun(request);
+  // core-daemon deletes the hosted run and ends its comment watch (CAN-9910).
+  const { unshared } = await unsharePublicationRun({
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+    chatId: request.chatId,
+  });
+  return { unshared };
 }
 
 /**
@@ -221,10 +267,7 @@ export function registerRunsHandlers(
 
   registerIpcHandler<[ShareRunEligibilityRequest], ShareRunEligibilityResponse>(
     IPC_CHANNELS.runsShareEligibility,
-    async (_event, request) => {
-      validateSessionRef(request);
-      return getShareRunEligibility(request);
-    },
+    (_event, request) => shareRunEligibilityForWindow(request),
   );
 
   registerIpcHandler<[UnshareRunRequest], UnshareRunResponse>(

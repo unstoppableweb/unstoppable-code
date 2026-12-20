@@ -35,7 +35,6 @@ import {
   DEFAULT_CRON_GENERATION_MODEL,
   DEFAULT_IF_COMMAND_GENERATION_MODEL,
   getExecutionHarnessForModel,
-  resolveProviderModelConfig,
   type AutomationCronGenerateRequest,
   type AutomationCronGenerateResponse,
   type AutomationIfCommandGenerateRequest,
@@ -138,6 +137,17 @@ const MoveModelsSchema = z.strictObject({
 });
 import { desktopWebCoreBindingOptions, signedInAccountId } from './cloud-chats';
 import { getAutomationsService } from '../automations/service';
+import { automationManageDaemon } from '../automations/daemon-automation-manage-route';
+import {
+  automationManageOwnerFailure,
+  takeAutomationManageCaller,
+  toAutomationManageAnswer,
+} from '../automations/automation-manage-route-core';
+import {
+  serveAutomationManage,
+  type AutomationManageOwner,
+  type AutomationManageOwnerRequest,
+} from '../lib/daemon-automation-store-route';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   createSharedAutomation,
@@ -626,6 +636,138 @@ function formSaveCaller(sender: { id: number }): SharedAutomationInstaller {
     : { provenance };
 }
 
+/** A ticket the owner can't take: the window's call already ended. */
+const AUTOMATION_MANAGE_EXPIRED = 'This request expired. Try again.';
+
+function isAutomationCreateRequest(
+  request: unknown,
+): request is AutomationCreateRequest {
+  return validateCreateRequest(request) === null;
+}
+
+/**
+ * CAN-9910 (W611): main's side of `core.automation.manage.*`. core-daemon
+ * admitted the request against its automation store at `revision`, and
+ * answered an unknown schedule itself; main reloads a cache read at another
+ * revision, then applies the person's policy exactly as the windows' IPC
+ * did. Failures answer the page as they always have, never by throwing.
+ */
+function automationManageOwner(
+  service: ReturnType<typeof getAutomationsService>,
+): AutomationManageOwner {
+  const answer = async (
+    request: AutomationManageOwnerRequest['request'],
+  ): Promise<unknown> => {
+    switch (request.op) {
+      case 'list':
+        // CAN-7409: only the windows' list names who added each schedule.
+        return service.withAddedBy(
+          await listAutomationsForCaller({
+            ...(request.scope && { scope: request.scope }),
+            ...(request.includeWorkflowTargets !== undefined && {
+              includeWorkflowTargets: request.includeWorkflowTargets,
+            }),
+          }),
+        );
+      case 'create': {
+        const caller = takeAutomationManageCaller(
+          'create',
+          request.callerTicket,
+        );
+        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        const form = request.request;
+        if (!isAutomationCreateRequest(form))
+          return {
+            ok: false,
+            error:
+              validateCreateRequest(form) ??
+              'Automation request must be an object.',
+          };
+        try {
+          return await createAutomationFromForm(form, service, caller);
+        } catch (error) {
+          const coworkFolderMissing = readCoworkFolderMissing(error);
+          return {
+            ok: false,
+            error: errorMessage(error),
+            ...(coworkFolderMissing ? { coworkFolderMissing } : {}),
+          };
+        }
+      }
+      case 'delete': {
+        const caller = takeAutomationManageCaller(
+          'delete',
+          request.callerTicket,
+        );
+        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        try {
+          return await service.delete(
+            {
+              id: request.id,
+              ...(request.pendingUsageLimitResumeOnly !== undefined && {
+                pendingUsageLimitResumeOnly:
+                  request.pendingUsageLimitResumeOnly,
+              }),
+              ...(request.keepPipeline !== undefined && {
+                keepPipeline: request.keepPipeline,
+              }),
+              ...(request.workflow !== undefined && {
+                workflow: request.workflow,
+              }),
+            },
+            undefined,
+            undefined,
+            caller.provenance,
+          );
+        } catch (error) {
+          return { ok: false, error: errorMessage(error) };
+        }
+      }
+      case 'runNow':
+        try {
+          return await service.runNow({ id: request.id });
+        } catch (error) {
+          return { ok: false, error: errorMessage(error) };
+        }
+      case 'moveSchedule': {
+        const destination =
+          request.destination === undefined
+            ? undefined
+            : PipelineScheduleDestinationSchema.safeParse(request.destination);
+        if (destination !== undefined && !destination.success)
+          return { ok: false, error: 'Choose a cloud project or task.' };
+        const models =
+          request.models === undefined
+            ? undefined
+            : MoveModelsSchema.safeParse(request.models);
+        if (models !== undefined && !models.success)
+          return { ok: false, error: 'Choose a cloud model for each step.' };
+        try {
+          return await service.moveSchedule({
+            id: request.id,
+            to: request.to,
+            ...(destination === undefined
+              ? {}
+              : { destination: destination.data }),
+            ...(models === undefined ? {} : { models: models.data }),
+          });
+        } catch (error) {
+          return { ok: false, error: errorMessage(error) };
+        }
+      }
+    }
+  };
+  return async ({ revision, request }) => {
+    try {
+      await service.syncStoreRevision(revision);
+      return toAutomationManageAnswer(await answer(request));
+    } catch (error) {
+      // The list (and any step that throws) answers its own message.
+      return automationManageOwnerFailure(error);
+    }
+  };
+}
+
 export function registerAutomationsHandlers(
   accessors: AutomationsWindowAccessors,
 ): void {
@@ -693,12 +835,22 @@ export function registerAutomationsHandlers(
     },
   });
 
+  // CAN-9910 (W611): the page's list and writes below go to core-daemon,
+  // which reaches this service back as the automation store's owner host.
+  serveAutomationManage(automationManageOwner(service));
+
   registerIpcHandler<
     [AutomationsListRequest | undefined],
     AutomationsListResponse
   >(IPC_CHANNELS.automationsList, async (_event, request) =>
-    // CAN-7409: only the windows' list names who added each schedule.
-    service.withAddedBy(await listAutomationsForCaller(request)),
+    automationManageDaemon.list({
+      ...(isRecord(request) &&
+        request.scope === 'selected-context' && { scope: 'selected-context' }),
+      ...(isRecord(request) &&
+        request.includeWorkflowTargets === true && {
+          includeWorkflowTargets: true,
+        }),
+    }),
   );
 
   registerIpcHandler<[ArchiveScheduleTarget], ArchiveScheduleImpact[]>(
@@ -745,9 +897,9 @@ export function registerAutomationsHandlers(
         // CAN-8019 (A11): the person's own editor is the one caller that
         // manages `artifactRepublish`. A Remote Control controller's call,
         // replayed by the bridge renderer, is not that person's editor.
-        return await createAutomationFromForm(
+        // CAN-9910 (W611): through core-daemon; the caller stays in main.
+        return await automationManageDaemon.create(
           request,
-          service,
           formSaveCaller(event.sender),
         );
       } catch (error) {
@@ -804,11 +956,25 @@ export function registerAutomationsHandlers(
       try {
         const validationError = validateIdRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        return await service.delete(
+        if (
+          request.pendingUsageLimitResumeOnly !== undefined &&
+          typeof request.pendingUsageLimitResumeOnly !== 'boolean'
+        )
+          return {
+            ok: false,
+            error: 'Invalid pending resume delete condition.',
+          };
+        if (
+          (request.keepPipeline !== undefined &&
+            typeof request.keepPipeline !== 'boolean') ||
+          (request.workflow !== undefined &&
+            typeof request.workflow !== 'boolean')
+        )
+          return { ok: false, error: 'Invalid delete request.' };
+        // CAN-9910 (W611): through core-daemon; the author stays in main.
+        return await automationManageDaemon.delete(
           request,
-          undefined,
-          undefined,
-          automationIpcAuthor(event.sender),
+          formSaveCaller(event.sender),
         );
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
@@ -822,7 +988,7 @@ export function registerAutomationsHandlers(
       try {
         const validationError = validateIdRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        return await service.runNow(request);
+        return await automationManageDaemon.runNow({ id: request.id });
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
       }
@@ -852,7 +1018,7 @@ export function registerAutomationsHandlers(
           : MoveModelsSchema.safeParse(request.models);
       if (models !== undefined && !models.success)
         return { ok: false, error: 'Choose a cloud model for each step.' };
-      return await service.moveSchedule({
+      return await automationManageDaemon.moveSchedule({
         id: request.id,
         to: request.to,
         ...(destination === undefined ? {} : { destination: destination.data }),
@@ -889,23 +1055,17 @@ export function registerAutomationsHandlers(
       const model =
         preferences.cronGenerationModel ?? DEFAULT_CRON_GENERATION_MODEL;
       const thinkingLevel = preferences.cronGenerationThinkingLevel ?? 'medium';
-      const executionHarness = getExecutionHarnessForModel(model);
-      if (!executionHarness) {
+      if (!getExecutionHarnessForModel(model)) {
         return {
           ok: false,
           error: `No execution harness is available for model "${model}".`,
         };
       }
-      const modelConfig = resolveProviderModelConfig(
-        executionHarness,
-        { thinkingLevel },
-        preferences.providerModelConfigDefaults,
-      );
+      // CAN-9910: core-daemon runs the model call (cron-generator.ts).
       const result = await generateCronExpression({
         description: request.description,
         model,
         thinkingLevel,
-        modelConfig,
       });
       return { ok: true, expression: result.expression };
     } catch (error) {

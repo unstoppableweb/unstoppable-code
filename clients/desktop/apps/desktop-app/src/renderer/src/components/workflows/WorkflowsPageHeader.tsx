@@ -20,6 +20,8 @@ export interface WorkflowsPageHeaderProps {
   readonly actions?: ReactNode;
   /** Counts beside the tab labels, in the selected context. */
   readonly counts?: Readonly<Partial<Record<WorkflowsTabId, number>>>;
+  /** Tabs whose count is still settling; see `WorkflowsTabBar`. */
+  readonly countsLoading?: Readonly<Partial<Record<WorkflowsTabId, boolean>>>;
 }
 
 /**
@@ -29,6 +31,7 @@ export interface WorkflowsPageHeaderProps {
 export function WorkflowsPageHeader({
   actions,
   counts,
+  countsLoading,
 }: WorkflowsPageHeaderProps): JSX.Element {
   const context = useContext(WorkflowsTabContext);
   const tab = context?.tab ?? 'workflows';
@@ -50,6 +53,7 @@ export function WorkflowsPageHeader({
         <WorkflowsTabBar
           value={tab}
           counts={counts}
+          countsLoading={countsLoading}
           focusSelectedOnMount={focusSelectedOnMount}
           onChange={(next, source): void => {
             if (next === tab) return;

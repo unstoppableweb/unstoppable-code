@@ -56,6 +56,7 @@ import { BRAND } from '@canopy/brand/current';
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 import { desktopGitHubRequestHandle } from '../github/request-handle';
 import { observeGitHubCli } from '../lib/github-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import {
   getElectronDaemonConnections,
@@ -210,6 +211,12 @@ export async function validateLinearTokenOnDaemon(
  */
 const desktopLinearIntegrationPort: LinearIntegrationPort = {
   readCredentialState: async () => {
+    // CAN-10593: under owned custody the daemon's vault is the only copy.
+    if (LINEAR_TOKEN_OWNED_CUSTODY) {
+      const { readLinearCredentialPresenceOnDaemon } =
+        await import('./daemon-linear-token-route');
+      return readLinearCredentialPresenceOnDaemon();
+    }
     const { readStoredLinearTokenWithStatus } =
       await import('../lib/linear-auth');
     const read = await readStoredLinearTokenWithStatus();

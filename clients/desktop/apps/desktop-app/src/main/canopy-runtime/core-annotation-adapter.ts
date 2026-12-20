@@ -97,12 +97,15 @@ function stateParts(requested: AnnotationScope): string[] | undefined {
     getDataDir(),
     getFileAnnotationsStateFilePath(scope.projectId, scope.worktreeId),
   );
-  return below === '' || below.startsWith('..') || isAbsolute(below)
+  return below === '' ||
+    below === '..' ||
+    below.startsWith(`..${sep}`) ||
+    isAbsolute(below)
     ? undefined
     : below.split(sep);
 }
 
-/** Whether the daemon owns the store on this host: outside Windows since the turn-on. */
+/** Whether the daemon owns the store on this host. */
 function daemonOwnsHere(): boolean {
   return (
     evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
@@ -189,9 +192,10 @@ export function getDesktopAnnotationOperations(): AnnotationOperations {
       platform: hostPlatformOperatingSystem(),
       flushDirectory,
       // Refused once the daemon owns the store; reads stay open (CAN-4735).
-      // Windows keeps it with main even where the rows name the daemon, and
-      // skips the check for that refusal only. So does a scope the daemon
-      // never serves (a Bot's or the app's own), whose file the flip leaves.
+      // A host excluded by DAEMON_ANNOTATION_WRITE_PLATFORMS keeps it with
+      // main even where the rows name the daemon, and skips the check for
+      // that refusal only. So does a scope the daemon never serves (a Bot's
+      // or the app's own), whose file the flip leaves.
       admitWrite: async (scope) => {
         if (
           evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)

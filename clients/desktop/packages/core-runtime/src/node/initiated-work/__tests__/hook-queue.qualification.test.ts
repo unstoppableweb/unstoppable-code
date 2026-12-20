@@ -22,6 +22,7 @@ import {
   CORE_HOOK_RUN_MANUAL_FIRING_REVISION,
   CORE_HOOK_RUN_SCHEMA_REVISIONS,
   CORE_INITIATED_WORK_RUN_KIND,
+  CORE_INITIATED_WORK_WATCHER_GRANTS,
   CoreHookQueuePipelinePayloadSchema,
   CoreHookQueueHostAnswerSchema,
   CoreHookQueueHostRequestSchema,
@@ -58,7 +59,9 @@ import { serveCanopyDaemonControlPlane } from '../../daemon/control-plane';
 import {
   createWatcherStoreModule,
   dueLocalWatcherIds,
+  MAX_HELD_CHAT_TARGETS,
   type WatcherBotFenceCheckResult,
+  type WatcherControlHost,
   type WatcherSchedulerTickAnswer,
   WATCHER_CANONICAL_FILE_NAME,
   WATCHER_LEGACY_FILE_NAME,
@@ -4244,5 +4247,730 @@ describe('WatcherStore (CAN-9910 advwatch S2)', () => {
     scheduler?.kick();
     expect(s1?.aborted && s2?.aborted && sig?.aborted).toBe(true);
     expect([ts.at(-1)?.[1], warns.length, ts.length]).toEqual([100, 2, 7]);
+  });
+
+  it('enforces peer grants, keyed idempotency, bounded holds, and delivery ack deduplication for watcher control and agent ops (CAN-9910)', async () => {
+    let detachListener: (() => void) | undefined;
+    const listWatchers = jest.fn(() =>
+      Promise.resolve({
+        accepted: true,
+        report: '{"catalog":[]}',
+      }),
+    );
+    const createWatchers = jest.fn(() =>
+      Promise.resolve({
+        accepted: true,
+        report: '{"ok":true}',
+      }),
+    );
+    const deleteWatchers = jest.fn(() =>
+      Promise.resolve({
+        accepted: true,
+        report: '{"results":[]}',
+      }),
+    );
+    const setFiringHold = jest.fn((): Promise<void> => Promise.resolve());
+    const releaseFiringHold = jest.fn((): Promise<void> => Promise.resolve());
+    const acknowledgeDelivery = jest.fn(() =>
+      Promise.resolve({ acknowledged: true }),
+    );
+    const controlHost: WatcherControlHost = {
+      listWatchers,
+      createWatchers,
+      deleteWatchers,
+      setFiringHold,
+      releaseFiringHold,
+      acknowledgeDelivery,
+      onOwnerDetach: (fn) => {
+        detachListener = fn;
+        return () => {
+          detachListener = undefined;
+        };
+      },
+    };
+    const { module } = createWatcherStoreModule({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      controlHost,
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+    const peer: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      authorityId: 'desktop',
+      clientInstanceId: 'electron-main:watcher-control',
+      interfaceKind: 'desktop',
+      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+      grants: [
+        WATCHER_STORE_GRANT,
+        CORE_INITIATED_WORK_WATCHER_GRANTS.read,
+        CORE_INITIATED_WORK_WATCHER_GRANTS.write,
+      ],
+    };
+    const recipient = {
+      workspaceId: 'ws-1',
+      worktreeId: 'wt-1',
+      chatId: 'c-1',
+    };
+
+    // Dedicated narrow grants: core.initiatedWork.read does NOT admit watcher.list,
+    // and non-peer callers are refused even when holding all watcher grants.
+    await expect(
+      dispatcher.query(
+        'core.initiatedWork.watcher.list',
+        { recipient, search: {} },
+        { caller: { ...peer, grants: ['core.initiatedWork.read'] } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      dispatcher.query(
+        'core.initiatedWork.watcher.list',
+        { recipient, search: {} },
+        { caller: { ...peer, dispatchTagPrincipal: 'other-peer' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+        },
+        { caller: { ...peer, dispatchTagPrincipal: 'other-peer' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+
+    // Local command/wakeup requires createdBy before hitting the owner host.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          recipient,
+          request: { kind: 'wakeup', delaySeconds: 60 },
+          _meta: { idempotencyKey: 'k-missing-creator' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-missing-creator' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(createWatchers).not.toHaveBeenCalled();
+
+    // Mismatched metadata vs _meta idempotency key is rejected.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.delete',
+        {
+          recipient,
+          watcherIds: ['w-1'],
+          _meta: { idempotencyKey: 'k-param' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-meta' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+    // Transient unavailable failure is forgotten so a same-key retry succeeds,
+    // while a succeeded call replays without re-invoking the host and rejects
+    // mismatched parameters with conflict.
+    createWatchers.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+        message: 'detached',
+        retry: { kind: 'never' },
+      }),
+    );
+    const createParams = {
+      recipient,
+      request: { kind: 'wakeup' as const, delaySeconds: 120 },
+      createdBy: 'tool-1',
+      chatTurn: true,
+      _meta: { idempotencyKey: 'k-create-1' },
+    };
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        createParams,
+        { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+      },
+    });
+    const first = await dispatcher.instruction(
+      'core.initiatedWork.watcher.create',
+      createParams,
+      { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
+    );
+    const replayed = await dispatcher.instruction(
+      'core.initiatedWork.watcher.create',
+      createParams,
+      { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
+    );
+    expect(first).toEqual({ accepted: true, report: '{"ok":true}' });
+    expect(replayed).toEqual(first);
+    expect(createWatchers).toHaveBeenCalledTimes(2);
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          ...createParams,
+          request: { kind: 'wakeup', delaySeconds: 180 },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-create-1' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+
+    // Identifier validation on firingHold and delivery.acknowledge.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: '../bad',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: '../bad',
+          deliveryId: 'del-1',
+          ok: true,
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+    // Initial delivery receipt reaches the desktop owner cleanly.
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: 'watcher-1',
+          deliveryId: 'del-1',
+          stage: 'received',
+          ok: true,
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true, acknowledged: true });
+
+    // Keyed create: pre-dispatch cancelled is forgotten; post-dispatch outcomeUnknown is retained.
+    createWatchers.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'cancelled',
+        message: 'Cancelled before dispatch.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          recipient,
+          request: { kind: 'wakeup', delaySeconds: 120 },
+          createdBy: 'tool-call-cancel',
+          chatTurn: true,
+          _meta: { idempotencyKey: 'k-create-cancel' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-create-cancel' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+    // Retry with same key succeeds because pre-dispatch cancel was forgotten.
+    createWatchers.mockResolvedValueOnce({
+      accepted: true,
+      report: '{"ok":"retried"}',
+    });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          recipient,
+          request: { kind: 'wakeup', delaySeconds: 120 },
+          createdBy: 'tool-call-cancel',
+          chatTurn: true,
+          _meta: { idempotencyKey: 'k-create-cancel' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-create-cancel' } },
+      ),
+    ).toEqual({ accepted: true, report: '{"ok":"retried"}' });
+
+    const callsBeforeUnknown = createWatchers.mock.calls.length;
+    createWatchers.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.runtime.outcomeUnknown',
+        message: 'Outcome unknown after dispatch.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          recipient,
+          request: { kind: 'wakeup', delaySeconds: 180 },
+          createdBy: 'tool-call-unknown',
+          chatTurn: true,
+          _meta: { idempotencyKey: 'k-create-unknown' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-create-unknown' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', code: 'core.runtime.outcomeUnknown' },
+    });
+    // Retry with the same key returns cached outcomeUnknown without re-invoking host.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        {
+          recipient,
+          request: { kind: 'wakeup', delaySeconds: 180 },
+          createdBy: 'tool-call-unknown',
+          chatTurn: true,
+          _meta: { idempotencyKey: 'k-create-unknown' },
+        },
+        { caller: peer, metadata: { idempotencyKey: 'k-create-unknown' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', code: 'core.runtime.outcomeUnknown' },
+    });
+    expect(createWatchers).toHaveBeenCalledTimes(callsBeforeUnknown + 1);
+
+    // Retrying create/delete with the same idempotencyKey and refreshed _meta
+    // (traceparent / deadlineAt) replays the first outcome instead of returning conflict.
+    const createCallsBeforeMetaRetry = createWatchers.mock.calls.length;
+    const createMetaParams = {
+      recipient,
+      request: { kind: 'wakeup' as const, delaySeconds: 60 },
+      createdBy: 'tool-meta-retry',
+      chatTurn: true,
+      _meta: {
+        idempotencyKey: 'k-meta-retry-1',
+        traceparent: '00-11111111111111111111111111111111-1111111111111111-01',
+      },
+    };
+    const firstMetaCreate = await dispatcher.instruction(
+      'core.initiatedWork.watcher.create',
+      createMetaParams,
+      { caller: peer, metadata: { idempotencyKey: 'k-meta-retry-1' } },
+    );
+    const secondMetaCreate = await dispatcher.instruction(
+      'core.initiatedWork.watcher.create',
+      {
+        ...createMetaParams,
+        _meta: {
+          idempotencyKey: 'k-meta-retry-1',
+          traceparent:
+            '00-22222222222222222222222222222222-2222222222222222-01',
+        },
+      },
+      { caller: peer, metadata: { idempotencyKey: 'k-meta-retry-1' } },
+    );
+    expect(secondMetaCreate).toEqual(firstMetaCreate);
+    expect(createWatchers.mock.calls.length).toBe(
+      createCallsBeforeMetaRetry + 1,
+    );
+
+    // Pre-dispatch resource_exhausted (e.g. full owner scope) is forgotten by KeyedOutcomes.
+    createWatchers.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'resource_exhausted',
+        message: 'owner queue full',
+        retry: { kind: 'never' },
+      }),
+    );
+    const scopeFullParams = {
+      recipient,
+      request: { kind: 'wakeup' as const, delaySeconds: 60 },
+      createdBy: 'tool-scope-full',
+      chatTurn: true,
+      _meta: { idempotencyKey: 'k-scope-full-1' },
+    };
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        scopeFullParams,
+        { caller: peer, metadata: { idempotencyKey: 'k-scope-full-1' } },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.create',
+        scopeFullParams,
+        { caller: peer, metadata: { idempotencyKey: 'k-scope-full-1' } },
+      ),
+    ).toEqual({ accepted: true, report: '{"ok":true}' });
+
+    // Delivery ack delegates to the desktop owner's pending waiter so retries after
+    // failed delivery attempts (reusing deliveryId) still reach the owner and succeed.
+    acknowledgeDelivery
+      .mockResolvedValueOnce({ acknowledged: true })
+      .mockResolvedValueOnce({ acknowledged: true })
+      .mockResolvedValueOnce({ acknowledged: true })
+      .mockResolvedValueOnce({ acknowledged: false });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: 'watcher-1',
+          deliveryId: 'del-1',
+          stage: 'completed',
+          ok: false,
+          error: 'renderer busy',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true, acknowledged: true });
+    // Retry with the exact same deliveryId receives both received and completed acks.
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: 'watcher-1',
+          deliveryId: 'del-1',
+          stage: 'received',
+          ok: true,
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true, acknowledged: true });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: 'watcher-1',
+          deliveryId: 'del-1',
+          stage: 'completed',
+          ok: true,
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true, acknowledged: true });
+    // Duplicate ack after owner settles returns acknowledged: false.
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.delivery.acknowledge',
+        {
+          watcherId: 'watcher-1',
+          deliveryId: 'del-1',
+          stage: 'completed',
+          ok: true,
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true, acknowledged: false });
+    expect(acknowledgeDelivery).toHaveBeenCalledTimes(5);
+
+    // Firing hold cap (512): fill to 511, then verify two concurrent distinct sets
+    // reserve capacity up front so only one is admitted (never > 512).
+    for (let i = 0; i < MAX_HELD_CHAT_TARGETS - 1; i += 1) {
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: `chat-${i}`,
+        },
+        { caller: peer },
+      );
+    }
+    let resolveSlot512!: () => void;
+    setFiringHold.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSlot512 = resolve;
+        }),
+    );
+    const pending512 = dispatcher.instruction(
+      'core.initiatedWork.watcher.firingHold.set',
+      {
+        scope: 'worktree',
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-511',
+      },
+      { caller: peer },
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-512-concurrent-overflow',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+    resolveSlot512();
+    expect(await pending512).toEqual({ ok: true });
+
+    // A newer failed set on an already-confirmed key preserves the confirmed hold.
+    setFiringHold.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+        message: 'transient error',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.watcher.unavailable' },
+    });
+    // Still at 512/512 because chat-0 stayed confirmed.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-overflow',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+
+    // A failed release does NOT drop the daemon's hold until the owner confirms it.
+    releaseFiringHold.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+        message: 'owner unavailable',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.watcher.unavailable' },
+    });
+    // Still at 512/512 because release failed transiently.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-overflow-after-failed-release',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+
+    // A transient resource_exhausted release (e.g. full owner scope) also keeps
+    // the daemon hold cache slot intact until the owner confirms release.
+    releaseFiringHold.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'resource_exhausted',
+        message: 'owner scope full',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-overflow-after-resource-exhausted-release',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+
+    // A non-retryable release failure (e.g. internal) clears the daemon's cached
+    // hold entry so the slot is not leaked against the 512-target admission cap.
+    releaseFiringHold.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'internal',
+        message: 'owner release handler failed',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'internal' } });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true });
+
+    // Confirmed release frees a slot; an older in-flight release settling AFTER a
+    // newer confirmed set on the same target must NOT erase the newer hold.
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-0',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-replacement-slot',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true });
+    // Now at 512/512: start an older release of chat-replacement-slot that awaits
+    // deferred completion replay, then confirm a newer set on the same chat BEFORE
+    // the older release settles.
+    let resolveOldRelease!: () => void;
+    releaseFiringHold.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveOldRelease = resolve;
+        }),
+    );
+    const oldRelease = dispatcher.instruction(
+      'core.initiatedWork.watcher.firingHold.release',
+      {
+        scope: 'worktree',
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-replacement-slot',
+      },
+      { caller: peer },
+    );
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-replacement-slot',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true });
+    resolveOldRelease();
+    expect(await oldRelease).toEqual({ ok: true });
+    // Still at 512/512 because the newer set outranked the older release reply!
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.set',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-513-must-fail',
+        },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+    detachListener?.();
+    expect(
+      await dispatcher.instruction(
+        'core.initiatedWork.watcher.firingHold.release',
+        {
+          scope: 'worktree',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-replacement-slot',
+        },
+        { caller: peer },
+      ),
+    ).toEqual({ ok: true });
+    expect(releaseFiringHold).toHaveBeenCalledTimes(6);
+
+    // Without controlHost, all six operations fail closed with watcher.unavailable.
+    const noOwner = createWatcherStoreModule({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const noOwnerDispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: noOwner.module.definitions,
+      handlers: noOwner.module.handlers,
+    });
+    await expect(
+      noOwnerDispatcher.query(
+        'core.initiatedWork.watcher.list',
+        { recipient, search: {} },
+        { caller: peer },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.watcher.unavailable',
+      },
+    });
   });
 });

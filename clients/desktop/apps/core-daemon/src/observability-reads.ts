@@ -16,7 +16,8 @@ import type {
 } from '@canopy/protocol/observability';
 import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -76,10 +77,12 @@ import type {
  * of the observability stores. The daemon reads only files main has already
  * flushed and never writes, locks, repairs or prunes anything.
  *
- * `core.observability.summary.get` with `kind: 'overview'` returns
- * `capability_unavailable` so Electron main serves it in process with its live
- * `recentEntries`, workflow scope isolation (`withWorkflowScopeAccess`) and
- * Vault-verified transcript availability.
+ * `core.observability.summary.get` with `kind: 'overview'` returns the
+ * retention and the newest retained persisted audit rows (CAN-9913), the same
+ * rows an unfiltered first audit list page holds. Electron main projects
+ * Vault-verified transcript availability and current worktree owners onto them
+ * and applies workflow scope isolation (`withWorkflowScopeAccess`); it serves
+ * the overview itself while it holds running or unflushed rows.
  */
 
 /** The grants a daemon client needs for observability usage and tab summary reads. */
@@ -122,21 +125,32 @@ function clampRetentionDays(value: number): number {
   return rounded;
 }
 
+/**
+ * The audit retention in the preferences envelope (`preferences.json`, or
+ * `preferences.last-good.json` when the primary is missing or unusable), as
+ * Electron main's preference reader resolves it; the default otherwise.
+ */
 export async function readAuditRetentionDays(
   host: DaemonObservabilityReadHost,
 ): Promise<number> {
-  let raw: string;
-  try {
-    raw = await readFile(host.preferencesPath, 'utf8');
-  } catch {
-    return DEFAULT_AUDIT_RETENTION_DAYS;
+  for (const path of [
+    host.preferencesPath,
+    join(dirname(host.preferencesPath), 'preferences.last-good.json'),
+  ]) {
+    let raw: string;
+    try {
+      raw = await readFile(path, 'utf8');
+    } catch {
+      continue;
+    }
+    const record = readPreferencesEnvelopeRecord(safeJsonParse(raw));
+    if (!record) continue;
+    const value = record.auditRetentionDays;
+    return typeof value === 'number' && Number.isFinite(value)
+      ? clampRetentionDays(value)
+      : DEFAULT_AUDIT_RETENTION_DAYS;
   }
-  const parsed = safeJsonParse(raw);
-  if (!parsed) return DEFAULT_AUDIT_RETENTION_DAYS;
-  const value = parsed.auditRetentionDays;
-  return typeof value === 'number' && Number.isFinite(value)
-    ? clampRetentionDays(value)
-    : DEFAULT_AUDIT_RETENTION_DAYS;
+  return DEFAULT_AUDIT_RETENTION_DAYS;
 }
 
 function isEntryWithinRetention(
@@ -550,6 +564,8 @@ async function readUsageTabSummary(
 /** The most audit rows one list page returns, and the default page size. */
 const AUDIT_LIST_MAX_LIMIT = 200;
 const AUDIT_LIST_DEFAULT_LIMIT = 50;
+/** The recent audit rows the overview holds, as many as main keeps live. */
+const AUDIT_OVERVIEW_ENTRY_LIMIT = 200;
 
 /**
  * `core.observability.audit.list` over the persisted audit day files: the
@@ -564,7 +580,15 @@ export async function readDaemonObservabilityAuditList(
   host: DaemonObservabilityReadHost,
   request: AgentAuditHistoryRequest,
 ): Promise<AgentAuditHistoryResponse> {
-  const retentionDays = await readAuditRetentionDays(host);
+  return readAuditListPage(host, request, await readAuditRetentionDays(host));
+}
+
+async function readAuditListPage(
+  host: DaemonObservabilityReadHost,
+  request: AgentAuditHistoryRequest,
+  retentionDays: number,
+  signal?: AbortSignal,
+): Promise<AgentAuditHistoryResponse> {
   const savedReferences =
     request.projectId && request.worktreeId
       ? worktreeSavedReferences(request.projectId, request.worktreeId)
@@ -590,13 +614,17 @@ export async function readDaemonObservabilityAuditList(
   ).reverse();
   const persisted = new Map<string, AgentAuditEntry>();
   for (const filename of sortedFiles) {
+    // A cancelled or expired call stops scanning between day files.
+    signal?.throwIfAborted();
     try {
       const contents = await readFile(join(host.auditDir, filename), 'utf8');
       for (const line of contents.split('\n')) {
         const trimmed = line.trim();
         if (trimmed.length === 0) continue;
         const parsed = safeJsonParse(trimmed);
-        const entry = parsed ? normalizeAuditEntry(parsed) : null;
+        const entry = parsed
+          ? normalizeAuditEntry(parsed, { complete: true })
+          : null;
         if (entry && isEntryWithinRetention(entry, retentionDays))
           persisted.set(entry.id, entry);
       }
@@ -650,13 +678,26 @@ export async function readDaemonObservabilityUsageQuery(
 export async function readDaemonObservabilitySummaryGet(
   host: DaemonObservabilityReadHost,
   params: ObservabilitySummaryGetParams,
+  signal?: AbortSignal,
 ): Promise<ObservabilitySummaryGetResult> {
   if (params.kind === 'overview') {
-    throw new CanopyOperationError({
-      kind: 'capability_unavailable',
-      message: "The daemon doesn't serve this observability read (overview).",
-      retry: { kind: 'never' },
-    });
+    // One retention read, so the rows match the retention reported.
+    const retentionDays = await readAuditRetentionDays(host);
+    const page = await readAuditListPage(
+      host,
+      { limit: AUDIT_OVERVIEW_ENTRY_LIMIT },
+      retentionDays,
+      signal,
+    );
+    return {
+      kind: 'overview',
+      overview: {
+        version: 1,
+        historicalMode: 'forward-only',
+        retentionDays,
+        recentEntries: page.entries,
+      },
+    };
   }
   return {
     kind: 'tab',
@@ -743,7 +784,7 @@ async function readWorktreeTranscript(
   }
 }
 
-/** `core.observability.audit.list`, `core.observability.usage.query` and `core.observability.summary.get` (tab) over the daemon's host. */
+/** `core.observability.audit.list`, `core.observability.usage.query` and `core.observability.summary.get` (overview and tab) over the daemon's host. */
 export function createCoreObservabilityReadModule(
   host: DaemonObservabilityReadHost,
 ): RuntimeModule {
@@ -772,8 +813,8 @@ export function createCoreObservabilityReadModule(
           readWorktreeTranscript(host, params),
         'core.observability.usage.query': (params) =>
           readDaemonObservabilityUsageQuery(host, params),
-        'core.observability.summary.get': (params) =>
-          readDaemonObservabilitySummaryGet(host, params),
+        'core.observability.summary.get': (params, context) =>
+          readDaemonObservabilitySummaryGet(host, params, context.signal),
       },
       instructions: {},
       streams: {},

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { duplexPair } from 'node:stream';
 import { inspect } from 'node:util';
 import {
   connectCanopyClient,
@@ -15,9 +16,12 @@ import {
   type CanopyOwnedDaemonChildren,
 } from '@canopy/core-client/node';
 import {
+  CanopyClientError,
+  createCanopyClient,
   createCanopyClientLease,
   type CanopyClient,
 } from '@canopy/core-client';
+import { isCanopyAnswer } from '@canopy/core-client/outcome';
 import {
   createCanopyDaemonServerProof,
   createCanopyDesktopPeerProof,
@@ -39,8 +43,10 @@ import type {
 import {
   CANOPY_RUNTIME_QUERY_DEFINITIONS,
   CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   createCanopyDispatcher,
   createCanopyRuntime,
+  createOperationRegistry,
   type CanopyHandlerContext,
   type CanopyDispatcher,
   type CanopyRuntime,
@@ -68,15 +74,28 @@ import {
   type CanopyDaemonControlPlaneOptions,
 } from '@canopy/core-runtime/node';
 import {
+  CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
+  CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  canopyErrorSchemaDeclaresCode,
+  CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
   CORE_RUNTIME_CLAIM_OWNER_CODES,
+  CanopyKeyedRetryDirectiveSchema,
   CORE_RUNTIME_OWNER_INSTRUCTIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
   CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_QUERY_DEFINITIONS,
+  CANOPY_OVERLOAD_MESSAGE,
+  CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
+  LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
+  LedgerQueryErrorSchema,
+  safeParseCanopySchema,
+  type CanopyInstructionDefinitionMap,
   WORKER_QUERY_DEFINITIONS,
   CanopyErrorPayloadSchema,
   CanopyQueryRequestMetadataSchema,
@@ -88,6 +107,7 @@ import {
   type CanopyOperationName,
   composeCanopyOperationEnvelopes,
   decodeCanopyError,
+  encodeCanopyError,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
   defineCanopyQuery,
@@ -485,8 +505,9 @@ posix('lease-owned registrations', () => {
 
   it('fences late async stream registration and reports the failed request on release', async () => {
     const { runtime, shutdown } = await startedKernel();
-    const entered = gate();
-    const completion = gate();
+    let entered = gate();
+    let completion = gate();
+    const signals: (AbortSignal | undefined)[] = [];
     const closed = jest.fn();
     const daemon = await controlPlane({
       dispatcher: {
@@ -496,6 +517,7 @@ posix('lease-owned registrations', () => {
           _body,
           options,
         ): ReturnType<CanopyDispatcher['openStream']> => {
+          signals.push(options.signal);
           const handle = await runtime.dispatcher.openStream(
             'core.runtime.events',
             {},
@@ -535,6 +557,69 @@ posix('lease-owned registrations', () => {
     } finally {
       completion.open();
       await daemon.close();
+    }
+    const bound = await controlPlane({
+      leaseBoundOperations: ['core.runtime.events'],
+      dispatcher: {
+        ...runtime.dispatcher,
+        openStream: async (
+          _m,
+          _b,
+          options,
+        ): ReturnType<CanopyDispatcher['openStream']> => {
+          signals.push(options.signal);
+          const h = await runtime.dispatcher.openStream(
+            'core.runtime.events',
+            {},
+            options,
+          );
+          entered.open();
+          await completion.promise;
+          return {
+            ...h,
+            close: () => {
+              closed();
+              h.close();
+              throw new Error('disposer failed after cleanup');
+            },
+          };
+        },
+      },
+    });
+    const [a, b] = [await attached(bound.path), await attached(bound.path)];
+    try {
+      for (const [mode, kind, message] of [
+        ['release', 'cancelled', 'The client lease was released.'],
+        [
+          'move',
+          'failed_precondition',
+          'The client lease moved to another connection.',
+        ],
+      ] as const) {
+        [entered, completion] = [gate(), gate()];
+        const held = await acquire(a, `late-${mode}`);
+        const rej = expect(
+          a.openStream('core.runtime.events', {}),
+        ).rejects.toMatchObject({
+          payload: { kind, message, retry: { kind: 'never' } },
+        });
+        await entered.promise;
+        expect(signals[signals.length - 1]?.aborted).toBe(false);
+        if (mode === 'release') {
+          expect(await release(a)).toMatchObject({
+            releasedRegistrationCount: 1,
+            failedRequestIds: [expect.any(String)],
+          });
+          await acquire(a, 'late-reacquire');
+        } else await acquire(b, 'late-move-takeover', held.leaseId);
+        expect(signals[signals.length - 1]?.aborted).toBe(true);
+        completion.open();
+        await rej;
+      }
+      expect(closed).toHaveBeenCalledTimes(3);
+    } finally {
+      completion.open();
+      await bound.close();
       await shutdown.release();
     }
   });
@@ -1918,80 +2003,167 @@ posix('lease-bound operations', () => {
     }
   });
 
+  type RawStreamPeer = Awaited<ReturnType<typeof connect>>;
+  type TaggedStreamPeer = RpcPeer & { readonly connectionId: string };
+  const startStreamPlane = async (
+    leaseBound: boolean,
+    opts?: {
+      readonly keepOpen?: boolean;
+      readonly clock?: CanopyDaemonClock;
+      readonly openStream?: CanopyDispatcher['openStream'];
+      readonly connection?: CanopyDaemonControlPlaneOptions['connection'];
+    },
+  ): Promise<{
+    path: string;
+    calls: CanopyHandlerContext[];
+    emit(seq: number): unknown;
+    open(): Promise<TaggedStreamPeer>;
+    openRaw(): Promise<RawStreamPeer>;
+    close(): Promise<void>;
+  }> => {
+    const calls: CanopyHandlerContext[] = [];
+    let emitItem: ((seq: number) => unknown) | undefined;
+    const rtInfo = {
+      runtimeId: 'runtime',
+      hostId: 'host',
+      authorityId: null,
+      profile: 'core' as const,
+      daemonEpoch: 'epoch-1',
+      protocolVersions: [1],
+      state: 'ready' as const,
+    };
+    const runtime = createCanopyRuntime({
+      profile: 'core',
+      identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
+      definitions: { queries: {}, instructions: {}, streams: {} },
+      owners: [],
+      services: [],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 1_000,
+      createDispatcher: (input) =>
+        createCanopyDispatcher({
+          profile: input.profile,
+          definitions: input.definitions,
+          handlers: {
+            ...input.runtimeHandlers,
+            instructions: {},
+            streams: {
+              ...input.runtimeHandlers.streams,
+              'core.runtime.events': (_params, context, sink) => {
+                calls.push(context);
+                emitItem = (seq: number): unknown =>
+                  sink.emit({
+                    event: 'ready',
+                    runtime: rtInfo,
+                    details: { seq },
+                  });
+                if (!opts?.keepOpen) sink.end('completed');
+                return Promise.resolve();
+              },
+            },
+          },
+        }),
+    });
+    const started = runtime.start();
+    const rtShutdown = cleanup.own(async () => {
+      await started.catch(() => undefined);
+      await requireCompletedPhases(runtime.shutdown('test'));
+    });
+    await started;
+    const daemon = await controlPlane({
+      dispatcher: opts?.openStream
+        ? { ...runtime.dispatcher, openStream: opts.openStream }
+        : runtime.dispatcher,
+      operations: runtime.operations.map((op) =>
+        op.name === 'core.runtime.events'
+          ? { ...op, declaresNotAdmitted: true }
+          : op,
+      ),
+      leaseBoundOperations: leaseBound ? ['core.runtime.events'] : [],
+      dispatchTagPrincipalFor: ({ connectionId }) => `tag:${connectionId}`,
+      ...(opts?.clock && { clock: opts.clock }),
+      ...(opts?.connection && { connection: opts.connection }),
+    });
+    const peers: CanopyFramedConnection[] = [];
+    const openRaw = async (): Promise<RawStreamPeer> => {
+      const pair = await connect(daemon.path);
+      peers.push(pair.client);
+      await call(pair.client, initialize(1));
+      return pair;
+    };
+    return {
+      path: daemon.path,
+      calls,
+      emit: (seq: number): unknown => emitItem?.(seq),
+      open: async (): Promise<TaggedStreamPeer> => {
+        const { client } = await openRaw();
+        return { ...rpcPeer(client), connectionId: client.connectionId };
+      },
+      openRaw,
+      close: async (): Promise<void> => {
+        peers.forEach((client) => client.close());
+        try {
+          await daemon.close();
+        } finally {
+          await rtShutdown.release();
+        }
+      },
+    };
+  };
+  const streamRpc = async (
+    c: CanopyFramedConnection,
+    id: number,
+    method: CanopyOperationName,
+    params: Record<string, unknown> = {},
+  ): Promise<RpcReply> => {
+    await c.send({ jsonrpc: '2.0', id, method, params });
+    for (;;) {
+      const m = await c.receive();
+      if ('id' in m && !('method' in m) && m.id === id) return m;
+    }
+  };
+  const nextEventsFrame = async (
+    c: CanopyFramedConnection,
+  ): Promise<{ method: string; params: Record<string, unknown> }> => {
+    for (;;) {
+      const m = await c.receive();
+      if ('method' in m && m.method.startsWith('core.runtime.events.'))
+        return m;
+    }
+  };
+  const acquireRaw = (
+    c: CanopyFramedConnection,
+    id: number,
+    key: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<RpcReply> =>
+    streamRpc(c, id, 'core.client.lease.acquire', {
+      ...LEASED_ACQUIRE,
+      ...extra,
+      _meta: { idempotencyKey: key },
+    });
+  const openEventsStream = async (
+    c: CanopyFramedConnection,
+    id: number,
+    key: string,
+  ): Promise<string> => {
+    const leaseId = leaseIdOf(await acquireRaw(c, id, key));
+    expect(
+      (await streamRpc(c, id + 1, 'core.runtime.events')).error,
+    ).toBeUndefined();
+    return leaseId;
+  };
+  const noTimer = (): { cancel(): void } => ({ cancel: () => undefined });
+  const expiredLeaseError = {
+    kind: 'not_found',
+    message: 'The client lease expired.',
+    retry: { kind: 'never' },
+  };
+
   // CAN-9911: lease-bound streams receive the connection's admitted lease on
   // context.lease (alongside dispatchTagPrincipal), while non-lease-bound
   // streams receive no lease and clients cannot forge one via params or _meta.
   it('injects admittedLease only on lease-bound streams and rejects forged claims', async () => {
-    const startStreamPlane = async (
-      leaseBound: boolean,
-    ): Promise<{
-      calls: CanopyHandlerContext[];
-      open(): Promise<RpcPeer>;
-      close(): Promise<void>;
-    }> => {
-      const calls: CanopyHandlerContext[] = [];
-      const runtime = createCanopyRuntime({
-        profile: 'core',
-        identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
-        definitions: { queries: {}, instructions: {}, streams: {} },
-        owners: [],
-        services: [],
-        principalFor: () => 'interface',
-        phaseDeadlineMs: 1_000,
-        createDispatcher: (input) =>
-          createCanopyDispatcher({
-            profile: input.profile,
-            definitions: input.definitions,
-            handlers: {
-              ...input.runtimeHandlers,
-              instructions: {},
-              streams: {
-                ...input.runtimeHandlers.streams,
-                'core.runtime.events': (_params, context, sink) => {
-                  calls.push(context);
-                  sink.end('completed');
-                  return Promise.resolve();
-                },
-              },
-            },
-          }),
-      });
-      await runtime.start();
-      const daemon = await controlPlane({
-        dispatcher: runtime.dispatcher,
-        operations: runtime.operations.map((op) =>
-          op.name === 'core.runtime.events'
-            ? { ...op, declaresNotAdmitted: true }
-            : op,
-        ),
-        leaseBoundOperations: leaseBound ? ['core.runtime.events'] : [],
-        dispatchTagPrincipalFor: ({ connectionId }) => `tag:${connectionId}`,
-      });
-      const peers: CanopyFramedConnection[] = [];
-      return {
-        calls,
-        open: async (): Promise<RpcPeer> => {
-          const { client } = await connect(daemon.path);
-          peers.push(client);
-          const peer = rpcPeer(client);
-          await peer.request('core.runtime.initialize', {
-            client: {
-              name: 'test',
-              version: '0',
-              protocolVersions: [1],
-              capabilities: [],
-            },
-          });
-          return peer;
-        },
-        close: async (): Promise<void> => {
-          peers.forEach((client) => client.close());
-          await daemon.close();
-          await requireCompletedPhases(runtime.shutdown('test'));
-        },
-      };
-    };
-
     const forged = [
       { lease: { leaseId: 'forged-lease' } },
       { leaseId: 'forged-lease' },
@@ -2019,6 +2191,32 @@ posix('lease-bound operations', () => {
           _meta: { lease: { leaseId: 'forged-lease' } },
         }),
       ).rejects.toThrow('Invalid JSON-RPC 2.0 envelope.');
+      // Raw inbound wire frame must also be refused at daemon ingress by strict
+      // CanopyRequestMetadataSchema, not only client envelope validation.
+      const raw = await bound.openRaw();
+      await acquireRaw(raw.client, 2, 'stream-lease-raw', {
+        clientInstanceId: 'client-raw',
+      });
+      raw.clientWire.write(
+        encodeCanopyJsonFrame({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'core.runtime.events',
+          params: { _meta: { lease: { leaseId: 'forged-lease' } } },
+        }),
+      );
+      const rawReply = await raw.client.receive();
+      expect(
+        'error' in rawReply && rawReply.id === 99
+          ? {
+              code: rawReply.error.code,
+              payload: decodeCanopyError(rawReply.error),
+            }
+          : null,
+      ).toMatchObject({
+        code: CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES.invalidRequest,
+        payload: { kind: 'invalid_argument' },
+      });
       expect(bound.calls).toHaveLength(0);
       for (const peer of [first, second])
         expect(
@@ -2026,8 +2224,13 @@ posix('lease-bound operations', () => {
         ).toBeUndefined();
       expect(bound.calls).toHaveLength(2);
       expect(bound.calls[0]?.lease).toEqual({ leaseId: firstLeaseId });
-      expect(bound.calls[0]?.caller.dispatchTagPrincipal).toMatch(/^tag:/);
+      expect(bound.calls[0]?.caller.dispatchTagPrincipal).toBe(
+        `tag:${first.connectionId}`,
+      );
       expect(bound.calls[1]?.lease).toEqual({ leaseId: secondLeaseId });
+      expect(bound.calls[1]?.caller.dispatchTagPrincipal).toBe(
+        `tag:${second.connectionId}`,
+      );
     } finally {
       await bound.close();
     }
@@ -2045,9 +2248,329 @@ posix('lease-bound operations', () => {
       ).toBeUndefined();
       expect(unbound.calls).toHaveLength(1);
       expect(unbound.calls[0]).not.toHaveProperty('lease');
-      expect(unbound.calls[0]?.caller.dispatchTagPrincipal).toMatch(/^tag:/);
+      expect(unbound.calls[0]?.caller.dispatchTagPrincipal).toBe(
+        `tag:${leased.connectionId}`,
+      );
     } finally {
       await unbound.close();
+    }
+
+    // Mid-stream lease fencing: release, move, and lazy expiry (before timer).
+    const never = { kind: 'never' };
+    const live = await startStreamPlane(true, { keepOpen: true });
+    try {
+      const [{ client: first }, { client: second }] = [
+        await live.openRaw(),
+        await live.openRaw(),
+      ];
+      await openEventsStream(first, 2, 'mid-release');
+      expect(live.emit(1)).not.toBeNull();
+      expect((await nextEventsFrame(first)).method).toBe(
+        'core.runtime.events.item',
+      );
+      await first.send({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'core.client.lease.release',
+        params: { reason: 'normal_shutdown' },
+      });
+      let reply: RpcReply | undefined;
+      let end: { method: string; params: Record<string, unknown> } | undefined;
+      while (!reply || !end) {
+        const m = await first.receive();
+        if ('id' in m && m.id === 4 && !('method' in m)) reply = m;
+        else if ('method' in m && m.method === 'core.runtime.events.end')
+          end = m;
+      }
+      expect(reply.error).toBeUndefined();
+      expect([live.calls[0]?.signal.aborted, live.emit(2)]).toEqual([
+        true,
+        null,
+      ]);
+      expect(end.params).toMatchObject({
+        outcome: 'cancelled',
+        error: {
+          kind: 'cancelled',
+          message: 'The client lease was released.',
+          retry: never,
+        },
+      });
+      const movedId = await openEventsStream(first, 5, 'mid-move');
+      expect(live.emit(10)).not.toBeNull();
+      expect((await nextEventsFrame(first)).method).toBe(
+        'core.runtime.events.item',
+      );
+      await acquireRaw(second, 2, 'mid-move-takeover', {
+        previousLeaseId: movedId,
+      });
+      expect(await nextEventsFrame(first)).toMatchObject({
+        method: 'core.runtime.events.end',
+        params: {
+          outcome: 'error',
+          error: {
+            kind: 'failed_precondition',
+            message: 'The client lease moved to another connection.',
+            retry: never,
+          },
+        },
+      });
+      expect([live.calls[1]?.signal.aborted, live.emit(11)]).toEqual([
+        true,
+        null,
+      ]);
+    } finally {
+      await live.close();
+    }
+    let now = Date.parse('2026-10-17T00:00:00Z');
+    const lazy = await startStreamPlane(true, {
+      keepOpen: true,
+      clock: { now: (): number => now, setTimer: noTimer },
+    });
+    try {
+      const { client: peer } = await lazy.openRaw();
+      await openEventsStream(peer, 2, 'mid-lazy-expire');
+      expect(lazy.emit(1)).not.toBeNull();
+      const delivered = await nextEventsFrame(peer);
+      expect(delivered.method).toBe('core.runtime.events.item');
+      now += 60_000;
+      lazy.emit(2);
+      expect(await nextEventsFrame(peer)).toMatchObject({
+        method: 'core.runtime.events.end',
+        params: {
+          cursor: delivered.params.cursor,
+          outcome: 'error',
+          error: expiredLeaseError,
+        },
+      });
+      expect(lazy.calls[0]?.signal.aborted).toBe(true);
+    } finally {
+      await lazy.close();
+    }
+  });
+
+  it('fences lease-bound stream sends in beforeWrite when the lease expires during encoding', async () => {
+    let now = Date.parse('2026-10-17T00:00:00Z');
+    const c0 = { daemonEpoch: 'e', sequence: 0 };
+    const expireOnEncode = <T extends object>(value: T): T => {
+      let fired = false;
+      return new Proxy(value, {
+        getOwnPropertyDescriptor: (target, key) => {
+          if (!fired) {
+            fired = true;
+            now += 60_000;
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+    };
+    let stage: 'open' | 'item' | 'end' = 'open';
+    const plane = await startStreamPlane(true, {
+      clock: { now: (): number => now, setTimer: noTimer },
+      openStream: (): Promise<CanopyStreamHandle<unknown, unknown>> =>
+        Promise.resolve({
+          requestId: 'req-bw',
+          openResult: {
+            subscriptionId: 'sub-bw',
+            acceptedCursor: stage === 'open' ? expireOnEncode(c0) : c0,
+          },
+          frames: (async function* () {
+            await Promise.resolve();
+            if (stage === 'item')
+              yield {
+                kind: 'item' as const,
+                cursor: { daemonEpoch: 'e', sequence: 1 },
+                item: { details: expireOnEncode({ seq: 1 }) },
+              };
+            if (stage === 'end')
+              yield {
+                kind: 'end' as const,
+                cursor: expireOnEncode({ daemonEpoch: 'e', sequence: 1 }),
+                outcome: 'completed' as const,
+                error: null,
+              };
+          })(),
+          onFrame: (): (() => void) => () => undefined,
+          close: (): void => undefined,
+        }),
+    });
+    try {
+      const { client } = await plane.openRaw();
+      const stages = ['open', 'item', 'end'] as const;
+      for (const [index, nextStage] of stages.entries()) {
+        stage = nextStage;
+        await acquireRaw(client, 10 + index * 2, `bw-${nextStage}`);
+        const rep = await streamRpc(
+          client,
+          11 + index * 2,
+          'core.runtime.events',
+        );
+        if (nextStage === 'open') {
+          expect(rep.error).toBeDefined();
+          expect(refusal(rep)).toMatchObject(expiredLeaseError);
+        } else {
+          expect(rep.error).toBeUndefined();
+          expect(await nextEventsFrame(client)).toMatchObject({
+            method: 'core.runtime.events.end',
+            params: {
+              cursor: c0,
+              outcome: 'error',
+              error: expiredLeaseError,
+            },
+          });
+        }
+      }
+    } finally {
+      await plane.close();
+    }
+  });
+
+  it('maps lease expiry between admission and stream registration to LEASE_FENCED', async () => {
+    let now = Date.parse('2026-10-17T00:00:00Z');
+    let armed = false;
+    let checks = 0;
+    const openSpy = jest.fn<
+      ReturnType<CanopyDispatcher['openStream']>,
+      Parameters<CanopyDispatcher['openStream']>
+    >();
+    const plane = await startStreamPlane(true, {
+      clock: {
+        now: (): number => {
+          if (armed && ++checks === 3) now += 60_000;
+          return now;
+        },
+        setTimer: noTimer,
+      },
+      openStream: openSpy,
+    });
+    try {
+      const { client } = await plane.openRaw();
+      await acquireRaw(client, 2, 'begin-exp');
+      armed = true;
+      const rep = await streamRpc(client, 3, 'core.runtime.events');
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(refusal(rep)).toMatchObject(expiredLeaseError);
+    } finally {
+      await plane.close();
+    }
+  });
+
+  it('closes the connection without duplicate open responses when a fenced stream end frame exceeds the transport cap', async () => {
+    const bigCursor = { daemonEpoch: '€'.repeat(512), sequence: 1 };
+    const closers: (() => void)[] = [];
+    const doneWaiters: Promise<void>[] = [];
+    const plane = await startStreamPlane(true, {
+      connection: { maxFrameBytes: 1_680 },
+      openStream: (): Promise<CanopyStreamHandle<unknown, unknown>> => {
+        let stopCap = (): void => undefined;
+        let markDone = (): void => undefined;
+        const capStopped = new Promise<void>((resolve) => {
+          stopCap = resolve;
+        });
+        const framesDone = new Promise<void>((resolve) => {
+          markDone = resolve;
+        });
+        closers.push(stopCap);
+        doneWaiters.push(framesDone);
+        return Promise.resolve({
+          requestId: `req-cap-${closers.length}`,
+          openResult: {
+            subscriptionId: `sub-cap-${closers.length}`,
+            acceptedCursor: bigCursor,
+          },
+          frames: (async function* () {
+            try {
+              await capStopped;
+              yield {
+                kind: 'end' as const,
+                cursor: bigCursor,
+                outcome: 'cancelled' as const,
+                error: null,
+              };
+            } finally {
+              markDone();
+            }
+          })(),
+          onFrame: (): (() => void) => () => undefined,
+          close: (): void => stopCap(),
+        });
+      },
+    });
+    const rawPair = await connect(plane.path, { maxFrameBytes: 1_680 });
+    const client = await connectCanopyClient({
+      endpoint: { kind: 'inMemory', connection: rawPair.client },
+      clientName: 'cap-iterator',
+      clientVersion: '0',
+      definitions: {
+        queries: CANOPY_RUNTIME_QUERY_DEFINITIONS,
+        instructions: CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+        streams: CORE_TRANSPORT_STREAM_DEFINITIONS,
+      },
+    });
+    try {
+      // (a) Real CanopyClient iterator with no deadline must terminate cleanly
+      // instead of hanging when the fenced .end frame exceeds the transport cap.
+      await client.instruction('core.client.lease.acquire', {
+        ...LEASED_ACQUIRE,
+        interfaceKind: 'desktop' as const,
+        _meta: { idempotencyKey: 'cap-end-client' },
+      });
+      const stream = await client.openStream('core.runtime.events', {});
+      const drained = (async (): Promise<unknown[]> => {
+        const frames: unknown[] = [];
+        for await (const frame of stream.frames) frames.push(frame);
+        return frames;
+      })();
+      await client.instruction('core.client.lease.release', {
+        reason: 'normal_shutdown',
+      });
+      await doneWaiters[0];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        drained,
+        new Promise<'hung'>((resolve) => {
+          timer = setTimeout(() => resolve('hung'), 500);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      expect(outcome).not.toBe('hung');
+      expect(outcome).toMatchObject([
+        {
+          kind: 'end',
+          cursor: bigCursor,
+          outcome: 'error',
+          error: { kind: 'resource_exhausted' },
+        },
+      ]);
+
+      // (b) Raw wire verifies zero duplicate open response for request id 3
+      // before the connection closes cleanly.
+      const { client: raw } = await plane.openRaw();
+      await openEventsStream(raw, 2, 'cap-end-raw');
+      const seen: CanopyJsonRpcMessage[] = [];
+      await raw.send({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'core.client.lease.release',
+        params: { reason: 'normal_shutdown' },
+      });
+      let closeError: unknown;
+      for (;;) {
+        try {
+          seen.push(await raw.receive());
+        } catch (error) {
+          closeError = error;
+          break;
+        }
+      }
+      await doneWaiters[1];
+      const releaseReply = seen.find((m) => 'id' in m && m.id === 4);
+      expect(releaseReply && 'result' in releaseReply).toBe(true);
+      expect(seen.filter((m) => 'id' in m && m.id === 3)).toEqual([]);
+      expect(closeError).toBeDefined();
+    } finally {
+      closers.forEach((stop) => stop());
+      await client.close();
+      await plane.close();
     }
   });
 
@@ -5867,6 +6390,686 @@ posix('cancellable queries at the control plane (CAN-9199)', () => {
     } finally {
       await daemon.close();
       await shutdown.release();
+    }
+  });
+});
+
+describe('CAN-9905 S2a outcomeUnknown boundary', () => {
+  it('propagates and normalizes outcomeUnknown', async () => {
+    const WOP = 'core.integration.credential.clear' as const;
+    const UOP = 'core.integration.credential.validate' as const;
+    const KOP = 'core.integration.credential.set' as const;
+    const OU = CANOPY_OUTCOME_UNKNOWN_CODE;
+    const NA = CANOPY_NOT_ADMITTED_CODE;
+    const sr = { kind: 'same_request' } as const;
+    const sk = { kind: 'same_idempotency_key' } as const;
+    const nv = { kind: 'never' } as const;
+    const UNK = { kind: 'unavailable', code: OU, retry: nv } as const;
+    const be = CanopyErrorPayloadSchema.omit({ code: true });
+    const ERR = be.extend({ code: z.enum([OU, NA]).optional() });
+    const EOU = be.extend({ code: z.literal(OU).optional() });
+    const KE = EOU.extend({ retry: CanopyKeyedRetryDirectiveSchema });
+    const KE_LOOSE = EOU;
+    const b = CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS;
+    const P = { credentialKind: 'github.pat' as const };
+    const ng = [] as const;
+    const OK = { ...P, configured: false };
+    const BIG_PARAMS = z.strictObject({
+      credentialKind: z.literal('github.pat'),
+      note: z.string().optional(),
+    });
+    const DEFS = {
+      [WOP]: { ...b[WOP], requiredGrants: ng, params: BIG_PARAMS, error: ERR },
+      [UOP]: { ...b[WOP], requiredGrants: ng, error: EOU },
+      [KOP]: { ...b[KOP], requiredGrants: ng, error: KE },
+    };
+    const DEFS_LOOSE = {
+      ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+      ...DEFS,
+      [KOP]: { ...b[KOP], requiredGrants: ng, error: KE_LOOSE },
+    };
+    let rel: () => Promise<unknown> = () => Promise.resolve();
+    let mode = '';
+    let dispatched = false;
+    let uopCalls = 0;
+    let uopThrowNa = false;
+    let seq = 0;
+    let sm = 0;
+    let bp = false;
+    let fitMode: 'ok' | 'throw' | 'invalid' | 'mutate' = 'ok';
+    let forge: CanopyErrorPayload | null = null;
+    let syncAbortTarget: AbortController | null = null;
+    let onHang: (() => void) | undefined;
+    let onEntered: (() => void) | undefined;
+    let relSend = (): void => {};
+    const hangs: (() => void)[] = [];
+    const fit: string[] = [];
+    const closers: (() => Promise<void>)[] = [];
+    const wait = (s: AbortSignal): Promise<void> =>
+      new Promise((r) => s.addEventListener('abort', () => r()));
+    const lreq = DAEMON_LEASE_REQUIRED_MESSAGE;
+    const errs: Record<string, CanopyErrorPayload> = {
+      Kind: { kind: 'deadline_exceeded', message: 'm', retry: sr, code: OU },
+      Retry: { kind: 'unavailable', message: 'm', retry: sr },
+      NA: { kind: 'unavailable', message: 'm', retry: sr, code: NA },
+      LReq: { kind: 'not_found', message: lreq, retry: nv },
+    };
+    const qs = { queries: {}, streams: {} } as const;
+    const ops = [WOP, UOP, KOP] as const;
+
+    let closedBd!: CanopyDispatcher;
+    const closedRt = createCanopyRuntime({
+      profile: 'core',
+      identity: { runtimeId: 'ou-closed', hostId: 'h', authorityId: 'local' },
+      services: [],
+      definitions: { ...qs, instructions: DEFS },
+      owners: [{ name: 'core.integration', operations: [...ops] }],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 1_000,
+      createDispatcher: (i) => {
+        const inner = createCanopyDispatcher({
+          profile: i.profile,
+          definitions: i.definitions,
+          handlers: {
+            ...i.runtimeHandlers,
+            instructions: {
+              [WOP]: () => OK,
+              [UOP]: () => OK,
+              [KOP]: () => OK,
+            },
+          },
+        });
+        closedBd = inner;
+        return inner;
+      },
+    });
+    await closedRt.start();
+    await closedRt.shutdown('sibling-closed');
+
+    let bd!: CanopyDispatcher;
+    const rt = createCanopyRuntime({
+      profile: 'core',
+      identity: { runtimeId: 'ou', hostId: 'h', authorityId: 'local' },
+      services: [],
+      definitions: { ...qs, instructions: DEFS },
+      owners: [{ name: 'core.integration', operations: [...ops] }],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 1_000,
+      createDispatcher: (i) => {
+        const inner = createCanopyDispatcher({
+          profile: i.profile,
+          definitions: i.definitions,
+          handlers: {
+            ...i.runtimeHandlers,
+            instructions: {
+              [WOP]: async (_p, ctx) => {
+                dispatched = mode[0] === 'd' && Boolean(ctx.markDispatched);
+                if (dispatched) ctx.markDispatched?.();
+                onEntered?.();
+                const err = errs[mode.slice(1)];
+                if (mode[0] !== 'w' && err) throw new CanopyOperationError(err);
+                if (mode.endsWith('L')) void rel();
+                if (/[LD]$/.test(mode)) await wait(ctx.signal);
+                return OK;
+              },
+              [UOP]: () => {
+                uopCalls += 1;
+                if (uopThrowNa)
+                  throw new CanopyOperationError({
+                    kind: 'unavailable',
+                    message: 'spoof',
+                    code: NA,
+                    retry: sr,
+                  });
+                return OK;
+              },
+              [KOP]: async (_p, ctx) =>
+                forge || mode === 'kOk'
+                  ? OK
+                  : (void rel(), await wait(ctx.signal), OK),
+            },
+          },
+        });
+        bd = inner;
+        return inner;
+      },
+    });
+    const ou = (n: string): unknown =>
+      rt.operations.find((o) => o.name === n)?.declaresOutcomeUnknown;
+    const H = 'core.runtime.health.get';
+    expect([...ops, H].map(ou)).toEqual([true, true, true, false]);
+    const strictUnion = z.union([
+      z.strictObject({
+        kind: z.literal('unavailable'),
+        message: z.literal('The outcome is unknown.'),
+        code: z.literal(OU),
+        retry: z.strictObject({ kind: z.literal('never') }),
+      }),
+      CanopyErrorPayloadSchema,
+    ]);
+    expect(canopyErrorSchemaDeclaresCode(strictUnion, OU)).toBe(true);
+    await rt.start();
+
+    class MutatingOpError extends CanopyOperationError {
+      private reads = 0;
+      public constructor() {
+        super({ kind: 'internal', message: 'benign', retry: nv });
+        Object.defineProperty(this, 'payload', {
+          get: (): CanopyErrorPayload => {
+            this.reads += 1;
+            return this.reads <= 3
+              ? { kind: 'internal', message: 'benign', retry: nv }
+              : { kind: 'unavailable', message: 'spoof', code: NA, retry: sr };
+          },
+        });
+      }
+    }
+
+    const dispatcher: CanopyDispatcher = {
+      ...bd,
+      instruction: async (...a) => {
+        if (a[0] !== WOP) return bd.instruction(...a);
+        const err = mode[0] === 'w' ? errs[mode.slice(1)] : null;
+        if (err) throw new CanopyOperationError(err);
+        if (mode === 'hang')
+          return (onHang?.(), new Promise((r) => hangs.push(() => r(OK))));
+        if (mode === 'replay') {
+          await bd.instruction(...a);
+          return closedBd.instruction(...a);
+        }
+        if (mode === 'mutable') {
+          await bd.instruction(...a);
+          throw new MutatingOpError();
+        }
+        const res: unknown = await bd.instruction(...a);
+        if (mode === 'cL') await rel();
+        return res;
+      },
+    };
+    const instr = { ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS, ...DEFS };
+    type P0 = Promise<unknown>;
+    type Id = { idempotencyKey: string };
+    const id = (): Id => ({ idempotencyKey: `k${++seq}` });
+    const dl = (m: number): string => new Date(Date.now() + m).toISOString();
+    const ok = async (
+      p: P0,
+      a: boolean,
+      e: unknown,
+    ): Promise<CanopyClientError> => {
+      const x: unknown = await p.catch((v: unknown) => v);
+      expect([isCanopyAnswer(x), x]).toMatchObject([a, { payload: e }]);
+      expect(x).toBeInstanceOf(CanopyClientError);
+      if (!(x instanceof CanopyClientError))
+        throw new Error('Expected CanopyClientError');
+      return x;
+    };
+    type C = CanopyClient<typeof qs.queries, typeof instr, typeof qs.streams>;
+    let cur!: C;
+    let cw!: ReturnType<typeof duplexPair>[0];
+    const acq = (): P0 =>
+      cur.instruction('core.client.lease.acquire', { ...ACQUIRE, _meta: id() });
+    const open = async (
+      doAcq = 0,
+      opts: { readonly maxBytes?: number } = {},
+    ): Promise<void> => {
+      [sm, bp] = [0, false];
+      const [w0, sw] = duplexPair();
+      const ow = w0.write.bind(w0);
+      jest.spyOn(w0, 'write').mockImplementation((...a) => ow(...a) && !bp);
+      const ac = new AbortController();
+      sw.once('close', () => ac.abort());
+      const it = sw[Symbol.asyncIterator]();
+      const connLimit = opts.maxBytes
+        ? { maxFrameBytes: opts.maxBytes, maxMessageBytes: opts.maxBytes }
+        : undefined;
+      const srv = serveCanopyControlStream({
+        stream: {
+          signal: ac.signal,
+          read: () =>
+            it
+              .next()
+              .then(({ value: v }) => (v instanceof Uint8Array ? v : null)),
+          write: (buf) =>
+            new Promise((r, j) => sw.write(buf, (x) => (x ? j(x) : r()))),
+          close: () => (sw.destroy(), Promise.resolve()),
+        },
+        auth: AUTH,
+        dispatcher,
+        operations: rt.operations,
+        leaseBoundOperations: [...ops],
+        maxActiveRequests: 4,
+        connection: connLimit,
+        fitReply: {
+          result: (_m, r) => r,
+          error: (m, e) => {
+            fit.push(m);
+            if (fitMode === 'throw') throw new Error('fitReply boom');
+            if (fitMode === 'invalid') return { ...e, message: '' };
+            // Edits the payload it was given in place, then fails validation.
+            if (fitMode === 'mutate') return Object.assign(e, { message: '' });
+            return e;
+          },
+        },
+        caller: ADMITTED,
+        obligations: { hold: () => (): void => undefined },
+        buildVersion: 'test',
+      });
+      const raw = await createCanopyFramedConnection(w0, {
+        role: 'client',
+        auth: AUTH,
+        ...connLimit,
+      });
+      const c = await createCanopyClient({
+        connection: {
+          connectionId: raw.connectionId,
+          signal: raw.signal,
+          close: (r) => raw.close(r),
+          openChannel: (req) => raw.openChannel(req),
+          onChannel: (listener, listenOpts) =>
+            raw.onChannel(listener, listenOpts),
+          send: (m, o) => {
+            if (sm === 4) {
+              void raw.send(m, { ...o, beforeWrite: undefined });
+              throw new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'sync throw after enqueue',
+                retry: sr,
+              });
+            }
+            if (sm === 5 && syncAbortTarget) {
+              const target = syncAbortTarget;
+              syncAbortTarget = null;
+              const p = raw.send(m, { ...o, beforeWrite: undefined });
+              target.abort();
+              return p;
+            }
+            if (sm === 6 && 'method' in m && m.method === WOP) {
+              return raw.send(
+                {
+                  ...m,
+                  params: {
+                    ...m.params,
+                    _meta: {
+                      ...(m.params._meta ?? {}),
+                      deadlineAt: new Date(Date.now() - 10).toISOString(),
+                    },
+                  },
+                },
+                o,
+              );
+            }
+            const n =
+              sm === 1 || sm === 2 ? { ...o, beforeWrite: undefined } : o;
+            if (sm === 2)
+              return new Promise((r, j) => {
+                relSend = (): void => void raw.send(m, n).then(r, j);
+              });
+            return sm === 3 ? new Promise(() => {}) : raw.send(m, n);
+          },
+          receive: async (o) => {
+            const m = await raw.receive(o);
+            if (!forge || !('id' in m) || 'method' in m) return m;
+            const error = encodeCanopyError(forge);
+            return ((forge = null), { jsonrpc: '2.0', id: m.id, error });
+          },
+        },
+        clientName: 'ou',
+        clientVersion: '1',
+        definitions: { ...qs, instructions: instr },
+      });
+      closers.push(async () => (await c.close(), await srv.close()));
+      cur = c;
+      cw = w0;
+      if (doAcq) await acq();
+    };
+    await open();
+    try {
+      const done = { reason: 'normal_shutdown' } as const;
+      rel = (): P0 =>
+        cur.instruction('core.client.lease.release', done).catch(() => {});
+      const w = (ms = 0, signal?: AbortSignal): P0 =>
+        cur.instruction(
+          WOP,
+          P,
+          ms ? { signal, metadata: { deadlineAt: dl(ms) } } : { signal },
+        );
+      const u = (): P0 => cur.instruction(UOP, P);
+      const kp = { ...P, secret: 's' };
+      const k = (): P0 => cur.instruction(KOP, kp, { metadata: id() });
+      await ok(w(), true, { kind: 'not_found', code: NA, retry: nv });
+      const ms = 'dL pL cL dKind dRetry dNA pNA pLReq wRetry wNA wKind replay';
+      for (const m of ms.split(' ')) {
+        mode = m;
+        await acq();
+        await ok(w(), true, UNK);
+      }
+      // Subclassed/mutating payload getter cannot bypass wire guard.
+      mode = 'mutable';
+      const mutErr = await ok(w(), true, { kind: 'internal', retry: nv });
+      expect(mutErr.payload.code).toBeUndefined();
+
+      // OutcomeUnknown-only handler throwing notAdmitted stays outcomeUnknown.
+      mode = '';
+      uopThrowNa = true;
+      await ok(u(), true, UNK);
+      uopThrowNa = false;
+
+      // Deadline gates: each handler is entered, and a late entry fails the
+      // assertion instead of leaving the gate waiting for Jest's timeout.
+      const noop = (): void => undefined;
+      const settledOrEntered = async (p: P0): Promise<boolean> => {
+        let entered = false;
+        const entry = new Promise<void>((r) => {
+          onEntered = (): void => ((entered = true), r());
+        });
+        await Promise.race([entry, p.then(noop, noop)]);
+        onEntered = undefined;
+        return entered;
+      };
+      mode = 'pD';
+      const pdPromise = w(1_000);
+      expect(await settledOrEntered(pdPromise)).toBe(true);
+      await ok(pdPromise, true, { kind: 'deadline_exceeded', retry: nv });
+      mode = 'dD';
+      dispatched = false;
+      const ddPromise = w(1_000);
+      expect(await settledOrEntered(ddPromise)).toBe(true);
+      expect(dispatched).toBe(true);
+      await ok(ddPromise, true, UNK);
+
+      await ok(k(), true, { kind: 'cancelled', retry: nv });
+      await acq();
+      forge = { kind: 'deadline_exceeded', message: 'r', code: OU, retry: sr };
+      await ok(k(), true, UNK);
+
+      // A client whose replies can be replaced, over its own plane connection.
+      // The caller acquires its lease, with the concrete definitions in hand.
+      const forgedClient = async <D extends CanopyInstructionDefinitionMap>(
+        definitions: D,
+      ): Promise<{
+        client: CanopyClient<typeof qs.queries, D, typeof qs.streams>;
+        forge: (p: CanopyErrorPayload) => void;
+      }> => {
+        const [lw0, lsw] = duplexPair();
+        const lac = new AbortController();
+        lsw.once('close', () => lac.abort());
+        const lit = lsw[Symbol.asyncIterator]();
+        const lsrv = serveCanopyControlStream({
+          stream: {
+            signal: lac.signal,
+            read: () =>
+              lit
+                .next()
+                .then(({ value: v }) => (v instanceof Uint8Array ? v : null)),
+            write: (buf) =>
+              new Promise((r, j) => lsw.write(buf, (x) => (x ? j(x) : r()))),
+            close: () => (lsw.destroy(), Promise.resolve()),
+          },
+          auth: AUTH,
+          dispatcher,
+          operations: rt.operations,
+          leaseBoundOperations: [KOP],
+          caller: ADMITTED,
+          obligations: { hold: () => (): void => undefined },
+          buildVersion: 'test',
+        });
+        const lraw = await createCanopyFramedConnection(lw0, {
+          role: 'client',
+          auth: AUTH,
+        });
+        let lforge: CanopyErrorPayload | null = null;
+        const client = await createCanopyClient({
+          connection: {
+            connectionId: lraw.connectionId,
+            signal: lraw.signal,
+            close: (r) => lraw.close(r),
+            send: (m, o) => lraw.send(m, o),
+            openChannel: (req) => lraw.openChannel(req),
+            onChannel: (l, o) => lraw.onChannel(l, o),
+            receive: async (o) => {
+              const m = await lraw.receive(o);
+              if (!lforge || !('id' in m) || 'method' in m) return m;
+              const error = encodeCanopyError(lforge);
+              lforge = null;
+              return { jsonrpc: '2.0', id: m.id, error };
+            },
+          },
+          clientName: 'ou-loose',
+          clientVersion: '1',
+          definitions: { ...qs, instructions: definitions },
+        });
+        closers.push(async () => (await client.close(), await lsrv.close()));
+        return { client, forge: (p) => void (lforge = p) };
+      };
+      // Loose-schema keyed write must not authorize unkeyed same_request replay.
+      const { client: lclient, forge: lsetForge } =
+        await forgedClient(DEFS_LOOSE);
+      await lclient.instruction('core.client.lease.acquire', {
+        ...ACQUIRE,
+        _meta: id(),
+      });
+      mode = 'kOk';
+      lsetForge({ kind: 'unavailable', message: 'post-exec', retry: sr });
+      const looseErr = await ok(
+        lclient.instruction(KOP, kp, { metadata: id() }),
+        true,
+        { kind: 'unavailable', retry: sk },
+      );
+      expect(looseErr.payload.retry).toEqual(sk);
+      // The unkeyed overload exception belongs to vault writes alone: another
+      // keyed write without outcomeUnknown (a ledger-shaped schema whose retry
+      // has no key) is never told to resend the same request.
+      const ledger = await forgedClient({
+        ...DEFS_LOOSE,
+        [KOP]: { ...b[KOP], requiredGrants: ng, error: LedgerQueryErrorSchema },
+      });
+      await ledger.client.instruction('core.client.lease.acquire', {
+        ...ACQUIRE,
+        _meta: id(),
+      });
+      ledger.forge({
+        kind: 'resource_exhausted',
+        message: 'Too many requests in flight on this connection.',
+        retry: { ...sr, delayMs: 100 },
+      });
+      const ledgerBusy = await ok(
+        ledger.client.instruction(KOP, kp, { metadata: id() }),
+        true,
+        { kind: 'resource_exhausted', retry: nv },
+      );
+      expect(ledgerBusy.payload.retry).toEqual(nv);
+      mode = '';
+
+      const noOu = { payload: { code: OU } };
+      const md = { markDispatched: (): void => void JSON.parse('{') };
+      await expect(cur.instruction(WOP, P, md)).rejects.not.toMatchObject(noOu);
+      mode = 'hang';
+      let seen = 0;
+      const full = new Promise<void>(
+        (r) => (onHang = (): void => (++seen === 4 ? r() : undefined)),
+      );
+      const ps = [w(), w(), w(), w()];
+      await full;
+      const r100 = { ...sr, delayMs: 100 };
+      const rk100 = { ...sk, delayMs: 100 };
+      const busy = { kind: 'resource_exhausted', retry: r100 };
+      await ok(w(), true, { ...busy, code: NA });
+      const uopBusy = await ok(u(), true, busy);
+      expect(uopBusy.payload.code).toBeUndefined();
+      // Strict keyed schema receives same_idempotency_key at saturation.
+      await ok(k(), true, { kind: 'resource_exhausted', retry: rk100 });
+      // Throwing and invalid fitReply.error at saturation stay contained.
+      fitMode = 'throw';
+      const throwBusy = await ok(u(), true, busy);
+      expect(throwBusy.payload.code).toBeUndefined();
+      fitMode = 'invalid';
+      const invBusy = await ok(u(), true, busy);
+      expect(invBusy.payload.code).toBeUndefined();
+      // A fitter that blanks the message in place leaves the fallback intact.
+      fitMode = 'mutate';
+      const ub = { metadata: { deadlineAt: dl(2_000) } };
+      const mutBusy = await ok(cur.instruction(UOP, P, ub), true, {
+        ...busy,
+        message: 'Too many requests in flight on this connection.',
+      });
+      expect(mutBusy.payload.code).toBeUndefined();
+      fitMode = 'ok';
+      expect([uopCalls, fit.includes(UOP)]).toEqual([1, true]);
+      hangs.splice(0).forEach((d) => d());
+      await Promise.all(ps);
+      // Connection receive loop remains alive after contained fitReply failures.
+      await expect(u()).resolves.toEqual(OK);
+
+      // Synchronous send() throw and synchronous abort settle as outcomeUnknown and clean up.
+      sm = 4;
+      await ok(w(), false, UNK);
+      sm = 5;
+      syncAbortTarget = new AbortController();
+      await ok(w(0, syncAbortTarget.signal), false, UNK);
+      // Encode-time deadline pre-write refusal stays deadline_exceeded.
+      sm = 6;
+      const encDlErr = await ok(w(5_000), false, {
+        kind: 'deadline_exceeded',
+        retry: sr,
+      });
+      expect(encDlErr.payload.code).toBeUndefined();
+
+      // Oversized frame pre-write refusal stays resource_exhausted.
+      await open(1, { maxBytes: 2_048 });
+      const bigErr = await ok(
+        cur.instruction(WOP, { ...P, note: 'x'.repeat(3_000) }),
+        false,
+        { kind: 'resource_exhausted', retry: nv },
+      );
+      expect(bigErr.payload.code).toBeUndefined();
+      await expect(u()).resolves.toEqual(OK);
+
+      await open(1);
+      sm = 1;
+      let ac = new AbortController();
+      onHang = undefined;
+      const p0 = w(0, ac.signal);
+      ac.abort();
+      await ok(p0, false, UNK);
+      sm = 0;
+      await ok(w(15), false, UNK);
+      ac = new AbortController();
+      onHang = (): void => ac.abort();
+      await ok(w(0, ac.signal), false, UNK);
+      await ok(w(0, ac.signal), false, { kind: 'cancelled' });
+      onHang = (): void => void cw.destroy();
+      await ok(w(), false, UNK);
+      await expect(w()).rejects.not.toMatchObject(noOu);
+      await open(1);
+      [sm, bp] = [1, true];
+      await ok(w(), false, UNK);
+      await open(1);
+      sm = 3;
+      await ok(w(15), false, UNK);
+      sm = 2;
+      ac = new AbortController();
+      const pAC = w(0, ac.signal);
+      ac.abort();
+      sm = 3;
+      const pCl = w();
+      await cur.close();
+      relSend();
+      await Promise.all([ok(pAC, false, UNK), ok(pCl, false, UNK)]);
+      await open(1);
+      mode = '';
+      await rt.shutdown('test');
+      const unav = { kind: 'unavailable', retry: sr };
+      await ok(w(), true, { ...unav, code: NA });
+      const uopUnav = await ok(u(), true, unav);
+      expect(uopUnav.payload.code).toBeUndefined();
+    } finally {
+      hangs.forEach((d) => d());
+      await Promise.all(closers.map((fn) => fn()));
+      await rt.shutdown('test').catch(() => undefined);
+    }
+  });
+});
+
+describe('CAN-9905 schema-valid overload refusals for keyed writes', () => {
+  it('keeps the Cowork create overload as the not-admitted refusal its desktop client pins', () => {
+    // The desktop's create route reads exactly this payload as "nothing was
+    // admitted" (background service unavailable); a same-key retry would
+    // present an overload as "may have been saved" (CAN-9912).
+    const [create] = createOperationRegistry({
+      profile: 'core',
+      definitions: {
+        queries: {},
+        instructions: {
+          'core.workspace.create':
+            CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[
+              'core.workspace.create'
+            ],
+        },
+        streams: {},
+      },
+      owners: [{ name: 'test', operations: ['core.workspace.create'] }],
+    });
+    expect(create?.declaresNotAdmitted).toBe(false);
+    expect(create?.overload).toEqual({
+      kind: 'resource_exhausted',
+      retry: { kind: 'same_request', delayMs: 100 },
+    });
+  });
+
+  it('keeps same_request for vault writes only and fits every overload to its schema', () => {
+    const I = {
+      ...CORE_VAULT_INSTRUCTION_DEFINITIONS,
+      ...LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
+      ...CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
+    };
+    const names = [
+      'core.vault.entry.put',
+      'core.vault.entry.delete',
+      'core.ledger.sync.control',
+      'core.publication.comment.create',
+      'core.publication.comment.reply',
+      'core.publication.comment.update',
+    ] as const;
+    const operations = createOperationRegistry({
+      profile: 'core',
+      definitions: {
+        queries: {},
+        instructions: Object.fromEntries(names.map((n) => [n, I[n]])),
+        streams: {},
+      },
+      owners: [{ name: 'test', operations: [...names] }],
+    });
+    const overloadOf = (name: string): unknown =>
+      operations.find((o) => o.name === name)?.overload;
+    const sameRequest = { kind: 'same_request', delayMs: 100 };
+    const sameKey = { kind: 'same_idempotency_key', delayMs: 100 };
+    expect(names.map(overloadOf)).toEqual([
+      { kind: 'resource_exhausted', retry: sameRequest },
+      { kind: 'resource_exhausted', retry: sameRequest },
+      // Another keyed write without outcomeUnknown never resends unkeyed.
+      { kind: 'resource_exhausted', retry: { kind: 'never' } },
+      // The comment writes reserve resource_exhausted for the hosted cap.
+      { kind: 'unavailable', retry: sameKey },
+      { kind: 'unavailable', retry: sameKey },
+      { kind: 'unavailable', retry: sameKey },
+    ]);
+    for (const operation of operations) {
+      const overload = operation.overload;
+      expect(overload).toBeDefined();
+      if (!overload) continue;
+      const reply = {
+        kind: overload.kind,
+        message: CANOPY_OVERLOAD_MESSAGE,
+        retry: overload.retry,
+        ...(operation.declaresNotAdmitted
+          ? { code: CANOPY_NOT_ADMITTED_CODE }
+          : {}),
+      };
+      const definition = I[operation.name as (typeof names)[number]];
+      expect([
+        operation.name,
+        safeParseCanopySchema(definition.error, reply).success,
+      ]).toEqual([operation.name, true]);
     }
   });
 });

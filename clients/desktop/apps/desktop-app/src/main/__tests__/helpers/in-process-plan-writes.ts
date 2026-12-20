@@ -1,14 +1,24 @@
+import { open, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
+import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
+import { isImportablePlanFile } from '@canopy/desktop-shared/importable-plan-file';
 import type * as CorePlans from '@canopy/core-runtime/node/plans';
 import type * as DaemonPlanReads from '@canopy/core-runtime/node/plans/daemon-plan-reads';
 import type * as PlanRecords from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   DetectedPlanClearParamsSchema,
+  PLAN_ERROR_CODES,
   PlanCommentsRefreshParamsSchema,
   PlanCommentsSaveParamsSchema,
   PlanCreateParamsSchema,
   PlanDeleteParamsSchema,
+  PlanImportParamsSchema,
   PlanRecordWriteParamsSchema,
+  PlanShareParamsSchema,
+  PlanShareSyncParamsSchema,
+  PlanUnshareParamsSchema,
   PlanUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import type * as PlanWriteRoute from '../../lib/daemon-plan-write-route';
@@ -16,6 +26,8 @@ import type * as DetectedPlanWriteRoute from '../../lib/daemon-plan-detected-wri
 import type * as DaemonDetectedPlans from '@canopy/core-runtime/node/plans/daemon-detected-plans';
 import { getDataDir } from '../../lib/paths';
 import * as resolveWorktree from '../../lib/resolve-worktree';
+import * as workspaceRegistry from '../../lib/workspace-registry';
+import * as botEntryGuard from '../../bots/bot-entry-guard';
 
 /**
  * The daemon's tracked-plans writer (CAN-9910) run in process, for goldens
@@ -110,6 +122,138 @@ export function inProcessPlanWriteRoute(
       send(() => writer.update(PlanUpdateParamsSchema.parse(wire(params)))),
     deletePlanOnDaemon: (params) =>
       send(() => writer.delete(PlanDeleteParamsSchema.parse(wire(params)))),
+    importPlanOnDaemon: (params) =>
+      send(async () => {
+        const parsed = PlanImportParamsSchema.parse(wire(params));
+        const { projectId, worktreeId } = parsed.scope;
+        const isRoot =
+          parsed.repoId === WORKSPACE_ROOT_REPO_ID ||
+          parsed.repoId === '__worktree__' ||
+          (parsed.repoId === projectId &&
+            workspaceRegistry.getWorkspaceType(projectId) === 'single-repo');
+        const cwd = isRoot
+          ? resolveWorktree.resolveWorktreeCwd(projectId, worktreeId)
+          : resolveWorktree.resolveWorktreeCwd(
+              projectId,
+              worktreeId,
+              parsed.repoId,
+            );
+        const resolvedFilePath = resolve(cwd, parsed.path);
+        const failPath = (
+          cause?: unknown,
+          message = 'Could not read the selected file.',
+        ): never => {
+          throw new CanopyOperationError(
+            {
+              kind: 'invalid_argument',
+              code: PLAN_ERROR_CODES.IMPORT_PATH,
+              message,
+              details: { reason: 'IMPORT_PATH' },
+              retry: { kind: 'never' },
+            },
+            cause,
+          );
+        };
+        if (isAbsolute(parsed.path)) {
+          failPath(
+            undefined,
+            'Plan import paths must be relative to the worktree.',
+          );
+        }
+        if (!isImportablePlanFile(basename(resolvedFilePath))) {
+          failPath(
+            undefined,
+            'Only Markdown (.md) and plain text (.txt) plan documents can be imported.',
+          );
+        }
+        try {
+          await botEntryGuard.guardBotEntry(projectId, [resolvedFilePath]);
+        } catch (cause) {
+          failPath(cause);
+        }
+        const rel = relative(cwd, resolvedFilePath);
+        if (
+          rel === '' ||
+          rel === '..' ||
+          rel.startsWith(`..${sep}`) ||
+          isAbsolute(rel)
+        ) {
+          failPath(
+            undefined,
+            'Plan import path must stay inside the worktree.',
+          );
+        }
+        let realCwd = '';
+        let realFile = '';
+        try {
+          realCwd = await realpath(cwd);
+          realFile = await realpath(resolvedFilePath);
+        } catch (cause) {
+          failPath(cause);
+        }
+        const realRel = relative(realCwd, realFile);
+        if (
+          realRel === '' ||
+          realRel === '..' ||
+          realRel.startsWith(`..${sep}`) ||
+          isAbsolute(realRel)
+        ) {
+          failPath(
+            undefined,
+            'Plan import path must stay inside the worktree.',
+          );
+        }
+        let content = '';
+        const handle = await open(
+          realFile,
+          constants.O_RDONLY |
+            (typeof constants.O_NOFOLLOW === 'number'
+              ? constants.O_NOFOLLOW
+              : 0),
+        ).catch((cause) => failPath(cause));
+        try {
+          const stats = await handle.stat();
+          if (!stats.isFile()) failPath();
+          content = await handle.readFile({ encoding: 'utf8' });
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
+        return writer.create({
+          scope: parsed.scope,
+          source: 'imported',
+          content,
+          sourceFilePath: rel.split(sep).join('/'),
+          sourceRepoId: isRoot ? WORKSPACE_ROOT_REPO_ID : parsed.repoId,
+          ...(parsed.initiationSource
+            ? { initiationSource: parsed.initiationSource }
+            : {}),
+        });
+      }),
+    sharePlanOnDaemon: (params) => {
+      PlanShareParamsSchema.parse(wire(params));
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'No Cloud share coordinator in this in-process golden.',
+          retry: { kind: 'never' },
+        }),
+      );
+    },
+    unsharePlanOnDaemon: (params) => {
+      PlanUnshareParamsSchema.parse(wire(params));
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'No Cloud share coordinator in this in-process golden.',
+          retry: { kind: 'never' },
+        }),
+      );
+    },
+    syncSharedPlanOnDaemon: (params) => {
+      PlanShareSyncParamsSchema.parse(wire(params));
+      return Promise.resolve({ queued: false });
+    },
+    subscribePlanShareEventsOnDaemon: () => (): void => undefined,
     writePlanRecordOnDaemon: (params) =>
       send(() =>
         writer.recordWrite(PlanRecordWriteParamsSchema.parse(wire(params))),

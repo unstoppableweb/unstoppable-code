@@ -56,6 +56,12 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   Record<string, ElectronMainClientEntry>
 > = {
   'electron-main:agent-providers': shared(READS),
+  // CAN-9912: activity output polling, background tasks, and clone jobs.
+  'electron-main:activity-output-polling': shared(),
+  'electron-main:activity-output-polling-events': events(),
+  'electron-main:activity-bg-tasks': shared(),
+  'electron-main:clone-jobs': shared(),
+  'electron-main:clone-jobs-events': events(),
   // CAN-9909: the provider usage snapshot is keyed by main's publisher id,
   // never by the lease, so it rides the shared session.
   'electron-main:provider-usage': shared(),
@@ -75,6 +81,7 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:catalog-plugin-writes': shared(),
   'electron-main:catalog-source-list': shared(READS),
   'electron-main:chat-attachment-preview': shared(READS),
+  'electron-main:chat-plugins': shared(),
   'electron-main:chat-lifecycle': shared(),
   'electron-main:chat-live-turns': shared(),
   'electron-main:chat-messaging': shared(),
@@ -118,15 +125,21 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:mcp-servers': shared(),
   'electron-main:memory-chats': shared(READS),
   'electron-main:memory-consolidation-run': shared(),
+  // CAN-9910: summary regeneration and manual refresh keyed instructions.
+  'electron-main:summary-writes': shared(),
   'electron-main:memory-explorer': shared(),
   'electron-main:memory-import': shared(),
   'electron-main:memory-reads': shared(READS),
+  // CAN-9913: Personal AI gateway per-computer opt-outs; nothing keyed by the id.
+  'electron-main:model-gateway-device-use': shared(),
   'electron-main:model-harness-overrides': shared(),
   'electron-main:observability-diagnostics': shared(),
   'electron-main:observability-reads': shared(READS),
   'electron-main:opencode': shared(),
   // CAN-9912: the PR watcher refresh ledger; nothing keyed by the id.
   'electron-main:pr-watch-ledger': shared(),
+  // CAN-9912 row 21: the legacy PR split map read; nothing keyed by the id.
+  'electron-main:pr-split-map': shared(READS),
   // CAN-9912 L6: the external project imports ledger; nothing keyed by the id.
   'electron-main:external-project-ledger': shared(),
   'electron-main:operation-cancel': shared(),
@@ -144,6 +157,9 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:search-reads': shared(READS),
   'electron-main:source-repository-star': shared(),
   'electron-main:speech-models': shared(),
+  'electron-main:terminal-profiles': shared(READS),
+  'electron-main:personal-upgrade-list': shared(READS),
+  'electron-main:adhoc-join-options': shared(READS),
   'electron-main:terminal-settings': shared(),
   'electron-main:workspace-hook-settings': shared(),
   'electron-main:workspace-instruction-reads': shared(READS),
@@ -159,17 +175,22 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:worktree-branch-rename': shared(),
   'electron-main:worktree-hook-pauses': shared(),
   'electron-main:worktree-settings': shared(),
+  // CAN-9912: Work Entry lifecycle writes (create, full update, delete); keyed per request.
+  'electron-main:work-entry-lifecycle': shared(),
   // Held PRs (Ruling 21:34-B and follow-ups), reviewed on their heads.
   'electron-main:catalog-selection': shared(), // #13305
   'electron-main:process-pids': shared(), // #13641
   'electron-main:codex-seeds': shared(), // CAN-9909 P4a
   'electron-main:claude-worker-runtime': shared(), // CAN-9909 W-a1'
+  'electron-main:command-spools': shared(), // CAN-9909 spools
   'electron-main:automation-runs': shared(), // #12847, #13618
   'electron-main:pipeline-packages': shared(), // #12847
   'electron-main:automation-store': shared(), // #13618
+  'electron-main:automation-manage': shared(), // CAN-9910 W611
   'electron-main:watcher-store': events(
     'unary watcher store calls plus live admission confirmation stream',
   ), // CAN-9910 advwatch S2
+  'electron-main:watcher-control': shared(), // CAN-9910 watcher control & agent ops
   'electron-main:chat-live-turns-reads': shared(READS), // #13662
   'electron-main:cursor-connection': shared(), // #13620
   'electron-main:collection-entries': shared(), // #13670
@@ -211,6 +232,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   ),
   // CAN-9912 L6: the external project import's provider presence query.
   'electron-main:external-provider-presence': shared(READS),
+  // CAN-9912 L6: the Create shared project dialog's preview.
+  'electron-main:shared-multi-repo-prepare': shared(READS),
   // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.
   'electron-main:github-repositories': shared(READS),
   // CAN-9910: the Slack interest terms tab list/remove and relevance snapshot.
@@ -224,6 +247,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // (streams) plus the spaces publish, refresh and set it relays (unary).
   'electron-main:space-notifications': events(),
   'electron-main:search-updates': events(), // CAN-9199 B2: core.search.indexChanged
+  // CAN-9910: core.plan.share.events long-lived stream, kept apart from plan writes.
+  'electron-main:plan-share-events': events(),
 
   'electron-main:workspace-preflight': {
     lane: 'pinned',
@@ -247,6 +272,11 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
     lane: 'pinned',
     reason: 'host bridge subscribes and responds by client id',
   },
+  // CAN-9911: sole `<data>/skills` writer peer bridge + mutations on one pinned connection.
+  'electron-main:skill-write': {
+    lane: 'pinned',
+    reason: 'skill host bridge subscribes and responds by client id',
+  },
   'electron-main:chat-scope': {
     lane: 'pinned',
     reason:
@@ -256,6 +286,11 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
     lane: 'pinned',
     reason:
       "window terminal sockets close when their issuer's lease ends (window-admission.ts)",
+  },
+  // CAN-9911: the MCP proxy host responder and the proxy port ops on one connection.
+  'electron-main:mcp-proxy': {
+    lane: 'pinned',
+    reason: 'MCP proxy host bridge subscribes and responds by client id',
   },
   'electron-main:workspace-items': {
     lane: 'pinned',
@@ -315,6 +350,10 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:telemetry-sharing': {
     lane: 'dedicated',
     reason: '#13600: closes its own session after a failed connect',
+  },
+  'electron-main:telemetry-sync': {
+    lane: 'dedicated',
+    reason: 'CAN-9905: telemetry sync proven-peer session + status stream',
   },
   'electron-main:pipeline-owner': {
     lane: 'owner',

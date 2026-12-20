@@ -13,48 +13,20 @@ import {
 } from './daemon-cursor-route';
 
 /**
- * Whether Cursor is connected. core-daemon is the one writer of
- * `cursorEnabled` (CAN-9909, RC-10), so its `core.cursor.connection.status.get`
- * answers. Only when the daemon could not take the call (nothing was sent)
- * does main fall back to its own read-only view of the preferences document;
- * any other daemon failure propagates.
+ * Fallback read-only preferences lookup used ONLY when `core-daemon` could
+ * not take `core.cursor.connection.runtimeStatus.get` (nothing was sent) and
+ * `requireDaemon` is not set.
  */
-async function readCursorEnabled(options?: {
+async function readLocalFallbackEnabled(options?: {
   allowPreferenceRecovery?: boolean;
-  requireDaemon?: boolean;
-}): Promise<{ enabled: boolean; fromDaemon: boolean }> {
-  try {
-    const answer = await queryCursorConnectionOnDaemon(
-      'core.cursor.connection.status.get',
-      {},
-    );
-    // A Disconnect an earlier version queued and the daemon hasn't taken
-    // yet still holds: Cursor reads as off until it lands or a newer
-    // committed Connect supersedes it.
-    return {
-      enabled: answer.enabled && !hasQueuedDaemonOwnedTurnOff('cursorEnabled'),
-      fromDaemon: true,
-    };
-  } catch (error) {
-    if (
-      options?.requireDaemon === true ||
-      !(error instanceof CursorDaemonUnavailableError)
-    )
-      throw error;
-  }
+}): Promise<boolean> {
   if (options?.allowPreferenceRecovery === false) {
     const read = await readPreferencesFileDetailed();
-    return {
-      enabled:
-        read.authority !== 'unreadable' &&
-        Boolean(read.preferences.cursorEnabled),
-      fromDaemon: false,
-    };
+    return (
+      read.authority !== 'unreadable' && Boolean(read.preferences.cursorEnabled)
+    );
   }
-  return {
-    enabled: Boolean((await readPreferencesFile()).cursorEnabled),
-    fromDaemon: false,
-  };
+  return Boolean((await readPreferencesFile()).cursorEnabled);
 }
 
 export interface CursorStatusReadOptions {
@@ -67,21 +39,53 @@ export interface CursorStatusReadOptions {
 }
 
 /**
- * The status and whether core-daemon answered `cursorEnabled`. Only a
- * daemon answer may mark Cursor available (CAN-9909): main's local copy can
- * be shown while the daemon is lost, never trusted.
+ * The status and whether core-daemon answered it. core-daemon serves
+ * `core.cursor.connection.runtimeStatus.get` (combining `cursorEnabled` with
+ * pinned runtime inspection). Only when the daemon could not take the call
+ * (nothing sent) and `requireDaemon` is not set does main fall back to its
+ * own read-only view (`fromDaemon: false`), which never marks Cursor
+ * available for send preflight or Remote Control.
  */
 export async function readCursorConnectionStatus(
   options?: CursorStatusReadOptions,
 ): Promise<{ status: CursorConnectionStatus; fromDaemon: boolean }> {
+  try {
+    const answer = await queryCursorConnectionOnDaemon(
+      'core.cursor.connection.runtimeStatus.get',
+      {},
+    );
+    // A Disconnect an earlier version queued and the daemon hasn't taken
+    // yet still holds: Cursor reads as off until it lands or a newer
+    // committed Connect supersedes it.
+    const enabled =
+      answer.enabled && !hasQueuedDaemonOwnedTurnOff('cursorEnabled');
+    return {
+      status: {
+        supported: answer.supported,
+        installed: answer.installed,
+        enabled,
+        version: answer.version,
+        phase: enabled && answer.installed ? 'connected' : 'idle',
+        ...(answer.archiveBytes !== undefined
+          ? { archiveBytes: answer.archiveBytes }
+          : {}),
+      },
+      fromDaemon: true,
+    };
+  } catch (error) {
+    if (
+      options?.requireDaemon === true ||
+      !(error instanceof CursorDaemonUnavailableError)
+    )
+      throw error;
+  }
   const artifact = getCursorRuntimeArtifact();
-  const [state, read] = await Promise.all([
+  const [state, enabled] = await Promise.all([
     cursorRuntimeInstalled(),
-    readCursorEnabled(options),
+    readLocalFallbackEnabled(options),
   ]);
   const supported = Boolean(artifact) && state.supported;
   const installed = supported && state.installed;
-  const { enabled } = read;
   return {
     status: {
       supported,
@@ -91,7 +95,7 @@ export async function readCursorConnectionStatus(
       phase: enabled && installed ? 'connected' : 'idle',
       ...(artifact ? { archiveBytes: artifact.archiveBytes } : {}),
     },
-    fromDaemon: read.fromDaemon,
+    fromDaemon: false,
   };
 }
 

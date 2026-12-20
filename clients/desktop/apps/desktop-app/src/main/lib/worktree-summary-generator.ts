@@ -132,6 +132,8 @@ export interface WorktreeSummaryGeneratorOptions {
    * how much to summarize, not who asked.
    */
   userInitiated?: boolean;
+  /** Cancels in-flight provider queries and stops retries when aborted. */
+  signal?: AbortSignal;
 }
 
 interface GeneratedWorktreeSummary {
@@ -238,6 +240,9 @@ export async function generateWorktreeSummary(
   let accumulatedUsage: HelperUsage = {};
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (options.signal?.aborted) {
+      return { summary: null, displayLabel: null, usage: accumulatedUsage };
+    }
     try {
       const result = await runHelperThroughWorker({
         kind: 'worktree_summary',
@@ -245,23 +250,29 @@ export async function generateWorktreeSummary(
         scope: { workspaceId: options.projectId },
         origin: options.userInitiated === true ? 'client' : 'system',
         workOwner: workOwner,
-        launch: async () =>
+        ...(options.signal ? { signal: options.signal } : {}),
+        launch: async (workerSignal) =>
           useCodex
             ? await runCodexSummaryQuery(
                 options,
                 systemPrompt,
                 userMessage,
                 workOwner,
+                workerSignal,
               )
             : await runClaudeSummaryQuery(
                 options,
                 systemPrompt,
                 userMessage,
                 workOwner,
+                workerSignal,
               ),
         usageOf: (r) => r.usage,
       });
       accumulatedUsage = mergeHelperUsage(accumulatedUsage, result.usage);
+      if (options.signal?.aborted) {
+        return { summary: null, displayLabel: null, usage: accumulatedUsage };
+      }
       if (!result.generated) {
         continue;
       }
@@ -279,6 +290,9 @@ export async function generateWorktreeSummary(
         accumulatedUsage,
         readHelperUsage(error) ?? {},
       );
+      if (options.signal?.aborted) {
+        return { summary: null, displayLabel: null, usage: accumulatedUsage };
+      }
       if (isTransientAgentRetryExhaustedError(error)) {
         break;
       }
@@ -457,22 +471,53 @@ function buildUserMessage(options: WorktreeSummaryGeneratorOptions): string {
   return parts.join('\n');
 }
 
+function linkAbortSignal(
+  signal: AbortSignal | undefined,
+  controller: AbortController,
+): () => void {
+  if (!signal) return () => undefined;
+  if (signal.aborted) {
+    controller.abort(signal.reason);
+    return () => undefined;
+  }
+  const onAbort = (): void => {
+    controller.abort(signal.reason);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  return (): void => {
+    signal.removeEventListener('abort', onAbort);
+  };
+}
+
 async function runClaudeSummaryQuery(
   options: WorktreeSummaryGeneratorOptions,
   systemPrompt: string,
   userMessage: string,
   workOwner: WorkOwner | null,
+  workerSignal?: AbortSignal,
 ): Promise<InternalQueryResult> {
   assertHelperWorkerContext('runClaudeSummaryQuery');
+  const effectiveSignal = workerSignal ?? options.signal;
+  if (effectiveSignal?.aborted) {
+    return { generated: null, usage: {} };
+  }
+  const abortController = new AbortController();
+  const unlinkAbort = linkAbortSignal(effectiveSignal, abortController);
   // Same routing options as the Codex branch below, and load-bearing here in
   // particular: `generateWorktreeSummary` dispatches on the model's provider and
   // the default `worktreeSummaryModel` is a Claude one, so this is the path a
   // stock configuration actually takes (ECW-9091 review round 6).
-  const invocation = await resolveHelperInvocation(
-    options.model,
-    undefined,
-    buildSummaryRoutingOptions(options, workOwner),
-  );
+  let invocation: Awaited<ReturnType<typeof resolveHelperInvocation>>;
+  try {
+    invocation = await resolveHelperInvocation(
+      options.model,
+      undefined,
+      buildSummaryRoutingOptions(options, workOwner),
+    );
+  } catch (error) {
+    unlinkAbort();
+    throw error;
+  }
   try {
     if (options.observabilityTaskKey) {
       markObservedHelperTaskAiCreditsRouted(
@@ -549,6 +594,7 @@ async function runClaudeSummaryQuery(
         settingSources: ['user', 'project', 'local'],
         // Kept if the dispatcher's own mode read falls back to the SDK query.
         strictMcpConfig: true,
+        abortController,
       });
       return {
         generated: workerResult.value
@@ -568,6 +614,7 @@ async function runClaudeSummaryQuery(
       waitForQuotaRecovery: invocation.waitForQuotaRecovery,
       provider: invocation.providerType,
       model: effectiveModel,
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
       runAttempt: async (captureEvent) => {
         const thinkingOptions = buildClaudeThinkingOptions(
           options.thinkingLevel,
@@ -650,6 +697,7 @@ async function runClaudeSummaryQuery(
               type: 'json_schema',
               schema: summarySchemaFor(options),
             },
+            abortController,
             ...(resumeSessionId ? { resume: resumeSessionId } : {}),
           },
         });
@@ -736,6 +784,7 @@ async function runClaudeSummaryQuery(
         }),
     });
   } finally {
+    unlinkAbort();
     invocation.dispose?.();
   }
 }
@@ -745,15 +794,28 @@ async function runCodexSummaryQuery(
   systemPrompt: string,
   userMessage: string,
   workOwner: WorkOwner | null,
+  workerSignal?: AbortSignal,
 ): Promise<InternalQueryResult> {
+  const effectiveSignal = workerSignal ?? options.signal;
+  if (effectiveSignal?.aborted) {
+    return { generated: null, usage: {} };
+  }
+  const abortController = new AbortController();
+  const unlinkAbort = linkAbortSignal(effectiveSignal, abortController);
   const pluginRuntime =
     options.pluginRuntime ?? emptyHelperAgentPluginRuntime();
   const summaryPluginRuntime = withoutHelperAgentMcpServers(pluginRuntime);
-  const invocation = await resolveHelperInvocation(
-    options.model,
-    undefined,
-    buildSummaryRoutingOptions(options, workOwner),
-  );
+  let invocation: Awaited<ReturnType<typeof resolveHelperInvocation>>;
+  try {
+    invocation = await resolveHelperInvocation(
+      options.model,
+      undefined,
+      buildSummaryRoutingOptions(options, workOwner),
+    );
+  } catch (error) {
+    unlinkAbort();
+    throw error;
+  }
   try {
     if (options.observabilityTaskKey) {
       markObservedHelperTaskAiCreditsRouted(
@@ -812,12 +874,14 @@ async function runCodexSummaryQuery(
           }
         : undefined,
       isResult: isGeneratedWorktreeSummary,
+      abortController,
     });
     return {
       generated: result.value ? sanitizeGeneratedSummary(result.value) : null,
       usage: result.usage,
     };
   } finally {
+    unlinkAbort();
     invocation.dispose?.();
   }
 }

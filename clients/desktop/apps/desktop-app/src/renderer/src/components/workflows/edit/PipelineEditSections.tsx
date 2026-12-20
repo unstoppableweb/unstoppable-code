@@ -222,6 +222,10 @@ export function PipelineRunsSection({
   automations,
   scheduleIds,
 }: PipelineRunsSectionProps): JSX.Element {
+  const workflowNames = useMemo(
+    () => new Map(pipelines.map((entry) => [entry.id, entry.name])),
+    [pipelines],
+  );
   // A run row's Open workflow asks for one of this page's runs (CAN-5782).
   const requested = useRequestedAutomationRun(
     (activityId) => scheduleIds?.has(activityId) === true,
@@ -232,6 +236,7 @@ export function PipelineRunsSection({
     scope: automations.scope,
     automationsLoading: automations.loading,
     ...(requested ? { historyActivityId: requested.activityId } : {}),
+    workflowNames,
   });
   const executions = useExecutionFeedStore((state) => state.executions);
   const rows = useMemo(

@@ -1867,13 +1867,16 @@ export type CreateOrgMemberMultiRepoProjectResult =
  * multi-repo project can take (CAN-3546). The project's settings disable the
  * ones it cannot; adding one is still refused by the add itself.
  */
-export interface OrgMultiRepoRepositoryCheckRequest {
-  workspaceId: string;
+export type OrgMultiRepoRepositoryCheckRequest = (
+  | { workspaceId: string; organizationId?: never }
+  /** New project has no local workspace yet. */
+  | { organizationId: string; workspaceId?: never }
+) & {
   /** Local checkouts, by absolute path. */
   repoPaths?: string[];
   /** Clone URLs not cloned yet. */
   remoteUrls?: string[];
-}
+};
 
 /**
  * `outside`: the organization does not hold the repository. `neutral`: it
@@ -2938,12 +2941,35 @@ export interface LocalModelGatewayMigrationChoice {
 /** `device` replaces the account's gateway; `account` keeps it. */
 export type LocalModelGatewayMigrationDecision = 'device' | 'account';
 
-export interface ModelGatewayCredentialState {
+/**
+ * Whether a non-blank gateway key is saved. The key itself never leaves main
+ * (CAN-10596).
+ */
+export type ModelGatewayKeyStatus =
+  | {
+      hasKey: true;
+      /**
+       * @deprecated Presence marker, never the key. Kept for the unmigrated
+       * reader in useProviderConnections.ts; read `hasKey`.
+       */
+      apiKey: 'present';
+      /**
+       * The saved key as `prefix…last4`, always hiding at least four
+       * characters: a short key shows `prefix…` or only `…`.
+       */
+      maskedSuffix: string;
+    }
+  | {
+      hasKey: false;
+      /** @deprecated Presence marker; read `hasKey`. */
+      apiKey: '';
+    };
+
+export type ModelGatewayCredentialState = ModelGatewayKeyStatus & {
   secureStorageFailure?: SecureStorageFailure;
   organizationId: string;
   /** The gateway the key belongs to, when one was named. */
   gatewayId?: string;
-  apiKey: string;
   baseUrlAtSave: string;
   updatedAt?: string;
   lastValidatedAt?: string;
@@ -2956,7 +2982,7 @@ export interface ModelGatewayCredentialState {
   keyForOtherUrl?: true;
   /** This computer opted out of the Personal gateway (CAN-7657). */
   notUsedOnThisComputer?: true;
-}
+};
 
 export interface ModelGatewayCredentialValidation {
   secureStorageFailure?: SecureStorageFailure;
@@ -5020,6 +5046,7 @@ export type AddWorkspaceFromFolderCheck =
     };
 
 export interface AddWorkspaceFromRemoteRequest {
+  privateMemory?: boolean;
   remoteUrl: string;
   destinationDir: string;
   /**
@@ -10840,6 +10867,8 @@ export interface TrackedPlanShareState {
   /** Server-generated external id of the shared-plan copy. */
   remoteId: string;
   shareScope: 'private' | 'team' | 'organization';
+  /** Canopy Cloud account id that created/owns this hosted share. */
+  ownerAccountId?: string;
   /** Team target id for team-owned shares, retained for 404 recreate recovery. */
   teamId?: string;
   /** Organization target id for organization-owned shares, retained for 404 recreate recovery. */
@@ -16006,7 +16035,7 @@ export interface CanopyApi {
     cb: (event: WorkspaceWorktreesUpdatedEvent) => void,
   ) => () => void;
   createWorkspace: (
-    request: CreateNewWorkspaceRequest,
+    request: CreateNewWorkspaceRequest & { privateMemory?: boolean },
   ) => Promise<MultiRepoSidebarItem & ScriptActionsAddMetadata>;
   createTemporaryWorkspaceFromRepos: (
     request: CreateTemporaryWorkspaceFromReposRequest,

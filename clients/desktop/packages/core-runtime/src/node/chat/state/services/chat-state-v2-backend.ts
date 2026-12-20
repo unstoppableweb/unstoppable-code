@@ -4535,6 +4535,12 @@ export class ChatStateV2Backend {
         options.onPublished,
         options.onJournalDurable,
       );
+      // Re-open the child-delete fence for any restored chat that was
+      // previously removed from this scope (even when it carries no child
+      // streams, so stream-closure copy did not restore it).
+      for (const tab of importedEntries) {
+        this.storage.transcripts.childDeleteFence.restoreIfDeleted(tab.id);
+      }
       const state = await this.view(this.indexes, {
         chatIds: [indexes.live.activeTabId],
         pageOnly: true,

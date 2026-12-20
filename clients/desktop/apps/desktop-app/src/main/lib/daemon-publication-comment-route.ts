@@ -14,8 +14,13 @@ import {
   type PublicationCommentListResult,
   type PublicationCommentMarkSeenParams,
   type PublicationCommentMutationResult,
+  type PublicationRunUnshareResult,
 } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
+import {
+  classifyError,
+  readErrorClassification,
+} from '@canopy/protocol/app-errors/classification';
 import { logMainProcessWarn } from './main-process-logging';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
 import type { DesktopInstructionDefinitions } from '../canopy-runtime/desktop-instruction-definitions';
@@ -544,6 +549,75 @@ export function unwatchPublicationComments(
       return false;
     },
   );
+}
+
+/**
+ * Unshares a chat's run on core-daemon (CAN-9910, runs:unshare): the daemon
+ * deletes the hosted run as main's signed-in account and ends the chat's
+ * comment watch. Signed out, nothing is sent; the account is read again once
+ * the session is held, so a sign-out or switch while it was acquired sends
+ * nothing either. A daemon main cannot reach before dispatch is a typed,
+ * retryable failure, never an in-process delete. Once dispatched, a lost
+ * answer is never retried: the delete may have landed, and a re-share reuses
+ * the chat's run key. Sign-in and outage refusals keep their app codes, as
+ * main's Cloud client classified them, except a delete that may have
+ * landed, which keeps its reload message.
+ */
+export async function unsharePublicationRun(
+  chat: SharedRunCommentChatRef,
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<PublicationRunUnshareResult> {
+  const signedOut = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'unauthenticated',
+      message: 'Sign in to your cloud account to stop sharing this run.',
+      retry: { kind: 'never' },
+    });
+  const params = {
+    projectId: chat.projectId,
+    worktreeId: chat.worktreeId,
+    chatId: chat.chatId,
+  };
+  let dispatched = false;
+  try {
+    const expectedCloudAccountId = await deps.signedInAccountId();
+    if (!expectedCloudAccountId) throw signedOut();
+    return await deps.onDaemon(false, async (client) => {
+      if ((await deps.signedInAccountId()) !== expectedCloudAccountId)
+        throw signedOut();
+      dispatched = true;
+      return client.instruction('core.publication.run.unshare', params, {
+        metadata: { expectedCloudAccountId },
+      });
+    });
+  } catch (error) {
+    if (!(error instanceof CanopyOperationError)) throw error;
+    const failure =
+      dispatched && daemonUnreachableReason(error) !== null
+        ? new CanopyOperationError(
+            {
+              kind: 'unavailable',
+              message:
+                'The run may already be unshared. Reload before trying again.',
+              retry: { kind: 'never' },
+            },
+            error,
+          )
+        : error;
+    // An outage nothing was sent for presents as one (its copy says try
+    // again); a delete that may have landed (retry never) keeps its reload
+    // message, since a retry after a re-share could delete the newer run.
+    if (readErrorClassification(failure) === undefined) {
+      if (failure.payload.kind === 'unauthenticated')
+        throw classifyError(failure, 'external.sign_in_required');
+      if (
+        failure.payload.kind === 'unavailable' &&
+        failure.payload.retry.kind !== 'never'
+      )
+        throw classifyError(failure, 'external.service_unavailable');
+    }
+    throw failure;
+  }
 }
 
 /** At most one early poll request a minute, from focus and lists alike. */

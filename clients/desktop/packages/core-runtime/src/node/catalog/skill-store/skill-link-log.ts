@@ -13,6 +13,8 @@ interface SkillLinkMove {
   /** Null when the skill was uninstalled. */
   to: string | null;
   generation: number;
+  /** `skillLinkStamp()` once the move was final. */
+  at: number;
 }
 
 /** Monotonic move-log cursor bound to one process incarnation. */
@@ -25,6 +27,37 @@ const LOG_LIMIT = 256;
 const moves: SkillLinkMove[] = [];
 const epoch = randomUUID();
 let generation = 0;
+
+/*
+ * CAN-9911: the store's writer (core-daemon) logs the moves, while the share
+ * flows that read a skill run in Electron main, so a cursor must mean the
+ * same in both processes. A stamp is the host's monotonic clock in
+ * microseconds (libuv hrtime: CLOCK_MONOTONIC / mach / QPC), which every
+ * process on the host shares and which wall-clock adjustments never move.
+ */
+const stampNow = (): number => Number(process.hrtime.bigint() / 1000n);
+/** Stamps before this are past the log: moves made then are not known. */
+let reachesFrom = stampNow();
+
+/** A host-wide monotonic stamp, captured before a skill is read by name. */
+export function skillLinkStamp(): number {
+  return stampNow();
+}
+
+/**
+ * The cursor, in this process's log, for a stamp another process on this
+ * host captured: every move logged at or after the stamp is followed. A
+ * stamp from before this log began (the writer restarted since), from
+ * before the oldest move it still holds, or from the future is not live.
+ */
+export function skillLinkCursorAtStamp(stamp: number): SkillLinkCursor {
+  if (!Number.isSafeInteger(stamp) || stamp < reachesFrom || stamp > stampNow())
+    return { epoch: `${epoch}:unreachable`, generation: 0 };
+  let since = generation;
+  for (let i = moves.length - 1; i >= 0 && moves[i].at >= stamp; i -= 1)
+    since = moves[i].generation - 1;
+  return { epoch, generation: since };
+}
 
 /** Current process incarnation identifier for monotonic link cursors. */
 export function skillLinkEpoch(): string {
@@ -44,8 +77,11 @@ export function skillLinkCursor(): SkillLinkCursor {
 /** Called under the skill lock, once the move is final. */
 export function logSkillLinkMove(from: string, to: string | null): void {
   generation += 1;
-  moves.push({ from, to, generation });
-  if (moves.length > LOG_LIMIT) moves.shift();
+  moves.push({ from, to, generation, at: stampNow() });
+  if (moves.length > LOG_LIMIT) {
+    const dropped = moves.shift();
+    if (dropped) reachesFrom = Math.max(reachesFrom, dropped.at + 1);
+  }
 }
 
 /**

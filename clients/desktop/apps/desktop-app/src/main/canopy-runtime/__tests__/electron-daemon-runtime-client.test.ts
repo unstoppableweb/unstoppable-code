@@ -9,6 +9,8 @@ import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
 import type * as ProtocolCanopyCoreModule from '@canopy/protocol/canopy-core';
 import type { CanopyClientError as CanopyClientErrorClass } from '@canopy/core-client';
 import type * as LocalMemoryIpcModule from '../../ipc/local-memory';
+import type * as CronGeneratorModule from '../../automations/cron-generator';
+import type * as IfCommandGeneratorModule from '../../automations/if-command-generator';
 import type * as SharedPipelineClientModule from '../../pipelines/canopy-server-client';
 import type { PipelineReadDaemonRoute } from '../../lib/daemon-pipeline-read-route';
 import type {
@@ -7315,5 +7317,244 @@ describe('CAN-10106 desktop daemon socket budget', () => {
   });
 });
 
+/*
+ * CAN-9910: the IPC_CHANNELS.automationsGenerateCron (automations:generate-cron)
+ * and IPC_CHANNELS.automationsGenerateIfCommand (automations:generate-if-command)
+ * handlers call these generators. Each sends one plain-data
+ * worker.agent.helper.request on main's owner connection, through the real
+ * portable helper route, on macOS, Linux and Windows; main checks the answer
+ * and runs nothing itself, except on a route whose loopback env stays in main.
+ */
+describe('automation generators on worker.agent.helper.request (CAN-9910)', () => {
+  const instruction = jest.fn<
+    Promise<unknown>,
+    [string, Record<string, unknown>, unknown?]
+  >();
+  const inMain = jest.fn<Promise<unknown>, [Record<string, unknown>]>();
+  const finalize = jest.fn<void, [string, string, string?, unknown?]>();
+  const markRouted = jest.fn<void, [string, boolean, boolean]>();
+  const routed = { aiCreditsRouted: false };
+  const MOCKED_MODULES = [
+    '../../ollama/helper-invocation',
+    '../../helper-runs/helper-runs',
+    '../../helper-runs/structured-helper-ports',
+    '../../lib/preferences-store',
+    '../../lib/helper-observed-task',
+    '../../lib/main-process-logging',
+    '../../lib/paths',
+  ] as const;
+
+  async function load(): Promise<{
+    cron: typeof CronGeneratorModule;
+    ifCommand: typeof IfCommandGeneratorModule;
+  }> {
+    let loaded:
+      | {
+          cron: typeof CronGeneratorModule;
+          ifCommand: typeof IfCommandGeneratorModule;
+        }
+      | undefined;
+    await jest.isolateModulesAsync(async () => {
+      // The file mocks the owner module; the helper route asks it for main's
+      // owner connection.
+      Object.assign(jest.requireMock<object>('../electron-daemon-owner'), {
+        ensureDaemonAgentOwnerSettlement: (): Promise<void> =>
+          Promise.resolve(),
+        getDaemonPipelineOwnerClient: (): Promise<object> =>
+          Promise.resolve({ instruction }),
+      });
+      jest.doMock('../../ollama/helper-invocation', () => ({
+        resolveHelperInvocation: jest.fn(() =>
+          Promise.resolve({ dispose: (): void => undefined, ...routed }),
+        ),
+      }));
+      jest.doMock('../../helper-runs/helper-runs', () => ({
+        runStructuredHelperThroughWorker: inMain,
+        runHelperThroughWorker: jest.fn(() => {
+          throw new Error('no staged helper launch in main');
+        }),
+      }));
+      jest.doMock('../../helper-runs/structured-helper-ports', () => ({
+        helperRouteInvocationOptions: (): object => ({}),
+      }));
+      jest.doMock('../../lib/preferences-store', () => ({
+        readLocalMemoryEnabledPreference: jest.fn(() => Promise.resolve(false)),
+      }));
+      jest.doMock('../../lib/helper-observed-task', () => ({
+        startObservedHelperTask: jest.fn(),
+        finalizeObservedHelperTask: finalize,
+        markObservedHelperTaskAiCreditsRouted: markRouted,
+      }));
+      jest.doMock('../../lib/main-process-logging', () => ({
+        logMainProcessWarn: jest.fn(),
+      }));
+      jest.doMock('../../lib/paths', () => ({
+        getDataDir: (): string => '/data',
+      }));
+      loaded = {
+        cron: await import('../../automations/cron-generator'),
+        ifCommand: await import('../../automations/if-command-generator'),
+      };
+    });
+    if (!loaded) throw new Error('generators did not load');
+    return loaded;
+  }
+
+  beforeEach(() => {
+    instruction.mockReset();
+    inMain.mockReset();
+    finalize.mockReset();
+    markRouted.mockReset();
+    routed.aiCreditsRouted = false;
+  });
+
+  afterAll(() => {
+    releaseMocks(MOCKED_MODULES);
+    const owner = jest.requireMock<Record<string, unknown>>(
+      '../electron-daemon-owner',
+    );
+    delete owner.ensureDaemonAgentOwnerSettlement;
+    owner.getDaemonPipelineOwnerClient = jest.fn();
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'sends each generator to core-daemon as one portable request on %s and checks the answer in main',
+    async (platform) => {
+      mockHostPlatform.mockReturnValue(platform);
+      const { cron, ifCommand } = await load();
+      instruction
+        .mockResolvedValueOnce({
+          kind: 'cron_generation',
+          candidates: [{ wrong: true }, { expression: ' 0 9 * * 1-5 ' }],
+          usage: { inputTokens: 12, outputTokens: 3 },
+        })
+        .mockResolvedValueOnce({
+          kind: 'automation_if_command_generation',
+          candidates: [{ command: 'git diff --quiet || exit 0' }],
+          usage: {},
+        });
+      await expect(
+        cron.generateCronExpression({
+          description: 'weekdays at nine',
+          model: 'claude-haiku',
+          thinkingLevel: 'low',
+        }),
+      ).resolves.toEqual({ expression: '0 9 * * 1-5' });
+      await expect(
+        ifCommand.generateAutomationIfCommand({
+          description: 'only when there are changes',
+          currentCommand: 'git status',
+          model: 'gpt-5',
+          thinkingLevel: 'medium',
+        }),
+      ).resolves.toEqual({ command: 'git diff --quiet || exit 0' });
+      expect(instruction.mock.calls.map(([op]) => op)).toEqual([
+        'worker.agent.helper.request',
+        'worker.agent.helper.request',
+      ]);
+      const [cronRequest, ifRequest] = instruction.mock.calls.map(
+        ([, request]) => request,
+      );
+      // The wire schema admits both: no cwd, env or route crosses.
+      const { WorkerAgentHelperRequestParamsSchema } = jest.requireActual<
+        typeof ProtocolCanopyCoreModule
+      >('@canopy/protocol/canopy-core');
+      for (const request of [cronRequest, ifRequest])
+        expect(
+          WorkerAgentHelperRequestParamsSchema.safeParse(request).success,
+        ).toBe(true);
+      expect(cronRequest).toMatchObject({
+        version: 1,
+        kind: 'cron_generation',
+        model: 'claude-haiku',
+        thinkingLevel: 'low',
+        maxTurns: 1,
+        localMemoryEnabled: false,
+      });
+      expect(String(cronRequest?.userMessage)).toContain('weekdays at nine');
+      expect(ifRequest).toMatchObject({
+        kind: 'automation_if_command_generation',
+        model: 'gpt-5',
+      });
+      expect(String(ifRequest?.userMessage)).toContain('git status');
+      expect(inMain).not.toHaveBeenCalled();
+      // The Audit Trail row keeps the daemon's usage and its (daemon) route.
+      expect(finalize.mock.calls[0]).toEqual([
+        expect.stringMatching(/^helper:cron-generation:/),
+        'success',
+        undefined,
+        { inputTokens: 12, outputTokens: 3 },
+      ]);
+      expect(
+        markRouted.mock.calls.map(([, credits, proxy]) => [credits, proxy]),
+      ).toEqual([
+        [false, false],
+        [false, false],
+      ]);
+    },
+  );
+
+  it('fails a generation typed when the daemon is unreachable, and refuses an invalid answer, with nothing run in main', async () => {
+    const { cron } = await load();
+    instruction.mockRejectedValueOnce(new Error('socket closed'));
+    await expect(
+      cron.generateCronExpression({
+        description: 'daily',
+        model: 'claude-haiku',
+        thinkingLevel: 'medium',
+      }),
+    ).rejects.toMatchObject({
+      payload: { code: 'worker.agent.helperUnavailable' },
+    });
+    instruction.mockResolvedValueOnce({
+      kind: 'cron_generation',
+      candidates: [{ expression: 'every day' }],
+      usage: {},
+    });
+    await expect(
+      cron.generateCronExpression({
+        description: 'daily',
+        model: 'claude-haiku',
+        thinkingLevel: 'medium',
+      }),
+    ).rejects.toThrow('Generated cron expression is invalid');
+    expect(inMain).not.toHaveBeenCalled();
+  });
+
+  it('runs on main’s own helper host on an AI Credits route, and sends nothing to the daemon', async () => {
+    routed.aiCreditsRouted = true;
+    const { ifCommand } = await load();
+    inMain.mockResolvedValueOnce({
+      value: { command: 'exit 0' },
+      usage: { outputTokens: 5, totalCostUsd: 0.01 },
+    });
+    await expect(
+      ifCommand.generateAutomationIfCommand({
+        description: 'always',
+        model: 'claude-haiku',
+        thinkingLevel: 'medium',
+      }),
+    ).resolves.toEqual({ command: 'exit 0' });
+    expect(instruction).not.toHaveBeenCalled();
+    expect(inMain).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'automation_if_command_generation',
+        isolated: true,
+        cwd: '/data',
+      }),
+    );
+    // The AI Credits route and main's usage reach the Audit Trail row.
+    const [taskKey] = finalize.mock.calls[0] ?? [];
+    expect(markRouted).toHaveBeenCalledWith(taskKey, true, false);
+    expect(finalize).toHaveBeenCalledWith(taskKey, 'success', undefined, {
+      outputTokens: 5,
+      totalCostUsd: 0.01,
+    });
+  });
+});
+
 import { registerWorkerCatalogAdapterSuite } from './worker-catalog-adapter-suite';
 registerWorkerCatalogAdapterSuite();
+
+import { registerSharedMultiRepoPrepareRouteSuite } from './shared-multi-repo-prepare-route-suite';
+registerSharedMultiRepoPrepareRouteSuite();

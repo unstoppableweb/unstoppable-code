@@ -118,6 +118,7 @@ import {
   deleteMcpServerInDaemon,
   getMcpServerToolsInDaemon,
   isMcpServerDaemonProbeEligible,
+  isUnconfirmedMcpServerWrite,
   listDetectedMcpServersInDaemon,
   listMcpServerStatusesInDaemon,
   loadMcpServerInDaemon,
@@ -206,6 +207,7 @@ import {
   getMcpOAuthTokenRevision,
   getMcpOAuthCredentialRevision,
   setMcpOAuthTokensChangedListener,
+  takeMcpOAuthToken,
 } from '../mcp/oauth-token-store';
 import {
   logMainProcessError,
@@ -297,10 +299,13 @@ import { refreshCodexSessionsAfterMcpOAuth } from '@canopy/core-runtime/node/age
 import { MCP_ACCOUNT_RECONNECT_DETAIL } from '../mcp/account-copy';
 import {
   captureMcpRefRewriteOutcome,
+  captureMcpServerDeleteOutcome,
+  mcpRemovalIncompleteCode,
   recordMcpRefRewriteFailure,
   inMcpRefRewritePhase,
   unwrapMcpRefRewriteOutcome,
   type McpRefRewriteOutcome,
+  type McpServerDeleteOutcome,
 } from '../mcp/server-ref-rewrite-outcome';
 
 const SAFE_ID_RE = /^[a-f0-9-]+$/;
@@ -614,9 +619,7 @@ export async function rewriteMcpServerRefsOutcome(
 function removalService(): McpConfigRemovalService {
   return new McpConfigRemovalService({
     repository: configRepository,
-    clearConfigCredentials: async (serverId, configId, validateCurrent) => {
-      await clearMcpOAuthToken(serverId, configId, validateCurrent);
-    },
+    clearConfigCredentials: takeMcpOAuthToken,
     removed: publishMcpServerRemoved,
   });
 }
@@ -846,6 +849,76 @@ export async function deleteMcpServer(id: string): Promise<void> {
   );
 }
 
+/**
+ * The window's device delete under the server lease (CAN-10242): the daemon
+ * deletes, then main clears the server's sign-ins, which only main holds
+ * (`readDeviceSignIns`, read before the send), and publishes every confirmed
+ * delete. The in-process path clears its own before its unlink.
+ */
+async function deleteDeviceMcpServerAndOAuthTokens(
+  id: string,
+  windowCall: boolean,
+): Promise<void> {
+  await configRepository.withServerMutation(id, async () => {
+    const signIns = await readDeviceSignIns(id);
+    let servedByDaemon: boolean;
+    try {
+      ({ servedByDaemon } = await deleteMcpServerInDaemon(
+        id,
+        (admitted) => deleteMcpServerAndOAuthTokens(id, undefined, admitted),
+        {
+          windowCall,
+          serializeDaemonCall: (fn) =>
+            configRepository.withExternalDiskMutation(fn),
+          revisionOnePreflight: async () => {
+            await prepareStrictDeviceRemoval(id);
+          },
+        },
+      ));
+    } catch (error) {
+      // A refused, unavailable or unconfirmed delete leaves the stored
+      // sign-in untouched (CAN-9913 7.11ap). An unconfirmed one keeps the
+      // route's rejection; its outcome is effects-unknown, never "failed".
+      if (isUnconfirmedMcpServerWrite(error))
+        throw recordMcpRefRewriteFailure(
+          error,
+          'serverUnlink',
+          mcpRemovalIncompleteCode('serverUnlink', false),
+        );
+      if (!(error instanceof McpOrdinaryRemovalError)) throw error;
+      throw recordedRemovalFailure(error);
+    }
+    if (!servedByDaemon) return;
+    try {
+      await finishDaemonRemoval(id, signIns);
+    } catch (error) {
+      if (!(error instanceof McpOrdinaryRemovalError)) throw error;
+      throw recordedRemovalFailure(error);
+    }
+  });
+}
+
+/**
+ * The typed outcome of the window's device delete (CAN-8607, absorbed by
+ * CAN-10242): the same steps, run once. The legacy IPC result and its
+ * unmarked rejection are unchanged.
+ */
+export function deleteMcpServerOutcome(
+  id: string,
+  windowCall: boolean,
+): Promise<McpServerDeleteOutcome> {
+  return captureMcpServerDeleteOutcome(async () => {
+    if (!id || !SAFE_ID_RE.test(id))
+      throw recordMcpRefRewriteFailure(
+        new Error(`Invalid MCP server id: ${id}`),
+        'validation',
+        'invalidRef',
+      );
+    await deleteDeviceMcpServerAndOAuthTokens(id, windowCall);
+    return { deleted: true };
+  });
+}
+
 async function prepareStrictDeviceRemoval(id: string): Promise<McpRemovalPlan> {
   try {
     return await configRepository.prepareRemoval(id);
@@ -864,29 +937,105 @@ async function prepareStrictDeviceRemoval(id: string): Promise<McpRemovalPlan> {
   }
 }
 
+/** The removal failure as the reference rewrite and delete outcomes record it. */
+function recordedRemovalFailure(
+  error: McpOrdinaryRemovalError,
+): McpOrdinaryRemovalError {
+  const phase =
+    error.phase === 'preflight'
+      ? 'removalPreflight'
+      : error.phase === 'revalidation'
+        ? 'removalRevalidation'
+        : error.phase;
+  return recordMcpRefRewriteFailure(
+    error,
+    phase,
+    error.phase === 'preflight' && error.effects === 'none'
+      ? 'removalRefused'
+      : mcpRemovalIncompleteCode(phase, error.serverUnlinked),
+  );
+}
+
+/** `admitted` is the route's admission, checked again up to the first publication. */
 async function deleteMcpServerAndOAuthTokens(
   id: string,
   prepared?: McpRemovalPlan,
+  admitted?: () => void,
 ): Promise<void> {
   const plan = prepared ?? (await prepareStrictDeviceRemoval(id));
   try {
-    await removalService().removeWithinLease(plan);
+    await removalService().removeWithinLease(plan, undefined, admitted);
   } catch (error) {
     if (!(error instanceof McpOrdinaryRemovalError)) throw error;
-    const phase =
-      error.phase === 'preflight'
-        ? 'removalPreflight'
-        : error.phase === 'revalidation'
-          ? 'removalRevalidation'
-          : error.phase;
-    throw recordMcpRefRewriteFailure(
-      error,
-      phase,
-      error.phase === 'preflight' && error.effects === 'none'
-        ? 'removalRefused'
-        : 'retirementFailed',
-    );
+    throw recordedRemovalFailure(error);
   }
+}
+
+/** An installed plugin's sign-in server id: half a sha256 hex digest (`plugin-mcp-auth.ts`). */
+const PLUGIN_SIGN_IN_SERVER_ID_RE = /^[0-9a-f]{32}$/;
+
+/**
+ * Which sign-ins a daemon delete of this id clears afterwards (CAN-10242),
+ * read under the server lease before the send. Product device ids are UUIDs
+ * and an installed plugin's sign-in server id is 32 hex digits, so only a
+ * 32-hex id can be shared with a plugin: any other id clears server-wide.
+ * A 32-hex id clears exactly the config ids of the device definition read
+ * here, so a plugin that signed in under the same id keeps its sign-in. Null
+ * when no definition could be read (a retry after a lost reply): the clear is
+ * then reported as not done (`signInNotCleared`), never guessed.
+ */
+type DeviceSignIns =
+  | { readonly scope: 'server' }
+  | { readonly scope: 'configs'; readonly configIds: readonly string[] }
+  | null;
+
+async function readDeviceSignIns(serverId: string): Promise<DeviceSignIns> {
+  if (!PLUGIN_SIGN_IN_SERVER_ID_RE.test(serverId)) return { scope: 'server' };
+  const configIds = await configRepository
+    .readDefinitionConfigIds(serverId)
+    .catch((): null => null);
+  return configIds === null ? null : { scope: 'configs', configIds };
+}
+
+/** True only once every sign-in `signIns` names is cleared. */
+async function clearDeviceSignIns(
+  serverId: string,
+  signIns: DeviceSignIns,
+): Promise<boolean> {
+  if (signIns === null) return false;
+  if (signIns.scope === 'server') {
+    await clearMcpOAuthTokensForServer(serverId);
+    return true;
+  }
+  const cleared = await Promise.allSettled(
+    signIns.configIds.map((configId) => clearMcpOAuthToken(serverId, configId)),
+  );
+  return cleared.every(
+    (entry) => entry.status === 'fulfilled' && entry.value === true,
+  );
+}
+
+/**
+ * After a daemon delete committed: clear the server's sign-ins, then publish
+ * the removal, then report a clear that failed or could not run (CAN-10242).
+ * The daemon removes first and main clears after, the reverse of the
+ * in-process order, so the failure says the server is already removed.
+ */
+async function finishDaemonRemoval(
+  serverId: string,
+  signIns: DeviceSignIns,
+): Promise<void> {
+  const cleared = await clearDeviceSignIns(serverId, signIns).catch(
+    (): boolean => false,
+  );
+  await publishMcpServerRemoved(serverId);
+  if (!cleared)
+    throw new McpOrdinaryRemovalError(
+      'tokenClear',
+      'unknown',
+      'credentials_failed',
+      true,
+    );
 }
 
 /**
@@ -3824,64 +3973,7 @@ export function registerMcpServerHandlers(
       if (!id || !SAFE_ID_RE.test(id)) {
         throw new Error(`Invalid MCP server id: ${id}`);
       }
-      await configRepository.withServerMutation(id, async () => {
-        const plan = await prepareStrictDeviceRemoval(id);
-        let servedByDaemon = false;
-        try {
-          ({ servedByDaemon } = await deleteMcpServerInDaemon(
-            id,
-            () => deleteMcpServerAndOAuthTokens(id, plan),
-            {
-              windowCall: isLocalWindowCall(event),
-              serializeDaemonCall: (fn) =>
-                configRepository.withExternalDiskMutation(fn),
-            },
-          ));
-        } catch (error) {
-          // A refused, unavailable or unconfirmed delete leaves the stored
-          // sign-in untouched (CAN-9913 7.11ap).
-          if (!(error instanceof McpOrdinaryRemovalError)) throw error;
-          const phase =
-            error.phase === 'preflight'
-              ? 'removalPreflight'
-              : error.phase === 'revalidation'
-                ? 'removalRevalidation'
-                : error.phase;
-          throw recordMcpRefRewriteFailure(
-            error,
-            phase,
-            error.phase === 'preflight' && error.effects === 'none'
-              ? 'removalRefused'
-              : 'retirementFailed',
-          );
-        }
-        if (servedByDaemon) {
-          // The daemon confirmed the delete; only main holds the OAuth
-          // tokens, so clear them now. The in-process path clears its own.
-          const cleared = await Promise.allSettled(
-            plan.configIds.map((configId) => clearMcpOAuthToken(id, configId)),
-          );
-          await forgetMcpServerHarnessInstalls(harnessInstallRecords, id).catch(
-            (error: unknown) => {
-              logMainProcessError('MCP harness install cleanup failed', error);
-            },
-          );
-          await notifyConfigIndexChanged().catch((error: unknown) => {
-            logMainProcessError('MCP inventory notification failed', error);
-          });
-          if (cleared.some((entry) => entry.status === 'rejected')) {
-            throw recordMcpRefRewriteFailure(
-              new McpOrdinaryRemovalError(
-                'tokenClear',
-                'unknown',
-                'credentials_failed',
-              ),
-              'tokenClear',
-              'retirementFailed',
-            );
-          }
-        }
-      });
+      await deleteDeviceMcpServerAndOAuthTokens(id, isLocalWindowCall(event));
     },
   );
 

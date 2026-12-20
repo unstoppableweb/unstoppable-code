@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
   useOrgProjectsStore,
@@ -11,8 +14,10 @@ import {
   OrgProjectCatalogList,
   type OrgProjectCatalogGithubConnection,
   type OrgProjectCatalogManagement,
+  type OrgProjectSelection,
 } from '@canopy/ui-app/org-project-catalog';
-import { Button } from '@canopy/ui-shared';
+import { ProjectCloneDestination } from '@canopy/ui-shared/components';
+import { useOrgCloneDestination } from './useOrgCloneDestination';
 import {
   canManageOrganizationProjects,
   deriveOrgProjectPlaceholderState,
@@ -38,10 +43,7 @@ import {
   isOrgProjectAddableState,
   orgProjectAddDestination,
 } from '@/lib/orgProjectCatalogAdd';
-import {
-  deriveOrgProjectLocalStatuses,
-  ORG_PROJECT_SETTING_UP_MESSAGE,
-} from '@/lib/orgProjectLocalState';
+import { deriveOrgProjectLocalStatuses } from '@/lib/orgProjectLocalState';
 import {
   deriveOrgCatalogReadState,
   type OrgCatalogSession,
@@ -72,6 +74,7 @@ function setupFailureText(cause: unknown): string {
 }
 
 interface AddOrgProjectCatalogProps {
+  selection: OrgProjectSelection;
   context: OrganizationContext;
   organization:
     | { name: string; role: WorkspaceContextOrganizationRole }
@@ -86,17 +89,20 @@ interface AddOrgProjectCatalogProps {
    * continuing a clone the member started in Personal.
    */
   initialAddProjectId?: string;
+  claimInitialAdd?: () => boolean;
   /** Where that add clones; the remembered folder when absent. */
   initialDestination?: string;
 }
 
 export function AddOrgProjectCatalog({
+  selection,
   context,
   organization,
   session,
   onClose,
   onAddActivityChange,
   initialAddProjectId,
+  claimInitialAdd,
   initialDestination,
 }: AddOrgProjectCatalogProps): JSX.Element {
   const { snapshot, loadError } = session;
@@ -127,9 +133,14 @@ export function AddOrgProjectCatalog({
       mounted.current = false;
     };
   }, []);
-  // The folder the member chose for an earlier setup (the setup dialog saves
-  // it on Start). Empty until loaded, and when none was ever chosen.
-  const [destination, setDestination] = useState('');
+  const selectedProject = snapshot?.projects.find(
+    ({ id }) => id === selection.projectId,
+  );
+  const folder = useOrgCloneDestination(
+    Boolean(selectedProject?.repository || initialAddProjectId),
+    initialDestination,
+  );
+  const { destination } = folder;
   // Projects found linked by the fresh check after listing, until the sidebar
   // publishes the same answer.
   const [linkedAfterListing, setLinkedAfterListing] = useState<
@@ -163,21 +174,6 @@ export function AddOrgProjectCatalog({
       ),
     [localStatuses],
   );
-  useEffect((): (() => void) => {
-    let active = true;
-    void window.api
-      .loadPreferences()
-      .then((preferences): void => {
-        if (active && preferences.__error === undefined)
-          setDestination(preferences.orgProjectDefaultDestinationRoot ?? '');
-      })
-      // Without a remembered folder Add opens the setup dialog, which reports
-      // a preference load failure itself.
-      .catch((): void => {});
-    return (): void => {
-      active = false;
-    };
-  }, []);
   // The open's GitHub re-read failed or ran long: the list is the cached one
   // and may miss repositories created since (CAN-3489).
   const { stale, unauthorized, githubRefreshFailed, githubNotConnected } =
@@ -222,16 +218,21 @@ export function AddOrgProjectCatalog({
     requestedDestination: string | null,
   ): Promise<void> => {
     setError('');
+    setPending(project.id);
     onAddActivityChange(1);
     const outcome = await addOrgProjectToComputer(orgProjectsStore, {
       context,
       project,
       destination: requestedDestination,
-      onPending: (busy): void => setPending(busy ? project.id : null),
       offerGitHubConnect: true,
-    }).finally((): void => onAddActivityChange(-1));
+    }).finally((): void => {
+      onAddActivityChange(-1);
+      if (mounted.current) setPending(null);
+    });
     if (!mounted.current) return;
-    if (outcome.kind === 'listing-failed')
+    if (outcome.kind === 'links-unknown')
+      setError('Couldn’t check for an existing checkout. Try again.');
+    else if (outcome.kind === 'listing-failed')
       setError("Couldn't add the project.");
     // Found linked by the fresh check: its row re-renders without Add.
     else if (outcome.kind === 'linked')
@@ -239,19 +240,14 @@ export function AddOrgProjectCatalog({
         ...previous,
         project.id,
       ]);
-    // Setup has a failure to show here, so the dialog stays open for it;
-    // once setup is handed over (its own dialog, or started), it closes.
     else if (outcome.kind === 'setup-failed')
       setError(setupFailureText(outcome.cause));
-    else if (
-      outcome.kind === 'setup-requested' ||
-      outcome.kind === 'setup-started'
-    )
-      onClose();
+    // Accepted clones keep their progress in the review. Only a separate
+    // consent step (such as binding a local folder) takes over the dialog.
+    else if (outcome.kind === 'setup-requested') onClose();
   };
   // Add the handed-over project once, through the same Add as its row, when
   // the row would offer it. Already on this computer, or not addable: nothing.
-  const initialAddDone = useRef(false);
   const initialProject =
     initialAddProjectId === undefined
       ? undefined
@@ -260,87 +256,75 @@ export function AddOrgProjectCatalog({
         );
   useEffect((): void => {
     if (
-      initialAddDone.current ||
+      selection.projectId !== initialAddProjectId ||
       initialProject === undefined ||
       !linksResolved ||
+      folder.busy ||
       pending !== null ||
       stale ||
       unauthorized
     )
       return;
-    initialAddDone.current = true;
     if (isOrgProjectAdded(initialProject, localProjectIds)) return;
     const state = deriveOrgProjectPlaceholderState({
       project: initialProject,
       snapshotError: null,
     });
     if (!isOrgProjectAddableState(state)) return;
-    const folder =
-      initialDestination !== undefined && initialDestination !== ''
-        ? initialDestination
-        : destination;
-    void addProject(
-      initialProject,
-      orgProjectAddDestination(initialProject, state, folder),
-    );
+    const root = orgProjectAddDestination(initialProject, state, destination);
+    if (state === 'ready-to-set-up' && initialProject.kind === 'CODE' && !root)
+      return;
+    if (!claimInitialAdd?.()) return;
+    void addProject(initialProject, root);
   });
-  // The one place to pick another folder for one-click Add; the setup dialog
-  // saves and reads the same preference.
-  const chooseDestination = async (): Promise<void> => {
-    try {
-      const result = await window.api.browseForCloneDirectory();
-      if (result.canceled || !result.directoryPath) return;
-      await window.api.savePreferences({
-        orgProjectDefaultDestinationRoot: result.directoryPath,
-      });
-      setDestination(result.directoryPath);
-    } catch {
-      setError('Failed to change the folder');
-    }
-  };
-  // The folder line is desktop-only: the shared list renders it under its
-  // search as a host slot.
-  const destinationLine =
-    destination === '' ? undefined : (
-      <div
-        data-testid="add-workspace-org-catalog-destination"
-        title={destination}
-        className="flex min-w-0 items-center gap-1.5 text-xs fg-secondary"
-      >
-        <span className="shrink-0">Clones into</span>
-        {/* A path's tail identifies it, so it truncates from the left
-            like the setup dialog's destination. */}
-        <span className="min-w-0 truncate font-mono" dir="rtl">
-          <bdi dir="ltr">{destination}</bdi>
-        </span>
-        <Button
-          size="sm"
-          variant="ghost"
-          data-testid="add-workspace-org-catalog-change-destination"
-          onClick={(): void => {
-            void chooseDestination();
-          }}
-        >
-          Change
-        </Button>
-      </div>
-    );
+  const changing =
+    folder.busy ||
+    pending !== null ||
+    snapshot?.projects.some(
+      ({ id }) => localStatuses.get(id)?.state === 'setting-up',
+    ) === true;
+  const destinationLine = (
+    <ProjectCloneDestination
+      testId="add-workspace-org-catalog-destination"
+      destination={destination}
+      disabled={changing}
+      chooseDestination={() => {
+        setError('');
+        void folder.chooseDestination();
+      }}
+    />
+  );
   return (
     <OrgProjectCatalogList
+      selection={selection}
       organizationId={context.organizationId}
       organizationName={organization?.name}
       projects={snapshot?.projects}
       stale={stale}
       unauthorized={unauthorized}
+      onRetry={session.refresh}
+      retrying={session.refreshing}
       githubRefreshFailed={githubRefreshFailed}
-      error={error}
+      error={error || folder.error}
       addedProjectIds={localProjectIds}
-      addAvailable={linksResolved && pending === null}
-      setupMessage={(projectId): string | null => {
-        const status = localStatuses.get(projectId);
-        return status?.state === 'setting-up'
-          ? (status.message ?? ORG_PROJECT_SETTING_UP_MESSAGE)
-          : null;
+      adding={pending !== null}
+      addAvailable={(project) =>
+        linksResolved &&
+        pending === null &&
+        (project.kind !== 'CODE' ||
+          !project.repository ||
+          (!folder.busy && Boolean(destination)))
+      }
+      setupProgress={progress}
+      onCancelSetup={(id) => {
+        setError('');
+        void orgProjectsStore
+          .getState()
+          .cancelSetup(id)
+          .catch((cause: unknown): void => {
+            reportClientAppError(cause, { surface: 'inline' });
+            setError('Couldn’t cancel setup. Try again.');
+          });
       }}
       destination={destinationLine}
       {...(management === undefined ? {} : { management })}

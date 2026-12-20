@@ -81,12 +81,18 @@ export function createAnnotationPathProjection(
   paths: PathModule = nodePath,
 ): AnnotationPathProjection {
   const key = scopeKey(scope);
+  const isWin32 = paths.sep === '\\';
   const usable = roots
     .filter(
       (root) =>
         root.id.length > 0 &&
         root.id.length <= 512 &&
         paths.isAbsolute(root.absolutePath),
+    )
+    .map((root) =>
+      isWin32
+        ? { ...root, absolutePath: paths.normalize(root.absolutePath) }
+        : root,
     )
     // The most specific root wins, as for nested repositories.
     .sort(
@@ -97,7 +103,7 @@ export function createAnnotationPathProjection(
 
   const resolveRootPath = (rootId: string, path: string): string | null => {
     const root = byId.get(rootId);
-    if (!root) return null;
+    if (!root || (paths.sep === '\\' && path.includes('\\'))) return null;
     const resolved = paths.join(root.absolutePath, ...path.split('/'));
     const relative = paths.relative(root.absolutePath, resolved);
     if (
@@ -111,10 +117,33 @@ export function createAnnotationPathProjection(
     return resolved;
   };
 
+  const alignWinDriveLetter = (target: string, rootPath: string): string => {
+    if (
+      isWin32 &&
+      target.length >= 2 &&
+      rootPath.length >= 2 &&
+      target[1] === ':' &&
+      rootPath[1] === ':' &&
+      target[0].toLowerCase() === rootPath[0].toLowerCase() &&
+      target[0] !== rootPath[0]
+    ) {
+      return `${rootPath[0]}${target.slice(1)}`;
+    }
+    return target;
+  };
+
   const rootRef = (hostPath: string): AnnotationFileRef | null => {
     if (!paths.isAbsolute(hostPath)) return null;
+    // On Windows, callers such as TurnDiffSummary can join a worktree path
+    // with POSIX '/' segments (`C:\worktree/src/a.ts`). Normalize separators
+    // without ever collapsing parent (`..`) traversals.
+    const normalized =
+      isWin32 && !hostPath.split(/[\\/]/).includes('..')
+        ? paths.normalize(hostPath)
+        : hostPath;
     for (const root of usable) {
-      const relative = paths.relative(root.absolutePath, hostPath);
+      const target = alignWinDriveLetter(normalized, root.absolutePath);
+      const relative = paths.relative(root.absolutePath, target);
       if (
         relative === '' ||
         relative === '..' ||
@@ -131,7 +160,7 @@ export function createAnnotationPathProjection(
       if (
         candidate.success &&
         candidate.data.kind === 'root' &&
-        resolveRootPath(candidate.data.rootId, candidate.data.path) === hostPath
+        resolveRootPath(candidate.data.rootId, candidate.data.path) === target
       ) {
         return candidate.data;
       }

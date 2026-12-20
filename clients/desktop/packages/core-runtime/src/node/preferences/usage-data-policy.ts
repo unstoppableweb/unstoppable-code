@@ -35,13 +35,18 @@ import { DESKTOP_PREFERENCES_CODEC } from './domain';
  *   all five org-prohibitable flows with
  *   `{ organizationName: null, preferencesUnreadable: true }`, keep
  *   `skillSafetyCheck` at default (`true`), and omit `consentPending`.
- * - Unreadable or degraded cloud-account custody disables all five
- *   org-prohibitable flows with `{ organizationName: null }`.
- * - Empty (`inactive`) custody fails closed unless signed-out reconciliation
- *   positively confirmed no account via `custodySignedOutConfirmed: true` from
- *   the launching desktop peer bound to this daemon instance. Workspace context
- *   alone (`accountId === null`) never unlocks `inactive` custody because
- *   unreadable desktop account startup also adopts `null`.
+ * - Unreadable or degraded cloud-account custody (a failed custody read, an
+ *   `unavailable` authority, or unavailable organization enforcement)
+ *   disables all five org-prohibitable flows with `{ organizationName: null }`.
+ * - Missing custody (this daemon composes none) and empty (`inactive`)
+ *   custody carry no organization policy, so they serve the default policy
+ *   with nothing prohibited, like a signed-out account. Empty custody still
+ *   fails closed while workspace context names a signed-in account (a
+ *   sign-in whose custody provisioning has not landed) or cannot be read. The desktop route
+ *   still intersects every daemon result with Electron main's own restriction
+ *   ceiling, which keeps an unreadable desktop account store fail-closed.
+ *   `custodySignedOutConfirmed` is accepted for compatibility and changes
+ *   nothing.
  * - Before workspace context settles for the exact custody account (epoch 0,
  *   epoch changed mid-read, or accountId mismatch during an account switch),
  *   any organization's prohibition applies conservatively.
@@ -106,7 +111,18 @@ export function createSignedOutUsageDataPolicyCloudAccountPort(): UsageDataPolic
   };
 }
 
-/** Fail-closed port used when cloud-account custody is unavailable on a Cloud-capable build. */
+/**
+ * Port used when this daemon composes no cloud-account custody (for example,
+ * E2E builds without the daemon cloud-account opt-in): no custody record
+ * exists, so the default policy applies (CAN-9905).
+ */
+export function createInactiveUsageDataPolicyCloudAccountPort(): UsageDataPolicyCloudAccountPort {
+  return {
+    readUsageDataProhibitions: () => Promise.resolve({ kind: 'inactive' }),
+  };
+}
+
+/** Fail-closed port for custody that exists but cannot be read. */
 export function createUnreadableUsageDataPolicyCloudAccountPort(): UsageDataPolicyCloudAccountPort {
   return {
     readUsageDataProhibitions: () => Promise.resolve({ kind: 'unreadable' }),
@@ -121,10 +137,9 @@ export function createUnreadableUsageDataPolicyCloudAccountPort(): UsageDataPoli
  * organization prohibitions continue to apply even while a session is expired
  * (matching `loadStoredUsageDataProhibitionByOrganization`). An explicitly
  * cleared custody record resolves to `{ kind: 'signed_out' }`; an absent
- * unprovisioned record resolves to `{ kind: 'inactive' }` so the caller's
- * signed-out reconciliation can distinguish fresh signed-out profiles from
- * unreconciled startup; unavailable or structurally degraded enforcement fails
- * closed as `{ kind: 'unreadable' }`.
+ * unprovisioned record resolves to `{ kind: 'inactive' }` (default policy);
+ * a failed read, unavailable authority, or structurally degraded enforcement
+ * fails closed as `{ kind: 'unreadable' }`.
  */
 export function createCloudAccountUsageDataPolicyPort(services: {
   readonly authority: CloudAccountAuthority;
@@ -412,12 +427,27 @@ function isStableContext(
   );
 }
 
+/**
+ * Whether workspace context names a signed-in account (or could not be read)
+ * while custody is still empty: a sign-in whose custody provisioning has not
+ * landed, so organization prohibitions are not known yet.
+ */
+function signedInAccountPending(
+  workspaceContext: UsageDataPolicyWorkspaceContextPort | undefined,
+  before: UsageDataPolicyWorkspaceContextRead | null,
+  after: UsageDataPolicyWorkspaceContextRead | null,
+): boolean {
+  if (!workspaceContext) return false;
+  if (before === null || after === null) return true;
+  return before.accountId !== null || after.accountId !== null;
+}
+
 export function createCoreConfigUsageDataPolicyHandlers(
   options: CoreConfigUsageDataPolicyHandlersOptions,
 ): CoreConfigUsageDataPolicyHandlers {
   return {
     queries: {
-      'core.config.usageDataPolicy.get': async (params) => {
+      'core.config.usageDataPolicy.get': async () => {
         if (options.isStopped?.()) {
           throw serviceStoppingError();
         }
@@ -441,10 +471,16 @@ export function createCoreConfigUsageDataPolicyHandlers(
         if (account.kind === 'signed_out') {
           prohibitions = new Map();
         } else if (account.kind === 'inactive') {
-          prohibitions =
-            params.custodySignedOutConfirmed === true
-              ? new Map()
-              : 'unreadable';
+          // No custody record: no organization policy to apply, unless the
+          // desktop already synced a signed-in account that custody has not
+          // caught up with yet (or workspace context could not be read).
+          prohibitions = signedInAccountPending(
+            options.workspaceContext,
+            contextBefore,
+            contextAfter,
+          )
+            ? 'unreadable'
+            : new Map();
         } else if (account.kind === 'ready') {
           prohibitions = resolveUsageDataProhibitionsByOrg(
             account.enforcedSettings,

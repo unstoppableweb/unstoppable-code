@@ -2,7 +2,11 @@ import {
   startClientOperation,
   succeedClientOperation,
 } from '@canopy/desktop-instrumentation/client';
-import type { BotTemplateRef } from '@canopy/protocol/bots/bot-templates';
+import {
+  BOT_TEMPLATES,
+  type BotTemplate,
+  type BotTemplateRef,
+} from '@canopy/protocol/bots/bot-templates';
 import { useDesktopBotTriggersEnabled } from './desktop-bot-triggers';
 
 const TEMPLATE_BOT_CREATE = 'canopy.bots_template_bot_create';
@@ -21,15 +25,22 @@ function recordTemplateBotCreate(template: BotTemplateRef): void {
 }
 
 /**
- * What this window passes to the shared New Bot dialog and its hook: the
- * template count, and whether "Comes with" lists suggested triggers (only
- * where Bot settings shows the Triggers tab).
+ * What this window passes to the shared New Bot dialog, the New Bot setup
+ * and their hooks: the templates offered, the template count, and whether
+ * "Comes with" lists suggested triggers (only where Bot settings shows the
+ * Triggers tab).
+ *
+ * The templates are the bundled list the dialog shows. A create names one
+ * by id and version only, and main resolves it from the verified curated
+ * catalog first (CAN-10571), so the window never sends template text.
  */
 export function useDesktopNewBotTemplates(): {
+  readonly templates: readonly BotTemplate[];
   readonly onCreatedFromTemplate: (template: BotTemplateRef) => void;
   readonly showSuggestedTriggers: boolean;
 } {
   return {
+    templates: BOT_TEMPLATES,
     onCreatedFromTemplate: recordTemplateBotCreate,
     showSuggestedTriggers: useDesktopBotTriggersEnabled(),
   };

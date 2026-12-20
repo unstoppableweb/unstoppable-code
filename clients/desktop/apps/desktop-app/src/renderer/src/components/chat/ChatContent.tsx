@@ -1,4 +1,6 @@
 import { LiveShareCommentActionsContext } from '@/live-share/live-share-comments';
+import { BotEmptyStateContext } from './botEmptyStateContext';
+import { TranscriptFooterContext } from './transcriptFooterContext';
 import { LiveSharePeopleContext } from '@canopy/ui-app/sharing';
 import { publishLiveShareRoom } from '@/live-share/live-share-room-context';
 import { useOwnerLiveShareComments } from '@/live-share/useOwnerLiveShareComments';
@@ -23,6 +25,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -382,6 +385,10 @@ export function ChatContent({
   );
   const search = canonicalSearchEnabled ? transcriptSearch : domSearch;
 
+  // A host's rows after the transcript, and a Bot chat's own empty state;
+  // both are null without a provider, so other chats are unchanged.
+  const transcriptFooter = useContext(TranscriptFooterContext);
+  const botEmptyState = useContext(BotEmptyStateContext);
   // A chunk loaded ahead of this mount (a Home first send waits for it) renders
   // without suspending, so the first frame shows the transcript. Chosen once
   // per mount: swapping component types later would remount the list.
@@ -704,7 +711,14 @@ export function ChatContent({
                 </div>
               ) : (
                 <div className="my-auto w-full py-4">
-                  <ChatEmptyState />
+                  {botEmptyState ?? <ChatEmptyState />}
+                  {/* An empty transcript has no list to draw the host's rows
+                    after, so they show under the empty state. */}
+                  {transcriptFooter === null ? null : (
+                    <div className="mx-auto w-full max-w-[var(--chat-reading-width)] pt-6">
+                      {transcriptFooter}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -18,10 +18,7 @@ import { broadcastModelRegistryUpdated } from '../models/model-registry';
 // (and the `__CANOPY_CURSOR_CLI__` build constant it reads) internally
 // inside `isCursorRuntimeAvailable()`. A static import here is safe and
 // removes four redundant dynamic `import()` calls that bought nothing.
-import {
-  probeCursorRuntimeStatus,
-  refreshCursorRuntimeAvailability,
-} from '../cursor/runtime-availability';
+import { refreshCursorRuntimeAvailability } from '../cursor/runtime-availability';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
@@ -228,7 +225,9 @@ export function registerCursorConnectionHandlers(): void {
     // into a stale cached answer.
     async () => {
       try {
-        return await probeCursorRuntimeStatus();
+        const { cursorConnectionStatus } =
+          await import('../cursor/runtime-status');
+        return await cursorConnectionStatus();
       } finally {
         // The read, a rejected one included (it caches unavailable), may have
         // moved Cursor's readiness: Remote Control hears it now, without

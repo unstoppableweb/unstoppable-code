@@ -28,6 +28,10 @@ import type { ElectronDaemonClient } from '../electron-daemon-host';
 import { preservesLegacyErrorText } from '../../ipc/legacy-error-text-contracts';
 import { remoteBridgeCaller } from '../desktop-ipc-caller';
 import { validateStoredLinearTokenForIpc } from '../linear-integration-dispatch';
+import {
+  readLinearCredentialPresenceOnDaemon,
+  readLinearTokenForExecutionOnDaemon,
+} from '../daemon-linear-token-route';
 
 const QUERY = 'core.integration.linear.issues.search';
 const CHECK = 'core.integration.linear.credential.check';
@@ -1232,6 +1236,322 @@ export function registerLinearIssueSearchRouteSuite(): void {
         error: 'Couldn’t reach Linear.',
       });
       expect(checks).toBe(5);
+    });
+  });
+
+  // CAN-10593 (L-3): main's side of owned custody, compiled off
+  // (LINEAR_TOKEN_OWNED_CUSTODY) and exercised here through its seams.
+  describe('Linear key owned custody daemon route (CAN-10593)', () => {
+    const PRESENCE = 'core.integration.linear.credential.presence';
+    const READ = 'core.vault.executionSecret.read';
+    const PEER_ROUTE: LinearIssueSearchRoute = {
+      isLatched: () => false,
+      platform: () => 'darwin',
+    };
+    function peerClient(
+      answer: (name: string, params: unknown) => Promise<unknown>,
+      offered: readonly string[] = [PRESENCE, READ],
+    ): LinearIssueSearchClient {
+      return {
+        manifest: { has: (_kind, name) => offered.includes(name) },
+        query: ((name: string, params: unknown) =>
+          answer(name, params)) as unknown as LinearIssueSearchClient['query'],
+      };
+    }
+
+    it('never probes the legacy file or seeds when the vault says nothing is saved', async () => {
+      let probes = 0;
+      let seeds = 0;
+      const owned: LinearIssueSearchRoute = {
+        ...OPEN_ROUTE,
+        ownedCustody: true,
+        hasCurrentStoredToken: () => {
+          probes += 1;
+          return Promise.resolve(true);
+        },
+        seed: () => {
+          seeds += 1;
+          return Promise.resolve();
+        },
+      };
+      let searches = 0;
+      await expect(
+        searchLinearIssuesInDaemon('CAN-123', {
+          ...owned,
+          client: () =>
+            Promise.resolve(
+              makeClient(() => {
+                searches += 1;
+                return Promise.reject(
+                  daemonError('core.integration.notAuthenticated'),
+                );
+              }),
+            ),
+        }),
+      ).rejects.toThrow('Connect Linear to look up this issue.');
+      let checks = 0;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...owned,
+          client: () =>
+            Promise.resolve(
+              makeCheckClient(() => {
+                checks += 1;
+                return Promise.resolve({ valid: false, errorKind: 'absent' });
+              }),
+            ),
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'absent' });
+      expect([searches, checks, probes, seeds]).toEqual([1, 1, 0, 0]);
+    });
+
+    it('retries a stale answer once on the daemon alone, rechecking egress, with no seed or legacy file read', async () => {
+      let probes = 0;
+      let seeds = 0;
+      let egressChecks = 0;
+      const owned: LinearIssueSearchRoute = {
+        ...OPEN_ROUTE,
+        ownedCustody: true,
+        isEgressBlocked: () => {
+          egressChecks += 1;
+          return Promise.resolve(false);
+        },
+        hasCurrentStoredToken: () => {
+          probes += 1;
+          return Promise.resolve(true);
+        },
+        seed: () => {
+          seeds += 1;
+          return Promise.resolve();
+        },
+      };
+      const stale = (): Error =>
+        daemonError('core.integration.linear.credentialStale');
+      let checks = 0;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...owned,
+          client: () =>
+            Promise.resolve(
+              makeCheckClient(() => {
+                checks += 1;
+                return checks === 1
+                  ? Promise.reject(stale())
+                  : Promise.resolve({ valid: true, displayName: 'Ada' });
+              }),
+            ),
+        }),
+      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
+      expect([checks, egressChecks, probes, seeds]).toEqual([2, 2, 0, 0]);
+
+      let searches = 0;
+      egressChecks = 0;
+      await expect(
+        searchLinearIssuesInDaemon('CAN-123', {
+          ...owned,
+          client: () =>
+            Promise.resolve(
+              makeClient(() => {
+                searches += 1;
+                return Promise.reject(stale());
+              }),
+            ),
+        }),
+      ).rejects.toThrow('Couldn’t reach Linear. Try again.');
+      // One retry only: a second stale answer is final.
+      expect([searches, egressChecks, probes, seeds]).toEqual([2, 2, 0, 0]);
+
+      // Egress blocked before the retry: it is never sent.
+      checks = 0;
+      egressChecks = 0;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...owned,
+          isEgressBlocked: () => {
+            egressChecks += 1;
+            return Promise.resolve(egressChecks > 1);
+          },
+          client: () =>
+            Promise.resolve(
+              makeCheckClient(() => {
+                checks += 1;
+                return Promise.reject(stale());
+              }),
+            ),
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+      expect([checks, egressChecks, probes, seeds]).toEqual([1, 2, 0, 0]);
+    });
+
+    it('settings:load-linear-token reads core.integration.linear.credential.presence on the peer session, adopting the owner once, and reads unreadable when it cannot ask or the owned copy did not answer', async () => {
+      const asked: unknown[] = [];
+      await expect(
+        readLinearCredentialPresenceOnDaemon({
+          ...PEER_ROUTE,
+          client: () =>
+            Promise.resolve(
+              peerClient((name, params) => {
+                asked.push([name, params]);
+                return Promise.resolve({ state: 'stored', custody: 'owned' });
+              }),
+            ),
+        }),
+      ).resolves.toBe('stored');
+      expect(asked).toEqual([[PRESENCE, {}]]);
+      let adoptions = 0;
+      await expect(
+        readLinearCredentialPresenceOnDaemon({
+          ...PEER_ROUTE,
+          client: (options?: LinearIssueSearchAcquireOptions) =>
+            Promise.resolve(
+              peerClient(
+                () => Promise.resolve({ state: 'absent', custody: 'owned' }),
+                options?.reprobe ? [PRESENCE] : [],
+              ),
+            ),
+          adoptOwner: () => {
+            adoptions += 1;
+            return Promise.resolve(true);
+          },
+        }),
+      ).resolves.toBe('absent');
+      expect(adoptions).toBe(1);
+      // Only an owned row echoes custody: a mirror-only daemon's answer (an
+      // older build's) may say stored, then refuse the q-10 read.
+      for (const state of ['stored', 'absent'])
+        await expect(
+          readLinearCredentialPresenceOnDaemon({
+            ...PEER_ROUTE,
+            client: () =>
+              Promise.resolve(peerClient(() => Promise.resolve({ state }))),
+          }),
+        ).resolves.toBe('unreadable');
+      for (const route of [
+        { ...PEER_ROUTE, isLatched: (): boolean => true },
+        { ...PEER_ROUTE, platform: (): null => null },
+      ]) {
+        let attached = 0;
+        await expect(
+          readLinearCredentialPresenceOnDaemon({
+            ...route,
+            client: () => {
+              attached += 1;
+              return Promise.reject(new Error('unexpected'));
+            },
+          }),
+        ).resolves.toBe('unreadable');
+        expect(attached).toBe(0);
+      }
+      await expect(
+        readLinearCredentialPresenceOnDaemon({
+          ...PEER_ROUTE,
+          client: () =>
+            Promise.resolve(peerClient(() => Promise.reject(new Error('x')))),
+        }),
+      ).resolves.toBe('unreadable');
+    });
+
+    it('reads the key for a pipeline over q-10 only, never caching it, and throws on a refusal', async () => {
+      const sent: unknown[] = [];
+      let answer: () => Promise<unknown> = () =>
+        Promise.resolve({ reads: [{ status: 'ok', value: 'lin_api_owned' }] });
+      const route: LinearIssueSearchRoute = {
+        ...PEER_ROUTE,
+        client: () =>
+          Promise.resolve(
+            peerClient((name, params) => {
+              sent.push([name, params]);
+              return answer();
+            }),
+          ),
+      };
+      await expect(
+        readLinearTokenForExecutionOnDaemon(undefined, route),
+      ).resolves.toEqual({ status: 'ok', value: 'lin_api_owned' });
+      await expect(
+        readLinearTokenForExecutionOnDaemon(undefined, route),
+      ).resolves.toEqual({ status: 'ok', value: 'lin_api_owned' });
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toEqual([
+        READ,
+        {
+          purpose: 'pipeline.execution',
+          key: expect.stringMatching(/^[0-9a-f-]{36}$/) as unknown,
+          sources: [{ kind: 'integration-token', provider: 'linear' }],
+        },
+      ]);
+      answer = (): Promise<unknown> =>
+        Promise.resolve({ reads: [{ status: 'missing' }] });
+      await expect(
+        readLinearTokenForExecutionOnDaemon(undefined, route),
+      ).resolves.toEqual({ status: 'missing' });
+      for (const refusal of [
+        (): Promise<unknown> => Promise.reject(new Error('custodyLegacy')),
+        (): Promise<unknown> => Promise.resolve({ reads: [] }),
+      ]) {
+        answer = refusal;
+        await expect(
+          readLinearTokenForExecutionOnDaemon(undefined, route),
+        ).rejects.toThrow();
+      }
+      await expect(
+        readLinearTokenForExecutionOnDaemon(undefined, {
+          ...route,
+          isLatched: () => true,
+        }),
+      ).rejects.toThrow();
+    });
+
+    it('ends the q-10 read when the run is cancelled, releasing its route handle, and never sends it for a run already cancelled', async () => {
+      const cancelled = new AbortController();
+      cancelled.abort(new Error('run cancelled'));
+      let attached = 0;
+      await expect(
+        readLinearTokenForExecutionOnDaemon(cancelled.signal, {
+          ...PEER_ROUTE,
+          client: () => {
+            attached += 1;
+            return Promise.reject(new Error('unexpected'));
+          },
+        }),
+      ).rejects.toThrow('run cancelled');
+      expect(attached).toBe(0);
+
+      // A read the daemon never answers ends with the run, not the deadline.
+      const run = new AbortController();
+      let owner: AbortSignal | undefined;
+      let querySignal: AbortSignal | undefined;
+      let sent = (): void => undefined;
+      const querySent = new Promise<void>((resolve) => {
+        sent = resolve;
+      });
+      const read = readLinearTokenForExecutionOnDaemon(run.signal, {
+        ...PEER_ROUTE,
+        deadlineMs: 60_000,
+        session: (_options, routeOwner) => {
+          owner = routeOwner;
+          return Promise.resolve({
+            client: {
+              manifest: { has: (_kind, name) => name === READ },
+              query: (
+                _name: string,
+                _params: unknown,
+                options?: QueryCallOptions,
+              ) => {
+                querySignal = options?.signal;
+                sent();
+                return new Promise<never>(() => undefined);
+              },
+            },
+          });
+        },
+      });
+      await querySent;
+      expect(owner?.aborted).toBe(false);
+      run.abort(new Error('run cancelled'));
+      await expect(read).rejects.toThrow('run cancelled');
+      expect(querySignal?.aborted).toBe(true);
+      expect(owner?.aborted).toBe(true);
     });
   });
 }

@@ -37,6 +37,9 @@ import {
   BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
   BOT_STREAM_DEFINITIONS,
+  CORE_AGENT_CLAUDE_WORKER_GRANTS,
+  CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_QUEUE_GRANTS,
   CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
@@ -65,6 +68,8 @@ import {
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   SESSION_EVENTS_OWNER,
+  WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   WORKER_AGENT_GRANTS,
   WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
@@ -122,15 +127,19 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       PIPELINE_DEFINITION_QUERY_DEFINITIONS[
         'core.pipeline.definition.metadata.read'
       ],
-    // CAN-9910: Bot home settings, proposal, and legacy migration reads over the proven owner connection.
+    // CAN-9910: Bot home settings, proposal, held tasks, and legacy migration reads over the proven owner connection.
     'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
     'core.bots.proposals.get': BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
+    'core.bots.heldTasks.list':
+      BOT_QUERY_DEFINITIONS['core.bots.heldTasks.list'],
     // CAN-9910 B4b: a shared Bot copy's update check and Review, read
     // through main.
     'core.bots.sharedUpdates.check':
       BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.check'],
     'core.bots.sharedUpdates.review':
       BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.review'],
+    'core.bots.share.inspectImport':
+      BOT_QUERY_DEFINITIONS['core.bots.share.inspectImport'],
     'core.bots.legacyMigration.get':
       BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.get'],
     'core.bots.legacyMigration.list':
@@ -139,6 +148,9 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     ...BOT_APPROVAL_QUERY_DEFINITIONS,
     // CAN-9909 H2 A: the hook queue and hook chat claims, owner only.
     ...CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
+    // CAN-9909 B4 Batch 1: daemon Claude worker runner queries, owner only.
+    ...CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
+    ...WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
     // CAN-9911: worker catalog materialization read, owner only.
     ...WORKER_CATALOG_QUERY_DEFINITIONS,
   },
@@ -229,10 +241,12 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
         'core.bots.legacyMigration.run'
       ],
     ...BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
-    // CAN-9910 B4a: Not now on a shared Bot's update.
+    // CAN-9910 B4a: Not now and Apply on a shared Bot's update.
     'core.bots.sharedUpdates.dismiss':
       BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.dismiss'],
-    // CAN-9910: Bot sharing, owner only (the daemon is its one writer).
+    'core.bots.sharedUpdates.apply':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.apply'],
+    // CAN-9910: Bot sharing and import, owner only (the daemon is its one writer).
     'core.bots.share.state':
       BOT_INSTRUCTION_DEFINITIONS['core.bots.share.state'],
     'core.bots.share.publish':
@@ -240,12 +254,17 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     'core.bots.share.stop': BOT_INSTRUCTION_DEFINITIONS['core.bots.share.stop'],
     'core.bots.share.deletion':
       BOT_INSTRUCTION_DEFINITIONS['core.bots.share.deletion'],
+    'core.bots.share.import':
+      BOT_INSTRUCTION_DEFINITIONS['core.bots.share.import'],
     // CAN-9910 M2c: chat transcript learning over the proven owner connection.
     'core.memory.chats.learn':
       CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.chats.learn'],
     // CAN-9912: repository shadow pins for Code Graph builds, owner only.
     ...CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
     ...CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
+    // CAN-9909 B4 Batch 1: daemon Claude worker runner instructions, owner only.
+    ...CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     'worker.pipeline.hostRequests':
@@ -601,6 +620,8 @@ export async function getDaemonOwnerSession(
         WORKER_PIPELINE_GRANTS.host,
         MANAGED_DELEGATION_GRANTS.host,
         WORKER_AGENT_GRANTS.host,
+        CORE_AGENT_CLAUDE_WORKER_GRANTS.host,
+        WORKER_AGENT_GRANTS.execute,
         SESSION_EVENTS_OWNER,
         MUTATION_FENCE_GRANTS.publish,
         WORKTREE_RECOVERY_JOURNAL_GRANTS.write,

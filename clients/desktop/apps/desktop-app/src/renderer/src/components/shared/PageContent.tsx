@@ -1,4 +1,8 @@
 import type { HTMLAttributes, JSX, ReactNode } from 'react';
+import {
+  PAGE_COLUMN_WIDTH_CLASS,
+  type PageColumnWidth,
+} from '@canopy/ui-shared/components';
 
 /**
  * Space kept below the content. `default` (32px) ends a scrolling page body;
@@ -24,6 +28,8 @@ export interface PageContentProps extends HTMLAttributes<HTMLDivElement> {
   bottomInset?: PageContentBottomInset;
   /** Stack children as page sections, 24px apart. */
   stack?: boolean;
+  /** The column's maximum width, one of the shared page widths. */
+  width?: PageColumnWidth;
 }
 
 /** Shared centered maximum width and gutter for top-level pages. */
@@ -32,12 +38,13 @@ export function PageContent({
   className,
   bottomInset = 'default',
   stack = false,
+  width = 'wide',
   ...props
 }: PageContentProps): JSX.Element {
   return (
     <div
       {...props}
-      className={`mx-auto w-full max-w-6xl px-8 ${BOTTOM_INSET_CLASS_NAMES[bottomInset]}${stack ? ' flex flex-col gap-6' : ''} ${className ?? ''}`}
+      className={`mx-auto w-full ${PAGE_COLUMN_WIDTH_CLASS[width]} px-8 ${BOTTOM_INSET_CLASS_NAMES[bottomInset]}${stack ? ' flex flex-col gap-6' : ''} ${className ?? ''}`}
     >
       {children}
     </div>

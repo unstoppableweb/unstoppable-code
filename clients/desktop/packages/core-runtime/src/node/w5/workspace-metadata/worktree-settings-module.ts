@@ -7,7 +7,9 @@ import {
   CORE_WORK_ENTRY_QUERY_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
+  CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION,
   CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION,
+  CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION,
   CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION,
   CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
   CoreWorktreeCommandResultSchema,
@@ -329,6 +331,9 @@ function createW5DaemonWorktreeSettingsHost(
             expectedOwner: input.change.expectedOwner,
           }),
           pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+          ...(input.expectedCloudAccountId !== undefined && {
+            expectedCloudAccountId: input.expectedCloudAccountId,
+          }),
           signal,
         });
       if (input.change.kind !== 'setDefaults') return unserved();
@@ -338,6 +343,9 @@ function createW5DaemonWorktreeSettingsHost(
         idempotencyKey: call.idempotencyKey,
         defaultPluginSelections: input.change.defaultPluginSelections,
         pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+        ...(input.expectedCloudAccountId !== undefined && {
+          expectedCloudAccountId: input.expectedCloudAccountId,
+        }),
       });
     },
     async updateCoworkSettings(input, call) {
@@ -351,6 +359,9 @@ function createW5DaemonWorktreeSettingsHost(
             expectedRevision: input.expectedRevision,
           }),
           settings: input.settings,
+          ...(input.expectedCloudAccountId !== undefined && {
+            expectedCloudAccountId: input.expectedCloudAccountId,
+          }),
           idempotencyKey: call.idempotencyKey,
         }),
       );
@@ -570,9 +581,12 @@ export function createW5HostedWorktreeSettingsModule(
       }),
     }),
   });
-  // Advertised only with the Work Entry stamp it promises.
+  // Advertised only with the Work Entry stamp it promises, and revision 4
+  // (built on it) only with the account list too (CAN-10590).
   const coworkUpdateRevision = workEntryHost
-    ? CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION
+    ? options.accountMcpRefs
+      ? CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION
+      : CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION
     : undefined;
   const guarded = guardedCalls(binding, options.guard, coworkUpdateRevision);
   const groupHost =
@@ -863,10 +877,16 @@ export function createW5HostedWorktreeSettingsModule(
       streams: {},
     },
     // `core.worktree.update` revisions 2 and 3 (with the reconcile), CAN-9912;
-    // `core.workspace.cowork.update` revision 3 (the baseline), CAN-10387.
+    // `core.workspace.cowork.update` revision 3 (the baseline), CAN-10387,
+    // and 4 (legacy account refs), CAN-10590.
     // `core.workspace.create` revision 3 (the creation token), CAN-9912.
+    // `core.workspace.plugins.update` revision 3 (legacy account refs, with
+    // the account list), CAN-10590.
     schemaRevisions: {
       [CREATE]: TOKEN_REVISION,
+      ...(options.accountMcpRefs && {
+        [PLUGINS]: CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION,
+      }),
       ...(readGrouping
         ? CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS
         : { [UPDATE]: CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION }),

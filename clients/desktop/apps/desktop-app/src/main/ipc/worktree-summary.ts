@@ -179,7 +179,7 @@ export function registerWorktreeSummaryHandlers(
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       assertSummaryRefreshAuthorized(canCommit);
-      refreshWorktreeSummary(
+      return refreshWorktreeSummary(
         request.projectId,
         request.worktreeId,
         getWindow,

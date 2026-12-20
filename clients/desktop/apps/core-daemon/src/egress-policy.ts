@@ -126,6 +126,37 @@ export interface DaemonEgressPolicy {
 }
 
 /**
+ * Child-process telemetry and nonessential-traffic opt-outs applied whenever
+ * the daemon runs in an egress-guarded build (`local-only` or `self-host`),
+ * matching `@canopy/execution-engine/node/local-only-build`'s
+ * `LOCAL_ONLY_CHILD_ENV`.
+ */
+export const DAEMON_GUARDED_CHILD_OPT_OUT_ENV: Readonly<
+  Record<string, string>
+> = Object.freeze({
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  DISABLE_AUTOUPDATER: '1',
+  DISABLE_TELEMETRY: '1',
+  DO_NOT_TRACK: '1',
+  DISABLE_ERROR_REPORTING: '1',
+  DISABLE_BUG_COMMAND: '1',
+});
+
+/**
+ * Applies `DAEMON_GUARDED_CHILD_OPT_OUT_ENV` to `env` in place when `policy`
+ * is egress-guarded (`local-only` or `self-host`), and returns `env`. A no-op
+ * in default builds.
+ */
+export function applyDaemonGuardedChildEnv<
+  T extends Record<string, string | undefined>,
+>(env: T, policy: DaemonEgressPolicy = createDaemonEgressPolicy()): T {
+  if (policy.profile === 'default') {
+    return env;
+  }
+  return Object.assign(env, DAEMON_GUARDED_CHILD_OPT_OUT_ENV);
+}
+
+/**
  * The policy for this build's profile (or `profile`, for tests). The profile
  * is fixed at construction, so a port handed to a module cannot change.
  */

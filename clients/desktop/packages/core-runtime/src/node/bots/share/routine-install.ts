@@ -19,6 +19,11 @@
  */
 import { createHash } from 'node:crypto';
 import {
+  checkSharedBotDocumentInstallable,
+  checkSharedBotWorkflowRoutine,
+  parseFiveFieldCron,
+} from '../../pipeline/store/shared-bot-interop';
+import {
   serializeSharedBotParts,
   type SharedBotChatRoutineAction,
   type SharedBotDocument,
@@ -31,7 +36,7 @@ import {
   type BotRecord,
   type BotSharedUpdateDiff,
 } from '@canopy/protocol/canopy-core';
-import type { BotId } from '@canopy/protocol/chat-targets';
+import { isBotId, type BotId } from '@canopy/protocol/chat-targets';
 import type { SharedBotRoutinesConsent } from '@canopy/protocol/bots/share-desktop';
 import { stableStringify } from '@canopy/protocol/plans';
 import {
@@ -912,4 +917,142 @@ export function reviewedName(
   const wanted = botNameKey(latest.name);
   const taken = local.otherBotNames.some((name) => botNameKey(name) === wanted);
   return { ...line, result: taken ? 'in_use' : 'replaced' };
+}
+
+export { checkSharedBotDocumentInstallable };
+
+export async function passesSharedBotWorkflowGate(
+  action: SharedBotWorkflowRoutineAction,
+): Promise<boolean> {
+  return (
+    await checkSharedBotWorkflowRoutine({
+      rawPipeline: action.pipeline.rawPipeline,
+      pipelineContentHash: action.pipeline.pipelineContentHash,
+      inputNames: action.inputNames,
+    })
+  ).ok;
+}
+
+/** Local model fields produced for a shared Bot chat routine (no Agent binding). */
+export interface SharedBotLocalModelFields {
+  readonly model?: string;
+  readonly modelConfig?: {
+    readonly thinkingLevel?: string;
+    readonly speed?: 'standard' | 'fast' | 'ultrafast';
+    readonly fastMode?: boolean;
+  };
+}
+
+/**
+ * Pure core-runtime equivalent of `@canopy/desktop-shared`'s
+ * `localPromptModelFields` (CAN-9833 / CAN-9910): splits portable shared
+ * routine model config into local `model` and `modelConfig` fields without
+ * importing `@canopy/desktop-shared`.
+ */
+export function localSharedBotPromptModelFields(
+  config: SharedBotChatRoutineAction['modelConfig'],
+): SharedBotLocalModelFields {
+  if (!config) return {};
+  const modelConfig: {
+    thinkingLevel?: string;
+    speed?: 'standard' | 'fast' | 'ultrafast';
+    fastMode?: boolean;
+  } = {
+    ...(config.thinkingLevel !== undefined
+      ? { thinkingLevel: config.thinkingLevel }
+      : {}),
+    ...(config.speed !== undefined
+      ? { speed: config.speed, fastMode: config.speed === 'fast' }
+      : config.fastMode !== undefined
+        ? { fastMode: config.fastMode }
+        : {}),
+  };
+  return {
+    ...(config.model !== undefined ? { model: config.model } : {}),
+    ...(Object.keys(modelConfig).length > 0 ? { modelConfig } : {}),
+  };
+}
+
+const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+/**
+ * Pure core-runtime validation for shared-Bot routine create requests
+ * (`SharedBotRoutineCreateRequest` and `SharedWorkflowRoutineCreateRequest`),
+ * matching `validateAutomationCreateRequest` for both shapes.
+ */
+export function validateSharedBotRoutineCreateRequest(
+  request: SharedRoutineAsWrittenRequest<SharedBotLocalModelFields>,
+): string | null {
+  if (typeof request.name !== 'string' || request.name.trim().length === 0) {
+    return 'Automation name must be a non-empty string.';
+  }
+  if (typeof request.enabled !== 'boolean') {
+    return 'Automation enabled, when provided, must be a boolean.';
+  }
+  const cron = parseFiveFieldCron(request.schedule.expression);
+  if ('error' in cron) return cron.error;
+  const { action } = request;
+  if (action.type === 'app_advisor_prompt') {
+    if (
+      typeof action.prompt !== 'string' ||
+      action.prompt.trim().length === 0
+    ) {
+      return 'Prompt must be a non-empty string.';
+    }
+    if (!isBotId(action.botId)) {
+      return 'Bot prompt action requires a valid botId.';
+    }
+    if (
+      action.model !== undefined &&
+      (typeof action.model !== 'string' || action.model.trim().length === 0)
+    ) {
+      return 'Prompt model, when provided, must be a non-empty string.';
+    }
+    if (action.modelConfig !== undefined) {
+      const { thinkingLevel, fastMode, speed } = action.modelConfig;
+      if (
+        thinkingLevel !== undefined &&
+        !VALID_THINKING_LEVELS.has(thinkingLevel)
+      ) {
+        return 'Prompt modelConfig.thinkingLevel must be a valid thinking level.';
+      }
+      if (fastMode !== undefined && typeof fastMode !== 'boolean') {
+        return 'Prompt modelConfig.fastMode must be a boolean.';
+      }
+      if (speed !== undefined) {
+        if (speed !== 'standard' && speed !== 'fast' && speed !== 'ultrafast') {
+          return 'Prompt modelConfig.speed must be standard, fast, or ultrafast.';
+        }
+        if (fastMode !== undefined && fastMode !== (speed === 'fast')) {
+          return 'Prompt modelConfig.fastMode must match its speed.';
+        }
+      }
+    }
+    return null;
+  }
+  if (
+    typeof action.pipelineId !== 'string' ||
+    action.pipelineId.trim().length === 0
+  ) {
+    return 'Worktree pipeline action requires a pipelineId.';
+  }
+  if (!isBotId(action.inputs.bot_id)) {
+    return 'Worktree pipeline action requires a valid bot_id.';
+  }
+  if (
+    'executionContext' in request &&
+    request.executionContext !== undefined &&
+    typeof request.executionContext !== 'string'
+  ) {
+    return 'Automation executionContext, when provided, must be a string.';
+  }
+  return null;
 }

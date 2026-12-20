@@ -53,6 +53,7 @@ import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { BRAND } from '@canopy/brand/current';
 import type { appAdvisorWorkspaceSender } from '../../lib/daemon-app-advisor-route';
+import type * as ChatStateServiceModule from '../../services/chat-state-service';
 
 const gate = { enabled: false };
 /** A 32-pixel PNG, the smallest Bot image avatar. */
@@ -370,6 +371,13 @@ import type * as CoreRuntimeModule from '@canopy/core-runtime';
 import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
 import type * as CanopyCoreProtocolModule from '@canopy/protocol/canopy-core';
 import type * as DaemonWatcherStoreRouteModule from '../../lib/daemon-watcher-store-route';
+import type * as CoreWatcherAdapterModule from '../../canopy-runtime/core-watcher-adapter';
+import type * as AppAdvisorWatchersIpcModule from '../../ipc/app-advisor-watchers';
+import type * as IpcRegisterModule from '../../ipc/register';
+import type * as CanopyCoreRelayModule from '../../ipc/canopy-core-relay';
+import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
+import type * as WatcherStoreCoreModule from '@canopy/core-runtime/node/initiated-work/watcher-store';
+import type * as PipelineHostRequestsModule from '@canopy/core-runtime/node/pipeline/execution/host-requests';
 import type * as DaemonPipelineOwnerModule from '../../pipelines/daemon-pipeline-owner';
 import type * as LocalWatcherSchedulerModule from '../../app-advisor/local-watcher-scheduler';
 import type * as ElectronDaemonAccessModule from '../../canopy-runtime/electron-daemon-access';
@@ -12588,6 +12596,1460 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       real.serveWatcherSchedulerTicks(null);
       sched.stop();
       [s1, s2, s3, s4, s5].forEach((s) => s.mockRestore());
+    }
+  });
+
+  it('routes app-advisor watcher hold/release/delivery IPCs and core.initiatedWork.watcher.{list,create,delete} through core-daemon and core:watchers owner channel (CAN-9910)', async () => {
+    const pR = '../../lib/daemon-watcher-store-route';
+    const real = jest.requireActual<typeof DaemonWatcherStoreRouteModule>(pR);
+    const own = jest.requireActual<typeof DaemonPipelineOwnerModule>(
+      '../../pipelines/daemon-pipeline-owner',
+    );
+    const adapterMod = jest.requireActual<typeof CoreWatcherAdapterModule>(
+      '../../canopy-runtime/core-watcher-adapter',
+    );
+    const ipcMod = jest.requireActual<typeof AppAdvisorWatchersIpcModule>(
+      '../../ipc/app-advisor-watchers',
+    );
+    const regMod =
+      jest.requireActual<typeof IpcRegisterModule>('../../ipc/register');
+    const sScope = jest
+      .spyOn(own, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation(() => undefined);
+    const sClosed = jest
+      .spyOn(own, 'onDaemonPipelineOwnerClosed')
+      .mockImplementation(() => (): void => undefined);
+    const sEnsure = jest
+      .spyOn(own, 'ensureDaemonPipelineOwnerSettlement')
+      .mockResolvedValue();
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sReg = jest.spyOn(regMod, 'registerIpcHandler').mockImplementation(((
+      channel: string,
+      handler: (...args: unknown[]) => unknown,
+    ) => {
+      handlers.set(channel, handler);
+    }) as typeof regMod.registerIpcHandler);
+    const mR = jest.requireMock<typeof DaemonWatcherStoreRouteModule>(pR);
+    const sHold = jest.spyOn(mR, 'holdWatcherFiringInDaemon');
+    const sRelease = jest.spyOn(mR, 'releaseWatcherFiringInDaemon');
+    const sAck = jest.spyOn(mR, 'acknowledgeWatcherMessageDeliveryInDaemon');
+    const sList = jest.spyOn(mR, 'listWatchersInDaemon');
+    const sCreate = jest.spyOn(mR, 'createWatcherInDaemon');
+    const sDelete = jest.spyOn(mR, 'deleteWatchersInDaemon');
+    try {
+      // Register IPC handlers (app-advisor:watcher-hold-firing,
+      // app-advisor:watcher-release-firing, app-advisor:watcher-message-delivery)
+      // and verify each routes through core-daemon's watcher control operations
+      // (core.initiatedWork.watcher.firingHold.set,
+      // core.initiatedWork.watcher.firingHold.release,
+      // core.initiatedWork.watcher.delivery.acknowledge).
+      ipcMod.registerAppAdvisorWatcherHandlers({
+        getMainWindow: () => null,
+        getAppAdvisorWindow: () => null,
+        ensureAppAdvisorWindow: () => Promise.resolve(null),
+        sendAppAdvisorWindowCommand: () => undefined,
+        sendChatWindowCommand: () => undefined,
+      } as unknown as Parameters<
+        typeof ipcMod.registerAppAdvisorWatcherHandlers
+      >[0]);
+      const { IPC_CHANNELS } = jest.requireActual<
+        typeof DesktopSharedTypesModule
+      >('@canopy/desktop-shared/types');
+      const holdHandler = handlers.get(
+        IPC_CHANNELS.appAdvisorWatcherHoldFiring,
+      );
+      const releaseHandler = handlers.get(
+        IPC_CHANNELS.appAdvisorWatcherReleaseFiring,
+      );
+      const deliveryHandler = handlers.get(
+        IPC_CHANNELS.appAdvisorWatcherMessageDelivery,
+      );
+      expect(typeof holdHandler).toBe('function');
+      expect(typeof releaseHandler).toBe('function');
+      expect(typeof deliveryHandler).toBe('function');
+
+      const holdReq = {
+        scope: 'worktree' as const,
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+      };
+      expect(await holdHandler?.({}, holdReq)).toEqual({ ok: true });
+      expect(await releaseHandler?.({}, holdReq)).toEqual({ ok: true });
+      expect(
+        await deliveryHandler?.(
+          {},
+          {
+            watcherId: 'watcher-1',
+            deliveryId: 'delivery-1',
+            stage: 'completed',
+            ok: true,
+          },
+        ),
+      ).toEqual({ ok: true });
+      expect(sHold).toHaveBeenCalledWith(holdReq);
+      expect(sRelease).toHaveBeenCalledWith(
+        holdReq,
+        undefined,
+        expect.any(Function),
+      );
+      expect(sAck).toHaveBeenCalledWith({
+        watcherId: 'watcher-1',
+        deliveryId: 'delivery-1',
+        stage: 'completed',
+        ok: true,
+      });
+
+      // Multi-owner firing hold ownership + failure-safe window cleanup:
+      // 1. A non-owning window cannot release another window's hold.
+      // 2. Closing one of two holding windows preserves the shared hold until the last owner leaves.
+      // 3. An uncertain hold failure (e.g. lost reply after apply) preserves cleanup on window close,
+      //    while a definite pre-apply rejection (resource_exhausted) does not leak a tracked hold.
+      // 4. A failed explicit release preserves tracking so a retry still forwards.
+      sHold.mockClear();
+      sRelease.mockClear();
+      const { CanopyOperationError: CoreOpError } = jest.requireActual<
+        typeof CoreRuntimeModule
+      >('@canopy/core-runtime');
+      const winA = Object.assign(new EventEmitter(), {
+        id: 4242,
+        isDestroyed: (): boolean => false,
+      });
+      const winB = Object.assign(new EventEmitter(), {
+        id: 4243,
+        isDestroyed: (): boolean => false,
+      });
+      const sharedHoldReq = { ...holdReq, chatId: 'chat-window-shared' };
+      expect(await holdHandler?.({ sender: winA }, sharedHoldReq)).toEqual({
+        ok: true,
+      });
+      // Non-owner B cannot end A's hold.
+      expect(await releaseHandler?.({ sender: winB }, sharedHoldReq)).toEqual({
+        ok: true,
+      });
+      expect(sRelease).not.toHaveBeenCalled();
+      // B also holds the same canonical target; closing A keeps the hold until B closes.
+      expect(await holdHandler?.({ sender: winB }, sharedHoldReq)).toEqual({
+        ok: true,
+      });
+      winA.emit('destroyed');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(sRelease).not.toHaveBeenCalled();
+      winB.emit('destroyed');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(sRelease).toHaveBeenCalledTimes(1);
+      expect(sRelease).toHaveBeenCalledWith(
+        sharedHoldReq,
+        undefined,
+        expect.any(Function),
+      );
+
+      // Lost reply on hold (uncertain failure) keeps cleanup active on window close;
+      // definite pre-apply rejection (resource_exhausted) rolls back tracking.
+      sHold.mockClear();
+      sRelease.mockClear();
+      const winUncertain = Object.assign(new EventEmitter(), {
+        id: 4244,
+        isDestroyed: (): boolean => false,
+      });
+      const uncertainReq = { ...holdReq, chatId: 'chat-uncertain-hold' };
+      sHold.mockRejectedValueOnce(
+        new Error('daemon disconnected before reply'),
+      );
+      await expect(
+        holdHandler?.({ sender: winUncertain }, uncertainReq),
+      ).rejects.toThrow('daemon disconnected before reply');
+      winUncertain.emit('destroyed');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(sRelease).toHaveBeenCalledTimes(1);
+      expect(sRelease).toHaveBeenCalledWith(
+        uncertainReq,
+        undefined,
+        expect.any(Function),
+      );
+
+      sRelease.mockClear();
+      const winDefinite = Object.assign(new EventEmitter(), {
+        id: 4245,
+        isDestroyed: (): boolean => false,
+      });
+      const definiteReq = { ...holdReq, chatId: 'chat-definite-reject' };
+      sHold.mockRejectedValueOnce(
+        new CoreOpError({
+          kind: 'resource_exhausted',
+          message: 'daemon hold cap reached',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        holdHandler?.({ sender: winDefinite }, definiteReq),
+      ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+      winDefinite.emit('destroyed');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(sRelease).not.toHaveBeenCalled();
+
+      // Failed explicit release keeps tracking so a retry still forwards.
+      sRelease.mockClear();
+      const winRetry = Object.assign(new EventEmitter(), {
+        id: 4246,
+        isDestroyed: (): boolean => false,
+      });
+      const retryReleaseReq = { ...holdReq, chatId: 'chat-retry-release' };
+      expect(
+        await holdHandler?.({ sender: winRetry }, retryReleaseReq),
+      ).toEqual({ ok: true });
+      sRelease.mockRejectedValueOnce(
+        new CoreOpError({
+          kind: 'resource_exhausted',
+          message: 'retry queue full',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        releaseHandler?.({ sender: winRetry }, retryReleaseReq),
+      ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+      expect(
+        await releaseHandler?.({ sender: winRetry }, retryReleaseReq),
+      ).toEqual({ ok: true });
+      expect(sRelease).toHaveBeenCalledTimes(2);
+
+      // Window A closing with a transient release failure does NOT block Window B
+      // from releasing the shared target after Window B acquires and closes its modal.
+      sHold.mockClear();
+      sRelease.mockClear();
+      const winFailClose = Object.assign(new EventEmitter(), {
+        id: 4247,
+        isDestroyed: (): boolean => false,
+      });
+      const winTakeover = Object.assign(new EventEmitter(), {
+        id: 4248,
+        isDestroyed: (): boolean => false,
+      });
+      const supersededReq = { ...holdReq, chatId: 'chat-superseded-release' };
+      expect(
+        await holdHandler?.({ sender: winFailClose }, supersededReq),
+      ).toEqual({ ok: true });
+      sRelease.mockRejectedValueOnce(
+        new CoreOpError({
+          kind: 'failed_precondition',
+          code: 'core.initiatedWork.watcher.unavailable',
+          message: 'owner offline',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        releaseHandler?.({ sender: winFailClose }, supersededReq),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.watcher.unavailable' },
+      });
+      expect(
+        await holdHandler?.({ sender: winTakeover }, supersededReq),
+      ).toEqual({ ok: true });
+      expect(
+        await releaseHandler?.({ sender: winTakeover }, supersededReq),
+      ).toEqual({ ok: true });
+      expect(sRelease).toHaveBeenCalledTimes(2);
+
+      // Window A closing with a daemon resource_exhausted failure (owner scope full;
+      // not local release_queue_full) marks Window A as releasing so Window B is not
+      // blocked by liveOtherOwnersExist when releasing the same canonical target.
+      sHold.mockClear();
+      sRelease.mockClear();
+      const winScopeFullA = Object.assign(new EventEmitter(), {
+        id: 4249,
+        isDestroyed: (): boolean => false,
+      });
+      const winScopeFullB = Object.assign(new EventEmitter(), {
+        id: 4250,
+        isDestroyed: (): boolean => false,
+      });
+      const scopeFullSharedReq = {
+        ...holdReq,
+        chatId: 'chat-scope-full-shared',
+      };
+      expect(
+        await holdHandler?.({ sender: winScopeFullA }, scopeFullSharedReq),
+      ).toEqual({ ok: true });
+      sRelease.mockRejectedValueOnce(
+        new CoreOpError({
+          kind: 'resource_exhausted',
+          message: 'The desktop watcher owner queue is full.',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        releaseHandler?.({ sender: winScopeFullA }, scopeFullSharedReq),
+      ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
+      expect(
+        await holdHandler?.({ sender: winScopeFullB }, scopeFullSharedReq),
+      ).toEqual({ ok: true });
+      sRelease.mockClear();
+      expect(
+        await releaseHandler?.({ sender: winScopeFullB }, scopeFullSharedReq),
+      ).toEqual({ ok: true });
+      expect(sRelease).toHaveBeenCalledTimes(1);
+
+      // Default createCoreWatcherAdapter() routes core.initiatedWork.watcher.{list,create,delete}
+      // through daemon-watcher-store-route.ts.
+      const defaultAdapter = adapterMod.createCoreWatcherAdapter();
+      const recipient = {
+        workspaceId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+      };
+      const ctx: CoreRuntimeModule.CanopyHandlerContext = {
+        requestId: 'req-adapter-1',
+        caller: {
+          principalId: 'desktop-agent-watchers',
+          clientInstanceId: 'desktop-main',
+          authorityId: 'desktop',
+          interfaceKind: 'mcp',
+          grants: [
+            'core.initiatedWork.watcher.read',
+            'core.initiatedWork.watcher.write',
+          ],
+        },
+        metadata: { idempotencyKey: 'k-adapter-1' },
+        signal: new AbortController().signal,
+      };
+      sList.mockResolvedValueOnce({ accepted: true, report: 'listed' });
+      sCreate.mockResolvedValueOnce({ accepted: true, report: 'created' });
+      sDelete.mockResolvedValueOnce({ accepted: true, report: 'deleted' });
+      expect(
+        await defaultAdapter.queries?.['core.initiatedWork.watcher.list']?.(
+          { recipient, search: {} },
+          ctx,
+        ),
+      ).toEqual({ accepted: true, report: 'listed' });
+      expect(
+        await defaultAdapter.instructions?.[
+          'core.initiatedWork.watcher.create'
+        ]?.(
+          {
+            recipient,
+            request: { kind: 'wakeup', delaySeconds: 60 },
+            createdBy: 'tool-1',
+            chatTurn: true,
+            _meta: { idempotencyKey: 'k-adapter-1' },
+          },
+          ctx,
+        ),
+      ).toEqual({ accepted: true, report: 'created' });
+      expect(
+        await defaultAdapter.instructions?.[
+          'core.initiatedWork.watcher.delete'
+        ]?.(
+          {
+            recipient,
+            watcherIds: ['w-1'],
+            _meta: { idempotencyKey: 'k-adapter-1' },
+          },
+          ctx,
+        ),
+      ).toEqual({ accepted: true, report: 'deleted' });
+
+      // Coexistence of serveWatcherSchedulerTicks + serveWatcherControlRequests on core:watchers,
+      // PLUS a full production round-trip: real daemon-watcher-store-route -> electron-daemon-access ->
+      // real createWatcherStoreModule dispatcher -> real PipelineHostRequestBroker (v25 owner stream) ->
+      // real core:watchers scope handler -> controlHandler -> back across all 6 daemon routes.
+      const coreRt = jest.requireActual<typeof CoreRuntimeModule>(
+        '@canopy/core-runtime',
+      );
+      const watcherCoreMod = jest.requireActual<typeof WatcherStoreCoreModule>(
+        '@canopy/core-runtime/node/initiated-work/watcher-store',
+      );
+      const hostReqMod = jest.requireActual<typeof PipelineHostRequestsModule>(
+        '@canopy/core-runtime/node/pipeline/execution/host-requests',
+      );
+      const protoMod = jest.requireActual<typeof CanopyCoreProtocolModule>(
+        '@canopy/protocol/canopy-core',
+      );
+      const daemonAccess = jest.requireActual<
+        typeof ElectronDaemonAccessModule
+      >('../../canopy-runtime/electron-daemon-access');
+      const healthMod = jest.requireActual<typeof ElectronDaemonHealthModule>(
+        '../../canopy-runtime/electron-daemon-health',
+      );
+      const watchersMod = jest.requireActual<typeof WatchersModule>(
+        '../../app-advisor/watchers',
+      );
+      const healthListeners = new Set<(st: { state: string }) => void>();
+      const sHealth = jest
+        .spyOn(healthMod, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          setConsumerEnabled: jest.fn(),
+          recordSuccess: jest.fn(),
+          recordFailure: jest.fn(),
+          onStatusChanged: (fn: (st: { state: string }) => void) => {
+            healthListeners.add(fn);
+            return (): void => {
+              healthListeners.delete(fn);
+            };
+          },
+        } as unknown as ReturnType<typeof healthMod.getElectronDaemonHealth>);
+
+      const tickPass = jest
+        .fn()
+        .mockResolvedValue({ status: 'done', nextCheckInMs: 1_500 });
+      let activeReuseDeliveryToken: number | null = 1;
+      const controlHandler = {
+        listWatchers: jest.fn().mockResolvedValue({
+          status: 'ok' as const,
+          report: { accepted: true, report: 'owner-list' },
+        }),
+        createWatchers: jest.fn().mockResolvedValue({
+          status: 'ok' as const,
+          report: { accepted: true, report: 'owner-create' },
+        }),
+        deleteWatchers: jest.fn().mockResolvedValue({
+          status: 'ok' as const,
+          report: { accepted: true, report: 'owner-delete' },
+        }),
+        setFiringHold: jest.fn(),
+        releaseFiringHold: jest.fn().mockResolvedValue(undefined),
+        acknowledgeDelivery: jest.fn().mockReturnValue({ acknowledged: true }),
+        hasPendingDelivery: jest
+          .fn()
+          .mockImplementation(
+            (watcherId: string, deliveryId: string) =>
+              watcherId === 'watcher-replay' &&
+              deliveryId === 'delivery-replay',
+          ),
+        getPendingDeliveryToken: jest
+          .fn()
+          .mockImplementation((watcherId: string, deliveryId: string) => {
+            if (
+              watcherId === 'watcher-replay' &&
+              deliveryId === 'delivery-replay'
+            ) {
+              return 1;
+            }
+            if (
+              watcherId === 'watcher-reuse' &&
+              deliveryId === 'delivery-reuse'
+            ) {
+              return activeReuseDeliveryToken;
+            }
+            return null;
+          }),
+      };
+      real.serveWatcherSchedulerTicks(tickPass);
+      real.serveWatcherControlRequests(controlHandler);
+      const scopeFn = sScope.mock.calls.find(
+        (c) => typeof c[1] === 'function',
+      )?.[1];
+      if (typeof scopeFn !== 'function')
+        throw new Error('missing core:watchers handler');
+
+      // Exercise BOTH scheduler tick AND control requests while both are registered.
+      const tickAc = new AbortController();
+      expect(
+        await scopeFn(
+          {
+            request: {
+              action: 'owner.watcher.scheduler.tick',
+              watcherIds: ['w-tick'],
+              revision: 'a'.repeat(64),
+            },
+          } as Parameters<typeof scopeFn>[0],
+          tickAc.signal,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'watcher.scheduler.tick',
+            status: 'done',
+            nextCheckInMs: 1_500,
+          },
+        },
+      });
+      expect(tickPass).toHaveBeenCalledTimes(1);
+
+      // Wire real PipelineHostRequestBroker (v25) to the captured core:watchers scope handler,
+      // validating every owner request and result against the real protocol schemas.
+      const broker = new hostReqMod.PipelineHostRequestBroker();
+      const unsubBroker = broker.subscribe(
+        (event) => {
+          if ('withdrawn' in event) return;
+          protoMod.WorkerPipelineOwnerRequestSchema.parse(event.request);
+          const reqAc = new AbortController();
+          void scopeFn(event, reqAc.signal).then(
+            (ans) => {
+              if (ans.result.status === 'owner') {
+                protoMod.WorkerPipelineOwnerResultSchema.parse(
+                  ans.result.value,
+                );
+              }
+              broker.respond(event.executionId, event.requestId, ans.result);
+            },
+            (err: unknown) => {
+              broker.respond(event.executionId, event.requestId, {
+                status: 'failure',
+                failureReason: null,
+                message: err instanceof Error ? err.message : String(err),
+                outputs: {},
+              });
+            },
+          );
+        },
+        {
+          serves: Object.entries(
+            protoMod.WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+          ).map(([kind, revision]) => ({ kind, revision })),
+        },
+      );
+      const raiseViaBroker = async (
+        request: CanopyCoreProtocolModule.WorkerPipelineOwnerRequest,
+        signal: AbortSignal,
+      ): Promise<CanopyCoreProtocolModule.WorkerPipelineOwnerResult> => {
+        const settlement = await broker.raiseOwner(
+          {
+            requestId: randomUUID(),
+            executionId: 'core:watchers',
+            jobId: '_control',
+            stepId: '_control',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 30_000).toISOString(),
+            request,
+          },
+          signal,
+        );
+        if (settlement.result.status !== 'owner') {
+          throw new CoreOpError({
+            kind: 'internal',
+            message:
+              settlement.result.status === 'failure' &&
+              settlement.result.message
+                ? settlement.result.message
+                : 'owner request failed',
+            retry: { kind: 'never' },
+          });
+        }
+        return settlement.result.value;
+      };
+      const daemonRoot = await mkdtemp(join(tmpdir(), 'canopy-watcher-e2e-'));
+      const { module: watcherMod } = watcherCoreMod.createWatcherStoreModule({
+        dataRoot: daemonRoot,
+        platform: process.platform,
+        flushDirectory: () => Promise.resolve(),
+        controlHost: {
+          listWatchers: async (params, sig) => {
+            const v = await raiseViaBroker(
+              {
+                action: 'owner.watcher.agent.list',
+                recipient: params.recipient,
+                searchJson: JSON.stringify(params.search),
+              },
+              sig,
+            );
+            if (v.kind !== 'watcher.agent.list' || v.outcome.status !== 'ok') {
+              throw new Error('unexpected list outcome');
+            }
+            return v.outcome.report;
+          },
+          createWatchers: async (params, sig) => {
+            const wireReq =
+              params.request.kind === 'setup'
+                ? {
+                    kind: 'setup' as const,
+                    inputJson: JSON.stringify(params.request.input),
+                  }
+                : params.request.kind === 'github'
+                  ? {
+                      kind: 'github' as const,
+                      inputJson: JSON.stringify(params.request.input),
+                      ...(params.request.repoId !== undefined
+                        ? { repoId: params.request.repoId }
+                        : {}),
+                    }
+                  : params.request;
+            const v = await raiseViaBroker(
+              {
+                action: 'owner.watcher.agent.create',
+                recipient: params.recipient,
+                request: wireReq,
+                ...(params.createdBy !== undefined
+                  ? { createdBy: params.createdBy }
+                  : {}),
+                chatTurn: params.chatTurn === true,
+              },
+              sig,
+            );
+            if (
+              v.kind !== 'watcher.agent.create' ||
+              v.outcome.status !== 'ok'
+            ) {
+              throw new Error('unexpected create outcome');
+            }
+            return v.outcome.report;
+          },
+          deleteWatchers: async (params, sig) => {
+            const v = await raiseViaBroker(
+              {
+                action: 'owner.watcher.agent.delete',
+                recipient: params.recipient,
+                watcherIds: [...params.watcherIds],
+              },
+              sig,
+            );
+            if (
+              v.kind !== 'watcher.agent.delete' ||
+              v.outcome.status !== 'ok'
+            ) {
+              throw new Error('unexpected delete outcome');
+            }
+            return v.outcome.report;
+          },
+          setFiringHold: async (params, sig) => {
+            await raiseViaBroker(
+              {
+                action: 'owner.watcher.firingHold.set',
+                scope: params.scope,
+                projectId: params.projectId,
+                worktreeId: params.worktreeId,
+                chatId: params.chatId,
+              },
+              sig,
+            );
+          },
+          releaseFiringHold: async (params, sig) => {
+            await raiseViaBroker(
+              {
+                action: 'owner.watcher.firingHold.release',
+                scope: params.scope,
+                projectId: params.projectId,
+                worktreeId: params.worktreeId,
+                chatId: params.chatId,
+              },
+              sig,
+            );
+          },
+          acknowledgeDelivery: async (params, sig) => {
+            const v = await raiseViaBroker(
+              {
+                action: 'owner.watcher.delivery.acknowledge',
+                watcherId: params.watcherId,
+                deliveryId: params.deliveryId,
+                ...(params.stage !== undefined ? { stage: params.stage } : {}),
+                ok: params.ok,
+                ...(params.error !== undefined ? { error: params.error } : {}),
+              },
+              sig,
+            );
+            if (v.kind !== 'watcher.delivery.acknowledge') {
+              throw new Error('unexpected ack outcome');
+            }
+            return { acknowledged: v.acknowledged };
+          },
+        },
+      });
+      const daemonDispatcher = coreRt.createCanopyDispatcher({
+        profile: 'core+worker',
+        definitions: watcherMod.definitions,
+        handlers: watcherMod.handlers,
+      });
+      const peerCaller: CanopyCoreProtocolModule.CanopyCallerDescriptor = {
+        principalId: 'local-desktop-user',
+        authorityId: 'desktop',
+        clientInstanceId: 'electron-main:watcher-control',
+        interfaceKind: 'desktop',
+        dispatchTagPrincipal: coreRt.DESKTOP_DISPATCH_TAG_PRINCIPAL,
+        grants: [
+          protoMod.WATCHER_STORE_GRANT,
+          protoMod.CORE_INITIATED_WORK_WATCHER_GRANTS.read,
+          protoMod.CORE_INITIATED_WORK_WATCHER_GRANTS.write,
+        ],
+      };
+      const liveClient = {
+        query: (
+          name: string,
+          params: unknown,
+          opts?: { signal?: AbortSignal },
+        ): Promise<unknown> =>
+          daemonDispatcher.query(
+            name as 'core.initiatedWork.watcher.list',
+            params,
+            {
+              caller: peerCaller,
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+            },
+          ),
+        instruction: (
+          name: string,
+          params: unknown,
+          opts?: {
+            metadata?: { idempotencyKey?: string };
+            signal?: AbortSignal;
+            markDispatched?: () => void;
+          },
+        ): Promise<unknown> => {
+          opts?.markDispatched?.();
+          return daemonDispatcher.instruction(
+            name as 'core.initiatedWork.watcher.firingHold.set',
+            params,
+            {
+              caller: peerCaller,
+              ...(opts?.metadata ? { metadata: opts.metadata } : {}),
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+            },
+          );
+        },
+      };
+      const sFilesCtx = jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'desktop',
+          canonicalDataRoot: daemonRoot,
+        });
+      const sConn = jest
+        .spyOn(daemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () => Promise.resolve({ client: liveClient }),
+        } as unknown as ReturnType<
+          typeof daemonAccess.getElectronDaemonConnections
+        >);
+      try {
+        // Real production route -> core-daemon dispatcher -> v25 owner broker -> core:watchers handler -> back.
+        expect(await real.holdWatcherFiringInDaemon(holdReq)).toEqual({
+          ok: true,
+        });
+        expect(await real.releaseWatcherFiringInDaemon(holdReq)).toEqual({
+          ok: true,
+        });
+        expect(
+          await real.acknowledgeWatcherMessageDeliveryInDaemon({
+            watcherId: 'watcher-1',
+            deliveryId: 'delivery-1',
+            stage: 'completed',
+            ok: true,
+          }),
+        ).toEqual({ ok: true, acknowledged: true });
+        expect(
+          await real.listWatchersInDaemon({ recipient, search: {} }),
+        ).toEqual({ accepted: true, report: 'owner-list' });
+        expect(
+          await real.createWatcherInDaemon(
+            {
+              recipient,
+              request: { kind: 'wakeup', delaySeconds: 60 },
+              createdBy: 'tool-1',
+              chatTurn: true,
+              _meta: { idempotencyKey: 'k-e2e-create' },
+            },
+            'k-e2e-create',
+          ),
+        ).toEqual({ accepted: true, report: 'owner-create' });
+        expect(
+          await real.deleteWatchersInDaemon(
+            {
+              recipient,
+              watcherIds: ['w-1'],
+              _meta: { idempotencyKey: 'k-e2e-delete' },
+            },
+            'k-e2e-delete',
+          ),
+        ).toEqual({ accepted: true, report: 'owner-delete' });
+
+        // Durable firing-hold release recovery: a release failing during a daemon outage
+        // replays automatically on owner recovery; a newer hold cancels a stale queued release.
+        controlHandler.releaseFiringHold.mockClear();
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.releaseWatcherFiringInDaemon(holdReq),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        expect(controlHandler.releaseFiringHold).not.toHaveBeenCalled();
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+
+        const holdReq2 = { ...holdReq, chatId: 'chat-2' };
+        controlHandler.releaseFiringHold.mockClear();
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.releaseWatcherFiringInDaemon(holdReq2),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        // A newer hold supersedes the queued release for chat-2 so recovery does NOT replay it.
+        expect(await real.holdWatcherFiringInDaemon(holdReq2)).toEqual({
+          ok: true,
+        });
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        // A newer hold arriving WHILE flushPendingFiringReleases is suspended on
+        // owner settlement fences the stale queued release right before send.
+        const holdReq3 = { ...holdReq, chatId: 'chat-3' };
+        controlHandler.releaseFiringHold.mockClear();
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.releaseWatcherFiringInDaemon(holdReq3),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        let resumeReplayEnsure!: () => void;
+        sEnsure.mockResolvedValueOnce(undefined).mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              resumeReplayEnsure = resolve;
+            }),
+        );
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        // Supersede chat-3 with a newer hold while replay is suspended inside sendFiringRelease.
+        expect(await real.holdWatcherFiringInDaemon(holdReq3)).toEqual({
+          ok: true,
+        });
+        resumeReplayEnsure();
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(controlHandler.releaseFiringHold).not.toHaveBeenCalled();
+
+        // A permanent invalid_argument release queued during an outage is dropped
+        // INSIDE flushPendingFiringReleases with a warning and onSettled cleanup
+        // without blocking unrelated valid releases.
+        const mainProcessLogging =
+          await import('../../lib/main-process-logging');
+        const warnSpy = jest
+          .spyOn(mainProcessLogging, 'logMainProcessWarn')
+          .mockImplementation(() => undefined);
+        try {
+          const badReq = { ...holdReq, chatId: 'x'.repeat(600) };
+          const validReq = { ...holdReq, chatId: 'chat-4' };
+          const onBadSettled = jest.fn();
+          controlHandler.releaseFiringHold.mockClear();
+          sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+          await expect(
+            real.releaseWatcherFiringInDaemon(badReq, undefined, onBadSettled),
+          ).rejects.toMatchObject({
+            payload: { code: 'core.initiatedWork.watcher.unavailable' },
+          });
+          sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+          await expect(
+            real.releaseWatcherFiringInDaemon(validReq),
+          ).rejects.toMatchObject({
+            payload: { code: 'core.initiatedWork.watcher.unavailable' },
+          });
+          healthListeners.forEach((fn) => fn({ state: 'ok' }));
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+          expect(controlHandler.releaseFiringHold).toHaveBeenCalledWith(
+            expect.objectContaining({ chatId: 'chat-4' }),
+          );
+          expect(onBadSettled).toHaveBeenCalledTimes(1);
+          const dropWarnCall = warnSpy.mock.calls.find(
+            ([msg]) =>
+              msg === 'Dropping non-retryable queued watcher firing release.',
+          );
+          expect(dropWarnCall).toBeDefined();
+          expect(dropWarnCall?.[1]).toMatchObject({
+            payload: { kind: 'invalid_argument' },
+          });
+
+          // Daemon resource_exhausted (e.g. saturated core:watchers owner scope)
+          // is treated as transient and retried for BOTH firingHold.release and
+          // delivery.acknowledge until owner recovery flushes and settles them.
+          const sDaemonInstr = jest.spyOn(daemonDispatcher, 'instruction');
+          try {
+            const scopeFullReleaseReq = {
+              ...holdReq,
+              chatId: 'chat-scope-full-retry',
+            };
+            const onScopeFullSettled = jest.fn();
+            controlHandler.releaseFiringHold.mockClear();
+            sDaemonInstr.mockRejectedValueOnce(
+              new CoreOpError({
+                kind: 'resource_exhausted',
+                message: 'The desktop watcher owner queue is full.',
+                retry: { kind: 'never' },
+              }),
+            );
+            await expect(
+              real.releaseWatcherFiringInDaemon(
+                scopeFullReleaseReq,
+                undefined,
+                onScopeFullSettled,
+              ),
+            ).rejects.toMatchObject({
+              payload: { kind: 'resource_exhausted' },
+            });
+            expect(controlHandler.releaseFiringHold).not.toHaveBeenCalled();
+            expect(onScopeFullSettled).not.toHaveBeenCalled();
+            healthListeners.forEach((fn) => fn({ state: 'ok' }));
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+            expect(controlHandler.releaseFiringHold).toHaveBeenCalledWith(
+              expect.objectContaining({ chatId: 'chat-scope-full-retry' }),
+            );
+            expect(onScopeFullSettled).toHaveBeenCalledTimes(1);
+
+            controlHandler.acknowledgeDelivery.mockClear();
+            sDaemonInstr.mockRejectedValueOnce(
+              new CoreOpError({
+                kind: 'resource_exhausted',
+                message: 'The desktop watcher owner queue is full.',
+                retry: { kind: 'never' },
+              }),
+            );
+            await expect(
+              real.acknowledgeWatcherMessageDeliveryInDaemon({
+                watcherId: 'watcher-replay',
+                deliveryId: 'delivery-replay',
+                stage: 'received',
+                ok: true,
+              }),
+            ).rejects.toMatchObject({
+              payload: { kind: 'resource_exhausted' },
+            });
+            expect(controlHandler.acknowledgeDelivery).not.toHaveBeenCalled();
+            healthListeners.forEach((fn) => fn({ state: 'ok' }));
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            expect(controlHandler.acknowledgeDelivery).toHaveBeenCalledTimes(1);
+            expect(controlHandler.acknowledgeDelivery).toHaveBeenCalledWith(
+              expect.objectContaining({
+                watcherId: 'watcher-replay',
+                deliveryId: 'delivery-replay',
+                stage: 'received',
+              }),
+            );
+
+            // Continued capped-backoff retries past 5 transient failures: a queued
+            // release is never silently dropped after 5 transient deadline_exceeded
+            // passes, backoff escalates up to 30 s without resetting while queued,
+            // and resets back to 1 s only after queues drain and onSettled fires.
+            const backoffReq = { ...holdReq, chatId: 'chat-backoff-retry' };
+            const onBackoffSettled = jest.fn();
+            const armedDelays: number[] = [];
+            const realSetTimeout = globalThis.setTimeout;
+            const sSetTimeout = jest
+              .spyOn(globalThis, 'setTimeout')
+              .mockImplementation(((
+                fn: (...args: unknown[]) => void,
+                ms?: number,
+                ...args: unknown[]
+              ) => {
+                if (typeof ms === 'number' && ms >= 1_000) {
+                  armedDelays.push(ms);
+                }
+                return realSetTimeout(fn, ms, ...args);
+              }) as typeof globalThis.setTimeout);
+            try {
+              controlHandler.releaseFiringHold.mockClear();
+              sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+              await expect(
+                real.releaseWatcherFiringInDaemon(
+                  backoffReq,
+                  undefined,
+                  onBackoffSettled,
+                ),
+              ).rejects.toMatchObject({
+                payload: { code: 'core.initiatedWork.watcher.unavailable' },
+              });
+              for (let attempt = 0; attempt < 6; attempt += 1) {
+                sDaemonInstr.mockRejectedValueOnce(
+                  new CoreOpError({
+                    kind: 'deadline_exceeded',
+                    message: 'replay still running',
+                    retry: { kind: 'never' },
+                  }),
+                );
+                healthListeners.forEach((fn) => fn({ state: 'ok' }));
+                await new Promise((resolve) => realSetTimeout(resolve, 25));
+              }
+              expect(controlHandler.releaseFiringHold).not.toHaveBeenCalled();
+              expect(onBackoffSettled).not.toHaveBeenCalled();
+              expect(armedDelays).toEqual([
+                1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000,
+              ]);
+
+              // Attempt 7 succeeds: release reaches main, onSettled fires, queues drain.
+              healthListeners.forEach((fn) => fn({ state: 'ok' }));
+              await new Promise((resolve) => realSetTimeout(resolve, 30));
+              expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+              expect(controlHandler.releaseFiringHold).toHaveBeenCalledWith(
+                expect.objectContaining({ chatId: 'chat-backoff-retry' }),
+              );
+              expect(onBackoffSettled).toHaveBeenCalledTimes(1);
+
+              // After both queues drained, a fresh transient failure starts at 1_000 ms again.
+              armedDelays.length = 0;
+              const resetReq = { ...holdReq, chatId: 'chat-backoff-reset' };
+              sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+              await expect(
+                real.releaseWatcherFiringInDaemon(resetReq),
+              ).rejects.toMatchObject({
+                payload: { code: 'core.initiatedWork.watcher.unavailable' },
+              });
+              expect(armedDelays).toEqual([1_000]);
+              healthListeners.forEach((fn) => fn({ state: 'ok' }));
+              await new Promise((resolve) => realSetTimeout(resolve, 25));
+            } finally {
+              sSetTimeout.mockRestore();
+            }
+          } finally {
+            sDaemonInstr.mockRestore();
+          }
+        } finally {
+          warnSpy.mockRestore();
+        }
+
+        // Transiently failed delivery acks replay automatically on owner recovery ONLY
+        // when the desktop owner still has a matching active pending delivery waiter;
+        // unrelated acks are never admitted into the retry queue.
+        controlHandler.acknowledgeDelivery.mockClear();
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.acknowledgeWatcherMessageDeliveryInDaemon({
+            watcherId: 'watcher-unrelated',
+            deliveryId: 'delivery-unrelated',
+            stage: 'completed',
+            ok: true,
+          }),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.acknowledgeWatcherMessageDeliveryInDaemon({
+            watcherId: 'watcher-replay',
+            deliveryId: 'delivery-replay',
+            stage: 'completed',
+            ok: true,
+          }),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        expect(controlHandler.acknowledgeDelivery).not.toHaveBeenCalled();
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(controlHandler.acknowledgeDelivery).toHaveBeenCalledTimes(1);
+        expect(controlHandler.acknowledgeDelivery).toHaveBeenCalledWith(
+          expect.objectContaining({
+            watcherId: 'watcher-replay',
+            deliveryId: 'delivery-replay',
+          }),
+        );
+
+        // A queued failure ack from an earlier delivery attempt (token 1) never settles a
+        // fresh attempt reusing the same (watcherId, deliveryId) with a newer token (token 2).
+        controlHandler.acknowledgeDelivery.mockClear();
+        activeReuseDeliveryToken = 1;
+        sEnsure.mockRejectedValueOnce(new Error('owner offline'));
+        await expect(
+          real.acknowledgeWatcherMessageDeliveryInDaemon({
+            watcherId: 'watcher-reuse',
+            deliveryId: 'delivery-reuse',
+            stage: 'completed',
+            ok: false,
+            error: 'attempt 1 failed',
+          }),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.initiatedWork.watcher.unavailable' },
+        });
+        activeReuseDeliveryToken = 2;
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(controlHandler.acknowledgeDelivery).not.toHaveBeenCalled();
+
+        // Real AppAdvisorWatcherService.releaseChatFiring:
+        // 1. A failed replay entry never re-holds the chat forever or blocks later entries.
+        // 2. Owner `internal` failures on firingHold.release are non-retryable (never queued/retried).
+        const replaySvc = watchersMod.getAppAdvisorWatcherService();
+        const replayTarget = {
+          scope: 'worktree' as const,
+          projectId: 'proj-replay',
+          worktreeId: 'wt-replay',
+          chatId: 'chat-replay',
+        };
+        const rawReplayEvent1 = {
+          scope: 'worktree' as const,
+          projectId: 'proj-replay',
+          worktreeId: 'wt-replay',
+          chatId: 'chat-replay',
+          status: 'completed',
+          data: {
+            type: 'result',
+            canopy_turn_user_message_id: 'msg-replay-1',
+          },
+          receivedAt: new Date().toISOString(),
+        };
+        const rawReplayEvent2 = {
+          scope: 'worktree' as const,
+          projectId: 'proj-replay',
+          worktreeId: 'wt-replay',
+          chatId: 'chat-replay',
+          status: 'completed',
+          data: {
+            type: 'result',
+            canopy_turn_user_message_id: 'msg-replay-2',
+          },
+          receivedAt: new Date(Date.now() + 1_000).toISOString(),
+        };
+        const afterReplayEvent = {
+          scope: 'worktree' as const,
+          projectId: 'proj-replay',
+          worktreeId: 'wt-replay',
+          chatId: 'chat-replay',
+          status: 'completed',
+          data: {
+            type: 'result',
+            canopy_turn_user_message_id: 'msg-after-replay',
+          },
+          receivedAt: new Date(Date.now() + 2_000).toISOString(),
+        };
+        replaySvc.holdChatFiring(replayTarget);
+        await replaySvc.handleChatTerminalEvent(rawReplayEvent1);
+        await replaySvc.handleChatTerminalEvent(rawReplayEvent2);
+        const replayedTurns: string[] = [];
+        const sReplayHandle = jest
+          .spyOn(replaySvc, 'handleChatTerminalEvent')
+          .mockImplementationOnce(() =>
+            Promise.reject(new Error('persistent replay failure')),
+          )
+          .mockImplementationOnce((ev) => {
+            replayedTurns.push(String(ev.data.canopy_turn_user_message_id));
+            return Promise.resolve();
+          });
+        // Even though the first deferred entry fails, releaseChatFiring resolves without re-holding
+        // the chat and still replays the second deferred entry.
+        await expect(
+          replaySvc.releaseChatFiring(replayTarget),
+        ).resolves.toBeUndefined();
+        expect(replayedTurns).toEqual(['msg-replay-2']);
+        sReplayHandle.mockRestore();
+
+        // Because the chat was NOT re-held, a subsequent completion fires immediately (reaches
+        // readWatcherStore) rather than being trapped in heldChatTargets.
+        const chatStateSvcMod = jest.requireActual<
+          typeof ChatStateServiceModule
+        >('../../services/chat-state-service');
+        const sTurnState = jest
+          .spyOn(chatStateSvcMod.getChatStateService(), 'getTurnState')
+          .mockReturnValue({
+            phase: 'idle',
+            lastEnded: { id: 'turn-replay-1' },
+          } as unknown as ReturnType<
+            ReturnType<
+              typeof chatStateSvcMod.getChatStateService
+            >['getTurnState']
+          >);
+        const sReadStore = jest
+          .spyOn(mR, 'readWatcherStore')
+          .mockResolvedValue({
+            legacy: { revision: null, raw: null },
+            canonical: { revision: null, rows: [] },
+          });
+        try {
+          const callsBefore = sReadStore.mock.calls.length;
+          await expect(
+            replaySvc.handleChatTerminalEvent(afterReplayEvent),
+          ).resolves.toBeUndefined();
+          expect(sReadStore.mock.calls.length).toBeGreaterThan(callsBefore);
+        } finally {
+          sReadStore.mockRestore();
+          sTurnState.mockRestore();
+        }
+
+        // A failed `stopped_turn` replay logs 'Stopped chat watcher replay failed.'
+        // and continues replaying subsequent deferred entries without re-holding.
+        const stoppedTarget = {
+          scope: 'worktree' as const,
+          projectId: 'proj-stopped',
+          worktreeId: 'wt-stopped',
+          chatId: 'chat-stopped',
+        };
+        const activeChatInputMod =
+          await import('../../services/active-chat-input');
+        const stoppedWarnMod = await import('../../lib/main-process-logging');
+        const stoppedWarnSpy = jest
+          .spyOn(stoppedWarnMod, 'logMainProcessWarn')
+          .mockImplementation(() => undefined);
+        const stoppedNow = new Date().toISOString();
+        const stoppedWatcherRow = {
+          version: 1,
+          id: 'watcher-stopped-replay-1',
+          status: 'active',
+          trigger: 'worktree_chat_completion',
+          label: 'Stopped turn watcher',
+          dedupeKey: 'stopped-replay-dedupe-1',
+          createdAt: stoppedNow,
+          updatedAt: stoppedNow,
+          target: {
+            kind: 'worktree_chat',
+            projectId: 'proj-stopped',
+            worktreeId: 'wt-stopped',
+            chatId: 'chat-stopped',
+            turnUserMessageId: 'msg-stopped-1',
+          },
+          destination: {
+            scope: 'worktree',
+            projectId: 'proj-stopped',
+            worktreeId: 'wt-stopped',
+            chatId: 'chat-stopped-dest',
+          },
+        };
+        const stoppedStorePayload = {
+          legacy: {
+            revision: 'rev-stopped-1',
+            raw: JSON.stringify({
+              version: 1,
+              updatedAt: stoppedNow,
+              watchers: [stoppedWatcherRow],
+            }),
+          },
+          canonical: { revision: null, rows: [] },
+        };
+        const sStoppedRead = jest
+          .spyOn(mR, 'readWatcherStore')
+          .mockResolvedValue(stoppedStorePayload);
+        const sCaptureProducer = jest
+          .spyOn(activeChatInputMod, 'captureCanonicalChatProducerContext')
+          .mockResolvedValueOnce({
+            address: {
+              projectId: 'proj-stopped',
+              taskId: 'wt-stopped',
+              chatId: 'chat-stopped',
+            },
+            evidence: {
+              kind: 'chat',
+              projectId: 'proj-stopped',
+              worktreeId: 'wt-stopped',
+              chatId: 'chat-stopped',
+              observedAt: stoppedNow,
+            },
+          } as unknown as Awaited<
+            ReturnType<
+              typeof activeChatInputMod.captureCanonicalChatProducerContext
+            >
+          >);
+        try {
+          replaySvc.holdChatFiring(stoppedTarget);
+          await replaySvc.reconcileStoppedTurn(stoppedTarget, {
+            userMessageId: 'msg-stopped-1',
+            endedAt: Date.now(),
+          });
+          await replaySvc.handleChatTerminalEvent({
+            scope: 'worktree' as const,
+            projectId: 'proj-stopped',
+            worktreeId: 'wt-stopped',
+            chatId: 'chat-stopped',
+            status: 'completed',
+            data: {
+              type: 'result',
+              canopy_turn_user_message_id: 'msg-after-stopped',
+            },
+            receivedAt: new Date(Date.now() + 1_000).toISOString(),
+          });
+          stoppedWarnSpy.mockClear();
+          sStoppedRead.mockRejectedValueOnce(
+            new Error('stopped replay store failure'),
+          );
+          const afterStoppedReplayed: string[] = [];
+          const sAfterStopped = jest
+            .spyOn(replaySvc, 'handleChatTerminalEvent')
+            .mockImplementationOnce((ev) => {
+              afterStoppedReplayed.push(
+                String(ev.data.canopy_turn_user_message_id),
+              );
+              return Promise.resolve();
+            });
+          try {
+            await expect(
+              replaySvc.releaseChatFiring(stoppedTarget),
+            ).resolves.toBeUndefined();
+            expect(stoppedWarnSpy).toHaveBeenCalledWith(
+              'Stopped chat watcher replay failed.',
+              expect.objectContaining({
+                message: 'stopped replay store failure',
+              }),
+            );
+            expect(afterStoppedReplayed).toEqual(['msg-after-stopped']);
+          } finally {
+            sAfterStopped.mockRestore();
+          }
+        } finally {
+          sCaptureProducer.mockRestore();
+          sStoppedRead.mockRestore();
+          stoppedWarnSpy.mockRestore();
+        }
+
+        // An owner `internal` failure on releaseWatcherFiringInDaemon is non-retryable:
+        // it rejects without queueing into pendingFiringReleases or retrying on reconnect.
+        const internalReleaseReq = {
+          ...holdReq,
+          chatId: 'chat-internal-release',
+        };
+        controlHandler.releaseFiringHold.mockClear();
+        controlHandler.releaseFiringHold.mockRejectedValueOnce(
+          new Error('unexpected owner bug'),
+        );
+        await expect(
+          real.releaseWatcherFiringInDaemon(internalReleaseReq),
+        ).rejects.toMatchObject({ payload: { kind: 'internal' } });
+        expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+        healthListeners.forEach((fn) => fn({ state: 'ok' }));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(controlHandler.releaseFiringHold).toHaveBeenCalledTimes(1);
+
+        // A joined older release preserves a newer hold opened while the original replay ran.
+        const reopenTarget = {
+          scope: 'worktree' as const,
+          projectId: 'proj-reopen',
+          worktreeId: 'wt-reopen',
+          chatId: 'chat-reopen',
+        };
+        const reopenEvent1 = {
+          scope: 'worktree' as const,
+          projectId: 'proj-reopen',
+          worktreeId: 'wt-reopen',
+          chatId: 'chat-reopen',
+          status: 'completed',
+          data: { type: 'result' },
+          receivedAt: new Date().toISOString(),
+        };
+        const reopenEvent2 = {
+          ...reopenEvent1,
+          receivedAt: new Date(Date.now() + 1_000).toISOString(),
+        };
+        replaySvc.holdChatFiring(reopenTarget);
+        await replaySvc.handleChatTerminalEvent(reopenEvent1);
+        let finishReopenReplay!: () => void;
+        const sReopenHandle = jest
+          .spyOn(replaySvc, 'handleChatTerminalEvent')
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((resolve) => {
+                finishReopenReplay = resolve;
+              }),
+          );
+        const origRelease = replaySvc.releaseChatFiring(reopenTarget);
+        const joinedRetry = replaySvc.releaseChatFiring(reopenTarget);
+        // Reopen modal while Replay #1 is still running: joinedRetry must NOT drain this newer hold.
+        replaySvc.holdChatFiring(reopenTarget);
+        finishReopenReplay();
+        await Promise.all([origRelease, joinedRetry]);
+        sReopenHandle.mockRestore();
+        // Verify the reopened hold stayed active: staging reopenEvent2 returns immediately while held,
+        // and the subsequent explicit release replays reopenEvent2 once.
+        const sDrainSpy = jest.spyOn(replaySvc, 'handleChatTerminalEvent');
+        await replaySvc.handleChatTerminalEvent(reopenEvent2);
+        sDrainSpy.mockClear();
+        sDrainSpy.mockResolvedValueOnce();
+        await replaySvc.releaseChatFiring(reopenTarget);
+        expect(sDrainSpy).toHaveBeenCalledTimes(1);
+        sDrainSpy.mockRestore();
+
+        // Desktop createCoreWatcherAdapter() -> real.createWatcherInDaemon -> liveClient.instruction
+        // forwards context.markDispatched so a post-dispatch caller abort on the outer desktop
+        // dispatcher returns core.runtime.outcomeUnknown instead of cancelled.
+        let finishSlowCreate!: () => void;
+        let onDispatched!: () => void;
+        const dispatched = new Promise<void>((resolve) => {
+          onDispatched = resolve;
+        });
+        controlHandler.createWatchers.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              onDispatched();
+              finishSlowCreate = (): void =>
+                resolve({
+                  status: 'ok' as const,
+                  report: { accepted: true, report: 'late' },
+                });
+            }),
+        );
+        sCreate.mockImplementationOnce(real.createWatcherInDaemon);
+        const outerDispatcher = coreRt.createCanopyDispatcher({
+          profile: 'core+worker',
+          definitions: {
+            queries: protoMod.CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS,
+            instructions:
+              protoMod.CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
+            streams: {},
+          },
+          handlers: {
+            queries: defaultAdapter.queries ?? {},
+            instructions: defaultAdapter.instructions ?? {},
+            streams: {},
+          },
+        });
+        const outerAbort = new AbortController();
+        const outerCall = outerDispatcher.instruction(
+          'core.initiatedWork.watcher.create',
+          {
+            recipient,
+            request: { kind: 'wakeup', delaySeconds: 60 },
+            createdBy: 'tool-outer',
+            chatTurn: true,
+            _meta: { idempotencyKey: 'k-outer-unknown' },
+          },
+          {
+            caller: peerCaller,
+            metadata: { idempotencyKey: 'k-outer-unknown' },
+            signal: outerAbort.signal,
+          },
+        );
+        await dispatched;
+        outerAbort.abort();
+        await expect(outerCall).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.runtime.outcomeUnknown',
+          },
+        });
+        finishSlowCreate();
+      } finally {
+        unsubBroker();
+        sFilesCtx.mockRestore();
+        sConn.mockRestore();
+        sHealth.mockRestore();
+        await rm(daemonRoot, { recursive: true, force: true });
+      }
+
+      // Clearing only tick leaves core:watchers active; clearing control too unregisters it.
+      real.serveWatcherSchedulerTicks(null);
+      expect(sScope.mock.calls.at(-1)?.[1]).not.toBeNull();
+      real.serveWatcherControlRequests(null);
+      expect(sScope.mock.calls.at(-1)).toEqual(['core:watchers', null]);
+
+      // Renderer relay never receives Electron-main-only watcher grants.
+      const relayMod = jest.requireActual<typeof CanopyCoreRelayModule>(
+        '../../ipc/canopy-core-relay',
+      );
+      expect(relayMod.RENDERER_RELAY_GRANTS).not.toContain(
+        'core.initiatedWork.watcher.read',
+      );
+      expect(relayMod.RENDERER_RELAY_GRANTS).not.toContain(
+        'core.initiatedWork.watcher.write',
+      );
+      expect(relayMod.RENDERER_RELAY_GRANTS).not.toContain(
+        'core.initiatedWork.watcher.store',
+      );
+      watchersMod.getAppAdvisorWatcherService().shutdown();
+    } finally {
+      jest
+        .requireActual<typeof WatchersModule>('../../app-advisor/watchers')
+        .getAppAdvisorWatcherService()
+        .shutdown();
+      real.serveWatcherSchedulerTicks(null);
+      real.serveWatcherControlRequests(null);
+      mR.serveWatcherControlRequests(null);
+      [
+        sScope,
+        sClosed,
+        sEnsure,
+        sReg,
+        sHold,
+        sRelease,
+        sAck,
+        sList,
+        sCreate,
+        sDelete,
+      ].forEach((s) => s.mockRestore());
     }
   });
 });

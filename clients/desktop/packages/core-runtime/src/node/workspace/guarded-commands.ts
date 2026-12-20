@@ -95,11 +95,17 @@ export interface CoreWorkspaceGuardedHost {
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<void>;
-  /** `expectedRevision` is the workspace revision (`workspace:{id}`). */
+  /**
+   * `expectedRevision` is the workspace revision (`workspace:{id}`).
+   * `expectedCloudAccountId` is the request's host metadata (CAN-10590),
+   * present only when the caller sent it; a host without an account list
+   * ignores it.
+   */
   updatePlugins(
     input: Omit<CoreWorkspacePluginsUpdateParams, '_meta' | 'change'> & {
       change: CoreWorkspaceHostPluginsChange;
       pluginDefaultsPreimage?: string;
+      expectedCloudAccountId?: string;
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorkspacePluginsUpdateResult>;
@@ -110,6 +116,7 @@ export interface CoreWorkspaceGuardedHost {
   /**
    * `expectedRevision` is the workspace revision (`workspace:{id}`). A
    * cleared default model is refused before the host runs.
+   * `expectedCloudAccountId` is as `updatePlugins`'.
    */
   updateCoworkSettings(
     input: Omit<CoreWorkspaceCoworkUpdateParams, '_meta' | 'settings'> & {
@@ -119,6 +126,7 @@ export interface CoreWorkspaceGuardedHost {
       > & {
         defaultModel?: string;
       };
+      expectedCloudAccountId?: string;
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorkspaceCoworkUpdateResult>;
@@ -271,6 +279,9 @@ export function createCoreWorkspaceGuardedHandlers(
             ...(params._meta.pluginDefaultsPreimage !== undefined && {
               pluginDefaultsPreimage: params._meta.pluginDefaultsPreimage,
             }),
+            ...(params._meta.expectedCloudAccountId !== undefined && {
+              expectedCloudAccountId: params._meta.expectedCloudAccountId,
+            }),
           },
           call(context),
         ),
@@ -324,6 +335,9 @@ export function createCoreWorkspaceGuardedHandlers(
               ...settings,
               ...(defaultModel !== undefined && { defaultModel }),
             },
+            ...(params._meta.expectedCloudAccountId !== undefined && {
+              expectedCloudAccountId: params._meta.expectedCloudAccountId,
+            }),
           },
           call(context),
         );

@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
   SkillHostReplySchema,
@@ -7,10 +8,10 @@ import type { InstallReceipt } from '@canopy/protocol/install-receipt';
 import { SkillRemoveAdmissionChangedError } from './skill-remove-admissions';
 
 /*
- * CAN-9911 (S2b): Shared wire-protocol helpers for Electron main's skill host
- * responder: refusal classification, receipt narrowing and wire-safe uninstall
- * projection, strict snapshot tuple validation, and `SkillHostReplySchema`
- * reply parsing.
+ * CAN-9911 (S2b/S3a-1a): Shared wire-protocol helpers for Electron main's skill
+ * host responder: refusal classification, proxy-safe descriptor-only receipt
+ * narrowing and wire-safe uninstall projection, strict snapshot tuple
+ * validation, and `SkillHostReplySchema` reply parsing.
  */
 export type SkillHostRefusalReason = Extract<
   SkillHostReply,
@@ -37,45 +38,136 @@ const MSG_REASONS = new Map<string, SkillHostRefusalReason>([
   ["Couldn't check the skill in time. Try again.", 'expired'],
 ]);
 
-function isPlainObject(value: unknown): value is object {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+const PROTO = ['__proto__', 'constructor', 'prototype'];
+export const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(PROTO);
+
+export function isPlainObject(value: unknown): value is object {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    types.isProxy(value) ||
+    Array.isArray(value)
+  )
+    return false;
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-function hasOwnData(obj: object, key: string): boolean {
+export function ownDataDesc(
+  obj: object,
+  key: string,
+): { readonly value: unknown } | undefined {
+  if (types.isProxy(obj)) return undefined;
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc !== undefined && desc.enumerable === true && 'value' in desc;
+  return desc !== undefined && desc.enumerable === true && 'value' in desc
+    ? { value: desc.value }
+    : undefined;
+}
+
+function ownSafeMap(v: unknown): Map<string, unknown> | undefined {
+  if (!isPlainObject(v)) return undefined;
+  const out = new Map<string, unknown>();
+  for (const k of Reflect.ownKeys(v)) {
+    if (typeof k !== 'string' || PROTOTYPE_KEYS.has(k)) return undefined;
+    const d = ownDataDesc(v, k);
+    if (!d) return undefined;
+    out.set(k, d.value);
+  }
+  return out;
+}
+
+function ownDenseArray(v: unknown): unknown[] | undefined {
+  if (
+    !v ||
+    typeof v !== 'object' ||
+    types.isProxy(v) ||
+    !Array.isArray(v) ||
+    Object.getPrototypeOf(v) !== Array.prototype
+  )
+    return undefined;
+  const lenDesc = Object.getOwnPropertyDescriptor(v, 'length');
+  const len: unknown =
+    lenDesc !== undefined && 'value' in lenDesc ? lenDesc.value : undefined;
+  if (typeof len !== 'number' || !Number.isSafeInteger(len) || len < 0)
+    return undefined;
+  if (Reflect.ownKeys(v).length !== len + 1) return undefined;
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const d = ownDataDesc(v, String(i));
+    if (!d) return undefined;
+    out.push(d.value);
+  }
+  return out;
 }
 
 function cloneWireContext(
   value: unknown,
 ): WireUninstallReceipt['ownerContext'] | undefined {
-  if (!isPlainObject(value)) return undefined;
-  const keys = Reflect.ownKeys(value);
-  if (keys.some((k) => typeof k !== 'string' || !hasOwnData(value, k)))
-    return undefined;
-  const entries = new Map<string, unknown>(Object.entries(value));
+  const entries = ownSafeMap(value);
+  if (!entries) return undefined;
   const kind = entries.get('kind');
-  if (kind === 'personal' && keys.length === 1) return { kind: 'personal' };
+  if (kind === 'personal' && entries.size === 1) return { kind: 'personal' };
   const organizationId = entries.get('organizationId');
   return kind === 'organization' &&
-    keys.length === 2 &&
+    entries.size === 2 &&
     typeof organizationId === 'string'
     ? { kind: 'organization', organizationId }
     : undefined;
 }
 
-export function narrowSkillReceipt<T extends { readonly family: string }>(
-  receipt: T,
-): T & { readonly family: 'skills' } {
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isScope = (v: unknown): v is WireUninstallReceipt['shareScope'] =>
+  v === 'private' || v === 'team' || v === 'organization';
+const isRole = (v: unknown): v is 'primary' | 'dependency' =>
+  v === 'primary' || v === 'dependency';
+const inv = (): never => {
+  throw new ResponderRefusedError('invalid');
+};
+
+function cloneList(v: unknown): string[] {
+  const items = ownDenseArray(v) ?? inv();
+  return items.map((x) => (isStr(x) ? x : inv()));
+}
+
+function cloneRec<V extends string>(
+  v: unknown,
+  ok: (x: unknown) => x is V,
+): Record<string, V> {
+  const m = ownSafeMap(v) ?? inv();
+  return Object.fromEntries(
+    Array.from(m, ([k, x]): [string, V] => (ok(x) ? [k, x] : inv())),
+  );
+}
+
+/** Wire-safe projection: picks receipt fields, drops display/extra keys, clones nested data. */
+export function narrowSkillReceipt(receipt: unknown): WireUninstallReceipt {
   if (
     !isPlainObject(receipt) ||
-    !hasOwnData(receipt, 'family') ||
-    receipt.family !== 'skills'
+    ownDataDesc(receipt, 'family')?.value !== 'skills'
   )
     throw new ResponderRefusedError('denied');
-  return { ...receipt, family: 'skills' };
+  const m = ownSafeMap(receipt) ?? inv();
+  const s = (k: string): string => {
+    const v = m.get(k);
+    return isStr(v) ? v : inv();
+  };
+  const sc = m.get('shareScope');
+  const ids = m.get('localResourceIds');
+  const un = m.get('uninstalledLocalResourceIds');
+  const hs = m.get('localContentHashes');
+  const rl = m.get('localResourceRoles');
+  return {
+    family: 'skills',
+    remoteId: s('remoteId'),
+    ownerContext: cloneWireContext(m.get('ownerContext')) ?? inv(),
+    shareScope: isScope(sc) ? sc : inv(),
+    hash: s('hash'),
+    authorizedAt: s('authorizedAt'),
+    ...(ids !== undefined ? { localResourceIds: cloneList(ids) } : {}),
+    ...(un !== undefined ? { uninstalledLocalResourceIds: cloneList(un) } : {}),
+    ...(hs !== undefined ? { localContentHashes: cloneRec(hs, isStr) } : {}),
+    ...(rl !== undefined ? { localResourceRoles: cloneRec(rl, isRole) } : {}),
+  };
 }
 
 /** Trusted responder callers only; parentId/requestId come from the daemon stream. */
@@ -91,22 +183,16 @@ export function projectUninstallReceipt(
   localId: string,
 ): WireUninstallReceipt {
   const narrow = narrowSkillReceipt(receipt);
-  const ownerContext = cloneWireContext(narrow.ownerContext);
-  if (!ownerContext) throw new ResponderRefusedError('invalid');
   const hashes = narrow.localContentHashes;
   const roles = narrow.localResourceRoles;
-  if (
-    (hashes !== undefined && !isPlainObject(hashes)) ||
-    (roles !== undefined && !isPlainObject(roles))
-  )
-    throw new ResponderRefusedError('invalid');
-  const hash =
-    hashes && hasOwnData(hashes, localId) ? hashes[localId] : undefined;
-  const role = roles && hasOwnData(roles, localId) ? roles[localId] : undefined;
+  const rawHash = hashes ? ownDataDesc(hashes, localId)?.value : undefined;
+  const rawRole = roles ? ownDataDesc(roles, localId)?.value : undefined;
+  const hash = isStr(rawHash) ? rawHash : undefined;
+  const role = isRole(rawRole) ? rawRole : undefined;
   const projected: WireUninstallReceipt = {
     family: 'skills',
     remoteId: narrow.remoteId,
-    ownerContext,
+    ownerContext: narrow.ownerContext,
     shareScope: narrow.shareScope,
     hash: narrow.hash,
     authorizedAt: narrow.authorizedAt,
@@ -155,16 +241,9 @@ export function isSnapshotTuple(
   number,
   { kind: 'personal' } | { kind: 'organization'; organizationId: string },
 ] {
-  if (
-    !Array.isArray(v) ||
-    Object.getPrototypeOf(v) !== Array.prototype ||
-    v.length !== 3 ||
-    Reflect.ownKeys(v).length !== 4 ||
-    !['0', '1', '2'].every((k) => hasOwnData(v, k))
-  )
-    return false;
-  const items: readonly unknown[] = v;
-  const [epoch, revision, ctx] = [items[0], items[1], items[2]];
+  const items = ownDenseArray(v);
+  if (!items || items.length !== 3) return false;
+  const [epoch, revision, ctx] = items;
   const okInt = (n: unknown): boolean =>
     typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
   return okInt(epoch) && okInt(revision) && cloneWireContext(ctx) !== undefined;

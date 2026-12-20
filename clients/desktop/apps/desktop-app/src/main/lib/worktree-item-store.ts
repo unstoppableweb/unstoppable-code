@@ -14,6 +14,7 @@ import { logMainProcessWarn } from './main-process-logging';
 import { getWorktreeDataRootDir } from './paths';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 import type {
+  PendingDaemonSplitReservation,
   SplitItemsMigrationTarget,
   SplitWorktreeItemsAnalysis,
 } from './split-temporary-workspace-items';
@@ -45,6 +46,8 @@ export type ElectronItemStorePlan =
       readonly analysis: SplitWorktreeItemsAnalysis;
       readonly targets: SplitItemsMigrationTarget[];
       readonly hardDeleteRepoIds: ReadonlySet<string>;
+      readonly reservations?: readonly PendingDaemonSplitReservation[];
+      readonly createdWorkspaceIds?: readonly string[];
     }
   | {
       readonly kind: 'split-executions';
@@ -78,6 +81,8 @@ export function splitItemsRelocation(params: {
   analysis: SplitWorktreeItemsAnalysis;
   targets: SplitItemsMigrationTarget[];
   hardDeleteRepoIds: ReadonlySet<string>;
+  reservations?: readonly PendingDaemonSplitReservation[];
+  createdWorkspaceIds?: readonly string[];
 }): ElectronItemStoreRelocateRequest {
   return {
     mode: 'move',
@@ -362,11 +367,14 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
         analysis: plan.analysis,
         targets: plan.targets,
         hardDeleteRepoIds: plan.hardDeleteRepoIds,
+        reservations: plan.reservations,
+        createdWorkspaceIds: plan.createdWorkspaceIds,
       });
       return {
         commit: () => items.finalizeSplitChatsAndPlansMigration(undo),
         revert: () => items.undoSplitChatsAndPlansMigration(undo),
-        revertDestination: async (destination) =>
+        markKept: (options) => items.markSplitChatsAndPlansKept(undo, options),
+        revertDestination: (destination) =>
           items.undoSplitChatsAndPlansTargetMigration(
             undo,
             splitTarget(plan.targets, destination),
@@ -381,11 +389,13 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
     return {
       commit: (): Promise<void> => Promise.resolve(),
       revert: () => items.restoreSplitExecutionSnapshots(snapshots),
-      revertDestination: async (destination) =>
-        items.restoreSplitExecutionSnapshotsForTarget(
+      revertDestination: async (destination) => {
+        await items.restoreSplitExecutionSnapshotsForTarget(
           snapshots,
           splitTarget(plan.targets, destination),
-        ),
+        );
+        return { preserved: false };
+      },
     };
   },
 };

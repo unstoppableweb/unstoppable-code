@@ -134,6 +134,11 @@ export const WORKER_TERMINAL_CALLER_GRANTS = [
   WORKER_TERMINAL_GRANTS.write,
 ] as const;
 
+/** The read-only grant clients hold for `worker.terminal.profile.list` without a PTY host. */
+export const WORKER_TERMINAL_PROFILE_CALLER_GRANTS = [
+  WORKER_TERMINAL_GRANTS.read,
+] as const;
+
 /** The grants code-graph clients hold where the daemon serves the code graph. */
 export const WORKER_CODE_GRAPH_CALLER_GRANTS = [
   WORKER_CODE_GRAPH_GRANTS.read,
@@ -557,6 +562,7 @@ export function daemonWorkerCaller(
   authorityId: string,
   options: {
     readonly terminals?: boolean;
+    readonly terminalProfiles?: boolean;
     readonly catalogCache?: boolean;
     readonly catalogMaterialization?: boolean;
     readonly codeGraph?: boolean;
@@ -569,6 +575,7 @@ export function daemonWorkerCaller(
     readonly agentProviderUsage?: boolean;
     readonly sharedArtifactSource?: boolean;
     readonly agentHelpers?: boolean;
+    readonly claudeWorkerRunner?: boolean;
   } = {},
 ): CanopyCallerDescriptor {
   return {
@@ -588,7 +595,13 @@ export function daemonWorkerCaller(
       // desktop's proven peer holds; the core refuses remove and prune.
       WORKER_GIT_GRANTS.worktreeWrite,
       // CAN-5088: the owning core forwards interface terminal calls.
-      ...(options.terminals ? WORKER_TERMINAL_CALLER_GRANTS : []),
+      // CAN-9905: shell profile listing needs `worker.terminal.read` even
+      // when PTY hosting is not composed (for example on Windows).
+      ...(options.terminals
+        ? WORKER_TERMINAL_CALLER_GRANTS
+        : options.terminalProfiles
+          ? WORKER_TERMINAL_PROFILE_CALLER_GRANTS
+          : []),
       // CAN-9911 T03: and the plugin catalog publications its proven peer sends.
       ...(options.catalogCache
         ? [WORKER_CATALOG_CACHE_GRANTS.scan, WORKER_CATALOG_CACHE_GRANTS.write]
@@ -605,8 +618,10 @@ export function daemonWorkerCaller(
       ...(options.pipelines ? WORKER_PIPELINE_CALLER_GRANTS : []),
       // CAN-5771: and the owner's host request settlement.
       ...(options.pipelines ? WORKER_PIPELINE_OWNER_GRANTS : []),
-      // CAN-6995 S5c-1: and the agent turn runs, where the gate composes them.
-      ...(options.agentTurns ? [WORKER_AGENT_GRANTS.execute] : []),
+      // CAN-6995 S5c-1 & CAN-9909 B4: agent turn runs and daemon Claude worker runner.
+      ...(options.agentTurns || options.claudeWorkerRunner
+        ? [WORKER_AGENT_GRANTS.execute]
+        : []),
       // CAN-9909: and worker-plane native subagent interruption.
       ...(options.delegationSubagentControl
         ? [WORKER_AGENT_SUBAGENT_CONTROL_GRANTS.interact]
@@ -701,8 +716,16 @@ interface DaemonCoreOptions {
   readonly planReads?: RuntimeModule;
   /** `core.summary.get` and `core.worktree.*` reads over the data root (CAN-9912), bundled or split. */
   readonly worktreeReads?: RuntimeModule;
+  /** `core.summary.regenerate` and `core.worktree.summary.refresh` on the daemon's summary schedule (CAN-9910). */
+  readonly summaryWrites?: RuntimeModule;
   /** `core.worktree.activityEntities.list` over the data root (CAN-9912), bundled or split. */
   readonly worktreeActivity?: RuntimeModule;
+  /** `core.activity.outputPolling.*` confined background output polling (CAN-9912). */
+  readonly activityOutputPolling?: RuntimeModule;
+  /** `core.activity.{bgProcess.stop,liveBgTasks.list,taskOutput.read}` (CAN-9912; wiring follows #12932). */
+  readonly activityBgTasks?: RuntimeModule;
+  /** `core.cloneJob.*` interactive clone job registry (CAN-9912; wiring follows #14696/#14443). */
+  readonly cloneJobs?: RuntimeModule;
   /** `core.panelLayout.*` default templates and layout modes over the data root (CAN-9905). */
   readonly panelLayout?: RuntimeModule;
   /** `core.scriptActions.*` sole writer & scanner over the data root (CAN-9910). */
@@ -818,6 +841,8 @@ interface DaemonCoreOptions {
    * the list's grant; Electron main keeps every archive write.
    */
   readonly archiveExecutionReads?: RuntimeModule;
+  /** Work Entry create and delete (CAN-9912), gated on work_entries ownership. */
+  readonly workEntryLifecycleWrites?: RuntimeModule;
   /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
   readonly catalogSourceList?: RuntimeModule;
   /** `core.config.providerCarryover.get`, read-only (CAN-9909). */
@@ -826,6 +851,9 @@ interface DaemonCoreOptions {
   readonly pipelineProjects?: RuntimeModule;
   /** The skill list, read-only, for the launching desktop's peer (CAN-4483). */
   readonly skillCatalogList?: RuntimeModule;
+  /** CAN-9911: sole `<data>/skills` writer instructions and peer host channel. */
+  readonly skillCatalogWrites?: RuntimeModule;
+  readonly skillHost?: RuntimeModule;
   /** Local MCP server lifecycle & probes (CAN-3166 S11a). */
   readonly mcpServers?: RuntimeModule;
   /** `core.catalog.skill.shared.*` cloud reads and public links (CAN-9911 S2). */
@@ -836,10 +864,14 @@ interface DaemonCoreOptions {
   readonly publicationComments?: RuntimeModule;
   /** The comments registry, its poller, list, markSeen and watch (CAN-10301 A2). */
   readonly publicationCommentWatch?: RuntimeModule;
+  /** `core.catalog.mcpServer.proxy.*` and the proxy host channel (CAN-9911). */
+  readonly mcpProxyPort?: RuntimeModule;
   /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
   readonly orgProjectCatalog?: RuntimeModule;
   /** `core.orgProject.links.*` device-private links (CAN-10302). */
   readonly orgProjectLinks?: RuntimeModule;
+  /** `core.workspace.sharedMultiRepo.prepare` (CAN-9912 L6). */
+  readonly sharedMultiRepoPrepare?: RuntimeModule;
   /** `core.slack.interestBlockList.*`, the Slack interest block list (CAN-9910). */
   readonly slackInterestBlockList?: RuntimeModule;
   /** `core.appAdvisor.{instructions,settings}.*`, Orchestrator instructions and settings (CAN-9910). */
@@ -900,6 +932,8 @@ interface DaemonCoreOptions {
   readonly integrationCredentialValidate?: RuntimeModule;
   /** Searches Linear issues over the mirrored Linear token (CAN-9905). */
   readonly integrationLinearIssuesSearch?: RuntimeModule;
+  /** Whether the Linear family holds a copy, without it (CAN-10593). */
+  readonly integrationLinearCredentialPresence?: RuntimeModule;
   /**
    * `core.providerAuth.*` (CAN-9909 A3); the daemon is the one writer of the
    * native Claude and Codex auth state.
@@ -908,6 +942,8 @@ interface DaemonCoreOptions {
   readonly automationStore?: RuntimeModule;
   /** Sole writer of App Advisor watcher stores (CAN-9910 advwatch S2). */
   readonly watcherStore?: RuntimeModule;
+  /** CAN-9911: sole writer of `<data>/chat-plugins` (`chat_plugins`). */
+  readonly chatPlugins?: RuntimeModule;
   /** Automation run archive reads (CAN-9910 S8). */
   readonly automationRuns?: RuntimeModule;
   /** AI Gateway model catalog refresh (CAN-9909); the daemon owns the cache. */
@@ -977,12 +1013,16 @@ interface DaemonCoreOptions {
   readonly agentCodexSeeds?: RuntimeModule;
   /** CAN-9909 W-a1': Claude worker runtime folders, their single writer. */
   readonly agentClaudeWorkerRuntime?: RuntimeModule;
+  /** CAN-9909: delegated command output spools, their single writer. */
+  readonly agentCommandSpools?: RuntimeModule;
   /** CAN-9911: skill share nudges and skill use counts, their single writer. */
   readonly skillShareNudges?: RuntimeModule;
   /** CAN-9911: repeat-task skill suggestions, their single writer. */
   readonly skillSuggestions?: RuntimeModule;
   /** Electron main's PR watcher refresh ledger (CAN-9912). */
   readonly githubRefreshLedger?: RuntimeModule;
+  /** The legacy PR split map read; main stays its writer (CAN-9912 row 21). */
+  readonly githubSplitMap?: RuntimeModule;
   /** External project imports ledger (CAN-9912 L6). */
   readonly externalProjectLedger?: RuntimeModule;
   /** CAN-9912 S3f: the PR poller, inert until the S4 cutover. */
@@ -1040,6 +1080,11 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Windows CAN-5091). The bundled composition only.
    */
   readonly terminals?: RuntimeModule;
+  /**
+   * `worker.terminal.profile.list`: shell profile discovery on macOS, Linux,
+   * and Windows without requiring a PTY host (CAN-9905). Bundled composition.
+   */
+  readonly terminalProfiles?: RuntimeModule;
   /**
    * `worker.catalog.cache.*`: the daemon's single writer of the plugin
    * catalog and cache index (CAN-9911 T03). The bundled composition only.
@@ -1166,6 +1211,15 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * `worker.agent.host`.
    */
   readonly agentHelpers?: RuntimeModule;
+  /**
+   * The daemon Claude worker runner (CAN-9909 B4 Batch 1): core control plane
+   * (`core.agent.claudeWorker.{stage,cancel,get}`) and worker execution plane
+   * (`worker.agent.claudeWorker.{run,result}`), owner only.
+   */
+  readonly claudeWorkerRunner?: {
+    readonly coreModule: RuntimeModule;
+    readonly workerModule: RuntimeModule;
+  };
   readonly agentSessionEvents?: AgentSessionEventHub;
 }
 
@@ -1197,7 +1251,11 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.planDetected ? [options.planDetected] : []),
     ...(options.planReads ? [options.planReads] : []),
     ...(options.worktreeReads ? [options.worktreeReads] : []),
+    ...(options.summaryWrites ? [options.summaryWrites] : []),
     ...(options.worktreeActivity ? [options.worktreeActivity] : []),
+    ...(options.activityOutputPolling ? [options.activityOutputPolling] : []),
+    ...(options.activityBgTasks ? [options.activityBgTasks] : []),
+    ...(options.cloneJobs ? [options.cloneJobs] : []),
     ...(options.panelLayout ? [options.panelLayout] : []),
     ...(options.scriptActions ? [options.scriptActions] : []),
     ...(options.localRepositories ? [options.localRepositories] : []),
@@ -1240,19 +1298,26 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.archiveReads ? [options.archiveReads] : []),
     ...(options.archiveChatReads ? [options.archiveChatReads] : []),
     ...(options.archiveExecutionReads ? [options.archiveExecutionReads] : []),
+    ...(options.workEntryLifecycleWrites
+      ? [options.workEntryLifecycleWrites]
+      : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
     ...(options.providerCarryover ? [options.providerCarryover] : []),
     ...(options.pipelineProjects ? [options.pipelineProjects] : []),
     ...(options.skillCatalogList ? [options.skillCatalogList] : []),
+    ...(options.skillCatalogWrites ? [options.skillCatalogWrites] : []),
+    ...(options.skillHost ? [options.skillHost] : []),
     ...(options.mcpServers ? [options.mcpServers] : []),
     ...(options.pluginShared ? [options.pluginShared] : []),
     ...(options.publicationComments ? [options.publicationComments] : []),
     ...(options.publicationCommentWatch
       ? [options.publicationCommentWatch]
       : []),
+    ...(options.mcpProxyPort ? [options.mcpProxyPort] : []),
     ...(options.skillShared ? [options.skillShared] : []),
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
     ...(options.orgProjectLinks ? [options.orgProjectLinks] : []),
+    ...(options.sharedMultiRepoPrepare ? [options.sharedMultiRepoPrepare] : []),
     ...(options.slackInterestBlockList ? [options.slackInterestBlockList] : []),
     ...(options.appAdvisorWorkspace ? [options.appAdvisorWorkspace] : []),
     ...(options.share ? [options.share] : []),
@@ -1290,9 +1355,13 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.integrationLinearIssuesSearch
       ? [options.integrationLinearIssuesSearch]
       : []),
+    ...(options.integrationLinearCredentialPresence
+      ? [options.integrationLinearCredentialPresence]
+      : []),
     ...(options.providerAuth ? [options.providerAuth] : []),
     ...(options.automationStore ? [options.automationStore] : []),
     ...(options.watcherStore ? [options.watcherStore] : []),
+    ...(options.chatPlugins ? [options.chatPlugins] : []),
     ...(options.automationRuns ? [options.automationRuns] : []),
     ...(options.modelHarnessAssignments
       ? [options.modelHarnessAssignments]
@@ -1315,9 +1384,11 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.agentClaudeWorkerRuntime
       ? [options.agentClaudeWorkerRuntime]
       : []),
+    ...(options.agentCommandSpools ? [options.agentCommandSpools] : []),
     ...(options.skillShareNudges ? [options.skillShareNudges] : []),
     ...(options.skillSuggestions ? [options.skillSuggestions] : []),
     ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
+    ...(options.githubSplitMap ? [options.githubSplitMap] : []),
     ...(options.externalProjectLedger ? [options.externalProjectLedger] : []),
     ...(options.githubPrPoller ? [options.githubPrPoller] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
@@ -1352,6 +1423,7 @@ export async function createCanopyDaemonGraph(
 ): Promise<RuntimeProfileGraph> {
   const workerCaller = daemonWorkerCaller(authorityOf(options.identity), {
     terminals: options.terminals !== undefined,
+    terminalProfiles: options.terminalProfiles !== undefined,
     catalogCache: options.catalogCache !== undefined,
     catalogMaterialization: options.catalogMaterialization !== undefined,
     codeGraph: options.codeGraph !== undefined,
@@ -1364,6 +1436,7 @@ export async function createCanopyDaemonGraph(
     agentProviderUsage: options.agentProviderUsage !== undefined,
     sharedArtifactSource: options.sharedArtifactSource !== undefined,
     agentHelpers: options.agentHelpers !== undefined,
+    claudeWorkerRunner: options.claudeWorkerRunner !== undefined,
   });
   const workerBinding = await (
     options.createWorkerPair ?? createBundledWorkerPair
@@ -1383,6 +1456,7 @@ export async function createCanopyDaemonGraph(
         ? [options.workspaceReferenceRepo]
         : []),
       ...(options.terminals ? [options.terminals] : []),
+      ...(options.terminalProfiles ? [options.terminalProfiles] : []),
       ...(options.catalogCache ? [options.catalogCache] : []),
       ...(options.catalogMaterialization
         ? [options.catalogMaterialization]
@@ -1432,6 +1506,12 @@ export async function createCanopyDaemonGraph(
       ...(options.agentProviderUsage ? [options.agentProviderUsage] : []),
       ...(options.sharedArtifactSource ? [options.sharedArtifactSource] : []),
       ...(options.agentHelpers ? [options.agentHelpers] : []),
+      ...(options.claudeWorkerRunner
+        ? [
+            options.claudeWorkerRunner.coreModule,
+            options.claudeWorkerRunner.workerModule,
+          ]
+        : []),
       ...(options.agentSessionEvents
         ? [
             defineRuntimeModule({
@@ -1478,10 +1558,26 @@ export async function createCanopyDaemonGraph(
           ? input
           : read;
       },
+      // CAN-9909 B4: only the proven desktop owner reaches worker.agent.claudeWorker.result.
+      ...(options.claudeWorkerRunner && {
+        'worker.agent.claudeWorker.result': (
+          input: unknown,
+          context: CanopyHandlerContext,
+        ): unknown => {
+          if (daemonPrincipalFor(context) !== 'owning-core')
+            throw canopyPermissionDeniedError();
+          return input;
+        },
+      }),
     },
     peerScopedIdempotency: DAEMON_PEER_SCOPED_IDEMPOTENCY,
     replayedKeyedInstructions: DAEMON_REPLAYED_KEYED_INSTRUCTIONS,
     instructionGuard(operation, params, context) {
+      if (
+        operation === 'worker.agent.claudeWorker.run' &&
+        daemonPrincipalFor(context) !== 'owning-core'
+      )
+        throw canopyPermissionDeniedError();
       if (
         (operation === 'worker.catalog.materialize' ||
           operation === 'worker.catalog.materialization.release') &&

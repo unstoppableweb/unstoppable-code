@@ -200,6 +200,10 @@ export interface DaemonClaudeWorkerRoutes {
 
 export interface DaemonCanopyToolServer {
   readonly service: RuntimeService;
+  /** Starts the loopback HTTP listener if not already listening (idempotent). */
+  ensureStarted(): Promise<void>;
+  /** Closes the loopback HTTP listener and all registered worker routes. */
+  stop(): Promise<void>;
   readonly routes: DaemonCanopyToolRoutes;
   readonly toolless: DaemonCanopyToollessRoutes;
   readonly claudeWorkers: DaemonClaudeWorkerRoutes;
@@ -239,14 +243,56 @@ export function createDaemonCanopyToolServer(options: {
   };
   const memory = memoryDispatcher(options.dispatcher);
   const workerRoutes = new Map<string, CanopyToolServerRegistration>();
+  let startPromise: Promise<void> | undefined;
+  let stopPromise: Promise<void> | undefined;
+  let stopped = false;
+  const ensureStarted = async (): Promise<void> => {
+    if (stopped) {
+      throw new Error('The Canopy tool server has stopped.');
+    }
+    if (server.listening()) return;
+    if (!startPromise) {
+      startPromise = server.start().finally(() => {
+        startPromise = undefined;
+      });
+    }
+    await startPromise;
+    // `stop()` is the only owner of the listener's close: it joins this bind
+    // before closing, so a stop that raced startup never resolves early.
+    if (stopped) {
+      throw new Error('The Canopy tool server has stopped.');
+    }
+  };
+  const stop = async (): Promise<void> => {
+    stopped = true;
+    if (stopPromise) {
+      await stopPromise;
+      return;
+    }
+    stopPromise = (async (): Promise<void> => {
+      // Join every bind that started before `stopped` was set.
+      while (startPromise) {
+        try {
+          await startPromise;
+        } catch {
+          // Startup failed; proceed to stop cleanup.
+        }
+      }
+      workerRoutes.clear();
+      await server.stop();
+    })();
+    await stopPromise;
+  };
   return {
+    ensureStarted,
+    stop,
     service: {
       name: DAEMON_CANOPY_TOOL_SERVER_SERVICE,
       plane: 'core',
       // Nothing needs it until daemon-hosted sessions register routes, so a
       // host that cannot bind loopback still starts, degraded.
       required: false,
-      start: () => server.start(),
+      start: () => ensureStarted(),
       health: () =>
         server.listening()
           ? {
@@ -263,10 +309,7 @@ export function createDaemonCanopyToolServer(options: {
       // Cancel-work: close the listener and its in-flight calls. Its routes
       // go with it, so worker session keys are free again.
       stop: {
-        3: () => {
-          workerRoutes.clear();
-          return server.stop();
-        },
+        3: () => stop(),
       },
     },
     routes: {

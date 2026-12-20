@@ -1,9 +1,14 @@
 import {
   BOT_GRANTS,
   BOT_INSTRUCTION_DEFINITIONS,
+  BOT_QUERY_DEFINITIONS,
   type BotShareBuild,
   type BotShareDeletionParams,
   type BotShareDeletionResult,
+  type BotShareImportParams,
+  type BotShareImportResult,
+  type BotShareInspectImportParams,
+  type BotShareInspectImportResult,
   type BotSharePublishParams,
   type BotSharePublishResult,
   type BotShareStateParams,
@@ -24,6 +29,7 @@ import type {
   BotShareHandlers,
   BuiltSharedBotDocument,
 } from './handlers';
+import type { SharedBotImporter } from './inspect-import';
 
 /**
  * What main's proven owner connection needs to share a Bot on core-daemon
@@ -138,6 +144,11 @@ export interface CoreBotsShareModuleOptions {
    * machine checks matches the person's current choice (it starts closed).
    */
   readonly refreshEnabled?: () => Promise<unknown>;
+  /**
+   * Shared Bot inspect/import state machine (CAN-9527 / CAN-9910), served as
+   * `core.bots.share.inspectImport` and `core.bots.share.import`.
+   */
+  readonly importer?: SharedBotImporter;
 }
 
 /**
@@ -159,11 +170,25 @@ export function createCoreBotsShareModule(
       throw toShareOperationError(error);
     }
   };
+  const requireImporter = (): SharedBotImporter => {
+    if (!options.importer) {
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        code: 'core.bots.unavailable',
+        message: 'Shared Bot import is not available on this core.',
+        retry: { kind: 'never' },
+      });
+    }
+    return options.importer;
+  };
   return defineRuntimeModule({
     name: 'core.bots.share',
     plane: 'core',
     definitions: {
-      queries: {},
+      queries: {
+        'core.bots.share.inspectImport':
+          BOT_QUERY_DEFINITIONS['core.bots.share.inspectImport'],
+      },
       instructions: {
         'core.bots.share.state':
           BOT_INSTRUCTION_DEFINITIONS['core.bots.share.state'],
@@ -173,11 +198,18 @@ export function createCoreBotsShareModule(
           BOT_INSTRUCTION_DEFINITIONS['core.bots.share.stop'],
         'core.bots.share.deletion':
           BOT_INSTRUCTION_DEFINITIONS['core.bots.share.deletion'],
+        'core.bots.share.import':
+          BOT_INSTRUCTION_DEFINITIONS['core.bots.share.import'],
       },
       streams: {},
     },
     handlers: {
-      queries: {},
+      queries: {
+        'core.bots.share.inspectImport': (
+          params: BotShareInspectImportParams,
+        ): Promise<BotShareInspectImportResult> =>
+          served(() => requireImporter().inspect(params.request.source)),
+      },
       instructions: {
         'core.bots.share.state': (
           params: BotShareStateParams,
@@ -212,6 +244,10 @@ export function createCoreBotsShareModule(
                   ),
                 },
           ),
+        'core.bots.share.import': (
+          params: BotShareImportParams,
+        ): Promise<BotShareImportResult> =>
+          served(() => requireImporter().importBot(params.request)),
       },
       streams: {},
     },

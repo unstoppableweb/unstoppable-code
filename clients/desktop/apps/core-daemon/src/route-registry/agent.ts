@@ -11,7 +11,9 @@ import {
   WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { daemonClaudeWorkerRuntime } from '../agent-claude-worker-runtime';
+import { DAEMON_CLAUDE_WORKER_RUNNER_OPERATIONS } from '../agent-claude-worker-runner';
 import { daemonCodexSeeds } from '../agent-codex-reconstruction-seeds';
+import { daemonCommandSpools } from '../agent-command-spools';
 import { CORE_AGENT_DEFERRED_TOOLS_OPERATIONS } from '../agent-deferred-tools';
 import { CORE_AGENT_DEFINITIONS_OPERATIONS } from '../agent-definitions';
 import { CORE_AGENT_PROCESS_PIDS_OPERATIONS } from '../agent-process-pids';
@@ -26,6 +28,9 @@ export const AGENT_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...CORE_AGENT_PROCESS_PIDS_OPERATIONS,
     ...daemonCodexSeeds.operations,
     ...daemonClaudeWorkerRuntime.operations,
+    ...daemonCommandSpools.operations,
+    // CAN-9909 B4 Batch 1: daemon Claude worker runner (owner-only, lease-bound).
+    ...DAEMON_CLAUDE_WORKER_RUNNER_OPERATIONS,
     // Includes CORE_APPROVAL_RULES_MUTATION_OPERATIONS.
     ...CORE_APPROVAL_RULES_OPERATIONS,
     // CAN-9909 / CAN-9911: managed delegation control & native subagent

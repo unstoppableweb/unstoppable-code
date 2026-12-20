@@ -8,6 +8,7 @@ import {
   WORKER_AGENT_HELPER_REQUEST_VERSION,
   type HelperDaemonKind,
   type WorkerAgentHelperRequestParams,
+  type WorkerAgentHelperUsage,
 } from '@canopy/protocol/canopy-core';
 import {
   ensureDaemonAgentOwnerSettlement,
@@ -16,6 +17,7 @@ import {
 import { runStructuredHelperThroughWorker } from '../helper-runs/helper-runs';
 import { helperRouteInvocationOptions } from '../helper-runs/structured-helper-ports';
 import { resolveHelperInvocation } from '../ollama/helper-invocation';
+import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir } from './paths';
 import { isRecord } from './type-guards';
@@ -60,6 +62,22 @@ export type MainOnlyHelperRoute =
   | 'model-gateway'
   | 'ai-credits';
 
+/**
+ * A caller's observed task (CAN-9910: the automation generators). Its route
+ * is marked on the task once resolved, and the run's usage, from the daemon's
+ * reply or main's own helper host, is handed back for the task's end.
+ */
+export interface PortableHelperAudit {
+  readonly taskKey: string;
+  readonly onUsage: (usage: WorkerAgentHelperUsage) => void;
+}
+
+/** One run's answer and usage. */
+interface PortableHelperRun<T> {
+  readonly value: T | null;
+  readonly usage: WorkerAgentHelperUsage | undefined;
+}
+
 /** Why the daemon could not take a helper request. */
 export type DaemonHelperUnavailableReason =
   | 'platform-unserved'
@@ -92,6 +110,8 @@ const IN_MAIN_KIND = {
   bot_share_fix: 'bot_share_fix',
   slack_relevance: 'slack_relevance',
   slack_agent_routing: 'slack_agent_routing',
+  cron_generation: 'cron_generation',
+  automation_if_command_generation: 'automation_if_command_generation',
 } as const satisfies { readonly [K in HelperDaemonKind]: K };
 
 /**
@@ -130,9 +150,9 @@ async function runHelperInMain<T>(
   request: DaemonHelperRequest,
   isResult: (value: unknown) => value is T,
   signal: AbortSignal,
-): Promise<T | null> {
+): Promise<PortableHelperRun<T>> {
   try {
-    const { value } = await runStructuredHelperThroughWorker<T>({
+    const { value, usage } = await runStructuredHelperThroughWorker<T>({
       kind: IN_MAIN_KIND[request.kind],
       runnerKind: request.kind,
       label: request.label,
@@ -158,7 +178,7 @@ async function runHelperInMain<T>(
       isolated: true,
       isResult,
     });
-    return value;
+    return { value, usage };
   } catch (error) {
     if (
       !signal.aborted &&
@@ -181,7 +201,7 @@ async function runHelperOnDaemon<T>(
   request: DaemonHelperRequest,
   isResult: (value: unknown) => value is T,
   signal: AbortSignal,
-): Promise<T | null> {
+): Promise<PortableHelperRun<T>> {
   let os: PlatformOperatingSystem | undefined;
   try {
     os = hostPlatformOperatingSystem();
@@ -191,11 +211,12 @@ async function runHelperOnDaemon<T>(
   if (!os || !DAEMON_HELPER_REQUEST_PLATFORMS[os])
     throw new DaemonHelperUnavailableError('platform-unserved');
   let candidates: readonly unknown[];
+  let usage: WorkerAgentHelperUsage;
   try {
     // The daemon asks for policy and route on this subscription.
     await ensureDaemonAgentOwnerSettlement(() => true);
     const client = await getDaemonPipelineOwnerClient();
-    ({ candidates } = await client.instruction(
+    ({ candidates, usage } = await client.instruction(
       'worker.agent.helper.request',
       { version: WORKER_AGENT_HELPER_REQUEST_VERSION, ...request },
       { signal },
@@ -205,7 +226,7 @@ async function runHelperOnDaemon<T>(
       ? error
       : new DaemonHelperUnavailableError('daemon-unreachable');
   }
-  return candidates.find(isResult) ?? null;
+  return { value: candidates.find(isResult) ?? null, usage };
 }
 
 /**
@@ -216,12 +237,15 @@ async function runHelperOnDaemon<T>(
  * request's routing options, so they agree unless the route itself changes
  * in between, and then the helper still runs on a route main holds. A
  * failure other than the caller's cancel is logged once, here, with its
- * kind, route and code, never the prompt or the provider's text.
+ * kind, route and code, never the prompt or the provider's text. With
+ * `audit`, the route is marked on the caller's observed task and the run's
+ * usage is handed to it.
  */
 export async function runPortableHelper<T>(
   request: DaemonHelperRequest,
   isResult: (value: unknown) => value is T,
   signal: AbortSignal,
+  audit?: PortableHelperAudit,
 ): Promise<T | null> {
   let route: MainOnlyHelperRoute | 'daemon' | 'unresolved' = 'unresolved';
   try {
@@ -243,9 +267,17 @@ export async function runPortableHelper<T>(
     invocation.dispose();
     const mainRoute = mainOnlyRoute(invocation);
     route = mainRoute ?? 'daemon';
-    return mainRoute
+    if (audit)
+      markObservedHelperTaskAiCreditsRouted(
+        audit.taskKey,
+        invocation.aiCreditsRouted,
+        invocation.accountProxyRouted === true,
+      );
+    const { value, usage } = mainRoute
       ? await runHelperInMain(request, isResult, signal)
       : await runHelperOnDaemon(request, isResult, signal);
+    if (audit && usage) audit.onUsage(usage);
+    return value;
   } catch (error) {
     if (!signal.aborted)
       logMainProcessWarn('[helper] Portable helper failed', {

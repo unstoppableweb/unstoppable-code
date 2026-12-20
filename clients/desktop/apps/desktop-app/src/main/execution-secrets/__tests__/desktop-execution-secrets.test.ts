@@ -70,7 +70,12 @@ import {
   projectMcpServerFile,
 } from '../../mcp/server-secret-view';
 import { desktopExecutionSecretReader } from '../reader';
-import { buildScriptSecretBindings } from '../bindings';
+import type * as ReaderModule from '../reader';
+import {
+  buildScriptSecretBindings,
+  type buildPipelineSecretBindings,
+} from '../bindings';
+import type * as BindingsModule from '../bindings';
 
 let config: EnvironmentConfigData;
 beforeEach(() => {
@@ -1022,5 +1027,124 @@ describe('environment execution reads in main and the daemon (CAN-10295)', () =>
     [main, daemon] = await readBoth();
     expect(daemon).toEqual(main);
     expect(main).toEqual(bindings.map(() => ({ status: 'missing' })));
+  });
+});
+
+// CAN-10593 (L-3): under owned custody (LINEAR_TOKEN_OWNED_CUSTODY, compiled
+// off) main's Linear read comes from core-daemon's q-10 read only, and the
+// pipeline binding from its presence read, so the key crosses only for the
+// run; the legacy store is never read.
+describe('the Linear key under owned custody (CAN-10593)', () => {
+  type DaemonRead = (signal?: AbortSignal) => Promise<ExecutionSecretRead>;
+  type Presence = 'stored' | 'absent' | 'unreadable';
+  // One route mock for the file's registry: main loads the route lazily, so
+  // each case sets what the daemon answers instead of mocking it again.
+  const reads = jest.fn<Promise<ExecutionSecretRead>, [AbortSignal?]>();
+  const presences = jest.fn<Promise<Presence>, []>();
+  const warn = jest.fn();
+  function owned(
+    read: DaemonRead,
+    presence: Presence = 'stored',
+  ): {
+    readonly reader: ExecutionSecretReader;
+    readonly pipelineBindings: typeof buildPipelineSecretBindings;
+    readonly reads: jest.Mock;
+  } {
+    reads.mockReset();
+    reads.mockImplementation(read);
+    presences.mockReset();
+    presences.mockResolvedValue(presence);
+    warn.mockReset();
+    let loaded:
+      | {
+          reader: ExecutionSecretReader;
+          pipelineBindings: typeof buildPipelineSecretBindings;
+        }
+      | undefined;
+    jest.doMock('../../lib/linear-token-owned-custody', () => ({
+      LINEAR_TOKEN_OWNED_CUSTODY: true,
+    }));
+    jest.doMock('../../canopy-runtime/daemon-linear-token-route', () => ({
+      readLinearTokenForExecutionOnDaemon: (
+        runSignal?: AbortSignal,
+      ): Promise<ExecutionSecretRead> => reads(runSignal),
+      readLinearCredentialPresenceOnDaemon: (): Promise<Presence> =>
+        presences(),
+    }));
+    jest.doMock('../../lib/main-process-logging', () => ({
+      logMainProcessWarn: (...args: unknown[]): unknown => warn(...args),
+    }));
+    jest.isolateModules(() => {
+      const reader: typeof ReaderModule = jest.requireActual('../reader');
+      const bindings: typeof BindingsModule = jest.requireActual('../bindings');
+      loaded = {
+        reader: reader.desktopExecutionSecretReader,
+        pipelineBindings: bindings.buildPipelineSecretBindings,
+      };
+    });
+    if (!loaded) throw new Error('not loaded');
+    return { ...loaded, reads };
+  }
+  const linear = {
+    name: 'CANOPY_LINEAR_API_KEY',
+    source: { kind: 'integration-token', provider: 'linear' },
+  } as const satisfies ExecutionSecretBinding;
+  const signal = new AbortController().signal;
+  afterEach(() => {
+    jest.dontMock('../../lib/linear-token-owned-custody');
+    jest.dontMock('../../canopy-runtime/daemon-linear-token-route');
+    jest.dontMock('../../lib/main-process-logging');
+  });
+
+  it('reads the key over q-10 per run, never the legacy store, and fails the source on a refusal', async () => {
+    const { resolveLinearToken } = jest.requireMock<{
+      resolveLinearToken: jest.Mock;
+    }>('../../lib/linear-auth');
+    const subject = owned(() =>
+      Promise.resolve({ status: 'ok', value: 'lin_api_owned' }),
+    );
+    await expect(
+      subject.reader.read([linear, linear], signal),
+    ).resolves.toEqual([
+      { status: 'ok', value: 'lin_api_owned' },
+      { status: 'ok', value: 'lin_api_owned' },
+    ]);
+    expect(subject.reads).toHaveBeenCalledTimes(1);
+    // The run's own signal: its cancellation ends the daemon read.
+    expect(subject.reads).toHaveBeenCalledWith(signal);
+    await subject.reader.read([linear], signal);
+    expect(subject.reads).toHaveBeenCalledTimes(2);
+    const missing = owned(() => Promise.resolve({ status: 'missing' }));
+    await expect(missing.reader.read([linear], signal)).resolves.toEqual([
+      { status: 'missing' },
+    ]);
+    const refused = owned(() => Promise.reject(new Error('custodyLegacy')));
+    await expect(refused.reader.read([linear], signal)).rejects.toThrow();
+    expect(resolveLinearToken).not.toHaveBeenCalled();
+  });
+
+  it('binds the key to a pipeline only when the daemon holds it, without reading the key', async () => {
+    const { resolveLinearToken } = jest.requireMock<{
+      resolveLinearToken: jest.Mock;
+    }>('../../lib/linear-auth');
+    const named = async (presence: Presence): Promise<string[]> => {
+      const subject = owned(
+        () => Promise.resolve({ status: 'ok', value: 'lin_api_owned' }),
+        presence,
+      );
+      const names = (await subject.pipelineBindings({ workspaceId: undefined }))
+        .filter((binding) => binding.source.kind === 'integration-token')
+        .map((binding) => binding.name);
+      // The decision never moves the key into main.
+      expect(subject.reads).not.toHaveBeenCalled();
+      return names;
+    };
+    await expect(named('stored')).resolves.toEqual(['CANOPY_LINEAR_API_KEY']);
+    expect(warn).not.toHaveBeenCalled();
+    await expect(named('absent')).resolves.toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+    await expect(named('unreadable')).resolves.toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(resolveLinearToken).not.toHaveBeenCalled();
   });
 });

@@ -411,18 +411,22 @@ export function createCoreSkillCatalogHandlers(options: {
           },
         });
       },
-      'core.catalog.skill.remove': (params, context) =>
-        keyed({
+      'core.catalog.skill.remove': (params, context) => {
+        // A queued remove honours its request's abort and deadline.
+        const { abort, ...ctl } = abortOf(context, true);
+        return keyed({
           kind: 'core.catalog.skill.remove',
           operation: 'remove',
           context,
           params,
           decode: decodeWith(CatalogSkillRemoveResultSchema),
+          ...ctl,
           effect: async () => {
-            await host.remove(params.skill);
+            await host.remove(params.skill, abort, params._meta.idempotencyKey);
             return { entryId: skillEntryId(params.skill) };
           },
-        }),
+        });
+      },
       'core.catalog.skill.custom.save': (params, context) =>
         keyed({
           kind: 'core.catalog.skill.custom.save',

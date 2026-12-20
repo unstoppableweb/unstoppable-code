@@ -147,6 +147,13 @@ export interface SharedBotApplyDependencies {
    * bundle the importer and the cloud client it imports.
    */
   provenance: typeof provenance;
+  /**
+   * Re-checks that the signed-in account still matches the reader that fetched
+   * a scoped share before queued mutations commit (Sec I3, CAN-9910).
+   */
+  verifyReader?: (
+    expectedReader: string,
+  ) => Promise<'ok' | 'login_required' | 'failed'>;
   now: () => Date;
 }
 
@@ -155,6 +162,12 @@ export interface SharedBotUpdateTarget {
   readonly source: SharedBotSource;
   readonly document: SharedBotDocument;
   readonly contentHash: string;
+  /**
+   * The reader that fetched the share (`'public'` for public links, or the
+   * signed-in account string for scoped shares). Re-verified inside the
+   * per-Bot write queue before mutations commit.
+   */
+  readonly reader?: string;
 }
 
 function sha256(text: string): string {
@@ -257,10 +270,11 @@ export function applySharedBotUpdate(
   installed: BotInstalledFrom,
   target: SharedBotUpdateTarget,
   dependencies: SharedBotApplyDependencies,
-): Promise<'applied' | 'failed'> {
+  options?: { readonly signal?: AbortSignal },
+): Promise<'applied' | 'login_required' | 'failed'> {
   return serialized(botId, async () => {
     try {
-      return await applyNow(botId, installed, target, dependencies);
+      return await applyNow(botId, installed, target, dependencies, options);
     } catch {
       return 'failed';
     }
@@ -272,7 +286,22 @@ async function applyNow(
   installed: BotInstalledFrom,
   target: SharedBotUpdateTarget,
   dependencies: SharedBotApplyDependencies,
-): Promise<'applied' | 'failed'> {
+  options?: { readonly signal?: AbortSignal },
+): Promise<'applied' | 'login_required' | 'failed'> {
+  const admitted = async (): Promise<'ok' | 'login_required' | 'failed'> => {
+    if (options?.signal?.aborted) return 'failed';
+    if (
+      target.source.kind === 'shared' &&
+      target.reader !== undefined &&
+      target.reader !== 'public' &&
+      dependencies.verifyReader !== undefined
+    ) {
+      return dependencies.verifyReader(target.reader);
+    }
+    return 'ok';
+  };
+  const initialGate = await admitted();
+  if (initialGate !== 'ok') return initialGate;
   const { document: latest, contentHash } = target;
   const from = installed.installedContentHash;
   let touched: BotPendingUpdate['touched'] | undefined;
@@ -301,6 +330,8 @@ async function applyNow(
   // Rule B: a routine any unfinished Update may have deleted comes back.
   const removedByUpdates = new Set(touched.removed);
 
+  const identityGate = await admitted();
+  if (identityGate !== 'ok') return identityGate;
   const installedName = await writeIdentity(
     botId,
     installed,
@@ -311,6 +342,8 @@ async function applyNow(
   if (installedName === null) return 'failed';
 
   if (touched.instructions) {
+    const instructionsGate = await admitted();
+    if (instructionsGate !== 'ok') return instructionsGate;
     const current = await dependencies.readInstructions(botId);
     if (current.content !== latest.instructions)
       await dependencies.saveInstructions(botId, {
@@ -319,6 +352,8 @@ async function applyNow(
       });
   }
 
+  const routinesGate = await admitted();
+  if (routinesGate !== 'ok') return routinesGate;
   const updateKey = sha256(`${botId}\u0000${from}\u0000${contentHash}`);
   const copy = await dependencies.listRoutines(botId);
   const touchedRoutines = new Set(touched.routines);
@@ -391,6 +426,8 @@ async function applyNow(
     if (!deleted) return 'failed';
   }
 
+  const commitGate = await admitted();
+  if (commitGate !== 'ok') return commitGate;
   if (touched.instructions) await dependencies.flushInstructions(botId);
   // U7/U8: the new version replaces the record, while it is still this one.
   const next = withSkipped(

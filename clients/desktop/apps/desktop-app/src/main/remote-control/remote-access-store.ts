@@ -205,8 +205,8 @@ function migratingBuild(): boolean {
 
 /**
  * CAN-5865 q-11 route B: Windows builds of a migrating flavor seal the device
- * key into the daemon's `remote-control-device-key.mirror` family, once the
- * compiled sender switch is on. macOS keeps the B3 copy slot.
+ * key into the daemon's `remote-control-device-key.mirror` family where the
+ * sender switch is on (internal x64 builds). macOS keeps the B3 copy slot.
  */
 export const WINDOWS_DEVICE_KEY_SEED = Object.freeze({
   enabled:
@@ -234,9 +234,9 @@ export interface RemoteAccessStoreOptions {
   /** Where to keep `{deviceId, publicKey}` for the daemon, while enabled. */
   deviceIdRecord?: { readonly enabled: boolean; readonly path: string };
   /**
-   * CAN-5865: called after a new key and its record are written, so a key
-   * created after the daemon attached is seeded without waiting for the
-   * next attach. Must not throw.
+   * CAN-5865: called after a new key and its record are written, or after
+   * loading a saved key rewrote its record, so the key is seeded after that
+   * write without waiting for the next attach. Must not throw.
    */
   onIdentityWritten?: () => void;
 }
@@ -348,7 +348,10 @@ export class RemoteAccessStore {
     const keyPair =
       text === null ? await this.createIdentity() : this.parseIdentity(text);
     this.identityCache = keyPair;
-    if (text !== null) await this.recordDeviceId(keyPair);
+    // The record's rename can land while the daemon checks a seed against it,
+    // which refuses that seed: seed again after it.
+    if (text !== null && (await this.recordDeviceId(keyPair)))
+      this.identityWritten();
     return keyPair;
   }
 
@@ -386,10 +389,14 @@ export class RemoteAccessStore {
       mode: 0o600,
     });
     await this.recordDeviceId(keyPair);
+    this.identityWritten();
+  }
+
+  private identityWritten(): void {
     try {
       this.options.onIdentityWritten?.();
     } catch {
-      // A re-seed never fails the key's creation.
+      // A re-seed never fails loading or creating the key.
     }
   }
 

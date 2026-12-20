@@ -1,3 +1,4 @@
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { create, type StoreApi } from 'zustand';
 import type {
@@ -367,13 +368,21 @@ export const useAppAdvisorWatchersStore = create<AppAdvisorWatchersStore>(
       const api =
         typeof window !== 'undefined' ? window.api?.appAdvisor : undefined;
       if (!api?.holdChatFiring) return;
-      void api.holdChatFiring(request);
+      void api.holdChatFiring(request).catch((error: unknown) => {
+        reportClientAppError(error, {
+          source: 'app_advisor_watchers.hold_chat_firing',
+        });
+      });
     },
     releaseChatFiring: (request): void => {
       const api =
         typeof window !== 'undefined' ? window.api?.appAdvisor : undefined;
       if (!api?.releaseChatFiring) return;
-      void api.releaseChatFiring(request);
+      void api.releaseChatFiring(request).catch((error: unknown) => {
+        reportClientAppError(error, {
+          source: 'app_advisor_watchers.release_chat_firing',
+        });
+      });
     },
   }),
 );

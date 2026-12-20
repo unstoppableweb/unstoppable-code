@@ -127,6 +127,17 @@ export class CollectionUpdateError extends Error {
   }
 }
 
+/**
+ * A refusal the package install raised before it wrote anything, such as a
+ * device MCP read the background service refused (CAN-10595). The update
+ * rethrows the refusal itself, without the partial-effects warning.
+ */
+export class CollectionUpdateRefusedBeforeWrite extends Error {
+  constructor(readonly refusal: unknown) {
+    super('The Collection update was refused before any write.');
+  }
+}
+
 const updates = new Map<
   string,
   { revision: string; result: Promise<ApplyCollectionUpdateResult> }
@@ -387,6 +398,8 @@ async function update(
         : {}),
     };
   } catch (error) {
+    if (error instanceof CollectionUpdateRefusedBeforeWrite)
+      throw error.refusal;
     const code =
       error instanceof CollectionUpdateError
         ? error.code

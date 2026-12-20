@@ -1,29 +1,29 @@
 'use client';
 
 // ---------------------------------------------------------------------------
-// The organization catalog in the Add project dialog (CAN-3386, CAN-3469,
-// CAN-3489), rendered by both the desktop Add project dialog and the web
-// portal's (CAN-3537). One list with no groups, GitHub-style rows (name,
-// description, visibility, last update), search by name, and a sticky search
-// header with a fade.
-//
-// The list owns what a row shows and when Add is offered. The host owns what
-// Add does, which projects it already has, setup progress, and its own slots
-// (desktop's clone folder): desktop sets the project up on this computer, the
-// portal hands it to the paired desktop. A host that can also run a
-// single-repository Code project in the cloud passes `cloud` (REG-3091), and
-// its rows offer Add to Cloud, or Open once that copy exists. Beside it Add
-// reads Add to desktop; a host with nowhere to set a project up right now
-// passes `addOffered={false}`, leaving Add to Cloud the row's one action.
-// ---------------------------------------------------------------------------
+// Desktop and web share the sidebar project picker and confirmation.
+// Hosts provide catalog data, available destinations and setup operations.
 
-import { ProjectCatalogHeader } from '@canopy/ui-shared/components';
-import { useState, type JSX, type ReactNode } from 'react';
-import { Button, EmptyState, Notice } from '@canopy/ui-shared';
+import { useMemo, useState, type JSX, type ReactNode } from 'react';
+import { Button, EmptyState, ErrorBanner, Notice } from '@canopy/ui-shared';
 import {
+  AddProjectDialog,
+  ConfirmDialog,
+  DialogModal,
+  Divider,
+  Inline,
+  PickerOption,
+  PickerOptionContent,
+  PickerOptionCheck,
+  PickerOptionLabel,
+  PickerOptionLeading,
+  PickerOptionTrailing,
+  PickerSearchList,
+  Popover,
+  ProjectAvatarBadge,
+  ProjectRepositorySummary,
   Stack,
   DelayedLoadingPlaceholder,
-  SearchField,
 } from '@canopy/ui-shared/components';
 import {
   deriveOrgProjectPlaceholderState,
@@ -31,8 +31,11 @@ import {
   ORG_PROJECT_STATE_TEXT,
   type OrgProjectPlaceholderState,
   type OrgProjectSummary,
+  type OrgProjectSetupProgress,
 } from '@canopy/protocol/org-projects';
-import { OrgProjectRow } from './OrgProjectRow';
+import { pendingProjectAppearance } from './pendingProjectAppearance';
+import { PlusMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   OrgProjectCatalogRowsSkeleton,
   OrgProjectCatalogSetupSkeleton,
@@ -166,7 +169,80 @@ export interface OrgProjectCatalogManagement {
   readonly onChooseProjects: () => void;
 }
 
+export interface OrgProjectSelection {
+  readonly projectId: string | null;
+  readonly select: (projectId: string) => void;
+  readonly create: (() => void) | undefined;
+  readonly dataTestId: string;
+  readonly cancel: () => void;
+  readonly close: () => void;
+}
+
+// Sidebar opens are anchored. An explicit handoff or a keyboard shortcut
+// without a trigger can still browse in the dialog.
+export function OrgProjectChooser({
+  anchor,
+  initialProjectId,
+  organizationName,
+  onCreate,
+  onClose,
+  dataTestId,
+  children,
+}: {
+  readonly anchor: HTMLButtonElement | null | undefined;
+  readonly initialProjectId?: string | undefined;
+  readonly organizationName: string;
+  readonly onCreate: (() => void) | undefined;
+  readonly onClose: () => void;
+  readonly dataTestId: string;
+  readonly children: (selection: OrgProjectSelection) => ReactNode;
+}): JSX.Element {
+  const anchorRef = useMemo(() => ({ current: anchor ?? null }), [anchor]);
+  // A handoff already chose its project. Switching from the picker wrapper
+  // after setup starts would remount the catalog and lose the in-flight add.
+  const [projectId, select] = useState<string | null>(initialProjectId ?? null);
+  const catalog = children({
+    projectId,
+    select,
+    dataTestId,
+    create: onCreate,
+    cancel: () => select(null),
+    close: onClose,
+  });
+  if (projectId) return <>{catalog}</>;
+  const title = 'Add project from ' + organizationName;
+  if (anchor?.isConnected) {
+    return (
+      <Popover
+        open
+        anchorRef={anchorRef}
+        width="md"
+        inset="flush"
+        aria-label={title}
+        data-testid="org-project-picker"
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
+        {catalog}
+      </Popover>
+    );
+  }
+  return (
+    <AddProjectDialog
+      projectForm
+      dataTestId={dataTestId}
+      busy={false}
+      stepTitle={title}
+      onClose={onClose}
+    >
+      {catalog}
+    </AddProjectDialog>
+  );
+}
+
 export interface OrgProjectCatalogListProps {
+  readonly selection: OrgProjectSelection;
   readonly organizationId: string;
   /** Display name for the empty state; `undefined` reads "your organization". */
   readonly organizationName: string | undefined;
@@ -176,12 +252,16 @@ export interface OrgProjectCatalogListProps {
   readonly stale: boolean;
   /** The member's access to the catalog changed; no rows are shown. */
   readonly unauthorized: boolean;
+  readonly onRetry: () => void;
+  readonly retrying: boolean;
   /** The open's GitHub re-read failed or ran long (CAN-3489). */
   readonly githubRefreshFailed?: boolean;
   /** The host's failure for the last Add, or '' when there is none. */
   readonly error?: string;
-  /** Projects the host already has; their rows show a disabled Added. */
+  /** Projects already bound on this device. Cloud copies are tracked separately. */
   readonly addedProjectIds: ReadonlySet<string>;
+  /** Awaiting an Add result, before cancellable setup progress takes over. */
+  readonly adding?: boolean;
   /** Host readiness, optionally per project when setup capabilities differ. */
   readonly addAvailable: boolean | ((project: OrgProjectSummary) => boolean);
   /**
@@ -191,8 +271,9 @@ export interface OrgProjectCatalogListProps {
    */
   readonly addOffered?: boolean;
   /** A setup the host is running for this project, shown in place of Add. */
-  readonly setupMessage?: (projectId: string) => string | null;
-  /** Host slot on the sticky header under the search (desktop: clone folder). */
+  readonly setupProgress?: Readonly<Record<string, OrgProjectSetupProgress>>;
+  readonly onCancelSetup?: (projectId: string) => void;
+  /** When supplied, ready repositories can clone directly to this folder. */
   readonly destination?: ReactNode;
   /**
    * Present only for someone who can manage the organization's projects:
@@ -208,209 +289,411 @@ export interface OrgProjectCatalogListProps {
 }
 
 export function OrgProjectCatalogList({
+  selection,
   organizationId,
   organizationName,
   projects: catalog,
   stale,
   unauthorized,
+  onRetry,
+  retrying,
   githubRefreshFailed = false,
   error = '',
   addedProjectIds,
+  adding = false,
   addAvailable,
   addOffered = true,
-  setupMessage,
+  setupProgress,
+  onCancelSetup,
   destination,
   management,
   cloud,
   onAdd,
 }: OrgProjectCatalogListProps): JSX.Element {
-  const [search, setSearch] = useState('');
+  // The picker highlights its first result before the user navigates.
+  const [keyboardNavigation, setKeyboardNavigation] = useState(false);
   const projects = selectOrgProjectCatalogProjects(
     catalog ?? [],
     organizationId,
     addedProjectIds,
   );
-  const query = search.trim().toLowerCase();
-  const shownProjects = projects
-    .filter((project): boolean => matchesSearch(project, query))
-    .sort(byLastUpdate);
-  // One list with no groups (CAN-3469): whether a project is listed no longer
-  // shows anywhere now that the sidebar lists only projects the host has.
-  // Projects to add come first; those already added sink to the end. Each
-  // part keeps the newest-first order (CAN-3489).
+  const shownProjects = projects.sort(byLastUpdate);
   const rows = [
     ...shownProjects.filter(
-      (project): boolean =>
-        isOrgProjectAdded(project, addedProjectIds) === false,
+      (project) => !isOrgProjectAdded(project, addedProjectIds),
     ),
-    ...shownProjects.filter((project): boolean =>
+    ...shownProjects.filter((project) =>
       isOrgProjectAdded(project, addedProjectIds),
     ),
   ];
   const organizationLabel = organizationName ?? 'your organization';
-  // Beside Add to Cloud, Add names where it sets the project up.
-  const addLabel = cloud === undefined ? 'Add' : 'Add to desktop';
-  const addedLabel = cloud === undefined ? 'Added' : 'On desktop';
-  return (
-    <Stack data-testid="add-workspace-org-catalog" gap="group">
-      {error && <Notice>{error}</Notice>}
-      {unauthorized ? (
-        <EmptyState
-          title="Access changed"
-          subtitle="Refresh your projects to check your access."
-        />
-      ) : (
-        <>
-          {stale && (
+  if (selection.projectId) {
+    const project = projects.find(({ id }) => id === selection.projectId);
+    if (!project || unauthorized) {
+      return (
+        <AddProjectDialog
+          projectForm
+          dataTestId={selection.dataTestId}
+          busy={false}
+          stepTitle={'Add project from ' + organizationLabel}
+          onClose={selection.cancel}
+        >
+          {!unauthorized && catalog === undefined ? (
+            <OrgProjectCatalogRowsSkeleton addLabel="Select" />
+          ) : (
             <EmptyState
-              title="Offline"
-              subtitle="Cached projects are shown. Reconnect to update your list."
+              title="Project unavailable"
+              action={
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  onClick={selection.cancel}
+                >
+                  Browse
+                </Button>
+              }
             />
           )}
-          {githubRefreshFailed && stale === false && (
-            <div
-              data-testid="add-workspace-org-catalog-github-refresh-failed"
-              className="text-xs fg-tertiary"
-            >
-              Couldn't refresh from GitHub. New repositories may be missing.
-            </div>
-          )}
-          {projects.length > 0 && (
-            // Stays pinned while the list scrolls; it covers the scroll
-            // container's top padding so rows never show above it, and a
-            // short fade below it lets rows slide under it softly.
-            <ProjectCatalogHeader>
-              <SearchField
-                value={search}
-                onValueChange={setSearch}
-                aria-label="Search projects"
-                placeholder="Search projects"
-                data-testid="add-workspace-org-catalog-search"
-              />
-              {destination}
-            </ProjectCatalogHeader>
-          )}
-          {catalog === undefined && stale === false ? (
-            <DelayedLoadingPlaceholder slowNote="Still loading projects…">
-              <OrgProjectCatalogRowsSkeleton addLabel={addLabel} />
-            </DelayedLoadingPlaceholder>
-          ) : projects.length === 0 && stale === false ? (
-            management === undefined || error !== '' ? (
-              <EmptyState
-                title={`Nothing in ${organizationLabel} yet`}
-                subtitle={`Projects your admins add for ${organizationLabel} will show up here.`}
-              />
-            ) : (
+        </AddProjectDialog>
+      );
+    }
+    const state = deriveOrgProjectPlaceholderState({
+      project,
+      snapshotError: stale ? 'offline' : null,
+    });
+    const added = isOrgProjectAdded(project, addedProjectIds);
+    const setup = setupProgress?.[project.id];
+    const running =
+      setup?.state === 'claiming' || setup?.state === 'materializing';
+    const failed =
+      !added && (setup?.state === 'failed' || setup?.state === 'cancelled');
+    const canAdd =
+      (typeof addAvailable === 'function'
+        ? addAvailable(project)
+        : addAvailable) && isOrgProjectAddAllowed(project, stale);
+    const clone =
+      destination && project.repository && state === 'ready-to-set-up';
+    const cloudAction =
+      cloud && isOrgProjectCloudAddSupported(project) ? cloud : undefined;
+    const name = (
+      <span
+        data-testid="org-project-name"
+        className={REPLAY_MASK_CLASS + ' wrap-anywhere'}
+      >
+        {project.name}
+      </span>
+    );
+    const repositories =
+      project.topology === 'multi-repo'
+        ? (project.repositories ?? [])
+        : project.repository
+          ? [project.repository]
+          : [];
+    // Setup can be stopped after confirmation. Keep its progress and completion
+    // on the same compact surface with just the action for the current state.
+    if (running || (added && !cloudAction)) {
+      return (
+        <DialogModal
+          variant="confirm"
+          dataTestId={selection.dataTestId}
+          title={running ? <>Adding “{name}”</> : <>Added “{name}”</>}
+          onClose={selection.close}
+          trapFocus
+          footer={
+            <Inline justify="end">
+              {running && onCancelSetup ? (
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  onClick={() => onCancelSetup(project.id)}
+                >
+                  Cancel
+                </Button>
+              ) : (
+                <Button
+                  size="compact"
+                  variant="primary"
+                  onClick={selection.close}
+                >
+                  {running ? 'Close' : 'Done'}
+                </Button>
+              )}
+            </Inline>
+          }
+        >
+          <div className="pt-2">
+            <Stack gap="inline">
+              {repositories.length > 0 && (
+                <ProjectRepositorySummary
+                  repositories={repositories}
+                  progress={running ? 'running' : 'done'}
+                  percent={running ? setup.percent : null}
+                />
+              )}
+              {running && clone && destination}
+              {running && setup.percent == null && setup.message && (
+                <span role="status" className="text-xs fg-secondary">
+                  {setup.message}
+                </span>
+              )}
+              {error && <Notice>{error}</Notice>}
+            </Stack>
+          </div>
+        </DialogModal>
+      );
+    }
+
+    const openCloud = cloudAction?.copies.has(project.id);
+    const offerDesktop = addOffered && !added;
+    const addToDesktop = (): void => onAdd(project, state);
+    const desktopTestId = 'add-workspace-org-catalog-add-' + project.id;
+    const desktopLabel = failed
+      ? 'Try again'
+      : clone
+        ? 'Clone'
+        : cloud
+          ? 'Add to desktop'
+          : 'Add project';
+    const title = openCloud ? (
+      <>Open “{name}”?</>
+    ) : cloudAction && !offerDesktop ? (
+      <>Add “{name}” to the cloud?</>
+    ) : clone ? (
+      <>Clone “{name}”?</>
+    ) : (
+      <>Add “{name}”?</>
+    );
+    const repo = project.repository && (
+      <span className={REPLAY_MASK_CLASS + ' wrap-anywhere'}>
+        {project.repository.owner}/{project.repository.name}
+      </span>
+    );
+    const message = clone ? (
+      <>This creates a local copy of {repo}.</>
+    ) : openCloud ? (
+      <>You already have a cloud copy of {repo}.</>
+    ) : cloudAction && offerDesktop ? (
+      <>Choose where to add {repo}.</>
+    ) : cloudAction ? (
+      <>This creates a cloud copy of {repo}.</>
+    ) : state !== 'ready-to-set-up' ? (
+      ORG_PROJECT_STATE_TEXT[state]
+    ) : (
+      <>
+        This adds the project from{' '}
+        <span className={REPLAY_MASK_CLASS}>{organizationLabel}</span> to your
+        sidebar.
+      </>
+    );
+    return (
+      <ConfirmDialog
+        dataTestId={selection.dataTestId}
+        title={title}
+        message={message}
+        errorSource="org-project-add"
+        errorMessage={
+          failed
+            ? setup.message || 'Couldn’t add the project.'
+            : error || undefined
+        }
+        busy={adding}
+        onCancel={selection.cancel}
+        confirmLabel={
+          cloudAction ? (openCloud ? 'Open' : 'Add to Cloud') : desktopLabel
+        }
+        confirmTestId={
+          cloudAction
+            ? 'add-workspace-org-catalog-' +
+              (openCloud ? 'open-cloud-' : 'add-cloud-') +
+              project.id
+            : desktopTestId
+        }
+        confirmDisabled={
+          cloudAction
+            ? !openCloud && (!cloudAction.available || stale)
+            : !offerDesktop || !canAdd
+        }
+        onConfirm={
+          cloudAction
+            ? () =>
+                openCloud
+                  ? cloudAction.onOpen(project)
+                  : cloudAction.onAdd(project)
+            : addToDesktop
+        }
+        {...(cloudAction && offerDesktop
+          ? {
+              secondaryAction: {
+                label: desktopLabel,
+                onSelect: addToDesktop,
+                disabled: !canAdd,
+                testId: desktopTestId,
+              },
+            }
+          : {})}
+      >
+        {repositories.length > 1 ? (
+          <Stack gap="inline">
+            <ProjectRepositorySummary repositories={repositories} />
+            {clone && destination}
+          </Stack>
+        ) : clone ? (
+          destination
+        ) : null}
+      </ConfirmDialog>
+    );
+  }
+  const actionFor = (
+    project: OrgProjectSummary,
+  ): 'added' | 'desktop-only' | 'select' => {
+    const canUseCloud = cloud && isOrgProjectCloudAddSupported(project);
+    if (!addOffered && !canUseCloud) return 'desktop-only';
+    return isOrgProjectAdded(project, addedProjectIds) && !canUseCloud
+      ? 'added'
+      : 'select';
+  };
+  const loadFailed = unauthorized || stale;
+  const create = selection.create && (
+    <>
+      <div className="py-1">
+        <PickerOption
+          onClick={selection.create}
+          data-testid="org-project-create"
+        >
+          <PickerOptionLeading>
+            <PlusMediumIcon />
+          </PickerOptionLeading>
+          <PickerOptionContent>
+            <PickerOptionLabel>Create new project…</PickerOptionLabel>
+          </PickerOptionContent>
+        </PickerOption>
+      </div>
+      <Divider />
+    </>
+  );
+  return (
+    <div
+      className="px-1"
+      data-testid="add-workspace-org-catalog"
+      onKeyDownCapture={(event) =>
+        setKeyboardNavigation(
+          event.key === 'ArrowDown' || event.key === 'ArrowUp',
+        )
+      }
+      onPointerMoveCapture={
+        keyboardNavigation ? () => setKeyboardNavigation(false) : undefined
+      }
+    >
+      <PickerSearchList
+        items={unauthorized ? [] : rows}
+        getKey={(project) => project.id}
+        getLabel={(project) => project.name}
+        filter={(project, query) =>
+          matchesSearch(project, query.trim().toLowerCase())
+        }
+        listLabel="Organization projects"
+        searchLabel="Search projects"
+        placeholder={'Search ' + organizationLabel + ' projects'}
+        searchTestId="add-workspace-org-catalog-search"
+        listMaxHeight="lg"
+        loading={!loadFailed && catalog === undefined}
+        loadingLabel="Loading projects…"
+        header={create}
+        isItemDisabled={(project) => stale || actionFor(project) !== 'select'}
+        optionTestId={(project) =>
+          'add-workspace-org-catalog-' + actionFor(project) + '-' + project.id
+        }
+        onPick={(project) => selection.select(project.id)}
+        emptyLabel={
+          unauthorized ||
+          (stale && !projects.length) ? null : projects.length ? (
+            <span data-testid="add-workspace-org-catalog-no-match">
+              No matching projects
+            </span>
+          ) : (
+            'No projects yet'
+          )
+        }
+        renderItem={(project, { active }) => {
+          const action = actionFor(project);
+          const alreadyAdded =
+            isOrgProjectAdded(project, addedProjectIds) ||
+            cloud?.copies.has(project.id);
+          return (
+            <>
+              <PickerOptionLeading>
+                <ProjectAvatarBadge
+                  size="sm"
+                  {...pendingProjectAppearance(project)}
+                />
+              </PickerOptionLeading>
+              <PickerOptionContent>
+                <PickerOptionLabel
+                  data-testid={'add-workspace-org-catalog-name-' + project.id}
+                >
+                  <span className={REPLAY_MASK_CLASS}>{project.name}</span>
+                </PickerOptionLabel>
+              </PickerOptionContent>
+              <PickerOptionTrailing tone="tertiary">
+                {action === 'desktop-only' ? (
+                  'Desktop only'
+                ) : alreadyAdded ? (
+                  <>
+                    <span className="sr-only">Added</span>
+                    <PickerOptionCheck selected />
+                  </>
+                ) : (
+                  <span
+                    className={
+                      keyboardNavigation
+                        ? active
+                          ? ''
+                          : 'opacity-0 pointer-coarse:opacity-100'
+                        : 'opacity-0 group-hover/picker-option:opacity-100 group-focus-visible/picker-option:opacity-100 pointer-coarse:opacity-100'
+                    }
+                  >
+                    Add
+                  </span>
+                )}
+              </PickerOptionTrailing>
+            </>
+          );
+        }}
+      />
+      {loadFailed ? (
+        <div className="p-1">
+          <ErrorBanner
+            className="w-full"
+            error="Couldn’t load projects"
+            errorSource="org-project-catalog"
+            onRetry={onRetry}
+            retrying={retrying}
+          />
+        </div>
+      ) : (
+        (error ||
+          githubRefreshFailed ||
+          (catalog && !projects.length && management)) && (
+          <div className="flex flex-col gap-2 p-3">
+            {error && <Notice>{error}</Notice>}
+            {githubRefreshFailed && (
+              <span
+                data-testid="add-workspace-org-catalog-github-refresh-failed"
+                className="text-xs fg-tertiary"
+              >
+                Couldn't refresh from GitHub. New repositories may be missing.
+              </span>
+            )}
+            {!error && catalog && !projects.length && management && (
               <OrgProjectCatalogSetup
                 management={management}
                 organizationLabel={organizationLabel}
               />
-            )
-          ) : projects.length > 0 && shownProjects.length === 0 ? (
-            <div data-testid="add-workspace-org-catalog-no-match">
-              <EmptyState
-                title="No matching projects"
-                subtitle="Change the search to see more."
-              />
-            </div>
-          ) : (
-            <Stack aria-label="Projects" as="section" gap="inline">
-              {rows.map((project): JSX.Element => {
-                const state = deriveOrgProjectPlaceholderState({
-                  project,
-                  snapshotError: stale ? 'offline' : null,
-                });
-                const added = isOrgProjectAdded(project, addedProjectIds);
-                const setup = setupMessage?.(project.id) ?? null;
-                const settingUp = setup !== null;
-                const canAdd =
-                  (typeof addAvailable === 'function'
-                    ? addAvailable(project)
-                    : addAvailable) && isOrgProjectAddAllowed(project, stale);
-                const cloudAction =
-                  cloud !== undefined && isOrgProjectCloudAddSupported(project);
-                const status = added
-                  ? null
-                  : settingUp
-                    ? setup
-                    : state !== 'ready-to-set-up'
-                      ? ORG_PROJECT_STATE_TEXT[state]
-                      : null;
-                return (
-                  <OrgProjectRow
-                    key={project.id}
-                    project={project}
-                    testIdPrefix="add-workspace-org-catalog"
-                    // Only states that change what Add does show a status; a
-                    // project the host has shows a disabled Added button.
-                    status={status}
-                    actions={
-                      // Never an accent action: a list of equally prominent
-                      // primaries reads as noise (CAN-3909). Added steps back.
-                      <>
-                        {cloud !== undefined &&
-                          cloudAction &&
-                          (cloud.copies.has(project.id) ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              data-testid={`add-workspace-org-catalog-open-cloud-${project.id}`}
-                              onClick={(): void => cloud.onOpen(project)}
-                            >
-                              Open
-                            </Button>
-                          ) : (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={cloud.available === false || stale}
-                              data-testid={`add-workspace-org-catalog-add-cloud-${project.id}`}
-                              onClick={(): void => cloud.onAdd(project)}
-                            >
-                              Add to Cloud
-                            </Button>
-                          ))}
-                        {addOffered &&
-                          added === false &&
-                          settingUp === false && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={canAdd === false}
-                              data-testid={`add-workspace-org-catalog-add-${project.id}`}
-                              onClick={(): void => onAdd(project, state)}
-                            >
-                              {addLabel}
-                            </Button>
-                          )}
-                        {addOffered && added && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled
-                            data-testid={`add-workspace-org-catalog-added-${project.id}`}
-                          >
-                            {addedLabel}
-                          </Button>
-                        )}
-                        {addOffered === false && cloudAction === false && (
-                          <span
-                            data-testid={`add-workspace-org-catalog-desktop-only-${project.id}`}
-                            className="text-xs fg-secondary"
-                          >
-                            Desktop only
-                          </span>
-                        )}
-                      </>
-                    }
-                  />
-                );
-              })}
-            </Stack>
-          )}
-        </>
+            )}
+          </div>
+        )
       )}
-    </Stack>
+    </div>
   );
 }
 
@@ -467,32 +750,4 @@ function OrgProjectCatalogSetup({
       }
     />
   );
-}
-
-/** The catalog option's wording in the Add project dialog. */
-export interface OrgProjectCatalogOption {
-  readonly label: string;
-  readonly summary: string;
-  /** The description where the dialog title already names the organization. */
-  readonly scopedSummary: string;
-}
-
-/**
- * The organization catalog as an option in the Add project dialog (CAN-3453).
- * Each host renders it as the first tile of its own option row (desktop's
- * Existing folder / Create new tiles, the portal's destination tiles) under
- * the building icon, so the wording lives here and the two stay the same.
- */
-export function orgProjectCatalogOption(
-  organizationName: string,
-): OrgProjectCatalogOption {
-  return {
-    // The title stays short so it never wraps; the description names the
-    // organization, which is where the eye lands next.
-    label: 'From my org',
-    summary: `Add a project from ${organizationName}`,
-    // Desktop's title reads "Add project to <organization>" (CAN-3909), so
-    // repeating the name in the tile adds nothing.
-    scopedSummary: 'Team projects',
-  };
 }

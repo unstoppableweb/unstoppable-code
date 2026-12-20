@@ -26,6 +26,7 @@ import {
   describePipelineTriggers,
   describeRunUnavailable,
   describeStepCount,
+  formatClockTime,
   formatOneTimeTrigger,
   pipelineTriggerKinds,
   type WorkflowLibraryAction,
@@ -159,14 +160,17 @@ export interface LibraryProjectionInput {
 }
 
 /** The Runs in cell of an automation row: its derived target, named. */
-function automationRunsIn(
-  activity: ScheduledActivity,
-  input: LibraryProjectionInput,
+/**
+ * Where a schedule runs, from its derived target (CAN-8107), with its
+ * project named. `undefined` while the target is unknown.
+ */
+export function workflowTargetRunsIn(
+  target: WorkflowTarget | undefined,
+  projectName: (projectId: string) => string | undefined,
 ): WorkflowLibraryRunsIn | undefined {
-  const target = input.workflowTarget?.(activity);
   if (target === undefined) return undefined;
   if (target.kind === 'project') {
-    const name = input.projectName(target.projectId);
+    const name = projectName(target.projectId);
     return {
       kind: 'project',
       projectId: target.projectId,
@@ -175,6 +179,16 @@ function automationRunsIn(
   }
   if (target.kind === 'bot') return { kind: 'bot', botId: target.botId };
   return { kind: target.kind };
+}
+
+function automationRunsIn(
+  activity: ScheduledActivity,
+  input: LibraryProjectionInput,
+): WorkflowLibraryRunsIn | undefined {
+  return workflowTargetRunsIn(
+    input.workflowTarget?.(activity),
+    input.projectName,
+  );
 }
 
 /**
@@ -403,7 +417,7 @@ function projectPipelineRow(
     triggerText: describePipelineTriggers(triggers),
     steps: steps ?? [],
     summary: steps ? describeStepCount(steps.length) : '',
-    ...(pipeline.description ? { searchText: pipeline.description } : {}),
+    ...(pipeline.description ? { description: pipeline.description } : {}),
     source,
     ...(source === 'mine'
       ? pipeline.remote
@@ -468,6 +482,8 @@ interface AutomationChain {
   readonly missingPipeline: boolean;
   /** The custom Bot an Ask step asks (BOTS-15); the view names it. */
   readonly askBotId?: string;
+  /** The known name of the one workflow it runs, when `summary` is it. */
+  readonly runsWorkflow?: string;
 }
 
 /**
@@ -532,10 +548,17 @@ function automationChain(
     }
     case 'worktree_pipeline': {
       const target = findTargetPipeline(action, input.pipelines);
-      const name = target?.name ?? action.pipelineName ?? action.pipelineId;
+      const known = target?.name ?? action.pipelineName;
+      const name = known ?? action.pipelineId;
+      const runsWorkflow = known === undefined ? {} : { runsWorkflow: known };
       if (!target) {
         // The chain shows the pipeline's name alone.
-        return { steps: ['pipeline'], summary: name, missingPipeline: true };
+        return {
+          steps: ['pipeline'],
+          summary: name,
+          missingPipeline: true,
+          ...runsWorkflow,
+        };
       }
       const steps = input.pipelineSteps?.(target);
       return steps
@@ -544,7 +567,12 @@ function automationChain(
             summary: describeStepCount(steps.length),
             missingPipeline: false,
           }
-        : { steps: ['pipeline'], summary: name, missingPipeline: false };
+        : {
+            steps: ['pipeline'],
+            summary: name,
+            missingPipeline: false,
+            ...runsWorkflow,
+          };
     }
     case 'pipeline_execution_resume':
       return {
@@ -576,18 +604,31 @@ function automationAttention(
   return undefined;
 }
 
-/** An automation's trigger kind and the schedule text its Library row shows. */
+/**
+ * An automation's trigger kind and the schedule text its Library row shows.
+ * `localClock` names a schedule's time on the viewer's locale clock
+ * (`Every day at 11:30 PM`), as the Library and the Schedule lanes do; other
+ * surfaces keep the 24-hour wording (`Every day at 23:30`).
+ */
 export function automationTrigger(
   activity: ScheduledActivity,
   locale: string | undefined,
+  options?: { readonly localClock?: boolean },
 ): { readonly kind: WorkflowTriggerKind; readonly text: string } {
   if (activity.schedule.kind === 'cron') {
     return {
       kind: 'schedule',
       // The raw expression shows only when it has no plain-language form.
       text:
-        describeFiveFieldCron(activity.schedule.expression) ??
-        activity.schedule.expression,
+        describeFiveFieldCron(
+          activity.schedule.expression,
+          options?.localClock === true
+            ? {
+                formatTime: (hour, minute) =>
+                  formatClockTime(hour, minute, locale),
+              }
+            : undefined,
+        ) ?? activity.schedule.expression,
     };
   }
   const runAt = parseTime(activity.schedule.runAt);
@@ -639,7 +680,9 @@ function projectAutomationRow(
   runningActivityIds: ReadonlySet<string>,
   input: LibraryProjectionInput,
 ): WorkflowLibraryRow {
-  const trigger = automationTrigger(activity, input.locale);
+  const trigger = automationTrigger(activity, input.locale, {
+    localClock: true,
+  });
   // The pipeline this row stands for has no row of its own, so its other
   // triggers still find the workflow in the Trigger filter.
   const runs = scheduledUserPipeline(activity, input.pipelines);
@@ -683,6 +726,9 @@ function projectAutomationRow(
     // An If command is the automation's own gate, shown before its action.
     steps: activity.ifCommand ? ['gate', ...chain.steps] : chain.steps,
     summary: chain.summary,
+    ...(chain.runsWorkflow !== undefined
+      ? { runsWorkflow: chain.runsWorkflow }
+      : {}),
     ...(chain.askBotId !== undefined ? { askBotId: chain.askBotId } : {}),
     ...(searchText ? { searchText } : {}),
     // A copy keeps its suffix even after the share is revoked.

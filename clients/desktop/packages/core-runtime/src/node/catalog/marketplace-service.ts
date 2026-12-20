@@ -127,6 +127,7 @@ export interface MarketplaceProviderPort {
   register(
     provider: MarketplaceProvider,
     repo: string,
+    options?: { readonly refresh?: boolean },
   ): Promise<MarketplaceProviderOutcome>;
   /**
    * A provider update of one registered marketplace (refresh
@@ -803,9 +804,10 @@ export function createMarketplaceService(
   };
 
   const shouldRunProviderUpdates = (
-    mode: 'always' | 'if-stale',
+    mode: 'always' | 'if-stale' | 'never',
     current: StoredPluginCatalog | null,
   ): boolean => {
+    if (mode === 'never') return false;
     if (mode === 'always') return true;
     const last =
       current?.version === 2 && current.lastProviderRefreshAt
@@ -869,7 +871,9 @@ export function createMarketplaceService(
       : codexScanOnly
         ? Promise.resolve({ accepted: false, error: CODEX_ONLY_MESSAGE })
         : settleProvider(() =>
-            options.providers.register('claude', source.sourceUrl),
+            options.providers.register('claude', source.sourceUrl, {
+              refresh: false,
+            }),
           );
     const invalidAt = source.codexStructurallyInvalidAtRevision;
     let revision = source.codexRevision ?? null;
@@ -910,7 +914,9 @@ export function createMarketplaceService(
       ? Promise.resolve(codexSuppressed)
       : retryInvalid
         ? settleProvider(() =>
-            options.providers.register('codex', source.sourceUrl),
+            options.providers.register('codex', source.sourceUrl, {
+              refresh: true,
+            }),
           )
         : source.registered.codex
           ? providerUpdates && source.codexUpgradeable !== false
@@ -921,7 +927,9 @@ export function createMarketplaceService(
           : codexScanOnly
             ? Promise.resolve(codexSatisfied)
             : settleProvider(() =>
-                options.providers.register('codex', source.sourceUrl),
+                options.providers.register('codex', source.sourceUrl, {
+                  refresh: false,
+                }),
               );
     const [claude, codexResult] = await Promise.all([
       claudePromise,
@@ -955,7 +963,14 @@ export function createMarketplaceService(
    * installed, or the refusal that kept it from publishing.
    */
   const refreshCommitted = async (
-    request: Parameters<MarketplaceService['refresh']>[0],
+    request: Omit<
+      Parameters<MarketplaceService['refresh']>[0],
+      'providerUpdates'
+    > & {
+      readonly providerUpdates?: 'always' | 'if-stale' | 'never';
+      /** When set, only these admitted source ids run provider updates. */
+      readonly updateSourceIds?: ReadonlySet<string>;
+    },
   ): Promise<
     | {
         readonly published: true;
@@ -995,9 +1010,13 @@ export function createMarketplaceService(
         RECHECK_CONCURRENCY,
         (index) => {
           const reused = done.get(keys[index]);
+          const updateThisSource =
+            providerUpdates &&
+            (!request.updateSourceIds ||
+              request.updateSourceIds.has(sources[index].id));
           return reused
             ? Promise.resolve(reused)
-            : recheckProviders(sources[index], providerUpdates, names[index]);
+            : recheckProviders(sources[index], updateThisSource, names[index]);
         },
       );
       recheckedKeys = keys;
@@ -1167,8 +1186,11 @@ export function createMarketplaceService(
                   source.sourceId === id && source.locator.kind === 'git',
               );
               // The outcome is the row this update committed, never whether
-              // a reply built from it would validate.
-              const settled = listed ? await updateSettled(id) : undefined;
+              // a reply built from it would validate. Pass 'refresh' so Codex
+              // pins every other Git marketplace during the targeted upgrade.
+              const settled = listed
+                ? await updateSettled(id, undefined, 'refresh')
+                : undefined;
               refreshed =
                 settled !== undefined &&
                 'committed' in settled &&
@@ -1180,12 +1202,15 @@ export function createMarketplaceService(
           }
         }
         const scanIds = fullUpdate ? ids : plan.scanOnlySourceIds;
-        if (fullUpdate || scanIds.length > 0) {
+        if (plan.all || scanIds.length > 0) {
           for (const id of scanIds) progress(id);
           let committed: StoredPluginCatalog | undefined;
           try {
             const settled = await refreshCommitted({
-              providerUpdates: fullUpdate ? 'always' : 'if-stale',
+              providerUpdates: fullUpdate ? 'always' : 'never',
+              ...(fullUpdate && {
+                updateSourceIds: new Set(plan.updateSourceIds),
+              }),
             });
             committed = settled.published ? settled.committed : undefined;
           } catch {
@@ -1297,15 +1322,16 @@ export function createMarketplaceService(
   const runLeg = (
     provider: MarketplaceProvider,
     leg: ClaudeUpdateLeg | CodexUpdateLeg,
+    caller?: 'refresh',
   ): Promise<MarketplaceProviderOutcome> => {
     switch (leg.kind) {
       case 'update':
         return settleProvider(() =>
-          options.providers.update(provider, leg.name),
+          options.providers.update(provider, leg.name, caller),
         );
       case 'add':
         return settleProvider(() =>
-          options.providers.register(provider, leg.source),
+          options.providers.register(provider, leg.source, { refresh: true }),
         );
       case 'refuse':
         return Promise.resolve({ accepted: false, error: leg.error });
@@ -1325,6 +1351,7 @@ export function createMarketplaceService(
   const updateSettled = async (
     id: string,
     context?: MarketplaceOperationContext,
+    caller?: 'refresh',
   ): Promise<UpdateSettlement> => {
     const refusal = protectedPluginMarketplaceRefusal(
       id,
@@ -1377,8 +1404,8 @@ export function createMarketplaceService(
         });
       const legs = planMarketplaceUpdateLegs(facts);
       const [claude, codex] = await Promise.all([
-        runLeg('claude', legs.claude),
-        runLeg('codex', legs.codex),
+        runLeg('claude', legs.claude, caller),
+        runLeg('codex', legs.codex, caller),
       ]);
       if (context)
         report(context, {

@@ -2,8 +2,18 @@ import { useMemo, type JSX } from 'react';
 import type { GitHubRepoSummary } from '@canopy/desktop-shared/types';
 import {
   GitHubRepositoryPicker,
+  RepositoryImageContext,
+  type RepositoryImageProps,
   type GitHubRepositoryPickerRow,
 } from '@canopy/ui-shared/components';
+import { useSafeRemoteImageUrl } from '@/lib/remote-image';
+
+export function DesktopRepositoryImage({
+  src,
+  children,
+}: RepositoryImageProps): JSX.Element {
+  return children(useSafeRemoteImageUrl(src));
+}
 
 interface GitHubRepoPickerProps {
   repos: GitHubRepoSummary[];
@@ -50,17 +60,19 @@ export function GitHubRepoPicker({
   );
 
   return (
-    <GitHubRepositoryPicker
-      repositories={repositories}
-      totalCount={totalCount}
-      loading={loading}
-      error={error}
-      search={search}
-      onSearchChange={onSearchChange}
-      selectedId={selectedFullName}
-      onSelect={onSelect}
-      onRetry={onRetry}
-      testId={testId}
-    />
+    <RepositoryImageContext.Provider value={DesktopRepositoryImage}>
+      <GitHubRepositoryPicker
+        repositories={repositories}
+        totalCount={totalCount}
+        loading={loading}
+        error={error}
+        search={search}
+        onSearchChange={onSearchChange}
+        selectedId={selectedFullName}
+        onSelect={onSelect}
+        onRetry={onRetry}
+        testId={testId}
+      />
+    </RepositoryImageContext.Provider>
   );
 }

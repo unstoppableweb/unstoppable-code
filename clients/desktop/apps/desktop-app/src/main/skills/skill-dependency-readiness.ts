@@ -90,11 +90,14 @@ export async function getSkillDependencyReadiness(
     : null;
   return evaluatePipelinePackageRequirements(
     requirements,
-    async (requirement): Promise<RequirementAvailability> => {
+    async (requirement, batch): Promise<RequirementAvailability> => {
       if (requirement.kind === 'mcp') {
         try {
           return mcpRequirementAvailability(
-            await getMcpServerStatusByName(requirement.displayName),
+            await getMcpServerStatusByName(requirement.displayName, {
+              index: batch.mcpIndex,
+              signal: batch.mcpReadSignal,
+            }),
           );
         } catch {
           return UNKNOWN_REQUIREMENT;

@@ -152,6 +152,12 @@ export interface PendingImportStore {
 export interface SharedBotInspectDependencies {
   isEnabled: () => boolean;
   /**
+   * Optional async Labs mirror refresh (used in `core-daemon`, CAN-9910) so
+   * queue waits, cloud fetches, and fenced mutations re-check the live mirror
+   * instead of relying on a value cached at handler entry.
+   */
+  refreshEnabled?: () => Promise<boolean>;
+  /**
    * The signed-in person's account (cloud origin and account), or null for
    * a guest (including the automatic one) or when signed out.
    */
@@ -290,6 +296,7 @@ export interface SharedBotInspector {
     loaded: Pick<LoadedSharedBot, 'account'>,
   ) => Promise<SharedBotRefusal | null>;
   labsOn: () => void;
+  refreshLabs: () => Promise<void>;
 }
 
 export function createSharedBotInspector(
@@ -367,6 +374,12 @@ export function createSharedBotInspector(
   /** Rule L: the one Labs check inside the queue. */
   const labsOn = (): void => {
     if (!dependencies.isEnabled()) throw new SharedBotLabsOffError();
+  };
+
+  /** Refreshes the daemon's Labs mirror (when supplied) before checking `labsOn`. */
+  const refreshLabs = async (): Promise<void> => {
+    if (dependencies.refreshEnabled) await dependencies.refreshEnabled();
+    labsOn();
   };
 
   /** Rule A: active and archived copies; rejects when one can't be read. */
@@ -512,6 +525,7 @@ export function createSharedBotInspector(
     refusalFor,
     accountRefusal,
     labsOn,
+    refreshLabs,
   };
 }
 
@@ -692,17 +706,27 @@ export function createSharedBotCopySteps(
   dependencies: SharedBotCopyStepsDependencies,
   inspector: Pick<
     SharedBotInspector,
-    'existingCopies' | 'resumable' | 'readPlugins' | 'accountRefusal'
+    | 'existingCopies'
+    | 'resumable'
+    | 'readPlugins'
+    | 'accountRefusal'
+    | 'refreshLabs'
   >,
 ): SharedBotCopySteps {
-  const { existingCopies, resumable, readPlugins, accountRefusal } = inspector;
+  const {
+    existingCopies,
+    resumable,
+    readPlugins,
+    accountRefusal,
+    refreshLabs,
+  } = inspector;
   const { selectedPluginRefs } = dependencies;
 
   /**
-   * Rule I at the write: checks the account inside the account fence and
-   * writes there, so no write lands after the account the Add is bound to
-   * (its start account, which read a Team share) changed. When refused,
-   * nothing ran.
+   * Rule I + Rule L at the write: refreshes the Labs gate and checks the
+   * account inside the account fence before writing, so no write lands after
+   * Bots is turned off or the account the Add is bound to changed. When
+   * refused, nothing ran.
    */
   const asReader = <T>(
     loaded: Pick<LoadedSharedBot, 'account'>,
@@ -712,6 +736,14 @@ export function createSharedBotCopySteps(
     | { readonly refused: null; readonly value: T }
   > =>
     dependencies.withAccountFence(async () => {
+      try {
+        await refreshLabs();
+      } catch (error) {
+        if (error instanceof SharedBotLabsOffError) {
+          return { refused: EXPERIMENT_OFF };
+        }
+        throw error;
+      }
       const refused = await accountRefusal(loaded);
       return refused !== null
         ? { refused }
@@ -897,14 +929,29 @@ export function createSharedBotCopySteps(
       outcome: 'failed',
       reason: 'install_failed',
     });
-    // CAN-9968: without the record nothing later could tell where a plugin
-    // came from, so nothing is installed or selected.
-    const record = (named: readonly ShareablePluginRef[]): Promise<boolean> =>
-      dependencies.recordSharedRefs(named).then(
-        () => true,
-        () => false,
-      );
-    if (!(await record(refs)))
+    // CAN-9968 + Rule I/L: record shared refs only while Bots is still on and
+    // under the reviewed account's fence; without the record nothing later
+    // could tell where a plugin came from, so nothing is installed or selected.
+    const record = async (
+      named: readonly ShareablePluginRef[],
+    ): Promise<Refusal | boolean> => {
+      try {
+        const done = await asReader(writer, async () => {
+          try {
+            await dependencies.recordSharedRefs(named);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        return done.refused ?? done.value;
+      } catch {
+        return false;
+      }
+    };
+    const initialRecorded = await record(refs);
+    if (typeof initialRecorded !== 'boolean') return initialRecorded;
+    if (!initialRecorded)
       return {
         outcomes: consent.install
           ? consent.reviewedMissingRefs.map(failedOutcome)
@@ -926,6 +973,7 @@ export function createSharedBotCopySteps(
           failedOutcome(getShareablePluginRefKey(ref)),
         );
       else if (toInstall.length > 0) {
+        await refreshLabs();
         const refused = await accountRefusal(writer);
         if (refused !== null) return refused;
         outcomes = await dependencies
@@ -935,6 +983,9 @@ export function createSharedBotCopySteps(
               failedOutcome(getShareablePluginRefKey(ref)),
             ),
           );
+        await refreshLabs();
+        const postInstallRefused = await accountRefusal(writer);
+        if (postInstallRefused !== null) return postInstallRefused;
       }
     }
     const failedKeys = new Set(
@@ -954,7 +1005,11 @@ export function createSharedBotCopySteps(
           .map((ref) => ({ ref, selection })),
       ),
     );
-    if (renamed.length > 0 && !(await record(renamed))) present = [];
+    if (renamed.length > 0) {
+      const renamedRecorded = await record(renamed);
+      if (typeof renamedRecorded !== 'boolean') return renamedRecorded;
+      if (!renamedRecorded) present = [];
+    }
     // An install that reported success but isn't matched now is reported
     // as not installed, as it is not selected. An unreadable catalog keeps
     // the installer's outcomes and selects nothing.
@@ -1238,8 +1293,14 @@ export function createSharedBotImporter<ModelFields extends object>(
     dependencies,
     dependencies.fetchFailureStatus,
   );
-  const { load, inspect, inspectionOf, existingCopies, readPlugins, labsOn } =
-    inspector;
+  const {
+    load,
+    inspect,
+    inspectionOf,
+    existingCopies,
+    readPlugins,
+    refreshLabs,
+  } = inspector;
   // CAN-9910 BS-6a: the copy, replay and plugin steps above. Main's
   // plugin-name match (`selectedPluginRefs`) comes with the dependencies.
   const {
@@ -1431,11 +1492,18 @@ export function createSharedBotImporter<ModelFields extends object>(
       return UNFINISHED;
     }
     try {
-      // Rule R: the receipt replaces the pending import in one write.
+      // Rule R: the receipt replaces the pending import in one write. The
+      // provenance write above is the Add's last account-fenced write (Rule I);
+      // an account switch after that finishes the receipt cleanly while
+      // `reportInstalled` suppresses any beacon under the new account.
       await dependencies.pendingImports.finish(
         shareKey,
         request.idempotencyKey,
-        { botId: copy.botId, accountDigest: sha256(account), shareKey },
+        {
+          botId: copy.botId,
+          accountDigest: sha256(account),
+          shareKey,
+        },
       );
     } catch {
       return UNFINISHED;
@@ -1456,7 +1524,7 @@ export function createSharedBotImporter<ModelFields extends object>(
     request: BotShareImportRequest,
   ): Promise<BotShareImportResponse> => {
     // Rule L: Bots may have been turned off while this Add was queued.
-    labsOn();
+    await refreshLabs();
     const account = await dependencies.currentAccount();
     if (account === null)
       return refusal('login_required', LOGIN_REQUIRED_MESSAGE);
@@ -1468,6 +1536,7 @@ export function createSharedBotImporter<ModelFields extends object>(
       return refusal('account_changed', ACCOUNT_CHANGED_MESSAGE);
     const loaded = await load(request.source);
     if ('status' in loaded) return loaded;
+    await refreshLabs();
     // Rule I: a Team or Organization share is read and written as its
     // reader. An Add whose account changed before that read adds nothing, so
     // the pending import below is always the reader's.

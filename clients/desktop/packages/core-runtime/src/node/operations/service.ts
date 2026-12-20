@@ -71,6 +71,21 @@ export interface OperationDomain {
   /** How a restart reconciles this domain's unfinished work. */
   readonly restartClass: OperationRestartClass;
   /**
+   * When true, unfinished rows of this domain are bound to this process's
+   * lifetime rather than the remote ledger owner's `ownerRun`: reconcile them
+   * once on ledger open even on a daemon-only restart, and do not re-reconcile
+   * them when `runAsOwner` later updates the owner run.
+   */
+  readonly reconcileOnProcessStart?: boolean;
+  /**
+   * Optional predicate restricting which unfinished rows belong to this
+   * process during process-start reconciliation (e.g. matching `operation.owner.id`
+   * so daemon-only restarts never touch Electron-owned fallback/sentinel rows).
+   */
+  readonly reconcileProcessStartFilter?: (
+    operation: OperationRecord,
+  ) => boolean;
+  /**
    * Apply the domain's cancellation rules. `cancelled` when the work has
    * stopped; `requested` when it will stop and the domain then finishes the
    * operation. Throw {@link OperationCancelRefusedError} to refuse. Must be
@@ -213,6 +228,7 @@ export class OperationService {
   private readonly domains = new Map<string, OperationDomain>();
   /** The ledger owner's domains, by kind; never in {@link domains}. */
   private readonly ownerDomains = new Map<string, OperationOwnerDomain>();
+  private readonly processReconciled = new Set<string>();
   private readonly listeners = new Set<OperationEventListener>();
   private readonly recoveries = new Set<Promise<void>>();
   private readonly cancelDeliveries = new Map<string, Promise<unknown>>();
@@ -271,8 +287,35 @@ export class OperationService {
       try {
         if (this.closed) throw closedError();
         ledger.compact();
-        for (const operation of ledger.listInterrupted())
+        const reconciledIds = new Set<string>();
+        for (const operation of ledger.listInterrupted()) {
+          reconciledIds.add(operation.operationId);
+          if (this.domains.get(operation.kind)?.reconcileOnProcessStart) {
+            this.processReconciled.add(operation.operationId);
+          }
           this.reconcileInterrupted(ledger, operation);
+        }
+        // CAN-9910: daemon-executed domains that opt into process-start
+        // reconciliation lost their in-memory timers/workers on a daemon-only
+        // restart even when rows share the surviving owner process's `ownerRun`.
+        const processLocalKinds: string[] = [];
+        for (const [kind, domain] of this.domains) {
+          if (domain.reconcileOnProcessStart) processLocalKinds.push(kind);
+        }
+        if (processLocalKinds.length > 0) {
+          for (const operation of ledger.listUnfinished(processLocalKinds)) {
+            if (reconciledIds.has(operation.operationId)) continue;
+            const domain = this.domains.get(operation.kind);
+            if (
+              domain?.reconcileProcessStartFilter &&
+              !domain.reconcileProcessStartFilter(operation)
+            ) {
+              continue;
+            }
+            this.processReconciled.add(operation.operationId);
+            this.reconcileInterrupted(ledger, operation);
+          }
+        }
         this.ledger = ledger;
         return ledger;
       } catch (error) {
@@ -297,8 +340,10 @@ export class OperationService {
   async runAsOwner(ownerRun: string): Promise<string> {
     const ledger = await this.ready();
     const claimId = ledger.runAsOwner(ownerRun);
-    for (const operation of ledger.listInterrupted())
+    for (const operation of ledger.listInterrupted()) {
+      if (this.processReconciled.has(operation.operationId)) continue;
       this.reconcileInterrupted(ledger, operation);
+    }
     return claimId;
   }
 
@@ -467,8 +512,18 @@ export class OperationService {
    * returns the recorded operation instead of new work: check `status`
    * before starting any effect.
    */
-  async admit(request: OperationAcceptRequest): Promise<OperationAcceptResult> {
+  async admit(
+    request: OperationAcceptRequest,
+    options: {
+      /**
+       * Called synchronously once the ledger is ready, right before commit.
+       * A throw admits nothing.
+       */
+      beforeCommit?: () => void;
+    } = {},
+  ): Promise<OperationAcceptResult> {
     const ledger = await this.ready();
+    options.beforeCommit?.();
     const result = ledger.accept(request);
     if (result.status === 'accepted') this.publish(result.event);
     return result;

@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
+import { join } from 'node:path';
 import type * as AgentSessionPort from '@canopy/core-runtime/node/agent/session';
 import type * as AntigravityPort from '@canopy/core-runtime/node/agent/providers/antigravity';
 import type * as CopilotPort from '@canopy/core-runtime/node/agent/providers/copilot';
@@ -9,6 +10,7 @@ import type * as CodexProviderPort from '@canopy/core-runtime/node/agent/provide
 import type * as CodexProviderRuntime from '@canopy/desktop-shared/node/agent/providers/codex/runtime';
 import type * as CodexSeedWriter from '@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer';
 import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
+import type * as CommandOutputSpools from '@canopy/core-runtime/node/chat/storage/command-output-spools';
 import type * as AntigravityRuntime from '@canopy/desktop-shared/node/agent/providers/antigravity/runtime';
 import type * as CopilotRuntime from '@canopy/desktop-shared/node/agent/providers/copilot/runtime';
 import type * as CursorRuntime from '@canopy/desktop-shared/node/agent/providers/cursor/runtime';
@@ -158,7 +160,26 @@ const codexPort = jest.requireActual<typeof CodexProviderPort>(
 codexPort.setCodexProviderHostPortTestResolver(() => {
   const { createDesktopCodexProviderHostPort } =
     require('../main/agent-host-adapters/desktop-codex-provider-host') as typeof DesktopCodexHost;
-  return createDesktopCodexProviderHostPort();
+  const port = createDesktopCodexProviderHostPort();
+  // core-daemon's own spool owner stands in for the daemon's
+  // core.agent.commandSpool route (CAN-9909): the daemon principal over the
+  // test data root, under the compiled rows.
+  const { createCommandOutputSpools } =
+    require('@canopy/core-runtime/node/chat/storage/command-output-spools') as typeof CommandOutputSpools;
+  const { getCanopyDataDir } =
+    require('@canopy/execution-engine/canopy-paths') as typeof CanopyPaths;
+  const createDefaultCommandOutputSpools =
+    (): CommandOutputSpools.DelegationCommandSpools =>
+      createCommandOutputSpools({
+        root: () => join(getCanopyDataDir(), 'delegation-transcript-spools'),
+        principal: 'daemon',
+      });
+  // The delegation group's getters answer module constants, so a spread
+  // copy keeps every other member as it is.
+  return {
+    ...port,
+    delegation: { ...port.delegation, createDefaultCommandOutputSpools },
+  };
 });
 
 codexPort.setCodexProviderRuntimeTestResolver(() => {

@@ -20,7 +20,6 @@ import {
   validateAutomationTrigger,
 } from '@canopy/desktop-shared/lib/automations';
 import type {
-  BotRoutineUndoView,
   RoutineChangeApplied,
   RoutineChangedField,
 } from '@canopy/desktop-shared/lib/bot-proposals';
@@ -327,74 +326,18 @@ function judgeRoutineUndo(
     : 'write';
 }
 
-async function readEntry(
-  chatId: string,
-  undoId: string,
-): Promise<{
-  entry: BotRoutineUndoEntry | undefined;
-  /** A newer change to the same routine can still be undone. */
-  newer: boolean;
-  readable: boolean;
-}> {
-  return (await proposalStore()).run((tx) => {
-    const entries = tx.routineUndoEntries;
-    const at = entries.findIndex(
-      (candidate) => candidate.undoId === undoId && candidate.chatId === chatId,
-    );
-    const entry = entries[at];
-    return Promise.resolve({
-      entry,
-      newer:
-        entry !== undefined &&
-        entries
-          .slice(at + 1)
-          .some(
-            (other) =>
-              other.routineId === entry.routineId && other.undo !== null,
-          ),
-      readable: tx.undoReadable,
-    });
-  });
-}
-
-/** What the line of a card-free routine change offers now. */
-export async function readRoutineUndo(
-  chatId: string,
-  undoId: string,
-): Promise<BotRoutineUndoView> {
-  const { entry } = await readEntry(chatId, undoId);
-  if (entry === undefined) return { state: null, error: null };
-  if (entry.undo === null) return { state: 'undone', error: null };
-  if (entry.undo.kind !== 'pause') return { state: 'available', error: null };
-  const activity =
-    await getAutomationsService().findActivityForBackgroundAuthorization(
-      entry.routineId,
-    );
-  return {
-    state:
-      activity === undefined
-        ? null
-        : canResumeRoutine(
-              activity,
-              configurationOf(activity),
-              entry.botId,
-              new Date(),
-            )
-          ? 'available'
-          : 'open',
-    error: null,
-  };
-}
-
 /** Restores the routine, or says why not; nothing is written then. */
 async function restoreRoutine(
   entry: BotRoutineUndoEntry,
   undo: BotRoutineUndo,
+  signal?: AbortSignal,
 ): Promise<Exclude<Verdict, 'write'> | 'try_again'> {
+  if (signal?.aborted) return 'try_again';
   const service = getAutomationsService();
   const stored = await service.findActivityForBackgroundAuthorization(
     entry.routineId,
   );
+  if (signal?.aborted) return 'try_again';
   if (stored === undefined) return 'undo_gone';
   const update = restoringUpdate(entry, undo);
   if (update === null) return 'undo_gone';
@@ -403,7 +346,8 @@ async function restoreRoutine(
   // Judged again in the queue, over the routine the write would replace.
   const authorize = (fresh: ScheduledActivity): Promise<boolean> =>
     Promise.resolve(
-      judgeRoutineUndo(entry, undo, fresh, new Date()) === 'write',
+      !signal?.aborted &&
+        judgeRoutineUndo(entry, undo, fresh, new Date()) === 'write',
     );
   // The routine's own organization, never the one selected now.
   const callerContext =
@@ -411,6 +355,7 @@ async function restoreRoutine(
       ? undefined
       : parseWorkspaceContext(stored.executionContext);
   if (callerContext === null) return 'undo_gone';
+  if (signal?.aborted) return 'try_again';
   const response =
     undo.kind === 'update'
       ? await undoAgentAutomationUpdate(
@@ -425,6 +370,7 @@ async function restoreRoutine(
           provenance: DESKTOP_SCHEDULE_AUTHOR,
         });
   if (response.ok) return 'done';
+  if (signal?.aborted) return 'try_again';
   // Refused, so nothing was written: by `authorize`, or by a check of the
   // save's own. What the routine is now says which, not the error's text.
   const latest = await service.findActivityForBackgroundAuthorization(
@@ -441,42 +387,34 @@ async function restoreRoutine(
 }
 
 /**
- * The person's Undo, Turn off or Resume. Never reachable by an agent: the
- * route admits only this computer's own app window, for the chat that shows
- * the line.
+ * CAN-9910: checks in main (which owns routines) whether a paused routine
+ * may be resumed from a card-free undo line (`owner.bots.routineUndo.canResume`).
  */
-export async function undoRoutineChange(
-  chatId: string,
-  undoId: string,
-): Promise<BotRoutineUndoView> {
-  try {
-    const { entry, newer, readable } = await readEntry(chatId, undoId);
-    if (entry === undefined)
-      return { state: null, error: readable ? 'undo_gone' : 'try_again' };
-    if (entry.undo === null) return { state: 'undone', error: null };
-    // The older of two changes waits for the newer one, as Bot changes do.
-    const outcome = newer
-      ? 'undo_changed'
-      : await restoreRoutine(entry, entry.undo);
-    if (outcome !== 'done') return { state: 'available', error: outcome };
-    // If this write fails the next click finds the old values and only marks
-    // it.
-    await (
-      await proposalStore()
-    ).run((tx) =>
-      tx.writeRoutineUndoEntries(
-        tx.routineUndoEntries.map((candidate) =>
-          candidate.undoId === undoId
-            ? { ...candidate, undo: null }
-            : candidate,
-        ),
-      ),
+export async function canResumeRoutineForDaemon(
+  botId: BotRoutineUndoEntry['botId'],
+  routineId: string,
+): Promise<'available' | 'open' | null> {
+  const activity =
+    await getAutomationsService().findActivityForBackgroundAuthorization(
+      routineId,
     );
-    return { state: 'undone', error: null };
-  } catch {
-    logMainProcessWarn('Could not undo a routine change', {
-      operation: 'undo-routine-change',
-    });
-    return { state: 'available', error: 'try_again' };
-  }
+  if (activity === undefined) return null;
+  return canResumeRoutine(
+    activity,
+    configurationOf(activity),
+    botId,
+    new Date(),
+  )
+    ? 'available'
+    : 'open';
+}
+
+/**
+ * CAN-9910: restores a routine in main for `owner.bots.routineUndo.restore`.
+ */
+export async function restoreRoutineForDaemon(
+  entry: Omit<BotRoutineUndoEntry, 'undo'> & { readonly undo: BotRoutineUndo },
+  signal?: AbortSignal,
+): Promise<Exclude<Verdict, 'write'> | 'try_again'> {
+  return restoreRoutine(entry, entry.undo, signal);
 }

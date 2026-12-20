@@ -37,6 +37,9 @@ import {
   assertStoredSkillContext,
   configureSkillStoreHost,
   configureSkillStorePeer,
+  overlaySkillStoreHost,
+  skillStoreHostIsBound,
+  skillStorePeer,
   type SharedSkillSource,
   type SkillOriginPlan,
   type SkillRemovalBinding,
@@ -47,7 +50,7 @@ import {
 import { sanitizeName } from '@canopy/core-runtime/node/catalog/skill-store/installer';
 import * as lockFile from '@canopy/core-runtime/node/catalog/skill-store/lock-file';
 import * as skillPaths from '@canopy/core-runtime/node/catalog/skill-store/paths';
-import * as skillService from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
+import * as skillWriter from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
 import type { CloudCopyConsent } from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
 import type { WriteRawSkillRequest } from '@canopy/core-runtime/node/catalog/skill-store/types';
 import {
@@ -59,8 +62,14 @@ import {
 import {
   CATALOG_GRANTS,
   CATALOG_SKILL_SOURCE_MAX_SKILLS,
+  CORE_CATALOG_SKILL_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS,
   CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS,
+  CatalogSkillInstallReportingResultSchema,
+  CatalogSkillPackageMaterializeResultSchema,
+  CatalogSkillPackageRemoveFolderResultSchema,
+  CatalogSkillPackageRollbackResultSchema,
   CatalogSkillRawWriteResultSchema,
   SkillHostOriginPlanSchema,
   SkillHostRequestSchema,
@@ -81,20 +90,23 @@ import {
 import {
   getCustomSkillNameValidationError,
   getSkillFilePathValidationError,
-} from '@canopy/desktop-shared/skill-name';
-import type { AvailableSkill } from '@canopy/protocol/skills';
+  type AvailableSkill,
+} from '@canopy/protocol/skills';
 import {
   createAllowlistedHttpsClient,
   type AllowlistedHttpsClient,
 } from './allowlisted-https';
 import { createDaemonEgressPolicy } from './egress-policy';
 import { createGitHubCliTokenRun } from './github-cli-credential';
-import type {
-  SkillHostChannel,
-  SkillHostMethod,
-  SkillHostParams,
-  SkillHostRefusalReason,
+import {
+  createSkillHostChannel,
+  type SkillHostChannel,
+  type SkillHostMethod,
+  type SkillHostParams,
+  type SkillHostRefusalReason,
+  SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS,
 } from './skill-host-channel';
+import { createSkillOrgCopyHandlers } from './skill-org-copy-writes';
 
 /*
  * CAN-9911 B' PR3a: core-daemon's binding of the `<data>/skills` write core's
@@ -129,6 +141,41 @@ export interface DaemonSkillStoreInputs {
 }
 
 const VALID_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
+const GITHUB_AUTH_HEADER = /^(?:bearer|token) (.+)$/i;
+
+/**
+ * Extracts a validated GitHub token from an optional `Authorization` header
+ * (`Bearer <token>` or `token <token>`). Absent `Authorization` returns
+ * `null`; any present own `Authorization` property (case-insensitive, including
+ * `undefined` or non-string values), duplicate, malformed, or unsupported
+ * scheme fails closed without reflecting credential bytes in the error message.
+ */
+function extractGitHubAuthToken(
+  headers?: Readonly<Record<string, unknown>>,
+): string | null {
+  if (!headers) return null;
+  let sawAuthorization = false;
+  let authorization: unknown;
+  for (const key of Object.getOwnPropertyNames(headers)) {
+    if (key.toLowerCase() !== 'authorization') {
+      continue;
+    }
+    if (sawAuthorization) {
+      throw new Error('GitHub read refused: multiple Authorization headers');
+    }
+    sawAuthorization = true;
+    authorization = headers[key];
+  }
+  if (!sawAuthorization) return null;
+  if (typeof authorization !== 'string') {
+    throw new Error('GitHub read refused: unsupported Authorization header');
+  }
+  const match = GITHUB_AUTH_HEADER.exec(authorization);
+  if (!match || !VALID_GITHUB_TOKEN.test(match[1])) {
+    throw new Error('GitHub read refused: unsupported Authorization header');
+  }
+  return match[1];
+}
 
 /**
  * Resolves the GitHub token for daemon skill reads: validated `GITHUB_TOKEN`
@@ -137,6 +184,8 @@ const VALID_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
  */
 export function daemonSkillGitHubToken(
   environment: Readonly<Record<string, string | undefined>>,
+  /** The tokens startup removed from the daemon's environment (main.ts). */
+  ambient: Readonly<{ GITHUB_TOKEN?: string; GH_TOKEN?: string }> = {},
 ): () => Promise<string | null> {
   let located: { readonly path: string | null } | undefined;
   const run = createGitHubCliTokenRun({
@@ -155,7 +204,7 @@ export function daemonSkillGitHubToken(
   });
   return async () => {
     for (const key of ['GITHUB_TOKEN', 'GH_TOKEN'] as const) {
-      const candidate = environment[key]?.trim();
+      const candidate = (ambient[key] ?? environment[key])?.trim();
       if (candidate && VALID_GITHUB_TOKEN.test(candidate)) return candidate;
     }
     const outcome = await run();
@@ -279,14 +328,10 @@ export function daemonSkillStorePorts(
       atomicFile.writeFileAtomicallySync(target, data, options),
     syncDirectory: (directory) => atomicFile.syncDirectory(directory),
     syncTreeDurably: (root) => atomicFile.syncTreeDurably(root),
-    // Only the GitHub token the installer sets is carried, to its own host.
-    httpsGetBuffer: (url, options) => {
-      const authorization = options?.headers?.Authorization;
-      const token = authorization?.startsWith('Bearer ')
-        ? authorization.slice('Bearer '.length)
-        : authorization?.startsWith('token ')
-          ? authorization.slice('token '.length)
-          : null;
+    // Only the GitHub token the installer sets is carried, to its own host;
+    // unsupported or malformed Authorization headers fail closed.
+    httpsGetBuffer: async (url, options) => {
+      const token = extractGitHubAuthToken(options?.headers);
       return githubRead(github, url, SKILL_FILE_MAX_BYTES, { token });
     },
     parseFrontmatter: (content) => parseFrontmatter(content),
@@ -399,6 +444,8 @@ export type SkillHostServicePorts = Pick<SkillStoreHostPorts, ServicePortName>;
 /** The daemon operation a request serves, set by the handler that runs it. */
 export interface SkillHostOperation {
   readonly parentId: number;
+  /** A remove's request key, carried to main's uninstall callback. */
+  readonly admission?: string;
   readonly signal?: AbortSignal;
   readonly checkAbort?: () => void;
   readonly onRefusal?: (
@@ -494,7 +541,10 @@ function originPlan(value: unknown): SkillOriginPlan {
   return { accountId, destination, receipt, previous };
 }
 
-export function skillHostServicePorts(channel: SkillHostChannel): {
+export function skillHostServicePorts(
+  channel: SkillHostChannel,
+  logWarn?: (message: string, context?: unknown) => void,
+): {
   readonly service: SkillHostServicePorts;
   readonly peer: SkillStorePeerPorts;
 } {
@@ -517,7 +567,11 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
   async function ask<M extends SkillHostMethod>(
     method: M,
     raw: unknown,
-    options: { readonly signal?: AbortSignal; readonly undoFor?: number } = {},
+    options: {
+      readonly signal?: AbortSignal;
+      readonly undoFor?: number;
+      readonly timeoutMs?: number;
+    } = {},
   ): Promise<Success<M>> {
     const params = wire(method, raw);
     const current = operation.getStore();
@@ -531,6 +585,7 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
     const outcome = await channel.send(method, params, {
       parentId,
       ...(signals.length > 0 && { signal: AbortSignal.any(signals) }),
+      ...(options.timeoutMs !== undefined && { timeoutMs: options.timeoutMs }),
     });
     if (!outcome.ok) {
       current?.onRefusal?.(outcome.reason, method);
@@ -544,13 +599,18 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
     // sent. As main's: no answer at all (the check off, or failed) is {}, and
     // once main answers, every name it did not rate is unknown.
     fetchRiskAssessment: async (source, skillNames) => {
-      const asked = [...new Set(skillNames)]
-        .filter(
-          (name) =>
-            !PROTOTYPE_NAMES.has(name) &&
-            carries('fetchRiskAssessment', { source, skillNames: [name] }),
-        )
-        .slice(0, CATALOG_SKILL_SOURCE_MAX_SKILLS);
+      const eligible = [...new Set(skillNames)].filter(
+        (name) =>
+          !PROTOTYPE_NAMES.has(name) &&
+          carries('fetchRiskAssessment', { source, skillNames: [name] }),
+      );
+      if (eligible.length > CATALOG_SKILL_SOURCE_MAX_SKILLS) {
+        logWarn?.('Risk assessment name list truncated to wire cap', {
+          count: eligible.length,
+          cap: CATALOG_SKILL_SOURCE_MAX_SKILLS,
+        });
+      }
+      const asked = eligible.slice(0, CATALOG_SKILL_SOURCE_MAX_SKILLS);
       if (asked.length === 0) return {};
       const risks = new Map(
         Object.entries(
@@ -607,9 +667,12 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
         ).localIds,
       ),
     prepareSkillUninstall: async (localId, context) => {
+      // Bound to this remove's own admission in main (CAN-9911).
+      const admission = operation.getStore()?.admission;
       const binding = await ask('prepareSkillUninstall', {
         localId,
         context,
+        ...(admission !== undefined && { admission }),
       }).then((reply) => reply.result);
       return binding && receiptBinding(binding);
     },
@@ -654,6 +717,34 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
   };
 
   const peer: SkillStorePeerPorts = {
+    // Main's per-install gate: receipts recorded and share rechecked before
+    // the daemon copies a package's files; a refusal refuses the install.
+    approvePackagePublish: async (gateId, folders, deadlineAtMs) => {
+      // Up to the caller's own deadline, within the Collection check budget
+      // (the channel caps this one method at 120 s, every other at 30 s).
+      const timeoutMs =
+        deadlineAtMs === undefined
+          ? SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS
+          : Math.max(
+              0,
+              Math.min(
+                deadlineAtMs - Date.now(),
+                SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS,
+              ),
+            );
+      await ask(
+        'approvePackagePublish',
+        {
+          gateId,
+          folders: folders.map(({ resourceId, localName, created }) => ({
+            resourceId,
+            localName,
+            created,
+          })),
+        },
+        { timeoutMs },
+      );
+    },
     skillResourceContextEnabled: () =>
       ask('skillResourceContextEnabled', {}).then((reply) => reply.result),
     isInstalledSkillSourceId: async (sourceId, provenance) => {
@@ -951,6 +1042,7 @@ const AUTHORITATIVE_PEER_WRITES: ReadonlySet<SkillHostMethod> = new Set([
   'recordSharedItemLocalUninstallDurably',
   'recordSharedSkillInstall',
   'undoSharedSkillInstall',
+  'approvePackagePublish',
 ]);
 
 /* CAN-9911 PR3a-2e: isolated ledger registration and unrouted store-write handlers. */
@@ -958,10 +1050,16 @@ const AUTHORITATIVE_PEER_WRITES: ReadonlySet<SkillHostMethod> = new Set([
 export const DAEMON_SKILL_STORE_WRITE_DOMAIN = 'core.catalog.skillStore';
 export const DAEMON_SKILL_STORE_WRITE_KINDS = [
   'core.catalog.skill.raw.write',
+  'core.catalog.skill.installReporting',
   'core.catalog.skill.remoteMetadata.write',
   'core.catalog.skill.remoteMetadata.clear',
   'core.catalog.skill.cloudConsent.set',
   'core.catalog.skill.cloudConsent.clear',
+  'core.catalog.skill.orgCopy.write',
+  'core.catalog.skill.orgCopy.remove',
+  'core.catalog.skill.package.materialize',
+  'core.catalog.skill.package.rollback',
+  'core.catalog.skill.package.removeFolder',
 ] as const;
 export type DaemonSkillStoreWriteKind =
   (typeof DAEMON_SKILL_STORE_WRITE_KINDS)[number];
@@ -973,9 +1071,14 @@ export type DaemonSkillCatalogMutationKind =
 export function createDaemonSkillWriteRuns(options: {
   readonly operations: OperationServicePort;
   readonly ownerRegistered?: boolean;
+  readonly storeDomainRegistered?: boolean;
 }): CatalogMutationRuns<DaemonSkillCatalogMutationKind> {
   const runs = new CatalogMutationRuns<DaemonSkillCatalogMutationKind>(options);
-  if (!options.ownerRegistered)
+  const registerStoreDomain =
+    options.storeDomainRegistered !== undefined
+      ? !options.storeDomainRegistered
+      : !options.ownerRegistered;
+  if (registerStoreDomain)
     options.operations.registerDomain({
       domain: DAEMON_SKILL_STORE_WRITE_DOMAIN,
       kinds: [...DAEMON_SKILL_STORE_WRITE_KINDS],
@@ -1126,6 +1229,13 @@ function classifyLinkError(
     return error.reason === 'unavailable' ? UNAVAIL_ERR : SAVE_ERR;
   const msg = error instanceof Error ? error.message : '';
   if (msg.startsWith('The skill store host has not bound ')) return UNAVAIL_ERR;
+  if (error instanceof Error && error.name === 'SkillLinkNotSavedError')
+    return [
+      'conflict',
+      SAVE_ERR[1],
+      'The skill was renamed, replaced or removed while it was shared.',
+      'link-not-saved',
+    ];
   if (
     msg ===
     'A newer version of the app wrote this file, so it is left as it is.'
@@ -1144,6 +1254,36 @@ function classifyLinkError(
       'unreadable',
     ];
   return SAVE_ERR;
+}
+
+/** Outcomes as the ledger can replay them (32,768 characters, 1,000 items). */
+function boundedOutcomes(
+  outcomes: readonly { readonly name: string; readonly outcome: string }[],
+): Array<{
+  name: string;
+  outcome: 'installed' | 'kept' | 'occupied' | 'not_found' | 'ambiguous';
+}> {
+  const kept: Array<{
+    name: string;
+    outcome: 'installed' | 'kept' | 'occupied' | 'not_found' | 'ambiguous';
+  }> = [];
+  let used = 64;
+  for (const entry of outcomes) {
+    const outcome = entry.outcome;
+    if (
+      outcome !== 'installed' &&
+      outcome !== 'kept' &&
+      outcome !== 'occupied' &&
+      outcome !== 'not_found' &&
+      outcome !== 'ambiguous'
+    )
+      continue;
+    const cost = JSON.stringify(entry).length + 1;
+    if (kept.length >= 900 || used + cost > 28_000) break;
+    kept.push({ name: entry.name, outcome });
+    used += cost;
+  }
+  return kept;
 }
 
 function assertSafeLocalId(localId: string): void {
@@ -1174,10 +1314,12 @@ export function createDaemonSkillCatalogWrites(options: {
     run: () => Promise<T>,
     signal?: AbortSignal,
     checkAbort?: () => void,
+    admission?: string,
   ): Promise<T> =>
     runSkillHostOperation(
       {
         parentId: ++nextParentId,
+        ...(admission !== undefined && { admission }),
         ...(signal && { signal }),
         ...(checkAbort && { checkAbort }),
         onRefusal: (reason, method) => {
@@ -1237,7 +1379,7 @@ export function createDaemonSkillCatalogWrites(options: {
     install: ({ source, skillNames }, abort) =>
       scoped(async () => {
         await invokeWrite('install', () =>
-          skillService.installSkills(source, [...skillNames], abort),
+          skillWriter.installSkills(source, [...skillNames], abort),
         );
         options.refreshInventory?.('skills:install');
         const parsed = parseGitHubSource(source);
@@ -1263,26 +1405,39 @@ export function createDaemonSkillCatalogWrites(options: {
           abort?.signal,
         );
         await invokeWrite('update', () =>
-          skillService.updateSkill(ref.sourceId, ref.skillName, abort),
+          skillWriter.updateSkill(ref.sourceId, ref.skillName, abort),
         );
         options.refreshInventory?.('skills:update');
       }, abort?.signal),
 
-    remove: (ref) =>
-      scoped(async () => {
-        const localId = `${ref.sourceId}/${ref.skillName}`;
-        await guardWriteContext('remove', localId);
-        await invokeWrite('remove', () =>
-          // Checked again after the uninstall reads the folder, before rename.
-          skillService.removeSkillForContext(
-            ref.sourceId,
-            ref.skillName,
-            undefined,
-            () => assertStoredSkillContext(localId),
-          ),
-        );
-        options.refreshInventory?.('skills:remove');
-      }),
+    remove: (ref, abort, admission) =>
+      scoped(
+        async () => {
+          const localId = `${ref.sourceId}/${ref.skillName}`;
+          // Its turn may come after the request gave up: then it never runs.
+          abort?.signal?.throwIfAborted();
+          // No pre-check here: prepareSkillUninstall binds this remove to its
+          // admitted (possibly organization) scope and checks it, and the
+          // context is checked again after the uninstall reads the folder,
+          // before the rename. A pre-check would test the desktop's current
+          // scope before the admission is bound and refuse a scoped remove.
+          await invokeWrite('remove', () =>
+            skillWriter.removeSkillForContext(
+              ref.sourceId,
+              ref.skillName,
+              undefined,
+              async () => {
+                abort?.signal?.throwIfAborted();
+                await assertStoredSkillContext(localId);
+              },
+            ),
+          );
+          options.refreshInventory?.('skills:remove');
+        },
+        abort?.signal,
+        abort?.signal ? (): void => abort.signal?.throwIfAborted() : undefined,
+        admission,
+      ),
 
     saveCustom: (req) =>
       scoped(async () => {
@@ -1296,7 +1451,7 @@ export function createDaemonSkillCatalogWrites(options: {
         const data = await invokeWrite(
           'customSave',
           () =>
-            skillService.saveCustomSkill({
+            skillWriter.saveCustomSkill({
               ...base,
               ...(originalName !== null && { originalName }),
               ...(extraMetadata !== null && { extraMetadata }),
@@ -1318,7 +1473,7 @@ export function createDaemonSkillCatalogWrites(options: {
       scoped(async () => {
         const data =
           (await invokeWrite('updatesCheck', () =>
-            skillService.checkUpdates(undefined, abort),
+            skillWriter.checkUpdates(undefined, abort),
           )) ?? {};
         const rows = [];
         for (const [key, updateAvailable] of Object.entries(data)) {
@@ -1418,15 +1573,15 @@ export function createDaemonSkillCatalogWrites(options: {
     context: CanopyHandlerContext,
     params: { _meta: { idempotencyKey: string } } & Record<string, unknown>,
     write: (
-      store: skillService.CloudCopyConsentStore,
+      store: skillWriter.CloudCopyConsentStore,
       beforeCommit: () => void,
     ) => void,
   ): Promise<Record<string, never>> =>
     linkRun(kind, context, params, emptyResult, (abort) =>
-      skillService.runSkillMutation(() => {
+      skillWriter.runSkillMutation(() => {
         abort.signal.throwIfAborted();
         write(
-          skillService.CloudCopyConsentStore.inSkillsRoot(
+          skillWriter.CloudCopyConsentStore.inSkillsRoot(
             skillPaths.getSkillsRootDir(),
           ),
           abort.beforeCommit,
@@ -1435,6 +1590,60 @@ export function createDaemonSkillCatalogWrites(options: {
       }),
     );
 
+  const orgCopyHandlers = createSkillOrgCopyHandlers({
+    getSkillsRootDir: () => skillPaths.getSkillsRootDir(),
+    getSourceDir: (sourceId) => skillPaths.getSourceDir(sourceId),
+    runSkillMutation: (work) => skillWriter.runSkillMutation(work),
+    writeFileAtomically: (file, data, opts) =>
+      atomicFile.writeFileAtomically(file, data, opts),
+  });
+
+  const installErr: StoreErrSpec = [
+    'unavailable',
+    'core.catalog.skillInstallFailed',
+    CATALOG_SKILL_REFUSAL_ERRORS['skill-install-failed'].message,
+  ];
+  const sourceInvalidErr: StoreErrSpec = [
+    'invalid_argument',
+    'core.catalog.skillSourceInvalid',
+    CATALOG_SKILL_REFUSAL_ERRORS['skill-source-invalid'].message,
+  ];
+
+  const classifyPackageError = (
+    error: unknown,
+    outcomeUnknown: boolean,
+  ): StoreErrSpec => {
+    if (outcomeUnknown || error instanceof CanopyOperationError)
+      return SAVE_ERR;
+    if (error instanceof SkillHostRefusedError) {
+      if (error.reason === 'denied' || error.reason === 'changed')
+        return [
+          ...CTX_ERR,
+          error.reason === 'denied' ? 'access-removed' : 'context-mismatch',
+        ];
+      return error.reason === 'unavailable' ? UNAVAIL_ERR : SAVE_ERR;
+    }
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.startsWith('The skill store host has not bound '))
+      return UNAVAIL_ERR;
+    if (
+      msg.startsWith('Invalid ') ||
+      msg.startsWith('Skill package contains an unsafe path:') ||
+      msg.startsWith('Skill package path escapes') ||
+      msg.startsWith('Skill package source escapes') ||
+      msg === 'Skill package path crosses a symbolic link'
+    ) {
+      return [...INVALID_ERR];
+    }
+    if (
+      msg === 'Resource install origin cannot be replaced' ||
+      msg.startsWith('Skill unavailable (')
+    ) {
+      return [...CTX_ERR];
+    }
+    return SAVE_ERR;
+  };
+
   return defineRuntimeModule({
     name: 'core.catalog.skill.write',
     plane: 'core',
@@ -1442,16 +1651,7 @@ export function createDaemonSkillCatalogWrites(options: {
       queries: {},
       instructions: {
         ...CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS,
-        'core.catalog.skill.raw.write':
-          storeDefs['core.catalog.skill.raw.write'],
-        'core.catalog.skill.remoteMetadata.write':
-          storeDefs['core.catalog.skill.remoteMetadata.write'],
-        'core.catalog.skill.remoteMetadata.clear':
-          storeDefs['core.catalog.skill.remoteMetadata.clear'],
-        'core.catalog.skill.cloudConsent.set':
-          storeDefs['core.catalog.skill.cloudConsent.set'],
-        'core.catalog.skill.cloudConsent.clear':
-          storeDefs['core.catalog.skill.cloudConsent.clear'],
+        ...storeDefs,
       },
       streams: {},
     },
@@ -1535,19 +1735,19 @@ export function createDaemonSkillCatalogWrites(options: {
                 const written = await scoped(
                   () =>
                     params.directLocal === true
-                      ? skillService.runSkillMutation(async () => {
+                      ? skillWriter.runSkillMutation(async () => {
                           checkAbort();
-                          await skillService.assertNoPendingUninstall({
+                          await skillWriter.assertNoPendingUninstall({
                             signal: stop.signal,
                             beforeCommit,
                           });
                           checkAbort();
                           return {
-                            ...skillService.writeRawSkill(input, beforeCommit),
+                            ...skillWriter.writeRawSkill(input, beforeCommit),
                             subscriptionWarning: undefined,
                           };
                         })
-                      : skillService.writeRawSkillForContext(input, {
+                      : skillWriter.writeRawSkillForContext(input, {
                           signal: stop.signal,
                           beforeCommit,
                         }),
@@ -1576,6 +1776,83 @@ export function createDaemonSkillCatalogWrites(options: {
             },
           });
         }),
+        'core.catalog.skill.installReporting': gate((params, context) => {
+          throwIfAborted(context);
+          return runs.run({
+            kind: 'core.catalog.skill.installReporting',
+            context,
+            params,
+            codes: [sourceInvalidErr[1], installErr[1], UNAVAIL_ERR[1]],
+            keyReused: keyReusedConflict,
+            decode: (o) =>
+              CatalogSkillInstallReportingResultSchema.safeParse(o).data ??
+              null,
+            effect: async () => {
+              throwIfAborted(context);
+              // Every publish is a commit: the live lease and the deadline
+              // are checked before each one, and the first marks the call
+              // dispatched. Downloads stop at an abort.
+              const stop = new AbortController();
+              const onAbort = (): void => stop.abort(context.signal.reason);
+              context.signal.addEventListener('abort', onAbort, { once: true });
+              const beforeCommit = (): void => {
+                throwIfAborted(context);
+                context.markDispatched?.();
+              };
+              try {
+                const result = await scoped(
+                  () =>
+                    // Queues itself: publication and lock writes share the
+                    // store's queue (a nested turn would refuse).
+                    skillWriter.installSkillsReporting(
+                      params.source,
+                      params.skillNames,
+                      {
+                        keepExisting: params.keepExisting,
+                        signal: stop.signal,
+                        beforeCommit,
+                      },
+                    ),
+                  stop.signal,
+                  () => throwIfAborted(context),
+                );
+                const outcomes = boundedOutcomes(result.data ?? []);
+                if (!result.success) {
+                  const errMsg = result.error ?? '';
+                  const [kind, code, message] = errMsg.startsWith(
+                    'Invalid source.',
+                  )
+                    ? sourceInvalidErr
+                    : installErr;
+                  if (outcomes.length > 0)
+                    options.refreshInventory?.('skills:install');
+                  // The skills already installed stay reported (replayed
+                  // with the failure), so no caller marks them failed.
+                  throw new CanopyOperationError(
+                    {
+                      kind,
+                      code,
+                      message,
+                      ...(outcomes.length > 0 && {
+                        details: { reason: 'partial', outcomes },
+                      }),
+                      retry: { kind: 'never' },
+                    },
+                    new SkillWriteServiceResultError(errMsg, result.appError),
+                  );
+                }
+                options.refreshInventory?.('skills:install');
+                return { outcomes };
+              } catch (error) {
+                if (error instanceof CanopyOperationError) throw error;
+                throwIfAborted(context);
+                throw buildStoreError(error, installErr);
+              } finally {
+                context.signal.removeEventListener('abort', onAbort);
+              }
+            },
+          });
+        }),
         'core.catalog.skill.remoteMetadata.write': gate((params, context) => {
           assertSafeLocalId(params.localId);
           const { accountId, publicLink, ownerName, ...required } =
@@ -1592,10 +1869,11 @@ export function createDaemonSkillCatalogWrites(options: {
             params,
             emptyResult,
             async (abort) => {
-              await skillService.writeSkillRemoteMetadata(
+              await skillWriter.writeSkillRemoteMetadata(
                 params.localId,
                 remote,
-                params.linkSince,
+                // Electron captured a host stamp; map it into this log.
+                skillWriter.skillLinkCursorAtStamp(params.linkSince),
                 { replaceOnly: params.replaceOnly, ...abort },
               );
               return {};
@@ -1610,7 +1888,7 @@ export function createDaemonSkillCatalogWrites(options: {
             storeDefs['core.catalog.skill.remoteMetadata.clear'].result,
             async (abort) => ({
               cleared: Math.min(
-                await skillService.clearSkillRemoteMetadataByRemoteId(
+                await skillWriter.clearSkillRemoteMetadataByRemoteId(
                   params.remoteId,
                   abort,
                 ),
@@ -1644,8 +1922,448 @@ export function createDaemonSkillCatalogWrites(options: {
               store.clearByRemoteId(params.remoteId, beforeCommit),
           ),
         ),
+        'core.catalog.skill.orgCopy.write': (params, context) =>
+          orgCopyHandlers['core.catalog.skill.orgCopy.write'](params, context),
+        'core.catalog.skill.orgCopy.remove': (params, context) =>
+          orgCopyHandlers['core.catalog.skill.orgCopy.remove'](params, context),
+        'core.catalog.skill.package.materialize': gate((params, context) => {
+          throwIfAborted(context);
+          return runs.run({
+            kind: 'core.catalog.skill.package.materialize',
+            context,
+            params,
+            codes: [INVALID_ERR[1], CTX_ERR[1], SAVE_ERR[1], UNAVAIL_ERR[1]],
+            keyReused: keyReusedConflict,
+            decode: (o) =>
+              CatalogSkillPackageMaterializeResultSchema.safeParse(o).data ??
+              null,
+            effect: async () => {
+              throwIfAborted(context);
+              const stop = new AbortController();
+              let committed = false;
+              const checkAbort = (): void => {
+                if (!committed) throwIfAborted(context);
+              };
+              const onAbort = (): void => {
+                if (!committed) stop.abort(context.signal.reason);
+              };
+              context.signal.addEventListener('abort', onAbort, { once: true });
+              const beforeCommit = (): void => {
+                if (committed) return;
+                throwIfAborted(context);
+                committed = true;
+                context.markDispatched?.();
+              };
+              try {
+                const materialized = await scoped(
+                  () =>
+                    skillWriter.materializeSkillPackage({
+                      packageDigest: params.packageDigest,
+                      pipelineContentHash: params.pipelineContentHash,
+                      resources: params.resources,
+                      primarySkill: params.primarySkill,
+                      reusableIds: params.reusableIds,
+                      requireNoPendingUninstall:
+                        params.requireNoPendingUninstall,
+                      verifyStoredContext: params.verifyStoredContext,
+                      signal: stop.signal,
+                      beforeCommit,
+                      ...(params.publishGateId !== null && {
+                        beforePublish: (folders): Promise<void> =>
+                          approvePackagePublishThroughPeer(
+                            params.publishGateId ?? '',
+                            folders,
+                            ((): number | undefined => {
+                              const at = Date.parse(
+                                context.metadata.deadlineAt ?? '',
+                              );
+                              return Number.isFinite(at) ? at : undefined;
+                            })(),
+                          ),
+                      }),
+                      // The caller's deadline still stops the copy after the
+                      // commit mark: reservations and copies roll back.
+                      checkLive: () => throwIfAborted(context),
+                    }),
+                  stop.signal,
+                  checkAbort,
+                );
+                checkAbort();
+                options.refreshInventory?.('skills:package-install');
+                return {
+                  supportingFileCount: materialized.supportingFileCount,
+                  installedSkills: materialized.installedSkills.map((s) => ({
+                    name: s.name,
+                    localName: s.localName,
+                    resourceId: s.resourceId,
+                  })),
+                  uninstalledResourceLabels: [
+                    ...materialized.uninstalledResourceLabels,
+                  ],
+                  keptLocalFiles: [...materialized.keptLocalFiles],
+                  keptLocalFilesTruncated: materialized.keptLocalFilesTruncated,
+                  reservedFolders: materialized.reservedFolders.map((f) => ({
+                    resourceId: f.resourceId,
+                    localName: f.localName,
+                    created: f.created,
+                    files: f.files.map((file) => ({
+                      path: file.path,
+                      sha256: file.sha256,
+                    })),
+                  })),
+                  rollbackToken: materialized.rollbackToken,
+                };
+              } catch (error) {
+                checkAbort();
+                throw buildStoreError(
+                  error,
+                  classifyPackageError(
+                    error,
+                    active.getStore()?.outcomeUnknown === true,
+                  ),
+                );
+              } finally {
+                context.signal.removeEventListener('abort', onAbort);
+              }
+            },
+          });
+        }),
+        'core.catalog.skill.package.rollback': gate((params, context) =>
+          linkRun(
+            'core.catalog.skill.package.rollback',
+            context,
+            params,
+            CatalogSkillPackageRollbackResultSchema,
+            async (abort) => {
+              const res = await skillWriter.rollbackMaterializedSkillPackage(
+                params.rollbackToken,
+                abort,
+              );
+              if (res.rolledBack) {
+                options.refreshInventory?.('skills:package-rollback');
+              }
+              return { rolledBack: res.rolledBack };
+            },
+          ),
+        ),
+        'core.catalog.skill.package.removeFolder': gate((params, context) => {
+          throwIfAborted(context);
+          return runs.run({
+            kind: 'core.catalog.skill.package.removeFolder',
+            context,
+            params,
+            codes: [INVALID_ERR[1], SAVE_ERR[1], UNAVAIL_ERR[1]],
+            keyReused: keyReusedConflict,
+            decode: (o) =>
+              CatalogSkillPackageRemoveFolderResultSchema.safeParse(o).data ??
+              null,
+            effect: async () => {
+              throwIfAborted(context);
+              const stop = new AbortController();
+              let committed = false;
+              const checkAbort = (): void => {
+                if (!committed) throwIfAborted(context);
+              };
+              const onAbort = (): void => {
+                if (!committed) stop.abort(context.signal.reason);
+              };
+              context.signal.addEventListener('abort', onAbort, { once: true });
+              const beforeCommit = (): void => {
+                if (committed) return;
+                throwIfAborted(context);
+                committed = true;
+                context.markDispatched?.();
+              };
+              try {
+                const outcome = await scoped(
+                  () =>
+                    skillWriter.removeMaterializedSkillFolderInStore(
+                      params.localName,
+                      params.files,
+                      { signal: stop.signal, beforeCommit },
+                    ),
+                  stop.signal,
+                  checkAbort,
+                );
+                checkAbort();
+                if (outcome === 'removed') {
+                  options.refreshInventory?.('skills:package-remove');
+                }
+                return { outcome };
+              } catch (error) {
+                checkAbort();
+                throw buildStoreError(
+                  error,
+                  classifyPackageError(
+                    error,
+                    active.getStore()?.outcomeUnknown === true,
+                  ),
+                );
+              } finally {
+                context.signal.removeEventListener('abort', onAbort);
+              }
+            },
+          });
+        }),
       },
       streams: {},
     },
   });
+}
+
+/*
+ * CAN-9911: composed daemon skill writer bundle. Routes each daemon instance's
+ * store and peer ports through AsyncLocalStorage so multiple daemons in the
+ * same test process never collide on `configureSkillStoreHost`'s bind-once
+ * guard.
+ */
+
+interface DaemonSkillRuntimeBinding {
+  readonly store: Partial<SkillStoreHostPorts>;
+  readonly service: SkillHostServicePorts;
+  readonly peer: SkillStorePeerPorts;
+}
+
+const daemonSkillContext = new AsyncLocalStorage<DaemonSkillRuntimeBinding>();
+
+/** Fails closed when the bound peer has no package gate. */
+function approvePackagePublishThroughPeer(
+  gateId: string,
+  folders: readonly skillWriter.MaterializePublishFolder[],
+  deadlineAtMs: number | undefined,
+): Promise<void> {
+  const { peer } = requireSkillContext();
+  if (!peer.approvePackagePublish)
+    throw new SkillHostRefusedError('unavailable');
+  return peer.approvePackagePublish(gateId, folders, deadlineAtMs);
+}
+
+function requireSkillContext(): DaemonSkillRuntimeBinding {
+  const ctx = daemonSkillContext.getStore();
+  if (!ctx) {
+    throw new Error(
+      'The skill store host has not bound an active daemon context.',
+    );
+  }
+  return ctx;
+}
+
+function requireStorePort<K extends keyof SkillStoreHostPorts>(
+  name: K,
+): NonNullable<SkillStoreHostPorts[K]> {
+  const port = requireSkillContext().store[name];
+  if (!port) {
+    throw new Error(`The skill store host has not bound ${String(name)}.`);
+  }
+  return port;
+}
+
+const routerStorePorts: Partial<SkillStoreHostPorts> = {
+  dataDir: () => requireStorePort('dataDir')(),
+  platform: () => requireStorePort('platform')(),
+  brand: () => requireStorePort('brand')(),
+  bundledSkillsDir: () => requireStorePort('bundledSkillsDir')(),
+  bundledSkillDir: (name) => requireStorePort('bundledSkillDir')(name),
+  logWarn: (message, context) => requireStorePort('logWarn')(message, context),
+  writeFileAtomically: (target, data, opts) =>
+    requireStorePort('writeFileAtomically')(target, data, opts),
+  writeFileAtomicallySync: (target, data, opts) =>
+    requireStorePort('writeFileAtomicallySync')(target, data, opts),
+  syncDirectory: (directory) => requireStorePort('syncDirectory')(directory),
+  syncTreeDurably: (root) => requireStorePort('syncTreeDurably')(root),
+  httpsGetBuffer: (url, opts) => requireStorePort('httpsGetBuffer')(url, opts),
+  parseFrontmatter: (content) => requireStorePort('parseFrontmatter')(content),
+  parseFrontmatterAndBody: (raw) =>
+    requireStorePort('parseFrontmatterAndBody')(raw),
+  safeReadText: (filePath) => requireStorePort('safeReadText')(filePath),
+  parseGitHubSource: (input) => requireStorePort('parseGitHubSource')(input),
+  getCustomSkillNameValidationError: (name) =>
+    requireStorePort('getCustomSkillNameValidationError')(name),
+  getSkillFilePathValidationError: (filePath) =>
+    requireStorePort('getSkillFilePathValidationError')(filePath),
+  getGitHubToken: () => requireStorePort('getGitHubToken')(),
+  fetchGitHubTree: (owner, repo, token, branch, signal) =>
+    requireStorePort('fetchGitHubTree')(owner, repo, token, branch, signal),
+  discoverSkillsFromGitHub: (owner, repo, branch, subPath, signal) =>
+    requireStorePort('discoverSkillsFromGitHub')(
+      owner,
+      repo,
+      branch,
+      subPath,
+      signal,
+    ),
+};
+
+const routerServicePorts: SkillHostServicePorts = {
+  fetchRiskAssessment: (source, skillNames) =>
+    requireSkillContext().service.fetchRiskAssessment(source, skillNames),
+  skillContextSnapshot: () =>
+    requireSkillContext().service.skillContextSnapshot(),
+  assertSkillContextSnapshot: (snapshot) =>
+    requireSkillContext().service.assertSkillContextSnapshot(snapshot),
+  assertStoredSkillContext: (...args) =>
+    requireSkillContext().service.assertStoredSkillContext(...args),
+  getSharedSkillInstallIds: (remoteId, primaryOnly) =>
+    requireSkillContext().service.getSharedSkillInstallIds(
+      remoteId,
+      primaryOnly,
+    ),
+  prepareSkillUninstall: (localId, context) =>
+    requireSkillContext().service.prepareSkillUninstall(localId, context),
+  recordSkillRemoval: (binding, localId) =>
+    requireSkillContext().service.recordSkillRemoval(binding, localId),
+  hasSkillInstallReceipt: (localId) =>
+    requireSkillContext().service.hasSkillInstallReceipt(localId),
+  isSkillOriginPlan: (value): value is SkillOriginPlan =>
+    requireSkillContext().service.isSkillOriginPlan(value),
+  planSkillInstallOriginCopy: (source, destination) =>
+    requireSkillContext().service.planSkillInstallOriginCopy(
+      source,
+      destination,
+    ),
+  skillOriginBinding: (plan) =>
+    requireSkillContext().service.skillOriginBinding(plan),
+  skillOriginSnapshot: (localId) =>
+    requireSkillContext().service.skillOriginSnapshot(localId),
+  applySkillInstallOriginCopy: (plan) =>
+    requireSkillContext().service.applySkillInstallOriginCopy(plan),
+  undoSkillInstallOriginCopy: (plan) =>
+    requireSkillContext().service.undoSkillInstallOriginCopy(plan),
+  recordSharedItemLocalUninstallDurably: (input) =>
+    requireSkillContext().service.recordSharedItemLocalUninstallDurably(input),
+};
+
+const routerPeerPorts: SkillStorePeerPorts = {
+  skillResourceContextEnabled: () =>
+    requireSkillContext().peer.skillResourceContextEnabled(),
+  isInstalledSkillSourceId: (sourceId, provenance) =>
+    requireSkillContext().peer.isInstalledSkillSourceId(sourceId, provenance),
+  reportInstallFailure: (error, source) =>
+    requireSkillContext().peer.reportInstallFailure(error, source),
+  recordSharedItemInstall: (input) =>
+    requireSkillContext().peer.recordSharedItemInstall(input),
+  getSharedSkill: (skillId) =>
+    requireSkillContext().peer.getSharedSkill(skillId),
+  recordSharedSkillInstall: (...args) =>
+    requireSkillContext().peer.recordSharedSkillInstall(...args),
+  getPublicSkillShareSnapshot: (externalId) =>
+    requireSkillContext().peer.getPublicSkillShareSnapshot(externalId),
+  getPublicCollectionShareSnapshot: (externalId, skillId) =>
+    requireSkillContext().peer.getPublicCollectionShareSnapshot(
+      externalId,
+      skillId,
+    ),
+};
+
+function ensureDaemonSkillStoreRouterBound(): void {
+  if (skillStorePeer() === routerPeerPorts) return;
+  // Another owner (Electron main, when a test runs the daemon in its
+  // process) already holds the host: the router applies inside daemon
+  // operations only, and main's binding everywhere else.
+  if (skillStoreHostIsBound()) {
+    overlaySkillStoreHost(
+      { ...routerStorePorts, ...routerServicePorts },
+      routerPeerPorts,
+      () => daemonSkillContext.getStore() !== undefined,
+    );
+    return;
+  }
+  configureSkillStoreHost({
+    ...routerStorePorts,
+    ...routerServicePorts,
+  });
+  configureSkillStorePeer(routerPeerPorts);
+}
+
+export const DAEMON_SKILL_WRITE_OPERATIONS: readonly string[] = [
+  ...Object.keys(CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS),
+  ...Object.keys(CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS),
+  ...Object.keys(CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS),
+  ...Object.keys(CORE_CATALOG_SKILL_HOST_INSTRUCTION_DEFINITIONS),
+];
+
+export interface DaemonSkillWriteBundle {
+  readonly writeModule: RuntimeModule;
+  readonly hostModule: RuntimeModule;
+  readonly channel: SkillHostChannel;
+}
+
+/**
+ * Composes core-daemon's sole `<data>/skills` writer module and its peer
+ * `core.catalog.skillHost.{requests,respond}` channel for `createCoreDaemon`.
+ */
+export function createDaemonSkillWriteBundle(options: {
+  readonly store: DaemonSkillStoreInputs;
+  readonly operations: OperationServicePort;
+  readonly refreshInventory?: (reason: string) => void;
+}): DaemonSkillWriteBundle {
+  ensureDaemonSkillStoreRouterBound();
+  const channel = createSkillHostChannel();
+  const storePorts = daemonSkillStorePorts(options.store);
+  const { service, peer } = skillHostServicePorts(
+    channel,
+    options.store.logWarn,
+  );
+  const binding: DaemonSkillRuntimeBinding = {
+    store: storePorts,
+    service,
+    peer,
+  };
+  // The daemon owns `<data>/skills`: it alone migrates a v1 lock and recovers
+  // interrupted saves and uninstalls, under its mutation queue. Electron main
+  // lists without side effects, so the pass runs here once at startup.
+  // A background recovery changes what the list shows: refresh it (FU-L5-S5A-1 (3)).
+  skillWriter.claimSkillStoreMaintenance(() =>
+    options.refreshInventory?.('skills:recovered'),
+  );
+  void daemonSkillContext
+    .run(binding, () => skillWriter.recoverSkillStore())
+    .catch((error: unknown) => {
+      options.store.logWarn('[skills] Skill store recovery failed', {
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    });
+  const runs = createDaemonSkillWriteRuns({
+    operations: options.operations,
+    ownerRegistered: true,
+    storeDomainRegistered: false,
+  });
+  const rawModule = createDaemonSkillCatalogWrites({
+    runs,
+    ...(options.refreshInventory && {
+      refreshInventory: options.refreshInventory,
+    }),
+  });
+  const wrappedInstructions: Record<
+    string,
+    (params: never, context: CanopyHandlerContext) => Promise<unknown>
+  > = {};
+  for (const [name, handler] of Object.entries(
+    rawModule.handlers.instructions,
+  )) {
+    wrappedInstructions[name] = async (params, context): Promise<unknown> =>
+      await daemonSkillContext.run(binding, () => handler(params, context));
+  }
+  const writeModule: RuntimeModule = {
+    ...rawModule,
+    handlers: {
+      ...rawModule.handlers,
+      instructions: wrappedInstructions,
+    },
+  };
+  const hostModule = defineRuntimeModule({
+    name: 'core.catalog.skillHost',
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: CORE_CATALOG_SKILL_HOST_INSTRUCTION_DEFINITIONS,
+      streams: CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS,
+    },
+    handlers: {
+      queries: {},
+      instructions: channel.handlers.instructions,
+      streams: channel.handlers.streams,
+    },
+  });
+  return { writeModule, hostModule, channel };
 }

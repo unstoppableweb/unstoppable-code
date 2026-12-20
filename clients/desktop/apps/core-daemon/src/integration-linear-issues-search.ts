@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { RuntimeModule } from '@canopy/core-runtime';
+import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
+import { CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import {
   createCoreIntegrationLinearIssuesSearchModule,
   resolveLinearApiEndpoint,
@@ -10,6 +11,7 @@ import {
 import {
   VAULT_FAMILY_EXECUTION_PURPOSE,
   type VaultFamilyAuthority,
+  type VaultFamilyPresenceSource,
 } from '@canopy/core-runtime/node/vault';
 import type { DaemonEgressPolicy } from './egress-policy';
 
@@ -18,12 +20,14 @@ declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
 
 /**
  * CAN-9905: serves `core.integration.linear.issues.search` over the daemon's
- * Linear vault mirror; CAN-10582 adds the saved-token check beside it.
+ * Linear vault family; CAN-10582 adds the saved-token check beside it, and
+ * CAN-10593 the presence read.
  */
 export const CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_OPERATIONS: readonly string[] =
   [
     'core.integration.linear.issues.search',
     'core.integration.linear.credential.check',
+    'core.integration.linear.credential.presence',
   ];
 
 const normalizeHost = (host: string): string =>
@@ -143,9 +147,11 @@ export function createDaemonLinearIssuesSearch(options: {
    * Reads the desktop's legacy `linear-token.enc` generation; null when no
    * legacy file exists. Used only when the vault mirror reads `absent` so an
    * unseeded mirror tells the desktop route to seed once instead of reporting
-   * disconnected.
+   * disconnected. Null under owned custody (CAN-10593): the vault is the
+   * key's only authority, so `absent` means not connected, and a cleared key
+   * never reads as stale while its legacy file waits for deletion.
    */
-  readonly legacyGeneration: () => Promise<string | null>;
+  readonly legacyGeneration: (() => Promise<string | null>) | null;
   readonly send?: typeof fetch;
   readonly endpoint?: string | null;
   readonly timeoutMs?: number;
@@ -166,6 +172,7 @@ export function createDaemonLinearIssuesSearch(options: {
       };
     }
     if (resolved.kind === 'absent') {
+      if (options.legacyGeneration === null) return { kind: 'absent' };
       if (resolved.reason === 'stale') return { kind: 'stale' };
       try {
         const legacy = await options.legacyGeneration();
@@ -192,6 +199,41 @@ export function createDaemonLinearIssuesSearch(options: {
       process.stderr.write(
         `[core-daemon] Failed to search Linear issues: operation=${failure.operation} status=${failure.status ?? 'null'} kind=${failure.kind}\n`,
       );
+    },
+  });
+}
+
+/**
+ * CAN-10593: `core.integration.linear.credential.presence`, whether the
+ * Linear family holds a usable copy, read through its authority without the
+ * material. Under mirror custody the copy can lag main's file; the desktop
+ * asks only once the token is in owned custody, and trusts only an answer
+ * echoing `custody: 'owned'`, which only an owned row gives.
+ */
+export function createDaemonLinearCredentialPresence(options: {
+  readonly linearCredentials: VaultFamilyPresenceSource;
+  /** Whether the Linear kind's active row is owned custody. */
+  readonly owned: boolean;
+}): RuntimeModule {
+  const { owned } = options;
+  return defineRuntimeModule({
+    name: 'core.integration.linear.credential.presence',
+    plane: 'core',
+    services: [],
+    definitions: {
+      queries: CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS,
+      instructions: {},
+      streams: {},
+    },
+    handlers: {
+      queries: {
+        'core.integration.linear.credential.presence': async () => {
+          const state = await options.linearCredentials.presence();
+          return owned ? { state, custody: 'owned' as const } : { state };
+        },
+      },
+      instructions: {},
+      streams: {},
     },
   });
 }

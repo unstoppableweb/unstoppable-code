@@ -442,7 +442,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
             ref={setInputRef}
             type={type}
             data-number-field={numberField ? '' : undefined}
-            className={`min-w-0 flex-1 bg-transparent outline-none placeholder:fg-tertiary disabled:cursor-not-allowed ${ADORNED_INPUT_CLASS[density]} ${align === 'center' ? 'text-center' : ''} ${mono ? 'font-mono' : ''}`}
+            className={`min-w-0 flex-1 bg-transparent outline-none placeholder:fg-tertiary disabled:placeholder:fg-disabled disabled:cursor-not-allowed ${ADORNED_INPUT_CLASS[density]} ${align === 'center' ? 'text-center' : ''} ${mono ? 'font-mono' : ''}`}
             aria-describedby={describedBy}
             aria-labelledby={labelledBy}
             spellCheck={mono ? false : undefined}
@@ -589,9 +589,11 @@ export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
    * Grow with what is typed, from `rows` up to about twelve lines, then
    * scroll. Dragging the grip still sets a height by hand. For a short free
    * text (a bio) whose box should not hide most of it behind a scrollbar.
-   * Off by default: the field keeps the height `rows` gives it.
+   * Off by default: the field keeps the height `rows` gives it. `tall`
+   * starts at about eight lines and grows to about twenty, for long text
+   * such as a Bot's instructions (CAN-10616 P2).
    */
-  readonly autoGrow?: boolean;
+  readonly autoGrow?: boolean | 'tall';
 }
 
 /** The settings-density text area: the 28px fields' text, corner and inset. */
@@ -635,7 +637,11 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
         : `${density === 'settings' ? SETTINGS_TEXT_AREA_CLASS : FIELD_CLASS} field-resize-grip resize-y${
             // Sized by its text, never under two lines of it (the field
             // ignores `rows` once its content sizes it).
-            autoGrow ? ' field-sizing-content min-h-12 max-h-60' : ''
+            autoGrow === 'tall'
+              ? ' field-sizing-content min-h-40 max-h-112'
+              : autoGrow
+                ? ' field-sizing-content min-h-12 max-h-60'
+                : ''
           }${mono ? ' font-mono' : ''}`;
     return (
       <textarea

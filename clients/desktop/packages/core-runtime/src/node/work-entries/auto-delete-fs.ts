@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { CanopyErrorKind } from '@canopy/protocol/canopy-core';
+import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  type CanopyErrorKind,
+} from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import { renameReplacing } from '../rename-replacing';
 import { isErrnoException } from '../type-guards';
@@ -15,7 +18,9 @@ export const AUTO_DELETE_FS_ERROR_CODES = {
 } as const;
 const CAP = AUTO_DELETE_MAX_HANDLED_MERGES;
 const E = AUTO_DELETE_FS_ERROR_CODES;
-type FsCode = (typeof E)[keyof typeof E];
+type FsCode = (typeof E)[keyof typeof E] | typeof CANOPY_OUTCOME_UNKNOWN_CODE;
+// Bounds a stored arms or archive file before it is read into memory.
+export const AUTO_DELETE_MAX_READ_BYTES = 256 * 1024 * 1024;
 const UTC_RE =
   /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?Z$/;
 const UNSUP = ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'] as const;
@@ -44,6 +49,7 @@ export type AutoDeleteFsDeps = {
   readonly openDirectory?: (d: string, fl: 'r+' | number) => Promise<DirH>;
   readonly renameFile?: (a: string, b: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
+  readonly maxReadBytes?: number;
 };
 export type AutoDeleteFs = {
   assertConfined(p: string, exp?: Id | null): Promise<Id | null>;
@@ -167,6 +173,8 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
     try {
       const s = await fh.stat({ bigint: true });
       if (!s.isFile()) throw deny();
+      if (s.size > BigInt(deps.maxReadBytes ?? AUTO_DELETE_MAX_READ_BYTES))
+        throw err('failed_precondition', 'Auto-delete file too large.');
       const text = await fh.readFile({ encoding: 'utf8' });
       await assertConfined(file, parent);
       const a = await lstat(file, { bigint: true });
@@ -231,6 +239,18 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
         await h.close();
       }
     } catch (x) {
+      // The file is already installed: a failed directory sync or close leaves
+      // its durability unknown, so report outcomeUnknown, not a raw fs error.
+      if (stage === 2)
+        throw new CanopyOperationError(
+          {
+            kind: 'unavailable',
+            code: CANOPY_OUTCOME_UNKNOWN_CODE,
+            message: 'Auto-delete write outcome unknown.',
+            retry: { kind: 'never' },
+          },
+          x,
+        );
       if (stage === 1)
         await assertConfined(temp, parent)
           .then(() => rm(temp, { force: true }))

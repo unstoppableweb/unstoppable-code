@@ -110,6 +110,15 @@ function selectDaemonMcpAccountRoute(
   );
 }
 
+/**
+ * Whether main's account MCP list reads are routed to the daemon on this
+ * host (CAN-10590): a send may still read it in process (another data root,
+ * an op not offered, a refused admission).
+ */
+export function isDaemonMcpAccountReadRouteSelected(): boolean {
+  return selectDaemonMcpAccountRoute(DAEMON_MCP_ACCOUNT_READ_PLATFORMS);
+}
+
 const owner = new AbortController();
 const IN_PROCESS = Symbol();
 

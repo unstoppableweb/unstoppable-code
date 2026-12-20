@@ -155,6 +155,10 @@ import {
   readActivityWorkflowAgentTranscriptInDaemon,
   readActivityWorkflowRunInDaemon,
 } from '../lib/daemon-worktree-activity-route';
+import {
+  startActivityOutputPollingInDaemon,
+  stopActivityOutputPollingInDaemon,
+} from '../lib/daemon-activity-output-polling-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -218,18 +222,6 @@ function claudeTmpdirOutputRoot(): string | null {
     // A missing folder matches nothing below it anyway.
   }
   return join(real, `claude-${uid}`);
-}
-
-async function assertAllowedOutputPath(
-  filePath: string,
-  local: boolean,
-): Promise<string> {
-  return (
-    await resolveActivityOutputPath(
-      filePath,
-      local ? claudeTmpdirOutputRoot() : null,
-    )
-  ).path;
 }
 
 const MAX_LIVE_PROMPT_PREFIX_BYTES = 16 * 1024;
@@ -1230,16 +1222,16 @@ export function registerActivityPanelHandlers(
     async (event, request) => {
       // Refused inputs (including a subagent transcript symlinked out of the
       // temp directory) are expected rejections, not unexpected errors.
-      let checkedPath: string;
+      let validated: Awaited<ReturnType<typeof resolveActivityOutputPath>>;
       try {
         assertLocalOutputCaller(event);
         validateId(request.projectId, 'projectId');
         validateId(request.worktreeId, 'worktreeId');
         validateId(request.chatId, 'chatId');
         validateTaskId(request.taskId, 'taskId');
-        checkedPath = await assertAllowedOutputPath(
+        validated = await resolveActivityOutputPath(
           request.outputFile,
-          isLocalCaller(event),
+          isLocalCaller(event) ? claudeTmpdirOutputRoot() : null,
         );
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
@@ -1247,16 +1239,29 @@ export function registerActivityPanelHandlers(
       // Each poll opens the checked path confined below the same roots
       // (CAN-10386).
       const claudeRoot = isLocalCaller(event) ? claudeTmpdirOutputRoot() : null;
-      startOutputPolling(request, getWindow, {
-        path: checkedPath,
-        extraRoots: claudeRoot ? [claudeRoot] : [],
-      });
+      const startInProcess = (): void => {
+        startOutputPolling(request, getWindow, {
+          path: validated.path,
+          extraRoots: claudeRoot ? [claudeRoot] : [],
+        });
+      };
+      // The daemon polls only under its own temp folders and takes no caller
+      // extraRoots; a CLAUDE_CODE_TMPDIR path stays in process (CAN-8398).
+      if (validated.root === 'claude') {
+        startInProcess();
+        return;
+      }
+      await startActivityOutputPollingInDaemon(
+        request,
+        validated.path,
+        startInProcess,
+      );
     },
   );
 
   registerIpcHandler<[ActivityStopOutputPollingRequest], void>(
     IPC_CHANNELS.activityStopOutputPolling,
-    (_event, request) => {
+    async (_event, request) => {
       try {
         if (
           !request ||
@@ -1271,12 +1276,14 @@ export function registerActivityPanelHandlers(
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
       }
-      stopOutputPolling(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        request.taskId,
-      );
+      await stopActivityOutputPollingInDaemon(request, () => {
+        stopOutputPolling(
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          request.taskId,
+        );
+      });
     },
   );
 

@@ -137,7 +137,22 @@ export {
   BotUpdateNotice,
   type BotUpdateNoticeProps,
 } from './share/BotUpdateNotice';
-export { BOT_SHARE_COPY, NEW_BOT_FIELD_ERRORS } from './bots-copy';
+export { BotDraftGlyph } from './BotDraftGlyph';
+export { BotSetupEditButton } from './BotSetupEditButton';
+export {
+  BotNamedHeader,
+  BotSetupCard,
+  BotSetupStep,
+  BotTemplateBubbles,
+  type BotSetupCardProps,
+  type BotSetupStepState,
+} from './BotSetupChat';
+export {
+  BOT_SHARE_COPY,
+  NEW_BOT_COPY,
+  NEW_BOT_FIELD_ERRORS,
+  NEW_BOT_SETUP_COPY,
+} from './bots-copy';
 export type { BotArchiveStopSharing } from './BotArchiveDialog';
 export {
   SharedBotLandingCard,
@@ -183,6 +198,7 @@ export {
 export {
   BotTriggersPanel,
   type BotTriggersPanelProps,
+  type BotTriggersPinProject,
   type BotTriggersReadOnly,
   type BotWebhookHost,
 } from './triggers/BotTriggersPanel';
@@ -240,3 +256,14 @@ export {
   type BotConversationsPanelProps,
   type BotNewChatButtonProps,
 } from './BotConversationsPanel';
+export {
+  BOT_EMPTY_STATE_COPY,
+  BotEmptyState,
+  type BotEmptyStateProps,
+  type BotEmptyStateTab,
+} from './BotEmptyState';
+export {
+  NOTHING_STARTS_BOT,
+  botStartsWhen,
+  type BotStartsWhen,
+} from './bot-starts-when';

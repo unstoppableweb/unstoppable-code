@@ -1,6 +1,7 @@
 import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
 import type * as NodePath from 'node:path';
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readdirSync,
@@ -71,8 +72,14 @@ import {
   generateDeviceKeyPair,
 } from '../../remote-control/crypto/device-key';
 import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
+import type * as SecureStoragePolicyModule from '../../lib/secure-storage-policy';
+import type * as SeedSender from '../../remote-control/windows-device-key-seed-sender';
+import type * as RemoteAccessStoreModule from '../../remote-control/remote-access-store';
+import type { BrandBuildIdentity } from '@canopy/protocol/brand';
 import { CanopyClientError } from '@canopy/core-client';
 import type * as DaemonCredentialRouteModule from '../daemon-credential-route';
+import type * as SpawnSeedServerProofModule from '../spawn-seed-server-proof';
+import type * as WorkflowKeySeedSender from '../../lib/workflow-vault-key-seed-sender';
 import {
   createWorkflowVaultKeySeedSource,
   type WorkflowVaultKeySeedRead,
@@ -3040,8 +3047,7 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
 });
 
 // CAN-5865 q-11 route B (L10b): the route's sealed family entry and the
-// Windows device-key seed source. The sender is compiled off; these cases
-// hold the gate the switch turns on.
+// Windows device-key seed source, and (L10c) the builds whose sender is on.
 describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', () => {
   const MIRROR = 'remote-control-device-key.mirror';
   const GENERATION = 'c'.repeat(64);
@@ -3178,22 +3184,22 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
       expect(key.every((byte) => byte === 0)).toBe(true);
   });
 
+  // A reversible stand-in for safeStorage.
+  const secretStorage: SecretStoragePolicy = {
+    getStatus: () => ({ state: 'secure', backend: 'test' }),
+    isWriteAvailable: () => true,
+    nativeEncryptionAvailable: () => true,
+    assertCanRead: () => undefined,
+    assertCanWrite: () => undefined,
+    encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
+    decrypt: (ciphertext) => Buffer.from(ciphertext).reverse().toString('utf8'),
+  };
+
   it('hashes the key file as raw bytes, writes the public record, and stays home without it', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'device-key-seed-'));
     try {
       const identityPath = join(directory, 'remote-control-identity.key');
       const recordPath = join(directory, 'remote-control-identity.pub');
-      // A reversible stand-in for safeStorage.
-      const secretStorage: SecretStoragePolicy = {
-        getStatus: () => ({ state: 'secure', backend: 'test' }),
-        isWriteAvailable: () => true,
-        nativeEncryptionAvailable: () => true,
-        assertCanRead: () => undefined,
-        assertCanWrite: () => undefined,
-        encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
-        decrypt: (ciphertext) =>
-          Buffer.from(ciphertext).reverse().toString('utf8'),
-      };
       const source = (
         enabled: boolean,
       ): ReturnType<typeof createDeviceKeySeedSource> =>
@@ -3203,7 +3209,8 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
           deviceIdRecord: { enabled, path: recordPath },
         });
       expect(await source(true).read()).toEqual({ kind: 'none' });
-      const written = jest.fn();
+      // Whether the record was there when the re-seed was asked for.
+      const written = jest.fn((): boolean => existsSync(recordPath));
       const store = new RemoteAccessStore({
         settingsPath: join(directory, 'remote-control.json'),
         identityPath,
@@ -3211,7 +3218,8 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
         onIdentityWritten: written,
       });
       const identity = await store.identity();
-      // A new key re-seeds once; loading a saved one doesn't.
+      // A new key re-seeds once. Loading a saved one re-seeds only after it
+      // rewrote the record, which can refuse a seed in flight.
       expect(written).toHaveBeenCalledTimes(1);
       await new RemoteAccessStore({
         settingsPath: join(directory, 'remote-control.json'),
@@ -3220,6 +3228,15 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
         onIdentityWritten: written,
       }).identity();
       expect(written).toHaveBeenCalledTimes(1);
+      await new RemoteAccessStore({
+        settingsPath: join(directory, 'remote-control.json'),
+        identityPath,
+        secretStorage,
+        deviceIdRecord: { enabled: true, path: recordPath },
+        onIdentityWritten: written,
+      }).identity();
+      expect(written).toHaveBeenCalledTimes(2);
+      expect(written).toHaveLastReturnedWith(true);
       const bytes = readFileSync(identityPath);
       // The file ends in a newline the text reader trims: only the raw bytes
       // match the daemon's generation.
@@ -3262,6 +3279,107 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  // L10c: the bundled flavor and the binary's architecture turn the sender
+  // on; only internal x64 passed the signed run on the Windows runner. The
+  // production route proves it: only there does a saved key go out sealed.
+  const off = { sender: false, sealed: false, record: false };
+  it.each<
+    [
+      BrandBuildIdentity['build'] | 'unreadable',
+      NodeJS.Architecture,
+      'win32' | 'darwin',
+      typeof off,
+    ]
+  >([
+    ['internal', 'x64', 'win32', { sender: true, sealed: true, record: true }],
+    ['internal', 'arm64', 'win32', off],
+    ['rc', 'x64', 'win32', off],
+    ['stable', 'x64', 'win32', off],
+    ['dev', 'x64', 'win32', off],
+    ['unreadable', 'x64', 'win32', off],
+    // macOS keeps its B3 record and never seeds.
+    [
+      'internal',
+      'x64',
+      'darwin',
+      { sender: true, sealed: false, record: true },
+    ],
+  ])(
+    'seeds the device key only from internal x64 Windows builds: %s %s %s',
+    async (build, arch, os, expected) => {
+      const realArch = Object.getOwnPropertyDescriptor(process, 'arch');
+      Object.defineProperty(process, 'arch', { value: arch });
+      const directory = mkdtempSync(join(tmpdir(), 'device-key-sender-'));
+      try {
+        // A saved key, as Remote Control writes it.
+        await new RemoteAccessStore({
+          settingsPath: join(directory, 'remote-control.json'),
+          identityPath: join(directory, 'remote-control-identity.key'),
+          secretStorage,
+        }).identity();
+        await jest.isolateModulesAsync(async () => {
+          jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
+            compiledBuildIdentity: (brandId: string): BrandBuildIdentity => {
+              if (build === 'unreadable')
+                throw new Error('Compiled build identity unavailable.');
+              return { brandId, build };
+            },
+          }));
+          jest.doMock('@canopy/core-platform/host-platform', () => ({
+            hostOperatingSystem: (): 'win32' | 'darwin' => os,
+          }));
+          jest.doMock('../../lib/paths', () => ({
+            ...jest.requireActual<typeof paths>('../../lib/paths'),
+            getDataDir: (): string => directory,
+          }));
+          jest.doMock('../../lib/secure-storage-policy', () => ({
+            ...jest.requireActual<typeof SecureStoragePolicyModule>(
+              '../../lib/secure-storage-policy',
+            ),
+            getSecretStoragePolicy: (): SecretStoragePolicy => secretStorage,
+          }));
+          const sender = jest.requireActual<typeof SeedSender>(
+            '../../remote-control/windows-device-key-seed-sender',
+          );
+          const store = jest.requireActual<typeof RemoteAccessStoreModule>(
+            '../../remote-control/remote-access-store',
+          );
+          const { daemonCredentialRoute } = jest.requireActual<
+            typeof DaemonCredentialRouteModule
+          >('../daemon-credential-route');
+          // Not active through the attach seed, so only the mirror's seed sends.
+          const lease = { state: 'pending' };
+          daemonCredentialRoute.observe({
+            signal: new AbortController().signal,
+            client: new FakeClient(true),
+            lease,
+          });
+          await daemonCredentialRoute.seed();
+          lease.state = 'active';
+          await daemonCredentialRoute.seedFamily(MIRROR);
+          expect({
+            sender: sender.WINDOWS_DEVICE_KEY_SEED_SENDER,
+            sealed: sent.some(
+              ({ name, params }) =>
+                name === 'core.vault.family.seed' &&
+                JSON.stringify(params).includes(`cvs1.sealed-${MIRROR}-`),
+            ),
+            record: store.REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
+          }).toEqual(expected);
+          // Every send is the mirror's seal.
+          expect(sent).toHaveLength(expected.sealed ? 1 : 0);
+        });
+      } finally {
+        if (realArch) Object.defineProperty(process, 'arch', realArch);
+        jest.dontMock('@canopy/core-runtime/node/build-identity');
+        jest.dontMock('@canopy/core-platform/host-platform');
+        jest.dontMock('../../lib/paths');
+        jest.dontMock('../../lib/secure-storage-policy');
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // CAN-10549 (WF-1b): the workflow data keys' sealed seed. The route seals
@@ -3450,6 +3568,11 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
         const { daemonCredentialRoute } = jest.requireActual<
           typeof DaemonCredentialRouteModule
         >('../daemon-credential-route');
+        // The daemon host asks for the server proof on this same condition.
+        const { asksSpawnServerProof } = jest.requireActual<
+          typeof SpawnSeedServerProofModule
+        >('../spawn-seed-server-proof');
+        expect(asksSpawnServerProof(host)).toBe(joins);
         const attach = new AbortController();
         const lease = { state: 'connecting' };
         daemonCredentialRoute.observe({
@@ -3483,6 +3606,43 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
             params.family === WORKFLOW,
         ),
       ).toHaveLength(joins ? 1 : 0);
+    },
+  );
+
+  // CAN-10604: the macOS and Linux switch is on only in internal builds, on
+  // every architecture; an unreadable build identity keeps it off.
+  it.each<
+    [BrandBuildIdentity['build'] | 'unreadable', NodeJS.Architecture, boolean]
+  >([
+    ['internal', 'arm64', true],
+    ['internal', 'x64', true],
+    ['rc', 'arm64', false],
+    ['stable', 'x64', false],
+    ['dev', 'arm64', false],
+    ['unreadable', 'x64', false],
+  ])(
+    'turns the workflow data keys sender on in a %s %s build: %s',
+    (build, arch, on) => {
+      const realArch = Object.getOwnPropertyDescriptor(process, 'arch');
+      Object.defineProperty(process, 'arch', { value: arch });
+      try {
+        jest.isolateModules(() => {
+          jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
+            compiledBuildIdentity: (brandId: string): BrandBuildIdentity => {
+              if (build === 'unreadable')
+                throw new Error('Compiled build identity unavailable.');
+              return { brandId, build };
+            },
+          }));
+          const sender = jest.requireActual<typeof WorkflowKeySeedSender>(
+            '../../lib/workflow-vault-key-seed-sender',
+          );
+          expect(sender.WORKFLOW_VAULT_KEY_SEED_SENDER).toBe(on);
+        });
+      } finally {
+        if (realArch) Object.defineProperty(process, 'arch', realArch);
+        jest.dontMock('@canopy/core-runtime/node/build-identity');
+      }
     },
   );
 

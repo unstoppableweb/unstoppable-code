@@ -25,8 +25,7 @@ import type {
   RemoteControlPluginCatalog,
 } from '@canopy/protocol/remote-control/shell';
 import {
-  DialogModal,
-  ErrorBanner,
+  WorkspaceSettingsPending,
   WorkspaceSettingsDialog,
   WorkspaceSettingsFailure,
   type WorkspaceSettingsDangerCopy,
@@ -42,7 +41,6 @@ import {
   type CloudProjectHostRoutes,
 } from '@canopy/ui-app';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { createRelayCoreCoworkInvoker } from './relay-invoker';
 import { CLOUD_PROJECT_DANGER_COPY } from './cloud-sidebar-capabilities';
@@ -326,25 +324,12 @@ export function CloudProjectSettingsDialog({
 
   if (settings === null || invoker === null) {
     return (
-      <DialogModal
+      <WorkspaceSettingsPending
         onClose={onClose}
-        title="Project settings"
-        maxWidth="2xl"
         dataTestId="cloud-project-settings-dialog"
-      >
-        {loadError ? (
-          <ErrorBanner
-            errorSource="cloud-project-settings-dialog-load"
-            className=""
-            error={loadError.message}
-            details={loadError.details}
-          />
-        ) : (
-          <div className="text-s fg-secondary" role="status">
-            Loading project settings…
-          </div>
-        )}
-      </DialogModal>
+        name={name}
+        error={loadError}
+      />
     );
   }
 
@@ -662,10 +647,8 @@ export function CloudProjectSettingsDialog({
 
   return (
     <WorkspaceSettingsDialog
-      workspaceName={
-        // The project's name is user-authored: replay masks it.
-        <span className={POSTHOG_REPLAY_MASK_CLASS}>{name}</span>
-      }
+      workspaceName={name}
+      projectIdentity={{ workspaceId: projectId, kind: 'cowork' }}
       modelOptions={models ?? []}
       {...(models === null ? { modelsError: MODELS_FAILED } : {})}
       initialValues={{

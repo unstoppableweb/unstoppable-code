@@ -42,7 +42,7 @@ import { writeFileAtomically } from './atomic-file';
 import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import { readLocalModelGatewaySnapshot } from './local-model-gateway-store';
-import { readModelGatewayDeviceOptOuts } from './model-gateway-device-use';
+import { readModelGatewayDeviceOptOutsForRouting } from './model-gateway-device-use';
 import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 
 interface ModelGatewayMarkerFile {
@@ -542,10 +542,12 @@ export async function getModelGatewayRequirementForOwner(
     // An unreadable device gateway matters only while it routes Personal
     // work; then the marker's only-mode decides, and is not rewritten.
     if (local.ok || !accountUsesDeviceModelGateway(account)) {
+      // An unknown "Use on this computer" choice counts the optional hosted
+      // Personal gateway as off; every other policy is the current account's.
       const index = resolveModelGatewayIndex(
         account,
         local.ok ? local.projection : null,
-        await readModelGatewayDeviceOptOuts(),
+        await readModelGatewayDeviceOptOutsForRouting(account),
       );
       // Only the account applier advances the shared index: an admission read
       // must not consume the diff before session invalidation processes it.

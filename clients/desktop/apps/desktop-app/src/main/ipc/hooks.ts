@@ -30,8 +30,6 @@ import { inspectHookChatPluginDependencies } from '../lib/hook-chat-plugin-depen
 import {
   cancelHook,
   changeListedHookPause,
-  loadWorktreeHookRuns,
-  runHookCommand,
   saveProjectHooksFromService,
   setWorktreePausedHookKeys,
   saveWorkspaceHooksFromService,
@@ -166,11 +164,6 @@ export function registerHookHandlers(
             });
           },
         },
-        () =>
-          runHookCommand(request, {
-            getWindow,
-            ...callbacks,
-          }),
       );
     },
   );
@@ -200,7 +193,6 @@ export function registerHookHandlers(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         request,
-        () => loadWorktreeHookRuns(request),
       ),
   );
 

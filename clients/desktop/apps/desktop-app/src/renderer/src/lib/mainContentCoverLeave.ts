@@ -1,11 +1,12 @@
 /**
  * Any navigation leaves the page covering this window's content area, the
- * docked Orchestrator page or an open live share (CAN-10474): every page
+ * docked Orchestrator page, an open live share (CAN-10474) or the New Bot
+ * setup (CAN-10611): every page
  * request (`pageRequestSeq`, bumped on each request, even for the page
  * already open), and every change of the selected worktree or Cowork chat. A
  * request for the destination that was open before the page covered it
  * counts too: the page covers it. Opening the Orchestrator page leaves a
- * live share.
+ * live share and the New Bot setup.
  *
  * An explicit navigation that changes none of these (a sidebar row for the
  * chat already open under the page, a notification for it) leaves it
@@ -16,6 +17,7 @@
  */
 import { closeLiveShare } from '@/live-share/live-share-viewer-store';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { leaveNewBotSetup } from '@/stores/newBotSetupStore';
 import { setMainContentCoverLeaveHandler } from '@/stores/mainContentCover';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -41,13 +43,17 @@ export function restoreUnderDockedPage(restore: () => void): void {
   }
 }
 
-/** Leaves the docked Orchestrator page and an open live share. */
+/**
+ * Leaves the docked Orchestrator page, an open live share and the New Bot
+ * setup (an uncreated draft is discarded).
+ */
 export function leaveCoveringPages(): void {
   const appAdvisor = useAppAdvisorStore.getState();
   if (!keepingDock && appAdvisor.open && appAdvisor.layout === 'docked') {
     appAdvisor.closeDialog();
   }
   closeLiveShare();
+  leaveNewBotSetup();
 }
 
 function selectionKey(selection: WorktreeSelection | null): string | null {
@@ -89,7 +95,10 @@ export function installMainContentCoverLeaveOnNavigation(): () => void {
     (state, previous): void => {
       const docked = state.open && state.layout === 'docked';
       const wasDocked = previous.open && previous.layout === 'docked';
-      if (docked && !wasDocked) closeLiveShare();
+      if (docked && !wasDocked) {
+        closeLiveShare();
+        leaveNewBotSetup();
+      }
     },
   );
   return (): void => {

@@ -110,9 +110,13 @@ export async function handleSkillHostContextRequest(
     }
     case 'prepareSkillUninstall': {
       live();
-      const { localId, context } = req.params;
+      const { localId, context, admission } = req.params;
       // Proven-peer daemon assigns parentId server-side for the serialized remove.
-      const snap = adm.bindSkillRemoveAdmissionParent(localId, parentId);
+      const snap = adm.bindSkillRemoveAdmissionParent(
+        localId,
+        parentId,
+        admission,
+      );
       const ctx = admitCtx(context, snap);
       const b = await ic.prepareSkillUninstall(localId, ctx);
       live();

@@ -89,10 +89,7 @@ import {
 } from '../plugins/workspace-template-authoring';
 import { prepareDesktopWorkspaceTemplateRefs } from '../plugins/workspace-template-import';
 import { matchSharedImportRefs } from '../plugins/shareable-plugin-resolution';
-import {
-  getMcpServerStatusByCatalogId,
-  getMcpServerStatusByName,
-} from '../mcp/connection-status';
+import { mcpServerStatusLookups } from '../mcp/connection-status';
 import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
@@ -457,9 +454,15 @@ export function sanitizeTabForExport(
   });
 }
 
+/**
+ * `mcp` is resolved by the pre-write inspection: an MCP read the background
+ * service refuses must refuse before the import writes anything, including
+ * the shared refs `select` and `install` record below.
+ */
 async function resolvePortableSessionSelections(
   portable: PortablePluginSelections,
   purpose: 'preview' | 'select' | 'install',
+  mcp: PortableSessionMcpServers,
 ): Promise<{
   selections: NonNullable<PersistedChatTab['pluginSelections']>;
   readiness: ChatSessionImportCapabilityReadiness[];
@@ -509,17 +512,39 @@ async function resolvePortableSessionSelections(
       });
     }
   }
-  for (const server of portable.mcpServers) {
+  selections.mcpServerRefs?.push(...mcp.refs);
+  readiness.push(...mcp.readiness);
+  for (const unresolved of portable.unresolved) {
+    readiness.push({
+      kind: 'plugin',
+      name: unresolved,
+      status: 'missing',
+      installable: false,
+    });
+  }
+  return { selections, readiness };
+}
+
+interface PortableSessionMcpServers {
+  refs: Array<{ serverId: string; configId: string }>;
+  readiness: ChatSessionImportCapabilityReadiness[];
+}
+
+/** Each portable MCP server against this device's, over one index read. */
+async function resolvePortableSessionMcpServers(
+  servers: PortablePluginSelections['mcpServers'],
+): Promise<PortableSessionMcpServers> {
+  const refs: Array<{ serverId: string; configId: string }> = [];
+  const readiness: ChatSessionImportCapabilityReadiness[] = [];
+  if (servers.length === 0) return { refs, readiness };
+  const lookups = mcpServerStatusLookups();
+  for (const server of servers) {
     const status =
-      (server.catalogId
-        ? await getMcpServerStatusByCatalogId(server.catalogId)
-        : null) ?? (await getMcpServerStatusByName(server.name));
+      (server.catalogId ? await lookups.byCatalogId(server.catalogId) : null) ??
+      (await lookups.byName(server.name));
     const config = status?.configs[0];
     if (status && config) {
-      selections.mcpServerRefs?.push({
-        serverId: status.serverId,
-        configId: config.configId,
-      });
+      refs.push({ serverId: status.serverId, configId: config.configId });
     }
     const setupRequired =
       !status ||
@@ -537,19 +562,19 @@ async function resolvePortableSessionSelections(
         : {}),
     });
   }
-  for (const unresolved of portable.unresolved) {
-    readiness.push({
-      kind: 'plugin',
-      name: unresolved,
-      status: 'missing',
-      installable: false,
-    });
-  }
-  return { selections, readiness };
+  return { refs, readiness };
 }
 
-export const resolvePortableSessionSelectionsForTesting =
-  resolvePortableSessionSelections;
+export async function resolvePortableSessionSelectionsForTesting(
+  portable: PortablePluginSelections,
+  purpose: 'preview' | 'select' | 'install',
+): ReturnType<typeof resolvePortableSessionSelections> {
+  return resolvePortableSessionSelections(
+    portable,
+    purpose,
+    await resolvePortableSessionMcpServers(portable.mcpServers),
+  );
+}
 
 interface WorkspaceRepoDescriptor {
   repoId: string;
@@ -575,6 +600,11 @@ interface InspectedBundle extends ParsedBundle {
   workspace: SidebarItem;
   destinationRepos: WorkspaceRepoDescriptor[];
   response: InspectedBundleResponse;
+  /** The manifest's portable selections with their MCP servers resolved. */
+  portableSelections?: {
+    portable: PortablePluginSelections;
+    mcp: PortableSessionMcpServers;
+  };
 }
 
 function optionalProperty<T>(
@@ -1005,6 +1035,10 @@ export async function exportChatSession(
   ) {
     throw new Error('Active chat sessions cannot be exported');
   }
+  // Before the flush below, so a refused MCP read leaves nothing written.
+  const portablePluginSelections = sourceTab.pluginSelections
+    ? await mapPluginSelectionsToPortable(sourceTab.pluginSelections)
+    : undefined;
   // Resolve canonical state only at this flush boundary to avoid the
   // transfer/chat-adapter initialization cycle.
   const { getChatStateService } =
@@ -1086,9 +1120,6 @@ export async function exportChatSession(
       });
     }
 
-    const portablePluginSelections = sourceTab.pluginSelections
-      ? await mapPluginSelectionsToPortable(sourceTab.pluginSelections)
-      : undefined;
     const tab = sanitizeTabForExport(sourceTab, portablePluginSelections);
     const inputAttachments: NonNullable<
       SessionExportManifest['inputAttachments']
@@ -1839,11 +1870,21 @@ async function inspectBundleForWorkspace(
       'Codex provider resume data is not included; import will start a fresh provider session.',
     );
   }
-  const capabilityReadiness = bundle.manifest.tab.portablePluginSelections
+  const portable = bundle.manifest.tab.portablePluginSelections;
+  // The import's only MCP read: finalizing reuses it, so an outage after this
+  // can't fail an import that already created its destination.
+  const portableSelections = portable
+    ? {
+        portable,
+        mcp: await resolvePortableSessionMcpServers(portable.mcpServers),
+      }
+    : undefined;
+  const capabilityReadiness = portableSelections
     ? (
         await resolvePortableSessionSelections(
-          bundle.manifest.tab.portablePluginSelections,
+          portableSelections.portable,
           'preview',
+          portableSelections.mcp,
         )
       ).readiness
     : undefined;
@@ -1851,6 +1892,7 @@ async function inspectBundleForWorkspace(
     ...bundle,
     workspace,
     destinationRepos,
+    ...(portableSelections ? { portableSelections } : {}),
     response: {
       manifestSummary: buildManifestSummary(bundle.manifest),
       workspaceSummary: buildWorkspaceSummary(workspace, destinationRepos),
@@ -2455,10 +2497,11 @@ async function finalizeImportedSession(args: {
   delete baseTab.pendingSystemInstructions;
   delete baseTab.readOnly;
   delete baseTab.importedFrom;
-  if (baseTab.portablePluginSelections) {
+  if (inspected.portableSelections) {
     const resolved = await resolvePortableSessionSelections(
-      baseTab.portablePluginSelections,
+      inspected.portableSelections.portable,
       installMissing ? 'install' : 'select',
+      inspected.portableSelections.mcp,
     );
     baseTab.pluginSelections = resolved.selections;
     const missing = resolved.readiness.filter(

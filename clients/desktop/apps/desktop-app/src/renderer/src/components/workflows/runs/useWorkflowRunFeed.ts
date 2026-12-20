@@ -70,6 +70,11 @@ export interface WorkflowRunFeed {
   /** The last Load more could not read some automation's older runs. */
   readonly loadMoreFailed: boolean;
   readonly loadMore: () => void;
+  /**
+   * Every scheduled run loaded: the recent ones and the older pages Load
+   * more read, newest first. The Schedule tab draws its marks from them.
+   */
+  readonly automationRuns: readonly ScheduledActivityRun[];
 }
 
 interface RunFeedSources {
@@ -83,6 +88,11 @@ interface RunFeedSources {
    * to it. Every automation's otherwise.
    */
   readonly historyActivityId?: string;
+  /**
+   * Workflow names by ID, so a scheduled run whose schedule stored only the
+   * workflow's ID still names it. Without one, such a run says "a workflow".
+   */
+  readonly workflowNames?: ReadonlyMap<string, string>;
   /**
    * Scope rules that replace the context's, for a feed narrowed to one
    * workspace (the workspace Workflows panel). The context still scopes
@@ -158,6 +168,7 @@ export function useWorkflowRunFeed({
   scope,
   automationsLoading,
   historyActivityId,
+  workflowNames,
   predicates,
 }: RunFeedSources): WorkflowRunFeed {
   useEffect(() => retainExecutionFeed(), []);
@@ -291,6 +302,7 @@ export function useWorkflowRunFeed({
         },
         chat: chatTitle,
         bot: (botId) => botDirectory?.get(botId)?.name,
+        pipeline: (pipelineId) => workflowNames?.get(pipelineId),
         watcherDestination: (watcher) =>
           watcherDestinationDisplay(
             watcher.destination,
@@ -316,6 +328,7 @@ export function useWorkflowRunFeed({
     runs,
     scope,
     watchers,
+    workflowNames,
   ]);
 
   /** The automations Load more reads older runs from. */
@@ -427,6 +440,7 @@ export function useWorkflowRunFeed({
       loadingMore: loadingMore || cloud.state.loadingMore,
       loadMoreFailed,
       loadMore,
+      automationRuns: runs,
     }),
     [
       automationsLoading,

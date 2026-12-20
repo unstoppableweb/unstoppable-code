@@ -11,7 +11,7 @@ import { CATALOG_GRANTS } from './operations';
 
 const McpProxyStatusSchema = z.enum(['stopped', 'running', 'error']);
 
-const McpProxyStateSchema = z.object({
+export const McpProxyStateSchema = z.object({
   port: z.number().int().min(1).max(65535),
   status: McpProxyStatusSchema,
   portLocked: z.boolean().optional(),

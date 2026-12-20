@@ -833,7 +833,7 @@ test('the worktree top bar takes clicks through its drag strip, Share included',
     userDataDir,
     env: {
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-        'canopy-live-share': 'on',
+        'canopy-live-share': true,
       }),
     },
   });

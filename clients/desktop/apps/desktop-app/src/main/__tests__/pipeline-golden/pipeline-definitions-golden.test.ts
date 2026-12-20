@@ -373,6 +373,10 @@ async function pollUntil(done: () => Promise<boolean>): Promise<boolean> {
 jest.mock('../../lib/daemon-automation-store-route', () =>
   jest.requireActual<typeof AutomationDaemon>('../helpers/automation-daemon'),
 );
+// CAN-9910 (W611): the Automations page's core-daemon route, in process.
+jest.mock('../../automations/daemon-automation-manage-route', () =>
+  jest.requireActual<typeof AutomationDaemon>('../helpers/automation-daemon'),
+);
 jest.mock('../../lib/daemon-automation-run-route', () =>
   jest.requireActual<typeof AutomationDaemon>('../helpers/automation-daemon'),
 );
@@ -6168,6 +6172,7 @@ describe('workflow schedules (CAN-5782)', () => {
       });
       const chatId = 'always-allow-bot-chat';
       let trusted: boolean;
+      let routineUndoSpies: jest.SpyInstance[] = [];
 
       const handlers = async (): Promise<
         ReturnType<typeof BotProposalsIpc.createBotProposalHandlers>
@@ -6221,8 +6226,81 @@ describe('workflow schedules (CAN-5782)', () => {
         error,
       });
 
-      beforeEach(() => {
+      beforeEach(async () => {
         trusted = true;
+        const [
+          daemonBotsRoute,
+          { createCoreBotsMonitorsProposalsModule },
+          { canResumeRoutineForDaemon, restoreRoutineForDaemon },
+          { getDataDir },
+          { BotProposalAnswerResultSchema, BotProposalGetResultSchema },
+        ] = await Promise.all([
+          import('../../lib/daemon-bots-route'),
+          import('@canopy/core-runtime/node/bots/monitors-proposals-module'),
+          import('../../automations/routine-change-undo'),
+          import('../../lib/paths'),
+          import('@canopy/protocol/canopy-core'),
+        ]);
+        const composed = createCoreBotsMonitorsProposalsModule({
+          dataRoot: getDataDir(),
+          isEnabled: () => mockBotsExperiment === true,
+          botsCore: {
+            store: getBotRegistryStore(),
+            visibility: {
+              readVisibleBots: () => Promise.resolve([]),
+              readVisibleBot: () => Promise.reject(new Error('unused')),
+              projectVisible: () => Promise.reject(new Error('unused')),
+            } as never,
+            home: {} as never,
+            emitEvent: () => undefined,
+          },
+          brand: { displayName: 'Canopy', toolNamespace: 'canopy' },
+          readPrimary: () => Promise.resolve(null),
+          deliverWatcherMessage: () => Promise.resolve('parent_gone'),
+          proposerProjects: () => Promise.resolve([]),
+          readChatArchived: () => Promise.resolve(false),
+          routineUndo: {
+            canResume: canResumeRoutineForDaemon,
+            restore: restoreRoutineForDaemon,
+          },
+        });
+        const getHandler =
+          composed.module.handlers.queries['core.bots.proposals.get'];
+        const answerHandler =
+          composed.module.handlers.instructions['core.bots.proposals.answer'];
+        if (!getHandler || !answerHandler) {
+          throw new Error('Expected routine undo handlers.');
+        }
+        routineUndoSpies = [
+          jest
+            .spyOn(daemonBotsRoute, 'getBotRoutineUndoInDaemon')
+            .mockImplementation(async (cId, uId) => {
+              const res = BotProposalGetResultSchema.parse(
+                await getHandler(
+                  { kind: 'routine_undo', chatId: cId, undoId: uId },
+                  {} as never,
+                ),
+              );
+              return res.kind === 'routine_undo'
+                ? res.view
+                : { state: null, error: null };
+            }),
+          jest
+            .spyOn(daemonBotsRoute, 'undoBotRoutineChangeInDaemon')
+            .mockImplementation(async (cId, uId) => {
+              const res = BotProposalAnswerResultSchema.parse(
+                await answerHandler(
+                  { answer: 'undo_routine', chatId: cId, undoId: uId },
+                  {} as never,
+                ),
+              );
+              return res.routineUndo ?? { state: null, error: 'try_again' };
+            }),
+        ];
+      });
+
+      afterEach(() => {
+        for (const spy of routineUndoSpies.splice(0)) spy.mockRestore();
       });
 
       it('takes back a create, edits and a pause, and gives the routine nothing new', async () => {

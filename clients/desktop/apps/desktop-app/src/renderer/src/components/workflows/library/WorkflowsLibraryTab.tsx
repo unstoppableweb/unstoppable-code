@@ -23,13 +23,10 @@ import {
   availableWorkflowTriggerKinds,
   countLibraryFacets,
   filterLibraryRows,
-  pageLibraryRows,
   sortLibraryRows,
   useShownLibraryFilters,
-  WORKFLOW_LIBRARY_PAGE_SIZE,
   WorkflowsLibraryEmptyState,
   WorkflowsLibraryOtherWorktreesHint,
-  WorkflowsLibraryPagination,
   WorkflowsLibraryProjectScopeLine,
   WorkflowsLibraryTable,
   WorkflowsLibraryTableSkeleton,
@@ -78,26 +75,8 @@ import { useOtherWorktreeProjectPipelineCount } from './useOtherWorktreeProjectP
 /** Below this Library container width Next run folds under the trigger. */
 const COMPACT_WIDTH_PX = 880;
 
-/**
- * From this Library container width the Runs in column shows (CAN-8107): the
- * 880px fold plus the column's 11rem (176px), so the Workflow column keeps
- * the width it had at the fold. The fold itself stays at 880px.
- */
-const RUNS_IN_WIDTH_PX = 1056;
-
-/**
- * The table layout for one Library container width. The fold and the Runs in
- * column read the same measurement, so they never disagree.
- */
-export function libraryLayoutForWidth(width: number): {
-  readonly compact: boolean;
-  readonly runsIn: boolean;
-} {
-  return {
-    compact: width < COMPACT_WIDTH_PX,
-    runsIn: width >= RUNS_IN_WIDTH_PX,
-  };
-}
+/** Animation frames a reveal waits for its row to be drawn. */
+const REVEAL_FRAME_ATTEMPTS = 10;
 
 export interface WorkflowsLibraryTabProps {
   readonly data: WorkflowLibraryData;
@@ -217,10 +196,14 @@ export function WorkflowsLibraryTab({
     useWorkflowsViewStore((state) => state.libraryFilters),
   );
   const sort = useWorkflowsViewStore((state) => state.librarySort);
-  const pageNumber = useWorkflowsViewStore((state) => state.libraryPage);
+  const collapsedGroups = useWorkflowsViewStore(
+    (state) => state.libraryCollapsedGroups,
+  );
+  const setCollapsedGroups = useWorkflowsViewStore(
+    (state) => state.setLibraryCollapsedGroups,
+  );
   const setFilters = useWorkflowsViewStore((state) => state.setLibraryFilters);
   const setSort = useWorkflowsViewStore((state) => state.setLibrarySort);
-  const setPage = useWorkflowsViewStore((state) => state.setLibraryPage);
   const clearFilters = useWorkflowsViewStore(
     (state) => state.clearLibraryFilters,
   );
@@ -242,20 +225,14 @@ export function WorkflowsLibraryTab({
   }, []);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [layout, setLayout] = useState({ compact: false, runsIn: false });
-  const { compact, runsIn } = layout;
+  const [compact, setCompact] = useState(false);
   useEffect(() => {
     const element = containerRef.current;
     if (!element || typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width;
       if (width === undefined) return;
-      const next = libraryLayoutForWidth(width);
-      setLayout((current) =>
-        current.compact === next.compact && current.runsIn === next.runsIn
-          ? current
-          : next,
-      );
+      setCompact(width < COMPACT_WIDTH_PX);
     });
     observer.observe(element);
     return (): void => observer.disconnect();
@@ -294,10 +271,9 @@ export function WorkflowsLibraryTab({
     useState<LibraryLoadFailure | null>(null);
   const shownFailure =
     loadFailure ?? (loadRetry.retrying ? retriedFailure : null);
-  // Before the first rows arrive the list is a skeleton, and nothing that
-  // counts rows (the pagination's "0 of 0") shows under it.
-  const firstLoad =
-    shownFailure?.scope !== 'place' && data.loading && rows.length === 0;
+  // Until the rows and where they run have loaded the list is a skeleton,
+  // so no row starts in one group and then moves to another.
+  const firstLoad = shownFailure?.scope !== 'place' && data.loading;
   const retryLoad = (): void => {
     setRetriedFailure(shownFailure);
     loadRetry.retry();
@@ -307,14 +283,10 @@ export function WorkflowsLibraryTab({
     () => sortLibraryRows(filterLibraryRows(rows, filters), sort),
     [filters, rows, sort],
   );
-  const page = useMemo(
-    () => pageLibraryRows(sorted, pageNumber),
-    [pageNumber, sorted],
-  );
   const cloudOrigin = useCloudOrigin();
   const visibleRows = useMemo(
     () =>
-      page.rows.map((row) => {
+      sorted.map((row) => {
         if (!row.actions.includes('copy-link')) return row;
         const target = targets.get(row.key);
         const itemId =
@@ -328,7 +300,7 @@ export function WorkflowsLibraryTab({
               actions: row.actions.filter((action) => action !== 'copy-link'),
             };
       }),
-    [cloudOrigin, page.rows, targets],
+    [cloudOrigin, sorted, targets],
   );
   const projectOptions = useMemo(
     () =>
@@ -372,7 +344,7 @@ export function WorkflowsLibraryTab({
   );
 
   // A finished install points at its row: filters that would hide it are
-  // cleared, and the page that lists it is shown.
+  // cleared, and the table opens its group far enough to list it.
   const revealedKey =
     automations.revealedActivityId !== null
       ? automationLibraryKey(automations.revealedActivityId)
@@ -387,36 +359,41 @@ export function WorkflowsLibraryTab({
     if (!rows.some((row) => row.key === revealedKey)) return;
     revealAppliedRef.current = revealedKey;
     clearFilters();
-    const index = sortLibraryRows(rows, sort).findIndex(
-      (row) => row.key === revealedKey,
-    );
-    if (index >= 0) setPage(Math.floor(index / WORKFLOW_LIBRARY_PAGE_SIZE) + 1);
-  }, [clearFilters, revealedKey, rows, setPage, sort]);
+  }, [clearFilters, revealedKey, rows]);
 
-  // Once its page is listed, the revealed row is scrolled to and focused, as
-  // the Automations list did.
+  // Once it is listed, the revealed row is scrolled to and focused, as the
+  // Automations list did. Its group may open a frame later, so the row is
+  // looked for over a few frames.
   const focusedRevealRef = useRef<string | null>(null);
-  const revealedOnPage =
-    revealedKey !== null && page.rows.some((row) => row.key === revealedKey);
+  const revealedListed =
+    revealedKey !== null && sorted.some((row) => row.key === revealedKey);
   useEffect(() => {
     if (revealedKey === null) {
       focusedRevealRef.current = null;
       return undefined;
     }
-    if (!revealedOnPage || focusedRevealRef.current === revealedKey) {
+    if (!revealedListed || focusedRevealRef.current === revealedKey) {
       return undefined;
     }
-    const frame = window.requestAnimationFrame(() => {
+    let frame = 0;
+    let attempts = 0;
+    const look = (): void => {
       const row = containerRef.current?.querySelector<HTMLElement>(
         '[data-highlighted="true"]',
       );
-      if (!row) return;
+      if (!row) {
+        attempts += 1;
+        if (attempts < REVEAL_FRAME_ATTEMPTS)
+          frame = window.requestAnimationFrame(look);
+        return;
+      }
       focusedRevealRef.current = revealedKey;
       row.scrollIntoView?.({ block: 'center' });
       row.focus({ preventScroll: true });
-    });
+    };
+    frame = window.requestAnimationFrame(look);
     return (): void => window.cancelAnimationFrame(frame);
-  }, [revealedKey, revealedOnPage]);
+  }, [revealedKey, revealedListed]);
 
   const withBusy = useCallback(
     (
@@ -774,9 +751,9 @@ export function WorkflowsLibraryTab({
         />
       ) : firstLoad ? (
         <DelayedLoadingPlaceholder slowNote="Still loading workflows…">
-          <WorkflowsLibraryTableSkeleton compact={compact} runsIn={runsIn} />
+          <WorkflowsLibraryTableSkeleton compact={compact} />
         </DelayedLoadingPlaceholder>
-      ) : page.rows.length === 0 ? (
+      ) : sorted.length === 0 ? (
         <WorkflowsLibraryEmptyState
           filters={filters}
           onClearFilters={clearFilters}
@@ -791,21 +768,18 @@ export function WorkflowsLibraryTab({
           busyKeys={rowBusyKeys}
           highlightKey={revealedKey}
           compact={compact}
-          runsIn={runsIn}
+          collapsedGroups={collapsedGroups}
+          onCollapsedGroupsChange={setCollapsedGroups}
+          showAll={filters.query.trim() !== ''}
         />
       )}
-      {firstLoad ? null : (
-        <div className="flex flex-col gap-2">
-          <WorkflowsLibraryPagination page={page} onPageChange={setPage} />
-          {projectPlace.kind === 'worktree' ? (
-            <WorkflowsLibraryOtherWorktreesHint
-              count={otherWorktreePipelines.count}
-              complete={otherWorktreePipelines.complete}
-              projectName={projectPlace.projectName}
-            />
-          ) : null}
-        </div>
-      )}
+      {!firstLoad && projectPlace.kind === 'worktree' ? (
+        <WorkflowsLibraryOtherWorktreesHint
+          count={otherWorktreePipelines.count}
+          complete={otherWorktreePipelines.complete}
+          projectName={projectPlace.projectName}
+        />
+      ) : null}
       {pendingDelete && (
         <ConfirmDialog
           title={`Delete "${pendingDelete.row.name}"?`}

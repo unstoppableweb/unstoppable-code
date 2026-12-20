@@ -120,7 +120,7 @@ export function useGatewayKeyReady(
         setKeyReady(
           state.storageAvailable &&
             !state.secureStorageFailure &&
-            state.apiKey.length > 0 &&
+            state.hasKey &&
             !state.lastError &&
             normalizeModelGatewayBaseUrl(state.baseUrlAtSave) ===
               normalizeModelGatewayBaseUrl(baseUrl),

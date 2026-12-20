@@ -911,9 +911,6 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
           'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
         ),
       );
-      this.addWatchFile(
-        resolve(repoRoot, 'apps/desktop-app/src/main/ipc/bot-share.ts'),
-      );
       // The Bot run restart resume leaf left main's graph (CAN-10055).
       this.addWatchFile(
         resolve(
@@ -1051,15 +1048,6 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
               'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
             ),
             outfile: 'pr-split-planner-prompt.js',
-          },
-          {
-            // Bot share handlers, loaded on first use by ipc/bot-share-lazy.ts
-            // (CAN-10047). Main's error classes come in through dependencies.
-            entry: resolve(
-              repoRoot,
-              'apps/desktop-app/src/main/ipc/bot-share.ts',
-            ),
-            outfile: 'bot-share-handlers.js',
           },
           {
             // Bot run restart resume, loaded on first use by

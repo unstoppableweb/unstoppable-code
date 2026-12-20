@@ -116,12 +116,7 @@ import {
 import { readPluginManifest } from './plugin-manifest';
 import { safeReadJson, safeReadJsonAsync, safeReadText } from '../lib/fs-utils';
 import { readPreferencesFile } from '../lib/preferences-store';
-import {
-  getChatPluginsRootDir,
-  getChatSkillPluginDir,
-  getDataDir,
-  getMcpServerFilePath,
-} from '../lib/paths';
+import { getDataDir, getMcpServerFilePath } from '../lib/paths';
 import { isPathInside } from '../lib/path-safety';
 import {
   assignCursorInvocationIds,
@@ -204,9 +199,10 @@ import {
   type PluginMcpAuthIdentity,
 } from './plugin-mcp-auth';
 import {
-  projectClaudePluginForLaunch,
-  projectClaudePluginWithoutMcpServers,
-} from './claude-plugin-projection';
+  materializeChatSkillPluginDir,
+  projectChatPlugin,
+  type ChatPluginProjection,
+} from '../lib/daemon-chat-plugin-route';
 import { reportPluginLaunchFailure } from '../lib/plugin-launch-failure-reporting';
 import {
   isPluginInstallRoot,
@@ -390,10 +386,6 @@ export interface ResolvePluginsOptions {
    */
   claudeModAdmissionContext?: ClaudeModAdmissionContext;
   proxyOperationTimeoutMs?: number;
-  runtimeDirs?: {
-    rootDir: string;
-    claudePluginDir: string;
-  };
   /** Reuses the preference snapshot read by the global-overlay preflight. */
   preferences?: PreferencesData;
   packageOverlay?: PipelinePackageCapabilityOverlay;
@@ -1649,13 +1641,10 @@ export async function resolvePlugins(
     (purpose === 'claude-session' || purpose === 'discovery') &&
     explicitSkills.length > 0
   ) {
-    const pluginDir = buildClaudeSkillPluginDir(
-      projectId,
-      worktreeId,
-      chatId,
+    const pluginDir = await buildClaudeSkillPluginDir(
+      { projectId, worktreeId, chatId },
       explicitSkills,
       warnings,
-      options?.runtimeDirs,
     );
     if (pluginDir) {
       skillPluginDir = pluginDir;
@@ -1830,11 +1819,7 @@ export async function resolvePlugins(
         path.resolve(pluginPath),
       ),
     );
-    const projectionRootDir = path.join(
-      options?.runtimeDirs?.claudePluginDir ??
-        getChatSkillPluginDir(projectId, worktreeId, chatId),
-      'projected-plugins',
-    );
+    const chatScope = { projectId, worktreeId, chatId };
     const failedPaths = new Set<string>();
     for (const sdkPlugin of sdkPlugins) {
       const sourcePath = path.resolve(sdkPlugin.path);
@@ -1853,20 +1838,22 @@ export async function resolvePlugins(
       const projection = mcpOnlySource
         ? {
             ok: true as const,
-            path: await projectClaudePluginWithoutMcpServers({
-              sourcePluginPath: mcpOnlySource.pluginPath,
-              marketplaceId: mcpOnlySource.marketplaceId,
-              pluginName: mcpOnlySource.pluginName,
-              projectionRootDir,
+            path: await projectChatPluginWithoutMcpServers(
+              chatScope,
+              mcpOnlySource,
               warnings,
-            }),
+            ),
           }
-        : projectClaudePluginForLaunch({
-            sourcePluginPath: sourcePath,
-            projectionRootDir,
-            removeModules,
-            removeMcpServers,
-          });
+        : await projectChatPluginForLaunch(
+            chatScope,
+            {
+              kind: 'launch',
+              sourcePluginPath: sourcePath,
+              removeModules,
+              removeMcpServers,
+            },
+            warnings,
+          );
       if (projection.ok) {
         projectionSources.set(projection.path, sourcePath);
         sdkPlugin.path = projection.path;
@@ -1908,22 +1895,16 @@ export async function resolvePlugins(
       }
     }
   } else if (purpose === 'claude-session' && pluginsWithMcpServers.size > 0) {
-    const projectionRootDir = path.join(
-      options?.runtimeDirs?.claudePluginDir ??
-        getChatSkillPluginDir(projectId, worktreeId, chatId),
-      'projected-plugins',
-    );
+    const chatScope = { projectId, worktreeId, chatId };
     for (const plugin of resolvedPlugins) {
       if (!pluginsWithMcpServers.has(plugin.pluginPath)) {
         continue;
       }
-      const projectedPath = await projectClaudePluginWithoutMcpServers({
-        sourcePluginPath: plugin.pluginPath,
-        marketplaceId: plugin.marketplaceId,
-        pluginName: plugin.pluginName,
-        projectionRootDir,
+      const projectedPath = await projectChatPluginWithoutMcpServers(
+        chatScope,
+        plugin,
         warnings,
-      });
+      );
       for (const sdkPlugin of sdkPlugins) {
         if (sdkPlugin.path === plugin.pluginPath) {
           projectionSources.set(projectedPath, plugin.pluginPath);
@@ -2110,64 +2091,78 @@ async function convertedCodexPluginSkillsForClaude(
   });
 }
 
-function buildClaudeSkillPluginDir(
-  projectId: string,
-  worktreeId: string,
-  chatId: string,
+const CHAT_PLUGIN_SERVICE_UNAVAILABLE =
+  "The app's background service couldn't prepare this chat's plugin folder";
+
+/**
+ * Builds the chat's generated skill plugin in core-daemon, the sole writer of
+ * `<data>/chat-plugins` (CAN-9911). When the daemon can't, the launch goes on
+ * without the generated plugin and says so; main never writes it instead.
+ */
+async function buildClaudeSkillPluginDir(
+  scope: { projectId: string; worktreeId: string; chatId: string },
   skills: readonly PluginResolvedSkill[],
   warnings: string[],
-  runtimeDirs?: ResolvePluginsOptions['runtimeDirs'],
-): string | null {
-  const chatPluginsRootDir = path.resolve(
-    runtimeDirs?.rootDir ?? getChatPluginsRootDir(),
-  );
-  const pluginDir = path.resolve(
-    runtimeDirs?.claudePluginDir ??
-      getChatSkillPluginDir(projectId, worktreeId, chatId),
-  );
-
-  if (!isPathInside(chatPluginsRootDir, pluginDir)) {
+): Promise<string | null> {
+  try {
+    const result = await materializeChatSkillPluginDir(
+      scope,
+      skills.map((skill) => ({ name: skill.name, sourceDir: skill.sourceDir })),
+    );
+    warnings.push(...result.warnings);
+    return result.pluginDir;
+  } catch {
     warnings.push(
-      'Computed chat skill plugin directory is outside the chat plugins root, skipping skill plugin resolution.',
+      `${CHAT_PLUGIN_SERVICE_UNAVAILABLE}; selected skills were left out of this launch.`,
     );
     return null;
   }
+}
 
-  if (fs.existsSync(pluginDir)) {
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- removes the chat skill plugin directory checked inside <data>/chat-plugins, never mcp-servers/server-*.json; remove when MCP server files are read through an admitted MCP module.
-    fs.rmSync(pluginDir, { recursive: true, force: true });
+/** The installed path when the copy can't be made, as before (CAN-9911). */
+async function projectChatPluginWithoutMcpServers(
+  scope: { projectId: string; worktreeId: string; chatId: string },
+  plugin: { pluginPath: string; marketplaceId: string; pluginName: string },
+  warnings: string[],
+): Promise<string> {
+  try {
+    const result = await projectChatPlugin(scope, {
+      kind: 'withoutMcpServers',
+      sourcePluginPath: plugin.pluginPath,
+      marketplaceId: plugin.marketplaceId,
+      pluginName: plugin.pluginName,
+    });
+    warnings.push(...result.warnings);
+    return result.ok ? result.path : plugin.pluginPath;
+  } catch {
+    warnings.push(
+      `${CHAT_PLUGIN_SERVICE_UNAVAILABLE}; using original plugin path for "${plugin.marketplaceId}/${plugin.pluginName}".`,
+    );
+    return plugin.pluginPath;
   }
+}
 
-  let linkedCount = 0;
-  for (const skill of skills) {
-    const targetDir = path.join(pluginDir, 'skills', skill.name);
-    if (!isPathInside(pluginDir, targetDir)) {
-      warnings.push(
-        `Skill name "${skill.name}" produces unsafe path, skipping.`,
-      );
-      continue;
-    }
-
-    fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- links a skill inside the chat skill plugin directory, never mcp-servers/server-*.json; remove when MCP server files are read through an admitted MCP module.
-    fs.symlinkSync(skill.sourceDir, targetDir, getDirectorySymlinkType());
-    linkedCount += 1;
+/** A failed Mod projection omits the plugin from the launch, as before. */
+async function projectChatPluginForLaunch(
+  scope: { projectId: string; worktreeId: string; chatId: string },
+  projection: Extract<ChatPluginProjection, { kind: 'launch' }>,
+  warnings: string[],
+): Promise<{ ok: true; path: string } | { ok: false; error?: unknown }> {
+  try {
+    const result = await projectChatPlugin(scope, projection);
+    warnings.push(...result.warnings);
+    if (result.ok) return { ok: true, path: result.path };
+    return result.errorCode === null
+      ? { ok: false }
+      : {
+          ok: false,
+          error: Object.assign(new Error('Claude plugin projection failed'), {
+            code: result.errorCode,
+          }),
+        };
+  } catch (error) {
+    return { ok: false, error };
   }
-
-  if (linkedCount === 0) {
-    return null;
-  }
-
-  const manifestDir = path.join(pluginDir, '.claude-plugin');
-  fs.mkdirSync(manifestDir, { recursive: true });
-  // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the chat skill plugin's .claude-plugin/plugin.json, never mcp-servers/server-*.json; remove when MCP server files are read through an admitted MCP module.
-  fs.writeFileSync(
-    path.join(manifestDir, 'plugin.json'),
-    JSON.stringify({ name: 'canopy-chat-skills' }, null, 2),
-    'utf8',
-  );
-
-  return pluginDir;
 }
 
 function warnHttpProxyFallbackOnce(
@@ -4946,10 +4941,6 @@ function isStringRecord(value: unknown): value is Record<string, string> {
     return false;
   }
   return Object.values(value).every((entry) => typeof entry === 'string');
-}
-
-function getDirectorySymlinkType(): 'dir' | 'junction' {
-  return process.platform === 'win32' ? 'junction' : 'dir';
 }
 
 export {

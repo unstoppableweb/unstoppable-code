@@ -211,11 +211,24 @@ export function WorkflowsTabs({
   pipelines,
   automations,
 }: WorkflowsTabsProps): JSX.Element {
+  // A scheduled run names the workflow it ran even when its schedule
+  // stored only the workflow's ID.
+  const workflowNames = useMemo(
+    () =>
+      new Map(
+        // Local workflows last, so a local name wins over a shared one.
+        [...pipelines.shared.rows, ...pipelines.pipelines].map(
+          (pipeline) => [pipeline.id, pipeline.name] as const,
+        ),
+      ),
+    [pipelines.pipelines, pipelines.shared.rows],
+  );
   const feed = useWorkflowRunFeed({
     activities: automations.activities,
     recentRuns: automations.recentRuns,
     scope: automations.scope,
     automationsLoading: automations.loading,
+    workflowNames,
   });
   const executions = useExecutionFeedStore((state) => state.executions);
   // One clock for the tab shown, advancing each minute.
@@ -228,7 +241,9 @@ export function WorkflowsTabs({
   );
 
   // The calendar keeps runs of a deleted automation, but not those of an
-  // automation the selected context hides.
+  // automation the selected context hides. It reads every scheduled run the
+  // feed has loaded, older pages included, so Load earlier results recolors
+  // past fires.
   const scheduleRuns = useMemo(() => {
     const shown = new Set(
       automations.scopedActivities.map((activity) => activity.id),
@@ -236,13 +251,13 @@ export function WorkflowsTabs({
     const known = new Set(
       automations.activities.map((activity) => activity.id),
     );
-    return automations.recentRuns.filter(
+    return feed.automationRuns.filter(
       (run) => shown.has(run.activityId) || !known.has(run.activityId),
     );
   }, [
     automations.activities,
-    automations.recentRuns,
     automations.scopedActivities,
+    feed.automationRuns,
   ]);
 
   // A calendar run with nothing to open shows its automation's run history,
@@ -281,8 +296,9 @@ export function WorkflowsTabs({
     [openWorkflowsRunModal, selectedWorktree],
   );
 
-  // The Personal/organization context changed: page 1, and no Project filter
-  // that names a project the new context does not list.
+  // The Personal/organization context changed: every Library group opens
+  // again, and no Project filter names a project the new context does not
+  // list.
   const { scope } = automations;
   const contextKey =
     scope.context === undefined
@@ -323,6 +339,31 @@ export function WorkflowsTabs({
       .getState()
       .setRunsScrollTop(scrollRef.current.scrollTop);
   }, [tab]);
+
+  // A tab count shows only once its lists have settled. While a refresh
+  // runs, the context's last settled number stays; with none, the tab keeps
+  // the count's space so nothing moves when it lands.
+  const libraryCount = library.rows.length;
+  const libraryReady = library.countReady;
+  const runsCount = feed.activeCount;
+  const runsReady = !feed.loading;
+  const settled = useWorkflowsViewStore(
+    (state) => state.settledCounts[contextKey],
+  );
+  useEffect(() => {
+    const store = useWorkflowsViewStore.getState();
+    if (libraryReady)
+      store.setSettledCount(contextKey, 'library', libraryCount);
+    if (runsReady) store.setSettledCount(contextKey, 'runs', runsCount);
+  }, [contextKey, libraryCount, libraryReady, runsCount, runsReady]);
+  const tabCounts = {
+    workflows: runsReady ? runsCount : settled?.runs,
+    'workflows-library': libraryReady ? libraryCount : settled?.library,
+  };
+  const tabCountsLoading = {
+    workflows: !runsReady && settled?.runs === undefined,
+    'workflows-library': !libraryReady && settled?.library === undefined,
+  };
 
   const runsQuery = useWorkflowsViewStore((state) => state.runsQuery);
   const runsFilters = useWorkflowsViewStore((state) => state.runsFilters);
@@ -426,13 +467,11 @@ export function WorkflowsTabs({
       data-testid={`page-workflows-${TAB_NAMES[tab]}`}
     >
       <PageTitlebar />
-      <PageContent>
+      <PageContent width="xwide">
         <WorkflowsPageHeader
           actions={actions}
-          counts={{
-            workflows: feed.activeCount,
-            'workflows-library': library.rows.length,
-          }}
+          counts={tabCounts}
+          countsLoading={tabCountsLoading}
         />
         <WorkflowsTabPanel>
           <div className="has-[[data-testid=workflows-onboarding-tip]]:pt-4">
@@ -463,6 +502,15 @@ export function WorkflowsTabs({
               onOpenRun={(run): void =>
                 void openAutomationRun(run, showRunHistory)
               }
+              runsInByActivityId={library.runsInByActivityId}
+              {...(feed.hasMore
+                ? {
+                    loadEarlier: {
+                      onLoad: feed.loadMore,
+                      loading: feed.loadingMore,
+                    },
+                  }
+                : {})}
             />
           ) : (
             <WorkflowsLibraryTab

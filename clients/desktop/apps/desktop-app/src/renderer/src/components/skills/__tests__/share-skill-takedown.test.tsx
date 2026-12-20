@@ -69,6 +69,8 @@ import {
   useOpenSkillSuggestions,
   useSkillSuggestionStore,
 } from '@/stores/skillSuggestionStore';
+import { useSkillList } from '@/hooks/useSkillList';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -125,8 +127,10 @@ jest.mock('@/lib/sharedCollections', () => ({
   buildSharedCollectionPayload: (): Promise<unknown> =>
     Promise.resolve({ rawCollection: 'name: Ops kit\n', customSkills: [] }),
 }));
+let mockOrgProjectsEnabled = false;
 jest.mock('@/hooks/useCanopyOrgProjectsEnabled', () => ({
-  useCanopyOrgProjectsEnabled: (): boolean => false,
+  useCanopyOrgProjectsEnabled: (): boolean => mockOrgProjectsEnabled,
+  organizationProjectsAvailable: (): boolean => mockOrgProjectsEnabled,
 }));
 jest.mock('@/lib/pipelineDocument', () => ({
   serializePipelineDocument: (): string => 'name: Deploy\n',
@@ -1779,3 +1783,135 @@ it.each(['refused', 'rejected'])(
     }
   },
 );
+
+test('useSkillList settles refreshOrThrow on 3-load chain, workspace switch, and unmount (CAN-9911)', async () => {
+  type R = { success: boolean; data?: unknown[]; error?: string };
+  const q: Array<PromiseWithResolvers<R>> = [];
+  let onChanged: (() => void) | undefined;
+  let api!: ReturnType<typeof useSkillList>;
+  const Harness = (): null => ((api = useSkillList()), null);
+  const [pS, pI] = [window.skills, window.installedItems];
+  const ctx = useWorkspaceContextStore;
+  const pG = ctx.getState().appliedGeneration;
+  mockOrgProjectsEnabled = true;
+  const noop = (): void => undefined;
+  const skills = {
+    loadSkills: (): Promise<R> =>
+      q[q.push(Promise.withResolvers<R>()) - 1].promise,
+    onChanged: (cb: () => void): (() => void) => ((onChanged = cb), noop),
+  };
+  Object.assign(window, { skills, installedItems: undefined });
+  ctx.setState({ appliedGeneration: 0 });
+  root = createRoot((container = document.createElement('div')));
+  const ok: R = { success: true, data: [] };
+  const step = (fn: () => void): Promise<void> =>
+    act(async () => {
+      fn();
+      await new Promise<void>((r) => {
+        setTimeout(r, 0);
+      });
+    });
+  const watch = (): (() => string | null) => {
+    let s: string | null = null;
+    const onErr = (e: unknown): string =>
+      (s = e instanceof Error ? e.message : String(e));
+    act(() => void api.refreshOrThrow().then(() => (s = 'ok'), onErr));
+    return (): string | null => s;
+  };
+  try {
+    await step(() => root.render(<Harness />));
+    await step(() => q[0].resolve(ok));
+    const a = watch();
+    act(() => void api.refresh());
+    await step(() => q[1].resolve(ok));
+    expect(a()).toBeNull();
+    act(() => onChanged?.());
+    await step(() => q[3].resolve({ success: false, error: 'C failed' }));
+    expect(a()).toBe('C failed');
+    await step(() => q[2].resolve(ok));
+    expect(api.error).toBe('C failed');
+    const [stale, d] = [api.refresh, watch()];
+    await step(() => ctx.setState({ appliedGeneration: 1 }));
+    const n = q.length;
+    act(() => void stale());
+    expect([d(), q.length]).toEqual(['ok', n]);
+    await step(() => q[n - 1].resolve(ok));
+    const f = watch();
+    await step(() => root.unmount());
+    expect(f()).toBe('ok');
+  } finally {
+    mockOrgProjectsEnabled = false;
+    ctx.setState({ appliedGeneration: pG });
+    Object.assign(window, { skills: pS, installedItems: pI });
+  }
+});
+
+test('useSkillList settles waiters on onResult throw and sync loadSkills throw (CAN-9911)', async () => {
+  type R = { success: boolean; data?: unknown[]; error?: string };
+  const q: Array<PromiseWithResolvers<R>> = [];
+  let syncThrow: Error | null = null;
+  let api!: ReturnType<typeof useSkillList>;
+  const Harness = (): null => ((api = useSkillList()), null);
+  const [pS, pI] = [window.skills, window.installedItems];
+  const skills = {
+    loadSkills: (): Promise<R> => {
+      if (syncThrow) {
+        const err = syncThrow;
+        syncThrow = null;
+        throw err;
+      }
+      return q[q.push(Promise.withResolvers<R>()) - 1].promise;
+    },
+    onChanged: (): (() => void) => (): void => undefined,
+  };
+  Object.assign(window, { skills, installedItems: undefined });
+  root = createRoot((container = document.createElement('div')));
+  const step = (fn: () => void): Promise<void> =>
+    act(async () => {
+      fn();
+      await new Promise<void>((r) => {
+        setTimeout(r, 0);
+      });
+    });
+  const watch = (): (() => string | null) => {
+    let s: string | null = null;
+    const onErr = (e: unknown): string =>
+      (s = e instanceof Error ? e.message : String(e));
+    act(() => void api.refreshOrThrow().then(() => (s = 'ok'), onErr));
+    return (): string | null => s;
+  };
+  try {
+    await step(() => root.render(<Harness />));
+    await step(() => q[0].resolve({ success: true, data: [] }));
+    expect(api.loading).toBe(false);
+
+    // 1. Malformed inventory row makes observeArtifactSkills throw inside onResult.
+    const a = watch();
+    await step(() => q[1].resolve({ success: true, data: [null] }));
+    expect(api.loading).toBe(false);
+    expect(api.error).toBeTruthy();
+    expect(a()).toBe(api.error);
+
+    // 2. Synchronous throw from window.skills.loadSkills() settles superseded waiters too.
+    const b = watch();
+    syncThrow = new Error('sync bridge failure');
+    await step(() => void api.refresh());
+    expect(api.loading).toBe(false);
+    expect(api.error).toBe('sync bridge failure');
+    expect(b()).toBe('sync bridge failure');
+    await step(() => q[2].resolve({ success: true, data: [] }));
+    expect(api.error).toBe('sync bridge failure');
+
+    // 3. Direct refreshOrThrow() hitting a synchronous bridge throw settles cleanly.
+    syncThrow = new Error('sync direct failure');
+    const c = watch();
+    await step(() => undefined);
+    expect([api.loading, api.error, c()]).toEqual([
+      false,
+      'sync direct failure',
+      'sync direct failure',
+    ]);
+  } finally {
+    Object.assign(window, { skills: pS, installedItems: pI });
+  }
+});

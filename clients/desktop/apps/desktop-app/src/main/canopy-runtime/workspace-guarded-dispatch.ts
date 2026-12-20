@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
+  CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION,
+  CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION,
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceHooksUpdateParamsSchema,
   CoreWorkspacePluginsUpdateParamsSchema,
@@ -67,9 +69,20 @@ import {
   routeWorktreeUpdate,
 } from '../lib/daemon-worktree-settings-route';
 import {
+  NORMALIZE_PROJECT_CHATS,
   prepareDaemonPluginDefaultsSave,
   normalizeWorkspacePluginDefaultsForSave,
 } from '../lib/workspace-persistence';
+import { normalizePluginSelections } from '@canopy/desktop-shared/lib/plugin-selections-normalization';
+import { hasLegacyAccountMcpRefs } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
+  accountMcpRefsSaveAccount,
+  daemonAccountMcpRefsAccount,
+} from '../lib/daemon-account-mcp-refs';
+import type {
+  DaemonPluginDefaultsLegacyAccountRefs,
+  DaemonWorktreeSettingsClient,
+} from '../lib/daemon-worktree-settings-route';
 import {
   project,
   type WorkspaceMetadataProjection,
@@ -170,8 +183,58 @@ function wirePluginsChange(change: WorkspacePluginsUserChange): unknown {
 }
 
 /**
+ * The account a daemon resolving a plugins save's legacy refs is named, or
+ * null: `accountId` is the one the save started signed in as.
+ */
+function pluginsAccountMcpRefsAccount(
+  accountId: string | null,
+): (client: DaemonWorktreeSettingsClient) => Promise<string | null> {
+  return (client) =>
+    daemonAccountMcpRefsAccount(
+      client,
+      'core.workspace.plugins.update',
+      CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION,
+      accountId,
+    );
+}
+
+/**
+ * A default plugins save's legacy account refs (CAN-10590), or undefined
+ * when its normalized selections hold none. A daemon that resolves them is
+ * sent `raw` with no wait for main's account list; main canonicalizes them
+ * only for one that doesn't, inside the send, where that wait now runs
+ * (compatibility debt until CAN-10573). `prepare` binds the canonical
+ * selections' preimage.
+ */
+function pluginDefaultsLegacyAccountRefs(
+  raw: ChatTabPluginSelections,
+  accountId: string | null,
+  prepare: (canonical: ChatTabPluginSelections) => () => Promise<string>,
+): DaemonPluginDefaultsLegacyAccountRefs | undefined {
+  if (!hasLegacyAccountMcpRefs(raw)) return undefined;
+  return {
+    startedAs: accountId,
+    account: pluginsAccountMcpRefsAccount(accountId),
+    canonicalize: async () => {
+      const canonical = await normalizeWorkspacePluginDefaultsForSave(
+        raw,
+        accountId,
+      );
+      return {
+        change: wirePluginsChange({
+          kind: 'setDefaults',
+          defaultPluginSelections: canonical,
+        }),
+        prepare: prepare(canonical),
+      };
+    },
+  };
+}
+
+/**
  * The settings route's default-plugins save (CAN-9912). A recommended
- * connector's add on legacy account refs saves through it too (CAN-9911).
+ * connector's add on legacy account refs saves through it too, for a daemon
+ * below useHere revision 2 (CAN-9911; compatibility debt until CAN-10573).
  */
 export function routeDefaultPluginsSave(
   request: {
@@ -185,6 +248,7 @@ export function routeDefaultPluginsSave(
   >['defaultPluginSelections'],
   caller: CanopyCallerDescriptor,
   prepare: () => Promise<string>,
+  legacyAccountRefs?: DaemonPluginDefaultsLegacyAccountRefs,
 ): ReturnType<typeof routeWorkspacePluginDefaultsUpdate> {
   return routeWorkspacePluginDefaultsUpdate(
     {
@@ -200,6 +264,7 @@ export function routeDefaultPluginsSave(
     },
     caller,
     prepare,
+    legacyAccountRefs,
   );
 }
 
@@ -275,11 +340,16 @@ export interface ProjectedWorkspaceGuardedCommands {
   ): Promise<WorktreeHooksSetPausedOutcome>;
 }
 
-/** The desktop guarded commands, each projected through its operation. */
+/**
+ * The desktop guarded commands, each projected through its operation. Built
+ * per request, before any queue it waits in: its saves name the account
+ * signed in now as the one their legacy account refs resolve for (CAN-10590).
+ */
 export function projectedWorkspaceGuardedCommands(
   target: WorkspaceMetadataProjectionTarget,
 ): ProjectedWorkspaceGuardedCommands {
   const { dispatcher, caller } = target;
+  const accountId = accountMcpRefsSaveAccount();
   const options = (
     operation: CoreWorkspaceGuardedCommandName,
     idempotencyKey: string,
@@ -320,15 +390,28 @@ export function projectedWorkspaceGuardedCommands(
         (request.source === 'workspace_settings' ||
           request.source === 'project_settings')
       ) {
-        const selections = await normalizeWorkspacePluginDefaultsForSave(
+        const { workspaceId } = request;
+        const raw = normalizePluginSelections(
           request.change.defaultPluginSelections,
+        );
+        const legacy = pluginDefaultsLegacyAccountRefs(
+          raw,
+          accountId,
+          (canonical) => (): Promise<string> =>
+            prepareDaemonPluginDefaultsSave(workspaceId, canonical),
         );
         const routed = await routeDefaultPluginsSave(
           request,
-          selections,
+          raw,
           caller,
+          // Sent raw, so a legacy ref always normalizes the chats: the
+          // daemon's list may map it where main's could not (CAN-10590).
           () =>
-            prepareDaemonPluginDefaultsSave(request.workspaceId, selections),
+            prepareDaemonPluginDefaultsSave(
+              workspaceId,
+              legacy === undefined ? raw : null,
+            ),
+          legacy,
         );
         if (routed !== null) {
           await recordWorkspacePluginDefaultsSave(request.workspaceId);
@@ -382,8 +465,21 @@ export function projectedWorkspaceGuardedCommands(
                     request.projectId,
                     admitted,
                     daemon,
+                    accountId,
                   ),
                 ),
+              accountMcpRefsAccount: (client) =>
+                daemonAccountMcpRefsAccount(
+                  client,
+                  'core.workspace.cowork.update',
+                  CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION,
+                  accountId,
+                ),
+              ...(admitted.presets?.some((preset) =>
+                hasLegacyAccountMcpRefs(
+                  normalizePluginSelections(preset.pluginSelections),
+                ),
+              ) && { legacyAccountRefs: { startedAs: accountId } }),
             },
             caller,
             (reason, message) =>
@@ -419,9 +515,30 @@ export function projectedWorkspaceGuardedCommands(
       const { workspaceId } = request;
       const send = admitCoworkPluginDefaults(workspaceId, caller);
       return async () => {
-        // Outside the hold: it may wait for the account-MCP loader.
-        const selections = await normalizeWorkspacePluginDefaultsForSave(
-          request.defaultPluginSelections,
+        const raw = normalizePluginSelections(request.defaultPluginSelections);
+        // The preimage binds the type check: the daemon refuses a manifest
+        // that changed since. Sent raw, a legacy ref always normalizes the
+        // chats (CAN-10590).
+        const prepare =
+          (
+            selections: ChatTabPluginSelections,
+            always: boolean,
+          ): (() => Promise<string>) =>
+          () =>
+            prepareDaemonPluginDefaultsSave(
+              workspaceId,
+              (config) => {
+                if (config.type !== 'cowork') throw coworkNotFound(workspaceId);
+                return always ? NORMALIZE_PROJECT_CHATS : selections;
+              },
+              pluginDefaultsReadRefusal,
+            );
+        // Main canonicalizes only for a daemon that doesn't resolve the
+        // refs, inside this hold: its list wait there is compatibility debt.
+        const legacy = pluginDefaultsLegacyAccountRefs(
+          raw,
+          accountId,
+          (canonical) => prepare(canonical, false),
         );
         return withCoworkSettingsHold(workspaceId, async () => {
           // As the in-process Cowork writer did; main's index writers wait
@@ -444,20 +561,10 @@ export function projectedWorkspaceGuardedCommands(
           return send(
             wirePluginsChange({
               kind: 'setDefaults',
-              defaultPluginSelections: selections,
+              defaultPluginSelections: raw,
             }),
-            // The preimage binds the type check: the daemon refuses a
-            // manifest that changed since.
-            () =>
-              prepareDaemonPluginDefaultsSave(
-                workspaceId,
-                (config) => {
-                  if (config.type !== 'cowork')
-                    throw coworkNotFound(workspaceId);
-                  return selections;
-                },
-                pluginDefaultsReadRefusal,
-              ),
+            prepare(raw, legacy !== undefined),
+            legacy,
           );
         });
       };

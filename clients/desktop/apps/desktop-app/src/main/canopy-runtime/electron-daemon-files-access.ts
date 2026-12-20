@@ -15,6 +15,7 @@ import {
   type FilesRouteEvidenceSnapshot,
 } from './daemon-files-route';
 import { isLocalWindowCaller } from './daemon-read-route-guard';
+import { flushTelemetrySyncBeforeDaemonTeardown } from '../lib/daemon-telemetry-sync-route';
 import { isW5DaemonFlipCompiled } from '../lib/w5-flip-gate';
 import {
   disposeElectronDaemonCallerLifetimes,
@@ -95,6 +96,10 @@ export function retryDesktopDaemonFilesConnection(
  * observation still use, until its own slot after the last W5 writer.
  */
 export async function disposeElectronDaemonFiles(): Promise<void> {
+  // CAN-9905: flush pending main-process telemetry events into core-daemon
+  // while daemon connections are still open (main/index.ts runs telemetry
+  // dispose after this function).
+  await flushTelemetrySyncBeforeDaemonTeardown().catch(() => undefined);
   route?.dispose();
   if (isW5DaemonFlipCompiled()) disposeElectronDaemonCallerLifetimes();
   else await disposeElectronDaemonConnections();

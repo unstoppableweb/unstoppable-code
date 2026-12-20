@@ -66,6 +66,7 @@ const {
   'core.bots.share.publish': botSharePublish,
   'core.bots.share.stop': botShareStop,
   'core.bots.share.deletion': botShareDeletion,
+  'core.bots.share.import': botShareImport,
   // CAN-9910 run-advisor S1: core-daemon alone runs and writes the turn.
   'worker.pipeline.advisor.run': pipelineAdvisorRun,
   ...DESKTOP_BASE_INSTRUCTION_DEFINITIONS
@@ -76,6 +77,7 @@ void botShareState;
 void botSharePublish;
 void botShareStop;
 void botShareDeletion;
+void botShareImport;
 void pipelineAdvisorRun;
 
 // The code review state writes (CAN-4167 PR 2c); generation joins in PR 2d.

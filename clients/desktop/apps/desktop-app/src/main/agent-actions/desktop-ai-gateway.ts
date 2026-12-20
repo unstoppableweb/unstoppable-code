@@ -100,6 +100,8 @@ interface GatewayRead {
   gatewayKind: AiGatewayKind | null;
   /** Hosted Personal only: where the gateway is used. */
   useOn?: { useInCloudChats: boolean; useOnThisComputer: boolean };
+  /** The device choice could not be read; `useOn` shows it as off. */
+  deviceChoiceUnknown?: true;
 }
 
 /**
@@ -238,14 +240,19 @@ async function hostedGatewayBackend(
             gatewayKind: personalAiGatewayKindSchema,
           })
           .parse(value);
+        // Unknown while the background service is down: off, as routing
+        // treats it. Saving a change still needs the service.
+        const usedHere = await isModelGatewayUsedOnThisComputer(
+          organizationId,
+        ).catch(() => null);
         return {
           gateway: read.gateway,
           gatewayKind: read.gatewayKind,
           useOn: {
             useInCloudChats: read.useInCloudChats,
-            useOnThisComputer:
-              await isModelGatewayUsedOnThisComputer(organizationId),
+            useOnThisComputer: usedHere ?? false,
           },
+          ...(usedHere === null ? { deviceChoiceUnknown: true as const } : {}),
         };
       }
       const value = organizationConfigDetailSchema.parse(
@@ -936,7 +943,7 @@ export async function executeDesktopAiGateway(
         gatewayId: target.gatewayId,
       });
     }
-    const { gateway: current, useOn } = await readConfig();
+    const { gateway: current, useOn, deviceChoiceUnknown } = await readConfig();
     if ((current?.revision ?? 'absent') !== action.expectedRevision)
       throw new Error('Stale gateway revision');
     const { addDiscovered, useOnThisComputer, ...requested } = action.patch;
@@ -990,8 +997,9 @@ export async function executeDesktopAiGateway(
               ? 'use in cloud chats'
               : "don't use in cloud chats",
           ]),
+      // An unknown current choice always lists the requested one.
       ...(useOnThisComputer === undefined ||
-      useOnThisComputer === useOn?.useOnThisComputer
+      (useOnThisComputer === useOn?.useOnThisComputer && !deviceChoiceUnknown)
         ? []
         : [
             useOnThisComputer
@@ -1024,29 +1032,41 @@ export async function executeDesktopAiGateway(
     signal.throwIfAborted();
     if (reusedReceipt && reusedReceipt.expiresAt < Date.now())
       throw new Error('Stale gateway discovery');
-    // "This computer" is saved here only, so a change to it alone sends nothing.
-    if (Object.keys(patch).length > 0 || addDiscovered === true)
-      await backend.write({
-        expectedRevision: action.expectedRevision,
-        patch,
-        models,
-        replaceModels: addDiscovered === true,
-      });
-    if (useOnThisComputer !== undefined) {
-      const changed = await setModelGatewayUsedOnThisComputer(
-        organizationId,
-        useOnThisComputer,
-      );
-      const { refreshLocalModelGatewayPolicy } =
-        await import('../services/org-enforced-settings');
-      await refreshLocalModelGatewayPolicy();
-      // The key is unchanged, but its "This computer" status is not.
-      if (changed) {
-        const { sendToAllWindows } = await import('../lib/window-send');
-        sendToAllWindows(
-          IPC_CHANNELS.modelGatewayCredentialChanged,
-          organizationId,
-        );
+    // "This computer" is saved on this desktop only, before the hosted write:
+    // if the background service refuses it, nothing hosted has moved, so the
+    // same action can be retried as is. It is idempotent on a retry.
+    const deviceChanged =
+      useOnThisComputer === undefined
+        ? undefined
+        : await setModelGatewayUsedOnThisComputer(
+            organizationId,
+            useOnThisComputer,
+          );
+    try {
+      signal.throwIfAborted();
+      // "This computer" is saved here only, so a change to it alone sends nothing.
+      if (Object.keys(patch).length > 0 || addDiscovered === true)
+        await backend.write({
+          expectedRevision: action.expectedRevision,
+          patch,
+          models,
+          replaceModels: addDiscovered === true,
+        });
+    } finally {
+      // The device choice is committed even when the hosted write fails or
+      // the action is cancelled, so gateway policy follows it either way.
+      if (deviceChanged !== undefined) {
+        const { refreshLocalModelGatewayPolicy } =
+          await import('../services/org-enforced-settings');
+        await refreshLocalModelGatewayPolicy();
+        // The key is unchanged, but its "This computer" status is not.
+        if (deviceChanged) {
+          const { sendToAllWindows } = await import('../lib/window-send');
+          sendToAllWindows(
+            IPC_CHANNELS.modelGatewayCredentialChanged,
+            organizationId,
+          );
+        }
       }
     }
     if (action.discoveryId) discoveries.delete(action.discoveryId);

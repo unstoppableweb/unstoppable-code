@@ -21,6 +21,11 @@ export interface BotPinProjects {
    * own whichever context the sidebar shows, so their names come from here.
    */
   readonly all: readonly BotIdentityProject[];
+  /**
+   * `offered` as the sidebar items they come from, in sidebar order: what
+   * Home's project picker lists (CAN-10616 P7).
+   */
+  readonly offeredItems: readonly SidebarItem[];
 }
 
 /**
@@ -55,6 +60,7 @@ export function useBotPinProjects(): BotPinProjects {
         name: project.name,
       })),
       all: saved.map((project) => ({ id: project.id, name: project.name })),
+      offeredItems: [...inContext].sort((a, b) => a.order - b.order),
     }),
     [inContext, saved],
   );

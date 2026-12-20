@@ -25,31 +25,24 @@ import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
 } from '../remote-control/host/bridge-window';
-import {
-  addWorkspaceApprovalRule,
-  readWorkspaceApprovals,
-  removeWorkspaceApprovalRule,
-} from '../lib/approvals-persistence';
-import {
-  readPreferencesFile,
-  updatePreferencesFile,
-} from '../lib/preferences-store';
+import { readWorkspaceApprovals } from '../lib/approvals-persistence';
+import { readPreferencesFile } from '../lib/preferences-store';
 import {
   UNRESOLVABLE_TARGET_APPROVAL_MODE,
   resolveApprovalDefaultForWorkspace,
   resolveApprovalProjectId,
 } from '../lib/approval-mode-resolution';
 import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
-import { markGlobalApprovalRulesChanged } from '../approvals/rule-revisions';
 import {
   addApprovalRuleInDaemon,
   listApprovalRulesInDaemon,
   removeApprovalRuleInDaemon,
   resolveApprovalDefaultInDaemon,
   setApprovalModeInDaemon,
+  type ApprovalModeApplier,
 } from '../canopy-runtime/daemon-approvals-route';
 
-type ApprovalModeSetter = (req: ApprovalModeSetRequest) => Promise<void>;
+type ApprovalModeSetter = ApprovalModeApplier;
 
 let approvalModeSetter: ApprovalModeSetter | null = null;
 
@@ -266,48 +259,16 @@ export function registerApprovalHandlers(): void {
   registerIpcHandler<[ApprovalRuleAddRequest], void>(
     IPC_CHANNELS.approvalRuleAdd,
     async (event, req) => {
-      await addApprovalRuleInDaemon(req, event.sender, async () => {
-        if (req.scope === 'project') {
-          await addWorkspaceApprovalRule(
-            requireWorkspaceId(req.workspaceId),
-            req.rule,
-          );
-          return;
-        }
-        // A widening is never queued for a later replay: while the daemon
-        // cannot take it, the save is refused with a typed error (CAN-9909).
-        await updatePreferencesFile(
-          (existing) => ({
-            globalApprovalRules: [...existing.globalApprovalRules, req.rule],
-          }),
-          undefined,
-          { route: 'internal', conditional: req.rule.behavior !== 'deny' },
-        );
-        markGlobalApprovalRulesChanged();
-      });
+      // The core daemon is the only approvals writer on every platform; with
+      // it unavailable the save is refused with a typed error (CAN-9909).
+      await addApprovalRuleInDaemon(req, event.sender);
     },
   );
 
   registerIpcHandler<[ApprovalRuleRemoveRequest], void>(
     IPC_CHANNELS.approvalRuleRemove,
     async (event, req) => {
-      await removeApprovalRuleInDaemon(req, event.sender, async () => {
-        if (req.scope === 'project') {
-          await removeWorkspaceApprovalRule(
-            requireWorkspaceId(req.workspaceId),
-            req.ruleId,
-          );
-          return;
-        }
-        // The outbox checks removal against the serialized document, including
-        // earlier queued denies that a separate read here could miss.
-        await updatePreferencesFile((existing) => ({
-          globalApprovalRules: existing.globalApprovalRules.filter(
-            (rule) => rule.id !== req.ruleId,
-          ),
-        }));
-        markGlobalApprovalRulesChanged();
-      });
+      await removeApprovalRuleInDaemon(req, event.sender);
     },
   );
 }

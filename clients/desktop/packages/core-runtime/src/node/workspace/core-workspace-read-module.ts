@@ -40,6 +40,9 @@ export const CORE_WORKSPACE_READ_OPERATIONS: readonly string[] = [
   'core.worktree.get',
   // CAN-9910: lease-bound like the reads above; its own module, below.
   'core.workspace.drift.summary.get',
+  // CAN-9912: lease-bound workspace reads, own modules.
+  'core.workspace.personalUpgrade.list',
+  'core.workspace.adhocMultiRepoJoinOptions.list',
 ];
 
 /** The read model and projection, loaded once on first use and shared. */

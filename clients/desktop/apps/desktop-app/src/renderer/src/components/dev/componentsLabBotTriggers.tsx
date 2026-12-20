@@ -31,6 +31,7 @@ import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-tel
 import {
   botTelegramLinkState,
   BotTriggersPanel,
+  useBotTelegramTrigger,
   useLinearTriggerConnection,
   type BotTelegramLinkRead,
   type BotTelegramTrigger,
@@ -409,6 +410,7 @@ const LAB_TELEGRAM_COMPUTERS: AccountTelegramLinks['computers'] = [
 function labTelegramRead(
   link: Partial<AccountTelegramLinks['links'][number]> | null,
   available = true,
+  computers: AccountTelegramLinks['computers'] = LAB_TELEGRAM_COMPUTERS,
 ): BotTelegramLinkRead {
   return {
     kind: 'read',
@@ -430,7 +432,7 @@ function labTelegramRead(
                 ...link,
               },
             ],
-      computers: LAB_TELEGRAM_COMPUTERS,
+      computers,
     },
   };
 }
@@ -444,12 +446,63 @@ const TELEGRAM_STATES: readonly {
   readonly readOnly?: boolean;
   readonly answers?: BotTelegramTrigger['answers'];
   readonly loadFailed?: boolean;
+  /** How Connect Telegram shows; no Connect when absent. */
+  readonly connect?: 'idle' | 'waiting' | 'failed';
+  /** Send Telegram here failed last time. */
+  readonly moveFailed?: boolean;
 }[] = [
-  { id: 'not-connected', label: 'not connected', read: labTelegramRead(null) },
+  {
+    id: 'not-set-up',
+    label: 'this computer not set up',
+    read: labTelegramRead(null, true, [LAB_TELEGRAM_COMPUTERS[1]]),
+  },
+  {
+    id: 'not-connected',
+    label: 'not connected',
+    read: labTelegramRead(null),
+    connect: 'idle',
+  },
+  {
+    id: 'connect-waiting',
+    label: 'waiting for Start in Telegram',
+    read: labTelegramRead(null),
+    connect: 'waiting',
+  },
+  {
+    id: 'connect-failed',
+    label: 'Connect didn’t finish',
+    read: labTelegramRead(null),
+    connect: 'failed',
+  },
+  {
+    id: 'not-connected-no-connect',
+    label: 'not connected, Connect can’t run here',
+    read: labTelegramRead(null),
+  },
   {
     id: 'elsewhere',
     label: 'linked to another computer',
     read: labTelegramRead({ computer: LAB_TELEGRAM_COMPUTERS[1] }),
+  },
+  {
+    id: 'elsewhere-shared',
+    label: 'linked to another computer with the same name',
+    read: labTelegramRead(
+      {
+        computer: { ...LAB_TELEGRAM_COMPUTERS[1], name: 'Studio Mac' },
+      },
+      true,
+      [
+        LAB_TELEGRAM_COMPUTERS[0],
+        { ...LAB_TELEGRAM_COMPUTERS[1], name: 'Studio Mac' },
+      ],
+    ),
+  },
+  {
+    id: 'move-failed',
+    label: 'Send Telegram here failed',
+    read: labTelegramRead({ computer: LAB_TELEGRAM_COMPUTERS[1] }),
+    moveFailed: true,
   },
   {
     id: 'offline',
@@ -516,6 +569,13 @@ const TELEGRAM_STATES: readonly {
     answers: true,
   },
   {
+    id: 'read-only-elsewhere',
+    label: 'web Remote Control, linked to another computer',
+    read: labTelegramRead({ computer: LAB_TELEGRAM_COMPUTERS[1] }),
+    readOnly: true,
+    answers: true,
+  },
+  {
     id: 'read-only-older',
     label: 'web Remote Control, older computer',
     read: labTelegramRead({}),
@@ -535,6 +595,8 @@ function TelegramTriggersSample({
   readOnly = false,
   answers: initialAnswers = false,
   loadFailed = false,
+  connect,
+  moveFailed = false,
 }: {
   readonly id: string;
   readonly read: BotTelegramLinkRead;
@@ -542,6 +604,8 @@ function TelegramTriggersSample({
   readonly readOnly?: boolean;
   readonly answers?: BotTelegramTrigger['answers'];
   readonly loadFailed?: boolean;
+  readonly connect?: 'idle' | 'waiting' | 'failed';
+  readonly moveFailed?: boolean;
 }): JSX.Element {
   const [answers, setAnswers] = useState(initialAnswers);
   const [listening, setListening] = useState(initialListening);
@@ -557,11 +621,28 @@ function TelegramTriggersSample({
     botUsername: read.kind === 'read' ? read.links.botUsername : '',
     answers,
     onRetry: (): void => undefined,
+    watchSetUp: (): void => undefined,
     onOpenConnections: (): void => setOpened((count) => count + 1),
     ...(readOnly
       ? {}
       : {
           onAnswersChange: setAnswers,
+          sendHere: {
+            run: (): void => setOpened((count) => count + 1),
+            busy: false,
+            failed: moveFailed,
+          },
+          ...(connect === undefined
+            ? {}
+            : {
+                connect: {
+                  run: (): void => setOpened((count) => count + 1),
+                  busy: false,
+                  waiting: connect === 'waiting',
+                  failed: connect === 'failed',
+                  cancel: (): void => undefined,
+                },
+              }),
           turnOn: {
             run: (): void => {
               setTurningOn(true);
@@ -582,7 +663,7 @@ function TelegramTriggersSample({
           className="pb-2 text-xs fg-tertiary"
           data-testid={`lab-${id}-opened`}
         >
-          Opened Connections: {opened}
+          Lab buttons pressed: {opened}
         </p>
       )}
       <BotTriggersPanel
@@ -598,6 +679,131 @@ function TelegramTriggersSample({
         telegram={telegram}
         {...(readOnly ? { readOnly: { webhookUrlSet: false } } : {})}
         testIdPrefix={`lab-telegram-${id}`}
+      />
+    </div>
+  );
+}
+
+/**
+ * The Telegram tab through the real hook over an in-memory cloud: Set up
+ * this computer, Connect Telegram (Start lands three seconds after the deep
+ * link "opens"), Send Telegram here and Turn on each flip the tab by itself
+ * (CAN-10612, T6/T7). Nothing leaves the lab.
+ */
+function LiveTelegramSample({
+  start,
+}: {
+  readonly start: 'not_set_up' | 'elsewhere';
+}): JSX.Element {
+  const cloud = useRef<{
+    paired: boolean;
+    linkedTo: 'here' | 'other' | null;
+  }>({
+    paired: start !== 'not_set_up',
+    linkedTo: start === 'elsewhere' ? 'other' : null,
+  });
+  const [paired, setPaired] = useState(cloud.current.paired);
+  const [listening, setListeningHere] = useState(start !== 'elsewhere');
+  const [answers, setAnswers] = useState(false);
+  const [opened, setOpened] = useState(0);
+  const timers = useRef<number[]>([]);
+  useEffect(
+    () => (): void => {
+      for (const timer of timers.current) window.clearTimeout(timer);
+    },
+    [],
+  );
+  const later = (run: () => void, ms: number): void => {
+    timers.current.push(window.setTimeout(run, ms));
+  };
+  const readLinks = (): Promise<AccountTelegramLinks> => {
+    const { paired: here, linkedTo } = cloud.current;
+    const computers = here
+      ? LAB_TELEGRAM_COMPUTERS
+      : [LAB_TELEGRAM_COMPUTERS[1]];
+    const read = labTelegramRead(
+      linkedTo === null
+        ? null
+        : {
+            computer:
+              linkedTo === 'here'
+                ? LAB_TELEGRAM_COMPUTERS[0]
+                : LAB_TELEGRAM_COMPUTERS[1],
+          },
+      true,
+      computers,
+    );
+    return read.kind === 'read'
+      ? Promise.resolve(read.links)
+      : Promise.reject(new Error('lab'));
+  };
+  const thisComputer = useMemo(
+    (): BotThisComputerSetupHost => ({
+      appName: 'Unstoppable Code',
+      allowsUpdates: true,
+      run: () =>
+        new Promise((resolve) => {
+          later(() => {
+            cloud.current.paired = true;
+            setPaired(true);
+            resolve({ ok: true });
+          }, 800);
+        }),
+    }),
+    [],
+  );
+  const telegram = useBotTelegramTrigger({
+    readLinks,
+    deviceId: paired ? LAB_DEVICE : null,
+    here: 'this_computer',
+    listening,
+    answers,
+    onAnswersChange: setAnswers,
+    onOpenConnections: (): void => setOpened((count) => count + 1),
+    setListening: (on: boolean): Promise<void> =>
+      new Promise((resolve) => {
+        later(() => {
+          setListeningHere(on);
+          resolve();
+        }, 600);
+      }),
+    startLink: () => {
+      later(() => {
+        cloud.current.linkedTo = 'here';
+      }, 3_000);
+      return Promise.resolve({
+        ok: true,
+        url: 'https://t.me/UnstoppableCodeBot?start=lab',
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      });
+    },
+    moveLink: () =>
+      new Promise((resolve) => {
+        later(() => {
+          cloud.current.linkedTo = 'here';
+          resolve({ ok: true });
+        }, 600);
+      }),
+    openUrl: (): void => setOpened((count) => count + 1),
+  });
+  return (
+    <div className="w-full max-w-xl">
+      {opened === 0 ? null : (
+        <p className="pb-2 text-xs fg-tertiary">Lab links opened: {opened}</p>
+      )}
+      <BotTriggersPanel
+        botId={`lab-telegram-live-${start}`}
+        botName={BOT_NAME}
+        triggers={ALL_SET_UP}
+        loadFailed={false}
+        failure={null}
+        onRetry={(): void => undefined}
+        onChange={(): void => undefined}
+        hasPinnedProjects
+        repositories={['canopy']}
+        telegram={telegram}
+        thisComputer={thisComputer}
+        testIdPrefix={`lab-telegram-live-${start}`}
       />
     </div>
   );
@@ -847,6 +1053,12 @@ export function BotTriggersSpecimen(): JSX.Element {
           linearState={{ kind: 'not_paired' }}
           computerSetup="succeeds"
         />
+      </SpecimenCell>
+      <SpecimenCell label="Telegram: live, from this computer not set up to ready">
+        <LiveTelegramSample start="not_set_up" />
+      </SpecimenCell>
+      <SpecimenCell label="Telegram: live, from another computer to ready">
+        <LiveTelegramSample start="elsewhere" />
       </SpecimenCell>
       {TELEGRAM_STATES.map(({ id, label, ...sample }) => (
         <SpecimenCell key={id} label={`Telegram: ${label}`}>

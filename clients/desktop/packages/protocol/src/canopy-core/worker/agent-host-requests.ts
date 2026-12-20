@@ -517,6 +517,8 @@ export const HELPER_DAEMON_KINDS = [
   'bot_share_fix',
   'slack_relevance',
   'slack_agent_routing',
+  'cron_generation',
+  'automation_if_command_generation',
 ] as const satisfies readonly WorkerAgentHelperKind[];
 export type HelperDaemonKind = (typeof HELPER_DAEMON_KINDS)[number];
 
@@ -589,7 +591,7 @@ export const WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS =
     'worker.agent.helper.request': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       // A model call is never replayed: a lost reply is a failed helper.
       idempotency: 'none',

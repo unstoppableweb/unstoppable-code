@@ -31,8 +31,21 @@ export async function applyWorkspaceAdditionDecision(
 export async function applyWorkspaceCreationDecision(
   decision: WorkspaceCreationDecision,
   beforeEffects: () => void,
+  privateMemory = false,
 ): Promise<void> {
   const write = workspaceCreationWriteFor(decision);
+  const project =
+    decision.kind === 'workspace.create.publish'
+      ? decision.item
+      : decision.workspace;
   beforeEffects();
-  await writeAllSidebarItems(write.items, write.options);
+  await writeAllSidebarItems(
+    write.items,
+    privateMemory
+      ? {
+          ...write.options,
+          privateMemoryForNewProject: project.id,
+        }
+      : write.options,
+  );
 }

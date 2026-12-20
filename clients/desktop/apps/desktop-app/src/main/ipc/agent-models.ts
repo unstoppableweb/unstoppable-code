@@ -74,12 +74,12 @@ import {
   pinnedRefKeys,
   prepareSharedImportRefs,
 } from '../plugins/workspace-template-import';
-import { probePipelinePackageRequirement } from '../pipelines/pipeline-package-service';
-import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
 import {
-  getMcpServerStatusByCatalogId,
-  getMcpServerStatusByName,
-} from '../mcp/connection-status';
+  batchedRequirementProbe,
+  probePipelinePackageRequirement,
+} from '../pipelines/pipeline-package-service';
+import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
+import { mcpServerStatusLookups } from '../mcp/connection-status';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { getMainWindow } from '../lib/main-window-focus';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -251,11 +251,12 @@ async function resolveAgentPackageMcpRefs(
 ): Promise<Array<{ serverId: string; configId: string }>> {
   if (!packageSummary) return [];
   const refs = new Map<string, { serverId: string; configId: string }>();
+  const lookups = mcpServerStatusLookups();
   for (const requirement of packageSummary.environmentRequirements) {
     if (requirement.kind !== 'mcp') continue;
     const status =
-      (await getMcpServerStatusByCatalogId(requirement.displayName)) ??
-      (await getMcpServerStatusByName(requirement.displayName));
+      (await lookups.byCatalogId(requirement.displayName)) ??
+      (await lookups.byName(requirement.displayName));
     const config = status?.configs[0];
     if (!status || !config) continue;
     refs.set(`${status.serverId}/${config.configId}`, {
@@ -269,9 +270,10 @@ async function resolveAgentPackageMcpRefs(
 async function probeAgentPackageRequirementsForDaemon(
   requirements: readonly CoreAgentPackageEnvironmentRequirement[],
 ): Promise<CoreAgentPackageRequirementAvailability[]> {
+  const probe = batchedRequirementProbe(probePipelinePackageRequirement);
   return Promise.all(
     requirements.map(async (requirement) => {
-      const probed = await probePipelinePackageRequirement(requirement);
+      const probed = await probe(requirement);
       return {
         id: requirement.id,
         status: probed.status,
@@ -591,6 +593,11 @@ export function registerAgentModelHandlers(
     async (_event, request: ImportPublicAgentRequest) => {
       validatePublicAgentProvenance(request);
       const agent = validatedPublicAgent(request);
+      // Before any plugin install, so a refused MCP read writes nothing.
+      const mcpServerRefs =
+        request.installMissing && request.package
+          ? await resolveAgentPackageMcpRefs(request.package)
+          : undefined;
       const { selections: portableSelections } =
         await resolveAgentShareableRefs(
           await pinnedPublicAgentPlugins(
@@ -603,11 +610,7 @@ export function registerAgentModelHandlers(
         );
       const selections = {
         ...portableSelections,
-        ...(request.installMissing && request.package
-          ? {
-              mcpServerRefs: await resolveAgentPackageMcpRefs(request.package),
-            }
-          : {}),
+        ...(mcpServerRefs !== undefined ? { mcpServerRefs } : {}),
       };
       const resourceContextEnabled = agentResourceContextEnabled();
       if (request.installMissing && request.package) {

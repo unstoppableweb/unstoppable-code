@@ -217,8 +217,8 @@ export async function saveCustomSkillThroughCore(
     (payload.preservedMetadata !== undefined && preservedMetadata === null) ||
     !isPlainJsonValue(extraMetadata)
   ) {
-    // Metadata the wire can't carry, such as a YAML date, saves in process;
-    // the rest of the save keeps the wire's limits (CAN-7498).
+    // Non-JSON metadata (such as a YAML Date) is normalized before crossing
+    // the wire so every custom save runs through core-daemon (CAN-9911).
     const limited = CustomSaveRequestSchema.safeParse({
       ...request,
       extraMetadata: null,
@@ -230,8 +230,8 @@ export async function saveCustomSkillThroughCore(
         error: customSaveRefusal(request, limited.error.issues[0]?.path ?? []),
       };
     const result = await (
-      await import('../skills/skill-service')
-    ).saveCustomSkill(payload);
+      await import('../lib/daemon-skill-write-route')
+    ).saveCustomSkillInDaemon(payload);
     if (result.success)
       refreshInvocableInventoryAfterMutation('skills:save-custom');
     return result;

@@ -86,7 +86,12 @@ import type {
   SkillWriteFailureCode,
   SkillLockEntry,
 } from './types';
-import { runSkillMutation, skillMutationPending } from './skill-mutations';
+import {
+  notifySkillStoreChanged,
+  ownsSkillStoreMaintenance,
+  runSkillMutation,
+  skillMutationPending,
+} from './skill-mutations';
 import { CloudCopyConsentStore } from './cloud-copy-consents';
 import {
   SKILL_REPLACEMENT_JOURNAL,
@@ -104,7 +109,11 @@ import {
 import {
   readLockFile,
   readLockFileStatus,
+  readCommittedLockStatus,
+  readSettledLockStatusSync,
+  skillLockMigrationSettled,
   lockEntriesOf,
+  type SkillLockRead,
   assertLockWritable,
   addLockEntry,
   removeLockEntry,
@@ -382,8 +391,22 @@ export function writeSkillRemoteMetadata(
       logMainProcessWarn(
         "[skills] A share link wasn't saved: its skill was renamed, replaced or removed while it was shared",
       );
+      // CAN-9911: a new link that cannot land is refused, so the share flow
+      // never reports a link (or writes consent) for the wrong skill. A
+      // refresh of an existing link keeps standing aside silently.
+      if (options.replaceOnly !== true) throw new SkillLinkNotSavedError();
     }
   });
+}
+
+/** A share link write that could not land on the skill its caller read. */
+export class SkillLinkNotSavedError extends Error {
+  constructor() {
+    super(
+      'The skill was renamed, replaced or removed while it was shared, so its link was not saved.',
+    );
+    this.name = 'SkillLinkNotSavedError';
+  }
 }
 
 export function clearSkillRemoteMetadataByRemoteId(
@@ -1008,8 +1031,11 @@ function loadCustomSkills(): InstalledSkillInfo[] {
       entry.name.startsWith(CUSTOM_SWAP_PREFIX) ||
       entry.name.startsWith(CUSTOM_STAGE_PREFIX) ||
       entry.name.startsWith(CUSTOM_TRASH_PREFIX)
-    )
-      queueCustomSaveRecovery();
+    ) {
+      // CAN-9911: only the store's owner recovers; a reader lists as found.
+      if (ownsSkillStoreMaintenance()) queueCustomSaveRecovery();
+      continue;
+    }
     if (entry.name.startsWith('.')) continue;
     if (!entry.isDirectory()) continue;
     const skillMdPath = path.join(dir, entry.name, 'SKILL.md');
@@ -1065,7 +1091,10 @@ export function loadSkills(): IPCResult<InstalledSkillInfo[]> {
     }
     // A root that can't be listed still lists every skill; recovery retries
     // it, and the write gates stay closed meanwhile.
-    if (rootNames === null || rootNames.some(isUninstallIntentName))
+    if (
+      ownsSkillStoreMaintenance() &&
+      (rootNames === null || rootNames.some(isUninstallIntentName))
+    )
       queueUninstallRecovery();
     const lock = readLockFile();
     const updateStatus = readSkillUpdateStatus();
@@ -1152,8 +1181,12 @@ export async function fetchAvailable(
         ? await fetchRiskAssessment(normalizedSource, skillNames)
         : {};
 
-    // Filter out already installed skills from this source
-    const lock = readLockFile();
+    // Filter out already installed skills from this source; never treat an
+    // unreadable, uncommitted, or refused lock as empty and re-offer skills.
+    const lockRead = await readCommittedLockStatus();
+    const lockErr = unreadableLockError(lockRead);
+    if (lockErr) return { success: false, error: lockErr };
+    const lock = lockEntriesOf(lockRead);
     const sourceId = deriveSourceId('github', normalizedSource);
     // An entry whose folder is gone is offered again, so a reinstall repairs it.
     const installedForSource = new Set(
@@ -1214,6 +1247,24 @@ export async function installSkillsReporting(
   skillNames: readonly string[],
   options: { readonly keepExisting?: boolean } & SkillUpdateAbort = {},
 ): Promise<IPCResultWithAppError<SkillInstallOutcome[]>> {
+  if (!parseGitHubSource(source))
+    return { success: false, error: 'Invalid source.' };
+  if (options.signal?.aborted)
+    return {
+      success: false,
+      error: 'The skill install was cancelled.',
+      data: [],
+    };
+  return runSkillMutation(() =>
+    installSkillsReportingUnlocked(source, skillNames, options),
+  );
+}
+
+async function installSkillsReportingUnlocked(
+  source: string,
+  skillNames: readonly string[],
+  options: { readonly keepExisting?: boolean } & SkillUpdateAbort,
+): Promise<IPCResultWithAppError<SkillInstallOutcome[]>> {
   const outcomes: SkillInstallOutcome[] = [];
   const { signal, beforeCommit } = options;
   let commitFenceError: unknown;
@@ -1260,6 +1311,9 @@ export async function installSkillsReporting(
 
     // Refuse, or finish a v1 migration, before inspecting or writing metadata.
     signal?.throwIfAborted();
+    const lockRead = await readCommittedLockStatus();
+    signal?.throwIfAborted();
+    if (lockRead.status === 'refused') throw lockRead.error;
     assertLockWritable();
 
     // Rule K1: keep-existing leaves a source's own metadata as it is (including
@@ -1389,6 +1443,11 @@ export async function removeSkillForContext(
       const pending = await recoverInterruptedUninstalls();
       if (pending.has(UNREAD_UNINSTALL) || pending.has(localId.toLowerCase()))
         return { success: false, error: PENDING_UNINSTALL_ERROR };
+      if (!isCustomSourceId(sourceId) && !isBuiltinSourceId(sourceId)) {
+        const lockRead = await readCommittedLockStatus();
+        if (lockRead.status === 'refused')
+          return { success: false, error: lockRead.error.message };
+      }
       const binding = await prepareSkillUninstall(localId, context);
       return await removeSkillUnlocked(
         sourceId,
@@ -1834,6 +1893,18 @@ async function forgetRemoteInUninstalls(
   }
 }
 
+/** Owner's queued maintenance pass: v1 migration, save and uninstall recovery. */
+export function recoverSkillStore(): Promise<void> {
+  if (!ownsSkillStoreMaintenance()) return Promise.resolve();
+  return runSkillMutation(async () => {
+    if (!ownsSkillStoreMaintenance()) return;
+    await readCommittedLockStatus();
+    await recoverInterruptedCustomSaves();
+    await recoverInterruptedUninstalls();
+    notifySkillStoreChanged();
+  });
+}
+
 let uninstallRecoveryQueued = false;
 
 /** Listing never waits for recovery; the next refresh shows its result. */
@@ -1843,6 +1914,7 @@ function queueUninstallRecovery(): void {
   void runSkillMutation(async () => {
     uninstallRecoveryQueued = false;
     await recoverInterruptedUninstalls();
+    notifySkillStoreChanged();
   }).catch((error: unknown) =>
     logMainProcessWarn('[skills] Skill uninstall recovery failed', error),
   );
@@ -2620,6 +2692,7 @@ function queueCustomSaveRecovery(): void {
   void runSkillMutation(async () => {
     customSaveRecoveryQueued = false;
     await recoverInterruptedCustomSaves();
+    notifySkillStoreChanged();
   });
 }
 
@@ -4004,12 +4077,29 @@ export async function updateSkill(
   if (isBuiltinSourceId(sourceId)) {
     return { success: false, error: 'Built-in skills cannot be updated.' };
   }
+  if (abort.signal?.aborted) return { success: false, error: UPDATE_CANCELLED };
+  return runSkillMutation(() =>
+    updateSkillUnlocked(sourceId, skillName, abort),
+  );
+}
+
+async function updateSkillUnlocked(
+  sourceId: string,
+  skillName: string,
+  abort: SkillUpdateAbort,
+): Promise<IPCResultWithAppError<void>> {
   const { signal } = abort;
   let committed = false;
   try {
+    signal?.throwIfAborted();
     await assertStoredSkillContext(`${sourceId}/${skillName}`);
     signal?.throwIfAborted();
-    const lock = readLockFile();
+    const lockRead = await readCommittedLockStatus();
+    signal?.throwIfAborted();
+    if (lockRead.status === 'refused') throw lockRead.error;
+    const readErr = unreadableLockError(lockRead);
+    if (readErr) return { success: false, error: readErr };
+    const lock = lockEntriesOf(lockRead);
     const lockKey = getLockKey(sourceId, skillName);
     const entry = lock.skills[lockKey];
     if (!entry) {
@@ -4110,6 +4200,13 @@ export async function updateSkill(
   }
 }
 
+function unreadableLockError(read: SkillLockRead): string | null {
+  if (read.status === 'refused') return read.error.message;
+  return read.status === 'damaged'
+    ? 'Installed skills lock could not be read.'
+    : null;
+}
+
 export async function checkUpdates(
   progress?: SkillUpdateProgressReporter,
   abort: SkillUpdateAbort = {},
@@ -4123,7 +4220,11 @@ export async function checkUpdates(
       status: 'running',
       message: 'Checking installed skills for updates...',
     });
-    const lock = readLockFile();
+    const lockRead = await readCommittedLockStatus();
+    signal?.throwIfAborted();
+    const readErr = unreadableLockError(lockRead);
+    if (readErr) throw new Error(readErr);
+    const lock = lockEntriesOf(lockRead);
     const result: Record<string, boolean> = {};
 
     for (const [key, entry] of Object.entries(lock.skills)) {
@@ -4134,7 +4235,12 @@ export async function checkUpdates(
     // An aborted check records no status (CAN-9910 D2e).
     signal?.throwIfAborted();
 
-    const latestLock = readLockFile();
+    await skillLockMigrationSettled();
+    signal?.throwIfAborted();
+    const latestRead = readSettledLockStatusSync();
+    const latestErr = unreadableLockError(latestRead);
+    if (latestErr) throw new Error(latestErr);
+    const latestLock = lockEntriesOf(latestRead);
     const cachedStatus = readSkillUpdateStatus();
     const mergedResult: Record<string, boolean> = {};
     for (const [key, latestEntry] of Object.entries(latestLock.skills)) {

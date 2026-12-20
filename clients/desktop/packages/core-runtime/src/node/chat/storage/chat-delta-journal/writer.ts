@@ -2492,11 +2492,7 @@ export class ChatDeltaJournalWriter {
     assertJournalCovers(journal, checkpoint);
     const resumedCheckpoint = checkpoint.marker !== undefined;
     if (checkpoint.marker) {
-      const resumedPublishingRecords = await this.resumeCheckpoint(
-        journal,
-        checkpoint,
-        checkpoint.marker,
-      );
+      await this.resumeCheckpoint(journal, checkpoint, checkpoint.marker);
       journal = await readDeltaJournal(
         this.directory,
         this.scopeId,
@@ -2508,11 +2504,6 @@ export class ChatDeltaJournalWriter {
         assertChatStorageIndexes,
       );
       assertJournalCovers(journal, checkpoint);
-      if (resumedPublishingRecords.length > 0)
-        this.restoreRecoveredCreatedFences(
-          resumedPublishingRecords,
-          checkpoint.indexes,
-        );
     }
     if (!checkpoint.marker) {
       await rm(join(this.directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
@@ -5172,8 +5163,8 @@ export class ChatDeltaJournalWriter {
       false,
       streamMetadata,
       referencedSegmentIds(nextLiveIndexTracking),
+      () => this.restoreRecoveredCreatedFences(records, indexes),
     );
-    this.restoreRecoveredCreatedFences(records, indexes);
     recordChatStorageDeltaJournalCheckpoint();
     await rm(workDirectory, { recursive: true, force: true });
     return {
@@ -5315,6 +5306,7 @@ export class ChatDeltaJournalWriter {
     alreadyRotated: boolean,
     metadata?: DeltaCheckpointMarker['metadata'],
     retainedLiveSegmentIds: ReadonlySet<string> = new Set(),
+    onIndexesPublished?: () => void,
   ): Promise<{ digest: string; journalBytes: number }> {
     const publish = (item: { path: string; sha256: string }): Promise<void> =>
       this.publishStagedStreamItem(item);
@@ -5341,6 +5333,7 @@ export class ChatDeltaJournalWriter {
       recordChatStorageAtomicReplacement(join(this.directory, name));
     }
     await fsyncDirectory(this.directory);
+    onIndexesPublished?.();
     await this.boundary('checkpoint-indexes-published');
     // One directory sync makes the rotation and the marker's removal durable.
     // Recovery accepts either surviving alone: a rotated journal under a
@@ -5392,7 +5385,7 @@ export class ChatDeltaJournalWriter {
     journal: DeltaJournalContents,
     checkpoint: DeltaCheckpointState,
     marker: DeltaCheckpointMarker,
-  ): Promise<readonly JournalCommit[]> {
+  ): Promise<void> {
     if (marker.targetRevision !== journal.lastRevision)
       throw new ChatDeltaJournalIntegrityError(
         'Interrupted checkpoint does not cover the whole journal',
@@ -5403,19 +5396,24 @@ export class ChatDeltaJournalWriter {
         journal.records.length === 0;
       const publishingRecords = rotated
         ? []
-        : recordsAfter(journal, checkpoint.revision);
+        : recordsAfter(journal, marker.fromRevision);
       await this.finishPublication(
         marker.targetRevision,
         journal.lastDigest,
         rotated,
         marker.metadata,
         referencedSegmentIds(checkpoint.liveIndexTracking),
+        () =>
+          this.restoreRecoveredCreatedFences(
+            publishingRecords,
+            checkpoint.indexes,
+          ),
       );
       await rm(join(this.directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
         recursive: true,
         force: true,
       });
-      return publishingRecords;
+      return;
     }
     const records = await this.withoutQuarantinedEchoes(
       recordsAfter(journal, checkpoint.revision),
@@ -5432,7 +5430,6 @@ export class ChatDeltaJournalWriter {
       true,
       checkpoint.liveIndexTracking,
     );
-    return [];
   }
 }
 

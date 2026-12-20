@@ -44,6 +44,7 @@ import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   BotsSidebarSection,
   MigrateToBotDialog,
+  NEW_BOT_COPY,
   NewBotDialog,
   type BotOpenOrigin,
   type BotRowStatus,
@@ -83,6 +84,11 @@ import { useBotUpdatesStore } from '@/stores/botUpdatesStore';
 import { BotShareDialogHost } from './share/BotShareDialogHost';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
+import {
+  leaveNewBotSetup,
+  startNewBotDraft,
+  useNewBotSetupStore,
+} from '@/stores/newBotSetupStore';
 
 const NO_STATUS: BotRowStatus = {};
 const WORKING = 1;
@@ -252,8 +258,13 @@ export function useDesktopBotsSidebar(
   } | null>(null);
   // The shown Bot's row carries the selection, whichever of its
   // conversations the page shows: its row is the one way into it (CAN-10248).
+  // While the New Bot setup shows, its draft row or its new Bot's row does.
+  const setup = useNewBotSetupStore((s) => s.setup);
+  const setupBotId = setup.kind === 'chat' ? setup.botId : null;
   const selectedBotId =
-    shownCustomBotId ?? (appAdvisorOpen ? APP_ADVISOR_BOT_ID : null);
+    setup.kind === 'chat'
+      ? setupBotId
+      : (shownCustomBotId ?? (appAdvisorOpen ? APP_ADVISOR_BOT_ID : null));
   const selectedPinnedProjectId =
     openedFrom !== null && openedFrom.botId === selectedBotId
       ? openedFrom.pinnedProjectId
@@ -308,6 +319,7 @@ export function useDesktopBotsSidebar(
   );
   const onOpenBot = useCallback(
     (botId: string, origin?: BotOpenOrigin): void => {
+      leaveNewBotSetup();
       setOpenedFrom(
         origin === undefined
           ? null
@@ -371,8 +383,22 @@ export function useDesktopBotsSidebar(
     visible && !isRemoteWindow(),
     snapshot,
   );
-  const { open: openNewBot } = newBot;
-  const onNewBot = useCallback((): void => openNewBot(), [openNewBot]);
+  // + opens the conversational New Bot setup (CAN-10617). The dialog stays
+  // mounted, opened by nothing, until CAN-10611's B7 removes it.
+  const onNewBot = useCallback((): void => startNewBotDraft(), []);
+  const draftRow = useMemo(
+    () =>
+      setup.kind === 'chat' && setup.botId === null
+        ? {
+            title: setup.named ? setup.name : NEW_BOT_COPY.newBot,
+            ...(setup.named ? { glyph: setup.glyph } : {}),
+            selected: true,
+            // The draft is already open: its row is the selection.
+            onOpen: (): void => {},
+          }
+        : undefined,
+    [setup],
+  );
   const onCollapsedChange = useCallback((next: boolean): void => {
     void desktopSidebarSectionsStore.setSectionCollapsed('bots', next);
   }, []);
@@ -400,6 +426,8 @@ export function useDesktopBotsSidebar(
         onOpenBot={onOpenBot}
         onOpenBotsList={onOpenBotsList}
         onOpenBotSettings={onOpenBotSettings}
+        {...(draftRow === undefined ? {} : { draftRow })}
+        {...(setupBotId === null ? {} : { firstBotId: setupBotId })}
         onShareBot={onShareBot}
         statusFor={statusFor}
         renderBotNotices={renderBotNotices}

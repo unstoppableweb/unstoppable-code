@@ -205,6 +205,7 @@ export function WorkspaceMultiSelectPicker<
                         renderOptionIcon(option)
                       ) : (
                         <ProjectAvatarBadge
+                          workspaceId={option.id}
                           kind={
                             option.isMultiRepo ? 'multi-repo' : 'single-repo'
                           }

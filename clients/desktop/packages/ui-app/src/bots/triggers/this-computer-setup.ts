@@ -15,7 +15,7 @@ import {
 } from '../../settings/messaging/this-computer-setup';
 
 /** The sources whose tab can set this computer up. */
-export type ThisComputerSetupSource = 'linear' | 'webhook';
+export type ThisComputerSetupSource = 'linear' | 'webhook' | 'telegram';
 
 export type ThisComputerSetupRunResult =
   | { readonly ok: true }

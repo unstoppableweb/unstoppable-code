@@ -54,11 +54,12 @@ import { chooseFilesForEvent } from '../lib/dialog-window';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import {
+  cleanupOrphanedEphemeralCoworkStages,
   discardDraftAttachmentsForIpc,
   deleteAttachmentForIpc,
   importAttachmentsForIpc,
   listAttachmentsForIpc,
-  workspaceItemsChannelScope,
+  resolveWorkspaceItemsChannelScope,
   type WorkspaceItemsDispatcher,
 } from '../canopy-runtime/workspace-item-attachments-dispatch';
 import {
@@ -93,6 +94,10 @@ function assertLocalDraftAttachmentAccess(
 export function registerWorkspaceItemHandlers(
   runtime: WorkspaceItemsIpcRuntime,
 ): void {
+  // Clean up any ephemeral Cowork attachment staging directories left behind by
+  // an interrupted prior process, independent of future imports (CAN-9912).
+  void cleanupOrphanedEphemeralCoworkStages().catch(() => undefined);
+
   // Notes and prompts: core.workspace.item.list, get, upsert and delete. Each
   // handler reads its fields first, so a missing payload keeps its legacy
   // TypeError.
@@ -282,10 +287,14 @@ export function registerWorkspaceItemHandlers(
     }
 
     // core.workspace.item.import; Cowork and App Advisor keep workspace-level
-    // attachments.
+    // attachments even when Electron's in-memory registry cache is cold.
+    const scope = await resolveWorkspaceItemsChannelScope(
+      req.projectId,
+      req.worktreeId,
+    );
     return {
       attachments: await importAttachmentsForIpc(runtime.dispatcher, caller, {
-        scope: workspaceItemsChannelScope(req.projectId, req.worktreeId),
+        scope,
         filePaths: selectedFilePaths,
         clipboardItems: req.clipboardItems ?? [],
       }),

@@ -104,7 +104,11 @@ import {
   createWorkspaceMetadataCommands,
   type WorkspaceMetadataCommands,
 } from './metadata';
-import type { W5WorkspaceCommandHost, W5WorkspaceManifestView } from './ports';
+import type {
+  W5AccountMcpRefs,
+  W5WorkspaceCommandHost,
+  W5WorkspaceManifestView,
+} from './ports';
 import { createWorkspacePrivateMemoryCommand } from './private-memory';
 import {
   createW5PluginDefaultsCommand,
@@ -297,6 +301,12 @@ export interface W5DaemonMetadataBindingOptions {
    * Without it the add is refused.
    */
   readonly normalizeWorkspaceConfig?: W5PluginMcpAccountHost['normalizeConfig'];
+  /**
+   * The host's account MCP list (CAN-10590): a plugins or Cowork save whose
+   * caller names its account resolves legacy `account:` refs from it.
+   * Absent, they are decided as they are stored or sent.
+   */
+  readonly accountMcpRefs?: W5AccountMcpRefs;
   /**
    * The conversion to single-repo's host reach (CAN-9912): the source
    * repository's root through the daemon's Git reader, and its
@@ -1042,6 +1052,9 @@ export function createW5DaemonMetadataBinding(
           ...commandHost(principalId, call),
           manifest: manifestRepository,
           storage: commandStorage,
+          ...(options.accountMcpRefs && {
+            accountMcpRefs: options.accountMcpRefs,
+          }),
           normalizeSelections: (value) => {
             if (!options.normalizePluginSelections)
               throw new CanopyOperationError({
@@ -1056,6 +1069,9 @@ export function createW5DaemonMetadataBinding(
           ...commandHost(principalId, call),
           manifest: manifestRepository,
           storage: commandStorage,
+          ...(options.accountMcpRefs && {
+            accountMcpRefs: options.accountMcpRefs,
+          }),
           normalizeConfig: (manifest) => {
             if (!options.normalizeWorkspaceConfig)
               throw new CanopyOperationError({
@@ -1196,6 +1212,9 @@ export function createW5DaemonMetadataBinding(
           storage: { manifest: storage.workspaceManifest },
           ...(options.coworkWorkEntryBaseline && {
             workEntryBaseline: options.coworkWorkEntryBaseline,
+          }),
+          ...(options.accountMcpRefs && {
+            accountMcpRefs: options.accountMcpRefs,
           }),
           normalizePluginSelections: (selections) => {
             if (!options.normalizePluginSelections)

@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -10,10 +11,14 @@ import {
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import { TRUNCATION_MARKER_BYTES } from '@canopy/core-runtime/node/terminal';
+import { TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL } from '@canopy/protocol/terminal';
 import {
   createWorkerTerminalHandlers,
+  TerminalHostRequestError,
   TerminalHostSupervisor,
+  type TerminalHostLaunch,
   type TerminalHostProcess,
+  type TerminalHostTerminal,
 } from '@canopy/core-runtime/node/terminal/host';
 import {
   TerminalRecordAuthority,
@@ -40,6 +45,11 @@ import {
   WORKER_TERMINAL_STREAM_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { DAEMON_TERMINAL_HOST_ENTRY } from '@canopy/core-platform/execution-host/daemon-payload';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import {
+  ProvenProcessGroups,
+  type ProcessGroupTableReader,
+} from '@canopy/core-platform/execution-host/process-group';
 import {
   accountExecutionHost,
   type DaemonExecutionAccounting,
@@ -98,6 +108,11 @@ export interface DaemonTerminalOptions {
   /** The host's directory flush after each record install. */
   readonly flushDirectorySync: (directory: string) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
+  /**
+   * Tests only: give every Claude worker spawn its own private terminal host
+   * (the win32 default; see {@link createDaemonTerminalRuntime}).
+   */
+  readonly isolateManagedTerminalHosts?: boolean;
 }
 
 function rootNotFound(): CanopyOperationError {
@@ -109,6 +124,90 @@ function rootNotFound(): CanopyOperationError {
   });
 }
 
+export interface VerifiedTerminalProcessGroupReaper {
+  readonly own: (
+    pid: number,
+    members?: ReadonlyArray<readonly [number, string]>,
+  ) => void;
+  readonly release: (pid: number) => void;
+  readonly kill: (pid: number) => Promise<void>;
+  readonly drainPendingKills: () => Promise<void>;
+}
+
+/** Verifies POSIX PTY groups by `(pid, startTime)` before `-pid` SIGKILL. */
+export function createVerifiedTerminalProcessGroupReaper(
+  opts: {
+    readonly platform?: NodeJS.Platform;
+    readonly read?: ProcessGroupTableReader;
+    readonly kill?: (pid: number, signal: NodeJS.Signals) => void;
+    readonly log?: (message: string) => void;
+  } = {},
+): VerifiedTerminalProcessGroupReaper {
+  const os = opts.platform ?? hostOperatingSystem();
+  const supported = (pid: number): boolean =>
+    (os === 'linux' || os === 'darwin') && Number.isSafeInteger(pid) && pid > 1;
+  let seq = 0;
+  const entries = new Map<number, { token: number; killing: boolean }>();
+  const pending = new Set<Promise<void>>();
+  const groups = new ProvenProcessGroups({
+    max: 256,
+    log: opts.log ?? ((): void => undefined),
+    ...(opts.read && { read: opts.read }),
+    ...(opts.kill && { kill: opts.kill }),
+    onRefresh: ({ gone }): void => {
+      for (const pid of gone) {
+        if (!entries.get(pid)?.killing) entries.delete(pid);
+      }
+    },
+  });
+  const drop = (pid: number): void => {
+    entries.delete(pid);
+    groups.release(pid);
+  };
+  return {
+    own: (pid, members): void => {
+      if (!supported(pid)) return;
+      const hasProof = members !== undefined && members.length > 0;
+      const existing = entries.get(pid);
+      if (!hasProof && existing && !existing.killing && groups.has(pid)) return;
+      const declared = hasProof
+        ? groups.adopt(
+            pid,
+            members.map(([p, s]): [number, string] => [p, s]),
+          )
+        : groups.declare(pid);
+      if (!declared) return;
+      entries.set(pid, { token: ++seq, killing: false });
+      if (!hasProof) void groups.refresh().catch(() => undefined);
+    },
+    release: (pid): void => {
+      if (supported(pid)) drop(pid);
+    },
+    kill: (pid): Promise<void> => {
+      const entry = entries.get(pid);
+      if (!supported(pid) || !entry || entry.killing || !groups.has(pid))
+        return Promise.resolve();
+      entry.killing = true;
+      const { token } = entry;
+      const task = groups
+        .refresh()
+        .then(({ proven }) => {
+          if (entries.get(pid)?.token === token && proven.includes(pid))
+            groups.signal('SIGKILL', [pid]);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (entries.get(pid)?.token === token) drop(pid);
+          pending.delete(task);
+        });
+      pending.add(task);
+      return task;
+    },
+    drainPendingKills: (): Promise<void> =>
+      Promise.allSettled(pending).then(() => undefined),
+  };
+}
+
 /**
  * `worker.terminal.*` over a supervised terminal host process (CAN-5088).
  * The host is this daemon relaunched in its execution host entry mode, in
@@ -117,40 +216,156 @@ function rootNotFound(): CanopyOperationError {
  * service stops it in phase 5, killing every terminal first: terminals hold
  * no keep-alive obligation (D4), so they end with the daemon.
  */
-export function createDaemonTerminalModule(
+/**
+ * In-process managed-terminal port backed by the daemon's supervised terminal
+ * host (CAN-9909 B4). Used by the daemon Claude worker runner to launch and
+ * stop exact-environment managed commands without routing through the public
+ * `worker.terminal.create` wire operation.
+ */
+export interface DaemonManagedTerminalPort {
+  spawn(request: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly cwd: string;
+    readonly executable: string;
+    readonly args: readonly string[];
+    readonly env: Readonly<Record<string, string>>;
+    readonly title: string;
+    readonly chatId?: string;
+    readonly sessionKey?: string;
+    readonly cols?: number;
+    readonly rows?: number;
+    readonly onExit?: (exit: {
+      readonly exitCode: number | null;
+      readonly signal: string | null;
+    }) => void;
+    /** Fences the create at the host before its OS spawn. */
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly terminalId: string;
+    readonly unsubscribeExit?: () => void;
+  }>;
+  kill(terminalId: string, signal?: string): Promise<void>;
+  release(terminalId: string, signal?: string): Promise<void>;
+  /** See {@link classifyManagedTerminalSpawnError}. */
+  classifySpawnError(error: unknown): 'no_terminal' | 'unconfirmed';
+  onExit(
+    terminalId: string,
+    listener: (exit: {
+      readonly exitCode: number | null;
+      readonly signal: string | null;
+    }) => void,
+  ): () => void;
+}
+
+export interface DaemonTerminalRuntime {
+  readonly module: RuntimeModule;
+  readonly managed: DaemonManagedTerminalPort;
+}
+
+/**
+ * The supervisor's `unavailable` answer for a create it fenced before the
+ * OS spawn; the managed port throws the same error for a create aborted
+ * before it reached the supervisor.
+ */
+const ABORTED_CREATE_MESSAGE = 'The terminal host request was aborted.';
+
+/**
+ * The supervisor's own `failed` answers to a create whose PTY may still be
+ * alive (CAN-9909 #14863): the host stopped answering or died mid-create, a
+ * cancelled create's release was never confirmed, or its leader exited
+ * before the drain was confirmed. Kept in step with supervisor.ts by the
+ * runner hardening golden.
+ */
+export const UNCONFIRMED_SPAWN_FAILURES: readonly string[] = [
+  'The terminal host did not answer create.',
+  'The terminal host stopped during create.',
+  'The terminal host stopped before confirming release.',
+  'Cancelled terminal exited before confirmed drain.',
+];
+const UNCONFIRMED_SPAWN_FAILURE_PREFIX =
+  'Failed to release cancelled terminal:';
+
+/**
+ * Classifies a rejected managed create for the Claude worker spawn
+ * lifecycle, which removes the run's runtime folder only for `no_terminal`.
+ * `no_terminal`: the host refused the create (any host-reported error), the
+ * create was fenced before its OS spawn (`unavailable`), or a cancelled
+ * create's PTY was released and its drain confirmed. `unconfirmed`: anything
+ * the supervisor could not confirm (see {@link UNCONFIRMED_SPAWN_FAILURES})
+ * or an error that is not the supervisor's; the folder then stays.
+ */
+export function classifyManagedTerminalSpawnError(
+  error: unknown,
+): 'no_terminal' | 'unconfirmed' {
+  if (!(error instanceof TerminalHostRequestError)) return 'unconfirmed';
+  const { code, message } = error.error;
+  if (code !== 'failed') return 'no_terminal';
+  return UNCONFIRMED_SPAWN_FAILURES.includes(message) ||
+    message.startsWith(UNCONFIRMED_SPAWN_FAILURE_PREFIX)
+    ? 'unconfirmed'
+    : 'no_terminal';
+}
+
+export function createDaemonTerminalRuntime(
   options: DaemonTerminalOptions,
-): RuntimeModule {
-  const supervisor = new TerminalHostSupervisor({
-    launch: (): TerminalHostProcess =>
-      accountExecutionHost(
-        options.accounting,
-        options.hosts.launch({
-          entry: DAEMON_TERMINAL_HOST_ENTRY,
-          serviceName: 'Terminal host',
-          budget: DAEMON_TERMINAL_HOST_BUDGET,
-        }),
-        {
-          family: 'terminal',
-          label: 'Terminal host',
-          groupId: 'terminal',
-          kind: 'terminal',
-        },
-      ),
-    killProcessGroup: (pid): void => {
-      // The PTY leads its own process group; its pid alone when that is gone.
-      for (const target of [-pid, pid])
-        try {
-          process.kill(target, 'SIGKILL');
-          return;
-        } catch {
-          // Already gone, or not ours to signal: try the next form.
-        }
-    },
-    onHostExit: ({ code, lost, expected }): void => {
-      if (!expected && lost.length > 0)
-        options.onHostLost?.({ code, lost: lost.length });
-    },
-  });
+): DaemonTerminalRuntime {
+  const platform = hostOperatingSystem() ?? undefined;
+  // Each supervisor owns its verified process-group reaper (CAN-9909 #14863),
+  // so no host's pid bookkeeping can touch another's; stop drains them all.
+  const reapers: ReturnType<typeof createVerifiedTerminalProcessGroupReaper>[] =
+    [];
+  const createSupervisor = (label: string): TerminalHostSupervisor => {
+    const reaper = createVerifiedTerminalProcessGroupReaper({
+      ...(platform && { platform }),
+      log: (message) => options.log?.(message, {}),
+    });
+    reapers.push(reaper);
+    return new TerminalHostSupervisor({
+      ...(platform && { platform }),
+      launch: (): TerminalHostProcess =>
+        accountExecutionHost(
+          options.accounting,
+          options.hosts.launch({
+            entry: DAEMON_TERMINAL_HOST_ENTRY,
+            serviceName: label,
+            budget: DAEMON_TERMINAL_HOST_BUDGET,
+          }),
+          {
+            family: 'terminal',
+            label,
+            groupId: 'terminal',
+            kind: 'terminal',
+          },
+        ),
+      ownProcessGroup: (pid, members): void => reaper.own(pid, members),
+      releaseProcessGroup: (pid): void => reaper.release(pid),
+      killProcessGroup: (pid): void => {
+        void reaper.kill(pid);
+      },
+      onHostExit: ({ code, lost, expected }): void => {
+        if (!expected && lost.length > 0)
+          options.onHostLost?.({ code, lost: lost.length });
+      },
+    });
+  };
+  const supervisor = createSupervisor('Terminal host');
+  // Owner-only daemon Claude worker PTYs (CAN-9909 B4) run on private
+  // supervisors, never visible to interface-facing
+  // worker.terminal.{list,get,attach,write,resize,kill}; hosts start lazily
+  // on first spawn. On Windows each worker spawn gets its own host: the
+  // supervisor retires a host whose cancelled create was drained (reparented
+  // descendants can outlive taskkill inside its Job Object), and a shared
+  // host would take every other worker's terminal with it.
+  const isolateManagedHosts =
+    options.isolateManagedTerminalHosts ?? platform === 'win32';
+  const sharedManagedSupervisor = createSupervisor(
+    'Claude worker terminal host',
+  );
+  const isolatedManagedSupervisors = new Set<TerminalHostSupervisor>();
+  const managedByTerminal = new Map<string, TerminalHostSupervisor>();
+  const managedSupervisorFor = (terminalId: string): TerminalHostSupervisor =>
+    managedByTerminal.get(terminalId) ?? sharedManagedSupervisor;
   // The one writer of every worktree terminal record (CAN-7051): in this
   // module, never in the PTY host, which only reports.
   const authority = new TerminalRecordAuthority({
@@ -324,7 +539,7 @@ export function createDaemonTerminalModule(
     }
     return recordOperation(run);
   };
-  return defineRuntimeModule({
+  const module = defineRuntimeModule({
     name: 'worker.terminal',
     plane: 'worker',
     services: [
@@ -338,12 +553,24 @@ export function createDaemonTerminalModule(
             signal.addEventListener('abort', fenceRecordWrites, { once: true });
             if (signal.aborted) fenceRecordWrites();
             try {
-              await supervisor.stop(signal);
+              await Promise.allSettled(
+                [
+                  supervisor,
+                  sharedManagedSupervisor,
+                  ...isolatedManagedSupervisors,
+                ].map((each) => each.stop(signal)),
+              );
             } finally {
               fenceRecordWrites();
               signal.removeEventListener('abort', fenceRecordWrites);
             }
-            await options.hosts.shutdown();
+            try {
+              await options.hosts.shutdown();
+            } finally {
+              await Promise.all(
+                reapers.map((reaper) => reaper.drainPendingKills()),
+              );
+            }
             await options.shutdown?.();
           },
         },
@@ -422,4 +649,118 @@ export function createDaemonTerminalModule(
     },
     schemaRevisions: WORKER_TERMINAL_SCHEMA_REVISIONS,
   });
+
+  const managed: DaemonManagedTerminalPort = {
+    async spawn(request): Promise<{
+      readonly terminalId: string;
+      readonly unsubscribeExit?: () => void;
+    }> {
+      if (request.signal?.aborted) {
+        throw new TerminalHostRequestError({
+          code: 'unavailable',
+          message: ABORTED_CREATE_MESSAGE,
+        });
+      }
+      const launch: TerminalHostLaunch = {
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        root: request.cwd,
+        cwd: request.cwd,
+        environment: { ...request.env },
+        exactEnvironment: true,
+        shell: {
+          shell: request.executable,
+          args: [...request.args],
+          shellBasename: basename(request.executable),
+        },
+        managedCommand: {
+          executable: request.executable,
+          args: [...request.args],
+          title: request.title,
+          kind: 'claude-worker',
+          focusOnSpawn: false,
+          ...(request.chatId !== undefined && { chatId: request.chatId }),
+          ...(request.sessionKey !== undefined && {
+            sessionKey: request.sessionKey,
+          }),
+        },
+        persist: false,
+      };
+      let unsubscribeExit: (() => void) | undefined;
+      const managedSupervisor = isolateManagedHosts
+        ? createSupervisor('Claude worker terminal host')
+        : sharedManagedSupervisor;
+      if (isolateManagedHosts)
+        isolatedManagedSupervisors.add(managedSupervisor);
+      // An isolated host idles out on its own once its terminal is gone; the
+      // runtime only drops its reference when that terminal exits.
+      const forget = (terminalId?: string): void => {
+        if (terminalId !== undefined) managedByTerminal.delete(terminalId);
+        if (isolateManagedHosts)
+          isolatedManagedSupervisors.delete(managedSupervisor);
+      };
+      let created: TerminalHostTerminal;
+      try {
+        created = await managedSupervisor.create(
+          launch,
+          request.cols ?? 120,
+          request.rows ?? 40,
+          // Runs before held reports and exits arrive, so neither the
+          // caller's exit listener nor the host bookkeeping misses an exit.
+          (terminal): void => {
+            const targetId = terminal.session.id;
+            managedByTerminal.set(targetId, managedSupervisor);
+            const stopTracking = managedSupervisor.onEvent((event) => {
+              if (event.type !== 'exit' || event.terminalId !== targetId)
+                return;
+              stopTracking();
+              forget(targetId);
+            });
+            const onExit = request.onExit;
+            if (!onExit) return;
+            unsubscribeExit = managedSupervisor.onEvent((event) => {
+              if (event.type !== 'exit' || event.terminalId !== targetId)
+                return;
+              onExit({ exitCode: event.exitCode, signal: event.signal });
+            });
+          },
+          request.signal,
+        );
+      } catch (error) {
+        forget();
+        throw error;
+      }
+      return {
+        terminalId: created.session.id,
+        ...(unsubscribeExit && { unsubscribeExit }),
+      };
+    },
+    async kill(
+      terminalId: string,
+      signal: string = TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+    ): Promise<void> {
+      await managedSupervisorFor(terminalId).kill(terminalId, signal);
+    },
+    async release(
+      terminalId: string,
+      signal: string = TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+    ): Promise<void> {
+      await managedSupervisorFor(terminalId).release(terminalId, signal);
+    },
+    classifySpawnError: classifyManagedTerminalSpawnError,
+    onExit(terminalId, listener): () => void {
+      return managedSupervisorFor(terminalId).onEvent((event) => {
+        if (event.type !== 'exit' || event.terminalId !== terminalId) return;
+        listener({ exitCode: event.exitCode, signal: event.signal });
+      });
+    },
+  };
+
+  return { module, managed };
+}
+
+export function createDaemonTerminalModule(
+  options: DaemonTerminalOptions,
+): RuntimeModule {
+  return createDaemonTerminalRuntime(options).module;
 }

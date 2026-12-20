@@ -37,7 +37,10 @@ import {
   portableSkillRef,
   type ShareablePluginCatalog,
 } from './shareable-plugin-resolution';
-import { mcpSelectionToPortableIdentity } from '../mcp/share-requirement';
+import {
+  mcpSelectionToPortableIdentity,
+  portableMcpMetadataLookupOnce,
+} from '../mcp/share-requirement';
 
 export interface WorkspaceTemplateAuthoringDependencies {
   loadCatalog(): Promise<ShareablePluginCatalog>;
@@ -80,7 +83,13 @@ export async function mapPluginSelectionsToPortable(
     WorkspaceTemplateAuthoringDependencies,
     'loadCatalog' | 'loadCollection'
   > = defaultDependencies,
+  options: {
+    /** False for a caller that drops `mcpServers`, so it reads no index. */
+    readonly includeMcpServers?: boolean;
+  } = {},
 ): Promise<PortablePluginSelections> {
+  const includeMcpServers = options.includeMcpServers !== false;
+  const mcpLookup = portableMcpMetadataLookupOnce();
   const collections = await Promise.all(
     selections.collectionIds.map(async (id) => ({
       id,
@@ -100,8 +109,11 @@ export async function mapPluginSelectionsToPortable(
     ]),
   );
   const mcpServers = new Map<string, { name: string; catalogId?: string }>();
-  for (const ref of selections.mcpServerRefs ?? []) {
-    mcpServers.set(ref.serverId, await mcpSelectionToPortableIdentity(ref));
+  for (const ref of includeMcpServers ? (selections.mcpServerRefs ?? []) : []) {
+    mcpServers.set(
+      ref.serverId,
+      await mcpSelectionToPortableIdentity(ref, mcpLookup),
+    );
   }
   const unresolved = new Set<string>();
   for (const { id, collection } of collections) {
@@ -115,8 +127,11 @@ export async function mapPluginSelectionsToPortable(
     for (const ref of collection.plugins) {
       plugins.set(`${ref.marketplaceId}/${ref.pluginName}`, ref);
     }
-    for (const ref of collection.mcpServers) {
-      mcpServers.set(ref.serverId, await mcpSelectionToPortableIdentity(ref));
+    for (const ref of includeMcpServers ? collection.mcpServers : []) {
+      mcpServers.set(
+        ref.serverId,
+        await mcpSelectionToPortableIdentity(ref, mcpLookup),
+      );
     }
   }
   const catalog = await dependencies.loadCatalog();

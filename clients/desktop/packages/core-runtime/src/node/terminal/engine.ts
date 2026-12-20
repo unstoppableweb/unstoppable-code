@@ -282,6 +282,7 @@ interface CreateTerminalRecordOptions {
   initialCommand?: string;
   restoredShell?: ResolvedTerminalShell;
   environmentOverride?: TerminalEnvironment;
+  exactEnvironment?: boolean;
 }
 
 export interface TerminalEngineOptions extends TerminalAttachmentsOptions {
@@ -392,7 +393,9 @@ function buildPtySpawnOptions(
   platform: PlatformOperatingSystem | null,
 ): TerminalPtySpawnOptions {
   const baseOptions: TerminalPtySpawnOptions = {
-    name: 'xterm-256color',
+    // POSIX node-pty writes `name` into the child's TERM: keep the requested
+    // one so an exact environment reaches the child unchanged.
+    name: options.env.TERM ?? 'xterm-256color',
     cols: options.cols,
     rows: options.rows,
     cwd: options.cwd,
@@ -809,37 +812,46 @@ export class TerminalEngine
     const cwd =
       options.cwd ??
       this.host.workspace.worktreeCwd(projectId, worktreeId, selectedRepoId);
-    const mergedEnv = options.environmentOverride ?? {
-      ...this.host.environment.base(),
-      ...this.host.environment.worktree(projectId, worktreeId),
-    };
-    const processEnv = managedCommand
-      ? prependPathEntries(
-          sanitizeManagedBaseEnv(mergedEnv),
-          managedCommand.pathPrepend,
-        )
-      : mergedEnv;
-    const shellEnv =
-      managedCommand === undefined &&
-      platform === 'darwin' &&
-      shellBasename === 'bash'
-        ? { BASH_SILENCE_DEPRECATION_WARNING: '1' }
-        : {};
-    // This is the agent's payload environment. Private-Node hook stubs scrub
-    // their own startup variables without removing the agent's CA/tool settings.
-    const env = {
-      ...processEnv,
-      TERM: 'xterm-256color',
-      COLORTERM: 'truecolor',
-      // A caller-supplied environment keeps its locale (a daemon's own may
-      // differ); in process both are the app's.
-      LANG:
-        options.environmentOverride?.LANG ??
-        this.host.environment.variable('LANG') ??
-        DEFAULT_LANG,
-      ...shellEnv,
-      ...(managedCommand?.env ?? {}),
-    };
+    let env: TerminalEnvironment;
+    if (options.exactEnvironment === true && options.environmentOverride) {
+      // Exact-environment launches (e.g. daemon Claude workers built by
+      // B3a-v2's buildClaudeWorkerLaunch) carry a complete allowlisted env:
+      // never merge host.environment, never rewrite TERM/COLORTERM/LANG, and
+      // never double-prepend pathPrepend.
+      env = { ...options.environmentOverride };
+    } else {
+      const mergedEnv = options.environmentOverride ?? {
+        ...this.host.environment.base(),
+        ...this.host.environment.worktree(projectId, worktreeId),
+      };
+      const processEnv = managedCommand
+        ? prependPathEntries(
+            sanitizeManagedBaseEnv(mergedEnv),
+            managedCommand.pathPrepend,
+          )
+        : mergedEnv;
+      const shellEnv =
+        managedCommand === undefined &&
+        platform === 'darwin' &&
+        shellBasename === 'bash'
+          ? { BASH_SILENCE_DEPRECATION_WARNING: '1' }
+          : {};
+      // This is the agent's payload environment. Private-Node hook stubs scrub
+      // their own startup variables without removing the agent's CA/tool settings.
+      env = {
+        ...processEnv,
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+        // A caller-supplied environment keeps its locale (a daemon's own may
+        // differ); in process both are the app's.
+        LANG:
+          options.environmentOverride?.LANG ??
+          this.host.environment.variable('LANG') ??
+          DEFAULT_LANG,
+        ...shellEnv,
+        ...(managedCommand?.env ?? {}),
+      };
+    }
 
     let pty: TerminalPty;
     try {
@@ -998,6 +1010,9 @@ export class TerminalEngine
       restoredShell: request.shell,
       initialCommand: request.initialCommand,
       environmentOverride: request.environment,
+      ...(request.exactEnvironment !== undefined && {
+        exactEnvironment: request.exactEnvironment,
+      }),
     });
     const session = this.registerRecord(record);
     if (request.initialCommand) {

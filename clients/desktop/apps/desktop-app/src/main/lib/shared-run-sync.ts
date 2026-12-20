@@ -270,6 +270,11 @@ export async function shareRun(
       blockedByOrganizationNames: ingested.organizationNames,
     };
   }
+  if (ingested.status === 'incomplete') {
+    throw new Error(
+      `Failed to sync the full session for sharing: ${ingested.reason}`,
+    );
+  }
   if (ingested.status !== 'ok') {
     throw new Error(
       'Failed to sync the session for sharing; no shareable turns were ingested.',

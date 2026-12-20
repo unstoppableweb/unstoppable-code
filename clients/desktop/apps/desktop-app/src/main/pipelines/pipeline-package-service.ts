@@ -263,7 +263,14 @@ import {
   getMcpServerStatusByCatalogId,
   getMcpServerStatusByName,
 } from '../mcp/connection-status';
-import { mcpSelectionToEnvironmentRequirement } from '../mcp/share-requirement';
+import {
+  deviceIndexOnce,
+  type McpDeviceIndex,
+} from '../lib/daemon-mcp-server-route';
+import {
+  mcpSelectionToEnvironmentRequirement,
+  portableMcpMetadataLookupOnce,
+} from '../mcp/share-requirement';
 import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-servers';
 import { getOllamaService } from '../ollama/service';
 import { isCursorRuntimeAvailable } from '../cursor/runtime-availability';
@@ -2011,6 +2018,14 @@ export async function analyzeSubjectCapabilityPackage(
         )
         .map((entry) => entry.id);
     }
+    // One device index read for the analysis's MCP selections. It runs before
+    // the dismissal save, so a refused read leaves saved dismissals unchanged.
+    const mcpLookup = portableMcpMetadataLookupOnce();
+    const mcpRequirements = await Promise.all(
+      effectiveSelections.mcpServerRefs.map((server) =>
+        mcpSelectionToEnvironmentRequirement(server, mcpLookup),
+      ),
+    );
     const subjectDismissalScope = parseSubjectDismissalScope(input.scopeKey);
     const dismissedInvocations = await resolveDismissedInvocations(
       subjectDismissalScope,
@@ -2037,11 +2052,7 @@ export async function analyzeSubjectCapabilityPackage(
         })),
       environmentRequirements: [
         ...(input.environmentRequirements ?? []),
-        ...(await Promise.all(
-          effectiveSelections.mcpServerRefs.map((server) =>
-            mcpSelectionToEnvironmentRequirement(server),
-          ),
-        )),
+        ...mcpRequirements,
       ],
       dismissedInvocations,
     });
@@ -4119,8 +4130,11 @@ export async function getAutomationCapabilityPackageReadiness(input: {
   return {
     ...(await evaluatePipelinePackageRequirements(
       download.manifest.environmentRequirements,
-      (requirement) =>
-        probePipelinePackageRequirement(requirement, { allowCloudCredentials }),
+      (requirement, batch) =>
+        probePipelinePackageRequirement(requirement, {
+          allowCloudCredentials,
+          ...batch,
+        }),
     )),
     includedResources: download.manifest.resources.map((resource) => ({
       id: resource.id,
@@ -5288,6 +5302,9 @@ async function refineDaemonPackageReadiness(
   }
   // Main's execution PATH is authoritative for desktop runs. Re-probe here
   // even when the daemon's result differs; its probe serves protocol callers.
+  const probe = batchedRequirementProbe((requirement, batch) =>
+    probePipelinePackageRequirement(requirement, { ...options, ...batch }),
+  );
   const refined = await Promise.all(
     readiness.requirements.map(async (requirement) => {
       if (
@@ -5302,7 +5319,7 @@ async function refineDaemonPackageReadiness(
       ) {
         return {
           ...requirement,
-          ...(await probePipelinePackageRequirement(requirement, options)),
+          ...(await probe(requirement)),
         };
       }
       return requirement;
@@ -5324,16 +5341,137 @@ export type RequirementAvailability = Pick<
   'status' | 'detail'
 >;
 
+/** A readiness batch's shared reads, each made once on first use. */
+export interface RequirementProbeBatch {
+  /** The device MCP index, so a batch's MCP requirements read it once. */
+  readonly mcpIndex: McpDeviceIndex;
+  /** Ends the batch's daemon MCP reads early; see {@link RequirementBatchOptions}. */
+  readonly mcpReadSignal?: AbortSignal;
+}
+
+export interface RequirementBatchOptions {
+  /**
+   * Once it aborts, the batch's daemon MCP reads refuse and every MCP row
+   * still pending reads unknown, so no MCP lookup can outlast the caller's
+   * own deadline.
+   */
+  readonly mcpReadSignal?: AbortSignal;
+}
+
+export type PipelinePackageRequirementProbe = (
+  requirement: PipelinePackageEnvironmentRequirement,
+  batch: RequirementProbeBatch,
+) => Promise<RequirementAvailability>;
+
+/** Requirement probes one batch keeps in flight at once. */
+export const REQUIREMENT_PROBE_CONCURRENCY = 8;
+
+/**
+ * Of those, the most MCP probes: they wait on the daemon, so a stalled read
+ * never holds a slot another probe needs.
+ */
+const MCP_REQUIREMENT_PROBE_CONCURRENCY = REQUIREMENT_PROBE_CONCURRENCY / 2;
+
+function probeSlots(limit: number): {
+  take(): Promise<void>;
+  free(): void;
+} {
+  const waiting: Array<() => void> = [];
+  let taken = 0;
+  return {
+    take: async () => {
+      if (taken < limit) taken += 1;
+      else await new Promise<void>((resolve) => waiting.push(resolve));
+    },
+    // A freed slot goes straight to the next probe waiting.
+    free: () => {
+      const next = waiting.shift();
+      if (next) next();
+      else taken -= 1;
+    },
+  };
+}
+
+/**
+ * `answer`, or unknown as soon as `signal` aborts. The abandoned probe runs
+ * on in the background; nothing waits for it.
+ */
+async function unknownOnAbort(
+  answer: Promise<RequirementAvailability>,
+  signal: AbortSignal,
+): Promise<RequirementAvailability> {
+  let abandon = (): void => undefined;
+  const aborted = new Promise<RequirementAvailability>((resolve) => {
+    abandon = (): void => resolve(UNKNOWN_REQUIREMENT);
+    if (signal.aborted) abandon();
+    else signal.addEventListener('abort', abandon, { once: true });
+  });
+  try {
+    return await Promise.race([answer, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abandon);
+  }
+}
+
+/**
+ * One readiness batch's probe (CAN-10589): `probe` once per kind and name
+ * (all a probe reads), at most {@link REQUIREMENT_PROBE_CONCURRENCY} at a
+ * time, every MCP requirement sharing one device index read. A manifest may
+ * list any number of requirements, and each MCP one is a daemon read. MCP
+ * probes hold at most half the slots, and once `mcpReadSignal` aborts every
+ * MCP probe still pending reads unknown, whatever it waits on.
+ */
+export function batchedRequirementProbe(
+  probe: PipelinePackageRequirementProbe,
+  options: RequirementBatchOptions = {},
+): (
+  requirement: PipelinePackageEnvironmentRequirement,
+) => Promise<RequirementAvailability> {
+  const { mcpReadSignal } = options;
+  const batch: RequirementProbeBatch = {
+    mcpIndex: deviceIndexOnce({ signal: mcpReadSignal }),
+    mcpReadSignal,
+  };
+  const answers = new Map<string, Promise<RequirementAvailability>>();
+  const slots = probeSlots(REQUIREMENT_PROBE_CONCURRENCY);
+  const mcpSlots = probeSlots(MCP_REQUIREMENT_PROBE_CONCURRENCY);
+  const run = async (
+    requirement: PipelinePackageEnvironmentRequirement,
+  ): Promise<RequirementAvailability> => {
+    const mcp = requirement.kind === 'mcp';
+    if (mcp) await mcpSlots.take();
+    await slots.take();
+    try {
+      return await probe(requirement, batch);
+    } finally {
+      slots.free();
+      if (mcp) mcpSlots.free();
+    }
+  };
+  return (requirement) => {
+    const key = `${requirement.kind}:${requirement.displayName}`;
+    const known = answers.get(key);
+    if (known) return known;
+    const ran = run(requirement);
+    const answer =
+      requirement.kind === 'mcp' && mcpReadSignal
+        ? unknownOnAbort(ran, mcpReadSignal)
+        : ran;
+    answers.set(key, answer);
+    return answer;
+  };
+}
+
 export async function evaluatePipelinePackageRequirements(
   requirements: readonly PipelinePackageEnvironmentRequirement[],
-  probe: (
-    requirement: PipelinePackageEnvironmentRequirement,
-  ) => Promise<RequirementAvailability>,
+  probe: PipelinePackageRequirementProbe,
+  options?: RequirementBatchOptions,
 ): Promise<PipelinePackageReadiness> {
+  const batched = batchedRequirementProbe(probe, options);
   const resolved = await Promise.all(
     requirements.map(async (requirement) => ({
       ...requirement,
-      ...(await probe(requirement)),
+      ...(await batched(requirement)),
     })),
   );
   return {
@@ -5442,9 +5580,18 @@ async function probePipelinePackageModel(
   };
 }
 
+/**
+ * One requirement's availability; any failed probe, a refused device MCP
+ * read included, is unknown.
+ */
 export async function probePipelinePackageRequirement(
   requirement: PipelinePackageEnvironmentRequirement,
-  options?: { readonly allowCloudCredentials?: boolean },
+  options?: {
+    readonly allowCloudCredentials?: boolean;
+    /** The batch's device MCP index; see {@link batchedRequirementProbe}. */
+    readonly mcpIndex?: McpDeviceIndex;
+    readonly mcpReadSignal?: AbortSignal;
+  },
 ): Promise<RequirementAvailability> {
   try {
     if (requirement.kind === 'connector') {
@@ -5465,12 +5612,18 @@ export async function probePipelinePackageRequirement(
       if (options?.allowCloudCredentials === false) {
         return UNKNOWN_REQUIREMENT;
       }
+      const signal = options?.mcpReadSignal;
+      const lookup = {
+        index: options?.mcpIndex ?? deviceIndexOnce({ signal }),
+        signal,
+      };
       const byCatalogId = await getMcpServerStatusByCatalogId(
         requirement.displayName,
+        lookup,
       );
       return mcpRequirementAvailability(
         byCatalogId ??
-          (await getMcpServerStatusByName(requirement.displayName)),
+          (await getMcpServerStatusByName(requirement.displayName, lookup)),
       );
     }
 

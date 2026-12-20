@@ -14,17 +14,21 @@ import {
 } from '../catalog/mcp-server-security';
 import {
   VAULT_FAMILY_EXECUTION_PURPOSE,
-  type DaemonVaultFamily,
   type DaemonVaultFamilyRow,
+  type VaultCredentialKind,
 } from './families';
 import type { VaultFamilyAuthority } from './github-credential-authority';
 import type { UserEnvironmentExecutionSource } from './user-environment-copy';
 
-/** Which family holds each integration token. */
-const INTEGRATION_TOKEN_FAMILIES = Object.freeze({
-  'github-pat': 'github-pat',
-  linear: 'linear-token',
-} as const satisfies Record<string, DaemonVaultFamily>);
+/**
+ * Which credential kind each integration token is. The composed row of that
+ * kind holds it: the Linear mirror today, `linear-token.owned` once L-3b
+ * activates it (CAN-10593), so the reader follows the custody switch.
+ */
+const INTEGRATION_TOKEN_KINDS = Object.freeze({
+  'github-pat': 'github.pat',
+  linear: 'linear.apiToken',
+} as const satisfies Record<string, VaultCredentialKind>);
 
 export interface VaultFamilyExecutionSource {
   readonly row: DaemonVaultFamilyRow;
@@ -107,13 +111,14 @@ async function readMcpServer(
 export function createDaemonExecutionSecretReader(
   options: DaemonExecutionSecretReaderOptions,
 ): ExecutionSecretReader {
-  const families = new Map<DaemonVaultFamily, VaultFamilyAuthority>();
+  const families = new Map<VaultCredentialKind, VaultFamilyAuthority>();
   for (const { row, authority } of options.families ?? [])
     if (
       row.state === 'active' &&
+      row.wire.op === 'credential.set' &&
       row.readPurposes.includes(VAULT_FAMILY_EXECUTION_PURPOSE)
     )
-      families.set(row.family, authority);
+      families.set(row.wire.kind, authority);
   const { mcpServers } = options;
   const environment =
     options.environment?.row.state === 'active' &&
@@ -124,14 +129,17 @@ export function createDaemonExecutionSecretReader(
       : undefined;
   return {
     read: async (bindings, signal): Promise<readonly ExecutionSecretRead[]> => {
-      const tokens = new Map<DaemonVaultFamily, Promise<ExecutionSecretRead>>();
+      const tokens = new Map<
+        VaultCredentialKind,
+        Promise<ExecutionSecretRead>
+      >();
       const servers = new Map<string, Promise<ReadonlyMap<string, string>>>();
       let environmentValues: Promise<ReadonlyMap<string, string>> | undefined;
       const results: ExecutionSecretRead[] = [];
       for (const { source } of bindings) {
         signal.throwIfAborted();
         if (source.kind === 'integration-token') {
-          const family = INTEGRATION_TOKEN_FAMILIES[source.provider];
+          const family = INTEGRATION_TOKEN_KINDS[source.provider];
           const authority = families.get(family);
           if (!authority) {
             results.push({ status: 'unsupported' });

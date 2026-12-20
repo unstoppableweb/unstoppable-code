@@ -2,16 +2,15 @@ import {
   useCallback,
   useEffect,
   type DragEvent,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type JSX,
 } from 'react';
+import { useShallow } from 'zustand/shallow';
 import type {
   AdhocMultiRepoJoinOption,
   GitHubRepoSummary,
-  NavigationMode,
   OrgMemberFolderInspection,
   OrgRepositoryOwnerLookup,
   OrgRepositoryOwnerRequest,
@@ -24,13 +23,31 @@ import {
   IPC_CHANNELS,
   WORKSPACE_ROOT_REPO_ID,
 } from '@canopy/desktop-shared/types';
-import { CHAT_LABEL } from '@canopy/protocol';
 import {
   reportClientAppError,
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import {
+  AddProjectDialog,
+  RepositoryImageContext,
+  Inline,
+  ProjectNameInput,
+  clearProjectAppearance,
+  saveProjectAppearance,
+  type ProjectAppearance,
+  ProjectFolderField,
+  inspectProjectFolderDrag,
+  type ProjectFolderDrag,
+  type FolderDropRejection,
+  ProjectRepositoryInput,
+  ProjectRepositoryRows,
+  ProjectRepositoryPicker,
+  projectRepositoryKey,
+  type ProjectRepository,
+  ProjectSources,
+  type ProjectSource,
   RepositoryCloneError,
   Stack,
   Surface,
@@ -50,10 +67,17 @@ import {
   repositoryCloneErrorMessage,
   REPOSITORY_CLONE_FAILURE_MESSAGE,
 } from '@canopy/protocol/remote-control/shell';
+import { workspaceOwnerMatchesContext } from '@canopy/execution-engine/lib/workspace-owner';
+import { PROJECT_COLORS } from '@canopy/protocol/project-colors';
+import { canCombineProject, projectRepository } from './projectRepositories';
+import { useCloneJobsStore } from '@/stores/cloneJobsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
-import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  useNavigationStore,
+  type WorkspaceCreationIntent,
+} from '@/stores/navigationStore';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import {
@@ -68,31 +92,22 @@ import { useNavigationMode } from '@/stores/navigationModeStore';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useBlueprintCatalog } from '@/hooks/useBlueprintCatalog';
 import { BlueprintPicker } from './BlueprintPicker';
-import { DialogModal, GitHubRepoPicker } from '../shared';
-import {
-  GitHubIcon,
-  MultiRepoIcon,
-  TemporaryMultiRepoIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
-import {
-  BuildingIcon,
-  CloudBackendIcon,
-  CoworkWorkspaceIcon,
-  FolderIcon,
-  FolderPlusIcon,
-  SingleRepoWorkspaceIcon,
-} from '@canopy/ui-shared/icons';
+import { GitHubRepoPicker } from '../shared';
+import { DesktopRepositoryImage } from '../shared/GitHubRepoPicker';
+import {} from '@canopy/ui-shared/icons/AppIcons';
+import { CloudBackendIcon, FolderIcon } from '@canopy/ui-shared/icons';
 import { WorkspaceMultiSelectPicker } from './WorkspaceMultiSelectPicker';
 import { AddOrgProjectCatalog } from './AddOrgProjectCatalog';
 import { AddCloudProjectSetup } from './AddCloudProjectSetup';
 import { useCanopyProjectIdentityAvailable } from '@/hooks/useCanopyCloudConnected';
+import { useOrgProjectCreationEligibility } from './useOrgProjectCreationEligibility';
 import { useOrgCatalogSession } from './orgCatalogSession';
 import {
   OrgRepositoryOwnerNotice,
   orgRepositoryOwnerSwitchFailure,
 } from '@canopy/ui-app';
 import {
-  orgProjectCatalogOption,
+  OrgProjectChooser,
   useOrgProjectCatalogWithheld,
 } from '@canopy/ui-app/org-project-catalog';
 import {
@@ -110,9 +125,19 @@ import {
   type OrgCreateFolderCheck,
   type OrgCreateProjectKind,
 } from '@/lib/orgCreateProject';
-import { FormSectionHeading } from './FormSectionHeading';
 import { MEMBER_ORG_PROJECT_LIMIT } from '@canopy/protocol/org-projects';
-import { recordAutomationCreatedProject } from '@/stores/automationInstallContinuationStore';
+import {
+  backgroundProjectClone,
+  forgetProjectClone,
+  dismissProjectClone,
+  resumeProjectClone,
+  updateProjectClone,
+  useProjectCloneDrafts,
+} from '@/stores/projectCloneDrafts';
+import {
+  useAutomationInstallContinuationStore,
+  recordAutomationCreatedProject,
+} from '@/stores/automationInstallContinuationStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -122,10 +147,13 @@ import {
   Notice,
   NoticeButton,
   PrivateMemoryInlineToggle,
-  ProjectChoiceCard,
   SegmentedControl,
   TextInput,
 } from '@canopy/ui-shared';
+import {
+  orgOutsideRepositoriesText,
+  orgRepositoryCheckFailedText,
+} from '@canopy/desktop-shared/lib/org-multi-repo-copy';
 import { saveWorkspacePrivateMemory } from '@/lib/privateMemory';
 import { useOrgProjectsStore, useOrgProjectsStoreApi } from '@canopy/app-state';
 import { openOrgProject } from '@/lib/openOrgProjectDeepLink';
@@ -141,11 +169,7 @@ import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled
 
 /** `catalog` is the organization's own option; Personal never offers it. */
 type AddWorkspaceMode = 'catalog' | 'cloud' | 'existing' | 'remote' | 'create';
-type CreateWorkspaceType =
-  | 'single-repo'
-  | 'multi-repo'
-  | 'temporary'
-  | 'cowork';
+type GitSetup = 'none' | 'initialize' | 'configure';
 type RemoteSource = 'github' | 'url';
 type RepoFetchState = 'idle' | 'loading' | 'loaded' | 'error';
 /** The option that makes a member's organization project. */
@@ -241,6 +265,7 @@ function sharedTemplateSelectionId(externalId: string): string {
 
 /** One request to create, resume or link a member's organization project. */
 interface OrgCreateRequest {
+  readonly repoPaths?: readonly string[];
   readonly source: OrgCreateSource;
   readonly kind: OrgCreateProjectKind;
   readonly name: string;
@@ -392,12 +417,15 @@ function ChosenFolderPath({
   return (
     <div
       className="flex min-w-0 items-center gap-1.5 text-xs fg-secondary"
-      title={path}
       data-testid={testId}
     >
       {label !== undefined && <span className="shrink-0">{label}</span>}
       {path ? (
-        <span className="min-w-0 truncate font-mono" dir="rtl">
+        <span
+          className={`min-w-0 truncate font-mono ${POSTHOG_REPLAY_BLOCK_CLASS}`}
+          title={path}
+          dir="rtl"
+        >
           <bdi dir="ltr">{path}</bdi>
         </span>
       ) : (
@@ -419,30 +447,8 @@ function ChosenFolderPath({
   );
 }
 
-const TEMPORARY_WORKSPACE_DISABLED_TOOLTIP =
-  'Add another project to use Temporary.';
-
-/** The non-catalog options in each navigation mode's order (CAN-5041). */
-const CHOICE_ORDER: Record<
-  NavigationMode,
-  readonly Exclude<AddWorkspaceMode, 'catalog' | 'cloud'>[]
-> = {
-  work: ['existing', 'create', 'remote'],
-  code: ['remote', 'existing', 'create'],
-};
-
-/** What each Create new type makes, under the type control (CAN-3909). */
-const CREATE_TYPE_DESCRIPTIONS: Record<CreateWorkspaceType, string> = {
-  'single-repo': 'Create a git repository with starter files.',
-  cowork:
-    "A new folder for your documents, research and other work that isn't code.",
-  'multi-repo':
-    'For changes that touch several repositories at once. Add them after you create it.',
-  temporary:
-    'Work across repositories from several projects. Automatically removed when its last worktree is deleted.',
-};
-
 interface AddRepoModalProps {
+  sidebarAnchor?: HTMLButtonElement | null;
   isOpen: boolean;
   onClose: () => void;
   onWorkspaceCreated?: (
@@ -456,7 +462,7 @@ interface AddRepoModalProps {
    * over pre-filled. Seeded once on open; later user edits win.
    */
   initialRepoUrl?: string | null;
-  initialProjectType?: 'cowork' | 'single-repo' | null;
+  initialProjectType?: WorkspaceCreationIntent | null;
 }
 
 function ensureWorkspaceAvailableInProjects(
@@ -556,16 +562,58 @@ export function AddRepoModal(props: AddRepoModalProps): JSX.Element | null {
   // A handoff never outlives the dialog that started it.
   useEffect((): void => {
     if (!props.isOpen) dropAddWorkspaceHandoff();
-    else trackAddProjectDialogOpen();
-  }, [props.isOpen]);
-  return props.isOpen ? (
-    <AddRepoModalContext {...props} />
-  ) : (
-    <AddRepoModalDraft {...props} context={undefined} />
+    else {
+      trackAddProjectDialogOpen();
+      if (
+        props.initialProjectType === 'single-repo' ||
+        props.initialProjectType === 'combine' ||
+        props.initialProjectType === 'multi-repo'
+      )
+        trackAddProjectMethodClick('create');
+    }
+  }, [props.isOpen, props.initialProjectType]);
+  const currentId = useProjectCloneDrafts((state) => state.currentId);
+  const pendingIds = useProjectCloneDrafts(
+    useShallow((state) => state.rows.map((row) => row.id)),
+  );
+  // Submission callbacks already stop on an account or scope change. Drop
+  // their drafts at the same boundary so the next account never sees them.
+  useEffect(
+    () =>
+      useWorkspaceContextStore.subscribe((next, prev) => {
+        if (
+          next.accountEpoch !== prev.accountEpoch ||
+          next.state.revision !== prev.state.revision ||
+          serializeWorkspaceContext(next.state.context) !==
+            serializeWorkspaceContext(prev.state.context)
+        ) {
+          useProjectCloneDrafts.setState({ rows: [] });
+        }
+      }),
+    [],
+  );
+  // Keep the same keyed form through handoff and recovery. A newly opened
+  // dialog has its own draft and can't be closed by the previous submission.
+  const ids = props.isOpen ? [...pendingIds, currentId] : pendingIds;
+  return (
+    <>
+      {ids.map((id) => (
+        <AddRepoModalContext
+          {...props}
+          key={id}
+          draftId={id}
+          isOpen={id === currentId}
+        />
+      ))}
+    </>
   );
 }
 
-function AddRepoModalContext(props: AddRepoModalProps): JSX.Element {
+interface ProjectDraftProps extends AddRepoModalProps {
+  draftId: string;
+}
+
+function AddRepoModalContext(props: ProjectDraftProps): JSX.Element {
   // This lifetime survives the intended context draft remount, but ends when
   // the parent closes or removes the dialog.
   const dialogAlive = useRef(true);
@@ -600,6 +648,11 @@ function AddRepoModalContext(props: AddRepoModalProps): JSX.Element {
       context={context}
       identity={identity}
       contextChanged={contextChanged}
+      initialProjectType={
+        contextChanged || draftIdentity.handedOff
+          ? null
+          : props.initialProjectType
+      }
       initialRepoUrl={
         contextChanged || draftIdentity.handedOff ? null : props.initialRepoUrl
       }
@@ -608,16 +661,18 @@ function AddRepoModalContext(props: AddRepoModalProps): JSX.Element {
 }
 
 function AddRepoModalDraft({
+  draftId,
   isOpen,
   onClose,
   onWorkspaceCreated,
   initialRepoUrl,
   initialProjectType,
+  sidebarAnchor,
   context,
   identity,
   contextChanged = false,
   dialogAlive,
-}: AddRepoModalProps & {
+}: ProjectDraftProps & {
   context: WorkspaceContext | undefined;
   /** The draft's identity; a handoff seeded for it is continued on mount. */
   identity?: string;
@@ -752,20 +807,6 @@ function AddRepoModalDraft({
   // Set when the member dismisses this dialog; an action that already
   // switched scope then neither closes nor opens anything.
   const dismissed = useRef(false);
-  // In an organization, Add project is the Personal dialog with the
-  // organization's catalog as its first option (CAN-3453, CAN-3534). Existing
-  // folder and Create new make a project the organization owns, never a
-  // Personal one: members switch to Personal for that. Remote is offered only
-  // where the catalog is withheld (CAN-3984), and its clone is added through
-  // the same organization create as Existing folder.
-  // `null` until the organization answers.
-  const [orgCreateEligible, setOrgCreateEligible] = useState<boolean | null>(
-    null,
-  );
-  // `null` keeps the create options hidden while the server capability is
-  // unresolved; an explicit false (including a failed query) makes every
-  // member project a Cowork one.
-  const [orgCodeEligible, setOrgCodeEligible] = useState<boolean | null>(null);
   const [orgRequiresActivitySharing, setOrgRequiresActivitySharing] =
     useState(false);
   // The Existing folder option's pick, and its check: the folder decides the
@@ -798,6 +839,9 @@ function AddRepoModalDraft({
     readonly projectId: string;
     readonly destinationDir: string;
   } | null>(null);
+  // The chooser remounts its catalog when switching between list and review.
+  // Only the owning dialog can claim a handed-over clone exactly once.
+  const catalogHandoffClaimed = useRef(false);
   const existingHandoff = useRef<RepoSelection | null>(null);
   const handoffTaken = useRef(false);
   const continueExistingHandoff = useRef<
@@ -809,25 +853,6 @@ function AddRepoModalDraft({
     if (organizationId === null || !isOpen) return undefined;
     let active = true;
     setOrgRequiresActivitySharing(false);
-    setOrgCodeEligible(null);
-    void window.api.chatProject
-      .getOrgDefaultCoworkEligibility(organizationId)
-      .then((eligibility): void => {
-        if (active) setOrgCreateEligible(eligibility === 'eligible');
-      })
-      .catch((error: unknown): void => {
-        reportClientAppError(error);
-        if (active) setOrgCreateEligible(false);
-      });
-    void window.api.orgProjects
-      .getMemberCodeEligibility(organizationId)
-      .then((eligibility): void => {
-        if (active) setOrgCodeEligible(eligibility === 'eligible');
-      })
-      .catch((error: unknown): void => {
-        reportClientAppError(error);
-        if (active) setOrgCodeEligible(false);
-      });
     void window.api
       .loadCanopyCloudAccount()
       .then((account): void => {
@@ -851,32 +876,23 @@ function AddRepoModalDraft({
       active = false;
     };
   }, [organizationId, isOpen]);
-  // The sidebar scope decides what this dialog adds (CAN-3469): an
-  // organization scope always opens on that organization's catalog, with no
-  // path to Personal. Personal project callers must switch scope before open.
+  // Both entry points use the same draft. The selected scope owns every add.
   const inOrganization = context?.kind === 'organization';
-  const orgCreateAvailable =
-    orgCreateEligible === true && orgCodeEligible !== null;
-  // Code create is Cowork create plus a server capability, so it is never
-  // offered where creating is not.
-  const orgCodeAvailable =
-    orgCreateEligible === true && orgCodeEligible === true;
+  const {
+    pending: eligibilityPending,
+    orgCreateAvailable,
+    orgCodeAvailable,
+  } = useOrgProjectCreationEligibility(isOpen ? organizationId : null);
   // Existing folder adds to Personal, or to an organization that takes
   // member projects.
   const existingAvailable = !inOrganization || orgCreateAvailable;
   const navigationMode = useNavigationMode();
-  // Work mode leads with a folder and Cowork, Code with Clone and a
-  // repository (CAN-5041). Seeds and organizations' catalog come first.
-  const personalDefaultMode: AddWorkspaceMode =
-    navigationMode === 'work' ? 'existing' : 'remote';
-  const defaultCreateType: CreateWorkspaceType =
-    navigationMode === 'work' ? 'cowork' : 'single-repo';
   const [selectedMode, setMode] = useState<AddWorkspaceMode>(
-    initialProjectType
-      ? 'create'
-      : inOrganization
+    initialRepoUrl?.trim()
+      ? 'remote'
+      : sidebarAnchor && inOrganization
         ? 'catalog'
-        : personalDefaultMode,
+        : 'create',
   );
   const organization = useWorkspaceContextStore(
     (store): WorkspaceContextOrganization | undefined =>
@@ -900,47 +916,30 @@ function AddRepoModalDraft({
     role: organization?.role,
     otherOptionsAvailable: orgCreateAvailable,
   });
-  // A clone is a repository, so Remote needs the Code capability.
-  const orgRemoteAvailable = catalogWithheld && orgCodeAvailable;
   // CAN-5192: a Personal project from the user's other computers.
   const projectIdentityAvailable = useCanopyProjectIdentityAvailable();
   const cloudSetupAvailable =
     !inOrganization && projectIdentityAvailable === true;
-  const choiceRow = useRef<HTMLDivElement>(null);
-  const catalogFocused = useRef(false);
-  useLayoutEffect((): void => {
-    if (!catalogWithheld || !catalogFocused.current) return;
-    catalogFocused.current = false;
-    choiceRow.current
-      ?.querySelector<HTMLButtonElement>(
-        '[data-testid="add-workspace-mode-existing"]',
-      )
-      ?.focus();
-  }, [catalogWithheld]);
-  if (inOrganization && selectedMode === 'remote' && !orgRemoteAvailable)
-    setMode(orgCreateAvailable ? 'existing' : 'catalog');
   const orgModeAvailable = (candidate: AddWorkspaceMode): boolean =>
     candidate === 'catalog'
       ? !catalogWithheld
       : candidate === 'remote'
-        ? orgRemoteAvailable
+        ? orgCodeAvailable
         : orgCreateAvailable;
-  // Leave a withheld catalog for Existing folder; a seeded or chosen option
+  // Leave a withheld catalog for the project form; a seeded or chosen option
   // stays. Offering the catalog again later then never takes the form away.
   if (inOrganization && catalogWithheld && selectedMode === 'catalog')
-    setMode('existing');
-  // An organization shows its catalog until the member can create there, and
-  // the remote option only where the catalog is withheld, whatever a caller
-  // seeded.
+    setMode('create');
+  // Read-only members can still add a project from their catalog.
   const mode: AddWorkspaceMode = inOrganization
     ? orgModeAvailable(selectedMode)
       ? selectedMode
       : catalogWithheld
-        ? 'existing'
+        ? 'create'
         : 'catalog'
     : selectedMode === 'catalog' ||
         (selectedMode === 'cloud' && !cloudSetupAvailable)
-      ? 'existing'
+      ? 'create'
       : selectedMode;
   // Another option invalidates the folder conflict and any answer in flight.
   useEffect((): void => {
@@ -948,20 +947,23 @@ function AddRepoModalDraft({
     conflictRequest.current += 1;
     setOrgConflict(null);
   }, [mode]);
-  const [workspaceTypeChoice, setWorkspaceType] =
-    useState<CreateWorkspaceType | null>(initialProjectType ?? null);
-  // An organization takes a member's single-repo, multi-repo (CAN-3546) and
-  // Cowork projects. Its default follows the navigation mode, and without the
-  // Code capability every project is a Cowork one.
-  const orgTypeChoice: CreateWorkspaceType =
-    workspaceTypeChoice ?? defaultCreateType;
-  const workspaceType: CreateWorkspaceType = inOrganization
-    ? !orgCodeAvailable || orgTypeChoice === 'cowork'
-      ? 'cowork'
-      : orgTypeChoice === 'multi-repo'
-        ? 'multi-repo'
-        : 'single-repo'
-    : (workspaceTypeChoice ?? defaultCreateType);
+  // The sidebar's dedicated flows never change the ordinary blank-project default.
+  const temporary =
+    mode === 'create' && !inOrganization && initialProjectType === 'combine';
+  const canUseRepositories = !inOrganization || orgCodeAvailable;
+  const emptyGitRepo =
+    canUseRepositories && initialProjectType === 'single-repo';
+  const emptyMultiRepo =
+    canUseRepositories && initialProjectType === 'multi-repo';
+  const naming = mode === 'create' && !temporary;
+  const projectForm = naming && !emptyGitRepo && !emptyMultiRepo;
+  // Imports use the selected source's Git metadata. Only an explicit
+  // sidebar action creates an empty repository.
+  const gitSetup: GitSetup = emptyMultiRepo
+    ? 'configure'
+    : emptyGitRepo
+      ? 'initialize'
+      : 'none';
   const orgFolderInspection =
     orgFolderCheck?.status === 'checked' ? orgFolderCheck.inspection : null;
   // The organization project this folder's repository already belongs to.
@@ -980,13 +982,16 @@ function AddRepoModalDraft({
   // A project that already exists in the organization locks its option's
   // fields: the only way forward is to finish setting that project up.
   const orgRetrying =
-    inOrganization && orgResume !== null && orgResume.source === mode;
+    inOrganization &&
+    orgResume !== null &&
+    (projectForm || orgResume.source === mode);
   const orgErrorShown =
-    inOrganization && orgError !== null && orgError.source === mode
+    inOrganization &&
+    orgError !== null &&
+    (projectForm || orgError.source === mode)
       ? orgError.error
       : null;
   const organizationName = organization?.name ?? 'your organization';
-  const orgCatalogOption = orgProjectCatalogOption(organizationName);
   // Add project shows once the chosen folder's check allows it, and stays as
   // Try again for a project a failed setup already created.
   const orgFolderAddOffered =
@@ -998,7 +1003,7 @@ function AddRepoModalDraft({
     isOpen
       ? {
           mode: inOrganization
-            ? mode === 'create'
+            ? naming
               ? 'organization-create'
               : mode === 'existing'
                 ? 'organization-existing'
@@ -1012,7 +1017,7 @@ function AddRepoModalDraft({
                   organizationId: orgOwnerNudge.owner.organizationId,
                 },
               }),
-          ...(!inOrganization && mode === 'existing' && orgConflict !== null
+          ...(!inOrganization && orgConflict !== null
             ? {
                 folderConflict:
                   conflictResolution?.status === 'ready' ||
@@ -1027,8 +1032,8 @@ function AddRepoModalDraft({
                       },
               }
             : {}),
-          ...(inOrganization && mode === 'create'
-            ? { projectKind: workspaceType === 'cowork' ? 'cowork' : 'code' }
+          ...(inOrganization && naming
+            ? { projectKind: gitSetup === 'none' ? 'cowork' : 'code' }
             : {}),
           ...(inOrganization && mode === 'existing'
             ? {
@@ -1065,6 +1070,7 @@ function AddRepoModalDraft({
     (state) => state.createOrgMemberCodeProject,
   );
   const createWorkspace = useProjectsStore((state) => state.createWorkspace);
+  const attachRepo = useProjectsStore((state) => state.addRepoToWorkspace);
   const loadProjects = useProjectsStore((state) => state.loadProjects);
   const projects = useProjectsStore((state) => state.projects);
   const registerCreatedWorkspaceWorktree = useProjectsStore(
@@ -1089,7 +1095,8 @@ function AddRepoModalDraft({
   const addToast = useGitHubStore((state) => state.addToast);
 
   // A folder dragged over Existing folder's drop area (CAN-3909).
-  const [folderDragActive, setFolderDragActive] = useState(false);
+  const [folderDrag, setFolderDrag] = useState<ProjectFolderDrag>();
+  const [folderRejection, setFolderRejection] = useState<FolderDropRejection>();
   // Clone's destination picker is open (it locks the form like a submission).
   const [browsingCloneDir, setBrowsingCloneDir] = useState(false);
   // Existing folder's picker is open; a dropped folder never opens one.
@@ -1099,14 +1106,12 @@ function AddRepoModalDraft({
     null,
   );
   // Curated Blueprints (CAN-2964) seed a new cowork project's instructions and
-  // starter prompts. Work mode only: Code mode's create panel is unchanged.
+  // starter prompts in Work mode.
   // Two states (§9.2): `null` is nothing selected and NOTHING is pre-checked,
   // a string is a Blueprint. Not picking one IS the empty project, so there is
   // no separate "explicitly empty" state to keep apart from untouched.
   const blueprintPickerVisible =
-    navigationMode === 'work' &&
-    mode === 'create' &&
-    workspaceType === 'cowork';
+    navigationMode === 'work' && naming && gitSetup === 'none';
   const [selectedBlueprintId, setSelectedBlueprintId] = useState<string | null>(
     null,
   );
@@ -1131,7 +1136,37 @@ function AddRepoModalDraft({
   const [permissionsRefreshKey, setPermissionsRefreshKey] = useState(0);
   const [remoteUrl, setRemoteUrl] = useState('');
   const [destinationDir, setDestinationDir] = useState('');
-  const [workspaceName, setWorkspaceName] = useState('');
+  const [customName, setWorkspaceName] = useState<string>();
+  const [appearance, setAppearance] = useState<ProjectAppearance>({});
+  const { color } = appearance;
+  const [folder, setFolder] = useState<RepoSelection>();
+  const [repositories, setRepositories] = useState<ProjectRepository[]>([]);
+  const [picking, setPicking] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string>();
+  const [activeUrl, setActiveUrl] = useState<string>();
+  const [jobId, setJobId] = useState<string>();
+  const { percent, cancellable, cancelling } = useCloneJobsStore(
+    useShallow((state) => {
+      const job = jobId
+        ? state.jobs.find((item) => item.id === jobId)
+        : undefined;
+      return {
+        percent: job?.percent,
+        cancellable: job?.cancellable,
+        cancelling: job?.status === 'cancelling',
+      };
+    }),
+  );
+  const [copies, setCopies] = useState(new Map<string, string>());
+  const [newCopies, setNewCopies] = useState(new Set<string>());
+  const hasSources = Boolean(folder || repositories.length);
+  const batch = projectForm && repositories.length + (folder ? 1 : 0) > 1;
+  const workspaceName =
+    customName ?? folder?.name ?? repositories[0]?.name ?? '';
+  const showAttachments = projectForm && !selectedBlueprintId;
+  const needsDestination =
+    mode === 'remote' || (projectForm && repositories.length > 0);
+
   const [error, setErrorFailure] = useState<InlineFailure | null>(null);
   /** An authored sentence (validation, a known outcome); `''` clears it. */
   const setError = (message: string): void =>
@@ -1175,35 +1210,8 @@ function AddRepoModalDraft({
   const canListRepos = permissions?.canListRepos === true;
   const usesRemoteRepoPicker = mode === 'remote';
 
-  useEffect(() => {
-    if (!isOpen) {
-      repoFetchRequestRef.current += 1;
-      coworkCreateSubmissionRef.current = null;
-      setMode('remote');
-      setFolderDragActive(false);
-      setWorkspaceType(null);
-      setRemoteSource('url');
-      setRemoteSourceManuallySelected(false);
-      setRemoteUrl('');
-      setDestinationDir('');
-      setWorkspaceName('');
-      setError('');
-      setIsSubmitting(false);
-      setRepos(null);
-      setRepoSearch('');
-      setSelectedRepoFullName(null);
-      setSelectedTemporaryWorkspaceIds([]);
-      setTemporaryWorkspaceSearch('');
-      setSelectedBlueprintId(null);
-      setReposError('');
-      setRepoFetchState('idle');
-      setReuseClonePrompt(null);
-      setOrgOwnerNudge(null);
-      setPrivateMemoryDraft(false);
-      setPrivateMemoryPending(null);
-    }
-  }, [isOpen]);
-
+  // Closing an ordinary draft unmounts it. Hidden drafts keep their source
+  // choices, completed checkouts and recovery state until resumed or dismissed.
   useEffect(() => {
     if (!isOpen) return;
     setPermissionsRefreshKey((key) => key + 1);
@@ -1211,10 +1219,8 @@ function AddRepoModalDraft({
 
   // Seed the Remote → URL clone flow from `initialRepoUrl` exactly once per
   // open (ECW-8121). Marking the source manually selected keeps the
-  // auto-`github`-source effect from flipping it back, and seeding runs after
-  // the `!isOpen` reset effect above (declaration order) so a stale reset never
-  // clobbers the seeded value. Later user edits win because the ref blocks
-  // re-seeding while the modal stays open.
+  // auto-`github`-source effect from flipping it back. The ref prevents
+  // re-seeding over later edits.
   useEffect(() => {
     if (!isOpen) {
       seededInitialRepoUrlRef.current = false;
@@ -1243,7 +1249,7 @@ function AddRepoModalDraft({
   // Switching creation mode or project type starts a fresh Cowork submission.
   useEffect((): void => {
     coworkCreateSubmissionRef.current = null;
-  }, [mode, workspaceType]);
+  }, [mode, gitSetup, hasSources, selectedBlueprintId]);
 
   // Continue an add the member handed over from another scope (the
   // create-time nudge's "Add to <organization>"), once.
@@ -1266,12 +1272,7 @@ function AddRepoModalDraft({
   // The folder is checked once the organization says what it can take.
   useEffect((): void => {
     const folder = existingHandoff.current;
-    if (
-      folder === null ||
-      organizationId === null ||
-      orgCreateEligible === null ||
-      orgCodeEligible === null
-    )
+    if (folder === null || organizationId === null || eligibilityPending)
       return;
     existingHandoff.current = null;
     // Only a Code project can be the organization's repository; where the
@@ -1282,7 +1283,7 @@ function AddRepoModalDraft({
       return;
     }
     void continueExistingHandoff.current?.(organizationId, folder);
-  }, [organizationId, orgCreateEligible, orgCodeEligible, orgCodeAvailable]);
+  }, [organizationId, eligibilityPending, orgCodeAvailable]);
 
   const loadGitHubRepos = useCallback((): void => {
     const requestId = repoFetchRequestRef.current + 1;
@@ -1341,11 +1342,9 @@ function AddRepoModalDraft({
   useEffect(() => {
     if (
       !isOpen ||
-      !usesRemoteRepoPicker ||
-      remoteSource !== 'github' ||
+      !(picking || (usesRemoteRepoPicker && remoteSource === 'github')) ||
       !canListRepos ||
-      repoFetchState === 'loading' ||
-      repoFetchState === 'loaded'
+      repoFetchState !== 'idle'
     ) {
       return;
     }
@@ -1355,6 +1354,7 @@ function AddRepoModalDraft({
     canListRepos,
     isOpen,
     loadGitHubRepos,
+    picking,
     remoteSource,
     repoFetchState,
     usesRemoteRepoPicker,
@@ -1363,6 +1363,7 @@ function AddRepoModalDraft({
   useEffect(() => {
     if (
       !isOpen ||
+      picking ||
       (usesRemoteRepoPicker && remoteSource === 'github' && canListRepos)
     ) {
       return;
@@ -1379,6 +1380,7 @@ function AddRepoModalDraft({
     isOpen,
     remoteSource,
     repoFetchState,
+    picking,
     usesRemoteRepoPicker,
   ]);
 
@@ -1417,19 +1419,13 @@ function AddRepoModalDraft({
   }, [repos, selectedRepoFullName]);
 
   const temporaryWorkspaceOptions = useMemo<AdhocMultiRepoJoinOption[]>(() => {
+    if (!temporary) return [];
     return projects
-      .filter((project) => {
-        if (project.type === 'single-repo') {
-          return true;
-        }
-        if (project.type === 'cowork') {
-          return false;
-        }
-        return (
-          project.repos.filter((repo) => repo.id !== WORKSPACE_ROOT_REPO_ID)
-            .length > 0
-        );
-      })
+      .filter(
+        (project) =>
+          canCombineProject(project) &&
+          workspaceOwnerMatchesContext(project.owner, context),
+      )
       .map((project) => ({
         id: project.id,
         name: project.name,
@@ -1443,8 +1439,7 @@ function AddRepoModalDraft({
         temporary: project.type === 'multi-repo' && project.temporary === true,
         repoPath: project.type === 'single-repo' ? project.repoPath : undefined,
       }));
-  }, [projects]);
-  const temporaryWorkspaceTypeDisabled = temporaryWorkspaceOptions.length <= 1;
+  }, [projects, context, temporary]);
 
   const handleToggleTemporaryWorkspace = useCallback(
     (workspaceId: string): void => {
@@ -1458,7 +1453,7 @@ function AddRepoModalDraft({
   );
 
   useEffect(() => {
-    if (!isOpen || !usesRemoteRepoPicker || destinationDir.trim()) {
+    if (!isOpen || !needsDestination || destinationDir.trim()) {
       return;
     }
 
@@ -1486,19 +1481,58 @@ function AddRepoModalDraft({
     return (): void => {
       canceled = true;
     };
-  }, [destinationDir, isOpen, usesRemoteRepoPicker]);
+  }, [destinationDir, isOpen, needsDestination]);
 
   useEffect(() => {
-    if (workspaceType !== 'temporary' || !temporaryWorkspaceTypeDisabled) {
+    if (isOpen) return;
+    if (isSubmitting) {
+      const statusText = !activeUrl
+        ? 'Creating project…'
+        : repositories.length > 1
+          ? `Cloning ${repositories.findIndex((repo) => repo.url === activeUrl) + 1} of ${repositories.length}…`
+          : percent
+            ? `Cloning… ${percent}%`
+            : 'Cloning…';
+      updateProjectClone(draftId, {
+        status: cancelling ? 'cancelling' : 'cloning',
+        statusText: cancelling ? 'Cancelling…' : statusText,
+        onCancel:
+          jobId && cancellable
+            ? (): Promise<void> => window.api.cancelCloneJob(jobId)
+            : undefined,
+      });
       return;
     }
-    setWorkspaceType('single-repo');
-    setSelectedTemporaryWorkspaceIds([]);
-  }, [temporaryWorkspaceTypeDisabled, workspaceType]);
+    const failed = repositories.find((repo) => repo.url === failedUrl);
+    updateProjectClone(draftId, {
+      status: 'failed',
+      message: failed
+        ? `Couldn't clone ${failed.name}. Review your repositories and try again.`
+        : 'Review your project to finish setup.',
+      onCancel: undefined,
+      onRetry: () => resumeProjectClone(draftId),
+      onDismiss: () => dismissProjectClone(draftId),
+    });
+  }, [
+    isOpen,
+    cancelling,
+    draftId,
+    isSubmitting,
+    activeUrl,
+    jobId,
+    cancellable,
+    percent,
+    repositories,
+    failedUrl,
+  ]);
 
-  if (!isOpen) {
+  // Wait for the scoped form choice before mounting either dialog body.
+  if (!isOpen || eligibilityPending) {
     return null;
   }
+
+  const isBackgroundClone = (): boolean =>
+    useProjectCloneDrafts.getState().rows.some((row) => row.id === draftId);
 
   // Import owns creation; completion owns the context switch and selection.
   // After the intentional switch, only captured callbacks run. Draft state is
@@ -1509,9 +1543,46 @@ function AddRepoModalDraft({
     options: CompleteWorkspaceOptions,
   ): Promise<boolean> => {
     if (!isCurrent(submission)) return false;
+    const detached = isBackgroundClone();
     if (!workspaceId) {
-      onClose();
+      if (detached) forgetProjectClone(draftId);
+      else onClose();
       return false;
+    }
+    if (
+      inOrganization &&
+      projectForm &&
+      !orgFolderLinked &&
+      !projects.some((project) => project.id === workspaceId)
+    ) {
+      if (appearance.glyph)
+        saveProjectAppearance(workspaceId, { glyph: appearance.glyph });
+      else clearProjectAppearance(workspaceId);
+      if (color) {
+        try {
+          await window.api.updateWorkspaceMetadata({ workspaceId, color });
+          await loadProjects({ silent: true });
+        } catch (cause) {
+          reportClientAppError(cause);
+          addToast(
+            'Project added. Update the color in project settings.',
+            'warning',
+          );
+        }
+        if (!isCurrent(submission)) return false;
+      }
+    }
+    if (detached) {
+      dismissProjectClone(draftId);
+      // Attachment recovery has its own action. Foreground completion can
+      // consume an unrelated automation started while the clone was running.
+      if (options.openSettings) return true;
+      addToast(`Added ${workspaceName.trim()}`, 'success', undefined, {
+        forceInApp: true,
+        blockMessageFromReplay: true,
+      });
+      void offerCursorRulesReview([{ workspaceId }], 'add-project');
+      return true;
     }
     const { cowork } = options;
     if (!cowork) onClose();
@@ -1559,7 +1630,45 @@ function AddRepoModalDraft({
     onOpened?: () => void,
   ): Promise<void> => {
     if (workspaceId !== null) projectCreated.current = true;
-    if (workspaceId !== null && privateMemorySelected) {
+    // Import can open an existing project. Never overwrite its identity.
+    const rename = hasSources && customName !== undefined && !batch;
+    const newPersonalProject =
+      !inOrganization &&
+      projectForm &&
+      workspaceId &&
+      !projects.some((project) => project.id === workspaceId);
+    if (newPersonalProject) {
+      if (appearance.glyph)
+        saveProjectAppearance(workspaceId, { glyph: appearance.glyph });
+      else clearProjectAppearance(workspaceId);
+    }
+    if (newPersonalProject && (color || rename)) {
+      try {
+        await window.api.updateWorkspaceMetadata({
+          workspaceId,
+          ...(rename ? { name: workspaceName.trim() } : {}),
+          ...(color ? { color } : {}),
+        });
+        await loadProjects({ silent: true });
+      } catch (cause) {
+        reportClientAppError(cause);
+        addToast(
+          'Project added. Update the name or color in project settings.',
+          'warning',
+        );
+      }
+    }
+    // A current desktop host publishes a new clone with this choice already
+    // applied. Existing folders and older paired hosts still need the update.
+    if (
+      workspaceId !== null &&
+      privateMemorySelected &&
+      !useProjectsStore
+        .getState()
+        .projects.some(
+          (item) => item.id === workspaceId && item.privateMemory === true,
+        )
+    ) {
       try {
         await saveWorkspacePrivateMemory(workspaceId, true);
       } catch (cause) {
@@ -1614,10 +1723,20 @@ function AddRepoModalDraft({
   // Creates, resumes or links a member's organization project, then opens it
   // like the Personal create of the same kind.
   const runOrgCreate = async (
-    request: OrgCreateRequest,
+    draft: OrgCreateRequest,
     submission: Submission,
   ): Promise<void> => {
     if (context?.kind !== 'organization') return;
+    // A linked project keeps its organization name. Setup retries keep the
+    // original request even if the draft has since been remounted.
+    const request =
+      projectForm &&
+      !draft.linked &&
+      draft.folderPath !== null &&
+      customName?.trim() &&
+      !orgRetrying
+        ? { ...draft, name: customName.trim() }
+        : draft;
     const fail = (error: AddOrgProjectCreateError): void =>
       setOrgError({ source: request.source, error });
     let createdProjectId = request.organizationProjectId;
@@ -1628,8 +1747,6 @@ function AddRepoModalDraft({
     setOrgError(null);
     try {
       if (request.kind === 'multi-repo') {
-        // Create new sends only the name: the project's settings then add
-        // its repositories, as for a Personal multi-repo project.
         const result = await createOrgMemberMultiRepoProject({
           organizationId: context.organizationId,
           name: request.name,
@@ -1643,6 +1760,14 @@ function AddRepoModalDraft({
         if (!isCurrent(submission)) return;
         if (result.ok) {
           setOrgResume(null);
+          if (request.repoPaths) {
+            await attachRepositories(
+              result.localWorkspaceId,
+              request.repoPaths,
+              submission,
+            );
+            return;
+          }
           await completeWorkspace(result.localWorkspaceId, submission, {
             cowork: false,
             // A new project opens its settings to add repositories.
@@ -2000,6 +2125,61 @@ function AddRepoModalDraft({
     }
   };
 
+  const resetOrgFolder = (): void => {
+    setOrgFolder(null);
+    setOrgFolderCheck(null);
+    setOrgError(null);
+    setOrgCloneRecheck(null);
+  };
+  const changeSources = (
+    local: RepoSelection | undefined,
+    next: ProjectRepository[],
+  ): void => {
+    conflictRequest.current += 1;
+    setOrgConflict(null);
+    resetOrgFolder();
+    setReuseClonePrompt(null);
+    setOrgOwnerNudge(null);
+    setError('');
+    setFailedUrl((current) =>
+      next.some((repo) => repo.url === current) ? current : undefined,
+    );
+    if (!customName?.trim()) setWorkspaceName(undefined);
+    setFolderRejection(undefined);
+    setFolder(local);
+    setRepositories(next);
+  };
+  const addUrl = (input: string): void => {
+    const repo = projectRepository(input);
+    if (!repo) {
+      setError('Enter an HTTPS or SSH repository URL without credentials.');
+      return;
+    }
+    if (
+      repositories.some(
+        (item) => projectRepositoryKey(item) === projectRepositoryKey(repo),
+      )
+    ) {
+      setError('This repository is already attached.');
+      return;
+    }
+    changeSources(folder, [...repositories, repo]);
+    setRemoteUrl('');
+  };
+  const chooseFolder = async (): Promise<void> => {
+    if (browsingExisting || submitting.current) return;
+    setFolderRejection(undefined);
+    setBrowsingExisting(true);
+    try {
+      const picked = await browseForRepo();
+      if (picked && alive.current) changeSources(picked, repositories);
+    } catch (cause) {
+      reportClientAppError(cause);
+      setError('Couldn’t open the folder. Check access and try again.');
+    } finally {
+      setBrowsingExisting(false);
+    }
+  };
   const handleBrowseExisting = (): Promise<void> =>
     handleExistingFolder(async () => {
       setBrowsingExisting(true);
@@ -2017,15 +2197,29 @@ function AddRepoModalDraft({
   // A drop is a pick, so it waits whenever Choose folder would: while the
   // form is busy, or while an organization folder's setup awaits Try again.
   const folderDropLocked =
+    temporary ||
+    emptyMultiRepo ||
     isSubmitting ||
+    browsingExisting ||
+    picking ||
+    (projectForm && (!showAttachments || Boolean(folder))) ||
     privateMemoryPending !== null ||
-    (inOrganization && orgResume?.source === 'existing');
+    orgRetrying;
 
   const handleFolderDragOver = (event: DragEvent<HTMLElement>): void => {
     if (!isFolderDrag(event)) return;
     event.preventDefault();
+    // A folder named e.g. "Next.js" can advertise a file MIME type. Keep
+    // drop enabled so the actual entry, rather than its extension, decides.
     event.dataTransfer.dropEffect = folderDropLocked ? 'none' : 'copy';
-    if (!folderDropLocked && !folderDragActive) setFolderDragActive(true);
+    if (folderDropLocked) return;
+    const drag = showAttachments
+      ? inspectProjectFolderDrag(event.dataTransfer)
+      : 'unknown';
+    if (drag !== folderDrag) {
+      setFolderRejection(undefined);
+      setFolderDrag(drag);
+    }
   };
 
   const handleFolderDragLeave = (event: DragEvent<HTMLElement>): void => {
@@ -2042,13 +2236,13 @@ function AddRepoModalDraft({
           event.clientY > box.top &&
           event.clientY < box.bottom;
     if (inside) return;
-    setFolderDragActive(false);
+    setFolderDrag(undefined);
   };
 
   const handleFolderDrop = (event: DragEvent<HTMLElement>): void => {
     if (!isFolderDrag(event)) return;
     event.preventDefault();
-    setFolderDragActive(false);
+    setFolderDrag(undefined);
     if (folderDropLocked) return;
     // The entry and the file come from the same item, the first file one.
     const item = Array.from(event.dataTransfer.items).find(
@@ -2056,18 +2250,33 @@ function AddRepoModalDraft({
     );
     const file = item?.getAsFile();
     if (!item || !file) return;
-    // Without an entry there is no proof it is a folder, so refuse it.
-    if (item.webkitGetAsEntry()?.isDirectory !== true) {
-      setError('Drop a folder, not a file.');
+    // Only the entry on drop can confirm a directory, regardless of the drag MIME type.
+    const multiple = event.dataTransfer.files.length !== 1;
+    if (multiple || item.webkitGetAsEntry()?.isDirectory !== true) {
+      if (showAttachments) {
+        setFolderRejection(multiple ? 'multiple' : 'file');
+      } else {
+        setError(
+          multiple
+            ? 'Drop one folder at a time.'
+            : 'Drop a folder, not a file.',
+        );
+      }
       return;
     }
-    setMode('existing');
     const path = window.api.getPathForFile(file);
     if (!path) {
-      setError("Couldn't read that folder. Use Choose folder instead.");
+      setError(
+        "Couldn't read that folder. Select it from your computer instead.",
+      );
       return;
     }
     const name = folderNameFromPath(path);
+    if (showAttachments) {
+      changeSources({ name, path }, repositories);
+      return;
+    }
+    setMode('existing');
     void handleExistingFolder(
       (): Promise<RepoSelection> => Promise.resolve({ name, path }),
     );
@@ -2209,7 +2418,8 @@ function AddRepoModalDraft({
   };
 
   const selectMode = (next: AddWorkspaceMode): void => {
-    if (next !== mode) trackAddProjectMethodClick(next);
+    if (next !== 'create') trackAddProjectMethodClick(next);
+    setError('');
     setMode(next);
   };
 
@@ -2267,11 +2477,11 @@ function AddRepoModalDraft({
       });
       return;
     }
-    const multiRepo = workspaceType === 'multi-repo';
+    const multiRepo = gitSetup === 'configure';
     const submission = beginSubmission();
     if (!submission) return;
     try {
-      const cowork = workspaceType === 'cowork';
+      const cowork = gitSetup === 'none';
       await runOrgCreate(
         resume ?? {
           source: 'create',
@@ -2298,6 +2508,34 @@ function AddRepoModalDraft({
     }
   };
 
+  const startBackgroundClone = (nativeJobId?: string): void => {
+    // These entry points must select the resulting project to resume their
+    // originating action, so they keep their existing foreground lifecycle.
+    if (
+      !projectForm ||
+      useHomeComposerStore.getState().pendingCreateFromReference !== null ||
+      useAutomationInstallContinuationStore.getState().state.status ===
+        'creating'
+    )
+      return;
+    backgroundProjectClone({
+      id: draftId,
+      ...(nativeJobId ? { nativeJobId } : {}),
+      name: workspaceName.trim(),
+      status: 'cloning',
+      multiRepo: batch,
+      appearance: {
+        ...appearance,
+        color: color ?? PROJECT_COLORS[projects.length % PROJECT_COLORS.length],
+      },
+    });
+    if (nativeJobId)
+      void window.api
+        .backgroundCloneJob(nativeJobId)
+        .catch(reportClientAppError);
+    onClose();
+  };
+
   const performCloneRemote = async (
     normalizedUrl: string,
     normalizedDestination: string,
@@ -2306,18 +2544,27 @@ function AddRepoModalDraft({
     if (context?.kind === 'organization') {
       // An organization's clone (CAN-3984) only clones; the organization's
       // own create then checks and registers the folder, as Existing folder
-      // does. It is never a Personal project on the way, so it stays in this
-      // dialog rather than moving to the sidebar's clone progress. A failed
-      // registration leaves the clone where it is, to reuse or retry.
+      // does. A failed registration leaves the checkout available for retry.
+      if (projectForm) {
+        startBackgroundClone();
+        setActiveUrl(normalizedUrl);
+        setFailedUrl(undefined);
+      }
       const folder = await window.api
         .addRemoteRepo({
           remoteUrl: normalizedUrl,
           destinationDir: normalizedDestination,
         })
         .catch(() => {
+          if (projectForm && isCurrent(submission)) setFailedUrl(normalizedUrl);
           throw new Error(REPOSITORY_CLONE_FAILURE_MESSAGE);
+        })
+        .finally(() => {
+          if (projectForm && isCurrent(submission)) setActiveUrl(undefined);
         });
       if (!isCurrent(submission)) return;
+      if (projectForm)
+        setCopies((prev) => new Map(prev).set(normalizedUrl, folder.path));
       await addOrgFolder(context.organizationId, folder, submission, {
         source: 'remote',
         remoteUrl: normalizedUrl,
@@ -2328,9 +2575,29 @@ function AddRepoModalDraft({
     const jobId = crypto.randomUUID();
     const clone = addRemoteRepo(normalizedUrl, normalizedDestination, {
       jobId,
+      privateMemory: privateMemorySelected,
     }).catch((error: unknown) => {
       throw new Error(remoteWorkspaceFailureMessage(error));
     });
+    if (projectForm) {
+      setActiveUrl(normalizedUrl);
+      setJobId(jobId);
+      startBackgroundClone(jobId);
+      setFailedUrl(undefined);
+      try {
+        const id = await clone;
+        await finishWorkspace(id, submission, { cowork: false });
+      } catch (cause) {
+        // A cancel request can be refused during finishing. Only the native
+        // job snapshots can confirm cancellation and release the draft.
+        setFailedUrl(normalizedUrl);
+        throw cause;
+      } finally {
+        setActiveUrl(undefined);
+        setJobId(undefined);
+      }
+      return;
+    }
     // A clone that outlives the hand-off delay moves to the sidebar's clone
     // progress pill so a large repository never holds this dialog hostage.
     // Its outcome is then announced by the clone progress dialog; this
@@ -2401,11 +2668,11 @@ function AddRepoModalDraft({
     await performCloneRemote(normalizedUrl, normalizedDestination, submission);
   };
 
-  const handleCloneRemote = async (): Promise<void> => {
+  const handleCloneRemote = async (attachedUrl?: string): Promise<void> => {
     if (submitting.current) return;
     setError('');
-    let normalizedUrl = normalizeRepositoryCloneUrl(remoteUrl);
-    if (remoteSource === 'github') {
+    let normalizedUrl = attachedUrl ?? normalizeRepositoryCloneUrl(remoteUrl);
+    if (!attachedUrl && remoteSource === 'github') {
       if (!selectedRepo) {
         setError('Choose a repository.');
         return;
@@ -2551,6 +2818,12 @@ function AddRepoModalDraft({
 
   const handleReuseExistingClone = async (): Promise<void> => {
     if (!reuseClonePrompt) return;
+    if (batch) {
+      const { remoteUrl, reusablePath } = reuseClonePrompt;
+      setCopies((prev) => new Map(prev).set(remoteUrl, reusablePath));
+      setReuseClonePrompt(null);
+      return;
+    }
     const submission = beginSubmission();
     if (!submission) return;
     try {
@@ -2589,6 +2862,11 @@ function AddRepoModalDraft({
 
   const handleCloneNewCopy = async (): Promise<void> => {
     if (!reuseClonePrompt) return;
+    if (batch) {
+      setNewCopies((prev) => new Set(prev).add(reuseClonePrompt.remoteUrl));
+      setReuseClonePrompt(null);
+      return;
+    }
     const submission = beginSubmission();
     if (!submission) return;
     try {
@@ -2640,8 +2918,16 @@ function AddRepoModalDraft({
     setBrowsingCloneDir(true);
     try {
       const result = await window.api.browseForCloneDirectory();
-      if (isCurrent(submission) && !result.canceled && result.directoryPath)
+      if (isCurrent(submission) && !result.canceled && result.directoryPath) {
+        if (result.directoryPath !== destinationDir) {
+          if (projectForm) resetOrgFolder();
+          setError('');
+          setCopies(new Map());
+          setNewCopies(new Set());
+          setFailedUrl(undefined);
+        }
         setDestinationDir(result.directoryPath);
+      }
     } catch (cause) {
       const appError = toAppError(resolveClientAppError(cause));
       if (appError && isCurrent(submission))
@@ -2737,20 +3023,269 @@ function AddRepoModalDraft({
     }
   };
 
+  // Validate all sources before writing. Copy first, then register one project,
+  // so a failed clone can resume without creating a second project.
+  const createFromRepositories = async (
+    name: string,
+    submission: Submission,
+  ): Promise<void> => {
+    const paths: string[] = [];
+    const pending: ProjectRepository[] = [];
+    if (folder) {
+      const local = await window.api
+        .addLocalRepo(folder.path)
+        .catch((cause: unknown) => {
+          reportClientAppError(cause);
+          return null;
+        });
+      if (!local) {
+        setError(
+          'To combine sources, select a Git repository as the source folder.',
+        );
+        return;
+      }
+      const check = await window.api.checkAddWorkspaceFromFolder({
+        repoPath: local.path,
+      });
+      if (
+        (check.status === 'already-tracked' &&
+          check.owner !== null &&
+          check.owner.organizationId.toLowerCase() !==
+            organizationId?.toLowerCase()) ||
+        (await findRepositoryOwner({ path: local.path }))
+      ) {
+        setError(
+          'This folder belongs to an organization. Add it separately to review ownership.',
+        );
+        return;
+      }
+      const { remoteUrl: origin } = await window.api.getRemoteUrl({
+        repoPath: local.path,
+      });
+      const source = origin && projectRepository(origin);
+      if (
+        source &&
+        repositories.some(
+          (item) => projectRepositoryKey(item) === projectRepositoryKey(source),
+        )
+      ) {
+        setError(
+          'The source folder already contains one of the selected repositories.',
+        );
+        return;
+      }
+      paths.push(local.path);
+    }
+    for (const repo of repositories) {
+      if (!isCurrent(submission)) return;
+      const owner = await findRepositoryOwner({ remoteUrl: repo.url });
+      if (owner) {
+        setError(
+          `Add ${repo.name} separately to review ownership by ${owner.organizationName}.`,
+        );
+        return;
+      }
+      const existing = copies.get(repo.url);
+      if (existing) {
+        paths.push(existing);
+        continue;
+      }
+      if (!newCopies.has(repo.url)) {
+        const probe = await window.api.probeCloneDestination({
+          remoteUrl: repo.url,
+          destinationDir,
+        });
+        if (probe.reusablePath) {
+          if (probe.reusablePath === folder?.path) {
+            setError('This repository is already the source folder.');
+            return;
+          }
+          setReuseClonePrompt({
+            remoteUrl: repo.url,
+            destinationDir,
+            reusablePath: probe.reusablePath,
+          });
+          return;
+        }
+      }
+      pending.push(repo);
+    }
+    if (!isCurrent(submission)) return;
+    if (context?.kind === 'organization') {
+      // Check reused checkouts by their actual origin and new clones by URL.
+      // Attachment still enforces the rule if the catalog changes mid-clone.
+      const eligibility = await window.api.orgProjects
+        .checkRepositories({
+          organizationId: context.organizationId,
+          repoPaths: paths,
+          remoteUrls: pending.map((repo) => repo.url),
+        })
+        .catch((cause: unknown) => {
+          reportClientAppError(cause);
+          return null;
+        });
+      if (!isCurrent(submission)) return;
+      if (eligibility?.kind !== 'checked') {
+        setError(orgRepositoryCheckFailedText(organizationName));
+        return;
+      }
+      const candidates = [
+        ...paths.map((path) => ({
+          key: path,
+          name: path.split(/[\\/]/).pop() || 'Repository',
+        })),
+        ...pending.map((repo) => ({ key: repo.url, name: repo.name })),
+      ];
+      const refused = candidates.filter(
+        ({ key }) => eligibility.repositories[key] === 'outside',
+      );
+      if (refused.length) {
+        setError(
+          orgOutsideRepositoriesText(
+            refused.map((row) => row.name),
+            eligibility.organizationName,
+          ),
+        );
+        return;
+      }
+      if (candidates.some(({ key }) => !eligibility.repositories[key])) {
+        setError(orgRepositoryCheckFailedText(organizationName));
+        return;
+      }
+    }
+    if (pending.length) startBackgroundClone();
+    for (const repo of pending) {
+      if (!isCurrent(submission)) return;
+      setActiveUrl(repo.url);
+      try {
+        const copy = await window.api.addRemoteRepo({
+          remoteUrl: repo.url,
+          destinationDir,
+        });
+        paths.push(copy.path);
+        setCopies((prev) => new Map(prev).set(repo.url, copy.path));
+      } catch (cause) {
+        reportClientAppError(cause);
+        setFailedUrl(repo.url);
+        setError(REPOSITORY_CLONE_FAILURE_MESSAGE);
+        return;
+      } finally {
+        setActiveUrl(undefined);
+      }
+    }
+    if (!isCurrent(submission)) return;
+    if (inOrganization) {
+      await runOrgCreate(
+        {
+          source: 'create',
+          kind: 'multi-repo',
+          name,
+          privateMemory: privateMemoryDraft,
+          repoPaths: paths,
+          folderPath: null,
+          linked: false,
+          blueprint: null,
+          organizationProjectId: null,
+          localWorkspaceId: null,
+        },
+        submission,
+      );
+      return;
+    }
+    const id = await createWorkspace(name, privateMemorySelected);
+    await attachRepositories(id, paths, submission);
+  };
+
+  const attachRepositories = async (
+    id: string,
+    paths: readonly string[],
+    submission: Submission,
+  ): Promise<void> => {
+    let openSettings = false;
+    try {
+      for (const path of paths) await attachRepo(id, path, false);
+    } catch (cause) {
+      // Creation is durable. Recover in its settings instead of submitting again.
+      reportClientAppError(cause);
+      addToast(
+        'Project created. Some repositories couldn’t be attached. Add them in project settings.',
+        'warning',
+        undefined,
+        isBackgroundClone()
+          ? {
+              forceInApp: true,
+              action: {
+                label: 'Open repositories',
+                onClick: (): void =>
+                  useNavigationStore.getState().openWorkspaceSettings({
+                    workspaceId: id,
+                    initialTab: 'repositories',
+                  }),
+              },
+            }
+          : undefined,
+      );
+      openSettings = true;
+    }
+    const options = { cowork: false, openSettings };
+    if (inOrganization) await completeWorkspace(id, submission, options);
+    else await finishWorkspace(id, submission, options);
+  };
+
   const handleCreateWorkspace = async (): Promise<void> => {
     if (submitting.current) return;
     setError('');
 
-    if (inOrganization) {
+    if (
+      inOrganization &&
+      (!orgCreateAvailable || (repositories.length && !orgCodeAvailable))
+    )
+      return;
+    if (orgRetrying && orgResume?.source === 'create') {
       await handleCreateOrgProject();
       return;
     }
+    if (projectForm && inOrganization && orgFolder) {
+      await handleAddOrgFolder();
+      return;
+    }
 
-    if (workspaceType === 'temporary') {
+    if (temporary) {
       await handleCreateTemporaryWorkspace();
       return;
     }
 
+    if (projectForm) {
+      if (repositories.length && !destinationDir.trim()) {
+        setError('Choose a folder to download to.');
+        return;
+      }
+      trackAddProjectMethodClick(
+        repositories.length ? 'remote' : folder ? 'existing' : 'create',
+      );
+      if (!batch && folder) {
+        await handleExistingFolder(() => Promise.resolve(folder));
+        return;
+      }
+      if (!batch && repositories.length) {
+        const repo = repositories[0];
+        const path = copies.get(repo.url);
+        // After removing a failed source, the last remaining checkout can
+        // be imported directly, with the same checks as a picked folder.
+        if (path) {
+          await handleExistingFolder(() =>
+            Promise.resolve({ path, name: repo.name }),
+          );
+        } else {
+          await handleCloneRemote(repo.url);
+        }
+        return;
+      }
+    }
+    if (inOrganization && !batch) {
+      await handleCreateOrgProject();
+      return;
+    }
     const name = workspaceName.trim();
     if (!name) {
       setError('Project name is required');
@@ -2761,13 +3296,19 @@ function AddRepoModalDraft({
     if (!submission) return;
 
     try {
-      if (workspaceType === 'multi-repo') {
-        const createdWorkspaceId = await createWorkspace(name);
+      if (batch) {
+        setFailedUrl(undefined);
+        await createFromRepositories(name, submission);
+      } else if (gitSetup === 'configure') {
+        const createdWorkspaceId = await createWorkspace(
+          name,
+          privateMemorySelected,
+        );
         await finishWorkspace(createdWorkspaceId, submission, {
           cowork: false,
           openSettings: true,
         });
-      } else if (workspaceType === 'cowork') {
+      } else if (gitSetup === 'none') {
         // A curated seed is not an install: it stamps
         // `seededFromBlueprintExternalId` and never claims install lineage, so
         // the same Blueprint can start as many projects as the user likes.
@@ -2850,7 +3391,8 @@ function AddRepoModalDraft({
   const orgFolderForMode =
     !inOrganization || orgFolder === null
       ? null
-      : mode === 'existing' && orgFolderOrigin.source === 'existing'
+      : projectForm ||
+          (mode === 'existing' && orgFolderOrigin.source === 'existing')
         ? orgFolder
         : mode === 'remote' &&
             orgFolderOrigin.source === 'remote' &&
@@ -2870,7 +3412,10 @@ function AddRepoModalDraft({
         ? orgCloneRecheck
         : null;
   const orgCloneRefusal =
-    mode === 'remote' && orgFolderForMode !== null && !orgRetrying
+    (mode === 'remote' ||
+      (projectForm && orgFolderOrigin.source === 'remote')) &&
+    orgFolderForMode !== null &&
+    !orgRetrying
       ? orgCloneRefusedInspection
       : null;
   // The reuse prompt and the owner nudge take the footer first.
@@ -2881,16 +3426,18 @@ function AddRepoModalDraft({
   const orgFolderOutcome =
     orgFolderForMode === null ? null : (
       <Stack gap="inline">
-        <ChosenFolderPath
-          path={orgFolderForMode.path}
-          testId="add-workspace-org-folder-path"
-          {...(mode === 'existing'
-            ? {
-                onChange: (): void => void handleBrowseExisting(),
-                changeDisabled: isSubmitting || orgRetrying,
-              }
-            : {})}
-        />
+        {!projectForm && (
+          <ChosenFolderPath
+            path={orgFolderForMode.path}
+            testId="add-workspace-org-folder-path"
+            {...(mode === 'existing'
+              ? {
+                  onChange: (): void => void handleBrowseExisting(),
+                  changeDisabled: isSubmitting || orgRetrying,
+                }
+              : {})}
+          />
+        )}
         {orgFolderCheck !== null && orgCloneRefusal === null && (
           <OrgFolderOutcome
             organizationName={organizationName}
@@ -2926,12 +3473,13 @@ function AddRepoModalDraft({
           ? orgRetrying
             ? 'Setting up…'
             : 'Adding…'
-          : orgRetrying
+          : orgRetrying || failedUrl
             ? 'Try again'
             : 'Add project'}
       </Button>
     ) : null;
 
+  const formLocked = isSubmitting || privateMemoryPending !== null;
   // New organization definitions use the same choice, which the server then
   // owns. A linked definition already has its authoritative value.
   const privateMemoryField =
@@ -2939,7 +3487,7 @@ function AddRepoModalDraft({
       <PrivateMemoryInlineToggle
         checked={privateMemoryDraft}
         onChange={setPrivateMemoryDraft}
-        disabled={orgRetrying}
+        disabled={orgRetrying || formLocked}
         dataTestId="add-workspace-private-memory"
       />
     );
@@ -2949,19 +3497,189 @@ function AddRepoModalDraft({
     orgFolderForMode !== null ||
     existingNudgeFolder !== null ||
     orgConflict !== null;
-  const formLocked = isSubmitting || privateMemoryPending !== null;
 
-  return (
-    <DialogModal
-      onClose={dismiss}
-      title={`Add project to ${scopeName}`}
-      titleId="add-workspace-title"
-      dataTestId="add-workspace-modal"
-      maxWidth="xl"
-      // Panels differ in height; a pinned top edge keeps the tiles in place
-      // while the card grows down (CAN-3909).
-      placement="top"
+  if (mode === 'catalog' && context?.kind === 'organization') {
+    return (
+      <OrgProjectChooser
+        anchor={sidebarAnchor}
+        key={JSON.stringify([
+          context.organizationId,
+          catalogHandoff?.projectId,
+        ])}
+        initialProjectId={catalogHandoff?.projectId}
+        organizationName={organizationName}
+        dataTestId="add-workspace-modal"
+        onClose={dismiss}
+        onCreate={orgCreateAvailable ? () => selectMode('create') : undefined}
+      >
+        {(selection) => (
+          <AddOrgProjectCatalog
+            selection={
+              catalogHandoff
+                ? { ...selection, cancel: () => setCatalogHandoff(null) }
+                : selection
+            }
+            context={context}
+            organization={organization}
+            session={orgCatalogSession}
+            onClose={onClose}
+            onAddActivityChange={(delta): void => {
+              catalogAddsInFlight.current += delta;
+            }}
+            {...(catalogHandoff === null
+              ? {}
+              : {
+                  initialAddProjectId: catalogHandoff.projectId,
+                  claimInitialAdd: (): boolean => {
+                    if (catalogHandoffClaimed.current) return false;
+                    catalogHandoffClaimed.current = true;
+                    return true;
+                  },
+                  initialDestination: catalogHandoff.destinationDir,
+                })}
+          />
+        )}
+      </OrgProjectChooser>
+    );
+  }
+  const sources: ProjectSource[] = [];
+  if (projectForm && !orgRetrying && cloudSetupAvailable) {
+    sources.push({
+      testId: 'add-workspace-mode-cloud',
+      label: 'Set up a cloud project',
+      description: 'Clone selected repositories to this computer.',
+      icon: CloudBackendIcon,
+      onSelect: () => selectMode('cloud'),
+    });
+  }
+
+  const stepTitle = temporary
+    ? 'Combine projects'
+    : emptyMultiRepo
+      ? 'New multi-repo project'
+      : emptyGitRepo
+        ? 'New Git project'
+        : naming
+          ? inOrganization
+            ? `New project in ${organizationName}`
+            : 'New project'
+          : mode === 'existing'
+            ? 'Use a folder'
+            : mode === 'remote'
+              ? 'Clone a repository'
+              : mode === 'cloud'
+                ? 'Set up a cloud project'
+                : undefined;
+  const canCreate =
+    !formLocked &&
+    (!inOrganization || orgCreateAvailable) &&
+    (!orgFolderForMode || orgFolderAddOffered) &&
+    !browsingExisting &&
+    !picking &&
+    (!projectForm ||
+      (!remoteUrl.trim() &&
+        !reuseClonePrompt &&
+        !orgOwnerNudge &&
+        !orgConflict)) &&
+    orgErrorShown?.kind !== 'limit-reached' &&
+    (temporary
+      ? selectedTemporaryWorkspaceIds.length > 0
+      : workspaceName.trim().length > 0);
+  const cloneNotice = reuseClonePrompt ? (
+    <Notice
+      intent="attention"
+      data-testid="add-workspace-reuse-clone"
+      title="This repository is already cloned here."
+      actionsPlacement="below"
+      actions={
+        <>
+          <NoticeButton
+            data-testid="add-workspace-reuse-clone-new"
+            disabled={isSubmitting}
+            onClick={() => {
+              setReuseChoice('new');
+              void handleCloneNewCopy();
+            }}
+          >
+            {isSubmitting && !browsingCloneDir && reuseChoice === 'new'
+              ? 'Cloning…'
+              : 'Create a new copy'}
+          </NoticeButton>
+          <NoticeButton
+            variant="primary"
+            data-testid="add-workspace-reuse-clone-existing"
+            disabled={isSubmitting}
+            onClick={() => {
+              setReuseChoice('existing');
+              void handleReuseExistingClone();
+            }}
+          >
+            {isSubmitting && !browsingCloneDir && reuseChoice === 'existing'
+              ? 'Adding…'
+              : 'Use this copy'}
+          </NoticeButton>
+        </>
+      }
     >
+      <span
+        className={`break-all font-mono text-xs ${POSTHOG_REPLAY_BLOCK_CLASS}`}
+      >
+        {reuseClonePrompt.reusablePath}
+      </span>
+    </Notice>
+  ) : orgOwnerNudge?.pending.kind === 'remote' ? (
+    ownerNudgeNotice
+  ) : null;
+  const createFormId = 'add-workspace-create-form';
+  const createFooter = (
+    <Inline className="w-full" justify={temporary ? 'end' : 'between'} wrap>
+      {!temporary ? privateMemoryField : null}
+      <Inline>
+        <Button
+          type="button"
+          variant="secondary"
+          size="compact"
+          disabled={isSubmitting && !jobId}
+          onClick={() => {
+            if (jobId)
+              void window.api.cancelCloneJob(jobId).catch(reportClientAppError);
+            else dismiss();
+          }}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          form={createFormId}
+          variant="primary"
+          size="compact"
+          data-testid={
+            orgRetrying
+              ? 'add-workspace-org-retry'
+              : 'add-workspace-create-submit'
+          }
+          disabled={!canCreate}
+        >
+          {activeUrl
+            ? 'Cloning…'
+            : isSubmitting
+              ? orgRetrying
+                ? 'Setting up…'
+                : 'Creating…'
+              : orgRetrying || failedUrl
+                ? 'Try again'
+                : orgFolderLinked
+                  ? 'Add project'
+                  : temporary
+                    ? 'Create worktree'
+                    : 'Create project'}
+        </Button>
+      </Inline>
+    </Inline>
+  );
+
+  const form = (
+    <>
       {privateMemoryPending !== null && (
         <div>
           <Notice
@@ -2986,7 +3704,7 @@ function AddRepoModalDraft({
       <fieldset
         // A project waiting on its Private memory save locks the form, so the
         // only way forward is to finish that project rather than add another.
-        disabled={formLocked}
+        disabled={formLocked || (projectForm && orgRetrying)}
         className="flex min-h-0 min-w-0 flex-col gap-4 text-s"
         data-testid="add-workspace-drop-target"
         onDragOver={handleFolderDragOver}
@@ -2998,118 +3716,6 @@ function AddRepoModalDraft({
             {`You're now in ${scopeName}, so this form was cleared.`}
           </Notice>
         )}
-        <div
-          ref={choiceRow}
-          onFocusCapture={(event): void => {
-            catalogFocused.current =
-              event.target instanceof HTMLElement &&
-              event.target.dataset.testid === 'add-workspace-mode-catalog';
-          }}
-          onBlurCapture={(event): void => {
-            if (event.relatedTarget !== null) catalogFocused.current = false;
-          }}
-          // An organization keeps room for its catalog tile while create
-          // eligibility resolves; a withheld catalog without Remote leaves two.
-          className={`grid gap-2 ${
-            (catalogWithheld && !orgRemoteAvailable) || cloudSetupAvailable
-              ? 'sm:grid-cols-2'
-              : 'sm:grid-cols-3'
-          }`}
-        >
-          {cloudSetupAvailable && (
-            <ProjectChoiceCard
-              testId="add-workspace-mode-cloud"
-              selected={mode === 'cloud'}
-              onSelect={() => selectMode('cloud')}
-              icon={<CloudBackendIcon className="shrink-0" />}
-              title="From another computer"
-              description="Set up a project you use elsewhere"
-            />
-          )}
-          {inOrganization && !catalogWithheld && (
-            <ProjectChoiceCard
-              testId="add-workspace-mode-catalog"
-              selected={mode === 'catalog'}
-              onSelect={() => selectMode('catalog')}
-              icon={<BuildingIcon size="sm" className="shrink-0" />}
-              title={orgCatalogOption.label}
-              description={orgCatalogOption.scopedSummary}
-            />
-          )}
-          {CHOICE_ORDER[navigationMode].map((choice) => {
-            switch (choice) {
-              case 'remote':
-                return (
-                  (!inOrganization || orgRemoteAvailable) && (
-                    <ProjectChoiceCard
-                      key={choice}
-                      testId="add-workspace-mode-remote"
-                      selected={mode === 'remote'}
-                      onSelect={() => selectMode('remote')}
-                      icon={<GitHubIcon className="shrink-0" />}
-                      title="Clone repository"
-                      description="GitHub or a URL"
-                    />
-                  )
-                );
-              case 'existing':
-                return (
-                  existingAvailable && (
-                    <ProjectChoiceCard
-                      key={choice}
-                      testId="add-workspace-mode-existing"
-                      selected={mode === 'existing'}
-                      onSelect={() => selectMode('existing')}
-                      icon={<FolderIcon className="shrink-0" />}
-                      title={
-                        navigationMode === 'work'
-                          ? 'Use a folder'
-                          : 'Existing folder'
-                      }
-                      description={
-                        navigationMode === 'work'
-                          ? 'Work with files already on this computer'
-                          : 'On this computer'
-                      }
-                    />
-                  )
-                );
-              case 'create':
-                return (
-                  (!inOrganization || orgCreateAvailable) && (
-                    <ProjectChoiceCard
-                      key={choice}
-                      testId="add-workspace-mode-create"
-                      selected={mode === 'create'}
-                      onSelect={() => selectMode('create')}
-                      icon={<FolderPlusIcon className="shrink-0" />}
-                      title="Create new"
-                      description="Start fresh"
-                    />
-                  )
-                );
-            }
-          })}
-        </div>
-
-        {context?.kind === 'organization' && mode === 'catalog' && (
-          <AddOrgProjectCatalog
-            context={context}
-            organization={organization}
-            session={orgCatalogSession}
-            onClose={onClose}
-            onAddActivityChange={(delta): void => {
-              catalogAddsInFlight.current += delta;
-            }}
-            {...(catalogHandoff === null
-              ? {}
-              : {
-                  initialAddProjectId: catalogHandoff.projectId,
-                  initialDestination: catalogHandoff.destinationDir,
-                })}
-          />
-        )}
-
         {!inOrganization && mode === 'cloud' && (
           <AddCloudProjectSetup
             onClose={onClose}
@@ -3119,7 +3725,7 @@ function AddRepoModalDraft({
           />
         )}
 
-        {inOrganization && mode !== 'catalog' && (
+        {inOrganization && (
           <OrgProjectOwnershipNotice
             organizationName={organizationName}
             requiresActivitySharing={orgRequiresActivitySharing}
@@ -3129,30 +3735,34 @@ function AddRepoModalDraft({
           <OrgProjectCreateErrorNotice error={orgErrorShown} />
         )}
 
-        {mode === 'existing' && (
+        {(mode === 'existing' ||
+          (!inOrganization && projectForm && existingFolderPending)) && (
           <Stack gap="item" data-testid="add-workspace-existing-panel">
             {inOrganization && !orgCodeAvailable && (
               <p
                 className="text-xs fg-secondary"
                 data-testid="add-workspace-existing-description"
               >
-                {`The folder is added as a ${CHAT_LABEL} project, and its files stay where they are. If it's a git repository, branches, worktrees and other git features aren't available.`}
+                Your files stay where they are. Git features aren’t available
+                for this folder.
               </p>
             )}
-            {!inOrganization && navigationMode === 'work' && (
-              <p
-                className="text-xs fg-secondary"
-                data-testid="add-workspace-existing-description"
-              >
-                Your files stay where they are.
-              </p>
-            )}
+            {mode === 'existing' &&
+              !inOrganization &&
+              navigationMode === 'work' && (
+                <p
+                  className="text-xs fg-secondary"
+                  data-testid="add-workspace-existing-description"
+                >
+                  Your files stay where they are.
+                </p>
+              )}
             {!existingFolderPending && (
               <Surface
                 variant="dashed"
-                selected={folderDragActive}
+                selected={Boolean(folderDrag)}
                 data-testid="add-workspace-folder-drop"
-                data-drag-active={folderDragActive || undefined}
+                data-drag-active={folderDrag ? true : undefined}
               >
                 <div className="flex flex-col items-center justify-center gap-3 px-4 py-8 text-center">
                   <p className="text-s fg-secondary">
@@ -3188,18 +3798,22 @@ function AddRepoModalDraft({
                 busy={isSubmitting}
                 onOpen={() => void handleOrgConflictAction()}
                 onRetry={() => void handleOrgConflictRetry()}
-                onChooseAnother={() => void handleBrowseExisting()}
+                onChooseAnother={() =>
+                  void (projectForm ? chooseFolder() : handleBrowseExisting())
+                }
               />
             )}
             {orgFolderOutcome}
             {existingNudgeFolder !== null && (
               <>
-                <ChosenFolderPath
-                  path={existingNudgeFolder.path}
-                  testId="add-workspace-org-owner-folder-path"
-                  onChange={() => void handleBrowseExisting()}
-                  changeDisabled={isSubmitting}
-                />
+                {!projectForm && (
+                  <ChosenFolderPath
+                    path={existingNudgeFolder.path}
+                    testId="add-workspace-org-owner-folder-path"
+                    onChange={() => void handleBrowseExisting()}
+                    changeDisabled={isSubmitting}
+                  />
+                )}
                 {ownerNudgeNotice}
               </>
             )}
@@ -3279,171 +3893,47 @@ function AddRepoModalDraft({
 
             {orgFolderOutcome}
 
-            {reuseClonePrompt ? (
-              <Notice
-                intent="attention"
-                data-testid="add-workspace-reuse-clone"
-                title="This repository is already cloned here."
-                actionsPlacement="below"
-                actions={
-                  <>
-                    <NoticeButton
-                      data-testid="add-workspace-reuse-clone-new"
-                      disabled={isSubmitting}
-                      onClick={() => {
-                        setReuseChoice('new');
-                        void handleCloneNewCopy();
-                      }}
-                    >
-                      {isSubmitting &&
-                      !browsingCloneDir &&
-                      reuseChoice === 'new'
-                        ? 'Cloning…'
-                        : 'Create a new copy'}
-                    </NoticeButton>
-                    <NoticeButton
-                      variant="primary"
-                      data-testid="add-workspace-reuse-clone-existing"
-                      disabled={isSubmitting}
-                      onClick={() => {
-                        setReuseChoice('existing');
-                        void handleReuseExistingClone();
-                      }}
-                    >
-                      {isSubmitting &&
-                      !browsingCloneDir &&
-                      reuseChoice === 'existing'
-                        ? 'Adding…'
-                        : 'Use this copy'}
-                    </NoticeButton>
-                  </>
-                }
-              >
-                <span className="break-all font-mono text-xs">
-                  {reuseClonePrompt.reusablePath}
-                </span>
-              </Notice>
-            ) : orgOwnerNudge?.pending.kind === 'remote' ? (
-              ownerNudgeNotice
-            ) : orgCloneRefusal !== null ? null : (
-              <div className="flex items-center justify-between gap-4">
-                {privateMemoryField ?? <span />}
-                {/* A cloned folder waiting on the member, or a set up to try
+            {cloneNotice ??
+              (orgCloneRefusal !== null ? null : (
+                <div className="flex items-center justify-between gap-4">
+                  {privateMemoryField ?? <span />}
+                  {/* A cloned folder waiting on the member, or a set up to try
                     again: finish it rather than clone again. */}
-                {orgFolderAddButton ?? (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    data-testid="add-workspace-clone-submit"
-                    onClick={() => void handleCloneRemote()}
-                    disabled={
-                      isSubmitting ||
-                      (remoteSource === 'github' && !selectedRepoFullName)
-                    }
-                  >
-                    {isSubmitting && !browsingCloneDir
-                      ? 'Cloning…'
-                      : 'Clone and add'}
-                  </Button>
-                )}
-              </div>
-            )}
+                  {orgFolderAddButton ?? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      data-testid="add-workspace-clone-submit"
+                      onClick={() => void handleCloneRemote()}
+                      disabled={
+                        isSubmitting ||
+                        (remoteSource === 'github' && !selectedRepoFullName)
+                      }
+                    >
+                      {isSubmitting && !browsingCloneDir
+                        ? 'Cloning…'
+                        : 'Clone and add'}
+                    </Button>
+                  )}
+                </div>
+              ))}
           </Stack>
         )}
 
-        {mode === 'create' && (
-          <Stack gap="item">
-            {/* An organization takes a member's single-repo, multi-repo and
-                Cowork projects. Without the Code capability Cowork is the only
-                kind, so there is nothing to choose. */}
-            <div className="flex flex-col gap-1.5">
-              {(!inOrganization || orgCodeAvailable) && (
-                <SegmentedControl
-                  label="Project type"
-                  width="content"
-                  value={workspaceType}
-                  onChange={setWorkspaceType}
-                  disabled={orgRetrying}
-                  dataTestId="add-workspace-type"
-                  options={[
-                    {
-                      value: 'single-repo',
-                      label: 'New repository',
-                      dataTestId: 'add-workspace-type-single-repo',
-                      leading: (
-                        <SingleRepoWorkspaceIcon
-                          size="sm"
-                          className="shrink-0"
-                        />
-                      ),
-                    },
-                    {
-                      value: 'cowork',
-                      label: CHAT_LABEL,
-                      dataTestId: 'add-workspace-type-cowork',
-                      leading: (
-                        <CoworkWorkspaceIcon size="sm" className="shrink-0" />
-                      ),
-                    },
-                    {
-                      value: 'multi-repo',
-                      label: 'Multi-repo',
-                      dataTestId: 'add-workspace-type-multi-repo',
-                      leading: <MultiRepoIcon size="sm" className="shrink-0" />,
-                    },
-                    ...(inOrganization
-                      ? []
-                      : [
-                          {
-                            value: 'temporary' as const,
-                            label: 'Temporary',
-                            dataTestId: 'add-workspace-type-temporary',
-                            unavailable: temporaryWorkspaceTypeDisabled,
-                            ...(temporaryWorkspaceTypeDisabled
-                              ? {
-                                  tooltip: TEMPORARY_WORKSPACE_DISABLED_TOOLTIP,
-                                }
-                              : {}),
-                            leading: (
-                              <TemporaryMultiRepoIcon
-                                size="sm"
-                                className="shrink-0"
-                              />
-                            ),
-                          },
-                        ]),
-                  ]}
-                />
-              )}
-              <p
-                className="text-xs fg-secondary"
-                data-testid="add-workspace-type-description"
-              >
-                {CREATE_TYPE_DESCRIPTIONS[workspaceType]}
-              </p>
-            </div>
-
-            {blueprintPickerVisible && (
-              <BlueprintPicker
-                blueprints={blueprintCatalog.blueprints}
-                sharedTemplates={
-                  inOrganization ? [] : blueprintCatalog.sharedTemplates
-                }
-                loading={blueprintCatalog.loading}
-                unavailable={blueprintCatalog.unavailable}
-                selectedExternalId={selectedBlueprintId}
-                onSelect={setSelectedBlueprintId}
-                onRetry={blueprintCatalog.refresh}
-                disabled={isSubmitting || orgRetrying}
-              />
-            )}
-
-            {workspaceType === 'temporary' ? (
-              temporaryWorkspaceOptions.length === 0 ? (
-                <p className="text-xs fg-secondary">
-                  Add a project first, then combine it with others here.
+        {(naming || temporary) && (
+          <form
+            id={createFormId}
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (canCreate) void handleCreateWorkspace();
+            }}
+          >
+            {temporary ? (
+              <Stack gap="item">
+                <p className="text-s text-pretty fg-secondary">
+                  Work across existing projects. The temporary project is
+                  removed when you delete its last worktree.
                 </p>
-              ) : (
                 <WorkspaceMultiSelectPicker
                   options={temporaryWorkspaceOptions}
                   selectedWorkspaceIds={selectedTemporaryWorkspaceIds}
@@ -3454,81 +3944,137 @@ function AddRepoModalDraft({
                   emptyMessage="No matching projects"
                   testIdPrefix="add-temporary-workspace-picker"
                 />
-              )
+              </Stack>
             ) : (
-              <Stack gap="inline">
-                <FormSectionHeading
-                  title="Project name"
-                  id="add-workspace-name-heading"
-                />
-                <TextInput
+              <Stack gap="group">
+                <ProjectNameInput
                   id="add-workspace-name-input"
-                  aria-labelledby="add-workspace-name-heading"
-                  data-testid="add-workspace-name-input"
-                  value={workspaceName}
-                  disabled={orgRetrying}
-                  // The organization project's server-side name limit (256), or
-                  // the daemon wire's personal Cowork create name limit (512).
+                  testId="add-workspace-name-input"
+                  value={
+                    orgFolderLinked
+                      ? orgLinkedProject.projectName
+                      : workspaceName
+                  }
+                  disabled={orgFolderLinked || orgRetrying || formLocked}
+                  color={
+                    PROJECT_COLORS[projects.length % PROJECT_COLORS.length]
+                  }
+                  appearance={projectForm ? appearance : undefined}
+                  onAppearanceChange={projectForm ? setAppearance : undefined}
+                  // Organization names and personal Cowork submissions have
+                  // different server limits.
                   maxLength={
                     inOrganization
                       ? 256
-                      : workspaceType === 'cowork'
+                      : projectForm && !hasSources
                         ? 512
                         : undefined
                   }
-                  onChange={(event) => {
+                  onChange={(name) => {
                     coworkCreateSubmissionRef.current = null;
-                    setWorkspaceName(event.target.value);
+                    setWorkspaceName(name);
                     if (
                       orgError?.source === 'create' &&
                       orgError.error.kind === 'failed'
                     )
                       setOrgError(null);
                   }}
-                  placeholder={
-                    navigationMode === 'work' && workspaceType !== 'single-repo'
-                      ? 'Thursday design review'
-                      : 'my-project'
-                  }
                 />
+                {showAttachments && (
+                  <>
+                    <ProjectFolderField
+                      folder={folder}
+                      disabled={browsingExisting || formLocked}
+                      drag={folderDrag}
+                      rejection={folderRejection}
+                      choose={() => void chooseFolder()}
+                      remove={() => changeSources(undefined, repositories)}
+                    />
+                    {canUseRepositories ? (
+                      <Stack gap="inline">
+                        <ProjectRepositoryInput
+                          id="add-workspace-remote-url-input"
+                          value={remoteUrl}
+                          disabled={formLocked}
+                          onChange={(value) => {
+                            setError('');
+                            setRemoteUrl(value);
+                          }}
+                          onAdd={() => addUrl(remoteUrl)}
+                          browseTestId="add-workspace-browse-repositories"
+                          onBrowse={
+                            canListRepos
+                              ? (): void => {
+                                  setPicking(true);
+                                }
+                              : undefined
+                          }
+                        />
+                        <ProjectRepositoryRows
+                          disabled={formLocked}
+                          repositories={repositories}
+                          clone={{
+                            completed: Array.from(copies.keys()),
+                            active: activeUrl,
+                            failed: failedUrl,
+                            percent,
+                          }}
+                          remove={(url) =>
+                            changeSources(
+                              folder,
+                              repositories.filter((repo) => repo.url !== url),
+                            )
+                          }
+                          retry={() => {
+                            if (canCreate) void handleCreateWorkspace();
+                          }}
+                          destination={destinationDir}
+                          chooseDestination={() => void handleBrowseCloneDir()}
+                        />
+                      </Stack>
+                    ) : (
+                      folder && (
+                        <p className="text-xs fg-secondary">
+                          Your files stay where they are. Git features aren’t
+                          available for this folder.
+                        </p>
+                      )
+                    )}
+                  </>
+                )}
+                {emptyMultiRepo && (
+                  <p className="text-xs fg-secondary">
+                    Add repositories in project settings after you create the
+                    project.
+                  </p>
+                )}
+                {!hasSources && !remoteUrl && blueprintPickerVisible && (
+                  <BlueprintPicker
+                    blueprints={blueprintCatalog.blueprints}
+                    sharedTemplates={
+                      inOrganization ? [] : blueprintCatalog.sharedTemplates
+                    }
+                    loading={blueprintCatalog.loading}
+                    unavailable={blueprintCatalog.unavailable}
+                    selectedExternalId={selectedBlueprintId}
+                    onSelect={setSelectedBlueprintId}
+                    onRetry={blueprintCatalog.refresh}
+                    disabled={isSubmitting || orgRetrying}
+                  />
+                )}
               </Stack>
             )}
-            <div className="flex items-center justify-between gap-4">
-              {workspaceType !== 'temporary' && privateMemoryField !== null ? (
-                privateMemoryField
-              ) : (
-                <span />
-              )}
-              <Button
-                variant="primary"
-                size="sm"
-                data-testid={
-                  orgRetrying
-                    ? 'add-workspace-org-retry'
-                    : 'add-workspace-create-submit'
-                }
-                onClick={() => void handleCreateWorkspace()}
-                disabled={
-                  isSubmitting ||
-                  orgErrorShown?.kind === 'limit-reached' ||
-                  (workspaceType === 'temporary' &&
-                    selectedTemporaryWorkspaceIds.length === 0)
-                }
-              >
-                {isSubmitting
-                  ? orgRetrying
-                    ? 'Setting up…'
-                    : 'Creating…'
-                  : orgRetrying
-                    ? 'Try again'
-                    : workspaceType === 'temporary'
-                      ? 'Create worktree'
-                      : workspaceType === 'cowork'
-                        ? `Create ${CHAT_LABEL} project`
-                        : 'Create project'}
-              </Button>
-            </div>
-          </Stack>
+          </form>
+        )}
+
+        {projectForm && inOrganization && orgFolderOutcome}
+        {projectForm &&
+          inOrganization &&
+          existingNudgeFolder &&
+          ownerNudgeNotice}
+        {projectForm && cloneNotice}
+        {sources.length > 0 && !hasSources && !remoteUrl && (
+          <ProjectSources sources={sources} autoFocus={false} />
         )}
 
         {/* A failure can name folders and quote git output. A background
@@ -3577,7 +4123,57 @@ function AddRepoModalDraft({
           />
         </div>
       )}
-    </DialogModal>
+      {picking && (
+        <RepositoryImageContext.Provider value={DesktopRepositoryImage}>
+          <ProjectRepositoryPicker
+            attached={repositories}
+            repositories={(repos ?? []).map((repo) => ({
+              url: repo.cloneUrl,
+              fullName: repo.fullName,
+              name: repo.name,
+              github: true,
+              isPrivate: repo.isPrivate,
+            }))}
+            loading={repoFetchState === 'loading' || repoFetchState === 'idle'}
+            failed={repoFetchState === 'error'}
+            retry={loadGitHubRepos}
+            cancel={() => setPicking(false)}
+            confirm={(next) => {
+              changeSources(folder, next);
+              setPicking(false);
+            }}
+          />
+        </RepositoryImageContext.Provider>
+      )}
+    </>
+  );
+
+  return (
+    <AddProjectDialog
+      projectForm={naming}
+      onClose={dismiss}
+      busy={isSubmitting && !preAddPending.current}
+      scopeName={scopeName}
+      titleId="add-workspace-title"
+      dataTestId="add-workspace-modal"
+      stepTitle={stepTitle}
+      back={
+        stepTitle &&
+        !naming &&
+        !temporary &&
+        !preAddPending.current &&
+        privateMemoryPending === null &&
+        !orgRetrying
+          ? {
+              testId: 'add-workspace-back',
+              onSelect: () => selectMode('create'),
+            }
+          : undefined
+      }
+      footer={naming || temporary ? createFooter : undefined}
+    >
+      {form}
+    </AddProjectDialog>
   );
 }
 
@@ -3601,6 +4197,9 @@ function AddRepoModalDraft({
  */
 export function AddWorkspaceModalHost(): JSX.Element {
   const isOpen = useNavigationStore((state) => state.addWorkspaceModalOpen);
+  const sidebarAnchor = useNavigationStore(
+    (state) => state.addWorkspaceSidebarAnchor,
+  );
   const initialRepoUrl = useNavigationStore(
     (state) => state.addWorkspaceInitialRepoUrl,
   );
@@ -3664,6 +4263,7 @@ export function AddWorkspaceModalHost(): JSX.Element {
   return (
     <AddRepoModal
       isOpen={isOpen}
+      sidebarAnchor={sidebarAnchor}
       onClose={closeAddWorkspaceModal}
       onWorkspaceCreated={handleWorkspaceCreated}
       initialRepoUrl={initialRepoUrl}

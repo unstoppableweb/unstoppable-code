@@ -223,6 +223,52 @@ export type CoreHookRunListResult = z.output<
   typeof CoreHookRunListResultSchema
 >;
 
+/**
+ * One run as the daemon's `hook_invocations` store keeps it (CAN-9909): the
+ * snapshot plus the run's identity, how it was invoked and the
+ * `core.initiatedWork.run` operation it belongs to. Electron main reads run
+ * history only through this record since core-daemon became the store's sole
+ * writer; it never opens the store itself.
+ */
+export const CoreHookRunRecordSchema = CoreHookRunSnapshotSchema.extend({
+  runId: RUN_ID,
+  invocation: z.enum(['automatic', 'manual']),
+  operationId: ID.optional(),
+  /** A `cancelled` run its command gate stopped on purpose, not a stop request. */
+  stoppedBy: z.literal('commandGate').optional(),
+});
+export type CoreHookRunRecord = z.output<typeof CoreHookRunRecordSchema>;
+
+/**
+ * Selects records: `runId` reads one run, `operationId` the run started under
+ * that operation, neither every kept run of the worktree. When both are set,
+ * the run must match both. A lookup by `operationId` alone answers the status
+ * as persisted (a run a crash left `running` stays `running`).
+ */
+export const CoreHookRunHistoryParamsSchema = z.strictObject({
+  workspaceId: ID,
+  worktreeId: ID,
+  runId: RUN_ID.optional(),
+  operationId: ID.optional(),
+  maxLines: z
+    .number()
+    .int()
+    .min(0)
+    .max(CORE_HOOK_RUN_LIST_MAX_LINES)
+    .optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CoreHookRunHistoryParams = z.output<
+  typeof CoreHookRunHistoryParamsSchema
+>;
+
+export const CoreHookRunHistoryResultSchema = z.strictObject({
+  runs: z.array(CoreHookRunRecordSchema),
+});
+export type CoreHookRunHistoryResult = z.output<
+  typeof CoreHookRunHistoryResultSchema
+>;
+
 export const CoreHookRunEventsParamsSchema = z.strictObject({
   workspaceId: ID,
   worktreeId: ID,
@@ -436,6 +482,14 @@ export const CORE_HOOK_RUN_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       requiredGrants: [CORE_HOOK_RUN_GRANTS.read],
       params: CoreHookRunListParamsSchema,
       result: CoreHookRunListResultSchema,
+      error: CoreHookRunQueryErrorSchema,
+    }),
+    'core.initiatedWork.hookRun.history': defineCanopyQuery({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_HOOK_RUN_GRANTS.read],
+      params: CoreHookRunHistoryParamsSchema,
+      result: CoreHookRunHistoryResultSchema,
       error: CoreHookRunQueryErrorSchema,
     }),
     'core.initiatedWork.hookRun.inspectChatPluginDependencies':

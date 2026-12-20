@@ -26,25 +26,35 @@ function sameSource(
   );
 }
 
+/** A credential the removal cleared. */
+export interface McpClearedCredential {
+  /** Stores it again unless a newer one took its place; rejects if it can't. */
+  restore(this: void): Promise<void>;
+  /** Settles it once the removal no longer needs to restore it. */
+  discard(this: void): void;
+}
+
 /**
  * Ordinary removal in Electron main. Forced removal runs on core-daemon
  * (CAN-10223, `forced-removal.ts`); this service never writes evidence.
  */
 export interface McpConfigRemovalServiceHost {
   repository: McpConfigRepository;
+  /** Resolves with how to put the cleared credential back. */
   clearConfigCredentials(
     serverId: string,
     configId: string,
     validateCurrent?: () => Promise<void>,
-  ): Promise<void>;
+  ): Promise<McpClearedCredential>;
   /** Publish only confirmed removal; must not perform account deletion or prune refs. */
   removed(serverId: string): Promise<void>;
 }
 
 export class McpOrdinaryRemovalError extends Error {
   /**
-   * The server file is gone: the index update runs only after its unlink
-   * resolved, so only that step's failure confirms it (CAN-7362).
+   * The server file is gone: in process the index update runs only after its
+   * unlink resolved, so only that step's failure confirms it (CAN-7362). A
+   * daemon delete confirms it before main's token clears (CAN-10242).
    */
   readonly serverUnlinked: boolean;
 
@@ -57,6 +67,7 @@ export class McpOrdinaryRemovalError extends Error {
       | 'indexUpdate',
     readonly effects: 'none' | 'unknown',
     readonly code: string,
+    serverUnlinked: boolean = phase === 'indexUpdate',
   ) {
     super(
       effects === 'none'
@@ -64,7 +75,7 @@ export class McpOrdinaryRemovalError extends Error {
         : "Couldn't finish deleting this MCP server, and some steps may have run. Use repair to check it before you try again.",
     );
     this.name = 'McpOrdinaryRemovalError';
-    this.serverUnlinked = phase === 'indexUpdate';
+    this.serverUnlinked = serverUnlinked;
   }
 }
 
@@ -144,13 +155,34 @@ export class McpConfigRemovalService {
     });
   }
 
-  /** Retirement prepares before rewriting refs and calls this without re-locking. */
+  /**
+   * Retirement prepares before rewriting refs and calls this without
+   * re-locking. `admitted` runs before the token clears and in the disk turn
+   * up to the first publication (the unlink, or the index write when the
+   * definition was already gone); its refusal is thrown as is, with nothing
+   * removed and the credentials already cleared stored again. If one can't
+   * be, the token clear's failure is thrown instead. After the first
+   * publication the removal completes.
+   */
   async removeWithinLease(
     plan: McpRemovalPlan,
     validateCurrent?: () => Promise<void>,
+    admitted?: () => void,
   ): Promise<void> {
     const { serverId } = plan;
     await validateCurrent?.();
+    admitted?.();
+    let refusal: { readonly error: unknown } | undefined;
+    const admittedToUnlink =
+      admitted &&
+      ((): void => {
+        try {
+          admitted();
+        } catch (error) {
+          refusal = { error };
+          throw error;
+        }
+      });
     const cleared = await Promise.allSettled(
       plan.configIds.map((configId) =>
         Promise.resolve().then(() =>
@@ -158,38 +190,61 @@ export class McpConfigRemovalService {
         ),
       ),
     );
-    if (cleared.some((entry) => entry.status === 'rejected'))
-      throw new McpOrdinaryRemovalError(
-        'tokenClear',
-        'unknown',
-        'credentials_failed',
-      );
-    await validateCurrent?.();
+    const taken = cleared.flatMap((entry) =>
+      entry.status === 'fulfilled' ? [entry.value] : [],
+    );
     try {
-      await this.host.repository.removePrepared(
-        plan,
-        async (phase, run) => {
-          try {
-            return await run();
-          } catch {
-            throw new McpOrdinaryRemovalError(
-              phase,
-              'unknown',
-              'publication_failed',
-            );
-          }
-        },
-        validateCurrent,
-      );
-    } catch (error) {
-      if (error instanceof McpOrdinaryRemovalError) throw error;
-      throw new McpOrdinaryRemovalError(
-        'revalidation',
-        'unknown',
-        error instanceof McpRemovalRefusedError
-          ? error.code
-          : 'revalidation_failed',
-      );
+      if (taken.length < cleared.length)
+        throw new McpOrdinaryRemovalError(
+          'tokenClear',
+          'unknown',
+          'credentials_failed',
+        );
+      await validateCurrent?.();
+      try {
+        await this.host.repository.removePrepared(
+          plan,
+          async (phase, run) => {
+            try {
+              return await run();
+            } catch {
+              throw new McpOrdinaryRemovalError(
+                phase,
+                'unknown',
+                'publication_failed',
+              );
+            }
+          },
+          validateCurrent,
+          admittedToUnlink,
+        );
+      } catch (error) {
+        // A refusal precedes the first publication, even one `observe` wrapped
+        // as the index step's failure after an unlink that found nothing, so
+        // the server stays installed and must keep its sign-ins.
+        if (refusal) {
+          const restored = await Promise.allSettled(
+            taken.map((credential) => credential.restore()),
+          );
+          if (restored.every((entry) => entry.status === 'fulfilled'))
+            throw refusal.error;
+          throw new McpOrdinaryRemovalError(
+            'tokenClear',
+            'unknown',
+            'credentials_failed',
+          );
+        }
+        if (error instanceof McpOrdinaryRemovalError) throw error;
+        throw new McpOrdinaryRemovalError(
+          'revalidation',
+          'unknown',
+          error instanceof McpRemovalRefusedError
+            ? error.code
+            : 'revalidation_failed',
+        );
+      }
+    } finally {
+      for (const credential of taken) credential.discard();
     }
     await this.host.removed(serverId).catch((): void => undefined);
   }

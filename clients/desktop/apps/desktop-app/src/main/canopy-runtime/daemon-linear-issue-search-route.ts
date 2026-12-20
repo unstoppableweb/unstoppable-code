@@ -16,6 +16,7 @@ import {
   parseLinearIssueSearchQuery,
 } from '@canopy/protocol/reference-previews';
 import { readStoredLinearTokenWithStatus } from '../lib/linear-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import {
   isDesktopEgressGuarded,
   localOnlyBlockedHost,
@@ -54,10 +55,24 @@ declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
  * under its own owner, ended when it settles: the pool keys a route handle by
  * owner, so a check closing its handle (an older daemon lacking the check)
  * never ends a search's or another check's calls on the shared socket.
+ *
+ * CAN-10593: under owned custody (`LINEAR_TOKEN_OWNED_CUSTODY`) the daemon's
+ * vault is the key's only authority, so "nothing saved" is final: main never
+ * probes its legacy file to seed and retry, which after a clear would only
+ * loop on a stale error; a stale answer retries once, unseeded. The presence
+ * read and main's q-10 Linear read take the same session, grant and owner
+ * adoption (`runLinearPeerQuery`).
  */
 
 const QUERY = 'core.integration.linear.issues.search';
 const CHECK_QUERY = 'core.integration.linear.credential.check';
+const PRESENCE_QUERY = 'core.integration.linear.credential.presence';
+const EXECUTION_READ_QUERY = 'core.vault.executionSecret.read';
+type LinearDaemonOperation =
+  | typeof QUERY
+  | typeof CHECK_QUERY
+  | typeof PRESENCE_QUERY
+  | typeof EXECUTION_READ_QUERY;
 const OWNER_ADOPTION_BOUND_MS = 5_000;
 
 /** Where core-daemon answers Linear issue search: every desktop platform. */
@@ -115,6 +130,8 @@ export interface LinearIssueSearchRoute {
    * `notAuthenticated` (e.g. after explicit recovery restores the credential).
    */
   readonly hasCurrentStoredToken?: () => Promise<boolean>;
+  /** Test seam; defaults to `LINEAR_TOKEN_OWNED_CUSTODY`. */
+  readonly ownedCustody?: boolean;
   readonly deadlineMs?: number;
 }
 
@@ -305,6 +322,71 @@ interface LinearDaemonQueryOptions {
 }
 
 /**
+ * The route's session, once it offers `operation`: a surviving daemon that
+ * lacks it gets one bounded owner adoption and a re-acquire. Throws
+ * `LinearDaemonUnreachableError` when it still doesn't offer it.
+ */
+async function connectOffering(
+  operation: LinearDaemonOperation,
+  routeOwner: AbortSignal,
+  route: LinearIssueSearchRoute,
+  signal: AbortSignal,
+): Promise<LinearIssueSearchSession> {
+  const customSession = route.session;
+  const customClient = route.client;
+  const getSession: (
+    options?: LinearIssueSearchAcquireOptions,
+  ) => Promise<LinearIssueSearchSession> = customSession
+    ? (getOptions?: LinearIssueSearchAcquireOptions) =>
+        customSession(getOptions, routeOwner)
+    : customClient
+      ? async (
+          getOptions?: LinearIssueSearchAcquireOptions,
+        ): Promise<LinearIssueSearchSession> => ({
+          client: await customClient(getOptions),
+        })
+      : (getOptions?: LinearIssueSearchAcquireOptions) =>
+          acquireSession(getOptions, routeOwner);
+  const waitIdle = route.waitIdle ?? defaultWaitIdle;
+  let connectedSession = await untilAborted(getSession(), signal);
+  if (!connectedSession.client.manifest.has('operations', operation)) {
+    const staleHandle: object =
+      route.session || !route.client
+        ? connectedSession
+        : connectedSession.client;
+    await connectedSession.close?.().catch(() => undefined);
+    const adopt = route.adoptOwner ?? adoptSurvivingDaemonOwner;
+    const adopted = await untilAborted(adopt(), signal);
+    if (adopted) {
+      const replacing: readonly object[] = [staleHandle];
+      for (;;) {
+        try {
+          connectedSession = await untilAborted(
+            getSession({ reprobe: true, replacing }),
+            signal,
+          );
+          break;
+        } catch (error) {
+          if (
+            !signal.aborted &&
+            typeof error === 'object' &&
+            error !== null &&
+            (await waitIdle(error, signal))
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
+    if (!connectedSession.client.manifest.has('operations', operation)) {
+      throw new LinearDaemonUnreachableError();
+    }
+  }
+  return connectedSession;
+}
+
+/**
  * One Linear daemon query with the guards above: platform, endpoint and egress
  * checks before attach, owner adoption when the daemon lacks `operation`, and
  * one seed-and-retry for a stale or unseeded mirror. Throws
@@ -358,69 +440,30 @@ async function runLinearDaemonQuery<R>(
   );
   timer.unref?.();
 
-  const customSession = route.session;
-  const customClient = route.client;
-  const getSession: (
-    options?: LinearIssueSearchAcquireOptions,
-  ) => Promise<LinearIssueSearchSession> = customSession
-    ? (getOptions?: LinearIssueSearchAcquireOptions) =>
-        customSession(getOptions, routeOwner)
-    : customClient
-      ? async (
-          getOptions?: LinearIssueSearchAcquireOptions,
-        ): Promise<LinearIssueSearchSession> => ({
-          client: await customClient(getOptions),
-        })
-      : (getOptions?: LinearIssueSearchAcquireOptions) =>
-          acquireSession(getOptions, routeOwner);
-  const waitIdle = route.waitIdle ?? defaultWaitIdle;
   const queryOptions: LinearDaemonQueryOptions = {
     signal: timeout.signal,
     metadata: { deadlineAt },
   };
 
   try {
-    let connectedSession = await untilAborted(getSession(), timeout.signal);
-    if (!connectedSession.client.manifest.has('operations', operation)) {
-      const staleHandle: object =
-        route.session || !route.client
-          ? connectedSession
-          : connectedSession.client;
-      await connectedSession.close?.().catch(() => undefined);
-      const adopt = route.adoptOwner ?? adoptSurvivingDaemonOwner;
-      const adopted = await untilAborted(adopt(), timeout.signal);
-      if (adopted) {
-        const replacing: readonly object[] = [staleHandle];
-        for (;;) {
-          try {
-            connectedSession = await untilAborted(
-              getSession({ reprobe: true, replacing }),
-              timeout.signal,
-            );
-            break;
-          } catch (error) {
-            if (
-              !timeout.signal.aborted &&
-              typeof error === 'object' &&
-              error !== null &&
-              (await waitIdle(error, timeout.signal))
-            ) {
-              continue;
-            }
-            throw error;
-          }
-        }
-      }
-      if (!connectedSession.client.manifest.has('operations', operation)) {
-        throw new LinearDaemonUnreachableError();
-      }
-    }
+    const connectedSession = await connectOffering(
+      operation,
+      routeOwner,
+      route,
+      timeout.signal,
+    );
     const connected = connectedSession.client;
 
+    // Owned custody (CAN-10593) never seeds: the vault holds the only copy,
+    // so a stale answer (a save landed between resolve and admission) just
+    // asks once more, and main never reads its legacy file.
+    const ownedCustody = route.ownedCustody ?? LINEAR_TOKEN_OWNED_CUSTODY;
     const sendRetryAfterSeed = async (): Promise<R> => {
-      const runSeed =
-        route.seed ?? ((): Promise<void> => daemonCredentialRoute.seed());
-      await untilAborted(runSeed(), timeout.signal);
+      if (!ownedCustody) {
+        const runSeed =
+          route.seed ?? ((): Promise<void> => daemonCredentialRoute.seed());
+        await untilAborted(runSeed(), timeout.signal);
+      }
       if (await untilAborted(checkEgress(targetEndpoint), timeout.signal)) {
         throw new LinearDaemonUnreachableError();
       }
@@ -429,11 +472,13 @@ async function runLinearDaemonQuery<R>(
 
     // An unseeded mirror while main's store holds a key (for example after
     // explicit recovery restores `linear-token.enc`) seeds once, as stale does.
-    const storeHoldsKey = (): Promise<boolean> =>
-      untilAborted(
+    // Owned custody never asks: the vault's answer is final.
+    const storeHoldsKey = async (): Promise<boolean> =>
+      !ownedCustody &&
+      (await untilAborted(
         (route.hasCurrentStoredToken ?? defaultHasCurrentStoredToken)(),
         timeout.signal,
-      );
+      ));
 
     let first: R;
     try {
@@ -523,5 +568,53 @@ export async function checkStoredLinearTokenInDaemon(
   } finally {
     // Drops this check's route handle; the shared session stays.
     checkOwner.abort();
+  }
+}
+
+/**
+ * CAN-10593: one peer-only Linear vault query (presence or main's q-10
+ * read), with the platform and latch checks, the deadline and the owner
+ * adoption the search takes, under its own route owner. No endpoint or
+ * egress guard: neither query leaves the machine. `cancel`, the caller's
+ * own signal, ends it as the deadline does. Throws
+ * `LinearDaemonUnreachableError` when it never reached the daemon's handler,
+ * and the daemon's error otherwise.
+ */
+export async function runLinearPeerQuery<R>(
+  operation: typeof PRESENCE_QUERY | typeof EXECUTION_READ_QUERY,
+  route: LinearIssueSearchRoute,
+  defaultDeadlineMs: number,
+  send: (
+    client: LinearIssueSearchClient,
+    options: LinearDaemonQueryOptions,
+  ) => Promise<R>,
+  cancel?: AbortSignal,
+): Promise<R> {
+  cancel?.throwIfAborted();
+  const platform = (route.platform ?? hostPlatform)();
+  if (platform === null || !DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS[platform])
+    throw new LinearDaemonUnreachableError();
+  const latched =
+    route.isLatched ?? ((): boolean => getElectronDaemonHealth().isLatched());
+  if (latched()) throw new LinearDaemonUnreachableError();
+  const deadlineMs = route.deadlineMs ?? defaultDeadlineMs;
+  const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+  const deadline = AbortSignal.timeout(deadlineMs);
+  const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline;
+  const peerOwner = new AbortController();
+  try {
+    const { client } = await connectOffering(
+      operation,
+      peerOwner.signal,
+      route,
+      signal,
+    );
+    return await untilAborted(
+      send(client, { signal, metadata: { deadlineAt } }),
+      signal,
+    );
+  } finally {
+    // Drops this query's route handle; the shared session stays.
+    peerOwner.abort();
   }
 }

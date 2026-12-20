@@ -67,7 +67,7 @@ export function useGatewayKeyStatus(
               ? 'unavailable'
               : stored.notUsedOnThisComputer
                 ? 'not-used'
-                : stored.apiKey.trim()
+                : stored.hasKey
                   ? stored.lastError
                     ? 'rejected'
                     : 'saved'

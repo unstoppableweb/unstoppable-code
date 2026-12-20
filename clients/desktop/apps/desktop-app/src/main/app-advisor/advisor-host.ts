@@ -7,7 +7,8 @@
  *   following the window's resizes);
  * - `docked`: the Orchestrator page in the main window's content area, beside
  *   its sidebar, at the rectangle the main window's page reports (below the
- *   window's other native views, like the page itself);
+ *   window's other native views, like the page itself; App Advisor's browser
+ *   panels follow it there, over it, see {@link AppAdvisorViewHost.dockedArea});
  * - `full`: the full App Advisor window (the shell), filling its content.
  *
  * The renderer stays the single App Advisor surface either way; only where
@@ -278,6 +279,30 @@ export class AppAdvisorViewHost<
     if (this.placementValue === 'docked') this.fit();
   }
 
+  /**
+   * While the page is docked: the main window holding it, where it sits
+   * there (DIP), and whether it shows (it waits hidden for its rectangle, and
+   * hides while an overlay covers it). Null in every other placement. App
+   * Advisor's browser panels follow the page there.
+   */
+  dockedArea(): {
+    readonly window: Window;
+    readonly rect: HostRect | null;
+    readonly visible: boolean;
+  } | null {
+    const window = this.hostWindow;
+    if (
+      this.placementValue !== 'docked' ||
+      !window ||
+      window.isDestroyed() ||
+      window === this.options.shell
+    ) {
+      return null;
+    }
+    const rect = this.dockRect;
+    return { window, rect, visible: rect !== null && this.dockVisible };
+  }
+
   /** Moves the view into the full window. Showing that window is the caller's. */
   showFull(): void {
     if (this.options.shell.isDestroyed()) return;
@@ -397,10 +422,10 @@ export class AppAdvisorViewHost<
 
   /**
    * Attaches the view to `window`. Floating, it goes on `top` of the
-   * window's other native views (re-adding a child raises it). In the full
-   * window it goes to the `bottom`, under App Advisor's own browser panels,
-   * which sit over its page; there it is never re-added, since re-adding
-   * would raise it over them.
+   * window's other native views (re-adding a child raises it). Docked and in
+   * the full window it goes to the `bottom`, under App Advisor's own browser
+   * panels, which sit over its page; there it is never re-added, since
+   * re-adding would raise it over them.
    */
   private attach(window: Window, layer: 'top' | 'bottom'): void {
     if (this.hostWindow === window) {

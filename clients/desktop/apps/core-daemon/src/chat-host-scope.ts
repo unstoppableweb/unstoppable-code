@@ -10,7 +10,7 @@ import {
   rm,
   unlink,
 } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   CanopyOperationError,
@@ -47,6 +47,10 @@ import {
   CoreChatScopeFlushParamsSchema,
   CoreChatScopeImportParamsSchema,
   CoreChatScopeImportTabsParamsSchema,
+  CoreChatScopeSplitParamsSchema,
+  CoreChatScopeSplitResultSchema,
+  CoreChatScopeSplitUndoParamsSchema,
+  CoreChatScopeSplitUndoResultSchema,
   type CanopyCallerDescriptor,
   type CanopyOperationCode,
   type CanopySchemaOutput,
@@ -120,9 +124,10 @@ import {
  * does. Each refuses a scope below format 4 as read-only
  * (`core.chat.scopeReadOnly`), and an import's staged source must be format
  * 4. Locations: a location's project id must be the scope's project id, and
- * besides host-owned staging, only capture into the matching Work Entry
- * archive on the caller's storage fence is served (CAN-9912 S27b).
- * Archive import, split recovery and standalone histories still refuse. An import or copy never overwrites: an incoming
+ * besides host-owned staging and split recovery (CAN-9908), only capture into
+ * the matching Work Entry archive on the caller's storage fence is served
+ * (CAN-9912 S27b). Archive import and standalone histories still refuse. An
+ * import or copy never overwrites: an incoming
  * chat or archive id the scope already holds refuses with `already_exists`.
  *
  * Grants: flush needs its own `core.chat.flush` (CAN-9176 S15; never
@@ -130,7 +135,7 @@ import {
  * launching desktop's proven peer holds them (`daemon.ts`).
  */
 
-/** The eight scope instructions this module registers, sorted. */
+/** The ten scope instructions this module registers, sorted. */
 export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.capture',
   'core.chat.scope.copy',
@@ -140,6 +145,8 @@ export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.flush',
   'core.chat.scope.import',
   'core.chat.scope.importTabs',
+  'core.chat.scope.split',
+  'core.chat.scope.split.undo',
 ] as const;
 
 export const DAEMON_CHAT_SCOPE_MODULE = 'core.daemon.chat-scope';
@@ -195,6 +202,10 @@ type ImportResult = ScopeResult<'core.chat.scope.import'>;
 type CopyResult = ScopeResult<'core.chat.scope.copy'>;
 type ImportTabsParams = ScopeParams<'core.chat.scope.importTabs'>;
 type ImportTabsResult = ScopeResult<'core.chat.scope.importTabs'>;
+type SplitParams = ScopeParams<'core.chat.scope.split'>;
+type SplitResult = ScopeResult<'core.chat.scope.split'>;
+type SplitUndoParams = ScopeParams<'core.chat.scope.split.undo'>;
+type SplitUndoResult = ScopeResult<'core.chat.scope.split.undo'>;
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 
 /** Electron main's `chatScopeLifecycleKey`. */
@@ -1282,34 +1293,50 @@ function assertLocationProject(
 /** Locations unavailable for import and for ordinary staging capture. */
 const UNSERVED_LOCATION_NAMESPACES = {
   archivedContainer: 'archived_containers',
-  splitRecovery: 'split_recovery',
   standaloneHistory: 'standalone_chat_legacy',
 } as const satisfies Record<
-  Exclude<CoreChatStorageLocation['kind'], 'staging'>,
+  Exclude<CoreChatStorageLocation['kind'], 'staging' | 'splitRecovery'>,
   string
 >;
 type UnservedLocationNamespace =
   (typeof UNSERVED_LOCATION_NAMESPACES)[keyof typeof UNSERVED_LOCATION_NAMESPACES];
 
+/** Refuses unless the ownership rows let the daemon write `split_recovery`. */
+function requireDaemonSplitRecoveryWriter(
+  ownership: readonly StorageOwnershipRow[],
+): void {
+  refuseUnlessAllowed(
+    evaluateDaemonStorageWrite('split_recovery', ownership),
+    'split_recovery',
+  );
+}
+
 /**
- * Refuses unless `location` is host-owned staging and the ownership rows let
- * the daemon write it, before any staging directory is made or removed. The
- * staging row is named by literal, so the agent host namespace scan sees this
- * writer (CAN-9909 S4-I). Any other location still refuses on its own row
- * first, then as unserved.
+ * Refuses unless `location` is host-owned staging or split recovery and the
+ * ownership rows let the daemon write it, before any directory is made or
+ * removed. Each served row is named by literal, so the agent host namespace
+ * scan sees this writer (CAN-9909 S4-I, CAN-9908). Any other location still
+ * refuses on its own row first, then as unserved.
  */
 function requireDaemonStagingWriter<
   L extends { readonly kind: CoreChatStorageLocation['kind'] },
 >(
   ownership: readonly StorageOwnershipRow[],
   location: L,
-): asserts location is Extract<L, { readonly kind: 'staging' }> {
+): asserts location is Extract<
+  L,
+  { readonly kind: 'staging' | 'splitRecovery' }
+> {
   const kind: CoreChatStorageLocation['kind'] = location.kind;
   if (kind === 'staging') {
     refuseUnlessAllowed(
       evaluateStorageWrite('chat_import_staging', 'daemon', ownership),
       'chat_import_staging',
     );
+    return;
+  }
+  if (kind === 'splitRecovery') {
+    requireDaemonSplitRecoveryWriter(ownership);
     return;
   }
   requireDaemonNamespaceWriter(ownership, UNSERVED_LOCATION_NAMESPACES[kind]);
@@ -1392,6 +1419,117 @@ export async function confineDaemonChatStagingParent(
   ]);
   if (!isInside(realData, realParent)) throw unconfined();
   return parent;
+}
+
+/**
+ * Confines `workspaces/<projectId>/split-recovery` under the data root one
+ * real directory at a time, refusing symlinks or non-directories. When
+ * `create` is false, a missing segment answers `undefined` without mkdir.
+ */
+export async function confineDaemonSplitRecoveryParent(
+  dataRoot: string,
+  projectId: string,
+  create = true,
+): Promise<string | undefined> {
+  const unconfined = (cause?: unknown): CanopyOperationError =>
+    new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        message:
+          'The split recovery location is not confined to the data root.',
+        details: { reason: 'staging_unconfined' },
+        retry: { kind: 'never' },
+      },
+      cause,
+    );
+  const root = resolve(dataRoot);
+  let parent = root;
+  for (const part of ['workspaces', projectId, 'split-recovery']) {
+    parent = join(parent, part);
+    let stats: Awaited<ReturnType<typeof lstat>> | undefined;
+    try {
+      stats = await lstat(parent);
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') !== 'ENOENT')
+        throw unconfined(error);
+    }
+    if (stats === undefined) {
+      if (!create) return undefined;
+      try {
+        await mkdir(parent);
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'EEXIST')
+          throw unconfined(error);
+      }
+      stats = await lstat(parent);
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) throw unconfined();
+  }
+  const [realParent, realData] = await Promise.all([
+    realpath(parent),
+    realpath(root),
+  ]);
+  if (!isInside(realData, realParent)) throw unconfined();
+  return parent;
+}
+
+function normalizeRewritePrefix(prefix: string): {
+  readonly base: string;
+  readonly sep: '/' | '\\';
+} {
+  const separator: '/' | '\\' =
+    prefix.includes('\\') && !prefix.includes('/') ? '\\' : '/';
+  let end = prefix.length;
+  while (end > 1 && (prefix[end - 1] === '/' || prefix[end - 1] === '\\')) {
+    if (end === 3 && prefix[1] === ':') break;
+    end -= 1;
+  }
+  return { base: prefix.slice(0, end), sep: separator };
+}
+
+function rewritePathPrefix(
+  candidate: string,
+  fromPrefix: string,
+  toPrefix: string,
+): string {
+  const { base: fromBase } = normalizeRewritePrefix(fromPrefix);
+  const { base: toBase, sep: toSep } = normalizeRewritePrefix(toPrefix);
+  if (candidate === fromBase) return toBase;
+  if (!candidate.startsWith(fromBase)) return candidate;
+  const next = candidate[fromBase.length];
+  if (next !== '/' && next !== '\\') return candidate;
+  const tail = candidate.slice(fromBase.length);
+  const normalizedTail =
+    toSep === '\\' ? tail.split('/').join('\\') : tail.split('\\').join('/');
+  return `${toBase}${normalizedTail}`;
+}
+
+function rewriteAttachmentPath(
+  candidate: string,
+  attachmentNames: ReadonlySet<string>,
+  fromDir: string,
+  toDir: string,
+): string {
+  const lastSlash = Math.max(
+    candidate.lastIndexOf('/'),
+    candidate.lastIndexOf('\\'),
+  );
+  const name = lastSlash >= 0 ? candidate.slice(lastSlash + 1) : candidate;
+  if (!attachmentNames.has(name)) return candidate;
+  const { base: fromBase } = normalizeRewritePrefix(fromDir);
+  const { base: toBase, sep: toSep } = normalizeRewritePrefix(toDir);
+  if (
+    candidate === `${fromBase}/${name}` ||
+    candidate === `${fromBase}\\${name}`
+  )
+    return `${toBase}${toSep}${name}`;
+  return candidate;
+}
+
+function sha256Stable(value: unknown): string {
+  return createHash('sha256')
+    .update(stableStringify(value) ?? 'null')
+    .digest('hex');
 }
 
 /** The repository's refusals, as their typed operation errors. */
@@ -1628,6 +1766,21 @@ async function preflightScope(
   }
 }
 
+/** Replay of a split whose compensation began but has not finished. */
+class SplitCompensationResume extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SplitCompensationResume';
+  }
+}
+
+class SplitDivergenceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SplitDivergenceError';
+  }
+}
+
 export interface DaemonChatScopeModuleOptions {
   /** The composed chat repository once the chat host starts. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
@@ -1637,6 +1790,16 @@ export interface DaemonChatScopeModuleOptions {
   readonly dataRoot: string;
   /** The compiled ownership rows the chat host was composed with. */
   readonly ownership: readonly StorageOwnershipRow[];
+  /** Optional recovery-dir remover for testing cleanup-pending failures. */
+  readonly removeSplitRecoveryDir?: (path: string) => Promise<void>;
+  /** Optional hook invoked before durable split/undo journal writes for fault-injection tests. */
+  readonly onSplitJournalWrite?: (event: {
+    readonly kind: 'split_progress' | 'undo_progress';
+    readonly phase: string;
+    readonly path: string;
+  }) => Promise<void> | void;
+  /** Optional directory-flush override for testing durability failures. */
+  readonly flushSplitDirectory?: (dirPath: string) => Promise<void>;
 }
 
 type KeyedResult =
@@ -1646,7 +1809,9 @@ type KeyedResult =
   | CaptureResult
   | ImportResult
   | CopyResult
-  | ImportTabsResult;
+  | ImportTabsResult
+  | SplitResult
+  | SplitUndoResult;
 
 interface WorkEntryWipeProgressRecord {
   readonly version: 1;
@@ -1948,10 +2113,21 @@ export function createDaemonChatScopeModule(
       `chat-import-${stagingId}`,
     );
 
-  /** A location this host resolves: host-owned staging only. */
+  const splitRecoveryRoot = (projectId: string, recoveryId: string): string =>
+    join(
+      resolve(options.dataRoot),
+      'workspaces',
+      projectId,
+      'split-recovery',
+      `transcripts-${recoveryId}`,
+    );
+
+  /** A location this host resolves: host-owned staging or split recovery. */
   const resolveLocation = (location: CoreChatStorageLocation): string => {
     requireDaemonStagingWriter(options.ownership, location);
-    return stagingRoot(location.projectId, location.stagingId);
+    return location.kind === 'splitRecovery'
+      ? splitRecoveryRoot(location.projectId, location.recoveryId)
+      : stagingRoot(location.projectId, location.stagingId);
   };
 
   /** The staging directory must be a real directory inside the data root. */
@@ -2477,9 +2653,16 @@ export function createDaemonChatScopeModule(
               CORE_CHAT_SCOPE_MAX_ENTRIES
             )
               throw tooLarge();
-            const stagingId = randomUUID();
-            await confineDaemonChatStagingParent(options.dataRoot, projectId);
-            const root = stagingRoot(projectId, stagingId);
+            const mintedId = randomUUID();
+            const isRecovery = params.destination.kind === 'splitRecovery';
+            // CAN-9908 R4 m4: a split recovery capture is durable — new
+            // parent directories are flushed, and so is the new root's entry.
+            if (isRecovery) await confineSplitRecoveryParentDurably(projectId);
+            else
+              await confineDaemonChatStagingParent(options.dataRoot, projectId);
+            const root = isRecovery
+              ? splitRecoveryRoot(projectId, mintedId)
+              : stagingRoot(projectId, mintedId);
             // Not recursive: the parent was just confined, and a fresh id
             // never names an existing entry.
             await mkdir(root);
@@ -2494,14 +2677,21 @@ export function createDaemonChatScopeModule(
                 ),
               );
             } catch (error) {
-              // The staging id was minted for this attempt only.
+              // The minted id was created for this attempt only.
               await rm(root, { recursive: true, force: true }).catch(
                 () => undefined,
               );
               throw error;
             }
+            if (isRecovery) await flushSplitDir(dirname(root));
             return {
-              location: { kind: 'staging' as const, projectId, stagingId },
+              location: isRecovery
+                ? {
+                    kind: 'splitRecovery' as const,
+                    projectId,
+                    recoveryId: mintedId,
+                  }
+                : { kind: 'staging' as const, projectId, stagingId: mintedId },
               capturedChatIds: captured.chats,
               capturedArchiveIds: captured.archives,
             };
@@ -2548,6 +2738,12 @@ export function createDaemonChatScopeModule(
           undefined,
           async () => {
             await requireFormat4(repository, params.scope);
+            if (params.source.kind === 'splitRecovery')
+              await confineDaemonSplitRecoveryParent(
+                options.dataRoot,
+                params.source.projectId,
+                false,
+              );
             await assertSourceConfined(root);
             // A staged source must be format 4 too; anything else is not a
             // chat storage this host imports.
@@ -2652,11 +2848,14 @@ export function createDaemonChatScopeModule(
                 };
               throw error;
             }
-            // The staging copy is consumed: a capture's output lives until
-            // the import that applies it.
-            await rm(root, { recursive: true, force: true }).catch(
-              () => undefined,
-            );
+            // Staging copies are consumed on import; split recovery copies stay
+            // until discarded so a partial target undo can be followed by full
+            // undo (CAN-9908).
+            if (params.source.kind === 'staging') {
+              await rm(root, { recursive: true, force: true }).catch(
+                () => undefined,
+              );
+            }
             return {
               outcome: 'applied' as const,
               importedChatIds: incoming.chats,
@@ -2972,6 +3171,2404 @@ export function createDaemonChatScopeModule(
       },
     );
 
+  const admitScopes = <T>(
+    fences: ChatScopeFenceRegistry,
+    scopes: readonly ScopeKey[],
+    holder: string,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const unique = new Map<string, ScopeKey>();
+    for (const scope of scopes) unique.set(lifecycleKey(scope), scope);
+    const ordered = [...unique.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, scope]) => scope);
+    const enter = (index: number): Promise<T> =>
+      index >= ordered.length
+        ? run()
+        : fences.admitScopeWrite(ordered[index], holder, undefined, () =>
+            enter(index + 1),
+          );
+    return enter(0);
+  };
+
+  type TabEntry = ChatState['tabsFile']['tabs'][number];
+  type MessageEntry = TabEntry['messages'][number];
+
+  const rewriteSplitMessage = (
+    message: MessageEntry,
+    attachmentNames: ReadonlySet<string>,
+    attachmentDirs: { readonly fromDir: string; readonly toDir: string },
+  ): MessageEntry => {
+    const rewrite = (path: string): string =>
+      rewriteAttachmentPath(
+        path,
+        attachmentNames,
+        attachmentDirs.fromDir,
+        attachmentDirs.toDir,
+      );
+    return {
+      ...message,
+      ...(message.attachmentPaths
+        ? { attachmentPaths: message.attachmentPaths.map(rewrite) }
+        : {}),
+      ...(message.attachmentPromptContexts
+        ? {
+            attachmentPromptContexts: message.attachmentPromptContexts.map(
+              (ctx) => ({
+                ...ctx,
+                attachmentPath: rewrite(ctx.attachmentPath),
+              }),
+            ),
+          }
+        : {}),
+      blocks: message.blocks.map((block) =>
+        block.type === 'revert_info' && block.attachmentPath
+          ? { ...block, attachmentPath: rewrite(block.attachmentPath) }
+          : block,
+      ),
+    };
+  };
+
+  const rewriteSplitTab = (
+    tab: TabEntry,
+    checkoutRewrite:
+      | { readonly fromPrefix: string; readonly toPrefix: string }
+      | undefined,
+    attachmentNames: ReadonlySet<string>,
+    attachmentDirs:
+      | { readonly fromDir: string; readonly toDir: string }
+      | undefined,
+  ): TabEntry => {
+    const next: TabEntry = { ...tab };
+    delete next.selectedRepoId;
+    delete next.role;
+    delete next.remoteTurnPendingBind;
+    if (next.kind === 'file' && next.filePath && checkoutRewrite)
+      next.filePath = rewritePathPrefix(
+        next.filePath,
+        checkoutRewrite.fromPrefix,
+        checkoutRewrite.toPrefix,
+      );
+    if (attachmentDirs && attachmentNames.size > 0) {
+      if (next.pendingRevertAttachmentPath)
+        next.pendingRevertAttachmentPath = rewriteAttachmentPath(
+          next.pendingRevertAttachmentPath,
+          attachmentNames,
+          attachmentDirs.fromDir,
+          attachmentDirs.toDir,
+        );
+      next.messages = (tab.transcript ? [] : tab.messages).map((message) =>
+        rewriteSplitMessage(message, attachmentNames, attachmentDirs),
+      );
+    } else if (tab.transcript) {
+      next.messages = [];
+    }
+    return next;
+  };
+
+  const computeChatBaselines = (
+    state: Pick<ChatState, 'tabsFile' | 'archivesFile'>,
+    migratedChatIds: readonly string[],
+  ): SplitResult['destinations'][number]['chatBaselines'] => {
+    const tabById = new Map(state.tabsFile.tabs.map((tab) => [tab.id, tab]));
+    const questions = state.tabsFile.pendingQuestions ?? [];
+    return migratedChatIds.flatMap((chatId) => {
+      const tab = tabById.get(chatId);
+      if (!tab) return [];
+      return [
+        {
+          chatId,
+          tabSha256: sha256Stable(tab),
+          questionsSha256: sha256Stable(
+            questions.filter((q) => q.chatId === chatId),
+          ),
+        },
+      ];
+    });
+  };
+
+  const computeArchiveBaselines = (
+    state: Pick<ChatState, 'tabsFile' | 'archivesFile'>,
+    migratedArchiveIds: readonly string[],
+  ): NonNullable<SplitResult['destinations'][number]['archiveBaselines']> => {
+    const archiveById = new Map(
+      state.archivesFile.archived.map((entry) => [entry.tab.id, entry]),
+    );
+    return migratedArchiveIds.flatMap((chatId) => {
+      const entry = archiveById.get(chatId);
+      if (!entry) return [];
+      return [{ chatId, entrySha256: sha256Stable(entry) }];
+    });
+  };
+
+  type SplitProgressDestStatus =
+    | 'pending'
+    | 'copying'
+    | 'copied'
+    | 'baselined'
+    | 'compensating'
+    | 'compensated';
+  type SplitProgressPhase =
+    | 'captured'
+    | 'copying'
+    | 'removing_source'
+    | 'applied'
+    | 'compensating'
+    | 'compensated_failed'
+    | 'uncertain';
+  type SplitArchiveBaselines = NonNullable<
+    SplitResult['destinations'][number]['archiveBaselines']
+  >;
+  interface SplitPreCopyChatMeta {
+    readonly chatId: string;
+    readonly metaSha256: string;
+    readonly questionsSha256: string;
+  }
+  interface SplitPreCopyArchiveMeta {
+    readonly chatId: string;
+    readonly metaSha256: string;
+  }
+  interface SplitProgressDestination {
+    readonly index: number;
+    readonly destination: ScopeKey;
+    readonly migratedChatIds: string[];
+    readonly migratedArchiveIds: string[];
+    status: SplitProgressDestStatus;
+    copyAttempt: number;
+    copyMutationId?: string;
+    /**
+     * Rollback mutation persisted BEFORE the compensation transaction runs, so
+     * a restart resumes compensation instead of trusting the old copy.
+     */
+    rollbackMutationId?: string;
+    expectedRevisionAfterCopy?: number;
+    preCopyChatMetas?: SplitPreCopyChatMeta[];
+    preCopyArchiveMetas?: SplitPreCopyArchiveMeta[];
+    chatBaselines?: SplitResult['destinations'][number]['chatBaselines'];
+    archiveBaselines?: SplitArchiveBaselines;
+  }
+  interface SplitProgressRecord {
+    readonly version: 1;
+    readonly requestKey: string;
+    readonly fingerprint: string;
+    readonly source: ScopeKey;
+    readonly recoveryLocation: {
+      readonly kind: 'splitRecovery';
+      readonly projectId: string;
+      readonly recoveryId: string;
+    };
+    readonly removedSourceChatIds: string[];
+    readonly removedSourceArchiveIds: string[];
+    readonly sourceChatBaselines: SplitResult['destinations'][number]['chatBaselines'];
+    readonly sourceArchiveBaselines: SplitArchiveBaselines;
+    phase: SplitProgressPhase;
+    /**
+     * Set durably when compensation starts; until the record reaches
+     * `compensated_failed`, every replay resumes compensation and never moves
+     * forward to source removal.
+     */
+    compensationBegun?: boolean;
+    sourceRemoveAttempt: number;
+    sourceRemoveMutationId?: string;
+    destinations: SplitProgressDestination[];
+    result?: SplitResult;
+    errorMessage?: string;
+  }
+
+  type SplitUndoProgressPhase =
+    | 'restoring_source'
+    | 'pruning_destinations'
+    | 'discarding'
+    | 'applied'
+    | 'rejected';
+  interface SplitUndoProgressRecord {
+    readonly version: 1;
+    readonly requestKey: string;
+    readonly fingerprint: string;
+    readonly source: ScopeKey;
+    readonly recoveryLocation: {
+      readonly kind: 'splitRecovery';
+      readonly projectId: string;
+      readonly recoveryId: string;
+    };
+    readonly mode: 'restore' | 'discard';
+    phase: SplitUndoProgressPhase;
+    restoredChatIds: string[];
+    restoredArchiveIds: string[];
+    prunedDestinations: SplitUndoResult['prunedDestinations'];
+    preservedDestinations: ScopeKey[];
+    result?: SplitUndoResult;
+  }
+
+  const SPLIT_PROGRESS_FILE = 'split-progress.json';
+  const splitRecoveryIdForRequest = (requestKey: string): string =>
+    `split-${requestKey.slice(0, 32)}`;
+  const splitUndoProgressFileName = (requestKey: string): string =>
+    `undo-${requestKey}.json`;
+
+  const preCopyTabDigest = (tab: TabEntry): string => {
+    // Spread own enumerable properties only: unloaded v2 tabs carry a throwing
+    // `messages` getter on their prototype (`UnloadedTranscriptTab`).
+    const plain: Record<string, unknown> = { ...tab };
+    delete plain.messages;
+    delete plain.transcriptLoaded;
+    delete plain.transcriptWindow;
+    delete plain.transcript;
+    return sha256Stable({
+      ...plain,
+      ...(tab.transcript
+        ? {
+            transcriptCount:
+              tab.transcript.messageCount ??
+              tab.transcript.committedMessageCount,
+          }
+        : {}),
+    });
+  };
+
+  const preCopyArchiveDigest = (
+    entry: ChatState['archivesFile']['archived'][number],
+  ): string =>
+    sha256Stable({
+      ...entry,
+      tab: preCopyTabDigest(entry.tab),
+    });
+
+  const computePreCopyChatMetas = (
+    tabsFile: Pick<ChatState['tabsFile'], 'tabs' | 'pendingQuestions'>,
+    migratedChatIds: readonly string[],
+  ): SplitPreCopyChatMeta[] => {
+    const tabById = new Map(tabsFile.tabs.map((tab) => [tab.id, tab]));
+    const questions = tabsFile.pendingQuestions ?? [];
+    return migratedChatIds.flatMap((chatId) => {
+      const tab = tabById.get(chatId);
+      if (!tab) return [];
+      return [
+        {
+          chatId,
+          metaSha256: preCopyTabDigest(tab),
+          questionsSha256: sha256Stable(
+            questions.filter((q) => q.chatId === chatId),
+          ),
+        },
+      ];
+    });
+  };
+
+  const computePreCopyArchiveMetas = (
+    archivesFile: Pick<ChatState['archivesFile'], 'archived'>,
+    migratedArchiveIds: readonly string[],
+  ): SplitPreCopyArchiveMeta[] => {
+    const archiveById = new Map(
+      archivesFile.archived.map((entry) => [entry.tab.id, entry]),
+    );
+    return migratedArchiveIds.flatMap((chatId) => {
+      const entry = archiveById.get(chatId);
+      if (!entry) return [];
+      return [{ chatId, metaSha256: preCopyArchiveDigest(entry) }];
+    });
+  };
+
+  const matchesPreCopySnapshot = (
+    state: Pick<ChatState, 'tabsFile' | 'archivesFile'>,
+    revision: number,
+    dest: SplitProgressDestination,
+  ): boolean => {
+    if (
+      dest.expectedRevisionAfterCopy === undefined ||
+      revision !== dest.expectedRevisionAfterCopy ||
+      dest.preCopyChatMetas === undefined ||
+      dest.preCopyArchiveMetas === undefined
+    )
+      return false;
+    const tabById = new Map(state.tabsFile.tabs.map((tab) => [tab.id, tab]));
+    const questions = state.tabsFile.pendingQuestions ?? [];
+    const archiveById = new Map(
+      state.archivesFile.archived.map((entry) => [entry.tab.id, entry]),
+    );
+    const chatMetaById = new Map(
+      dest.preCopyChatMetas.map((meta) => [meta.chatId, meta]),
+    );
+    for (const chatId of dest.migratedChatIds) {
+      const tab = tabById.get(chatId);
+      const expected = chatMetaById.get(chatId);
+      if (!tab || !expected) return false;
+      if (preCopyTabDigest(tab) !== expected.metaSha256) return false;
+      if (
+        sha256Stable(questions.filter((q) => q.chatId === chatId)) !==
+        expected.questionsSha256
+      )
+        return false;
+    }
+    const archiveMetaById = new Map(
+      dest.preCopyArchiveMetas.map((meta) => [meta.chatId, meta]),
+    );
+    for (const archiveId of dest.migratedArchiveIds) {
+      const entry = archiveById.get(archiveId);
+      const expected = archiveMetaById.get(archiveId);
+      if (!entry || !expected) return false;
+      if (preCopyArchiveDigest(entry) !== expected.metaSha256) return false;
+    }
+    return true;
+  };
+
+  /**
+   * Evaluates live chat and archive entries in `current` against their recorded
+   * baselines: returns only the unchanged entries safe to remove, plus whether
+   * any entry diverged (edited, moved between live/archive, or questions edited).
+   */
+  const evaluateBaselinePrune = (
+    current: Pick<ChatState, 'tabsFile' | 'archivesFile'>,
+    chatIds: readonly string[],
+    archiveIds: readonly string[],
+    chatBaselineList: SplitResult['destinations'][number]['chatBaselines'],
+    archiveBaselineList: SplitArchiveBaselines,
+  ): {
+    readonly removableChatIds: string[];
+    readonly removableArchiveIds: string[];
+    readonly hasDivergence: boolean;
+  } => {
+    const chatBaselines = new Map(chatBaselineList.map((b) => [b.chatId, b]));
+    const archiveBaselines = new Map(
+      archiveBaselineList.map((b) => [b.chatId, b]),
+    );
+    const currentTabs = new Map(current.tabsFile.tabs.map((t) => [t.id, t]));
+    const currentQuestions = current.tabsFile.pendingQuestions ?? [];
+    const currentArchives = new Map(
+      current.archivesFile.archived.map((a) => [a.tab.id, a]),
+    );
+    const removableChatIds: string[] = [];
+    const removableArchiveIds: string[] = [];
+    let hasDivergence = false;
+
+    for (const chatId of chatIds) {
+      const currentTab = currentTabs.get(chatId);
+      const baseline = chatBaselines.get(chatId);
+      const movedToArchive =
+        currentTab === undefined && currentArchives.has(chatId);
+      const tabUnchanged =
+        !movedToArchive &&
+        (currentTab === undefined ||
+          (baseline !== undefined &&
+            sha256Stable(currentTab) === baseline.tabSha256));
+      const chatQuestions = currentQuestions.filter((q) => q.chatId === chatId);
+      const questionsUnchanged =
+        baseline !== undefined
+          ? sha256Stable(chatQuestions) === baseline.questionsSha256
+          : chatQuestions.length === 0;
+      if (tabUnchanged && questionsUnchanged) {
+        if (currentTab !== undefined) removableChatIds.push(chatId);
+      } else {
+        hasDivergence = true;
+      }
+    }
+
+    for (const archiveId of archiveIds) {
+      const currentArchive = currentArchives.get(archiveId);
+      const baseline = archiveBaselines.get(archiveId);
+      const restoredToLive =
+        currentArchive === undefined && currentTabs.has(archiveId);
+      const archiveUnchanged =
+        !restoredToLive &&
+        (currentArchive === undefined ||
+          (baseline !== undefined &&
+            sha256Stable(currentArchive) === baseline.entrySha256));
+      if (archiveUnchanged) {
+        if (currentArchive !== undefined) removableArchiveIds.push(archiveId);
+      } else {
+        hasDivergence = true;
+      }
+    }
+
+    return { removableChatIds, removableArchiveIds, hasDivergence };
+  };
+
+  /**
+   * Removes source entries only if every target entry still matches the version
+   * captured/copied before destination writes. Any divergence aborts the
+   * transaction with zero deletions and throws SplitDivergenceError.
+   */
+  const removeSourceEntriesConditional = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    chatIds: readonly string[],
+    archiveIds: readonly string[],
+    sourceChatBaselines: SplitResult['destinations'][number]['chatBaselines'],
+    sourceArchiveBaselines: SplitArchiveBaselines,
+    mutationId: string,
+  ): Promise<void> => {
+    if (chatIds.length === 0 && archiveIds.length === 0) return;
+    await repository.transactWith(
+      scope,
+      (current) => {
+        const evalResult = evaluateBaselinePrune(
+          current,
+          chatIds,
+          archiveIds,
+          sourceChatBaselines,
+          sourceArchiveBaselines,
+        );
+        if (evalResult.hasDivergence) {
+          throw new SplitDivergenceError(
+            'A source chat or archive changed after split capture; source entries were preserved.',
+          );
+        }
+        return [
+          ...evalResult.removableChatIds.map((tabId) => ({
+            type: 'tab.removed' as const,
+            tabId,
+          })),
+          ...evalResult.removableArchiveIds.map((archiveId) => ({
+            type: 'archive.removed' as const,
+            archiveEntryId: archiveId,
+            chatId: archiveId,
+          })),
+        ];
+      },
+      { source: 'migration', mutationId },
+    );
+  };
+
+  /**
+   * Compensates a destination whose copy mutation committed: compares every
+   * entry against its recorded baseline (or pre-copy snapshot + exact revision
+   * if baselines were not yet persisted) INSIDE the removing transaction. Any
+   * diverged entry is preserved in place and reported via `diverged: true`.
+   */
+  const compensateDestinationEntries = async (
+    repository: ChatStateV2Repository,
+    dest: SplitProgressDestination,
+    mutationId: string,
+  ): Promise<{ readonly diverged: boolean }> => {
+    if (
+      dest.migratedChatIds.length === 0 &&
+      dest.migratedArchiveIds.length === 0
+    )
+      return { diverged: false };
+    let diverged = false;
+    let evaluated = false;
+    await repository.transactWith(
+      dest.destination,
+      (current, revision) => {
+        evaluated = true;
+        if (
+          dest.chatBaselines !== undefined &&
+          dest.archiveBaselines !== undefined
+        ) {
+          const evalResult = evaluateBaselinePrune(
+            current,
+            dest.migratedChatIds,
+            dest.migratedArchiveIds,
+            dest.chatBaselines,
+            dest.archiveBaselines,
+          );
+          diverged = evalResult.hasDivergence;
+          return [
+            ...evalResult.removableChatIds.map((tabId) => ({
+              type: 'tab.removed' as const,
+              tabId,
+            })),
+            ...evalResult.removableArchiveIds.map((archiveId) => ({
+              type: 'archive.removed' as const,
+              archiveEntryId: archiveId,
+              chatId: archiveId,
+            })),
+          ];
+        }
+        if (!matchesPreCopySnapshot(current, revision, dest)) {
+          diverged = true;
+          return [];
+        }
+        const chatSet = new Set(dest.migratedChatIds);
+        const archiveSet = new Set(dest.migratedArchiveIds);
+        return [
+          ...current.tabsFile.tabs
+            .filter((tab) => chatSet.has(tab.id))
+            .map((tab) => ({ type: 'tab.removed' as const, tabId: tab.id })),
+          ...current.archivesFile.archived
+            .filter((entry) => archiveSet.has(entry.tab.id))
+            .map((entry) => ({
+              type: 'archive.removed' as const,
+              archiveEntryId: entry.tab.id,
+              chatId: entry.tab.id,
+            })),
+        ];
+      },
+      { source: 'migration', mutationId },
+    );
+    if (!evaluated) {
+      const current = await repository.getState(dest.destination);
+      if (
+        dest.chatBaselines !== undefined &&
+        dest.archiveBaselines !== undefined
+      ) {
+        diverged = evaluateBaselinePrune(
+          current,
+          dest.migratedChatIds,
+          dest.migratedArchiveIds,
+          dest.chatBaselines,
+          dest.archiveBaselines,
+        ).hasDivergence;
+      } else {
+        const held = new Set([
+          ...current.tabsFile.tabs.map((t) => t.id),
+          ...current.archivesFile.archived.map((e) => e.tab.id),
+        ]);
+        diverged =
+          dest.migratedChatIds.some((id) => held.has(id)) ||
+          dest.migratedArchiveIds.some((id) => held.has(id));
+      }
+    }
+    return { diverged };
+  };
+
+  /** Every migrated id is present in the destination, live or archived. */
+  const holdsMigratedEntries = (
+    state: Pick<ChatState, 'tabsFile' | 'archivesFile'>,
+    dest: SplitProgressDestination,
+  ): boolean => {
+    const held = new Set([
+      ...state.tabsFile.tabs.map((tab) => tab.id),
+      ...state.archivesFile.archived.map((entry) => entry.tab.id),
+    ]);
+    return [...dest.migratedChatIds, ...dest.migratedArchiveIds].every((id) =>
+      held.has(id),
+    );
+  };
+
+  const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+
+  const isStringArray = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+
+  const parseScopeKey = (value: unknown): ScopeKey | undefined => {
+    if (!isPlainObject(value)) return undefined;
+    const { projectId, worktreeId } = value;
+    if (typeof projectId !== 'string' || typeof worktreeId !== 'string')
+      return undefined;
+    return { projectId, worktreeId };
+  };
+
+  const isProgressDestStatus = (
+    value: unknown,
+  ): value is SplitProgressDestStatus =>
+    value === 'pending' ||
+    value === 'copying' ||
+    value === 'copied' ||
+    value === 'baselined' ||
+    value === 'compensating' ||
+    value === 'compensated';
+
+  const isProgressPhase = (value: unknown): value is SplitProgressPhase =>
+    value === 'captured' ||
+    value === 'copying' ||
+    value === 'removing_source' ||
+    value === 'applied' ||
+    value === 'compensating' ||
+    value === 'compensated_failed' ||
+    value === 'uncertain';
+
+  const isUndoProgressPhase = (
+    value: unknown,
+  ): value is SplitUndoProgressPhase =>
+    value === 'restoring_source' ||
+    value === 'pruning_destinations' ||
+    value === 'discarding' ||
+    value === 'applied' ||
+    value === 'rejected';
+
+  const parseChatBaselines = (
+    value: unknown,
+  ): SplitResult['destinations'][number]['chatBaselines'] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const out: SplitResult['destinations'][number]['chatBaselines'] = [];
+    for (const item of value) {
+      if (!isPlainObject(item)) return undefined;
+      if (
+        typeof item.chatId !== 'string' ||
+        typeof item.tabSha256 !== 'string' ||
+        typeof item.questionsSha256 !== 'string'
+      )
+        return undefined;
+      out.push({
+        chatId: item.chatId,
+        tabSha256: item.tabSha256,
+        questionsSha256: item.questionsSha256,
+      });
+    }
+    return out;
+  };
+
+  const parseArchiveBaselines = (
+    value: unknown,
+  ): SplitArchiveBaselines | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const out: SplitArchiveBaselines = [];
+    for (const item of value) {
+      if (!isPlainObject(item)) return undefined;
+      if (
+        typeof item.chatId !== 'string' ||
+        typeof item.entrySha256 !== 'string'
+      )
+        return undefined;
+      out.push({ chatId: item.chatId, entrySha256: item.entrySha256 });
+    }
+    return out;
+  };
+
+  const parsePreCopyChatMetas = (
+    value: unknown,
+  ): SplitPreCopyChatMeta[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const out: SplitPreCopyChatMeta[] = [];
+    for (const item of value) {
+      if (!isPlainObject(item)) return undefined;
+      if (
+        typeof item.chatId !== 'string' ||
+        typeof item.metaSha256 !== 'string' ||
+        typeof item.questionsSha256 !== 'string'
+      )
+        return undefined;
+      out.push({
+        chatId: item.chatId,
+        metaSha256: item.metaSha256,
+        questionsSha256: item.questionsSha256,
+      });
+    }
+    return out;
+  };
+
+  const parsePreCopyArchiveMetas = (
+    value: unknown,
+  ): SplitPreCopyArchiveMeta[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const out: SplitPreCopyArchiveMeta[] = [];
+    for (const item of value) {
+      if (!isPlainObject(item)) return undefined;
+      if (
+        typeof item.chatId !== 'string' ||
+        typeof item.metaSha256 !== 'string'
+      )
+        return undefined;
+      out.push({ chatId: item.chatId, metaSha256: item.metaSha256 });
+    }
+    return out;
+  };
+
+  const parseSplitProgressRecord = (
+    raw: unknown,
+  ): SplitProgressRecord | undefined => {
+    if (!isPlainObject(raw) || raw.version !== 1) return undefined;
+    const source = parseScopeKey(raw.source);
+    const sourceChatBaselines = parseChatBaselines(raw.sourceChatBaselines);
+    const sourceArchiveBaselines = parseArchiveBaselines(
+      raw.sourceArchiveBaselines,
+    );
+    if (
+      !source ||
+      !sourceChatBaselines ||
+      !sourceArchiveBaselines ||
+      typeof raw.requestKey !== 'string' ||
+      typeof raw.fingerprint !== 'string' ||
+      !isPlainObject(raw.recoveryLocation) ||
+      raw.recoveryLocation.kind !== 'splitRecovery' ||
+      typeof raw.recoveryLocation.projectId !== 'string' ||
+      typeof raw.recoveryLocation.recoveryId !== 'string' ||
+      !isStringArray(raw.removedSourceChatIds) ||
+      !isStringArray(raw.removedSourceArchiveIds) ||
+      !isProgressPhase(raw.phase) ||
+      typeof raw.sourceRemoveAttempt !== 'number' ||
+      !Number.isInteger(raw.sourceRemoveAttempt) ||
+      raw.sourceRemoveAttempt < 0 ||
+      (raw.sourceRemoveMutationId !== undefined &&
+        typeof raw.sourceRemoveMutationId !== 'string') ||
+      (raw.compensationBegun !== undefined &&
+        typeof raw.compensationBegun !== 'boolean') ||
+      !Array.isArray(raw.destinations)
+    )
+      return undefined;
+    const destinations: SplitProgressDestination[] = [];
+    for (const item of raw.destinations) {
+      if (!isPlainObject(item)) return undefined;
+      const destination = parseScopeKey(item.destination);
+      if (
+        !destination ||
+        typeof item.index !== 'number' ||
+        !Number.isInteger(item.index) ||
+        item.index < 0 ||
+        !isStringArray(item.migratedChatIds) ||
+        !isStringArray(item.migratedArchiveIds) ||
+        !isProgressDestStatus(item.status) ||
+        typeof item.copyAttempt !== 'number' ||
+        !Number.isInteger(item.copyAttempt) ||
+        item.copyAttempt < 0 ||
+        (item.copyMutationId !== undefined &&
+          typeof item.copyMutationId !== 'string') ||
+        (item.rollbackMutationId !== undefined &&
+          typeof item.rollbackMutationId !== 'string') ||
+        (item.expectedRevisionAfterCopy !== undefined &&
+          (typeof item.expectedRevisionAfterCopy !== 'number' ||
+            !Number.isInteger(item.expectedRevisionAfterCopy) ||
+            item.expectedRevisionAfterCopy < 0))
+      )
+        return undefined;
+      let preCopyChatMetas: SplitPreCopyChatMeta[] | undefined;
+      if (item.preCopyChatMetas !== undefined) {
+        preCopyChatMetas = parsePreCopyChatMetas(item.preCopyChatMetas);
+        if (!preCopyChatMetas) return undefined;
+      }
+      let preCopyArchiveMetas: SplitPreCopyArchiveMeta[] | undefined;
+      if (item.preCopyArchiveMetas !== undefined) {
+        preCopyArchiveMetas = parsePreCopyArchiveMetas(
+          item.preCopyArchiveMetas,
+        );
+        if (!preCopyArchiveMetas) return undefined;
+      }
+      let chatBaselines:
+        | SplitResult['destinations'][number]['chatBaselines']
+        | undefined;
+      if (item.chatBaselines !== undefined) {
+        chatBaselines = parseChatBaselines(item.chatBaselines);
+        if (!chatBaselines) return undefined;
+      }
+      let archiveBaselines: SplitArchiveBaselines | undefined;
+      if (item.archiveBaselines !== undefined) {
+        archiveBaselines = parseArchiveBaselines(item.archiveBaselines);
+        if (!archiveBaselines) return undefined;
+      }
+      destinations.push({
+        index: item.index,
+        destination,
+        migratedChatIds: [...item.migratedChatIds],
+        migratedArchiveIds: [...item.migratedArchiveIds],
+        status: item.status,
+        copyAttempt: item.copyAttempt,
+        ...(item.copyMutationId !== undefined
+          ? { copyMutationId: item.copyMutationId }
+          : {}),
+        ...(item.rollbackMutationId !== undefined
+          ? { rollbackMutationId: item.rollbackMutationId }
+          : {}),
+        ...(item.expectedRevisionAfterCopy !== undefined
+          ? { expectedRevisionAfterCopy: item.expectedRevisionAfterCopy }
+          : {}),
+        ...(preCopyChatMetas !== undefined ? { preCopyChatMetas } : {}),
+        ...(preCopyArchiveMetas !== undefined ? { preCopyArchiveMetas } : {}),
+        ...(chatBaselines !== undefined ? { chatBaselines } : {}),
+        ...(archiveBaselines !== undefined ? { archiveBaselines } : {}),
+      });
+    }
+    let result: SplitResult | undefined;
+    if (raw.result !== undefined) {
+      const parsed = CoreChatScopeSplitResultSchema.safeParse(raw.result);
+      if (!parsed.success) return undefined;
+      result = parsed.data;
+    }
+    if (raw.errorMessage !== undefined && typeof raw.errorMessage !== 'string')
+      return undefined;
+    return {
+      version: 1,
+      requestKey: raw.requestKey,
+      fingerprint: raw.fingerprint,
+      source,
+      recoveryLocation: {
+        kind: 'splitRecovery',
+        projectId: raw.recoveryLocation.projectId,
+        recoveryId: raw.recoveryLocation.recoveryId,
+      },
+      removedSourceChatIds: [...raw.removedSourceChatIds],
+      removedSourceArchiveIds: [...raw.removedSourceArchiveIds],
+      sourceChatBaselines,
+      sourceArchiveBaselines,
+      phase: raw.phase,
+      ...(raw.compensationBegun === true ? { compensationBegun: true } : {}),
+      sourceRemoveAttempt: raw.sourceRemoveAttempt,
+      ...(raw.sourceRemoveMutationId !== undefined
+        ? { sourceRemoveMutationId: raw.sourceRemoveMutationId }
+        : {}),
+      destinations,
+      ...(result !== undefined ? { result } : {}),
+      ...(raw.errorMessage !== undefined
+        ? { errorMessage: raw.errorMessage }
+        : {}),
+    };
+  };
+
+  const parseSplitUndoProgressRecord = (
+    raw: unknown,
+  ): SplitUndoProgressRecord | undefined => {
+    if (!isPlainObject(raw) || raw.version !== 1) return undefined;
+    const source = parseScopeKey(raw.source);
+    if (
+      !source ||
+      typeof raw.requestKey !== 'string' ||
+      typeof raw.fingerprint !== 'string' ||
+      !isPlainObject(raw.recoveryLocation) ||
+      raw.recoveryLocation.kind !== 'splitRecovery' ||
+      typeof raw.recoveryLocation.projectId !== 'string' ||
+      typeof raw.recoveryLocation.recoveryId !== 'string' ||
+      (raw.mode !== 'restore' && raw.mode !== 'discard') ||
+      !isUndoProgressPhase(raw.phase) ||
+      !isStringArray(raw.restoredChatIds) ||
+      !isStringArray(raw.restoredArchiveIds) ||
+      !Array.isArray(raw.prunedDestinations) ||
+      !Array.isArray(raw.preservedDestinations)
+    )
+      return undefined;
+    const prunedDestinations: SplitUndoResult['prunedDestinations'] = [];
+    for (const item of raw.prunedDestinations) {
+      if (!isPlainObject(item)) return undefined;
+      const destination = parseScopeKey(item.destination);
+      if (
+        !destination ||
+        !isStringArray(item.removedChatIds) ||
+        !isStringArray(item.removedArchiveIds) ||
+        typeof item.preserved !== 'boolean'
+      )
+        return undefined;
+      prunedDestinations.push({
+        destination,
+        removedChatIds: [...item.removedChatIds],
+        removedArchiveIds: [...item.removedArchiveIds],
+        preserved: item.preserved,
+      });
+    }
+    const preservedDestinations: ScopeKey[] = [];
+    for (const item of raw.preservedDestinations) {
+      const scope = parseScopeKey(item);
+      if (!scope) return undefined;
+      preservedDestinations.push(scope);
+    }
+    let result: SplitUndoResult | undefined;
+    if (raw.result !== undefined) {
+      const parsed = CoreChatScopeSplitUndoResultSchema.safeParse(raw.result);
+      if (!parsed.success) return undefined;
+      result = parsed.data;
+    }
+    return {
+      version: 1,
+      requestKey: raw.requestKey,
+      fingerprint: raw.fingerprint,
+      source,
+      recoveryLocation: {
+        kind: 'splitRecovery',
+        projectId: raw.recoveryLocation.projectId,
+        recoveryId: raw.recoveryLocation.recoveryId,
+      },
+      mode: raw.mode,
+      phase: raw.phase,
+      restoredChatIds: [...raw.restoredChatIds],
+      restoredArchiveIds: [...raw.restoredArchiveIds],
+      prunedDestinations,
+      preservedDestinations,
+      ...(result !== undefined ? { result } : {}),
+    };
+  };
+
+  const flushSplitDir = async (dirPath: string): Promise<void> => {
+    if (options.flushSplitDirectory) {
+      await options.flushSplitDirectory(dirPath);
+      return;
+    }
+    await flushDirectory(dirPath);
+  };
+
+  /**
+   * CAN-9908 J6: durable publication matching the Work Entry wipe marker
+   * pattern — exclusive temp write, file fsync, atomic rename, and
+   * platform-appropriate directory fsync (win32 enabled).
+   */
+  const publishDurableSplitJson = async (
+    dirPath: string,
+    fileName: string,
+    kind: 'split_progress' | 'undo_progress',
+    phase: string,
+    value: unknown,
+    parentDirToFlush?: string,
+  ): Promise<void> => {
+    const targetPath = join(dirPath, fileName);
+    await options.onSplitJournalWrite?.({ kind, phase, path: targetPath });
+    const tmpPath = join(dirPath, `.${fileName}.${randomUUID()}.tmp`);
+    let renamed = false;
+    try {
+      const handle = await open(tmpPath, 'wx');
+      try {
+        await handle.writeFile(`${JSON.stringify(value)}\n`, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(tmpPath, targetPath);
+      renamed = true;
+      await flushSplitDir(dirPath);
+      if (parentDirToFlush) {
+        await flushSplitDir(parentDirToFlush);
+      }
+    } finally {
+      if (!renamed) await rm(tmpPath, { force: true }).catch(() => undefined);
+    }
+  };
+
+  const writeSplitProgress = async (
+    recoveryRoot: string,
+    record: SplitProgressRecord,
+    parentDirToFlush?: string,
+  ): Promise<void> => {
+    await publishDurableSplitJson(
+      recoveryRoot,
+      SPLIT_PROGRESS_FILE,
+      'split_progress',
+      record.phase,
+      record,
+      parentDirToFlush,
+    );
+  };
+
+  const readSplitProgress = async (
+    recoveryRoot: string,
+  ): Promise<SplitProgressRecord | undefined> => {
+    let raw: string;
+    try {
+      raw = await readFile(join(recoveryRoot, SPLIT_PROGRESS_FILE), 'utf8');
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') === 'ENOENT') return undefined;
+      throw error;
+    }
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw);
+    } catch (error) {
+      throw importInvalid(error);
+    }
+    const parsed = parseSplitProgressRecord(decoded);
+    if (!parsed) throw importInvalid();
+    return parsed;
+  };
+
+  const writeSplitUndoProgress = async (
+    recoveryParent: string,
+    record: SplitUndoProgressRecord,
+  ): Promise<void> => {
+    await publishDurableSplitJson(
+      recoveryParent,
+      splitUndoProgressFileName(record.requestKey),
+      'undo_progress',
+      record.phase,
+      record,
+    );
+  };
+
+  const readSplitUndoProgress = async (
+    recoveryParent: string,
+    requestKey: string,
+  ): Promise<SplitUndoProgressRecord | undefined> => {
+    const filePath = join(
+      recoveryParent,
+      splitUndoProgressFileName(requestKey),
+    );
+    let stats: Awaited<ReturnType<typeof lstat>>;
+    try {
+      stats = await lstat(filePath);
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') === 'ENOENT') return undefined;
+      throw error;
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) throw importInvalid();
+    const raw = await readFile(filePath, 'utf8');
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw);
+    } catch (error) {
+      throw importInvalid(error);
+    }
+    const parsed = parseSplitUndoProgressRecord(decoded);
+    if (!parsed) throw importInvalid();
+    return parsed;
+  };
+
+  const removeRecoveryDir =
+    options.removeSplitRecoveryDir ??
+    ((path: string): Promise<void> =>
+      rm(path, { recursive: true, force: true }));
+
+  const tryDiscardRecoveryRoot = async (
+    recoveryRoot: string,
+  ): Promise<{
+    readonly discarded: boolean;
+    readonly cleanupPending: boolean;
+  }> => {
+    try {
+      await removeRecoveryDir(recoveryRoot);
+      return { discarded: true, cleanupPending: false };
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') === 'ENOENT')
+        return { discarded: true, cleanupPending: false };
+      return { discarded: false, cleanupPending: true };
+    }
+  };
+
+  /**
+   * Confines (creating as needed) `workspaces/<projectId>/split-recovery` and
+   * flushes the parent of every directory this call created, so the first
+   * pending split record cannot vanish on power loss with its new directory.
+   */
+  const confineSplitRecoveryParentDurably = async (
+    projectId: string,
+  ): Promise<string> => {
+    const root = resolve(options.dataRoot);
+    const segments = [
+      join(root, 'workspaces'),
+      join(root, 'workspaces', projectId),
+      join(root, 'workspaces', projectId, 'split-recovery'),
+    ];
+    const missing: string[] = [];
+    for (const segment of segments) {
+      try {
+        await lstat(segment);
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
+        missing.push(segment);
+      }
+    }
+    const parent = await confineDaemonSplitRecoveryParent(
+      options.dataRoot,
+      projectId,
+      true,
+    );
+    if (parent === undefined) throw importInvalid();
+    for (const created of missing) await flushSplitDir(dirname(created));
+    return parent;
+  };
+
+  /**
+   * CAN-9908: snapshot source to `splitRecovery`, persist durable progress
+   * before destination writes, copy & rewrite per-destination chats/archives,
+   * and remove moved + hard-deleted entries from source. Reconciles from the
+   * durable progress record on same-key replay (including after a restart).
+   */
+  const split = async (
+    params: SplitParams,
+    context: CanopyHandlerContext,
+  ): Promise<SplitResult> =>
+    once(
+      'core.chat.scope.split',
+      params,
+      context,
+      async (_final, fingerprint) => {
+        try {
+          requireDaemonWriter();
+          requireDaemonSplitRecoveryWriter(options.ownership);
+          const { repository, fences } = requireHost();
+          await confine(params.source);
+          for (const target of params.targets)
+            await confine(target.destination);
+          const requestKey = requestKeyOf(context, params._meta.idempotencyKey);
+          const holder = holderOf(context);
+          return await admitScopes(
+            fences,
+            [params.source, ...params.targets.map((t) => t.destination)],
+            holder,
+            async () => {
+              const activeTargets = params.targets.filter(
+                (t) =>
+                  (t.chatIds?.length ?? 0) > 0 ||
+                  (t.archiveIds?.length ?? 0) > 0,
+              );
+              const hardChatIds = params.hardDeleteChatIds ?? [];
+              const hardArchiveIds = params.hardDeleteArchiveIds ?? [];
+              if (
+                activeTargets.length === 0 &&
+                hardChatIds.length === 0 &&
+                hardArchiveIds.length === 0
+              ) {
+                await repository.flushScope(params.source);
+                return {
+                  outcome: 'applied' as const,
+                  destinations: [],
+                  removedSourceChatIds: [],
+                  removedSourceArchiveIds: [],
+                };
+              }
+              const recoveryId = splitRecoveryIdForRequest(requestKey);
+              const recoveryRoot = splitRecoveryRoot(
+                params.source.projectId,
+                recoveryId,
+              );
+              let existingProgress: SplitProgressRecord | undefined;
+              const existingParent = await confineDaemonSplitRecoveryParent(
+                options.dataRoot,
+                params.source.projectId,
+                false,
+              );
+              if (existingParent !== undefined) {
+                let dirExists = true;
+                try {
+                  await lstat(recoveryRoot);
+                } catch (error) {
+                  if (Reflect.get(Object(error), 'code') === 'ENOENT')
+                    dirExists = false;
+                  else throw error;
+                }
+                if (dirExists) {
+                  await assertSourceConfined(recoveryRoot);
+                  existingProgress = await readSplitProgress(recoveryRoot);
+                }
+              }
+              if (existingProgress) {
+                if (
+                  existingProgress.requestKey !== requestKey ||
+                  existingProgress.fingerprint !== fingerprint
+                )
+                  throw new CanopyOperationError({
+                    kind: 'conflict',
+                    message:
+                      'This idempotency key was used with other parameters.',
+                    retry: { kind: 'never' },
+                  });
+                if (
+                  existingProgress.phase === 'applied' &&
+                  existingProgress.result
+                )
+                  return existingProgress.result;
+              }
+
+              await requireFormat4(repository, params.source);
+              let sourceState: Pick<ChatState, 'tabsFile' | 'archivesFile'> =
+                await repository.getState(params.source);
+              let sourceTabById = new Map(
+                sourceState.tabsFile.tabs.map((tab) => [tab.id, tab]),
+              );
+              let sourceArchiveById = new Map(
+                sourceState.archivesFile.archived.map((entry) => [
+                  entry.tab.id,
+                  entry,
+                ]),
+              );
+              const allMovedChatIds: string[] = [];
+              const allMovedArchiveIds: string[] = [];
+              for (const target of activeTargets) {
+                for (const chatId of target.chatIds ?? [])
+                  allMovedChatIds.push(chatId);
+                for (const archiveId of target.archiveIds ?? [])
+                  allMovedArchiveIds.push(archiveId);
+              }
+              const removedSourceChatIds = [...allMovedChatIds, ...hardChatIds];
+              const removedSourceArchiveIds = [
+                ...allMovedArchiveIds,
+                ...hardArchiveIds,
+              ];
+
+              const needFullPreflight =
+                !existingProgress ||
+                existingProgress.phase === 'compensated_failed';
+              if (needFullPreflight) {
+                const sourceCounts = idsOf(sourceState);
+                if (
+                  sourceCounts.chats.length + sourceCounts.archives.length >
+                  CORE_CHAT_SCOPE_MAX_ENTRIES
+                )
+                  throw tooLarge();
+                for (const chatId of removedSourceChatIds) {
+                  if (!sourceTabById.has(chatId))
+                    throw refusal(
+                      'not_found',
+                      'core.chat.notFound',
+                      'A chat the split names was not found.',
+                    );
+                }
+                for (const archiveId of removedSourceArchiveIds) {
+                  if (!sourceArchiveById.has(archiveId))
+                    throw refusal(
+                      'not_found',
+                      'core.chat.notFound',
+                      'An archived chat the split names was not found.',
+                    );
+                }
+                for (const id of [
+                  ...removedSourceChatIds,
+                  ...removedSourceArchiveIds,
+                ]) {
+                  const tab =
+                    sourceTabById.get(id) ?? sourceArchiveById.get(id)?.tab;
+                  if (
+                    tab?.role === 'primary' ||
+                    isRegistryPrimaryChat(
+                      params.source.projectId,
+                      params.source.worktreeId,
+                      id,
+                    )
+                  )
+                    return {
+                      outcome: 'rejected' as const,
+                      refusal: new PrimaryChatProtectedError('move').refusal,
+                      destinations: [],
+                      removedSourceChatIds: [],
+                      removedSourceArchiveIds: [],
+                    };
+                }
+                for (const target of activeTargets) {
+                  if (
+                    (await repository.scopeReadOnlyReason(
+                      target.destination,
+                    )) === 'unreadable'
+                  )
+                    await requireFormat4(repository, target.destination);
+                  const destState = await repository.getState(
+                    target.destination,
+                  );
+                  const held = idsOf(destState);
+                  const destSet = new Set([...held.chats, ...held.archives]);
+                  const incoming = [
+                    ...(target.chatIds ?? []),
+                    ...(target.archiveIds ?? []),
+                  ];
+                  const clashes = incoming.filter((id) => destSet.has(id));
+                  if (clashes.length > 0)
+                    throw new ChatScopeChatExistsError(clashes.sort());
+                  if (
+                    destSet.size + incoming.length >
+                    CORE_CHAT_SCOPE_MAX_ENTRIES
+                  )
+                    throw tooLarge();
+                }
+              }
+
+              let record: SplitProgressRecord;
+              if (!existingProgress) {
+                const splitRecoveryParent =
+                  await confineSplitRecoveryParentDurably(
+                    params.source.projectId,
+                  );
+                await mkdir(recoveryRoot, { recursive: true });
+                try {
+                  const capturedSource = await repository.captureScopeToStaging(
+                    params.source,
+                    recoveryRoot,
+                    DAEMON_CHAT_SCOPE_STAGED_ID,
+                    false,
+                  );
+                  sourceState = capturedSource;
+                  sourceTabById = new Map(
+                    sourceState.tabsFile.tabs.map((tab) => [tab.id, tab]),
+                  );
+                  sourceArchiveById = new Map(
+                    sourceState.archivesFile.archived.map((entry) => [
+                      entry.tab.id,
+                      entry,
+                    ]),
+                  );
+                  for (const chatId of removedSourceChatIds) {
+                    if (!sourceTabById.has(chatId))
+                      throw refusal(
+                        'not_found',
+                        'core.chat.notFound',
+                        'A chat the split names was not found.',
+                      );
+                  }
+                  for (const archiveId of removedSourceArchiveIds) {
+                    if (!sourceArchiveById.has(archiveId))
+                      throw refusal(
+                        'not_found',
+                        'core.chat.notFound',
+                        'An archived chat the split names was not found.',
+                      );
+                  }
+                  record = {
+                    version: 1,
+                    requestKey,
+                    fingerprint,
+                    source: params.source,
+                    recoveryLocation: {
+                      kind: 'splitRecovery',
+                      projectId: params.source.projectId,
+                      recoveryId,
+                    },
+                    removedSourceChatIds,
+                    removedSourceArchiveIds,
+                    sourceChatBaselines: computeChatBaselines(
+                      capturedSource,
+                      removedSourceChatIds,
+                    ),
+                    sourceArchiveBaselines: computeArchiveBaselines(
+                      capturedSource,
+                      removedSourceArchiveIds,
+                    ),
+                    phase: 'captured',
+                    sourceRemoveAttempt: 0,
+                    destinations: activeTargets.map((target, index) => ({
+                      index,
+                      destination: target.destination,
+                      migratedChatIds: [...(target.chatIds ?? [])],
+                      migratedArchiveIds: [...(target.archiveIds ?? [])],
+                      status: 'pending',
+                      copyAttempt: 0,
+                    })),
+                  };
+                  await writeSplitProgress(
+                    recoveryRoot,
+                    record,
+                    splitRecoveryParent,
+                  );
+                } catch (error) {
+                  await removeRecoveryDir(recoveryRoot).catch(() => undefined);
+                  throw error;
+                }
+              } else {
+                if (
+                  (await repository.stagedScopeFormat(
+                    recoveryRoot,
+                    DAEMON_CHAT_SCOPE_STAGED_ID,
+                  )) !== 'v4'
+                )
+                  throw importInvalid();
+                record = existingProgress;
+              }
+
+              let activeCopyIndex: number | undefined;
+              // CAN-9908 J1: once source removal has begun (either in this call
+              // or a prior attempt), EVERY failure is uncertain until the final
+              // `applied` record is durable; never compensate destinations.
+              let sourceRemovalBegun =
+                record.sourceRemoveAttempt > 0 ||
+                record.phase === 'removing_source' ||
+                record.phase === 'applied';
+              try {
+                // CAN-9908 R4: compensation is its own durable phase. Once a
+                // destination rollback was intended, a replay never trusts the
+                // old copy mutation: it checks the destination's contents. If
+                // any rollback removed a migrated entry, compensation resumes;
+                // only when every such destination is still intact (the
+                // rollback never took effect) does the split move forward.
+                if (
+                  !sourceRemovalBegun &&
+                  record.compensationBegun === true &&
+                  record.phase !== 'compensated_failed'
+                ) {
+                  for (const dest of record.destinations) {
+                    if (dest.status !== 'compensating') continue;
+                    const current = await repository.getState(dest.destination);
+                    if (!holdsMigratedEntries(current, dest))
+                      throw new SplitCompensationResume(
+                        record.errorMessage ??
+                          'A previous split attempt is being compensated.',
+                      );
+                  }
+                  for (const dest of record.destinations) {
+                    if (dest.status !== 'compensating') continue;
+                    dest.status =
+                      dest.chatBaselines !== undefined &&
+                      dest.archiveBaselines !== undefined
+                        ? 'baselined'
+                        : 'copied';
+                    delete dest.rollbackMutationId;
+                  }
+                  delete record.compensationBegun;
+                  await writeSplitProgress(recoveryRoot, record);
+                }
+                if (!sourceRemovalBegun)
+                  for (const [index, target] of activeTargets.entries()) {
+                    const progressDest = record.destinations[index];
+                    if (!progressDest) throw importInvalid();
+                    const targetChatIds = target.chatIds ?? [];
+                    const targetArchiveIds = target.archiveIds ?? [];
+
+                    if (existingProgress) {
+                      if (progressDest.status === 'compensating')
+                        throw new SplitDivergenceError(
+                          'A split destination has unfinished compensation.',
+                        );
+                      if (
+                        (await repository.scopeReadOnlyReason(
+                          target.destination,
+                        )) === 'unreadable'
+                      )
+                        await requireFormat4(repository, target.destination);
+                      if (
+                        progressDest.status === 'copying' ||
+                        progressDest.status === 'copied' ||
+                        progressDest.status === 'baselined'
+                      ) {
+                        const copyCommitted =
+                          progressDest.copyMutationId !== undefined &&
+                          (await repository.hasMutation(
+                            target.destination,
+                            progressDest.copyMutationId,
+                          ));
+                        if (copyCommitted) {
+                          if (
+                            progressDest.status === 'baselined' &&
+                            progressDest.chatBaselines !== undefined &&
+                            progressDest.archiveBaselines !== undefined
+                          ) {
+                            continue;
+                          }
+                          const [currentDest, currentRevision] =
+                            await Promise.all([
+                              repository.getState(target.destination),
+                              repository.getRevision(target.destination),
+                            ]);
+                          if (
+                            !matchesPreCopySnapshot(
+                              currentDest,
+                              currentRevision,
+                              progressDest,
+                            )
+                          ) {
+                            throw new SplitDivergenceError(
+                              'Destination changed after split copy committed and before baselines were persisted.',
+                            );
+                          }
+                          progressDest.chatBaselines = computeChatBaselines(
+                            currentDest,
+                            targetChatIds,
+                          );
+                          progressDest.archiveBaselines =
+                            computeArchiveBaselines(
+                              currentDest,
+                              targetArchiveIds,
+                            );
+                          progressDest.status = 'baselined';
+                          await writeSplitProgress(recoveryRoot, record);
+                          continue;
+                        }
+                        // Copy mutation did NOT commit. Never accept or delete
+                        // conflicting same-ID entries written by another caller.
+                        const currentDest = await repository.getState(
+                          target.destination,
+                        );
+                        const heldChats = new Set(
+                          currentDest.tabsFile.tabs.map((t) => t.id),
+                        );
+                        const heldArchives = new Set(
+                          currentDest.archivesFile.archived.map(
+                            (e) => e.tab.id,
+                          ),
+                        );
+                        const clashes = [
+                          ...targetChatIds.filter(
+                            (id) => heldChats.has(id) || heldArchives.has(id),
+                          ),
+                          ...targetArchiveIds.filter(
+                            (id) => heldChats.has(id) || heldArchives.has(id),
+                          ),
+                        ];
+                        if (clashes.length > 0) {
+                          activeCopyIndex = index;
+                          throw new ChatScopeChatExistsError(clashes.sort());
+                        }
+                        progressDest.status = 'pending';
+                        delete progressDest.copyMutationId;
+                        delete progressDest.expectedRevisionAfterCopy;
+                        delete progressDest.preCopyChatMetas;
+                        delete progressDest.preCopyArchiveMetas;
+                        delete progressDest.chatBaselines;
+                        delete progressDest.archiveBaselines;
+                        await writeSplitProgress(recoveryRoot, record);
+                      } else {
+                        const currentDest = await repository.getState(
+                          target.destination,
+                        );
+                        const heldChats = new Set(
+                          currentDest.tabsFile.tabs.map((t) => t.id),
+                        );
+                        const heldArchives = new Set(
+                          currentDest.archivesFile.archived.map(
+                            (e) => e.tab.id,
+                          ),
+                        );
+                        const clashes = [
+                          ...targetChatIds.filter(
+                            (id) => heldChats.has(id) || heldArchives.has(id),
+                          ),
+                          ...targetArchiveIds.filter(
+                            (id) => heldChats.has(id) || heldArchives.has(id),
+                          ),
+                        ];
+                        if (clashes.length > 0) {
+                          activeCopyIndex = index;
+                          throw new ChatScopeChatExistsError(clashes.sort());
+                        }
+                      }
+                    }
+
+                    const attachmentNames = new Set(
+                      target.attachmentNames ?? [],
+                    );
+                    const attachmentDirs =
+                      target.attachmentDirRewrite ??
+                      (attachmentNames.size > 0
+                        ? {
+                            fromDir: join(
+                              resolve(options.dataRoot),
+                              'workspaces',
+                              params.source.projectId,
+                              'attachments',
+                              params.source.worktreeId,
+                            ),
+                            toDir: join(
+                              resolve(options.dataRoot),
+                              'workspaces',
+                              target.destination.projectId,
+                              'attachments',
+                              target.destination.worktreeId,
+                            ),
+                          }
+                        : undefined);
+                    const tabs = targetChatIds.map((chatId) => {
+                      const tab = sourceTabById.get(chatId);
+                      if (!tab)
+                        throw refusal(
+                          'not_found',
+                          'core.chat.notFound',
+                          'A chat the split names was not found.',
+                        );
+                      return rewriteSplitTab(
+                        tab,
+                        target.checkoutPathRewrite,
+                        attachmentNames,
+                        attachmentDirs,
+                      );
+                    });
+                    const archived = targetArchiveIds.map((archiveId) => {
+                      const entry = sourceArchiveById.get(archiveId);
+                      if (!entry)
+                        throw refusal(
+                          'not_found',
+                          'core.chat.notFound',
+                          'An archived chat the split names was not found.',
+                        );
+                      return {
+                        ...entry,
+                        tab: rewriteSplitTab(
+                          entry.tab,
+                          target.checkoutPathRewrite,
+                          attachmentNames,
+                          attachmentDirs,
+                        ),
+                      };
+                    });
+                    const movingSet = new Set(targetChatIds);
+                    const pendingQuestions = (
+                      sourceState.tabsFile.pendingQuestions ?? []
+                    ).filter((q) => movingSet.has(q.chatId));
+                    const metadata = {
+                      tabsFile: {
+                        version: sourceState.tabsFile.version,
+                        tabs,
+                        activeTabId:
+                          tabs.find((t) => t.kind !== 'file')?.id ??
+                          tabs[0]?.id ??
+                          '',
+                        ...(pendingQuestions.length > 0
+                          ? { pendingQuestions }
+                          : {}),
+                      },
+                      archivesFile: {
+                        version: sourceState.archivesFile.version,
+                        archived,
+                      },
+                    };
+                    const transformMessage =
+                      attachmentDirs && attachmentNames.size > 0
+                        ? (message: MessageEntry): MessageEntry =>
+                            rewriteSplitMessage(
+                              message,
+                              attachmentNames,
+                              attachmentDirs,
+                            )
+                        : undefined;
+                    const destRevisionBeforeCopy = await repository.getRevision(
+                      target.destination,
+                    );
+                    progressDest.copyAttempt += 1;
+                    const copyRequestKey = `${requestKey}:${fingerprint}:${index}:a${progressDest.copyAttempt}`;
+                    progressDest.copyMutationId =
+                      repository.copyRequestMutationId(
+                        params.source,
+                        target.destination,
+                        [...targetChatIds, ...targetArchiveIds],
+                        copyRequestKey,
+                      );
+                    progressDest.expectedRevisionAfterCopy =
+                      destRevisionBeforeCopy + 1;
+                    progressDest.preCopyChatMetas = computePreCopyChatMetas(
+                      metadata.tabsFile,
+                      targetChatIds,
+                    );
+                    progressDest.preCopyArchiveMetas =
+                      computePreCopyArchiveMetas(
+                        metadata.archivesFile,
+                        targetArchiveIds,
+                      );
+                    delete progressDest.chatBaselines;
+                    delete progressDest.archiveBaselines;
+                    delete progressDest.rollbackMutationId;
+                    progressDest.status = 'copying';
+                    record.phase = 'copying';
+                    delete record.compensationBegun;
+                    await writeSplitProgress(recoveryRoot, record);
+                    activeCopyIndex = index;
+                    await repository.copyChats(
+                      params.source,
+                      target.destination,
+                      metadata,
+                      undefined,
+                      transformMessage,
+                      undefined,
+                      undefined,
+                      undefined,
+                      'move',
+                      {
+                        refuseExistingIds: true,
+                        keepDestinationActivation: true,
+                        requestKey: copyRequestKey,
+                      },
+                    );
+                    activeCopyIndex = undefined;
+                    // Record committed destination BEFORE reading baselines so a
+                    // failed baseline read still tracks and compensates/reconciles it.
+                    progressDest.status = 'copied';
+                    await writeSplitProgress(recoveryRoot, record);
+                    const committed = await repository.getState(
+                      target.destination,
+                    );
+                    const committedRevision = await repository.getRevision(
+                      target.destination,
+                    );
+                    if (
+                      !matchesPreCopySnapshot(
+                        committed,
+                        committedRevision,
+                        progressDest,
+                      )
+                    ) {
+                      throw new SplitDivergenceError(
+                        'Destination changed after split copy committed before baselines could be recorded.',
+                      );
+                    }
+                    progressDest.chatBaselines = computeChatBaselines(
+                      committed,
+                      targetChatIds,
+                    );
+                    progressDest.archiveBaselines = computeArchiveBaselines(
+                      committed,
+                      targetArchiveIds,
+                    );
+                    progressDest.status = 'baselined';
+                    await writeSplitProgress(recoveryRoot, record);
+                  }
+
+                if (
+                  record.destinations.some(
+                    (dest) =>
+                      dest.status !== 'baselined' ||
+                      dest.chatBaselines === undefined ||
+                      dest.archiveBaselines === undefined,
+                  )
+                ) {
+                  throw new SplitDivergenceError(
+                    'Split destinations are not all baselined before source removal.',
+                  );
+                }
+
+                // CAN-9908 R4: never trust a recorded copy mutation alone.
+                // Every migrated entry must still be present in its
+                // destination (live or archived) before the source loses it.
+                if (!sourceRemovalBegun) {
+                  for (const dest of record.destinations) {
+                    const current = await repository.getState(dest.destination);
+                    if (!holdsMigratedEntries(current, dest))
+                      throw new SplitDivergenceError(
+                        'A split destination no longer holds every migrated chat; the source was preserved.',
+                      );
+                  }
+                }
+
+                sourceRemovalBegun = true;
+                let sourceAlreadyRemoved = false;
+                const priorRemoveIds = new Set<string>();
+                if (record.sourceRemoveMutationId) {
+                  priorRemoveIds.add(record.sourceRemoveMutationId);
+                }
+                for (
+                  let attempt = 1;
+                  attempt <= record.sourceRemoveAttempt;
+                  attempt += 1
+                ) {
+                  priorRemoveIds.add(
+                    `scope-split-remove:${requestKey}:${fingerprint}:a${attempt}`,
+                  );
+                }
+                for (const candidateMutationId of priorRemoveIds) {
+                  if (
+                    await repository.hasMutation(
+                      params.source,
+                      candidateMutationId,
+                    )
+                  ) {
+                    sourceAlreadyRemoved = true;
+                    break;
+                  }
+                }
+
+                if (!sourceAlreadyRemoved) {
+                  record.phase = 'removing_source';
+                  record.sourceRemoveAttempt += 1;
+                  const removeMutationId = `scope-split-remove:${requestKey}:${fingerprint}:a${record.sourceRemoveAttempt}`;
+                  record.sourceRemoveMutationId = removeMutationId;
+                  await writeSplitProgress(recoveryRoot, record);
+                  await removeSourceEntriesConditional(
+                    repository,
+                    params.source,
+                    removedSourceChatIds,
+                    removedSourceArchiveIds,
+                    record.sourceChatBaselines,
+                    record.sourceArchiveBaselines,
+                    removeMutationId,
+                  );
+                }
+
+                const result: SplitResult = {
+                  outcome: 'applied',
+                  recoveryLocation: record.recoveryLocation,
+                  destinations: record.destinations.map((dest) => ({
+                    destination: dest.destination,
+                    migratedChatIds: dest.migratedChatIds,
+                    migratedArchiveIds: dest.migratedArchiveIds,
+                    chatBaselines: dest.chatBaselines ?? [],
+                    archiveBaselines: dest.archiveBaselines ?? [],
+                  })),
+                  removedSourceChatIds,
+                  removedSourceArchiveIds,
+                };
+                record.phase = 'applied';
+                record.result = result;
+                delete record.errorMessage;
+                await writeSplitProgress(recoveryRoot, record);
+                return result;
+              } catch (error) {
+                const errorMessage =
+                  error instanceof Error ? error.message : String(error);
+                if (
+                  sourceRemovalBegun ||
+                  record.phase === 'removing_source' ||
+                  record.phase === 'applied' ||
+                  error instanceof SplitDivergenceError
+                ) {
+                  record.phase = 'uncertain';
+                  delete record.result;
+                  record.errorMessage = errorMessage;
+                  await writeSplitProgress(recoveryRoot, record).catch(
+                    () => undefined,
+                  );
+                  throw new CanopyOperationError(
+                    {
+                      kind: 'internal',
+                      message:
+                        error instanceof SplitDivergenceError
+                          ? error.message
+                          : 'Split source removal outcome is uncertain; recovery copy was retained.',
+                      details: { splitOutcome: 'uncertain', recoveryId },
+                      retry: { kind: 'same_idempotency_key' },
+                    },
+                    error,
+                  );
+                }
+                record.phase = 'compensating';
+                let progressDurable = true;
+                await writeSplitProgress(recoveryRoot, record).catch(() => {
+                  progressDurable = false;
+                });
+                const preWriteRefusalOnActive =
+                  error instanceof ChatScopeChatExistsError ||
+                  error instanceof PrimaryChatProtectedError;
+                let compensationFailed = false;
+                for (const dest of record.destinations) {
+                  if (
+                    dest.status === 'pending' ||
+                    dest.status === 'compensated'
+                  )
+                    continue;
+                  if (
+                    dest.index === activeCopyIndex &&
+                    preWriteRefusalOnActive
+                  ) {
+                    dest.status = 'compensated';
+                    continue;
+                  }
+                  try {
+                    // A durable `compensating` status means the rollback may
+                    // have committed already: always re-evaluate it (the
+                    // baseline-guarded prune is idempotent) instead of
+                    // trusting mutation-index lookups that can age out.
+                    const needsRollback =
+                      dest.status === 'compensating' ||
+                      (dest.copyMutationId !== undefined &&
+                        (await repository.hasMutation(
+                          dest.destination,
+                          dest.copyMutationId,
+                        )));
+                    if (needsRollback) {
+                      let rollbackMutationId =
+                        dest.status === 'compensating'
+                          ? dest.rollbackMutationId
+                          : undefined;
+                      if (rollbackMutationId === undefined) {
+                        rollbackMutationId = `scope-split-rollback:${requestKey}:${fingerprint}:${dest.index}:a${dest.copyAttempt}`;
+                        dest.rollbackMutationId = rollbackMutationId;
+                        dest.status = 'compensating';
+                        record.compensationBegun = true;
+                        // Intent must be durable before any destination
+                        // entry is removed; a failure here aborts this
+                        // destination's compensation (uncertain).
+                        await writeSplitProgress(recoveryRoot, record);
+                      }
+                      const comp = await compensateDestinationEntries(
+                        repository,
+                        dest,
+                        rollbackMutationId,
+                      );
+                      if (comp.diverged) {
+                        compensationFailed = true;
+                        continue;
+                      }
+                    }
+                    dest.status = 'compensated';
+                    await writeSplitProgress(recoveryRoot, record).catch(() => {
+                      progressDurable = false;
+                    });
+                  } catch {
+                    compensationFailed = true;
+                  }
+                }
+                if (compensationFailed || !progressDurable) {
+                  record.phase = 'uncertain';
+                  delete record.result;
+                  record.errorMessage = errorMessage;
+                  await writeSplitProgress(recoveryRoot, record).catch(
+                    () => undefined,
+                  );
+                  throw new CanopyOperationError(
+                    {
+                      kind: 'internal',
+                      message:
+                        'Split failed and destination compensation did not complete; recovery copy was retained.',
+                      details: { splitOutcome: 'uncertain', recoveryId },
+                      retry: { kind: 'same_idempotency_key' },
+                    },
+                    error,
+                  );
+                }
+                if (error instanceof PrimaryChatProtectedError) {
+                  await tryDiscardRecoveryRoot(recoveryRoot);
+                  return {
+                    outcome: 'rejected' as const,
+                    refusal: error.refusal,
+                    destinations: [],
+                    removedSourceChatIds: [],
+                    removedSourceArchiveIds: [],
+                  };
+                }
+                record.phase = 'compensated_failed';
+                record.errorMessage = errorMessage;
+                try {
+                  await writeSplitProgress(recoveryRoot, record);
+                } catch (durabilityError) {
+                  throw new CanopyOperationError(
+                    {
+                      kind: 'internal',
+                      message:
+                        'Split compensation could not be durably recorded; recovery copy was retained.',
+                      details: { splitOutcome: 'uncertain', recoveryId },
+                      retry: { kind: 'same_idempotency_key' },
+                    },
+                    durabilityError,
+                  );
+                }
+                const translated = translateScopeWriteError(error);
+                const translatedDetails =
+                  typeof translated.payload.details === 'object' &&
+                  translated.payload.details !== null &&
+                  !Array.isArray(translated.payload.details)
+                    ? translated.payload.details
+                    : {};
+                throw new CanopyOperationError(
+                  {
+                    ...translated.payload,
+                    details: {
+                      ...translatedDetails,
+                      splitOutcome: 'compensated',
+                    },
+                  },
+                  translated.runtimeCause ?? error,
+                );
+              }
+            },
+          );
+        } catch (error) {
+          throw translateScopeWriteError(error);
+        }
+      },
+    );
+
+  /**
+   * CAN-9908: restore source chats/archives from `splitRecovery`, prune
+   * unchanged migrated destination entries transactionally, and optionally
+   * discard the recovery copy (or discard-only on finalize). Persists undo
+   * progress and terminal results durably outside the disposable recovery
+   * directory so retries after a host restart resume or acknowledge the
+   * committed outcome even after the recovery copy has been discarded (J3/J6).
+   */
+  const splitUndo = async (
+    params: SplitUndoParams,
+    context: CanopyHandlerContext,
+  ): Promise<SplitUndoResult> =>
+    once(
+      'core.chat.scope.split.undo',
+      params,
+      context,
+      async (_final, fingerprint) => {
+        try {
+          assertLocationProject(params.source, params.recoveryLocation);
+          requireDaemonWriter();
+          requireDaemonSplitRecoveryWriter(options.ownership);
+          const { repository, fences } = requireHost();
+          await confine(params.source);
+          const destinations = params.destinations ?? [];
+          for (const entry of destinations) await confine(entry.destination);
+          const requestKey = requestKeyOf(context, params._meta.idempotencyKey);
+          const holder = holderOf(context);
+          const recoveryRoot = splitRecoveryRoot(
+            params.recoveryLocation.projectId,
+            params.recoveryLocation.recoveryId,
+          );
+          if (params.mode === 'discard') {
+            return await fences.admitScopeWrite(
+              params.source,
+              holder,
+              undefined,
+              async () => {
+                const parent = await confineDaemonSplitRecoveryParent(
+                  options.dataRoot,
+                  params.recoveryLocation.projectId,
+                  false,
+                );
+                if (parent !== undefined) {
+                  const existingUndo = await readSplitUndoProgress(
+                    parent,
+                    requestKey,
+                  );
+                  if (existingUndo) {
+                    if (
+                      existingUndo.requestKey !== requestKey ||
+                      existingUndo.fingerprint !== fingerprint
+                    )
+                      throw new CanopyOperationError({
+                        kind: 'conflict',
+                        message:
+                          'This idempotency key was used with other parameters.',
+                        retry: { kind: 'never' },
+                      });
+                    if (
+                      (existingUndo.phase === 'applied' ||
+                        existingUndo.phase === 'rejected') &&
+                      existingUndo.result
+                    )
+                      return existingUndo.result;
+                  }
+                }
+                let discardedRecovery = true;
+                let recoveryCleanupPending = false;
+                if (parent !== undefined) {
+                  let exists = true;
+                  try {
+                    await lstat(recoveryRoot);
+                  } catch (error) {
+                    if (Reflect.get(Object(error), 'code') === 'ENOENT')
+                      exists = false;
+                    else throw error;
+                  }
+                  if (exists) {
+                    await assertSourceConfined(recoveryRoot);
+                    const cleanup = await tryDiscardRecoveryRoot(recoveryRoot);
+                    discardedRecovery = cleanup.discarded;
+                    recoveryCleanupPending = cleanup.cleanupPending;
+                  }
+                }
+                const result: SplitUndoResult = {
+                  outcome: 'applied' as const,
+                  restoredChatIds: [],
+                  restoredArchiveIds: [],
+                  prunedDestinations: [],
+                  preservedDestinations: [],
+                  discardedRecovery,
+                  ...(recoveryCleanupPending
+                    ? { recoveryCleanupPending: true as const }
+                    : {}),
+                };
+                if (parent !== undefined) {
+                  await writeSplitUndoProgress(parent, {
+                    version: 1,
+                    requestKey,
+                    fingerprint,
+                    source: params.source,
+                    recoveryLocation: params.recoveryLocation,
+                    mode: 'discard',
+                    phase: 'applied',
+                    restoredChatIds: [],
+                    restoredArchiveIds: [],
+                    prunedDestinations: [],
+                    preservedDestinations: [],
+                    result,
+                  });
+                }
+                return result;
+              },
+            );
+          }
+          return await admitScopes(
+            fences,
+            [params.source, ...destinations.map((d) => d.destination)],
+            holder,
+            async () => {
+              const parent = await confineDaemonSplitRecoveryParent(
+                options.dataRoot,
+                params.recoveryLocation.projectId,
+                false,
+              );
+              const existingUndo =
+                parent !== undefined
+                  ? await readSplitUndoProgress(parent, requestKey)
+                  : undefined;
+              if (existingUndo) {
+                if (
+                  existingUndo.requestKey !== requestKey ||
+                  existingUndo.fingerprint !== fingerprint
+                )
+                  throw new CanopyOperationError({
+                    kind: 'conflict',
+                    message:
+                      'This idempotency key was used with other parameters.',
+                    retry: { kind: 'never' },
+                  });
+                if (
+                  (existingUndo.phase === 'applied' ||
+                    existingUndo.phase === 'rejected') &&
+                  existingUndo.result
+                )
+                  return existingUndo.result;
+              }
+
+              const discardIfPresent = async (): Promise<{
+                readonly discarded: boolean;
+                readonly cleanupPending: boolean;
+              }> => {
+                let exists = true;
+                try {
+                  await lstat(recoveryRoot);
+                } catch (error) {
+                  if (Reflect.get(Object(error), 'code') === 'ENOENT')
+                    exists = false;
+                  else throw error;
+                }
+                if (!exists) return { discarded: true, cleanupPending: false };
+                await assertSourceConfined(recoveryRoot);
+                return tryDiscardRecoveryRoot(recoveryRoot);
+              };
+
+              if (
+                existingUndo?.phase === 'discarding' &&
+                parent !== undefined
+              ) {
+                const cleanup = await discardIfPresent();
+                const result: SplitUndoResult = {
+                  outcome: 'applied' as const,
+                  restoredChatIds: existingUndo.restoredChatIds,
+                  restoredArchiveIds: existingUndo.restoredArchiveIds,
+                  prunedDestinations: existingUndo.prunedDestinations,
+                  preservedDestinations: existingUndo.preservedDestinations,
+                  discardedRecovery: cleanup.discarded,
+                  ...(cleanup.cleanupPending
+                    ? { recoveryCleanupPending: true as const }
+                    : {}),
+                };
+                existingUndo.phase = 'applied';
+                existingUndo.result = result;
+                await writeSplitUndoProgress(parent, existingUndo);
+                return result;
+              }
+
+              await requireFormat4(repository, params.source);
+              const undoImportMutationId = `scope-split-undo:${requestKey}:${fingerprint}`;
+              let undoRecord: SplitUndoProgressRecord;
+              const undoParent = parent;
+
+              if (!existingUndo || existingUndo.phase === 'restoring_source') {
+                const alreadyRestored =
+                  existingUndo !== undefined &&
+                  ((existingUndo.restoredChatIds.length === 0 &&
+                    existingUndo.restoredArchiveIds.length === 0) ||
+                    (await repository.hasMutation(
+                      params.source,
+                      undoImportMutationId,
+                    )));
+                if (alreadyRestored && existingUndo && undoParent) {
+                  undoRecord = existingUndo;
+                  undoRecord.phase = 'pruning_destinations';
+                  await writeSplitUndoProgress(undoParent, undoRecord);
+                } else {
+                  if (undoParent === undefined) {
+                    throw refusal(
+                      'not_found',
+                      'core.chat.scope.locationNotFound',
+                      'The storage location was not found.',
+                    );
+                  }
+                  await assertSourceConfined(recoveryRoot);
+                  if (
+                    (await repository.stagedScopeFormat(
+                      recoveryRoot,
+                      DAEMON_CHAT_SCOPE_STAGED_ID,
+                    )) !== 'v4'
+                  )
+                    throw importInvalid();
+                  let staged: Awaited<
+                    ReturnType<ChatStateV2Repository['readStagedScope']>
+                  >;
+                  try {
+                    staged = await repository.readStagedScope(
+                      recoveryRoot,
+                      DAEMON_CHAT_SCOPE_STAGED_ID,
+                    );
+                  } catch (error) {
+                    throw error instanceof CanopyOperationError
+                      ? error
+                      : importInvalid(error);
+                  }
+                  if (!staged) throw importInvalid();
+                  const currentSource = await repository.getState(
+                    params.source,
+                  );
+                  const existingSource = new Set([
+                    ...currentSource.tabsFile.tabs.map((tab) => tab.id),
+                    ...currentSource.archivesFile.archived.map(
+                      (entry) => entry.tab.id,
+                    ),
+                  ]);
+                  const chatFilter = params.restoreChatIds
+                    ? new Set(params.restoreChatIds)
+                    : undefined;
+                  const archiveFilter = params.restoreArchiveIds
+                    ? new Set(params.restoreArchiveIds)
+                    : undefined;
+                  const tabsToRestore = staged.tabsFile.tabs.filter(
+                    (tab) =>
+                      !existingSource.has(tab.id) &&
+                      (!chatFilter || chatFilter.has(tab.id)),
+                  );
+                  const archivesToRestore = staged.archivesFile.archived.filter(
+                    (entry) =>
+                      !existingSource.has(entry.tab.id) &&
+                      (!archiveFilter || archiveFilter.has(entry.tab.id)),
+                  );
+                  if (
+                    existingSource.size +
+                      tabsToRestore.length +
+                      archivesToRestore.length >
+                    CORE_CHAT_SCOPE_MAX_ENTRIES
+                  )
+                    throw tooLarge();
+                  const restoredChatIds = tabsToRestore.map((t) => t.id);
+                  const restoredArchiveIds = archivesToRestore.map(
+                    (e) => e.tab.id,
+                  );
+                  undoRecord = {
+                    version: 1,
+                    requestKey,
+                    fingerprint,
+                    source: params.source,
+                    recoveryLocation: params.recoveryLocation,
+                    mode: 'restore',
+                    phase: 'restoring_source',
+                    restoredChatIds,
+                    restoredArchiveIds,
+                    prunedDestinations: [],
+                    preservedDestinations: [],
+                  };
+                  await writeSplitUndoProgress(undoParent, undoRecord);
+                  if (
+                    tabsToRestore.length > 0 ||
+                    archivesToRestore.length > 0
+                  ) {
+                    const restoredSet = new Set(restoredChatIds);
+                    const metadata = {
+                      tabsFile: writtenTabsFile(
+                        staged.tabsFile,
+                        tabsToRestore,
+                        (id) => (restoredSet.has(id) ? id : undefined),
+                      ),
+                      archivesFile: {
+                        ...staged.archivesFile,
+                        archived: archivesToRestore,
+                      },
+                    };
+                    try {
+                      await repository.importStagedScope(
+                        params.source,
+                        recoveryRoot,
+                        DAEMON_CHAT_SCOPE_STAGED_ID,
+                        metadata,
+                        {
+                          merge: true,
+                          mutationId: undoImportMutationId,
+                        },
+                      );
+                    } catch (error) {
+                      if (error instanceof PrimaryChatProtectedError) {
+                        const rejectedResult: SplitUndoResult = {
+                          outcome: 'rejected' as const,
+                          refusal: error.refusal,
+                          restoredChatIds: [],
+                          restoredArchiveIds: [],
+                          prunedDestinations: [],
+                          preservedDestinations: [],
+                          discardedRecovery: false,
+                        };
+                        undoRecord.phase = 'rejected';
+                        undoRecord.result = rejectedResult;
+                        await writeSplitUndoProgress(undoParent, undoRecord);
+                        return rejectedResult;
+                      }
+                      throw error;
+                    }
+                  }
+                  undoRecord.phase = 'pruning_destinations';
+                  await writeSplitUndoProgress(undoParent, undoRecord);
+                }
+              } else {
+                if (!undoParent) throw importInvalid();
+                undoRecord = existingUndo;
+              }
+
+              for (
+                let index = undoRecord.prunedDestinations.length;
+                index < destinations.length;
+                index += 1
+              ) {
+                const entry = destinations[index];
+                if (!entry) continue;
+                let removableChatIds: string[] = [];
+                let removableArchiveIds: string[] = [];
+                let hasDivergence = false;
+                let evaluated = false;
+
+                if (
+                  entry.migratedChatIds.length > 0 ||
+                  entry.migratedArchiveIds.length > 0
+                ) {
+                  await repository.transactWith(
+                    entry.destination,
+                    (current) => {
+                      const evalResult = evaluateBaselinePrune(
+                        current,
+                        entry.migratedChatIds,
+                        entry.migratedArchiveIds,
+                        entry.chatBaselines,
+                        entry.archiveBaselines ?? [],
+                      );
+                      removableChatIds = evalResult.removableChatIds;
+                      removableArchiveIds = evalResult.removableArchiveIds;
+                      hasDivergence = evalResult.hasDivergence;
+                      evaluated = true;
+                      return [
+                        ...removableChatIds.map((tabId) => ({
+                          type: 'tab.removed' as const,
+                          tabId,
+                        })),
+                        ...removableArchiveIds.map((archiveId) => ({
+                          type: 'archive.removed' as const,
+                          archiveEntryId: archiveId,
+                          chatId: archiveId,
+                        })),
+                      ];
+                    },
+                    {
+                      source: 'migration',
+                      mutationId: `scope-split-prune:${requestKey}:${fingerprint}:${index}`,
+                    },
+                  );
+                  if (!evaluated) {
+                    const current = await repository.getState(
+                      entry.destination,
+                    );
+                    const evalResult = evaluateBaselinePrune(
+                      current,
+                      entry.migratedChatIds,
+                      entry.migratedArchiveIds,
+                      entry.chatBaselines,
+                      entry.archiveBaselines ?? [],
+                    );
+                    hasDivergence = evalResult.hasDivergence;
+                    const heldTabs = new Set(
+                      current.tabsFile.tabs.map((t) => t.id),
+                    );
+                    const heldArchives = new Set(
+                      current.archivesFile.archived.map((e) => e.tab.id),
+                    );
+                    removableChatIds = entry.migratedChatIds.filter(
+                      (id) => !heldTabs.has(id) && !heldArchives.has(id),
+                    );
+                    removableArchiveIds = entry.migratedArchiveIds.filter(
+                      (id) => !heldArchives.has(id) && !heldTabs.has(id),
+                    );
+                  }
+                }
+                if (hasDivergence)
+                  undoRecord.preservedDestinations.push(entry.destination);
+                undoRecord.prunedDestinations.push({
+                  destination: entry.destination,
+                  removedChatIds: removableChatIds,
+                  removedArchiveIds: removableArchiveIds,
+                  preserved: hasDivergence,
+                });
+                await writeSplitUndoProgress(undoParent, undoRecord);
+              }
+
+              let discardedRecovery = false;
+              let recoveryCleanupPending = false;
+              if (params.discardRecovery === true) {
+                // Persist `discarding` durably OUTSIDE the recovery directory
+                // BEFORE deleting it so a crash after discard can still ack.
+                undoRecord.phase = 'discarding';
+                await writeSplitUndoProgress(undoParent, undoRecord);
+                const cleanup = await discardIfPresent();
+                discardedRecovery = cleanup.discarded;
+                recoveryCleanupPending = cleanup.cleanupPending;
+              }
+              const result: SplitUndoResult = {
+                outcome: 'applied' as const,
+                restoredChatIds: undoRecord.restoredChatIds,
+                restoredArchiveIds: undoRecord.restoredArchiveIds,
+                prunedDestinations: undoRecord.prunedDestinations,
+                preservedDestinations: undoRecord.preservedDestinations,
+                discardedRecovery,
+                ...(recoveryCleanupPending
+                  ? { recoveryCleanupPending: true as const }
+                  : {}),
+              };
+              undoRecord.phase = 'applied';
+              undoRecord.result = result;
+              await writeSplitUndoProgress(undoParent, undoRecord);
+              return result;
+            },
+          );
+        } catch (error) {
+          throw translateScopeWriteError(error);
+        }
+      },
+    );
+
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
   return defineRuntimeModule({
     name: DAEMON_CHAT_SCOPE_MODULE,
@@ -2990,6 +5587,8 @@ export function createDaemonChatScopeModule(
         'core.chat.scope.flush': definitions['core.chat.scope.flush'],
         'core.chat.scope.import': definitions['core.chat.scope.import'],
         'core.chat.scope.importTabs': definitions['core.chat.scope.importTabs'],
+        'core.chat.scope.split': definitions['core.chat.scope.split'],
+        'core.chat.scope.split.undo': definitions['core.chat.scope.split.undo'],
       },
       streams: {},
     },
@@ -3018,6 +5617,10 @@ export function createDaemonChatScopeModule(
             CoreChatScopeImportTabsParamsSchema.parse(params),
             context,
           ),
+        'core.chat.scope.split': (params, context) =>
+          split(CoreChatScopeSplitParamsSchema.parse(params), context),
+        'core.chat.scope.split.undo': (params, context) =>
+          splitUndo(CoreChatScopeSplitUndoParamsSchema.parse(params), context),
       },
       streams: {},
     },

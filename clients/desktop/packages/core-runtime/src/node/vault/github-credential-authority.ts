@@ -72,6 +72,9 @@ export interface GitHubCredentialWrite {
   readonly legacyGeneration: string;
   readonly material: Uint8Array;
 }
+
+/** Whether a stored family copy exists, read without its material. */
+export type VaultFamilyPresence = 'stored' | 'absent' | 'unreadable';
 export type GitHubCredentialMutation =
   | { readonly kind: 'committed' }
   | { readonly kind: 'unchanged' }
@@ -108,6 +111,15 @@ export interface VaultFamilyAuthority<Purpose extends string = string> {
   importIfAbsent(
     input: GitHubCredentialWrite,
   ): Promise<GitHubCredentialMutation>;
+}
+/**
+ * CAN-10593: presence through the same lookup `resolve` runs (a mirror copy
+ * the legacy file outran is deleted, as there), never reading the material.
+ * `absent` covers a cleared or unwritten family; any blocked state is
+ * `unreadable`.
+ */
+export interface VaultFamilyPresenceSource {
+  presence(): Promise<VaultFamilyPresence>;
 }
 export interface GitHubCredentialAuthority
   extends
@@ -293,7 +305,7 @@ export function createGitHubCredentialAuthority(
 
 export function createVaultFamilyAuthority<Purpose extends string = string>(
   options: VaultFamilyAuthorityOptions,
-): VaultFamilyAuthority<Purpose> {
+): VaultFamilyAuthority<Purpose> & VaultFamilyPresenceSource {
   const { row } = options;
   const family = row.family;
   const journalSlot = vaultFamilyJournalSlot(row);
@@ -826,6 +838,13 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
           if (!delivered) read.material.fill(0);
         }
       }, blocked('unavailable')),
+    presence: () =>
+      serial<VaultFamilyPresence>(async () => {
+        if (!identityBound) return 'unreadable';
+        const found = await lookup(await options.repository());
+        if ('entry' in found) return 'stored';
+        return found.kind === 'absent' ? 'absent' : 'unreadable';
+      }, 'unreadable'),
     set: (input) => write(input, false),
     importIfAbsent: (input) => write(input, true),
     clear: () =>

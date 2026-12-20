@@ -1,17 +1,25 @@
 import { z } from 'zod';
 import { BotModeStepBlockSchema } from '../../bots/bot-mode-step-block';
+import { PIPELINE_PACKAGE_MAX_FILE_BYTES } from '../../pipelines/package';
 
-import { canopyJsonValueSchemaWithin } from '../errors';
+import {
+  canopyJsonObjectSchemaWithin,
+  canopyJsonValueSchemaWithin,
+} from '../errors';
 import { servedRevisionGated } from '../served-revision-gate';
 import { BOT_SHARE_FAILURE_REASONS } from '../../bots/share-desktop';
 import { BotIdSchema } from '../core/bots/record';
 import { BOT_MODE_ORIGINS_MAX } from '../../bots/bot-mode-origins';
 import {
   BOT_PROPOSAL_BRIEF_MAX_LENGTH,
+  BotHeldTasksListResultSchema,
   BotLegacyMigrationTaskIdSchema,
   BotProposalIdSchema,
   BotProposerSchema,
+  BotRoutineUndoIdSchema,
+  BotSharedUpdateApplyResultSchema,
   BotSharedUpdateReviewResultSchema,
+  BotSharePluginOutcomeSchema,
   BotWakeCheckAutomationIdSchema,
   BotWakeCheckChangeSchema,
 } from '../core/bots/schemas';
@@ -36,6 +44,20 @@ import {
   InvocableInventorySelectionsSchema,
 } from '../core/catalog/invocable-inventory';
 import { WorkerPipelinePluginSelectionsSchema } from './pipeline-host-values';
+import {
+  WATCHER_REQUEST_JSON_MAX_BYTES,
+  WatcherRecipientSchema,
+  WatcherReportSchema,
+} from '../core/initiatedWork/watchers';
+import {
+  AutomationManageAnswerSchema,
+  AutomationManageCreateParamsSchema,
+  AutomationManageDeleteParamsSchema,
+  AutomationManageListParamsSchema,
+  AutomationManageMoveScheduleParamsSchema,
+  AutomationManageRevisionSchema,
+  AutomationManageRunNowParamsSchema,
+} from '../core/automation/manage';
 import {
   WorkerPipelineModelAliasResolutionsSchema,
   WorkerPipelinePluginCollectionSnapshotsSchema,
@@ -121,6 +143,55 @@ const routeSessionId = z.string().min(1).max(3072);
 const text = (max: number): z.ZodString => z.string().max(max);
 /** A shared Bot version: the sha256 of its canonical document (CAN-9529). */
 const sharedBotContentHash = z.string().regex(/^[0-9a-f]{64}$/);
+
+const sharedBotOwnerPluginSourceSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('builtin'),
+    id,
+  }),
+  z.strictObject({
+    type: z.literal('github'),
+    repo: id,
+    ref: id.optional(),
+  }),
+]);
+
+const sharedBotOwnerPluginRevisionSchema = z
+  .string()
+  .regex(/^[0-9a-f]{40}$/)
+  .optional();
+
+/**
+ * Matches `PinnedShareablePluginRef` / `ShareablePluginRef` from shared Bot
+ * documents without narrower catalog name caps (CAN-9910).
+ */
+const sharedBotOwnerPluginRefSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('skill'),
+    source: sharedBotOwnerPluginSourceSchema,
+    skill_name: id,
+  }),
+  z.strictObject({
+    type: z.literal('plugin'),
+    marketplace: sharedBotOwnerPluginSourceSchema,
+    plugin_name: id,
+    revision: sharedBotOwnerPluginRevisionSchema,
+  }),
+  z.strictObject({
+    type: z.literal('claude_plugin'),
+    marketplace: sharedBotOwnerPluginSourceSchema,
+    plugin_name: id,
+    revision: sharedBotOwnerPluginRevisionSchema,
+  }),
+  z.strictObject({
+    type: z.literal('codex_plugin'),
+    marketplace: z.strictObject({
+      type: z.literal('codex-builtin'),
+      id,
+    }),
+    plugin_name: id,
+  }),
+]);
 const harness = z.enum(['claude', 'codex']);
 const hostPath = z
   .string()
@@ -191,8 +262,17 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.bots.legacyMigration.archiveWorkEntry',
   'owner.bots.sharedUpdates.seen',
   'owner.bots.sharedUpdates.review',
+  'owner.bots.sharedUpdates.apply',
+  'owner.bots.heldTasks.list',
+  'owner.bots.routineUndo.canResume',
+  'owner.bots.routineUndo.restore',
   'owner.bots.share.account',
   'owner.bots.share.read',
+  'owner.bots.shareImport.resolvePlugins',
+  'owner.bots.shareImport.recordSharedRefs',
+  'owner.bots.shareImport.installPlugins',
+  'owner.bots.shareImport.createRoutine',
+  'owner.bots.shareImport.workflow',
   'owner.memory.chatsLearn.hostState',
   'owner.memory.chatsLearn.checkModel',
   'owner.memory.chatsLearn.extractEvidence',
@@ -207,6 +287,16 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.w5.liveState.release',
   'owner.w5.liveState.commit',
   'owner.watcher.scheduler.tick',
+  'owner.automation.manage',
+  'owner.watcher.agent.list',
+  'owner.watcher.agent.create',
+  'owner.watcher.agent.delete',
+  'owner.watcher.firingHold.set',
+  'owner.watcher.firingHold.release',
+  'owner.watcher.delivery.acknowledge',
+  'owner.summary.generate',
+  'owner.summary.checkAdmission',
+  'owner.summary.hasActiveTurns',
 ] as const;
 export type WorkerPipelineOwnerAction =
   (typeof WORKER_PIPELINE_OWNER_ACTIONS)[number];
@@ -249,6 +339,7 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:automation',
   'core:w5',
   'core:watchers',
+  'core:summary',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -320,8 +411,17 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.bots.legacyMigration.archiveWorkEntry': 1,
   'owner.bots.sharedUpdates.seen': 1,
   'owner.bots.sharedUpdates.review': 1,
+  'owner.bots.sharedUpdates.apply': 1,
+  'owner.bots.heldTasks.list': 1,
+  'owner.bots.routineUndo.canResume': 1,
+  'owner.bots.routineUndo.restore': 1,
   'owner.bots.share.account': 1,
   'owner.bots.share.read': 1,
+  'owner.bots.shareImport.resolvePlugins': 1,
+  'owner.bots.shareImport.recordSharedRefs': 1,
+  'owner.bots.shareImport.installPlugins': 1,
+  'owner.bots.shareImport.createRoutine': 1,
+  'owner.bots.shareImport.workflow': 1,
   'owner.memory.chatsLearn.hostState': 1,
   'owner.memory.chatsLearn.checkModel': 1,
   'owner.memory.chatsLearn.extractEvidence': 1,
@@ -337,6 +437,16 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.w5.liveState.release': 1,
   'owner.w5.liveState.commit': 1,
   'owner.watcher.scheduler.tick': 1,
+  'owner.automation.manage': 1,
+  'owner.watcher.agent.list': 1,
+  'owner.watcher.agent.create': 1,
+  'owner.watcher.agent.delete': 1,
+  'owner.watcher.firingHold.set': 1,
+  'owner.watcher.firingHold.release': 1,
+  'owner.watcher.delivery.acknowledge': 1,
+  'owner.summary.generate': 1,
+  'owner.summary.checkAdmission': 1,
+  'owner.summary.hasActiveTurns': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
 const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
@@ -1467,6 +1577,67 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     botId: BotIdSchema,
   }),
   /**
+   * Apply update for core-daemon's `core.bots.sharedUpdates.apply` (CAN-9910):
+   * Electron main runs the update (including main-owned routines) and returns
+   * the apply result and what its read found so core-daemon updates its cache
+   * and announces `updates_changed`.
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.sharedUpdates.apply'),
+    botId: BotIdSchema,
+    expectedLatestContentHash: sharedBotContentHash,
+  }),
+  /**
+   * Lists Bot tasks held at their Bot's work limit in Electron main
+   * (`core.bots.heldTasks.list`, CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.heldTasks.list'),
+  }),
+  /**
+   * Checks in Electron main whether a paused routine can be resumed from a
+   * card-free undo line (`core.bots.proposals.get` kind `routine_undo`).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.routineUndo.canResume'),
+    botId: BotIdSchema,
+    routineId: text(256).min(1),
+  }),
+  /**
+   * Restores a routine in Electron main for `core.bots.proposals.answer`
+   * answer `undo_routine` (CAN-9953 / CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.routineUndo.restore'),
+    entry: z.strictObject({
+      undoId: BotRoutineUndoIdSchema,
+      chatId: id,
+      botId: BotIdSchema,
+      routineId: text(256).min(1),
+      appliedAt: text(64).min(1),
+      undo: z.discriminatedUnion('kind', [
+        z.strictObject({
+          kind: z.literal('create'),
+          definitionSha256: sharedBotContentHash,
+        }),
+        z.strictObject({
+          kind: z.literal('pause'),
+          definitionSha256: sharedBotContentHash,
+        }),
+        z.strictObject({
+          kind: z.literal('update'),
+          definitionSha256: sharedBotContentHash,
+          before: z.strictObject({
+            name: z.string().min(1).optional(),
+            enabled: z.boolean().optional(),
+            schedule: canopyJsonObjectSchemaWithin(64 * 1024).optional(),
+            action: canopyJsonObjectSchemaWithin(256 * 1024).optional(),
+          }),
+        }),
+      ]),
+    }),
+  }),
+  /**
    * The owner cloud transport's account (CAN-9910 B4b): the signed-in
    * person's account, which keys core-daemon's update checks (rule R2).
    * Electron main keeps the credential; only an opaque key crosses.
@@ -1493,6 +1664,77 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
       z.strictObject({
         kind: z.literal('shared'),
         sharedBotId: text(512).min(1),
+      }),
+    ]),
+  }),
+  /**
+   * Resolves a shared Bot's plugin refs against Electron main's cached plugin
+   * and skill catalog (`core.bots.share.inspectImport` / `.import`, CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.shareImport.resolvePlugins'),
+    refs: z.array(sharedBotOwnerPluginRefSchema).max(4096),
+  }),
+  /**
+   * Records selected shared plugin refs in Electron main's plugin service
+   * during `core.bots.share.import` (CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.shareImport.recordSharedRefs'),
+    refs: z.array(sharedBotOwnerPluginRefSchema).max(4096),
+  }),
+  /**
+   * Installs reviewed missing shared plugin/skill refs in Electron main
+   * during `core.bots.share.import` (CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.shareImport.installPlugins'),
+    refs: z.array(sharedBotOwnerPluginRefSchema).max(4096),
+  }),
+  /**
+   * Creates one shared Bot routine in Electron main's AutomationsService
+   * during `core.bots.share.import` (CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.shareImport.createRoutine'),
+    request: canopyJsonObjectSchemaWithin(256 * 1024),
+    key: z.strictObject({
+      importKey: text(256).min(1),
+      sharedRoutineId: text(256).min(1),
+      turnOn: z.literal(true).optional(),
+    }),
+  }),
+  /**
+   * Shared Bot workflow-routine store operations in Electron main during
+   * `core.bots.share.import` (CAN-9910).
+   */
+  z.strictObject({
+    action: z.literal('owner.bots.shareImport.workflow'),
+    call: z.discriminatedUnion('op', [
+      z.strictObject({
+        op: z.literal('hasRoutine'),
+        key: z.strictObject({
+          importKey: text(256).min(1),
+          sharedRoutineId: text(256).min(1),
+        }),
+      }),
+      z.strictObject({
+        op: z.literal('readPipeline'),
+        pipelineId: text(256).min(1),
+      }),
+      z.strictObject({
+        op: z.literal('savePipeline'),
+        pipelineId: text(256).min(1),
+        name: text(512).min(1),
+        rawContent: text(PIPELINE_PACKAGE_MAX_FILE_BYTES),
+      }),
+      z.strictObject({
+        op: z.literal('claimPipeline'),
+        key: z.strictObject({
+          importKey: text(256).min(1),
+          sharedRoutineId: text(256).min(1),
+        }),
+        pipelineId: text(256).min(1),
       }),
     ]),
   }),
@@ -1796,7 +2038,134 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
       .regex(/^[a-f0-9]{64}$/)
       .nullable(),
   }),
+  /**
+   * CAN-9910 (W611): one Automations page request core-daemon admitted
+   * against its automation store at `revision` (`core.automation.manage.*`).
+   * Electron main reloads a cache read at another revision first, then
+   * applies the person's policy and runs it. Served at revision 1 only by an
+   * app that answers it.
+   */
+  z.strictObject({
+    action: z.literal('owner.automation.manage'),
+    revision: AutomationManageRevisionSchema,
+    request: z.discriminatedUnion('op', [
+      AutomationManageListParamsSchema.omit({ _meta: true }).extend({
+        op: z.literal('list'),
+      }),
+      AutomationManageCreateParamsSchema.omit({ _meta: true }).extend({
+        op: z.literal('create'),
+      }),
+      AutomationManageDeleteParamsSchema.omit({ _meta: true }).extend({
+        op: z.literal('delete'),
+      }),
+      AutomationManageRunNowParamsSchema.omit({ _meta: true }).extend({
+        op: z.literal('runNow'),
+      }),
+      AutomationManageMoveScheduleParamsSchema.omit({ _meta: true }).extend({
+        op: z.literal('moveSchedule'),
+      }),
+    ]),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.agent.list'),
+    recipient: WatcherRecipientSchema,
+    searchJson: z.string().min(2).max(WATCHER_REQUEST_JSON_MAX_BYTES),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.agent.create'),
+    recipient: WatcherRecipientSchema,
+    request: z.discriminatedUnion('kind', [
+      z.strictObject({
+        kind: z.literal('setup'),
+        inputJson: z.string().min(2).max(WATCHER_REQUEST_JSON_MAX_BYTES),
+      }),
+      z.strictObject({
+        kind: z.literal('github'),
+        inputJson: z.string().min(2).max(WATCHER_REQUEST_JSON_MAX_BYTES),
+        repoId: text(512).min(1).optional(),
+      }),
+      z.strictObject({
+        kind: z.literal('command'),
+        command: z.string().min(1).max(16_384),
+        intervalSeconds: z.number().int().min(5).max(3_600),
+        maxAttempts: z.number().int().min(1).max(100),
+        repoId: text(512).min(1).optional(),
+        followUpInstruction: z.string().max(8_000).optional(),
+      }),
+      z.strictObject({
+        kind: z.literal('wakeup'),
+        delaySeconds: z.number().int().min(60).max(3_600),
+        followUpInstruction: z.string().max(8_000).optional(),
+      }),
+    ]),
+    createdBy: text(512).min(1).optional(),
+    chatTurn: z.boolean(),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.agent.delete'),
+    recipient: WatcherRecipientSchema,
+    watcherIds: z.array(text(256).min(1)).min(1).max(20),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.firingHold.set'),
+    scope: z.enum(['worktree', 'standalone']),
+    projectId: text(512).min(1),
+    worktreeId: text(512).min(1),
+    chatId: text(512).min(1),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.firingHold.release'),
+    scope: z.enum(['worktree', 'standalone']),
+    projectId: text(512).min(1),
+    worktreeId: text(512).min(1),
+    chatId: text(512).min(1),
+  }),
+  z.strictObject({
+    action: z.literal('owner.watcher.delivery.acknowledge'),
+    watcherId: text(512).min(1),
+    deliveryId: text(512).min(1),
+    stage: z.enum(['received', 'completed']).optional(),
+    ok: z.boolean(),
+    error: text(4_096).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('owner.summary.generate'),
+    workspaceId: id,
+    worktreeId: id,
+    mode: z.enum(['incremental', 'full']),
+  }),
+  z.strictObject({
+    action: z.literal('owner.summary.checkAdmission'),
+    authorizationCheckId: id,
+  }),
+  z.strictObject({
+    action: z.literal('owner.summary.hasActiveTurns'),
+    workspaceId: id,
+    worktreeId: id,
+  }),
 ] as const;
+
+export const WatcherAgentOwnerOutcomeSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('ok'),
+    report: WatcherReportSchema,
+  }),
+  z.strictObject({
+    status: z.literal('error'),
+    kind: z.enum([
+      'invalid_argument',
+      'failed_precondition',
+      'permission_denied',
+      'unavailable',
+      'internal',
+    ]),
+    code: z.enum(['core.initiatedWork.watcher.unavailable']).optional(),
+    message: text(4_096).min(1),
+  }),
+]);
+export type WatcherAgentOwnerOutcome = z.output<
+  typeof WatcherAgentOwnerOutcomeSchema
+>;
 
 /** What core answers an owner request with, apart from host-local values. */
 export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
@@ -2249,6 +2618,36 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
       .nullable(),
   }),
   z.strictObject({
+    kind: z.literal('bots.sharedUpdates.apply'),
+    result: BotSharedUpdateApplyResultSchema,
+    read: z
+      .discriminatedUnion('outcome', [
+        z.strictObject({
+          outcome: z.literal('read'),
+          contentHash: sharedBotContentHash,
+          installedContentHash: sharedBotContentHash,
+          readerKey: sharedBotContentHash.nullable(),
+        }),
+        z.strictObject({
+          outcome: z.literal('gone'),
+          readerKey: sharedBotContentHash.nullable(),
+        }),
+      ])
+      .nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.heldTasks.list'),
+    tasks: BotHeldTasksListResultSchema.shape.tasks.max(100_000),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.routineUndo.canResume'),
+    state: z.enum(['available', 'open']).nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.routineUndo.restore'),
+    outcome: z.enum(['done', 'undo_changed', 'undo_gone', 'try_again']),
+  }),
+  z.strictObject({
     kind: z.literal('bots.share.account'),
     /**
      * The signed-in account as an opaque key (sha256 of main's account
@@ -2274,6 +2673,69 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
         status: z.number().int().min(100).max(599).nullable(),
         /** Signed out, or the cloud refused the credential. */
         login: z.boolean(),
+      }),
+    ]),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.shareImport.resolvePlugins'),
+    plugins: z
+      .strictObject({
+        missingRefs: z.array(text(1024).min(1)).max(4096),
+        uninstallableRefs: z.array(text(1024).min(1)).max(4096),
+        present: z
+          .array(
+            z.strictObject({
+              key: text(1024).min(1),
+              selection: z.discriminatedUnion('kind', [
+                z.strictObject({
+                  kind: z.literal('skill'),
+                  sourceId: id,
+                  skillName: id,
+                }),
+                z.strictObject({
+                  kind: z.literal('plugin'),
+                  marketplaceId: id,
+                  pluginName: id,
+                }),
+              ]),
+            }),
+          )
+          .max(4096),
+      })
+      .nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.shareImport.recordSharedRefs'),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.shareImport.installPlugins'),
+    outcomes: z.array(BotSharePluginOutcomeSchema).max(2048),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.shareImport.createRoutine'),
+    outcome: z.enum(['saved', 'labs_off', 'refused']),
+  }),
+  z.strictObject({
+    kind: z.literal('bots.shareImport.workflow'),
+    result: z.discriminatedUnion('op', [
+      z.strictObject({
+        op: z.literal('hasRoutine'),
+        exists: z.boolean(),
+      }),
+      z.strictObject({
+        op: z.literal('readPipeline'),
+        pipeline: z
+          .strictObject({
+            rawContent: text(PIPELINE_PACKAGE_MAX_FILE_BYTES).optional(),
+            owner: text(512).optional(),
+          })
+          .nullable(),
+      }),
+      z.strictObject({
+        op: z.literal('savePipeline'),
+      }),
+      z.strictObject({
+        op: z.literal('claimPipeline'),
       }),
     ]),
   }),
@@ -2537,6 +2999,52 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     status: z.enum(['done', 'busy', 'not_ready']),
     nextCheckInMs: z.number().int().min(0).max(86_400_000).optional(),
   }),
+  /** CAN-9910 (W611): main's answer to one Automations page request. */
+  z.strictObject({
+    kind: z.literal('automation.manage'),
+    response: AutomationManageAnswerSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.agent.list'),
+    outcome: WatcherAgentOwnerOutcomeSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.agent.create'),
+    outcome: WatcherAgentOwnerOutcomeSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.agent.delete'),
+    outcome: WatcherAgentOwnerOutcomeSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.firingHold.set'),
+    ok: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.firingHold.release'),
+    ok: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.delivery.acknowledge'),
+    acknowledged: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('summary.generate'),
+    result: z.enum(['written', 'unchanged', 'skipped', 'cancelled']),
+    sourceRevision: z
+      .string()
+      .regex(/^turns:\d+$/)
+      .max(128)
+      .optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('summary.checkAdmission'),
+    authorized: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('summary.hasActiveTurns'),
+    active: z.boolean(),
+  }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
   typeof WorkerPipelineOwnerResultSchema
@@ -2601,8 +3109,18 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.bots.instructions.markChanged': 'bots.instructions.markChanged',
   'owner.bots.sharedUpdates.seen': 'bots.sharedUpdates.seen',
   'owner.bots.sharedUpdates.review': 'bots.sharedUpdates.review',
+  'owner.bots.sharedUpdates.apply': 'bots.sharedUpdates.apply',
+  'owner.bots.heldTasks.list': 'bots.heldTasks.list',
+  'owner.bots.routineUndo.canResume': 'bots.routineUndo.canResume',
+  'owner.bots.routineUndo.restore': 'bots.routineUndo.restore',
   'owner.bots.share.account': 'bots.share.account',
   'owner.bots.share.read': 'bots.share.read',
+  'owner.bots.shareImport.resolvePlugins': 'bots.shareImport.resolvePlugins',
+  'owner.bots.shareImport.recordSharedRefs':
+    'bots.shareImport.recordSharedRefs',
+  'owner.bots.shareImport.installPlugins': 'bots.shareImport.installPlugins',
+  'owner.bots.shareImport.createRoutine': 'bots.shareImport.createRoutine',
+  'owner.bots.shareImport.workflow': 'bots.shareImport.workflow',
   'owner.bots.memory.checkAdmission': 'bots.memory.checkAdmission',
   'owner.bots.proposal.checkAdmission': 'bots.proposal.checkAdmission',
   'owner.bots.proposal.isUnattendedTurn': 'bots.proposal.isUnattendedTurn',
@@ -2640,6 +3158,16 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.w5.liveState.release': 'w5.liveState.release',
   'owner.w5.liveState.commit': 'w5.liveState.commit',
   'owner.watcher.scheduler.tick': 'watcher.scheduler.tick',
+  'owner.automation.manage': 'automation.manage',
+  'owner.watcher.agent.list': 'watcher.agent.list',
+  'owner.watcher.agent.create': 'watcher.agent.create',
+  'owner.watcher.agent.delete': 'watcher.agent.delete',
+  'owner.watcher.firingHold.set': 'watcher.firingHold.set',
+  'owner.watcher.firingHold.release': 'watcher.firingHold.release',
+  'owner.watcher.delivery.acknowledge': 'watcher.delivery.acknowledge',
+  'owner.summary.generate': 'summary.generate',
+  'owner.summary.checkAdmission': 'summary.checkAdmission',
+  'owner.summary.hasActiveTurns': 'summary.hasActiveTurns',
 });
 
 const OWNER_ACTIONS: ReadonlySet<string> = new Set(

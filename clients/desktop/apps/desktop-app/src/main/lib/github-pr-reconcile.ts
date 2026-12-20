@@ -32,6 +32,7 @@ interface SearchGraphQlResponse {
       title?: string;
       url?: string;
       createdAt?: string;
+      updatedAt?: string;
       mergedAt?: string | null;
       closedAt?: string | null;
       state?: string;
@@ -72,6 +73,7 @@ const VIEWER_PRS_QUERY = `
           title
           url
           createdAt
+          updatedAt
           mergedAt
           closedAt
           state
@@ -356,6 +358,9 @@ export async function listPullRequestsByViewer(
   const records: PullRequestRecord[] = [];
   let cursor: string | null = null;
   while (records.length < SEARCH_RESULT_CEILING) {
+    // Capture the observation time before issuing the page query so a live
+    // poller observation taken while this page is in flight always sorts newer.
+    const observedAt = new Date().toISOString();
     const response: SearchGraphQlResponse = await client.enqueue(
       (octokit) =>
         octokit.graphql<SearchGraphQlResponse>(VIEWER_PRS_QUERY, { q, cursor }),
@@ -388,6 +393,8 @@ export async function listPullRequestsByViewer(
         prUrl: node.url,
         state,
         openedAt: node.createdAt,
+        ...(node.updatedAt ? { prUpdatedAt: node.updatedAt } : {}),
+        lastCheckedAt: observedAt,
         ...(state === 'merged' && node.mergedAt
           ? { mergedAt: node.mergedAt }
           : {}),

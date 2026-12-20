@@ -6,14 +6,19 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { SharedAutomationSummary } from '@canopy/protocol/automations';
-import type { WorkflowLibraryRow } from '@canopy/ui-app/workflows';
+import type {
+  WorkflowLibraryRow,
+  WorkflowLibraryRunsIn,
+} from '@canopy/ui-app/workflows';
 import { useSharedAutomationList } from '@/hooks/useSharedAutomationList';
+import type { SharedCloudListState } from '@/hooks/useSharedPipelineList';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import {
   pipelineLibraryKey,
   projectLibraryRows,
   sharedAutomationLibraryKey,
+  workflowTargetRunsIn,
   type LibrarySharedAutomation,
   type LibrarySharer,
 } from '@/lib/workflows/library-projection';
@@ -44,12 +49,28 @@ export interface WorkflowLibraryData {
   readonly targets: ReadonlyMap<string, WorkflowLibraryTarget>;
   /** A share list failed, so shared rows may be missing. */
   readonly sharedLoadFailed: boolean;
-  /** The first load of the local lists has not finished. */
+  /**
+   * The first load of the local lists, or of where the schedules run, has
+   * not finished. Rows wait for both, so none starts in Other schedules and
+   * then moves into a Bot's group. A failed target read ends the wait.
+   */
   readonly loading: boolean;
+  /**
+   * Every list the row count depends on has settled: the schedules, the
+   * local workflows, and each share list with all its pages (or its error,
+   * or no connected account). Until then the tab bar shows no count.
+   */
+  readonly countReady: boolean;
   /** Lists the shared automations again, such as after a failed load. */
   readonly refreshSharedAutomations: () => Promise<void>;
   /** Where project pipelines are read from (CAN-965). */
   readonly projectPlace: LibraryProjectPlace;
+  /**
+   * Where each schedule runs, by activity id, with its project named; a
+   * schedule whose target is unknown has no entry. The Schedule lanes group
+   * by it.
+   */
+  readonly runsInByActivityId: ReadonlyMap<string, WorkflowLibraryRunsIn>;
 }
 
 function sharerOf(
@@ -57,6 +78,33 @@ function sharerOf(
 ): LibrarySharer | undefined {
   if (owner.type === 'system' || !owner.name) return undefined;
   return { name: owner.name, isPerson: owner.type === 'user' };
+}
+
+/** The fields of a share list that say whether it has settled. */
+interface ShareListProgress {
+  readonly cloudAccount: SharedCloudListState['cloudAccount'];
+  readonly cloudLoading: boolean;
+  readonly loaded: boolean;
+  readonly loading: boolean;
+  readonly loadingMore: boolean;
+  readonly nextCursor: string | null;
+  readonly error: string | null;
+}
+
+/**
+ * A share list is done once its account has resolved and it is not
+ * connected, has failed, or has loaded its last page.
+ */
+function shareListSettled(list: ShareListProgress): boolean {
+  if (list.cloudLoading) return false;
+  if (!isCanopyCloudConnected(list.cloudAccount)) return true;
+  if (list.error !== null) return true;
+  return (
+    list.loaded &&
+    !list.loading &&
+    !list.loadingMore &&
+    list.nextCursor === null
+  );
 }
 
 const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
@@ -198,13 +246,34 @@ export function useWorkflowLibraryRows(
     if (morePipelineShares) void loadMoreSharedPipelines();
   }, [loadMoreSharedPipelines, morePipelineShares]);
 
+  const countReady =
+    !automations.loading &&
+    !pipelines.loading &&
+    shareListSettled(sharedAutomations) &&
+    shareListSettled(pipelines.shared);
+
   const { scope, scopedActivities, recentRuns } = automations;
   const allActivities = automations.activities;
-  const workflowTargets = useWorkflowTargets(allActivities);
+  const targetsRead = useWorkflowTargetsRead(allActivities);
+  const workflowTargets = targetsRead.targets;
+  const targetsPending =
+    targetsRead.status === 'loading' && allActivities.length > 0;
   return useMemo(() => {
     const projectsById = new Map(
       projects.map((project) => [project.id, project]),
     );
+    const projectName = (projectId: string): string | undefined => {
+      const project = projectsById.get(projectId);
+      return project ? getWorkspaceDisplayName(project) : undefined;
+    };
+    const runsInByActivityId = new Map<string, WorkflowLibraryRunsIn>();
+    for (const activity of allActivities) {
+      const runsIn = workflowTargetRunsIn(
+        workflowTargets.get(activity.id),
+        projectName,
+      );
+      if (runsIn !== undefined) runsInByActivityId.set(activity.id, runsIn);
+    }
     const listedPipelines = [
       // Curated starters stay in Marketplace.
       ...pipelines.pipelines.filter(
@@ -271,10 +340,7 @@ export function useWorkflowLibraryRows(
         ? { currentWorktree: { name: currentWorktreeName, cwd: projectCwd } }
         : {}),
       nextRun: getAutomationNextRun,
-      projectName: (projectId) => {
-        const project = projectsById.get(projectId);
-        return project ? getWorkspaceDisplayName(project) : undefined;
-      },
+      projectName,
       lastOpenedAt: (pipelineId) => lastOpened[pipelineId],
       chatTitle: (projectId, worktreeId, chatId) =>
         chatTitles[`${projectId}/${worktreeId}/${chatId}`],
@@ -289,9 +355,14 @@ export function useWorkflowLibraryRows(
       targets,
       sharedLoadFailed:
         sharedAutomations.error !== null || pipelines.shared.error !== null,
-      loading: automations.loading || (pipelines.loading && rows.length === 0),
+      loading:
+        automations.loading ||
+        (pipelines.loading && rows.length === 0) ||
+        targetsPending,
+      countReady,
       refreshSharedAutomations,
       projectPlace,
+      runsInByActivityId,
     };
   }, [
     currentWorktreeName,
@@ -299,6 +370,7 @@ export function useWorkflowLibraryRows(
     projectPlace,
     viewerId,
     automations.loading,
+    countReady,
     executions,
     now,
     pipelines.disabledPipelineIds,
@@ -317,6 +389,7 @@ export function useWorkflowLibraryRows(
     chatTitles,
     lastOpened,
     allActivities,
+    targetsPending,
     workflowTargets,
   ]);
 }

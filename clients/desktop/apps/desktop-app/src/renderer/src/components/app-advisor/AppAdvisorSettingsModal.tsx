@@ -21,7 +21,10 @@ import {
   OrchestratorAvatarSaveFailure,
   OrchestratorNameField,
 } from '@canopy/ui-app/bots';
-import { OrchestratorSettingsModal } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
+import {
+  OrchestratorSettingsModal,
+  type OrchestratorSettingsTab,
+} from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { ORCHESTRATOR_SLACK_AGENT } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import { InsertOrchestrationGuidance } from '@canopy/ui-app/orchestrator/InsertOrchestrationGuidance';
@@ -61,10 +64,13 @@ import {
 
 export interface AppAdvisorSettingsModalProps {
   onClose: () => void;
+  /** The tab the settings open on; the first tab when absent. */
+  initialTab?: OrchestratorSettingsTab;
 }
 
 export function AppAdvisorSettingsModal({
   onClose,
+  initialTab,
 }: AppAdvisorSettingsModalProps): JSX.Element {
   const client = useOptionalCanopyClient();
   const settingsClient = useMemo(
@@ -175,6 +181,7 @@ export function AppAdvisorSettingsModal({
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
+      {...(initialTab === undefined ? {} : { initialTab })}
       testIdPrefix="app-advisor"
       slackAgent={ORCHESTRATOR_SLACK_AGENT}
       formLayout="stack"

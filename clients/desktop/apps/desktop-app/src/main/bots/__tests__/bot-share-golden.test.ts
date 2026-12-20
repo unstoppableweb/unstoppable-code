@@ -1,8 +1,14 @@
 /**
+ * @jest-environment-options {"releaseFinishedTests": true}
+ *
  * Bot sharing goldens, split from bot-proposals-golden (CAN-9918): sharing
  * a Bot's reviewed version (CAN-9525), adding a shared Bot (CAN-9527), sharing
  * its routines (CAN-9528), and installing the skills and plugins it needs
  * (CAN-9774).
+ *
+ * The opt-in above (CAN-9907): many cases here load main's modules afresh,
+ * and real timers those modules arm, such as a 60 s one, kept each loaded
+ * set until the file ended, so the file outgrew CI's 6 GB worker heap.
  */
 import { registerPluginImportInstallSuite } from './plugin-import-install-golden-suite';
 import {
@@ -301,7 +307,6 @@ import {
   type BotShareHandlerDependencies as CoreBotShareHandlerDependencies,
   type BotShareHandlers as CoreBotShareHandlers,
 } from '@canopy/core-runtime/node/bots/share/handlers';
-import type * as BotShareModule from '../../ipc/bot-share';
 import { registerBotShareImportHandlers } from '../../ipc/bot-share-lazy';
 import { createBotSettingsHandlers } from '../../ipc/bot-settings';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
@@ -5183,24 +5188,11 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(f.writes).toEqual([]);
     });
   });
-  describe('CAN-10047: main loads the share handlers on their first call', () => {
-    const leaf = jest.requireActual<typeof BotShareModule>(
-      '../../ipc/bot-share',
-    );
-    const loadFailure = 'Cannot find module bot-share-handlers';
-    // The channel's rejection, in main's usual IPC error envelope, carries
-    // the load's own error unchanged.
-    const carriesLoadFailure = (
-      result: PromiseSettledResult<unknown>,
-    ): boolean =>
-      result.status === 'rejected' &&
-      result.reason instanceof Error &&
-      result.reason.message.includes(`Error: ${loadFailure}`);
-
-    // CAN-9910 (Ruling 21:41 Q2): the share channels are core-daemon's on
-    // every OS, with no in-process arm. Each channel's daemon send, and the
-    // refusals of a daemon that doesn't serve sharing, are pinned in the
-    // daemon bots route seam (bot-proposals-golden.test.ts).
+  describe('CAN-10047 / CAN-9910: Bot share and shared-Bot import channels route only through core-daemon', () => {
+    // CAN-9910 (Ruling 21:41 Q2): the share and import channels are
+    // core-daemon's on every OS, with no in-process arm. Each channel's daemon
+    // send, and the refusals of a daemon that doesn't serve sharing, are pinned
+    // in the daemon bots route seam (bot-proposals-golden.test.ts).
     it('CAN-9910: Share, update and Stop register only as core-daemon channels: a stranger is refused, and a request that isn’t one is refused in main before anything is sent', async () => {
       const trusted = { sender: 'own window' } as unknown as IpcMainInvokeEvent;
       const stranger = { sender: 'other' } as unknown as IpcMainInvokeEvent;
@@ -5227,89 +5219,31 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       }
     });
 
-    it('Add from a link (inspect, then import) runs through the channels main registers; an Add whose load fails still answers once and the next loads again', async () => {
-      const inspected = { ok: true, marker: 'inspected' };
-      const imported = { ok: true, marker: 'imported' };
-      const importer = {
-        inspect: jest.fn(() => Promise.resolve(inspected)),
-        importBot: jest.fn(() => Promise.resolve(imported)),
-      };
+    it('CAN-9910: Add from a link (inspect, then import) registers only as core-daemon channels: a stranger is refused, invalid requests are refused before send, and onImportAnswered always fires', async () => {
+      const trusted = { sender: 'own window' } as unknown as IpcMainInvokeEvent;
+      const stranger = { sender: 'other' } as unknown as IpcMainInvokeEvent;
       const answered = jest.fn();
-      let failing = true;
-      const load = jest.fn((): typeof BotShareModule => {
-        if (failing) throw new Error(loadFailure);
-        return leaf;
+      registerBotShareImportHandlers({
+        isTrustedSender: (sender) => sender === trusted,
+        onImportAnswered: answered,
       });
-      registerBotShareImportHandlers(
-        {
-          isTrustedSender: () => true,
-          importer: () =>
-            Promise.resolve(
-              importer as unknown as Awaited<
-                ReturnType<
-                  Parameters<
-                    typeof registerBotShareImportHandlers
-                  >[0]['importer']
-                >
-              >,
-            ),
-          onImportAnswered: answered,
-        },
-        load,
-      );
-      expect(load).not.toHaveBeenCalled();
       const inspect = ipcChannel(IPC_CHANNELS.botsShareInspectImport);
       const add = ipcChannel(IPC_CHANNELS.botsShareImport);
       const source = { kind: 'shared', sharedBotId: 'design-1' } as const;
-      const request = {
-        source,
-        expectedContentHash: 'a'.repeat(64),
-        addAnotherCopy: false,
-        idempotencyKey: 'add-key-1',
-        reviewerDigest: 'b'.repeat(64),
-      };
-      const failed = await Promise.allSettled([add(event, request)]);
-      expect(failed.map(carriesLoadFailure)).toEqual([true]);
-      expect(answered).toHaveBeenCalledTimes(1);
-      expect(importer.importBot).not.toHaveBeenCalled();
-      failing = false;
-      await expect(inspect(event, { source })).resolves.toBe(inspected);
-      expect(importer.inspect).toHaveBeenCalledWith(source);
-      await expect(add(event, request)).resolves.toBe(imported);
-      expect(importer.importBot).toHaveBeenCalledWith(request);
-      expect(answered).toHaveBeenCalledTimes(2);
-      expect(load).toHaveBeenCalledTimes(2);
-    });
-
-    it('the handlers module holds no copy of main: it bundles only the protocol package and pure type guards', () => {
-      const appRoot = join(__dirname, '../../../..');
-      const { metafile } = buildSync({
-        absWorkingDir: join(appRoot, '../..'),
-        entryPoints: [join(appRoot, 'src/main/ipc/bot-share.ts')],
-        tsconfig: join(appRoot, 'tsconfig.node.json'),
-        bundle: true,
-        write: false,
-        metafile: true,
-        platform: 'node',
-        format: 'cjs',
-        external: ['electron', 'node:*'],
-        logLevel: 'silent',
-      });
-      const allowed = [
-        /^packages\/protocol\/src\//,
-        /^packages\/core-runtime\/src\/node\/type-guards\.ts$/,
-        /^apps\/desktop-app\/src\/main\/lib\/type-guards\.ts$/,
-        /^apps\/desktop-app\/src\/main\/ipc\/bot-share\.ts$/,
-      ];
-      const repoInputs = Object.keys(metafile.inputs)
-        .map((path) => path.replaceAll('\\', '/'))
-        .filter((path) => !path.includes('node_modules/'));
-      expect(repoInputs).toContain(
-        'apps/desktop-app/src/main/ipc/bot-share.ts',
+      await expect(inspect(stranger, { source })).rejects.toThrow(
+        'Shared Bots are added only in this computer’s app window.',
       );
-      expect(
-        repoInputs.filter((path) => !allowed.some((rule) => rule.test(path))),
-      ).toEqual([]);
+      await expect(add(stranger, { source })).rejects.toThrow(
+        'Shared Bots are added only in this computer’s app window.',
+      );
+      expect(answered).toHaveBeenCalledTimes(1);
+      await expect(inspect(trusted, { source, extra: true })).rejects.toThrow(
+        'Invalid shared Bot request.',
+      );
+      await expect(add(trusted, { source, extra: true })).rejects.toThrow(
+        'Invalid shared Bot request.',
+      );
+      expect(answered).toHaveBeenCalledTimes(2);
     });
   });
   describe('CAN-10050: main loads the shared-Bot update logic on first use', () => {
@@ -16953,7 +16887,16 @@ describe('A share kind this build cannot open asks for an update (CAN-9636)', ()
   const SHARE_ID = '6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5';
   const BRAND = { appName: 'Zebra Desk', serverName: 'Zebra Cloud' };
   const skillReads: string[] = [];
-  let resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot;
+  let deepLink: typeof DeepLinkModule | undefined;
+  const resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot = (
+    ...args
+  ) => {
+    if (!deepLink) throw new Error('Share resolver not loaded.');
+    return deepLink.resolveShareSnapshot(...args);
+  };
+  afterAll(() => {
+    deepLink = undefined;
+  });
 
   beforeAll(() => {
     jest.isolateModules(() => {
@@ -16964,9 +16907,9 @@ describe('A share kind this build cannot open asks for an update (CAN-9636)', ()
           return Promise.resolve({ ok: false, reason: 'not-found' });
         },
       }));
-      ({ resolveShareSnapshot } = jest.requireActual<typeof DeepLinkModule>(
+      deepLink = jest.requireActual<typeof DeepLinkModule>(
         '../../ipc/deep-link',
-      ));
+      );
     });
     // The isolated graph holds the mock; keep it out of later registries.
     forgetDoMock('../../lib/daemon-share-resolve-route');
@@ -17040,7 +16983,16 @@ describe('An organization share opened in another scope offers that organization
   const cloudReads: string[] = [];
   const daemonReads: unknown[] = [];
   let daemonAnswer: unknown = { ok: false, reason: 'not-found' };
-  let resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot;
+  let deepLink: typeof DeepLinkModule | undefined;
+  const resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot = (
+    ...args
+  ) => {
+    if (!deepLink) throw new Error('Share resolver not loaded.');
+    return deepLink.resolveShareSnapshot(...args);
+  };
+  afterAll(() => {
+    deepLink = undefined;
+  });
 
   beforeAll(() => {
     jest.isolateModules(() => {
@@ -17083,9 +17035,9 @@ describe('An organization share opened in another scope offers that organization
           }),
         }),
       }));
-      ({ resolveShareSnapshot } = jest.requireActual<typeof DeepLinkModule>(
+      deepLink = jest.requireActual<typeof DeepLinkModule>(
         '../../ipc/deep-link',
-      ));
+      );
     });
     forgetDoMock('../../canopy-cloud/public-share-client');
     forgetDoMock('../../lib/daemon-share-resolve-route');
@@ -17229,7 +17181,16 @@ describe('A scoped model preset the cloud refuses reads as the same refusal as e
     retry: { kind: 'never' },
   };
   const cloudReads: string[] = [];
-  let resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot;
+  let deepLink: typeof DeepLinkModule | undefined;
+  const resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot = (
+    ...args
+  ) => {
+    if (!deepLink) throw new Error('Share resolver not loaded.');
+    return deepLink.resolveShareSnapshot(...args);
+  };
+  afterAll(() => {
+    deepLink = undefined;
+  });
   let unwrapAgentSharingError: typeof DaemonAgentSharingRoute.unwrapAgentSharingError;
   let CanopyClientError: typeof CoreClient.CanopyClientError;
 
@@ -17267,9 +17228,9 @@ describe('A scoped model preset the cloud refuses reads as the same refusal as e
           );
         },
       }));
-      ({ resolveShareSnapshot } = jest.requireActual<typeof DeepLinkModule>(
+      deepLink = jest.requireActual<typeof DeepLinkModule>(
         '../../ipc/deep-link',
-      ));
+      );
     });
     forgetDoMock('../../canopy-runtime/daemon-agent-sharing-route');
     forgetDoMock('../../canopy-cloud/client');
@@ -21246,5 +21207,97 @@ describe('the Gmail trigger poll helper reads one connector tool, locked down (C
       workOwner: { kind: 'personal' },
     });
     expect(requests[1]).toMatchObject({ maxTurns: 2 });
+  });
+
+  it('CAN-9910: applySharedBotUpdate refuses aborted signal and scoped reader switch without mutating the copy', async () => {
+    const { applySharedBotUpdate } = await import('../share/bot-update-apply');
+    const updateInstalledFrom = jest.fn(() => Promise.resolve(true));
+    const saveInstructions = jest.fn(() => Promise.resolve());
+    const baseDeps = {
+      updateInstalledFrom,
+      readIdentity: jest.fn(() =>
+        Promise.resolve({
+          name: 'Bot',
+          description: null,
+          glyph: { kind: 'default' as const },
+          revision: 1,
+        }),
+      ),
+      updateIdentity: jest.fn(() => Promise.resolve('ok' as const)),
+      readInstructions: jest.fn(() =>
+        Promise.resolve({ content: 'old', revision: 'r1' }),
+      ),
+      saveInstructions,
+      flushInstructions: jest.fn(() => Promise.resolve()),
+      listRoutines: jest.fn(() => Promise.resolve([])),
+      createRoutine: jest.fn(() => Promise.resolve(true)),
+      rewriteRoutine: jest.fn(() => Promise.resolve(true)),
+      deleteRoutine: jest.fn(() => Promise.resolve(true)),
+      workflows: {
+        clearLeftover: jest.fn(() => Promise.resolve(true)),
+        install: jest.fn(() => Promise.resolve(true)),
+        rewrite: jest.fn(() => Promise.resolve(true)),
+        claim: jest.fn(() => Promise.resolve()),
+        deleteRoutine: jest.fn(() => Promise.resolve(true)),
+      },
+      provenance: jest.fn() as never,
+      now: (): Date => new Date('2026-12-19T10:00:00.000Z'),
+    };
+    const botId = 'bot_01aaaaaaaaaaaaaaaaaaaaaaaa' as const;
+    const installed = {
+      source: { kind: 'shared' as const, sharedBotId: 'cloud-bot-1' },
+      installedContentHash: 'a'.repeat(64),
+      installedAt: '2026-12-19T09:00:00.000Z',
+      installedName: 'Bot',
+      partHashes: {
+        identity: '1',
+        instructions: '2',
+        plugins: '3',
+        routines: {},
+      },
+      dismissedContentHash: null,
+    };
+    const target = {
+      source: installed.source,
+      document: {
+        version: 1 as const,
+        id: botId,
+        name: 'Bot',
+        description: null,
+        glyph: { kind: 'default' as const },
+        instructions: 'new',
+        plugins: [],
+        routines: [],
+      },
+      contentHash: 'b'.repeat(64),
+      reader: 'https://cloud.test\0account:alice',
+    };
+
+    // 1. Aborted owner signal refuses before touching provenance or instructions.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      applySharedBotUpdate(botId, installed, target, baseDeps, {
+        signal: aborted.signal,
+      }),
+    ).resolves.toBe('failed');
+    expect(updateInstalledFrom).not.toHaveBeenCalled();
+    expect(saveInstructions).not.toHaveBeenCalled();
+
+    // 2. Scoped reader switched or signed out refuses before writing.
+    await expect(
+      applySharedBotUpdate(botId, installed, target, {
+        ...baseDeps,
+        verifyReader: () => Promise.resolve('login_required'),
+      }),
+    ).resolves.toBe('login_required');
+    await expect(
+      applySharedBotUpdate(botId, installed, target, {
+        ...baseDeps,
+        verifyReader: () => Promise.resolve('failed'),
+      }),
+    ).resolves.toBe('failed');
+    expect(updateInstalledFrom).not.toHaveBeenCalled();
+    expect(saveInstructions).not.toHaveBeenCalled();
   });
 });

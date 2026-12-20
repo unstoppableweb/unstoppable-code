@@ -1,8 +1,10 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
+import {
+  CORE_WORKSPACE_PROJECT_FACTS_MAX_IDS,
+  type CoreWorkspaceProjectFactsReadResult,
+} from '@canopy/protocol/canopy-core';
 import type { PairedComputerLocalProjectFacts } from '@canopy/desktop-shared/types';
-import { repositoryKeyOf } from '@canopy/desktop-shared/lib/project-groups';
-import { getRemoteUrlStrict } from '../../lib/git';
-import { readWorkspaceConfigDetailed } from '../../lib/workspace-persistence';
+import { readLocalProjectFactsInDaemon } from '../../lib/workspace-reference-repo';
 import { validateId } from '../../lib/validation';
 
 /**
@@ -12,40 +14,28 @@ import { validateId } from '../../lib/validation';
  * project list carries neither, so it asks here once its project list
  * changes, never on every sidebar update.
  *
- * Reads are cached: the manifest through the W5 image cache, and each
- * repository's `origin` for {@link REMOTE_TTL_MS}, so a burst of asks reads
- * Git once per repository. Remotes leave main only as credential-free
- * addresses (`https://<host>/<path>.git`), which normalize back to the same
- * repository key.
+ * CAN-9912: main keeps only the native-window/one-window shell gate and
+ * request validation; `core-daemon` serves `core.workspace.projectFacts.read`
+ * over its own W5 manifests and Git read host, caching each repository's
+ * normalized credential-free `origin` address (`https://<host>/<path>.git`).
  */
 
-/** How long a repository's address is reused before Git is asked again. */
-const REMOTE_TTL_MS = 60_000;
 /** The most projects one ask may name; the window sends the ones it lists. */
-export const MAX_PROJECT_FACTS_IDS = 2000;
-
-interface CachedRemote {
-  readonly address: Promise<string | null | undefined>;
-  readonly readAt: number;
-}
+export const MAX_PROJECT_FACTS_IDS = CORE_WORKSPACE_PROJECT_FACTS_MAX_IDS;
 
 export interface LocalProjectFactsReader {
   read(
     projectIds: unknown,
+    signal?: AbortSignal,
   ): Promise<Record<string, PairedComputerLocalProjectFacts>>;
 }
 
 export interface LocalProjectFactsDeps {
-  readonly readConfig: typeof readWorkspaceConfigDetailed;
-  readonly readRemote: (repoPath: string) => Promise<string | null>;
-  readonly now: () => number;
+  readonly readFacts: (
+    workspaceIds: readonly string[],
+    signal?: AbortSignal,
+  ) => Promise<CoreWorkspaceProjectFactsReadResult>;
 }
-
-const DEFAULT_DEPS: LocalProjectFactsDeps = {
-  readConfig: readWorkspaceConfigDetailed,
-  readRemote: getRemoteUrlStrict,
-  now: Date.now,
-};
 
 function parseProjectIds(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > MAX_PROJECT_FACTS_IDS)
@@ -58,73 +48,25 @@ function parseProjectIds(value: unknown): string[] {
   return Array.from(ids);
 }
 
+/** Validates `projectIds` and queries `core.workspace.projectFacts.read` on core-daemon. */
+export async function readLocalProjectFacts(
+  projectIds: unknown,
+  signal?: AbortSignal,
+): Promise<Record<string, PairedComputerLocalProjectFacts>> {
+  const ids = parseProjectIds(projectIds);
+  const { facts } = await readLocalProjectFactsInDaemon(ids, signal);
+  return facts;
+}
+
 export function createLocalProjectFactsReader(
-  deps: LocalProjectFactsDeps = DEFAULT_DEPS,
+  deps?: LocalProjectFactsDeps,
 ): LocalProjectFactsReader {
-  const remotes = new Map<string, CachedRemote>();
-
-  /** The address, null for no usable origin, or undefined when Git failed. */
-  const addressOf = (repoPath: string): Promise<string | null | undefined> => {
-    const cached = remotes.get(repoPath);
-    const now = deps.now();
-    if (cached && now - cached.readAt < REMOTE_TTL_MS) return cached.address;
-    const address = deps.readRemote(repoPath).then(
-      (remote) => {
-        const key = remote === null ? null : repositoryKeyOf(remote);
-        return key === null ? null : `https://${key}.git`;
-      },
-      () => {
-        // Asked again next time.
-        remotes.delete(repoPath);
-        return undefined;
-      },
-    );
-    remotes.set(repoPath, { address, readAt: now });
-    return address;
-  };
-
-  const factsOf = async (
-    projectId: string,
-  ): Promise<PairedComputerLocalProjectFacts | null> => {
-    const detail = await deps.readConfig(projectId);
-    if (detail.authority !== 'ok' || detail.ownerMalformed) return null;
-    const config = detail.config;
-    const repositoryRemotes: (string | null)[] = [];
-    if (config.type === 'single-repo' && config.repoPath) {
-      repositoryRemotes.push((await addressOf(config.repoPath)) ?? null);
-    } else if (config.type === 'multi-repo') {
-      // A root folder that Git can't read is not a repository: left out.
-      const root = config.sourceRepoPath
-        ? await addressOf(config.sourceRepoPath)
-        : undefined;
-      if (root !== undefined) repositoryRemotes.push(root);
-      const listed = await Promise.all(
-        config.repos.map((repo) => addressOf(repo.repoPath)),
-      );
-      for (const address of listed) repositoryRemotes.push(address ?? null);
-    }
-    return {
-      cloudBinding: config.cloudBinding ?? null,
-      repositoryRemotes,
-    };
-  };
-
   return {
-    async read(value) {
+    async read(value, signal) {
+      if (!deps) return readLocalProjectFacts(value, signal);
       const ids = parseProjectIds(value);
-      const entries = await Promise.all(
-        ids.map(async (id) => {
-          try {
-            return [id, await factsOf(id)] as const;
-          } catch {
-            // An unreadable project matches by nothing: it is left out.
-            return [id, null] as const;
-          }
-        }),
-      );
-      const result: Record<string, PairedComputerLocalProjectFacts> = {};
-      for (const [id, facts] of entries) if (facts !== null) result[id] = facts;
-      return result;
+      const { facts } = await deps.readFacts(ids, signal);
+      return facts;
     },
   };
 }
@@ -134,7 +76,7 @@ export interface LocalProjectFactsGate<Sender> {
   readonly isOwnWindow: (sender: Sender) => boolean;
   /** main's read of the one-window switch. */
   readonly isOneWindowEnabled: () => boolean;
-  readonly reader: LocalProjectFactsReader;
+  readonly reader?: LocalProjectFactsReader;
 }
 
 /**
@@ -147,13 +89,25 @@ export function localProjectFactsHandler<Sender>(
 ): (
   sender: Sender,
   projectIds: unknown,
+  signal?: AbortSignal,
 ) => Promise<Record<string, PairedComputerLocalProjectFacts>> {
-  return async (sender, projectIds) => {
-    if (!gate.isOwnWindow(sender) || !gate.isOneWindowEnabled())
-      throw classifyError(
-        new Error("Only this computer's main window reads these."),
-        'input.not_accepted',
-      );
-    return gate.reader.read(projectIds);
-  };
+  return async (sender, projectIds, signal) =>
+    handleLocalProjectFacts(gate, sender, projectIds, signal);
+}
+
+/** Direct handler entry for `remote-control:computer-project-facts`. */
+export async function handleLocalProjectFacts<Sender>(
+  gate: LocalProjectFactsGate<Sender>,
+  sender: Sender,
+  projectIds: unknown,
+  signal?: AbortSignal,
+): Promise<Record<string, PairedComputerLocalProjectFacts>> {
+  if (!gate.isOwnWindow(sender) || !gate.isOneWindowEnabled())
+    throw classifyError(
+      new Error("Only this computer's main window reads these."),
+      'input.not_accepted',
+    );
+  return gate.reader
+    ? gate.reader.read(projectIds, signal)
+    : readLocalProjectFacts(projectIds, signal);
 }

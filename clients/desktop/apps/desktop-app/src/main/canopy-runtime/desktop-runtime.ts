@@ -64,6 +64,7 @@ import { createWorkerAgentAdapter } from './worker-agent-adapter';
 import { stopChatTurnExactly } from './chat-turn-stop';
 import { desktopDispatchTagsForPrincipal } from './desktop-dispatch-tag-bounds';
 import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary';
+import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename, join, sep } from 'node:path';
 import {
@@ -404,7 +405,10 @@ import {
   type CoreReviewAdapter,
 } from './core-review-adapter';
 import { createDaemonPublicationCommentHandlers } from '../lib/daemon-publication-comment-route';
-import { type CoreOperationAdapter } from './core-operation-adapter';
+import {
+  setLocalSummaryOperationCanceller,
+  type CoreOperationAdapter,
+} from './core-operation-adapter';
 import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations/local-worker';
 import { requireDaemonOperationAdapter } from './daemon-operations-cutover';
 import './daemon-code-graph-reads-cutover';
@@ -468,6 +472,11 @@ import {
 } from './core-chat-read-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { createDesktopSummaryScheduleHost } from './core-summary-schedule-host';
+import {
+  registerDaemonSummaryOwnerHandler,
+  unregisterDaemonSummaryOwnerHandler,
+  withDaemonSummaryRegenerate,
+} from './daemon-summary-route';
 import {
   createCoreSummaryAdapter,
   DESKTOP_SUMMARY_ADAPTER_HOST,
@@ -1954,12 +1963,15 @@ export function createDesktopRuntime(
       },
     },
   );
-  // CAN-9912: canonical core.summary.get reads from the daemon where selected
-  // when no local regeneration is pending and no legacy capture is active.
-  const summaryAdapter = withDaemonWorktreeSummaryRead(rawSummaryAdapter, {
-    isPending: (scope) => summarySchedule.isPending(scope),
-    inLegacyProjection: () => summaryProjectionContext.getStore() !== undefined,
-  });
+  // CAN-9912 / CAN-9910: canonical core.summary.get and core.summary.regenerate
+  // route to core-daemon where selected.
+  const summaryAdapter = withDaemonSummaryRegenerate(
+    withDaemonWorktreeSummaryRead(rawSummaryAdapter, {
+      isPending: (scope) => summarySchedule.isPending(scope),
+      inLegacyProjection: () =>
+        summaryProjectionContext.getStore() !== undefined,
+    }),
+  );
   const coreSearchAdapter = routeCoreSearchQueries(
     createCoreSearchAdapter(
       options.searchIndex ??
@@ -2767,11 +2779,22 @@ export function createDesktopRuntime(
     onError: (error, context): void =>
       logMainProcessWarn(`[app-advisor-actions] ${context} failed`, error),
   });
+  const daemonOwnsSummarySchedule =
+    operationAdapter.service instanceof RemoteOperationService;
   const summarySchedule = new CoreSummarySchedule({
     operations: operationAdapter.service,
     ownerId: LOCAL_DESKTOP_AUTHORITY_ID,
+    // CAN-9910: core-daemon registers core.summary on its operation ledger;
+    // avoid double-claiming the kind over RemoteOperationService.
+    registerDomain: !daemonOwnsSummarySchedule,
   });
   summarySchedule.registerHost(createDesktopSummaryScheduleHost());
+  if (daemonOwnsSummarySchedule) {
+    registerDaemonSummaryOwnerHandler();
+    setLocalSummaryOperationCanceller((operationId) =>
+      summarySchedule.cancelOwnedOperation(operationId),
+    );
+  }
   const chatTurnApprovals = createChatTurnApprovalAuthority();
   const chatTurnRuns = new CoreChatTurnRuns({
     operations: operationAdapter.service,
@@ -3774,6 +3797,11 @@ export function createDesktopRuntime(
       clearTimeout(closeTimer);
       await runtime.shutdown('desktop');
       // Unfinished work stays recorded; the next launch reconciles it.
+      if (daemonOwnsSummarySchedule) {
+        setLocalSummaryOperationCanceller(null);
+        unregisterDaemonSummaryOwnerHandler();
+      }
+      await summarySchedule.close();
       hookQueueRoute.close();
       operationAdapter.close();
     },

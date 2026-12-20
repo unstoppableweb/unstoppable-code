@@ -241,6 +241,20 @@ export interface SkillStorePeerPorts {
     externalId: string,
     skillId: string,
   ): Promise<PublicCollectionMembers>;
+  /**
+   * CAN-9911: main's package install gate, called before any package file
+   * is copied. Peer-only (main approves in process through its own gate).
+   */
+  approvePackagePublish?(
+    gateId: string,
+    folders: readonly {
+      readonly resourceId: string;
+      readonly localName: string;
+      readonly created: boolean;
+    }[],
+    /** The caller's deadline (epoch ms); the wait is derived from it. */
+    deadlineAtMs?: number,
+  ): Promise<void>;
 }
 
 let bound: Partial<SkillStoreHostPorts> = {};
@@ -286,7 +300,38 @@ export function configureSkillStorePeer(ports: SkillStorePeerPorts): void {
 
 /** The bound peer ports; null under main, which answers synchronously. */
 export function skillStorePeer(): SkillStorePeerPorts | null {
-  return peer;
+  return currentPeer();
+}
+
+/*
+ * CAN-9911: one process can hold two owners of these ports only when a test
+ * runs core-daemon in the same process as Electron main (in production each
+ * owns its own process). Main binds first, at import; the daemon then lays
+ * its ports over main's, in force only while `active()` holds (inside a
+ * daemon operation). Outside it every call still reaches main's binding.
+ */
+let overlay: {
+  readonly ports: Partial<SkillStoreHostPorts>;
+  readonly peer: SkillStorePeerPorts;
+  readonly active: () => boolean;
+} | null = null;
+
+/** Whether an owner has bound any port in this process. */
+export function skillStoreHostIsBound(): boolean {
+  return Object.keys(bound).length > 0 || peer !== null;
+}
+
+/** Lays a second owner's ports over the bound ones, in force while `active()`. */
+export function overlaySkillStoreHost(
+  ports: Partial<SkillStoreHostPorts>,
+  peerPorts: SkillStorePeerPorts,
+  active: () => boolean,
+): void {
+  overlay = { ports: { ...ports }, peer: peerPorts, active };
+}
+
+function currentPeer(): SkillStorePeerPorts | null {
+  return overlay?.active() ? overlay.peer : peer;
 }
 
 export function resetSkillStoreHostForTests(): void {
@@ -295,6 +340,7 @@ export function resetSkillStoreHostForTests(): void {
   }
   bound = {};
   peer = null;
+  overlay = null;
 }
 
 // Main's detail, kept for the receipt that records the very read it came from.
@@ -302,7 +348,8 @@ const mainReads = new WeakMap<SharedSkillSource, SharedSkillDetail>();
 
 /** Main's read: one `.then` turn after the port's, which only records it. */
 export function readSharedSkill(skillId: string): Promise<SharedSkillSource> {
-  if (peer) return peer.getSharedSkill(skillId);
+  const active = currentPeer();
+  if (active) return active.getSharedSkill(skillId);
   return bind('getSharedSkill')(skillId).then((detail) => {
     mainReads.set(detail, detail);
     return detail;
@@ -317,8 +364,9 @@ export function recordSharedSkillRead(
   contextSnapshot?: string,
   role?: 'primary' | 'dependency',
 ): Promise<(() => Promise<void>) | undefined> {
-  if (peer)
-    return peer.recordSharedSkillInstall(
+  const active = currentPeer();
+  if (active)
+    return active.recordSharedSkillInstall(
       detail,
       localId,
       localContentHash,
@@ -342,7 +390,8 @@ type Args<K extends Port> = Parameters<SkillStoreHostPorts[K]>;
 type Result<K extends Port> = ReturnType<SkillStoreHostPorts[K]>;
 
 function bind<K extends Port>(name: K): SkillStoreHostPorts[K] {
-  const ported = bound[name];
+  // Inside an overlaying owner's operation only its own ports apply.
+  const ported = overlay?.active() ? overlay.ports[name] : bound[name];
   if (!ported)
     throw new Error(
       `The skill store host has not bound ${name}, so nothing was read or written.`,

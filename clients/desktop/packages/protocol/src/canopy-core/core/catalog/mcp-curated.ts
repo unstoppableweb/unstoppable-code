@@ -183,6 +183,19 @@ export type CatalogMcpRemoteImageResolveResult = z.output<
 
 const ConfigIdSchema = z.string().min(1).max(256).regex(/\S/);
 
+/**
+ * Schema revision 2 of `core.catalog.recommendedConnectors.useHere`
+ * (CAN-10590): no wire change. A core advertising it resolves legacy
+ * `account:<connectionId>` MCP refs in the project's stored defaults itself,
+ * from its own account MCP list, for a call whose
+ * `_meta.expectedCloudAccountId` names the account, before it decides the
+ * add; its client then sends every add instead of deciding a legacy one on
+ * its own read. Without the key, or with the list unavailable, such a
+ * project answers `unresolved` as before. Only the desktop daemon advertises
+ * it.
+ */
+export const CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION = 2;
+
 export const CatalogRecommendedConnectorsUseHereParamsSchema = z.strictObject({
   accountKey: z
     .string()

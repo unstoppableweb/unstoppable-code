@@ -49,6 +49,13 @@ export interface TerminalHostServerOptions {
     launch: TerminalHostLaunch,
     signal: AbortSignal,
   ) => Promise<void> | void;
+  /**
+   * Optional POSIX spawn-time process-group proof: captures `(pid, startTime)`
+   * members while the PTY leader is anchored so the supervisor can adopt them.
+   */
+  readonly proveProcessGroup?: (
+    pid: number,
+  ) => Promise<ReadonlyArray<readonly [number, string]>>;
 }
 
 /**
@@ -123,6 +130,8 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
   // Persistence can flush before the engine publishes its output offset.
   const appendedOffsets = new Map<string, number>();
   const attachments = new Map<string, string>();
+  // Opening lifetimes whose create/restore reply is awaiting spawn-time proof.
+  const openingIds = new Set<string>();
   // Terminals whose bytes belong in the worktree record (CAN-7051).
   const persisted = new Set<string>();
   const firstOutput = new Set<string>();
@@ -517,6 +526,33 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
     }
   };
 
+  const withSpawnProof = async (
+    terminalId: string,
+    initial: TerminalHostTerminal,
+  ): Promise<TerminalHostTerminal> => {
+    if (!options.proveProcessGroup || initial.pid === null || initial.pid <= 1)
+      return initial;
+    openingIds.add(terminalId);
+    try {
+      const members = await options.proveProcessGroup(initial.pid);
+      // Refresh running/processName if still in the same lifetime, while
+      // preserving the pre-proof outputOffset so callers attaching from this
+      // reply never skip live bytes emitted while proof awaited.
+      const fresh =
+        engine.get(terminalId) !== null &&
+        lifetimes.get(terminalId) === initial.lifetimeId
+          ? { ...live(terminalId), outputOffset: initial.outputOffset }
+          : initial;
+      if (members.length > 0) return { ...fresh, processGroupMembers: members };
+      return fresh;
+    } catch {
+      // Proof is best-effort at spawn; supervisor falls back safely.
+      return initial;
+    } finally {
+      openingIds.delete(terminalId);
+    }
+  };
+
   const handle = async (
     request: TerminalHostRequest,
     createAbort?: AbortSignal,
@@ -541,7 +577,9 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
         }
         if (isAborted()) throw abortFailure();
         const { launch } = request;
-        remember(launch);
+        if (launch.managedCommand === undefined) {
+          remember(launch);
+        }
         const session = engine.create({
           projectId: launch.projectId,
           worktreeId: launch.worktreeId,
@@ -549,7 +587,13 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           rows: request.rows,
           cwd: launch.cwd,
           environment: launch.environment,
+          ...(launch.exactEnvironment !== undefined && {
+            exactEnvironment: launch.exactEnvironment,
+          }),
           shell: launch.shell,
+          ...(launch.managedCommand !== undefined && {
+            managedCommand: launch.managedCommand,
+          }),
           ...(launch.initialCommand !== undefined && {
             initialCommand: launch.initialCommand,
           }),
@@ -558,7 +602,7 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
         if (launch.watchInterrupt === true) interruptTails.set(session.id, '');
         sizes.set(session.id, { cols: request.cols, rows: request.rows });
         offsets.set(session.id, 0);
-        return live(session.id);
+        return await withSpawnProof(session.id, live(session.id));
       }
       case 'restore': {
         const { terminalId, cols, rows, recreate } = request;
@@ -613,7 +657,10 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           interruptTails.set(terminalId, '');
         sizes.set(terminalId, { cols, rows });
         offsets.set(terminalId, engine.replay(terminalId).seq);
-        return { terminal: live(terminalId), recreated: true };
+        return {
+          terminal: await withSpawnProof(terminalId, live(terminalId)),
+          recreated: true,
+        };
       }
       case 'write':
         live(request.terminalId);
@@ -642,7 +689,10 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
         return released;
       }
       case 'list':
-        return engine.list().map(describe);
+        return engine
+          .list()
+          .filter((session) => !openingIds.has(session.id))
+          .map(describe);
       case 'attach': {
         const { attachmentId } = request;
         const lifetimeId = lifetimes.get(request.terminalId);

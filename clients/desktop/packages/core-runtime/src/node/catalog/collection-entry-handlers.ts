@@ -168,6 +168,8 @@ export interface CollectionEntryInstallRequest {
     | { id: string; expectedRevision: string };
   /** The caller's abort; the install rolls back until its final save. */
   signal: AbortSignal;
+  /** The request's deadline (epoch ms), when it has one (CAN-9911). */
+  deadlineAt?: number;
   /** Whether the ledger can record this answer; checked before the final save. */
   fits(
     entry: StoredCollectionEntry,
@@ -355,11 +357,13 @@ export interface CoreCollectionEntryHost {
   /**
    * What installing a shared collection needs here (PR 4b-1); it writes
    * nothing but the MCP status read's stale-token eviction (CAN-7919).
+   * `deadlineAt` (epoch ms) is the request's deadline, when it has one.
    */
   readImportReadiness(
     remoteId: string,
     fromPublicShare: boolean,
     signal: AbortSignal,
+    deadlineAt?: number,
   ): Promise<CollectionImportReadinessRead>;
   /**
    * Installs a shared collection's package (PR 4d) through the install the
@@ -922,6 +926,10 @@ export function createCoreCollectionEntryHandlers(options: {
             package: params.package,
             target,
             signal: context.signal,
+            ...((): { deadlineAt?: number } => {
+              const at = Date.parse(context.metadata.deadlineAt ?? '');
+              return Number.isFinite(at) ? { deadlineAt: at } : {};
+            })(),
             // CAN-5898: the answer success records must fit.
             // shortcut: install refuses shares whose unmet requirement exceeds the shared schema caps (readiness still answers them); widen or truncate if real shares hit it
             fits: (entry, parts) =>
@@ -987,10 +995,14 @@ export function createCoreCollectionEntryHandlers(options: {
     queries: {
       'core.catalog.entry.get': async (params, context) => {
         if (params.read === 'importReadiness') {
+          const { deadlineAt } = context.metadata;
+          const deadline =
+            deadlineAt === undefined ? NaN : Date.parse(deadlineAt);
           const read = await host.readImportReadiness(
             params.remoteId,
             params.fromPublicShare,
             context.signal,
+            Number.isNaN(deadline) ? undefined : deadline,
           );
           if (context.signal.aborted) throw canopyCancelledError();
           if (read.status === 'refused')

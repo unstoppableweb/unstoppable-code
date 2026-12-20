@@ -677,6 +677,7 @@ export class RemoteOperationService implements OperationServicePort {
    */
   async admit(
     request: Parameters<OperationService['admit']>[0],
+    options?: Parameters<OperationService['admit']>[1],
   ): ReturnType<OperationService['admit']> {
     if (!request.receipt)
       return (
@@ -684,6 +685,7 @@ export class RemoteOperationService implements OperationServicePort {
           'core.operationLedger.admit',
           { request },
           this.admitWithin(),
+          options?.beforeCommit,
         )
       ).result;
     const receipt = { ...request.receipt, attemptToken: randomUUID() };
@@ -693,6 +695,7 @@ export class RemoteOperationService implements OperationServicePort {
           'core.operationLedger.admit',
           { request: { ...request, receipt } },
           this.admitWithin(),
+          options?.beforeCommit,
         )
       ).result;
     } catch (error) {

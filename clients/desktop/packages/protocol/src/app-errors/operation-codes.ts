@@ -68,6 +68,18 @@ const MCP_REF_REWRITE_PRESENTATIONS: Readonly<
     retry: 'never',
     appErrorCode: 'external.mcp_server_retirement_incomplete',
   },
+  'core.catalog.mcpServer.deleteIncomplete': {
+    status: 'unavailable',
+    effects: 'unknown',
+    retry: 'never',
+    appErrorCode: 'external.mcp_server_delete_incomplete',
+  },
+  'core.catalog.mcpServer.signInNotCleared': {
+    status: 'unavailable',
+    effects: 'unknown',
+    retry: 'never',
+    appErrorCode: 'external.mcp_server_sign_in_not_cleared',
+  },
 });
 
 // A file comment write refused once the daemon owns comments (CAN-9927): the

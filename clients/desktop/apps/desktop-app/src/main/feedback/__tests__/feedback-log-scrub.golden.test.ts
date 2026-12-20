@@ -62,6 +62,15 @@ jest.mock('@canopy/core-platform', () => ({
 jest.mock('../../ipc/app-error-policy', () => ({
   ipcShowsRawErrorDetail: (): boolean => false,
 }));
+// core-daemon is the only reader of the hook run logs (CAN-9909): the bundle
+// asks it for a worktree's runs and never copies the folder.
+const mockReadHookRunHistory = jest.fn<Promise<unknown[]>, [unknown]>(() =>
+  Promise.resolve([]),
+);
+jest.mock('../../canopy-runtime/daemon-hooks-route', () => ({
+  readHookRunHistoryInDaemon: (request: unknown): Promise<unknown[]> =>
+    mockReadHookRunHistory(request),
+}));
 jest.mock('../../lib/main-process-logging', () => ({
   ...jest.requireActual<object>('../../lib/main-process-logging'),
   flushMainProcessLogging: (): Promise<MainLogFlushResult> =>
@@ -100,8 +109,8 @@ import {
   getAgentObservabilitySessionEventsDayFilePath,
   getAgentObservabilitySnapshotPath,
   getDataDir,
-  getHookInvocationsDir,
   getWorkspaceScriptRunDir,
+  getWorktreeDataDir,
   w5RecordReadPaths,
 } from '../../lib/paths';
 
@@ -828,9 +837,6 @@ const CLEAN_OUTPUT = [
 function scriptRunPath(name: string): string {
   return join(getWorkspaceScriptRunDir(WORKSPACE, WORKTREE), name);
 }
-function hookRunPath(name: string): string {
-  return join(getHookInvocationsDir(WORKSPACE, WORKTREE), 'run-1', name);
-}
 function executionPath(name: string): string {
   return join(getDataDir(), 'pipeline-executions', 'exec-1', name);
 }
@@ -1041,34 +1047,113 @@ describe('script run output in a feedback bundle (CAN-7623)', () => {
   });
 });
 
-describe('hook run output in a feedback bundle (CAN-7623)', () => {
-  it('withholds the output, the record and a snapshot that each hold a credential', async () => {
-    await put(
-      hookRunPath('output.log'),
-      `running\n${FAKES.slackToken.text}\ndone\n`,
+describe('hook run output in a feedback bundle (CAN-7623, CAN-9909)', () => {
+  const HOOK_RUNS_ZIP_PATH = `hook-runs/${WORKSPACE}/${WORKTREE}.json`;
+  const run = (
+    overrides: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    projectId: WORKSPACE,
+    worktreeId: WORKTREE,
+    runId: 'run-1',
+    invocation: 'automatic',
+    operationId: 'op-1',
+    hook: {
+      hookKey: 'project:pr:create',
+      triggerName: 'pr:create',
+      label: 'PR Created',
+      actions: [
+        { type: 'command', command: `curl -H '${FAKES.authHeader.text}'` },
+      ],
+      target: 'project',
+    },
+    status: 'success',
+    outputLines: ['running', 'done'],
+    exitCode: 0,
+    timedOut: false,
+    durationMs: 3,
+    startedAt: '2026-11-23T00:00:00.000Z',
+    completedAt: '2026-11-23T00:00:01.000Z',
+    ...overrides,
+  });
+
+  afterEach(() => {
+    mockReadHookRunHistory.mockReset();
+    mockReadHookRunHistory.mockImplementation(() => Promise.resolve([]));
+  });
+
+  it('reads the runs from the daemon, withholds an output holding a credential whole, and never carries a command', async () => {
+    mockReadHookRunHistory.mockImplementation(() =>
+      Promise.resolve([
+        run({ outputLines: ['running', FAKES.slackToken.text, 'done'] }),
+        run({
+          runId: 'run-2',
+          operationId: 'op-2',
+          hook: {
+            hookKey: 'project:pr:create',
+            triggerName: 'pr:create',
+            label: `Deploy ${FAKES.githubPat.text}`,
+            actions: [{ type: 'command', command: 'echo ok' }],
+            target: 'project',
+          },
+        }),
+      ]),
     );
-    await put(
-      hookRunPath('meta.json'),
-      JSON.stringify({ hook: 'pr-created', args: FAKES.authHeader.text }),
+    // Logs an older build wrote in process are left out: the bundle never
+    // copies the folder (q-4 accepted debt).
+    const legacy = join(
+      getWorktreeDataDir(WORKSPACE, WORKTREE),
+      'hook-invocations',
+      'run-old',
     );
-    await put(
-      hookRunPath('snapshots/current.json'),
-      JSON.stringify({
-        number: 7,
-        title: 'Fix',
-        body: `Use ${FAKES.awsKey.text}`,
-      }),
-    );
+    await put(join(legacy, 'output.log'), 'legacy output\n');
+    await put(join(legacy, 'meta.json'), JSON.stringify({ runId: 'run-old' }));
     const files = await bundledWorkspace();
-    expect(bundledFile(hookRunPath('output.log'), files)).toBe(
-      fileWithheld('output.log'),
+    expect(mockReadHookRunHistory).toHaveBeenCalledWith({
+      projectId: WORKSPACE,
+      worktreeId: WORKTREE,
+      maxLines: 1_000,
+    });
+    const text = files.get(HOOK_RUNS_ZIP_PATH)?.toString('utf8') ?? '';
+    for (const fake of [FAKES.slackToken, FAKES.authHeader, FAKES.githubPat])
+      expect(text).not.toContain(fake.text);
+    expect(text).not.toContain('legacy output');
+    const bundled: unknown = JSON.parse(text);
+    expect(bundled).toEqual({
+      runs: [
+        expect.objectContaining({
+          runId: 'run-1',
+          actions: ['command'],
+          outputLines: [FIELD_WITHHELD],
+        }),
+        expect.objectContaining({
+          runId: 'run-2',
+          operationId: 'op-2',
+          label: FIELD_WITHHELD,
+          actions: ['command'],
+          outputLines: ['running', 'done'],
+        }),
+      ],
+    });
+    // Nothing under the worktree's data folder is copied for hook runs.
+    expect(
+      [...files.keys()].filter((path) => path.includes('hook-invocations')),
+    ).toEqual([]);
+  });
+
+  it('writes a marker when the daemon cannot read the runs, and nothing when there are none', async () => {
+    mockReadHookRunHistory.mockImplementation(() =>
+      Promise.reject(new Error('daemon down')),
     );
-    expect(bundledFile(hookRunPath('meta.json'), files)).toBe(
-      jsonFileWithheld('meta.json'),
-    );
-    expect(bundledFile(hookRunPath('snapshots/current.json'), files)).toBe(
-      jsonFileWithheld('current.json'),
-    );
+    const failed = await bundledWorkspace();
+    expect(
+      JSON.parse(failed.get(HOOK_RUNS_ZIP_PATH)?.toString('utf8') ?? ''),
+    ).toEqual({
+      unavailable: true,
+      reason: 'background_service_unavailable',
+    });
+    mockReadHookRunHistory.mockImplementation(() => Promise.resolve([]));
+    const empty = await bundledWorkspace();
+    expect(empty.has(HOOK_RUNS_ZIP_PATH)).toBe(false);
   });
 });
 

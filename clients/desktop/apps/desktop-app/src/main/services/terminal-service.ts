@@ -1,3 +1,4 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { isScriptActionRelativePath } from '@canopy/protocol/script-actions';
 import { TERMINAL_SHELL_UNAVAILABLE_PREFIX } from '@canopy/protocol/terminal';
 import {
@@ -43,6 +44,8 @@ import {
   workerTerminal,
 } from '../terminal/worker-terminal';
 import type { DaemonTerminalRouteContext } from '../terminal/daemon-terminal-route';
+import { listDaemonTerminalProfiles } from '../terminal/daemon-terminal-profile-route';
+import { detectGitExecutable } from '../lib/git-executable';
 import {
   getDaemonDomainRoute,
   DAEMON_DOMAIN_IDS,
@@ -51,7 +54,6 @@ import type { TerminalDaemonRoute } from '../canopy-runtime/daemon-terminal-read
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
 import { getBundledClaudeBinaryPath } from '../pipelines/config-paths';
-import { detectGitExecutable } from '../lib/git-executable';
 import { recordDaemonRoute } from '../canopy-runtime/daemon-route-telemetry';
 import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 
@@ -502,6 +504,16 @@ export async function spawnTerminalForRenderer(
   ) {
     await workerTerminal.prewarmShell();
   }
+  if (
+    request.managedCommand === undefined &&
+    request.terminalProfileId === 'git-bash' &&
+    isWindowsHost()
+  ) {
+    // Profile listing now runs in core-daemon via inputs.selectGitExecutable;
+    // ensure Electron main has published CANOPY_GIT_EXECUTABLE before either
+    // daemon-placed or in-process Windows launches resolve Git Bash.
+    await detectGitExecutable().catch(() => undefined);
+  }
   if (canStart?.() === false) {
     throw new TerminalServiceError(
       'invalid_target',
@@ -746,12 +758,16 @@ async function withPrefetchedHistory<T>(
   }
 }
 
-export async function listTerminalProfiles(): Promise<TerminalShellProfile[]> {
-  if (process.platform === 'win32') {
-    await detectGitExecutable().catch(() => undefined);
+function isWindowsHost(): boolean {
+  try {
+    return hostPlatformOperatingSystem() === 'win32';
+  } catch {
+    return false;
   }
-  await workerTerminal.prewarmShell();
-  return workerTerminal.profiles();
+}
+
+export async function listTerminalProfiles(): Promise<TerminalShellProfile[]> {
+  return listDaemonTerminalProfiles();
 }
 
 function validateManagedSpawnRequest(

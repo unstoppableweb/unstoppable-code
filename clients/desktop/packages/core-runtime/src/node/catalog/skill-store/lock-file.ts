@@ -19,6 +19,7 @@ import {
 import { isStorageOutcomeUnknownError } from '../../../storage';
 import { isErrnoException } from '../../type-guards';
 import { SKILL_LOCK_VERSION as LOCK_VERSION } from '../skill-lock-read';
+import { ownsSkillStoreMaintenance } from './skill-mutations';
 import {
   fetchGitHubTree,
   getGitHubToken,
@@ -98,11 +99,26 @@ function migrationFailed(error: unknown): SkillLockFileError {
       );
 }
 
+type LockMigrationMode = 'async' | 'sync' | 'none';
+
+const uncommittedMigration = (): SkillLockRead => ({
+  status: 'refused',
+  error: migrationFailed(
+    new Error('The version 1 skills lock migration has not committed.'),
+  ),
+});
+
 /** Absence, damage, a newer version and an unfinished migration stay distinct. */
 export function readLockFileStatus(): SkillLockRead {
+  return readLockFileStatusInternal('async');
+}
+
+function readLockFileStatusInternal(mode: LockMigrationMode): SkillLockRead {
   // Folders are already moved: the migrated entries are the lock now.
   if (pendingMigration)
-    return { status: 'ok', stored: pendingMigration.skills };
+    return mode === 'none'
+      ? uncommittedMigration()
+      : { status: 'ok', stored: pendingMigration.skills };
   let raw: string;
   try {
     raw = readLockText();
@@ -130,8 +146,20 @@ export function readLockFileStatus(): SkillLockRead {
   }
   if (!isRecord(parsed.skills)) return { status: 'damaged' };
   if (parsed.version === 1) {
+    if (mode === 'none') return uncommittedMigration();
+    // CAN-9911: a reader process never moves folders; the owner migrates.
+    if (!ownsSkillStoreMaintenance())
+      return {
+        status: 'refused',
+        error: migrationFailed(
+          new Error('The version 1 skills lock is waiting for its migration.'),
+        ),
+      };
     try {
-      return { status: 'ok', stored: migrateV1Lock(parsed.skills, raw) };
+      const migrated = migrateV1Lock(parsed.skills, raw, mode === 'sync');
+      return migrated === null
+        ? readLockFileStatusInternal('none')
+        : { status: 'ok', stored: migrated };
     } catch (error) {
       return { status: 'refused', error: migrationFailed(error) };
     }
@@ -159,22 +187,21 @@ interface PendingMigration {
 let pendingMigration: PendingMigration | undefined;
 let migrationCommitted: Promise<void> = Promise.resolve();
 
+/** Sync committed lock status with no migration side effects. */
+export function readSettledLockStatusSync(): SkillLockRead {
+  return readLockFileStatusInternal('none');
+}
+
 /**
  * The status once a v1 migration that a read starts has committed or given
  * up; one that has not committed is uncertain, never a positive.
  */
 export async function readCommittedLockStatus(): Promise<SkillLockRead> {
-  readLockFileStatus();
+  const initial = readLockFileStatus();
   await migrationCommitted;
-  const read = readLockFileStatus();
-  return pendingMigration
-    ? {
-        status: 'refused',
-        error: migrationFailed(
-          new Error('The version 1 skills lock migration has not committed.'),
-        ),
-      }
-    : read;
+  if (pendingMigration) return uncommittedMigration();
+  if (initial.status === 'refused') return initial;
+  return readSettledLockStatusSync();
 }
 
 /** Settles once a started v1 migration has committed or given up. */
@@ -192,7 +219,8 @@ export function skillLockMigrationSettled(): Promise<void> {
 function migrateV1Lock(
   v1Skills: Record<string, unknown>,
   v1Raw: string,
-): Record<string, SkillLockEntry> {
+  sync = false,
+): Record<string, SkillLockEntry> | null {
   const rootDir = getSkillsRootDir();
   const moves: Array<{ oldDir: string; newDir: string; sourceId: string }> = [];
   const sources = new Map<string, SourceMetadata>();
@@ -275,6 +303,17 @@ function migrateV1Lock(
     }
   }
   const backupPath = `${getSkillsLockFilePath()}.v1`;
+  if (sync) {
+    pendingMigration = {
+      skipped,
+      skills,
+      v1Raw,
+      backupPath,
+      sources,
+      flushed: Promise.resolve(true),
+    };
+    return finishPendingMigration() ? skills : null;
+  }
   // The backup and every source's metadata flush in one batch; each metadata
   // write also flushes its source folder's moves.
   const flushed = Promise.allSettled([
@@ -372,9 +411,9 @@ async function commitV2Lock(
  * A lock write cannot wait for a running migration, so it finishes the
  * migration's writes itself, in the same order, before its own.
  */
-function finishPendingMigration(): void {
+function finishPendingMigration(): boolean {
   const migration = pendingMigration;
-  if (!migration) return;
+  if (!migration) return true;
   pendingMigration = undefined;
   // The backup always holds the v1 lock this migration replaces.
   let confirmed =
@@ -386,7 +425,10 @@ function finishPendingMigration(): void {
         JSON.stringify(metadata, null, 2),
       ) && confirmed;
   }
-  if (!lockStillV1(migration.v1Raw)) return abandonMigration();
+  if (!lockStillV1(migration.v1Raw)) {
+    abandonMigration();
+    return false;
+  }
   // The running backup write may land after this, so the backup goes after it.
   const lockConfirmed = writeLockFile(migration.skills);
   migrationCommitted = migration.flushed.then(async () => {
@@ -395,6 +437,7 @@ function finishPendingMigration(): void {
       logMainProcessWarn('[skills] The version 1 backup was kept', error);
     });
   });
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,7 +465,7 @@ export function lockEntriesOf(read: SkillLockRead): SkillLockFile {
 
 /** The status a writer acts on: a due or running v1 migration is finished first. */
 function readLockStatusForWrite(): SkillLockRead {
-  readLockFileStatus();
+  readLockFileStatusInternal('sync');
   // A read may start a migration, so finish until one leaves none running;
   // bounded, so a migration that keeps restarting refuses instead of spinning.
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -431,7 +474,7 @@ function readLockStatusForWrite(): SkillLockRead {
     } catch (error) {
       return { status: 'refused', error: migrationFailed(error) };
     }
-    const read = readLockFileStatus();
+    const read = readLockFileStatusInternal('sync');
     if (!pendingMigration) return read;
   }
   return {

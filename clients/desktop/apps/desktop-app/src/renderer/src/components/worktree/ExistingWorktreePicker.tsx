@@ -208,6 +208,7 @@ export function ExistingWorktreePicker({
                     data-testid={`existing-worktree-picker-group-${group.workspaceId}`}
                     icon={
                       <ProjectIcon
+                        workspaceId={group.workspaceId}
                         kind={group.isMultiRepo ? 'multi-repo' : 'single-repo'}
                         temporary={group.temporary}
                         color={group.color}

@@ -21,9 +21,16 @@ import {
   markRunCommentsSeenForIpc,
   registerRunsHandlers,
 } from '../../ipc/runs';
+import * as publicationRoute from '../../lib/daemon-publication-comment-route';
+import * as sharedRunSync from '../../lib/shared-run-sync';
+import * as telemetrySyncRoute from '../../lib/daemon-telemetry-sync-route';
+import * as workspaceContextModule from '../../lib/workspace-context-service';
+import * as observabilityModule from '../../observability';
+import { getSharedRunAutoUpdater } from '../../services/shared-run-auto-updater';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import type { ElectronDaemonClient } from '../../canopy-runtime/electron-daemon-host';
 import type { CanopyCloudAccountReadResult } from '../../lib/canopy-cloud-account-store';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import type { ElectronDaemonSession } from '../../canopy-runtime/electron-daemon-connection';
 import {
   createDaemonPublicationCommentHandlers,
@@ -35,6 +42,7 @@ import {
   signedInAccountIdOf,
   isNotWatchedMark,
   startPublicationCommentRelay,
+  unsharePublicationRun,
   unwatchPublicationComments,
   watchPublicationComments,
   type PublicationCommentRouteDeps,
@@ -901,7 +909,9 @@ function watchHarness(options: { account?: string | Error; fail?: Error }): {
             return Promise.resolve(
               name === 'core.publication.comment.list'
                 ? { comments: null, lastSeenCommentRevision: 4 }
-                : { watched: true },
+                : name === 'core.publication.run.unshare'
+                  ? { unshared: true }
+                  : { watched: true },
             );
           };
         return run({
@@ -1308,6 +1318,307 @@ function registerSharedRunCommentWatchRouteSuite(): void {
         'core.publication.comment.watch',
         'core.publication.comment.unwatch',
       ]);
+    });
+
+    it('unshares a run on core-daemon as the signed-in account, and sends nothing signed out (CAN-9910)', async () => {
+      const { deps, calls } = watchHarness({ account: 'acct-1' });
+      await expect(unsharePublicationRun(CHAT, deps)).resolves.toEqual({
+        unshared: true,
+      });
+      expect(calls).toEqual([
+        {
+          kind: 'instruction',
+          name: 'core.publication.run.unshare',
+          params: CHAT,
+          options: { metadata: { expectedCloudAccountId: 'acct-1' } },
+          keyed: false,
+        },
+      ]);
+      // Signed out: a typed refusal the renderer presents as sign in again,
+      // and no daemon call.
+      const signedOut = watchHarness({});
+      const outcome = await unsharePublicationRun(CHAT, signedOut.deps).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(outcome).toMatchObject({ payload: { kind: 'unauthenticated' } });
+      expect(readErrorClassification(outcome)).toMatchObject({
+        code: 'external.sign_in_required',
+      });
+      expect(signedOut.calls).toEqual([]);
+      // An unreadable account is never read as signed out.
+      const unreadable = watchHarness({ account: new Error('locked') });
+      await expect(
+        unsharePublicationRun(CHAT, unreadable.deps),
+      ).rejects.toThrow('locked');
+      expect(unreadable.calls).toEqual([]);
+      // A daemon main cannot reach fails the unshare: there is no in-process
+      // delete to fall back to.
+      const down = watchHarness({
+        account: 'acct-1',
+        fail: markUnreachable(new Error('down'), 'connection_lost'),
+      });
+      await expect(unsharePublicationRun(CHAT, down.deps)).rejects.toThrow(
+        'down',
+      );
+    });
+
+    it('sends no unshare after the account changed while the session was acquired, and never retries one that may have landed (CAN-9910)', async () => {
+      const accounts = ['acct-1', 'acct-2'];
+      const sent: string[] = [];
+      const switched: PublicationCommentWatchDeps = {
+        signedInAccountId: () => Promise.resolve(accounts.shift()),
+        onDaemon: (_keyed, run) =>
+          run({
+            instruction: (name: string) => {
+              sent.push(name);
+              return Promise.resolve({ unshared: true });
+            },
+          } as unknown as ElectronDaemonClient),
+      };
+      await expect(unsharePublicationRun(CHAT, switched)).rejects.toMatchObject(
+        { payload: { kind: 'unauthenticated', retry: { kind: 'never' } } },
+      );
+      expect(sent).toEqual([]);
+      // The connection is lost once the call reached the daemon: the delete
+      // may have landed, and a re-share reuses the run key.
+      const lost: PublicationCommentWatchDeps = {
+        signedInAccountId: () => Promise.resolve('acct-1'),
+        onDaemon: (_keyed, run) =>
+          run({
+            instruction: () =>
+              Promise.reject(
+                markUnreachable(
+                  new CanopyOperationError({
+                    kind: 'unavailable',
+                    message: 'lost',
+                    retry: { kind: 'same_request' },
+                  }),
+                  'connection_lost',
+                ),
+              ),
+          } as unknown as ElectronDaemonClient),
+      };
+      const uncertain = await unsharePublicationRun(CHAT, lost).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(uncertain).toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
+      });
+      // Not the outage code, whose copy says try again: a retry after a
+      // re-share could delete the newer run. It keeps its reload message.
+      expect(readErrorClassification(uncertain)).toBeUndefined();
+      // Unreachable before dispatch: nothing was sent, so it may be retried.
+      const before: PublicationCommentWatchDeps = {
+        signedInAccountId: () => Promise.resolve('acct-1'),
+        onDaemon: () =>
+          Promise.reject(
+            markUnreachable(
+              new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'down',
+                retry: { kind: 'same_request' },
+              }),
+              'connection_lost',
+            ),
+          ),
+      };
+      const retryable = await unsharePublicationRun(CHAT, before).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(retryable).toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      expect(readErrorClassification(retryable)).toMatchObject({
+        code: 'external.service_unavailable',
+      });
+    });
+
+    it('answers runs:unshare from core-daemon after cancelling a pending re-share, never with an in-process delete (CAN-9910)', async () => {
+      const handlers = new Map<
+        string,
+        (event: unknown, ...args: unknown[]) => Promise<unknown>
+      >();
+      const handleSpy = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, listener) => {
+          handlers.set(
+            channel,
+            listener as unknown as (
+              event: unknown,
+              ...args: unknown[]
+            ) => Promise<unknown>,
+          );
+        });
+      const order: string[] = [];
+      const cancelSpy = jest
+        .spyOn(getSharedRunAutoUpdater(), 'cancelPending')
+        .mockImplementation(() => {
+          order.push('cancelPending');
+        });
+      const unshareSpy = jest
+        .spyOn(publicationRoute, 'unsharePublicationRun')
+        .mockImplementation(() => {
+          order.push('daemon');
+          return Promise.resolve({ unshared: false });
+        });
+      const inProcessSpy = jest.spyOn(sharedRunSync, 'unshareRun');
+      try {
+        registerRunsHandlers(
+          { query: jest.fn(), instruction: jest.fn() } as never,
+          jest.fn() as never,
+        );
+        const unshareHandler = handlers.get(IPC_CHANNELS.runsUnshare);
+        expect(unshareHandler).toBeDefined();
+        await expect(unshareHandler?.({}, CHAT)).resolves.toEqual({
+          unshared: false,
+        });
+        expect(order).toEqual(['cancelPending', 'daemon']);
+        expect(cancelSpy).toHaveBeenCalledWith(
+          CHAT.projectId,
+          CHAT.worktreeId,
+          CHAT.chatId,
+        );
+        expect(unshareSpy).toHaveBeenCalledWith(CHAT);
+        // A daemon refusal reaches the renderer as the IPC rejection the
+        // wrapper serializes, with its operation status.
+        unshareSpy.mockRejectedValueOnce(refusal('unavailable'));
+        const rejected = await unshareHandler?.({}, CHAT).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(rejected).toBeInstanceOf(Error);
+        expect(JSON.parse((rejected as Error).message)).toMatchObject({
+          operationFailure: { status: 'unavailable' },
+        });
+        // A malformed id is refused before anything is cancelled or sent.
+        order.length = 0;
+        await expect(
+          unshareHandler?.({}, { ...CHAT, chatId: '../x' }),
+        ).rejects.toThrow();
+        expect(order).toEqual([]);
+        expect(inProcessSpy).not.toHaveBeenCalled();
+      } finally {
+        handleSpy.mockRestore();
+        cancelSpy.mockRestore();
+        unshareSpy.mockRestore();
+        inProcessSpy.mockRestore();
+      }
+    });
+
+    it('answers runs:share-eligibility from core-daemon after flushing the audit log, never with the in-process probe (CAN-9910)', async () => {
+      const handlers = new Map<
+        string,
+        (event: unknown, ...args: unknown[]) => Promise<unknown>
+      >();
+      const handleSpy = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, listener) => {
+          handlers.set(
+            channel,
+            listener as unknown as (
+              event: unknown,
+              ...args: unknown[]
+            ) => Promise<unknown>,
+          );
+        });
+      const order: string[] = [];
+      let flushResult: () => Promise<void> = () => Promise.resolve();
+      const observabilitySpy = jest
+        .spyOn(observabilityModule, 'getObservabilityService')
+        .mockReturnValue({
+          flush: () => {
+            order.push('flush');
+            return flushResult();
+          },
+        } as never);
+      let context: unknown = {
+        kind: 'organization',
+        organizationId: 'org-selected',
+      };
+      const contextSpy = jest
+        .spyOn(workspaceContextModule, 'getWorkspaceContextService')
+        .mockReturnValue({ getState: () => ({ context }) } as never);
+      const daemonProbe = jest
+        .spyOn(telemetrySyncRoute, 'getShareRunEligibilityInDaemon')
+        .mockImplementation(() => {
+          order.push('daemon');
+          return Promise.resolve({
+            shareable: false,
+            reason: 'blocked-by-org-policy',
+            auditRetentionDays: 30,
+            blockedByOrganizationNames: ['Acme'],
+          });
+        });
+      const inProcessSpy = jest.spyOn(sharedRunSync, 'getShareRunEligibility');
+      try {
+        registerRunsHandlers(
+          { query: jest.fn(), instruction: jest.fn() } as never,
+          jest.fn() as never,
+        );
+        const probe = handlers.get(IPC_CHANNELS.runsShareEligibility);
+        expect(probe).toBeDefined();
+        await expect(probe?.({}, CHAT)).resolves.toEqual({
+          shareable: false,
+          reason: 'blocked-by-org-policy',
+          auditRetentionDays: 30,
+          blockedByOrganizationNames: ['Acme'],
+        });
+        // Finished turns still buffered in main reach the audit day files
+        // the daemon scans before it is asked.
+        expect(order).toEqual(['flush', 'daemon']);
+        expect(daemonProbe).toHaveBeenLastCalledWith({
+          ...CHAT,
+          selectedOrganizationId: 'org-selected',
+        });
+        // Personal (or no) selection is sent as null, never left to the
+        // daemon's own stored selection.
+        context = { kind: 'personal' };
+        daemonProbe.mockResolvedValueOnce({
+          shareable: true,
+          auditRetentionDays: 7,
+        });
+        await expect(probe?.({}, CHAT)).resolves.toEqual({
+          shareable: true,
+          auditRetentionDays: 7,
+        });
+        expect(daemonProbe).toHaveBeenLastCalledWith({
+          ...CHAT,
+          selectedOrganizationId: null,
+        });
+        // A failed flush does not block the probe.
+        flushResult = (): Promise<void> =>
+          Promise.reject(new Error('disk full'));
+        daemonProbe.mockResolvedValueOnce({
+          shareable: false,
+          reason: 'no-activity',
+          auditRetentionDays: 7,
+        });
+        await expect(probe?.({}, CHAT)).resolves.toEqual({
+          shareable: false,
+          reason: 'no-activity',
+          auditRetentionDays: 7,
+        });
+        // A daemon main cannot reach is a failure the renderer reports; the
+        // share itself still reports the truth. No in-process answer.
+        daemonProbe.mockRejectedValueOnce(refusal('unavailable'));
+        await expect(probe?.({}, CHAT)).rejects.toThrow();
+        // A malformed id is refused before anything is flushed or sent.
+        order.length = 0;
+        await expect(
+          probe?.({}, { ...CHAT, worktreeId: '../x' }),
+        ).rejects.toThrow();
+        expect(order).toEqual([]);
+        expect(inProcessSpy).not.toHaveBeenCalled();
+      } finally {
+        daemonProbe.mockRestore();
+        handleSpy.mockRestore();
+        observabilitySpy.mockRestore();
+        contextSpy.mockRestore();
+        inProcessSpy.mockRestore();
+      }
     });
 
     it('sends no mark cancelled while the session was acquired (review 4)', async () => {

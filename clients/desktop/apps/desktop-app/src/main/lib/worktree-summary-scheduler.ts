@@ -58,6 +58,13 @@ import type { HelperUsage } from '@canopy/core-runtime/node/agent/session';
 import { sendToAllWindows } from './window-send';
 import { logMainProcessWarn } from './main-process-logging';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
+import {
+  cancelWorktreeSummaryInDaemon,
+  isDaemonSummaryGenerating,
+  refreshWorktreeSummaryInDaemon,
+  scheduleWorktreeSummaryInDaemon,
+} from '../canopy-runtime/daemon-summary-route';
+import { isE2eBuild } from './e2e-gate';
 import { withResolvedHelperPlugins } from './helper-plugin-resolution';
 import { buildStandaloneChatLinkTarget } from './standalone-link-target';
 import {
@@ -65,6 +72,7 @@ import {
   enqueueBackgroundHelperTask,
 } from './background-helper-queue';
 import {
+  DESKTOP_SUMMARY_PUBLICATION_HOST,
   isSummaryScopePublishable,
   reportAbortedSummaryWrite,
   reportDroppedSummarySnapshots,
@@ -89,6 +97,9 @@ export function isWorktreeSummaryGenerating(
   projectId: string,
   worktreeId: string,
 ): boolean {
+  if (isDaemonSummaryGenerating(projectId, worktreeId)) {
+    return true;
+  }
   const runtime = getActiveDesktopRuntimeIfAccepting();
   return (
     runtime?.summarySchedule.isRunning({
@@ -128,39 +139,65 @@ export function scheduleSummaryGeneration(
   getWindow: () => BrowserWindow | null,
 ): void {
   void getWindow;
-  const runtime = getActiveDesktopRuntimeIfAccepting();
-  if (!runtime) {
+  if (isE2eBuild()) {
+    return;
+  }
+  if (!getActiveDesktopRuntimeIfAccepting()) {
     logMainProcessWarn(
       '[summary-schedule] The desktop core is not accepting requests; the summary was not scheduled.',
     );
     return;
   }
-  const scheduled = runtime.summarySchedule.schedule({
-    workspaceId: projectId,
+  const cadence = DESKTOP_SUMMARY_PUBLICATION_HOST.isEnabled()
+    ? 'ledger'
+    : 'debounce';
+  const runInProcess = async (): Promise<void> => {
+    const runtime = getActiveDesktopRuntimeIfAccepting();
+    if (!runtime) {
+      logMainProcessWarn(
+        '[summary-schedule] The desktop core is not accepting requests; the summary was not scheduled.',
+      );
+      return;
+    }
+    await runtime.summarySchedule.schedule({
+      workspaceId: projectId,
+      worktreeId,
+    });
+  };
+  void scheduleWorktreeSummaryInDaemon(
+    projectId,
     worktreeId,
-  });
-  void scheduled.catch((error: unknown) =>
+    cadence,
+    runInProcess,
+    () => getActiveDesktopRuntimeIfAccepting() !== null,
+  ).catch((error: unknown) =>
     logMainProcessWarn('[summary-schedule] schedule failed', error),
   );
 }
 
-export function triggerManualRefresh(
+export async function triggerManualRefresh(
   projectId: string,
   worktreeId: string,
   getWindow: () => BrowserWindow | null,
   /** Checked again as the run is admitted; a throw admits nothing (CAN-8903). */
   beforeAdmit?: () => void,
-): void {
+): Promise<void> {
   void getWindow;
-  const runtime = getActiveDesktopRuntimeIfAccepting();
-  if (!runtime) {
+  if (!getActiveDesktopRuntimeIfAccepting()) {
     logMainProcessWarn(
       '[summary-schedule] The desktop core is not accepting requests; the summary was not scheduled.',
     );
     return;
   }
-  void runtime.summarySchedule
-    .refresh(
+  const runInProcess = async (): Promise<void> => {
+    const runtime = getActiveDesktopRuntimeIfAccepting();
+    if (!runtime) {
+      logMainProcessWarn(
+        '[summary-schedule] The desktop core is not accepting requests; the summary was not scheduled.',
+      );
+      return;
+    }
+    await runtime.summarySchedule.refresh(
       { workspaceId: projectId, worktreeId },
       {
         kind: 'client',
@@ -172,22 +209,40 @@ export function triggerManualRefresh(
           beforeAdmit();
           return Promise.resolve();
         }),
-    )
-    .catch((error: unknown) =>
-      logMainProcessWarn('[summary-schedule] refresh failed', error),
     );
+  };
+  try {
+    await refreshWorktreeSummaryInDaemon(
+      projectId,
+      worktreeId,
+      beforeAdmit,
+      runInProcess,
+      () => getActiveDesktopRuntimeIfAccepting() !== null,
+    );
+  } catch (error: unknown) {
+    logMainProcessWarn('[summary-schedule] refresh failed', error);
+    throw error;
+  }
 }
 
-export function cancelScheduledGeneration(
+export async function cancelScheduledGeneration(
   projectId: string,
   worktreeId: string,
-): void {
+): Promise<void> {
   const runtime = getActiveDesktopRuntimeIfAccepting();
-  void runtime?.summarySchedule
-    .cancel({ workspaceId: projectId, worktreeId })
-    .catch((error: unknown) =>
-      logMainProcessWarn('[summary-schedule] cancel failed', error),
-    );
+  const results = await Promise.allSettled([
+    cancelWorktreeSummaryInDaemon(projectId, worktreeId),
+    runtime?.summarySchedule.cancel({
+      workspaceId: projectId,
+      worktreeId,
+    }) ?? Promise.resolve(),
+  ]);
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      logMainProcessWarn('[summary-schedule] cancel failed', result.reason);
+      throw result.reason;
+    }
+  }
 }
 
 /**
@@ -424,13 +479,19 @@ export async function generateDesktopWorktreeSummary(
     let nextSummary: WorktreeSummaryData | null = null;
     let displayLabel: WorktreeSummaryResult['displayLabel'] = null;
     let summaryUsage: HelperUsage = {};
+    let observationStarted = false;
+    if (signal.aborted) {
+      return { result: 'cancelled' };
+    }
     try {
       const result = await enqueueBackgroundHelperTask({
         priority: BACKGROUND_HELPER_PRIORITIES.worktreeSummary,
+        signal,
         task: () => {
           if (signal.aborted) {
             return Promise.resolve(null);
           }
+          observationStarted = true;
           startObservation();
           return withResolvedHelperPlugins(
             {
@@ -464,6 +525,7 @@ export async function generateDesktopWorktreeSummary(
                 repoDiffs: summaryInput.repoDiffs,
                 observabilityTaskKey: taskKey,
                 pluginRuntime,
+                signal,
                 ...(displayLabelContext.worktreeContext
                   ? { worktreeContext: displayLabelContext.worktreeContext }
                   : {}),
@@ -481,6 +543,16 @@ export async function generateDesktopWorktreeSummary(
       displayLabel = result.displayLabel;
       summaryUsage = result.usage;
     } catch (error) {
+      if (signal.aborted) {
+        if (observationStarted) {
+          observability.finalizeObservedTask(
+            taskKey,
+            'cancelled',
+            'Worktree summary cancelled',
+          );
+        }
+        return { result: 'cancelled' };
+      }
       if (isHelperNoBillingSourceError(error)) {
         // Refused before any spawn on a cold auth cache (CAN-7062). The probe
         // that refused it warms the cache, so later runs skip above without
@@ -520,6 +592,7 @@ export async function generateDesktopWorktreeSummary(
       observabilityTaskKey: taskKey,
     }).catch(() => undefined);
 
+    if (signal.aborted) return { result: 'cancelled' };
     const written = await writeWorktreeSummarySnapshot(
       projectId,
       worktreeId,

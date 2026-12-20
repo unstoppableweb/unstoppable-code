@@ -29,9 +29,7 @@ import { lookupAccountMcpServerAccount } from '../mcp/account-mcp-server-account
 import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
-import { addWorkspaceApprovalRule } from '../lib/approvals-persistence';
 import { addApprovalRuleInDaemon } from '../canopy-runtime/daemon-approvals-route';
-import { updatePreferencesFile } from '../lib/preferences-store';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
 import { getObservabilityService } from '../observability';
 import { requestApprovalDecision } from './prompt-bridge';
@@ -64,7 +62,6 @@ import {
   isFileWriteNarrowingInFlight,
   isGlobalApprovalRulesSettled,
   isWorkspaceApprovalRulesSettled,
-  markGlobalApprovalRulesChanged,
 } from './rule-revisions';
 import { isApprovalPromptDecision } from './approval-decision-validation';
 import { pauseOpenTurnTimer } from '@canopy/agent-transcript';
@@ -654,28 +651,16 @@ export function createApprovalSession(
       return true;
     }
     if (scope === 'project') {
+      // The core daemon is the only approvals writer; while it cannot take
+      // the save, it is refused and this check denied (CAN-9909).
       await addApprovalRuleInDaemon(
         { scope: 'project', workspaceId: policyWorkspaceId, rule },
         {},
-        async () => {
-          await addWorkspaceApprovalRule(policyWorkspaceId, rule);
-        },
       );
       projectRulesCache = null;
       return true;
     }
-    await addApprovalRuleInDaemon({ scope: 'global', rule }, {}, async () => {
-      // A widening is never queued for a later replay: while the daemon
-      // cannot take it, the save is refused and this check denied (CAN-9909).
-      await updatePreferencesFile(
-        (existing) => ({
-          globalApprovalRules: [...existing.globalApprovalRules, rule],
-        }),
-        undefined,
-        { route: 'internal', conditional: rule.behavior !== 'deny' },
-      );
-      markGlobalApprovalRulesChanged();
-    });
+    await addApprovalRuleInDaemon({ scope: 'global', rule }, {});
     globalRulesCache = null;
     return true;
   }

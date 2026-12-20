@@ -20,6 +20,7 @@ import {
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
 import type { BrowserWindow } from 'electron';
+import type { HookRunHistoryRecord } from '../canopy-runtime/daemon-hooks-route';
 import { resolveHookForRun } from '../services/hooks-service';
 import {
   PR_ADVANCE_SOURCE,
@@ -31,7 +32,6 @@ import {
   getHookFiringIfAvailable,
   getHookInitiatedWork,
 } from './hook-initiated-work';
-import { findHookRunForOperation } from './hook-log-store';
 import { hookClientPresence } from './hook-client-presence';
 import { resumedHookRunBody, type RunHookOptions } from './hook-runner';
 import { logMainProcessWarn } from './main-process-logging';
@@ -291,16 +291,75 @@ async function resume(
   };
 }
 
+/** How long reconciliation waits for core-daemon to read a run log. */
+export interface HookReconcileRetry {
+  readonly initialMs: number;
+  readonly maxMs: number;
+  /** Total wait before the run is given up as lost. */
+  readonly totalMs: number;
+}
+
+const RECONCILE_RETRY: HookReconcileRetry = {
+  initialMs: 1_000,
+  maxMs: 60_000,
+  totalMs: 30 * 60_000,
+};
+
+function isUnavailable(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('payload' in error))
+    return false;
+  const { payload } = error;
+  return (
+    typeof payload === 'object' &&
+    payload !== null &&
+    'kind' in payload &&
+    payload.kind === 'unavailable'
+  );
+}
+
+/**
+ * The run started under an operation, from core-daemon's run log (CAN-9909).
+ * The engine records a reconciliation that fails as lost (interrupted) for
+ * good, so while the daemon is unavailable (starting, latched, unreachable
+ * or not yet offering run history to this desktop) this waits with backoff
+ * instead of answering, up to `retry.totalMs`; only then is the run lost.
+ * Any other failure is not waited for.
+ */
+async function readRecoveredRun(
+  operation: OperationRecord,
+  retry: HookReconcileRetry,
+): Promise<HookRunHistoryRecord | undefined> {
+  const { workspaceId, worktreeId } = locate(operation);
+  const { readHookRunHistoryInDaemon } =
+    await import('../canopy-runtime/daemon-hooks-route');
+  const deadline = Date.now() + retry.totalMs;
+  for (let delay = retry.initialMs; ; ) {
+    try {
+      const [run] = await readHookRunHistoryInDaemon({
+        projectId: workspaceId,
+        worktreeId,
+        operationId: operation.operationId,
+        maxLines: 0,
+      });
+      return run;
+    } catch (error) {
+      if (!isUnavailable(error) || Date.now() + delay > deadline) throw error;
+      logMainProcessWarn(
+        '[hook-recovery] Waiting for the background service to reconcile a hook run',
+        { operationId: operation.operationId, retryInMs: delay },
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, retry.maxMs);
+    }
+  }
+}
+
 /** What became of a run that may have started, from its run log. */
 async function reconcile(
   operation: OperationRecord,
+  retry: HookReconcileRetry,
 ): Promise<OperationRecovery> {
-  const { workspaceId, worktreeId } = locate(operation);
-  const run = await findHookRunForOperation({
-    projectId: workspaceId,
-    worktreeId,
-    operationId: operation.operationId,
-  });
+  const run = await readRecoveredRun(operation, retry);
   if (!run || run.status === 'running') return { status: 'lost' };
   const runLog = { kind: 'runLog' as const, id: run.runId };
   if (run.status === 'cancelled' && run.stoppedBy === 'commandGate') {
@@ -338,6 +397,7 @@ async function reconcile(
 export function createHookResumer(
   getWindow: () => BrowserWindow | null,
   events: HookRunEvents = () => ({}),
+  reconcileRetry: HookReconcileRetry = RECONCILE_RETRY,
 ): InitiatedWorkResumer<HookRunResponse> {
   return {
     targetKey: (operation) => {
@@ -348,7 +408,7 @@ export function createHookResumer(
       });
     },
     resume: (operation, signal) => resume(operation, getWindow, events, signal),
-    reconcile,
+    reconcile: (operation) => reconcile(operation, reconcileRetry),
   };
 }
 

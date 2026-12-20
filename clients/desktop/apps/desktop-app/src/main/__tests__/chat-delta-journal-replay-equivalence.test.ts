@@ -2378,4 +2378,243 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.isDeleted('admit-fail')).toBe(true);
     expect(fence.generation('admit-fail')).toBe(admitFailGen);
   }, 60_000);
+
+  it('restores retired parent fence from marker.fromRevision before journal rotation on interrupted publishing checkpoint resume', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'canopy-fence-pub-resume-'));
+    roots.push(dir);
+    const scopeId = 'pub-resume-scope';
+    const store = await createV2Scope(dir, scopeId, [
+      { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+      { id: 'pub-survive', messages: [message('ps1', 'ps', 'user', 1)] },
+      { id: 'pub-deleted', messages: [message('pd1', 'pd', 'user', 1)] },
+      { id: 'rot-survive', messages: [message('rs1', 'rs', 'user', 1)] },
+      { id: 'rot-deleted', messages: [message('rd1', 'rd', 'user', 1)] },
+    ]);
+    await promoteToDeltaJournal(store);
+    const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
+    const setupWriter = await ChatDeltaJournalWriter.open(store);
+    const base = setupWriter.indexes();
+    type WriterIndexes = ReturnType<ChatDeltaJournalWriter['indexes']>;
+    type SavedChat = {
+      tab: WriterIndexes['live']['tabs'][number];
+      runtime: WriterIndexes['live']['runtimeByChatId'][string];
+    };
+    const savedOf = (id: string): SavedChat => {
+      const tab = base.live.tabs.find((t) => t.id === id);
+      if (!tab) throw new Error(`Missing tab ${id}`);
+      return {
+        tab: structuredClone(tab),
+        runtime: structuredClone(base.live.runtimeByChatId[id]),
+      };
+    };
+    const saved = {
+      pubSurvive: savedOf('pub-survive'),
+      pubDeleted: savedOf('pub-deleted'),
+      rotSurvive: savedOf('rot-survive'),
+      rotDeleted: savedOf('rot-deleted'),
+    };
+    const withCreated = (
+      current: WriterIndexes,
+      id: string,
+      entry: SavedChat,
+      mutationId: string,
+    ): WriterIndexes => {
+      const next = structuredClone(current);
+      next.live.revision += 1;
+      next.archive.revision = next.live.revision;
+      next.live.tabs.push(structuredClone(entry.tab));
+      next.live.runtimeByChatId[id] = structuredClone(entry.runtime);
+      next.recovery.mutationIds = [...next.recovery.mutationIds, mutationId];
+      return next;
+    };
+    const withDeleted = (
+      current: WriterIndexes,
+      ids: readonly string[],
+      mutationId: string,
+    ): WriterIndexes => {
+      const drop = new Set(ids);
+      const next = structuredClone(current);
+      next.live.revision += 1;
+      next.archive.revision = next.live.revision;
+      next.live.tabs = next.live.tabs.filter((t) => !drop.has(t.id));
+      next.live.activeTabId = 'keep';
+      for (const id of ids) delete next.live.runtimeByChatId[id];
+      next.recovery.mutationIds = [...next.recovery.mutationIds, mutationId];
+      return next;
+    };
+
+    const removeIds = [
+      'pub-survive',
+      'pub-deleted',
+      'rot-survive',
+      'rot-deleted',
+    ] as const;
+    await setupWriter.commit({
+      expectedRevision: base.live.revision,
+      next: withDeleted(base, removeIds, 'del-setup'),
+      writes: removeIds.map((chatId) => ({ chatId, kind: 'delete' as const })),
+      mutationIds: ['del-setup'],
+    });
+    await setupWriter.checkpoint();
+
+    const commitCreateAndDelete = async (
+      writer: ChatDeltaJournalWriter,
+      surviveId: string,
+      surviveSaved: SavedChat,
+      deletedId: string,
+      deletedSaved: SavedChat,
+      tag: string,
+    ): Promise<void> => {
+      await writer.commit({
+        expectedRevision: writer.indexes().live.revision,
+        next: withCreated(
+          writer.indexes(),
+          surviveId,
+          surviveSaved,
+          `${tag}-create-s`,
+        ),
+        writes: [
+          {
+            chatId: surviveId,
+            kind: 'replace',
+            messages: [message(`${tag}-s2`, 'reborn', 'user', 2)],
+          },
+        ],
+        mutationIds: [`${tag}-create-s`],
+      });
+      await writer.commit({
+        expectedRevision: writer.indexes().live.revision,
+        next: withCreated(
+          writer.indexes(),
+          deletedId,
+          deletedSaved,
+          `${tag}-create-d`,
+        ),
+        writes: [
+          {
+            chatId: deletedId,
+            kind: 'replace',
+            messages: [message(`${tag}-d2`, 'ephemeral', 'user', 2)],
+          },
+        ],
+        mutationIds: [`${tag}-create-d`],
+      });
+      await writer.commit({
+        expectedRevision: writer.indexes().live.revision,
+        next: withDeleted(writer.indexes(), [deletedId], `${tag}-del-d`),
+        writes: [{ chatId: deletedId, kind: 'delete' }],
+        mutationIds: [`${tag}-del-d`],
+      });
+    };
+
+    // 1) Crash at checkpoint-publishing-marked with still-retired parents, then resume.
+    const markWriter = await ChatDeltaJournalWriter.open(store, {
+      onBoundary: (point) =>
+        point === 'checkpoint-publishing-marked'
+          ? Promise.reject(new Error('crash-publishing-marked'))
+          : Promise.resolve(),
+    });
+    await commitCreateAndDelete(
+      markWriter,
+      'pub-survive',
+      saved.pubSurvive,
+      'pub-deleted',
+      saved.pubDeleted,
+      'pub',
+    );
+    const keepGen = await fence.retire('keep');
+    const pubSurviveGen = await fence.retire('pub-survive');
+    await fence.retire('pub-deleted');
+    await expect(markWriter.checkpoint()).rejects.toThrow(
+      'crash-publishing-marked',
+    );
+    const pubDeletedGen = fence.generation('pub-deleted');
+    expect(fence.isDeleted('pub-survive')).toBe(true);
+    expect(fence.generation('pub-survive')).toBe(pubSurviveGen);
+    expect(fence.isDeleted('pub-deleted')).toBe(true);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepGen);
+
+    const resumed = await ChatDeltaJournalWriter.open(store);
+    expect(resumed.indexes().live.tabs.map((t) => t.id)).toContain(
+      'pub-survive',
+    );
+    expect(resumed.indexes().live.tabs.map((t) => t.id)).not.toContain(
+      'pub-deleted',
+    );
+    expect(fence.isDeleted('pub-survive')).toBe(false);
+    expect(fence.generation('pub-survive')).toBe(pubSurviveGen + 1);
+    expect(fence.isDeleted('pub-deleted')).toBe(true);
+    expect(fence.generation('pub-deleted')).toBe(pubDeletedGen);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepGen);
+
+    // 2) Crash at checkpoint-publishing-marked, then crash resume at
+    // checkpoint-journal-rotated (erasing create records), then reopen.
+    const markWriter2 = await ChatDeltaJournalWriter.open(store, {
+      onBoundary: (point) =>
+        point === 'checkpoint-publishing-marked'
+          ? Promise.reject(new Error('crash-publishing-marked-2'))
+          : Promise.resolve(),
+    });
+    await commitCreateAndDelete(
+      markWriter2,
+      'rot-survive',
+      saved.rotSurvive,
+      'rot-deleted',
+      saved.rotDeleted,
+      'rot',
+    );
+    const rotSurviveGen = await fence.retire('rot-survive');
+    await fence.retire('rot-deleted');
+    await expect(markWriter2.checkpoint()).rejects.toThrow(
+      'crash-publishing-marked-2',
+    );
+    const rotDeletedGen = fence.generation('rot-deleted');
+    expect(fence.isDeleted('rot-survive')).toBe(true);
+    expect(fence.generation('rot-survive')).toBe(rotSurviveGen);
+    expect(fence.isDeleted('rot-deleted')).toBe(true);
+
+    let reopenedAtIndexesPublished = false;
+    await expect(
+      ChatDeltaJournalWriter.open(store, {
+        onBoundary: (point) => {
+          if (point === 'checkpoint-indexes-published')
+            reopenedAtIndexesPublished = !fence.isDeleted('rot-survive');
+          return point === 'checkpoint-journal-rotated'
+            ? Promise.reject(new Error('crash-journal-rotated'))
+            : Promise.resolve();
+        },
+      }),
+    ).rejects.toThrow('crash-journal-rotated');
+    expect(reopenedAtIndexesPublished).toBe(true);
+    expect((await readDeltaJournal(store.directory, scopeId)).records).toEqual(
+      [],
+    );
+    expect(fence.isDeleted('rot-survive')).toBe(false);
+    expect(fence.generation('rot-survive')).toBe(rotSurviveGen + 1);
+    expect(fence.isDeleted('rot-deleted')).toBe(true);
+    expect(fence.generation('rot-deleted')).toBe(rotDeletedGen);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepGen);
+
+    const reopened = await ChatDeltaJournalWriter.open(store);
+    expect(reopened.indexes().live.tabs.map((t) => t.id)).toContain(
+      'rot-survive',
+    );
+    expect(reopened.indexes().live.tabs.map((t) => t.id)).not.toContain(
+      'rot-deleted',
+    );
+    expect(fence.isDeleted('rot-survive')).toBe(false);
+    expect(fence.generation('rot-survive')).toBe(rotSurviveGen + 1);
+    expect(fence.isDeleted('rot-deleted')).toBe(true);
+    expect(fence.generation('rot-deleted')).toBe(rotDeletedGen);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepGen);
+    const lease = fence.acquire('rot-survive');
+    expect(lease).toBeDefined();
+    lease?.release();
+    expect(fence.acquire('rot-deleted')).toBeUndefined();
+    expect(fence.acquire('keep')).toBeUndefined();
+  }, 60_000);
 });

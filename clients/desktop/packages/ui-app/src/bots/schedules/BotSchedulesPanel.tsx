@@ -66,6 +66,7 @@ import {
   formatOneTimeTrigger,
 } from '../../workflows/workflow-time';
 import { BOT_SCHEDULES_COPY as COPY } from '../bots-copy';
+import { friendlyTimeZone } from './friendly-time-zone';
 
 const MENU_GAP = 4;
 
@@ -179,21 +180,36 @@ export function BotSchedulesPanel(props: BotSchedulesPanelProps): JSX.Element {
     case 'ok':
       body =
         schedules.rows.length === 0 ? (
-          <EmptyState
-            testId={`${prefix}-empty`}
-            art={ScheduleIcon}
-            title={COPY.emptyTitle}
-            subtitle={edit === null ? undefined : COPY.emptyBody}
-            inset="none"
-            action={
-              edit === null ? undefined : (
-                <NewScheduleButton
-                  onClick={edit.actions.create}
-                  testId={`${prefix}-new`}
-                />
-              )
-            }
-          />
+          // A third of the way down, with the time zone inside the centred
+          // block (CAN-10616 P4/P5).
+          <div className="flex min-h-64 flex-col items-center pb-8 pt-16">
+            <EmptyState
+              testId={`${prefix}-empty`}
+              art={ScheduleIcon}
+              title={COPY.emptyTitle}
+              spacing="relaxed"
+              subtitle={
+                <Stack gap="tight" align="center">
+                  {edit === null ? null : <span>{COPY.emptyBody}</span>}
+                  <span
+                    className="fg-tertiary"
+                    data-testid={`${prefix}-time-zone`}
+                  >
+                    {COPY.timeZone(friendlyTimeZone(timeZone))}
+                  </span>
+                </Stack>
+              }
+              inset="none"
+              action={
+                edit === null ? undefined : (
+                  <NewScheduleButton
+                    onClick={edit.actions.create}
+                    testId={`${prefix}-new`}
+                  />
+                )
+              }
+            />
+          </div>
         ) : (
           <>
             {edit === null ? null : (
@@ -244,12 +260,12 @@ export function BotSchedulesPanel(props: BotSchedulesPanelProps): JSX.Element {
           </Notice>
         )}
         {body}
-        {schedules.status === 'ok' ? (
+        {schedules.status === 'ok' && schedules.rows.length > 0 ? (
           <p
             className="text-xs fg-tertiary"
             data-testid={`${prefix}-time-zone`}
           >
-            {COPY.timeZone(timeZone)}
+            {COPY.timeZone(friendlyTimeZone(timeZone))}
           </p>
         ) : null}
       </Stack>

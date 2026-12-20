@@ -9,7 +9,10 @@ import {
   type FilterOption,
 } from '@canopy/ui-shared/components';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { WORKFLOW_NO_PROJECT } from '@canopy/ui-app/workflows';
+import {
+  WORKFLOW_NO_PROJECT,
+  type WorkflowLibraryRunsIn,
+} from '@canopy/ui-app/workflows';
 import type { AutomationScope } from '@/hooks/useAutomationScope';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { matchesScheduleProject } from '@/lib/workflows/schedule-filter';
@@ -31,6 +34,13 @@ export interface WorkflowsScheduleTabProps {
   readonly onEdit: (activity: ScheduledActivity) => void;
   /** A past or running chip: opens what that run did. */
   readonly onOpenRun: (run: ScheduledActivityRun) => void;
+  /** Where each schedule runs, by activity id, for the lanes' groups. */
+  readonly runsInByActivityId?: ReadonlyMap<string, WorkflowLibraryRunsIn>;
+  /** Loads older runs; omitted when there is nothing older to load. */
+  readonly loadEarlier?: {
+    readonly onLoad: () => void;
+    readonly loading: boolean;
+  };
 }
 
 /**
@@ -45,6 +55,8 @@ export function WorkflowsScheduleTab({
   describeAction,
   onEdit,
   onOpenRun,
+  runsInByActivityId,
+  loadEarlier,
 }: WorkflowsScheduleTabProps): JSX.Element {
   const project = useWorkflowsViewStore((state) => state.scheduleProject);
   const setProject = useWorkflowsViewStore((state) => state.setScheduleProject);
@@ -123,6 +135,8 @@ export function WorkflowsScheduleTab({
         onOpenRun={handleOpenRun}
         onSelect={setSelectedActivityId}
         describeAction={describeAction}
+        {...(runsInByActivityId ? { runsInByActivityId } : {})}
+        {...(loadEarlier ? { loadEarlier } : {})}
         toolbarFilters={
           <FilterDropdown
             size="default"

@@ -57,6 +57,8 @@ export function deriveOrgCatalogReadState(
 /** The organization catalog the open dialog reads, and how far it got. */
 export interface OrgCatalogSession {
   readonly snapshot: CatalogSnapshot;
+  readonly refreshing: boolean;
+  readonly refresh: () => void;
   readonly loadError: string | undefined;
   /**
    * This open's reads, cached then re-read from GitHub, have both settled.
@@ -93,6 +95,9 @@ export function useOrgCatalogSession(
   const loadError = useOrgProjectsStore((store): string | undefined =>
     key === null ? undefined : store.errors[key],
   );
+  const refreshing = useOrgProjectsStore(
+    (store): boolean => key !== null && store.loading[key] === true,
+  );
   const session = key === null ? null : `${accountEpoch}:${key}`;
   const [completion, setCompletion] = useState<{
     readonly session: string;
@@ -122,6 +127,11 @@ export function useOrgCatalogSession(
   const read = deriveOrgCatalogReadState(snapshot, loadError);
   return {
     snapshot,
+    refreshing,
+    refresh: (): void => {
+      if (context !== null)
+        void load(context, { refresh: true, repositories: true });
+    },
     loadError,
     settled,
     knownEmpty:

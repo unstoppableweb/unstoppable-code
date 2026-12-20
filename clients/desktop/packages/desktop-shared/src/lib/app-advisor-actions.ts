@@ -1709,7 +1709,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         "Use navigation.open_settings with section privacy to review enrollment; with hosted account settings on, use settings.open with { scope: 'account', page: 'profile' } instead. Read settings.personalCatalog for current state.",
         'Enable only when the user asks to enroll. Disabling stops updates and discards queued metadata; remove the saved list in web Public profile settings. After removal, explicitly turning enrollment off and on restores the list.',
         "While enrolled, a single-repository Personal project joins its cloud project on its own, so the user's other computers know it as the same project. A multi-repository or remote-less one joins only when the user picks Link to cloud… in its project header menu and chooses the cloud project; the choice is theirs, so point them to it rather than acting.",
-        'A project the user has on another computer is set up here from Add project, From another computer: they pick which repositories to clone and where, with their own Git credentials. Repositories added on another computer later are listed as not added and are never cloned on their own.',
+        'In Personal, accounts with cloud project identity can open Add project → Set up a cloud project. The user chooses repositories and a destination folder. Cloning uses their Git credentials and leaves unpushed changes on the other computer. Repositories added on another computer later are listed as not added and are never cloned on their own.',
       ],
     },
     {
@@ -4473,7 +4473,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         `Each member can have up to ${MEMBER_ORG_PROJECT_LIMIT} private projects per organization.`,
         'A folder is used in place and never copied. When its repository already belongs to an organization project you can use, the folder is linked to that project and no new project is created.',
         'A folder that is already a Personal project moves to the organization; it can be moved back to Personal.',
-        'The folder must be the top folder of one git repository. A folder without git is refused; add it as a Cowork project from the Add project dialog instead.',
+        'This action requires the top folder of one Git repository. For a folder without Git, use Add project → Use a folder.',
         'Creation from chat does not open the project, so the person keeps their current view; the new project appears in the project list.',
       ],
     },

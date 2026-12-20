@@ -45,7 +45,7 @@ import { cloudCopyAudience } from '../cloud-copy/audience';
 import { registerIpcHandler } from '../ipc/register';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import * as service from './skill-service';
-import { skillLinkGeneration } from './skill-link-log';
+import { skillLinkStamp } from './skill-link-log';
 import {
   checkSkillUpdatesThroughCore,
   fetchAvailableSkillsThroughCore,
@@ -63,6 +63,7 @@ import {
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
 import { insertCapabilityPackageInstallIfAbsent } from '../pipelines/pipeline-package-install-store';
 import { getPipelinePackageInstallStorePath } from '../lib/paths';
+import { writeRawSkillInDaemon } from '../lib/daemon-skill-write-route';
 import { sendToWebContents } from '../lib/web-contents-send';
 
 const SKILLS_CAPABILITY = 'skills-crud-v1';
@@ -110,10 +111,8 @@ export async function loadSkillsForCaller(): Promise<
 
 export async function writeRawSkillForCaller(
   input: WriteRawSkillRequest,
-): Promise<Awaited<ReturnType<typeof service.writeRawSkillForContext>>> {
-  const result = await service.writeRawSkillForContext(input);
-  refreshInvocableInventoryAfterMutation('skills:write-raw');
-  return result;
+): Promise<Awaited<ReturnType<typeof writeRawSkillInDaemon>>> {
+  return writeRawSkillInDaemon(input);
 }
 
 export async function getSharedSkillForCaller(
@@ -288,7 +287,7 @@ export function registerSkillHandlers(): void {
     (event, request: CreateSharedSkillRequest) =>
       toShareOperationResult(async () => {
         // Before the skill is read by name, so its link follows a rename.
-        const linkSince = skillLinkGeneration();
+        const linkSince = skillLinkStamp();
         const credentials = await withShareStage('access', async () => {
           const resolved = request.sourceSkillId
             ? await resolveSkillShareCredentials()
@@ -341,7 +340,7 @@ export function registerSkillHandlers(): void {
     SKILLS_CHANNELS.SHARED_UPDATE,
     (event, request: UpdateSharedSkillRequest) =>
       toShareOperationResult(async () => {
-        const linkSince = skillLinkGeneration();
+        const linkSince = skillLinkStamp();
         const credentials = await withShareStage('access', async () => {
           const resolved = request.sourceSkillId
             ? await resolveSkillShareCredentials()

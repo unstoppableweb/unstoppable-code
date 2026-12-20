@@ -13,7 +13,7 @@ import {
   createMigrationDeviceKeySource,
   REMOTE_CONTROL_DEVICE_ID_RECORD,
 } from '../remote-control/remote-access-store';
-import { WINDOWS_DEVICE_KEY_SEED_SENDER } from '../remote-control/windows-device-key-seed-sender';
+import { asksSpawnServerProof } from './spawn-seed-server-proof';
 import { getDataDir } from '../lib/paths';
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -92,6 +92,12 @@ import {
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
   CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+  CORE_ACTIVITY_INSTRUCTION_DEFINITIONS,
+  CORE_ACTIVITY_QUERY_DEFINITIONS,
+  CORE_ACTIVITY_STREAM_DEFINITIONS,
+  CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS,
+  CORE_CLONE_JOB_QUERY_DEFINITIONS,
+  CORE_CLONE_JOB_STREAM_DEFINITIONS,
   CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
   CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
   CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS,
@@ -176,6 +182,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_SEARCH_QUERY_DEFINITIONS &
     typeof ELECTRON_DAEMON_CHAT_READ_QUERIES &
     typeof CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS &
+    typeof CORE_ACTIVITY_QUERY_DEFINITIONS &
+    typeof CORE_CLONE_JOB_QUERY_DEFINITIONS &
     typeof CORE_PANEL_LAYOUT_QUERY_DEFINITIONS &
     typeof CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS &
     typeof CORE_AGENT_SHARING_QUERY_DEFINITIONS &
@@ -211,6 +219,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS &
     typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS &
     typeof CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS &
+    typeof CORE_ACTIVITY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS &
     typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS &
     typeof WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS;
   readonly streams: ElectronDaemonBaseStreams &
@@ -218,7 +228,9 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
     ElectronDaemonMemoryToolsDefinitions['streams'] &
     typeof ELECTRON_DAEMON_CHAT_EVENTS_STREAMS &
-    typeof CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS;
+    typeof CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS &
+    typeof CORE_ACTIVITY_STREAM_DEFINITIONS &
+    typeof CORE_CLONE_JOB_STREAM_DEFINITIONS;
 } = {
   queries: {
     ...ELECTRON_DAEMON_BASE_DEFINITIONS.queries,
@@ -236,6 +248,9 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...ELECTRON_DAEMON_CHAT_READ_QUERIES,
     // Read-only worktree activity entities (plans, scripts, hooks, workflows, summary) (CAN-9912).
     ...CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
+    // Activity background-task queries and clone-job list on core-daemon (CAN-9912).
+    ...CORE_ACTIVITY_QUERY_DEFINITIONS,
+    ...CORE_CLONE_JOB_QUERY_DEFINITIONS,
     // Default panel layout templates and per-worktree layout mode reads (CAN-9905).
     ...CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
     // Script actions sole writer & scanner reads (CAN-9910).
@@ -290,6 +305,9 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
     // Script actions sole writer & scanner mutations and lifecycle (CAN-9910).
     ...CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS,
+    // Activity output polling, background task stop, and clone-job controls (CAN-9912).
+    ...CORE_ACTIVITY_INSTRUCTION_DEFINITIONS,
+    ...CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS,
     // The Ledger E2E seeder's hand-back (CAN-9905 LG-3b2); only an E2E
     // daemon serves it, and the protocol barrel does not carry it.
     ...LEDGER_E2E_INSTRUCTION_DEFINITIONS,
@@ -306,6 +324,9 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...ELECTRON_DAEMON_CHAT_EVENTS_STREAMS,
     // Script actions live change and add-discovery stream (CAN-9910).
     ...CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS,
+    // Activity output polling and clone-job live event streams (CAN-9912).
+    ...CORE_ACTIVITY_STREAM_DEFINITIONS,
+    ...CORE_CLONE_JOB_STREAM_DEFINITIONS,
   },
 };
 type D = typeof ELECTRON_DAEMON_DEFINITIONS;
@@ -1007,13 +1028,13 @@ export async function createElectronDaemonHost(
       return verifiedConnect(
         options.signal ?? new AbortController().signal,
         () => {
-          // CAN-5865: only a spawn-origin credential yields one, and only
-          // Windows asks, so the macOS wire is unchanged. Owner and claim
-          // connects never do.
-          const serverIdentity =
-            os === 'win32' && WINDOWS_DEVICE_KEY_SEED_SENDER
-              ? ownerCredential.spawnServerIdentity(launch.dataRootHash)
-              : undefined;
+          // CAN-5865, CAN-10604: asks on the route's own sealed-entry
+          // condition, so the route never seeds a session without the proof.
+          // Only a spawn-origin credential yields one; owner and claim
+          // connects never ask.
+          const serverIdentity = asksSpawnServerProof(os)
+            ? ownerCredential.spawnServerIdentity(launch.dataRootHash)
+            : undefined;
           return connectCanopyClient({
             onListenerError: reportDaemonListenerError,
             ...options,

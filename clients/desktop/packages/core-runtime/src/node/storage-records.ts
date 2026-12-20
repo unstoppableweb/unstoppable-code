@@ -1,7 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, join, posix, resolve } from 'node:path';
+import {
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
+import {
+  currentRenameRetryExhaustedSeq,
+  waitForWindowsRenameRetry,
+} from './rename-replacing';
 
 import {
   backupPathError,
@@ -198,6 +210,34 @@ export interface OwnerRecordWriteOptions {
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
   /** The ownership rows records are checked against. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** Host operating system for Windows transient rename retries. */
+  readonly platform?: string | null;
+}
+
+async function assertRecordPathLinkFree(
+  dataRoot: string,
+  targetPath: string,
+): Promise<void> {
+  const resolvedRoot = resolve(dataRoot);
+  const resolvedTarget = resolve(targetPath);
+  const rel = relative(resolvedRoot, resolvedTarget);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('Storage record path escapes the data root.');
+  }
+  if (rel === '') return;
+  let cursor = resolvedRoot;
+  for (const segment of rel.split(sep)) {
+    cursor = join(cursor, segment);
+    try {
+      const stats = await lstat(cursor);
+      if (stats.isSymbolicLink()) {
+        throw new Error('Storage record path contains a symbolic link.');
+      }
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return;
+      throw error;
+    }
+  }
 }
 
 /**
@@ -212,24 +252,69 @@ async function installDurably(
   path: string,
   text: string,
   syncDirectory: OwnerRecordWriteOptions['syncDirectory'],
+  platform?: string | null,
 ): Promise<void> {
   const folder = dirname(path);
   await mkdir(folder, { recursive: true });
   const temporary = `${path}.${randomUUID()}.tmp`;
+  let stagedIdentity: { readonly dev: bigint; readonly ino: bigint };
   const handle = await open(temporary, 'wx');
   try {
     await handle.writeFile(text);
     await handle.sync();
+    const stats = await handle.stat({ bigint: true });
+    stagedIdentity = { dev: stats.dev, ino: stats.ino };
   } catch (error) {
     await handle.close();
     await rm(temporary, { force: true });
     throw error;
   }
   await handle.close();
+  // The caller names the host (from its injected platform); an unnamed host
+  // never retries, matching `writeAnnotationStateText`.
+  const retryOptions = { platform: platform ?? null };
+  let installed = false;
   try {
-    await rename(temporary, path);
+    for (let attempt = 1; ; attempt += 1) {
+      await assertRecordPathLinkFree(dataRoot, path);
+      const stagingStats = await lstat(temporary, { bigint: true });
+      if (
+        stagingStats.isSymbolicLink() ||
+        !stagingStats.isFile() ||
+        (stagedIdentity.ino !== BigInt(0) &&
+          stagingStats.ino !== BigInt(0) &&
+          (stagingStats.dev !== stagedIdentity.dev ||
+            stagingStats.ino !== stagedIdentity.ino))
+      ) {
+        throw new Error('Storage record staging file identity changed.');
+      }
+      const beforeSeq = currentRenameRetryExhaustedSeq();
+      try {
+        await rename(temporary, path);
+        installed = true;
+        break;
+      } catch (error) {
+        if (
+          !(await waitForWindowsRenameRetry(
+            error,
+            attempt,
+            retryOptions,
+            beforeSeq,
+          ))
+        ) {
+          throw error;
+        }
+      }
+    }
   } catch (error) {
-    await rm(temporary, { force: true });
+    if (!installed) {
+      try {
+        await assertRecordPathLinkFree(dataRoot, folder);
+        await rm(temporary, { force: true });
+      } catch {
+        // Ignore cleanup failure or a parent replaced by a symlink.
+      }
+    }
     throw error;
   }
   const flush = async (at: string): Promise<void> => {
@@ -264,6 +349,7 @@ export async function persistNamespaceBackupRecord(
     hostPath(dataRoot, namespaceBackupRecordPath(verified.namespaceId)),
     `${JSON.stringify(verified, null, 2)}\n`,
     options.syncDirectory,
+    options.platform,
   );
 }
 
@@ -345,6 +431,7 @@ export async function writeOwnerFlipRecord(
     hostPath(dataRoot, ownerFlipRecordPath(input.namespaceId)),
     `${JSON.stringify(record, null, 2)}\n`,
     options.syncDirectory,
+    options.platform,
   );
   return Object.freeze(record);
 }

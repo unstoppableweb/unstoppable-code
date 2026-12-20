@@ -319,8 +319,18 @@ for (const scenario of GIT_FAILURE_CASES) {
       await window.getByTestId('sidebar-section-code-add').click();
       const createDialog = window.getByTestId('add-workspace-modal');
       await expect(createDialog).toBeVisible();
-      await window.getByTestId('add-workspace-mode-create').click();
-      await window.getByTestId('add-workspace-type-cowork').click();
+      await expect(
+        createDialog.getByTestId('add-workspace-mode-create'),
+      ).toHaveCount(0);
+      await expect(
+        createDialog.getByTestId('add-workspace-choose-folder'),
+      ).toBeVisible();
+      await expect(createDialog.getByTestId('add-workspace-type')).toHaveCount(
+        0,
+      );
+      await expect(
+        createDialog.getByTestId('add-workspace-name-input'),
+      ).toBeFocused();
       const workspaceId = `git-policy-${scenario}`;
       await window.getByTestId('add-workspace-name-input').fill(workspaceId);
       const deadline = Date.now() + 15_000;

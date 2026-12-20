@@ -39,7 +39,21 @@ import {
  * the same aggregation; nothing is copied or recounted here.
  */
 export interface ObservabilityReadModel {
+  /**
+   * The overview as the host holds it now. The audit events stream opens and
+   * re-bases on it in step with its journal, so it is read synchronously.
+   */
   loadAuditOverview(): ObservabilityAuditOverview;
+  /**
+   * The overview `core.observability.summary.get` answers, when the host
+   * reads it elsewhere (CAN-9913: Electron main reads it on its daemon).
+   * Without it the query answers `loadAuditOverview()`. `prepare` runs on
+   * the rows read before they are accepted, so work it awaits (an owner
+   * lookup) is covered by the same freshness check as the read.
+   */
+  readAuditOverview?(
+    prepare?: (overview: ObservabilityAuditOverview) => Promise<void>,
+  ): Promise<ObservabilityAuditOverview>;
   loadHistory(
     request: AgentAuditHistoryRequest,
   ): Promise<AgentAuditHistoryResponse>;
@@ -130,7 +144,12 @@ async function summaryGet(
   >[0],
 ): Promise<ObservabilitySummaryGetResult> {
   if (params.kind === 'overview') {
-    return { kind: 'overview', overview: model.loadAuditOverview() };
+    return {
+      kind: 'overview',
+      overview: model.readAuditOverview
+        ? await model.readAuditOverview()
+        : model.loadAuditOverview(),
+    };
   }
   return {
     kind: 'tab',

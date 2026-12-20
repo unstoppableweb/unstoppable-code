@@ -1,4 +1,10 @@
-import type { RuntimeModule, RuntimeService } from '@canopy/core-runtime';
+import type {
+  PlatformOperatingSystem,
+  RuntimeModule,
+  RuntimeService,
+} from '@canopy/core-runtime';
+import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
+import { createDaemonBotsShareImporter } from './bots-share-import';
 import {
   createBotShareHandlers,
   type BotShareClient,
@@ -655,7 +661,10 @@ const NO_CLOUD_CLIENT: BotShareClient<DaemonBotShareCredential> = {
 };
 
 export interface DaemonBotsShareWritesOptions {
-  readonly botsBundle: Pick<DaemonBotsCoreBundle, 'core' | 'gate'>;
+  readonly botsBundle: Pick<
+    DaemonBotsCoreBundle,
+    'core' | 'gate' | 'provisionPrimary'
+  >;
   /**
    * The daemon's own Labs service, read live before each Cloud request:
    * the gate's file is main's mirror of it and can lag a Bots off. Bots
@@ -669,6 +678,9 @@ export interface DaemonBotsShareWritesOptions {
   readonly cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>;
   /** Null when this build has no Cloud (local-only): signed out, always. */
   readonly cloud: DaemonCloudEndpoint | null;
+  readonly dataRoot?: string;
+  readonly os?: PlatformOperatingSystem;
+  readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -806,8 +818,21 @@ export function createDaemonBotsShareWrites(
         : `${cloud.baseUrl}${path.startsWith('/') ? path : `/${path}`}`,
     errors: coreBotShareErrorClasses(DaemonBotShareCloudError),
   });
+  const importer =
+    options.dataRoot !== undefined && options.os !== undefined
+      ? createDaemonBotsShareImporter({
+          dataRoot: options.dataRoot,
+          os: options.os,
+          botsBundle: options.botsBundle,
+          cloudAccount: options.cloudAccount,
+          cloud,
+          ...(options.owner && { owner: options.owner }),
+          ...(options.fetch && { fetch: options.fetch }),
+        })
+      : undefined;
   const baseModule = createCoreBotsShareModule(handlers, {
     refreshEnabled: gate.refresh,
+    ...(importer && { importer }),
   });
   const stopWatches: RuntimeService = {
     name: 'daemon.bots.share.accountWatch',

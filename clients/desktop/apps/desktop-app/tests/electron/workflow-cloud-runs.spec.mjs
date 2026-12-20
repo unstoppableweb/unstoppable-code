@@ -417,6 +417,9 @@ test('Cloud runs list, open and answer their controls over the web core', async 
       failedDialog.getByTestId('cloud-run-detail-status'),
     ).toHaveText('success', { timeout: 30_000 });
     await closeRun(window);
+    // The rerun and the run it retried are one workflow's runs on one day,
+    // so they fold into one history row; it opens to list the rerun.
+    await app.expandWorkflowsRunGroupHolding(`cloud-run:${rerun}`);
     await expect(runRow(window, rerun)).toBeVisible();
 
     // A step's child run shows under it with its workflow and status, and

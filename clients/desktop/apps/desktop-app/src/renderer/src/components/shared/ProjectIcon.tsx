@@ -13,6 +13,7 @@ import {
 import { useRemoteImagesAllowed } from '@/lib/remote-image';
 
 export interface ProjectIconProps {
+  readonly workspaceId?: string;
   readonly kind: WorkspaceKind;
   readonly color?: string;
   readonly temporary?: boolean;
@@ -30,6 +31,7 @@ export interface ProjectIconProps {
  * multi-repo, cowork, offline, and loading states share one fallback.
  */
 export function DesktopProjectIdentity({
+  workspaceId,
   kind,
   color,
   temporary,
@@ -70,6 +72,7 @@ export function DesktopProjectIdentity({
 
   return (
     <ProjectAvatarBadge
+      workspaceId={workspaceId}
       testIdSuffix={testIdSuffix}
       kind={kind}
       color={color}

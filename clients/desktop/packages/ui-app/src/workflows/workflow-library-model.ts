@@ -1,4 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { PipelineTriggerType } from '@canopy/protocol/pipelines';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { isFeatureSurfaceAvailable } from '@canopy/app-core/gating';
@@ -230,6 +231,17 @@ export interface WorkflowLibraryRow {
   readonly steps: readonly WorkflowStepGlyph[];
   /** Destination or step count: `Start chat in storefront`, `6 steps`. */
   readonly summary: string;
+  /**
+   * The workflow's own description. A row with no schedule shows it in
+   * place of `summary`; search matches it either way.
+   */
+  readonly description?: string;
+  /**
+   * The name of the one workflow the row runs, when the host knows it. Set
+   * exactly where `summary` is that name, so the row can read `Runs {name}`
+   * and leave it out when it repeats the row's own name.
+   */
+  readonly runsWorkflow?: string;
   /** Text the search also matches but the row does not show. */
   readonly searchText?: string;
   readonly source: WorkflowLibrarySource;
@@ -413,8 +425,6 @@ export const WORKFLOW_LIBRARY_SORT_LABELS: Readonly<
   'recently-changed': 'Recently changed',
 };
 
-export const WORKFLOW_LIBRARY_PAGE_SIZE = 25;
-
 /**
  * Where the Library reads project pipelines from (CAN-965). Project
  * pipelines are files in a checkout, so the list holds the selected
@@ -482,6 +492,7 @@ function matchesQuery(row: WorkflowLibraryRow, query: string): boolean {
     row.triggerText,
     row.summary,
     row.searchText ?? '',
+    row.description ?? '',
     row.sourceLabel ?? '',
     row.sourceDetail ?? '',
     row.projectName ?? '',
@@ -667,36 +678,268 @@ export function selectRunsLibraryPreview(
   ].slice(0, limit);
 }
 
-export interface WorkflowLibraryPage {
-  readonly rows: readonly WorkflowLibraryRow[];
-  /** 1-based, clamped into range. */
-  readonly page: number;
-  readonly pageCount: number;
-  /** 1-based index of the first row shown; 0 when there are none. */
-  readonly from: number;
-  readonly to: number;
-  readonly total: number;
+/**
+ * The Library's groups (Workflows UX overhaul): where rows run, a Bot or a
+ * project, then four fixed groups. Shared by the Library table and the
+ * Schedule lanes, so both group and label the same way.
+ */
+export type WorkflowLibraryGroupKind =
+  | 'not-added'
+  | 'not-scheduled'
+  | 'bot'
+  | 'project'
+  | 'several'
+  | 'other-schedules';
+
+export type WorkflowLibraryFixedGroupKind = Exclude<
+  WorkflowLibraryGroupKind,
+  'bot' | 'project'
+>;
+
+export type WorkflowLibraryGroup =
+  | {
+      readonly kind: 'bot';
+      readonly key: string;
+      readonly botId: string;
+      /** The host's name for the Bot, when it has one. */
+      readonly name?: string;
+    }
+  | {
+      readonly kind: 'project';
+      readonly key: string;
+      readonly projectId: string;
+      readonly name: string;
+    }
+  | { readonly kind: WorkflowLibraryFixedGroupKind; readonly key: string };
+
+export const WORKFLOW_LIBRARY_GROUP_LABELS: Readonly<
+  Record<WorkflowLibraryFixedGroupKind, string>
+> = {
+  several: 'Several places',
+  'other-schedules': 'Other schedules',
+  'not-scheduled': 'Not scheduled',
+  'not-added': 'Shared, not added',
+};
+
+/** A custom Bot group the host cannot name. */
+export const WORKFLOW_LIBRARY_UNNAMED_BOT_LABEL = 'A Bot';
+
+/** The fixed groups, in the order they follow the Bot and project groups. */
+const FIXED_GROUP_ORDER: readonly WorkflowLibraryFixedGroupKind[] = [
+  'several',
+  'other-schedules',
+  'not-scheduled',
+  'not-added',
+];
+
+/** Rows a group shows before its `Show {n} more` row. */
+export const WORKFLOW_LIBRARY_GROUP_ROW_LIMIT = 10;
+/** Rows shown when the table has one group only. */
+export const WORKFLOW_LIBRARY_LONE_GROUP_ROW_LIMIT = 25;
+/** Rows each `Show {n} more` reveals. */
+export const WORKFLOW_LIBRARY_GROUP_REVEAL_STEP = 25;
+
+/** A row runs on a schedule: a schedule or once trigger, or schedules. */
+export function libraryRowHasSchedule(row: WorkflowLibraryRow): boolean {
+  return (
+    row.triggers.includes('schedule') ||
+    row.triggers.includes('once') ||
+    row.scheduleCounts !== undefined
+  );
 }
 
-/** One page of rows. A page past the end clamps to the last page. */
-export function pageLibraryRows(
-  rows: readonly WorkflowLibraryRow[],
-  page: number,
-  pageSize: number = WORKFLOW_LIBRARY_PAGE_SIZE,
-): WorkflowLibraryPage {
-  const total = rows.length;
-  const pageCount = Math.max(1, Math.ceil(total / pageSize));
-  const current = Math.min(Math.max(1, Math.floor(page) || 1), pageCount);
-  const start = (current - 1) * pageSize;
-  const shown = rows.slice(start, start + pageSize);
-  return {
-    rows: shown,
-    page: current,
-    pageCount,
-    from: total === 0 ? 0 : start + 1,
-    to: start + shown.length,
-    total,
-  };
+function fixedGroup(kind: WorkflowLibraryFixedGroupKind): WorkflowLibraryGroup {
+  return { kind, key: kind };
+}
+
+/**
+ * The group a place to run falls in: a Bot, a named project, several
+ * places, or Other schedules. The Schedule lanes call it with each
+ * schedule's where-it-runs value.
+ */
+export function libraryGroupOfRunsIn(
+  runsIn: WorkflowLibraryRunsIn | undefined,
+): WorkflowLibraryGroup {
+  if (runsIn?.kind === 'bot') {
+    return {
+      kind: 'bot',
+      key: `bot:${runsIn.botId}`,
+      botId: runsIn.botId,
+      ...(runsIn.name !== undefined ? { name: runsIn.name } : {}),
+    };
+  }
+  if (runsIn?.kind === 'project' && runsIn.name !== undefined) {
+    return {
+      kind: 'project',
+      key: `project:${runsIn.projectId}`,
+      projectId: runsIn.projectId,
+      name: runsIn.name,
+    };
+  }
+  if (runsIn?.kind === 'several') return fixedGroup('several');
+  return fixedGroup('other-schedules');
+}
+
+/** The first group a row fits, in the order of the spec's table. */
+export function libraryGroupOf(row: WorkflowLibraryRow): WorkflowLibraryGroup {
+  if (row.installable === true) return fixedGroup('not-added');
+  if (!libraryRowHasSchedule(row)) return fixedGroup('not-scheduled');
+  return libraryGroupOfRunsIn(row.runsIn);
+}
+
+export interface WorkflowLibraryGroupRows<Row = WorkflowLibraryRow> {
+  readonly group: WorkflowLibraryGroup;
+  readonly rows: readonly Row[];
+}
+
+/**
+ * Groups items already in order: Bot and project groups first, in the order
+ * their first item appears, then Several places, Other schedules, Not
+ * scheduled and Shared, not added. Items keep their order inside a group,
+ * and a group with no items is left out.
+ */
+export function groupByLibraryGroup<Row>(
+  items: readonly Row[],
+  groupOf: (item: Row) => WorkflowLibraryGroup,
+): readonly WorkflowLibraryGroupRows<Row>[] {
+  const placed = new Map<
+    string,
+    { group: WorkflowLibraryGroup; rows: Row[] }
+  >();
+  for (const item of items) {
+    const group = groupOf(item);
+    const known = placed.get(group.key);
+    if (known) known.rows.push(item);
+    else placed.set(group.key, { group, rows: [item] });
+  }
+  const all = [...placed.values()];
+  const places = all.filter(
+    ({ group }) => group.kind === 'bot' || group.kind === 'project',
+  );
+  const fixed = FIXED_GROUP_ORDER.flatMap((kind) =>
+    all.filter(({ group }) => group.kind === kind),
+  );
+  return [...places, ...fixed];
+}
+
+/** The Library's groups over rows already filtered and sorted. */
+export function groupLibraryRows(
+  sortedRows: readonly WorkflowLibraryRow[],
+): readonly WorkflowLibraryGroupRows[] {
+  return groupByLibraryGroup(sortedRows, libraryGroupOf);
+}
+
+/** How many rows a group shows before it is expanded further. */
+export function libraryGroupRowLimit(groupCount: number): number {
+  return groupCount <= 1
+    ? WORKFLOW_LIBRARY_LONE_GROUP_ROW_LIMIT
+    : WORKFLOW_LIBRARY_GROUP_ROW_LIMIT;
+}
+
+/** The pieces of a row's quiet line, in order; the view joins them by `·`. */
+export type WorkflowLibraryDetailFragment =
+  | { readonly kind: 'ask'; readonly botId: string }
+  | { readonly kind: 'runs'; readonly workflow: string }
+  | { readonly kind: 'summary'; readonly text: string }
+  | { readonly kind: 'description'; readonly text: string }
+  | { readonly kind: 'gate' }
+  | {
+      readonly kind: 'source';
+      readonly label: string;
+      readonly isPerson: boolean;
+      readonly detail?: string;
+    }
+  | {
+      readonly kind: 'maker';
+      readonly line: 'made' | 'changed' | 'added';
+      readonly maker: WorkflowLibraryMaker;
+    };
+
+/** The gate fragment's words. */
+export const WORKFLOW_LIBRARY_GATE_TEXT = 'Only if its If command passes';
+
+function sameName(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** The Bot a row asks, or `undefined` when it asks none. */
+function askedBotId(row: WorkflowLibraryRow): string | undefined {
+  if (row.askBotId !== undefined) return row.askBotId;
+  const steps = row.steps.filter((step) => step !== 'gate');
+  return steps.length === 1 && steps[0] === 'advisor'
+    ? APP_ADVISOR_BOT_ID
+    : undefined;
+}
+
+/**
+ * What a row does, the first fragment of its quiet line: `Ask {Bot}` unless
+ * that Bot is the row's group, `Runs {workflow}` unless it repeats the row's
+ * name, the description of a row with no schedule, or the summary.
+ */
+function whatItDoes(
+  row: WorkflowLibraryRow,
+  group: WorkflowLibraryGroup,
+): WorkflowLibraryDetailFragment | undefined {
+  const botId = askedBotId(row);
+  if (botId !== undefined) {
+    return group.kind === 'bot' && group.botId === botId
+      ? undefined
+      : { kind: 'ask', botId };
+  }
+  if (row.runsWorkflow !== undefined) {
+    return sameName(row.runsWorkflow, row.name)
+      ? undefined
+      : { kind: 'runs', workflow: row.runsWorkflow };
+  }
+  if (!libraryRowHasSchedule(row) && row.description) {
+    return { kind: 'description', text: row.description };
+  }
+  return row.summary ? { kind: 'summary', text: row.summary } : undefined;
+}
+
+/**
+ * A row's quiet line as typed fragments, so the view can mask Bot, project
+ * and workflow names for session replay: what it does, its gate, its source
+ * and who made it. A row with no schedule leads with its source. `Made by`
+ * the row's own Bot group is left out; `Changed by` and `Added by` always
+ * show. An empty list means the row draws no quiet line.
+ */
+export function describeLibraryRowDetail(
+  row: WorkflowLibraryRow,
+  group: WorkflowLibraryGroup,
+): readonly WorkflowLibraryDetailFragment[] {
+  const what = whatItDoes(row, group);
+  const gate: WorkflowLibraryDetailFragment | undefined =
+    row.steps[0] === 'gate' ? { kind: 'gate' } : undefined;
+  const source: WorkflowLibraryDetailFragment | undefined = row.sourceLabel
+    ? {
+        kind: 'source',
+        label: row.sourceLabel,
+        isPerson: row.sourceIsPerson === true,
+        ...(row.sourceDetail ? { detail: row.sourceDetail } : {}),
+      }
+    : undefined;
+  const madeByGroup =
+    row.madeBy?.kind === 'bot' &&
+    group.kind === 'bot' &&
+    group.botId === row.madeBy.botId;
+  const makers: WorkflowLibraryDetailFragment[] = [];
+  if (row.madeBy && !madeByGroup)
+    makers.push({ kind: 'maker', line: 'made', maker: row.madeBy });
+  if (row.changedBy)
+    makers.push({ kind: 'maker', line: 'changed', maker: row.changedBy });
+  if (row.addedBy)
+    makers.push({ kind: 'maker', line: 'added', maker: row.addedBy });
+  const ordered = libraryRowHasSchedule(row)
+    ? [what, gate, source]
+    : [source, what, gate];
+  return [
+    ...ordered.filter(
+      (fragment): fragment is WorkflowLibraryDetailFragment =>
+        fragment !== undefined,
+    ),
+    ...makers,
+  ];
 }
 
 /** The first steps of a chain and how many it leaves out. */

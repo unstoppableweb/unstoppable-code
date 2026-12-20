@@ -6427,55 +6427,52 @@ describe("an organization's suggested Bots in the member's Bots list (CAN-9818)"
     }>('electron');
     ipcMain.handle.mockClear();
     const answered = jest.fn();
-    const importBot = jest
+    const importSharedBotInDaemon = jest
       .fn()
       .mockResolvedValueOnce({ status: 'imported' })
-      .mockRejectedValueOnce(new Error('offline'));
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('Invalid shared Bot request.'));
     let register:
-      | ((
-          dependencies: {
-            isTrustedSender: () => boolean;
-            importer: () => Promise<object>;
-            onImportAnswered?: () => void;
-          },
-          load: () => unknown,
-        ) => void)
+      | ((dependencies: {
+          isTrustedSender: () => boolean;
+          onImportAnswered?: () => void;
+        }) => void)
       | undefined;
-    let leaf: unknown;
-    jest.isolateModules(() => {
-      // CAN-10047: main registers the channels; the handlers load on first use.
-      ({ registerBotShareImportHandlers: register } = jest.requireActual<{
-        registerBotShareImportHandlers: NonNullable<typeof register>;
-      }>('../../ipc/bot-share-lazy'));
-      leaf = jest.requireActual('../../ipc/bot-share');
-    });
-    register?.(
-      {
+    try {
+      jest.isolateModules(() => {
+        jest.doMock('../../lib/daemon-bots-share-route', () => ({
+          importSharedBotInDaemon,
+        }));
+        ({ registerBotShareImportHandlers: register } = jest.requireActual<{
+          registerBotShareImportHandlers: NonNullable<typeof register>;
+        }>('../../ipc/bot-share-lazy'));
+      });
+      register?.({
         isTrustedSender: () => true,
-        importer: () => Promise.resolve({ importBot }),
         onImportAnswered: answered,
-      },
-      () => leaf,
-    );
-    const handler = ipcMain.handle.mock.calls.find(
-      ([channel]) => channel === IPC_CHANNELS.botsShareImport,
-    )?.[1];
-    const request = {
-      source: { kind: 'shared', sharedBotId: DESIGN },
-      expectedContentHash: 'a'.repeat(64),
-      addAnotherCopy: false,
-      idempotencyKey: 'add-key-1',
-      reviewerDigest: 'b'.repeat(64),
-    };
-    // An Add that answers, one that fails and one refused before it starts
-    // each send the member's suggestions again, after the answer.
-    await expect(handler?.({ sender: {} }, request)).resolves.toEqual({
-      status: 'imported',
-    });
-    expect(answered).toHaveBeenCalledTimes(1);
-    await expect(handler?.({ sender: {} }, request)).rejects.toThrow();
-    await expect(handler?.({ sender: {} }, 'nope')).rejects.toThrow();
-    expect(answered).toHaveBeenCalledTimes(3);
+      });
+      const handler = ipcMain.handle.mock.calls.find(
+        ([channel]) => channel === IPC_CHANNELS.botsShareImport,
+      )?.[1];
+      const request = {
+        source: { kind: 'shared', sharedBotId: DESIGN },
+        expectedContentHash: 'a'.repeat(64),
+        addAnotherCopy: false,
+        idempotencyKey: 'add-key-1',
+        reviewerDigest: 'b'.repeat(64),
+      };
+      // An Add that answers, one that fails and one refused before it starts
+      // each send the member's suggestions again, after the answer.
+      await expect(handler?.({ sender: {} }, request)).resolves.toEqual({
+        status: 'imported',
+      });
+      expect(answered).toHaveBeenCalledTimes(1);
+      await expect(handler?.({ sender: {} }, request)).rejects.toThrow();
+      await expect(handler?.({ sender: {} }, 'nope')).rejects.toThrow();
+      expect(answered).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.dontMock('../../lib/daemon-bots-share-route');
+    }
   });
 
   it('core.catalog.suggestedBots.hide is served on the desktop dispatcher, for the main window only, and takes only a well-formed request', () => {
@@ -7340,6 +7337,36 @@ describe('daemon bots route seam (CAN-9910)', () => {
             { call: 'stopForDelete', botId: shareBot, acceptUnreadable: true },
             { ok: true },
           ],
+          [
+            'core.bots.share.import',
+            () =>
+              shareRoute.importSharedBotInDaemon({
+                source: { kind: 'shared', sharedBotId: 'shared-1' },
+                expectedContentHash: 'a'.repeat(64),
+                addAnotherCopy: false,
+                idempotencyKey: 'import-key-1',
+                reviewerDigest: 'b'.repeat(64),
+              }),
+            {
+              status: 'refused',
+              reason: 'login_required',
+              message: 'Log in to add shared Bots.',
+            },
+            {
+              request: {
+                source: { kind: 'shared', sharedBotId: 'shared-1' },
+                expectedContentHash: 'a'.repeat(64),
+                addAnotherCopy: false,
+                idempotencyKey: 'import-key-1',
+                reviewerDigest: 'b'.repeat(64),
+              },
+            },
+            {
+              status: 'refused',
+              reason: 'login_required',
+              message: 'Log in to add shared Bots.',
+            },
+          ],
         ];
         expect(shareRoute.DAEMON_BOTS_SHARE_PLATFORMS).toEqual({
           darwin: true,
@@ -7376,6 +7403,26 @@ describe('daemon bots route seam (CAN-9910)', () => {
             MAIN_BOT_DELETION_HOST.share.runIfUnshared(shareBot, undo),
           ).resolves.toBe(false);
           expect(undo).not.toHaveBeenCalled();
+
+          // CAN-9910: inspectImport sends core.bots.share.inspectImport query on every OS.
+          ownerQuery.mockClear();
+          const inspectReq = {
+            source: { kind: 'shared' as const, sharedBotId: 'shared-1' },
+          };
+          const inspectAns = {
+            status: 'refused' as const,
+            reason: 'login_required' as const,
+            message: 'Log in to add shared Bots.',
+          };
+          ownerQuery.mockResolvedValueOnce(inspectAns);
+          await expect(
+            shareRoute.inspectSharedBotImportInDaemon(inspectReq),
+          ).resolves.toEqual(inspectAns);
+          expect(ownerQuery).toHaveBeenCalledWith(
+            'core.bots.share.inspectImport',
+            { request: inspectReq },
+            expect.any(Object),
+          );
         }
         os = 'darwin';
         ownerAvailable = false;
@@ -7645,10 +7692,16 @@ describe('daemon bots route seam (CAN-9910)', () => {
           ['instruction', 'core.bots.archive', { botId, stopSharing: false }],
           ['instruction', 'core.bots.unarchive', { botId }],
           ['instruction', 'core.bots.delete', { botId, expectedRevision: 1 }],
+          ['query', 'core.bots.heldTasks.list', {}],
           [
             'instruction',
             'core.bots.sharedUpdates.dismiss',
             { botId, contentHash: 'a'.repeat(64) },
+          ],
+          [
+            'instruction',
+            'core.bots.sharedUpdates.apply',
+            { botId, expectedLatestContentHash: 'a'.repeat(64) },
           ],
           ['query', 'core.bots.sharedUpdates.check', { botId }],
           ['query', 'core.bots.sharedUpdates.review', { botId }],

@@ -480,7 +480,10 @@ function WorkspaceDragPreview({
     >
       <WorkspaceSectionHeader
         name={activeWorkspace.name}
-        colorHex={workspaceColor(activeWorkspace)}
+        workspaceId={activeWorkspace.localId}
+        avatarUrl={activeWorkspace.avatarUrl}
+        colorHex={activeWorkspace.temporary ? undefined : activeWorkspace.color}
+        fallbackColorHex={workspaceColor(activeWorkspace)}
         workspaceType={workspaceKind(activeWorkspace)}
         temporary={activeWorkspace.temporary === true}
         worktreeCount={

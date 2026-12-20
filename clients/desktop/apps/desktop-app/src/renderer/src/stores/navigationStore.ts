@@ -465,6 +465,12 @@ export type PluginsTabDeepLink =
   | 'skills'
   | 'mcp';
 
+export type WorkspaceCreationIntent =
+  | 'cowork'
+  | 'single-repo'
+  | 'multi-repo'
+  | 'combine';
+
 interface NavigationState {
   activePage: NavigationPage;
   /** Marketplace category currently open inside the Plugins page. */
@@ -718,6 +724,8 @@ interface NavigationState {
    */
   pendingWorkerHighlight?: string;
   addWorkspaceModalOpen: boolean;
+  /** Sidebar trigger for this open only. Other entry points keep their direct flow. */
+  addWorkspaceSidebarAnchor: HTMLButtonElement | null;
   /**
    * Optional repo URL the Add Workspace modal seeds its Remote → URL input
    * with when it opens. Set by the Home branch picker's
@@ -727,7 +735,7 @@ interface NavigationState {
    * modal close.
    */
   addWorkspaceInitialRepoUrl: string | null;
-  addWorkspaceInitialProjectType: 'cowork' | 'single-repo' | null;
+  addWorkspaceInitialProjectType: WorkspaceCreationIntent | null;
   /**
    * Whether Customize sidebar is open. The sidebar's items and App Advisor's
    * `navigation.open_customize_sidebar` action open it directly; the sidebar
@@ -934,8 +942,9 @@ interface NavigationState {
   consumeWorkspaceSettings: () => void;
   setWorkspaceSettingsModalOpen: (open: boolean) => void;
   openAddWorkspaceModal: (options?: {
+    sidebarAnchor?: HTMLButtonElement;
     initialRepoUrl?: string;
-    initialProjectType?: 'cowork' | 'single-repo';
+    initialProjectType?: WorkspaceCreationIntent;
   }) => void;
   closeAddWorkspaceModal: () => void;
   openCustomizeSidebar: () => void;
@@ -1236,6 +1245,7 @@ export const useNavigationStore = create<NavigationState>(
     appAdvisorMainWindowDownCount: 0,
     workspaceSettingsModalOpen: false,
     addWorkspaceModalOpen: false,
+    addWorkspaceSidebarAnchor: null,
     addWorkspaceInitialRepoUrl: null,
     addWorkspaceInitialProjectType: null,
     customizeSidebarOpen: false,
@@ -1590,6 +1600,7 @@ export const useNavigationStore = create<NavigationState>(
         prPickerOptions: [],
         remoteControlDialogOpen: false,
         addWorkspaceModalOpen: false,
+        addWorkspaceSidebarAnchor: null,
       });
     },
     closeCommandPalette: (): void => {
@@ -2093,6 +2104,7 @@ export const useNavigationStore = create<NavigationState>(
       // pre-filled clone/reuse flow (ECW-8121).
       set({
         addWorkspaceModalOpen: true,
+        addWorkspaceSidebarAnchor: options?.sidebarAnchor ?? null,
         addWorkspaceInitialRepoUrl: options?.initialRepoUrl ?? null,
         addWorkspaceInitialProjectType: options?.initialProjectType ?? null,
       });
@@ -2101,6 +2113,7 @@ export const useNavigationStore = create<NavigationState>(
     closeAddWorkspaceModal: (): void => {
       set({
         addWorkspaceModalOpen: false,
+        addWorkspaceSidebarAnchor: null,
         addWorkspaceInitialRepoUrl: null,
         addWorkspaceInitialProjectType: null,
       });

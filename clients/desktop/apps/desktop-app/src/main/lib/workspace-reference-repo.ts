@@ -4,6 +4,7 @@ import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
 import type {
   CoreWorkspaceBaselineFileIndexGetResult,
   CoreWorkspaceCoworkFileIndexGetResult,
+  CoreWorkspaceProjectFactsReadResult,
   CoreWorkspaceSettingsGetResult,
   WorkerGitRepoShadowEnsureResult,
   WorkerGitRepoShadowPurpose,
@@ -122,6 +123,28 @@ export function readWorkspaceSettingsInDaemon(
         { workspaceId, ...(worktreeId !== undefined && { worktreeId }) },
         { signal },
       ),
+  );
+}
+
+/**
+ * `remote-control:computer-project-facts` (CAN-9912): the daemon reads each
+ * project's cloud binding and credential-free repository origins from its own
+ * W5 manifests and Git host. Nothing is read in Electron main.
+ */
+export function readLocalProjectFactsInDaemon(
+  workspaceIds: readonly string[],
+  requestSignal?: AbortSignal,
+): Promise<CoreWorkspaceProjectFactsReadResult> {
+  return sendShadow(
+    'core.workspace.projectFacts.read',
+    (client, _authorityId, signal) =>
+      client.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [...workspaceIds] },
+        { signal },
+      ),
+    false,
+    requestSignal,
   );
 }
 

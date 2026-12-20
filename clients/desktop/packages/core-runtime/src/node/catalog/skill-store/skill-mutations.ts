@@ -28,7 +28,14 @@ export function skillMutationPending(): boolean {
   return pending > 0;
 }
 
+/** Runs `run` outside any queued turn (long-lived listeners must not hold one). */
+export function outsideSkillMutationTurn<T>(run: () => T): T {
+  return holder.exit(run);
+}
+
 export async function runSkillMutation<T>(work: () => Promise<T>): Promise<T> {
+  if (skillMutationHeld())
+    throw new Error('Nested runSkillMutation is not allowed.');
   pending += 1;
   const previous = tail;
   let release = (): void => {};
@@ -46,4 +53,26 @@ export async function runSkillMutation<T>(work: () => Promise<T>): Promise<T> {
     pending -= 1;
     release();
   }
+}
+
+// CAN-9911: only the owning process recovers saves/uninstalls or migrates v1.
+let maintenanceOwner = false;
+let onStoreChanged: (() => void) | undefined;
+export function claimSkillStoreMaintenance(onChanged?: () => void): void {
+  maintenanceOwner = true;
+  if (onChanged !== undefined) onStoreChanged = onChanged;
+}
+export const ownsSkillStoreMaintenance = (): boolean => maintenanceOwner;
+export function notifySkillStoreChanged(): void {
+  if (!maintenanceOwner) return;
+  try {
+    onStoreChanged?.();
+  } catch {
+    // Listener failures must not break store maintenance or writes.
+  }
+}
+export function resetSkillStoreMaintenanceForTests(): void {
+  if (process.env.NODE_ENV !== 'test')
+    throw new Error('Only tests can reset skill store maintenance.');
+  [maintenanceOwner, onStoreChanged] = [false, undefined];
 }

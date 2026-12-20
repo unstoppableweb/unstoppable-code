@@ -1,128 +1,40 @@
-import {
-  HookInvocationStore,
-  type HookInvocationRef,
-  type PersistedHookInvocation,
-} from '@canopy/core-runtime/node/initiated-work/hook-invocation-store';
-import type {
-  HookDescriptor,
-  HookRunResponse,
-} from '@canopy/desktop-shared/types';
-import { writeFileAtomically } from './atomic-file';
-import { logMainProcessWarn } from './main-process-logging';
-import { getHookInvocationsDir } from './paths';
+import type { HookDescriptor } from '@canopy/desktop-shared/types';
+import { validateId } from './validation';
 
 /*
- * The desktop's `hook_invocations` store: the initiated-work engine's hook
- * run ledger (`@canopy/core-runtime/node/initiated-work`, CAN-4144) over the
- * worktree data directory and the desktop's atomic writer.
+ * The desktop's side of the `hook_invocations` run logs (CAN-9909). Since
+ * core-daemon became the store's only writer, Electron main runs no hook and
+ * holds no store, writer or path to it: it reads run history through
+ * `core.initiatedWork.hookRun.history` and `.list`
+ * (`canopy-runtime/daemon-hooks-route.ts`) and never opens the folder.
  */
 
-export { MAX_RETAINED_HOOK_RUNS_PER_HOOK } from '@canopy/core-runtime/node/initiated-work/hook-invocation-store';
-
-export type PersistedHookRunFile = PersistedHookInvocation<HookDescriptor>;
-export type HookRunLogRef = HookInvocationRef<HookDescriptor>;
-
-const externalLiveRunCheckers = new Set<(runId: string) => boolean>();
+/** The run a hook callback reports, as main names it to its listeners. */
+export interface HookRunLogRef {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly hook: HookDescriptor;
+  readonly runId: string;
+}
 
 /**
- * Registers a cross-host liveness predicate (for example daemon-hosted hook
- * runs) so Electron's shared invocation history reader does not classify a
- * run live in the daemon as cancelled.
+ * Worktree cleanup's hook log step. Main deletes nothing here: the run logs
+ * sit inside the worktree's data folder, which the cleanup's worktree
+ * metadata step removes as a whole (the `worktree_data` container), after
+ * the hook teardown has stopped the worktree's daemon runs. It only refuses
+ * identifiers that could not name a worktree.
  */
-export function registerExternalLiveHookRunChecker(
-  checker: (runId: string) => boolean,
-): () => void {
-  externalLiveRunCheckers.add(checker);
-  return (): void => {
-    externalLiveRunCheckers.delete(checker);
-  };
-}
-
-const store = new HookInvocationStore<HookDescriptor>({
-  invocationsDir: getHookInvocationsDir,
-  files: {
-    writeFileAtomically: (path, text): Promise<void> =>
-      writeFileAtomically(path, text, { encoding: 'utf8' }),
-  },
-  warn: (message, details): void => logMainProcessWarn(message, details),
-  isExternallyLive: (runId): boolean => {
-    for (const check of externalLiveRunCheckers) {
-      if (check(runId)) return true;
-    }
-    return false;
-  },
-});
-
-/** Run IDs currently executing inside Electron main's hook runner. */
-export function getLiveHookRunIds(): string[] {
-  return store.listLiveRunIds();
-}
-
-export function startHookRunLog(args: {
-  projectId: string;
-  worktreeId: string;
-  hook: HookDescriptor;
-  invocation: 'automatic' | 'manual';
-  /** The `core.initiatedWork.run` operation this run belongs to. */
-  operationId?: string;
-}): Promise<HookRunLogRef> {
-  return store.start(args);
-}
-
-export function appendHookRunLogLines(args: {
-  ref: HookRunLogRef;
-  lines: string[];
-  activeActionIndex?: number;
-}): Promise<void> {
-  return store.appendLines(args);
-}
-
-export function completeHookRunLog(args: {
-  ref: HookRunLogRef;
-  response: HookRunResponse;
-  /** Set when the run's command gate stopped it on purpose. */
-  stoppedBy?: 'commandGate';
-}): Promise<void> {
-  return store.complete(args);
-}
-
-export function readHookRunLogTail(args: {
-  projectId: string;
-  worktreeId: string;
-  runId: string;
-  maxLines: number;
-}): Promise<{ meta: PersistedHookRunFile | null; lines: string[] }> {
-  return store.readTail(args);
-}
-
-export function listHookRunLogTails(args: {
-  projectId: string;
-  worktreeId: string;
-  maxLines: number;
-}): Promise<Array<{ meta: PersistedHookRunFile; lines: string[] }>> {
-  return store.listTails(args);
-}
-
-export function listLatestHookRunLogTails(args: {
-  projectId: string;
-  worktreeId: string;
-  maxLines: number;
-}): Promise<Array<{ meta: PersistedHookRunFile; lines: string[] }>> {
-  return store.listLatestTails(args);
-}
-
-/** The hook run started under an operation, as persisted. */
-export function findHookRunForOperation(args: {
-  projectId: string;
-  worktreeId: string;
-  operationId: string;
-}): Promise<PersistedHookRunFile | null> {
-  return store.findByOperation(args);
-}
-
 export function deleteHookRunLogsForWorktree(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
-  return store.deleteForWorktree(projectId, worktreeId);
+  try {
+    validateId(projectId, 'projectId');
+    validateId(worktreeId, 'worktreeId');
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
+  }
+  return Promise.resolve();
 }

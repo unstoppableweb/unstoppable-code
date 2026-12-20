@@ -12,6 +12,7 @@ import {
   defineCanopyStreamRegistry,
 } from '../../definitions';
 import { CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS } from './local-repositories';
+import { CloudProjectBindingSchema } from '../../../memory-sync/projects';
 import { MODEL_LIBRARY_ACCESS_VALUES } from '../../../models/model-library-access';
 import {
   CanopyErrorPayloadSchema,
@@ -423,6 +424,28 @@ export const CoreWorkspaceCoworkFileIndexGetResultSchema = z.strictObject({
 export type CoreWorkspaceCoworkFileIndexGetResult = z.output<
   typeof CoreWorkspaceCoworkFileIndexGetResultSchema
 >;
+/** The most projects one `core.workspace.projectFacts.read` call may name. */
+export const CORE_WORKSPACE_PROJECT_FACTS_MAX_IDS = 2000;
+/** Credential-free project matching facts: cloud binding and normalized origins. */
+export const CoreWorkspaceProjectFactsEntrySchema = z.strictObject({
+  cloudBinding: CloudProjectBindingSchema.nullable(),
+  repositoryRemotes: z.array(z.string().min(1).max(4_096).nullable()).max(1024),
+});
+export type CoreWorkspaceProjectFactsEntry = z.output<
+  typeof CoreWorkspaceProjectFactsEntrySchema
+>;
+export const CoreWorkspaceProjectFactsReadParamsSchema = z.strictObject({
+  workspaceIds: z.array(id).max(CORE_WORKSPACE_PROJECT_FACTS_MAX_IDS),
+});
+export type CoreWorkspaceProjectFactsReadParams = z.output<
+  typeof CoreWorkspaceProjectFactsReadParamsSchema
+>;
+export const CoreWorkspaceProjectFactsReadResultSchema = z.strictObject({
+  facts: z.record(id, CoreWorkspaceProjectFactsEntrySchema),
+});
+export type CoreWorkspaceProjectFactsReadResult = z.output<
+  typeof CoreWorkspaceProjectFactsReadResultSchema
+>;
 export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.workspace.settings.get': defineCanopyQuery({
@@ -453,6 +476,15 @@ export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
       requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
       params: z.strictObject({ workspaceId: id, cursor: id.optional() }),
       result: CoreWorkspaceCoworkFileIndexGetResultSchema,
+    }),
+    // CAN-9912: credential-free project matching facts (cloud binding and
+    // normalized repository origins) for this computer's own windows.
+    'core.workspace.projectFacts.read': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: CoreWorkspaceProjectFactsReadParamsSchema,
+      result: CoreWorkspaceProjectFactsReadResultSchema,
     }),
   });
 export const CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS =

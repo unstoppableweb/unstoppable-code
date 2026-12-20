@@ -54,6 +54,13 @@ type RequestSink = Parameters<
 
 export const SKILL_HOST_PEER_GRANT = 'core.catalog.skillHost.peer';
 export const SKILL_HOST_DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * `approvePackagePublish` alone may wait longer: main rechecks the share
+ * within a Collection import's 120 s check budget (CAN-9911). Its caller
+ * passes a timeout derived from its own deadline; every other method keeps
+ * the 30 s ceiling.
+ */
+export const SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS = 120_000;
 export const SKILL_HOST_MAX_PENDING = 64;
 
 /** Methods that only read main's state; every other method writes. */
@@ -285,12 +292,13 @@ export function createSkillHostChannel(
       return Promise.resolve({ ok: false, reason: 'unavailable' });
     if ((bound.sink.buffered?.() ?? 0) >= maxPending)
       return Promise.resolve({ ok: false, reason: 'unavailable' });
+    const ceiling =
+      method === 'approvePackagePublish'
+        ? SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS
+        : SKILL_HOST_DEFAULT_TIMEOUT_MS;
     const timeoutMs = Math.max(
       0,
-      Math.min(
-        sendOptions.timeoutMs ?? SKILL_HOST_DEFAULT_TIMEOUT_MS,
-        SKILL_HOST_DEFAULT_TIMEOUT_MS,
-      ),
+      Math.min(sendOptions.timeoutMs ?? SKILL_HOST_DEFAULT_TIMEOUT_MS, ceiling),
     );
     const requestId = ++nextRequestId;
     const deadlineAtMs = now() + timeoutMs;

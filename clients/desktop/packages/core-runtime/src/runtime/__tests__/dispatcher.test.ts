@@ -1,8 +1,10 @@
 import {
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
+  rename,
   rm,
   writeFile,
 } from 'node:fs/promises';
@@ -30,7 +32,12 @@ import {
   type CanopyQueryParams,
 } from '@canopy/protocol/canopy-core';
 
-import { CanopyOperationError, createCanopyDispatcher } from '../dispatcher';
+import {
+  attachDispatcherPreAdmissionToken,
+  CanopyOperationError,
+  consumeDispatcherNotAdmittedError,
+  createCanopyDispatcher,
+} from '../dispatcher';
 import type { CanopyHandlerContext } from '../types';
 import type { CanopyDispatcher } from '../types';
 import {
@@ -64,6 +71,7 @@ import {
   refuseUnboundedArrays,
 } from '../array-bounds';
 import * as autoDeleteCodecs from '../../node/work-entries/auto-delete-codecs';
+import * as autoDeleteStore from '../../node/work-entries/auto-delete-store';
 import * as canopyCore from '@canopy/protocol/canopy-core';
 
 const caller: CanopyCallerDescriptor = {
@@ -969,6 +977,77 @@ describe('createCanopyDispatcher', () => {
       JSON.stringify(operationError.payload),
     );
     expect(JSON.stringify(operationError)).not.toContain('runtime-only cause');
+  });
+
+  it('records a deep, frozen pre-admission proof that a wrapper cannot rewrite (CAN-9905)', async () => {
+    const dispatcher = createDispatcher();
+    await dispatcher.shutdown();
+    const [options, token] = attachDispatcherPreAdmissionToken({ caller });
+    const thrown: unknown = await dispatcher
+      .query('worker.filesystem.roots.list', rootsParams, options)
+      .catch((error: unknown) => error);
+    expect(thrown).toBeInstanceOf(CanopyOperationError);
+    if (!(thrown instanceof CanopyOperationError)) return;
+    const recordedRetry = { ...thrown.payload.retry };
+    // A wrapper adjusting the thrown error's retry in place, as it rethrows.
+    Reflect.set(thrown.payload.retry, 'kind', 'never');
+    Reflect.deleteProperty(thrown.payload.retry, 'delayMs');
+    const proof = consumeDispatcherNotAdmittedError(
+      thrown,
+      token,
+      'worker.filesystem.roots.list',
+    );
+    expect(proof?.retry).toEqual(recordedRetry);
+    expect(recordedRetry.kind).not.toBe('never');
+    expect(Object.isFrozen(proof)).toBe(true);
+    expect(Object.isFrozen(proof?.retry)).toBe(true);
+  });
+
+  it('answers a plain operation error with the one payload it validated, keeping its identity (CAN-9905)', async () => {
+    const operationError = new CanopyOperationError({
+      kind: 'not_found',
+      message: 'The requested root was not found.',
+      code: 'worker.filesystem.roots.notFound',
+      retry: { kind: 'never' },
+    });
+    let flipped = false;
+    // A nested getter that answers differently once validation has passed.
+    Reflect.set(operationError.payload, 'retry', {
+      get kind(): string {
+        return flipped ? 'same_request' : 'never';
+      },
+    });
+    const dispatcher = createDispatcher(() => {
+      throw operationError;
+    });
+    const thrown: unknown = await dispatcher
+      .query('worker.filesystem.roots.list', rootsParams, { caller })
+      .catch((error: unknown) => error);
+    expect(thrown).toBe(operationError);
+    flipped = true;
+    expect(operationError.payload.retry).toEqual({ kind: 'never' });
+    expect(Object.isFrozen(operationError.payload)).toBe(true);
+    expect(Object.isFrozen(operationError.payload.retry)).toBe(true);
+  });
+
+  it('keeps the identity and class of a host refusal subclass it pins (CAN-9905)', async () => {
+    // A host's own refusal class is recognized downstream by `instanceof`
+    // (the desktop Files route's outage refusal is one).
+    class HostOutageRefusal extends CanopyOperationError {}
+    const refusal = new HostOutageRefusal({
+      kind: 'unavailable',
+      message: 'The background service is unavailable.',
+      retry: { kind: 'same_request' },
+    });
+    const dispatcher = createDispatcher(() => {
+      throw refusal;
+    });
+    const thrown: unknown = await dispatcher
+      .query('worker.filesystem.roots.list', rootsParams, { caller })
+      .catch((error: unknown) => error);
+    expect(thrown).toBe(refusal);
+    expect(thrown).toBeInstanceOf(HostOutageRefusal);
+    expect(Object.isFrozen(refusal.payload)).toBe(true);
   });
 
   it('drains completed work and bounds/idempotently interrupts stuck work on shutdown', async () => {
@@ -2993,4 +3072,238 @@ describe('work entry auto-delete codecs', () => {
     expect(warnings).toHaveLength(1);
     expect(decArch({ version: 2, since: ISO, handled: [] })).toBeNull();
   });
+});
+
+describe('work entry auto-delete store', () => {
+  const S = autoDeleteStore;
+  const [ISO, off] = ['2026-12-19T01:00:00.000Z', '2026-12-19T01:00:00+01:00'];
+  const [MIN, can] = ['2026-12-19T01:00Z', 'cancelledBeforeCommit'];
+  const CID = '11111111-1111-4111-8111-111111111111';
+  const [H1, H2, W] = ['1'.repeat(40), '2'.repeat(40), { workspaceId: 'ws-1' }];
+  type A = autoDeleteCodecs.AutoDeleteArm;
+  type CA = Extract<A, { armedBy: object }>;
+  type St = autoDeleteStore.WorkEntryAutoDeleteStore;
+  type Dep = Partial<autoDeleteStore.AutoDeleteStoreDeps>;
+  type P = Promise<unknown>;
+  const u = { targetKind: 'worktree', mode: 'delete', state: 'armed' } as const;
+  const u1 = { teardown: 'error', unmergedLocalBranchDelete: 'ask' } as const;
+  const b = { ...u, ...u1, armedAt: ISO, identity: { createdAt: ISO } };
+  const ch = { ...b, armedBy: { chatId: 'c1' } };
+  const m = (t: string, h: string): A => ({ ...b, targetId: t, mergedHead: h });
+  const c = (t: string, o?: Partial<CA>): CA => ({ ...ch, targetId: t, ...o });
+  const rej = async (p: P, x: string): P =>
+    expect(await p.catch((e: unknown) => JSON.stringify(e))).toContain(x);
+  const wr = (f: string, v: unknown): P => writeFile(f, JSON.stringify(v));
+  const k = (t: string, h: string): string => `ws-1/${t}/${ISO}/${h}`;
+  const sn = (a: string, x: string): Promise<[string, string]> =>
+    Promise.all([readFile(a, 'utf8'), readFile(x, 'utf8')]);
+  const withS = async (
+    fn: (st: St, aF: string, f: string) => P,
+    o?: (aF: string, get: () => St) => Dep,
+  ): Promise<void> => {
+    const r = await mkdtemp(join(tmpdir(), 'canopy-ad-s4a-'));
+    const aF = join(r, 'archive-on-merge.json');
+    const f = join(r, 'workspaces', 'ws-1', 'work-entry-auto-delete.json');
+    const st: St = S.createWorkEntryAutoDeleteStore({
+      dataRoot: r,
+      platform: process.platform,
+      guardBotStorage: () => Promise.resolve(),
+      warn: () => undefined,
+      ...o?.(aF, () => st),
+    });
+    try {
+      await fn(st, aF, f);
+    } finally {
+      await rm(r, { recursive: true, force: true });
+    }
+  };
+  it('runs queue, cancel, bots, UTC, Imp #2(a), caps, resolve', async () => {
+    const hold = Promise.withResolvers<void>();
+    let [n, last] = [0, ''];
+    const opt = (_aF: string, get: () => St): Dep => ({
+      guardBotStorage: (w, t) => {
+        last = `${w}:${t[0]}`;
+        if (w === 'bad-bot') throw new Error('off');
+        return Promise.resolve();
+      },
+      renameFile: async (a, to) => {
+        if (++n === 1) await hold.promise;
+        await rename(a, to);
+        if (n === 5) get().cancel({ requestId: 'r-post' });
+      },
+    });
+    await withS(async (st, aF, f) => {
+      const up = (w: string, t: string, arm: A, requestId?: string): P =>
+        st.set({ mode: 'upsert', workspaceId: w, targetId: t, arm, requestId });
+      const cn = (id: string): boolean =>
+        st.cancel({ requestId: id }).cancelled;
+      const rd = (): Promise<string> => readFile(aF, 'utf8');
+      const p1 = up('ws-1', 't1', c('t1'), 'r1');
+      const p2 = up('ws-1', 't2', c('t2'), 'r2');
+      const [lp, c2] = [st.list(W), cn('r2')];
+      await rej(up('ws-1', 'tx', c('tx'), 'r1'), 'invalid_argument');
+      hold.resolve();
+      await Promise.all([p1, rej(p2, can)]);
+      expect([c2, (await lp).arms.length, cn('rp')]).toEqual([true, 1, false]);
+      await rej(st.disarm({ ...W, targetId: 't1', requestId: 'rp' }), can);
+      for (let i = 0; i < 1_024; i++) cn(`k${i}`);
+      await up('bot--0123456789abcdefghjkmnpqrs', 'tb', c('tb'));
+      expect(S.isStrictUtcAutoDeleteMergeKey(`w/t/${off}/${H1}`)).toBe(false);
+      expect(cn('k0') && cn('k1') && /app-workspaces/.test(last)).toBe(true);
+      const z = (j: number): string => `${ISO.slice(0, -1)}${'0'.repeat(j)}Z`;
+      const a: unknown[] = [m('t1', H1), m('t2', H2)];
+      a.push({ ...m('l1', H1), armedAt: z(45) });
+      a.push({ ...m('l3', H1), identity: { createdAt: z(2_020) } });
+      a.push({ ...m('m1', H1), armedAt: MIN, identity: { createdAt: MIN } });
+      await wr(f, { version: 1, arms: a });
+      const [kB, dB] = ['keep-branch', 'delete-branch'] as const;
+      const aw = { state: 'awaiting-branch-confirmation' as const };
+      const r0 = [m('t1', H1), c('l1'), c('b2', { ...aw, branchAnswer: kB })];
+      r0.push(c('b1', { ...aw, confirmationId: CID }));
+      await st.set({ mode: 'replace-workspace', ...W, arms: r0 });
+      expect(await rd()).toContain(JSON.stringify([k('t2', H2), k('l1', H1)]));
+      await rej(st.disarm({ ...W, targetId: 'l3' }), 'failed_precondition');
+      const d = await st.disarm({ ...W, targetId: 'm1', requestId: 'r-post' });
+      expect(await rd()).toContain(`ws-1/m1/${MIN}/${H1}`);
+      for (const [targetId, answer, confirmationId, exp] of [
+        ['b1', kB, CID.replace(/1/g, '2'), { legacyReset: false }],
+        ['b2', kB, CID, { legacyReset: true }],
+        ['b1', dB, CID, { status: 'resolved', arm: { branchAnswer: dB } }],
+      ] as const) {
+        const p = { ...W, targetId, answer, confirmationId };
+        expect(await st.resolveBranch(p)).toMatchObject(exp);
+      }
+      const x = (await st.list(W)).arms.find((y) => y.targetId === 'b2');
+      expect(x?.state === 'armed' && !x.branchAnswer && d.disarmed).toBe(true);
+      const sCap = await sn(aF, f);
+      const tenK = Array.from({ length: 10_000 }, (_, i) => c(`u-${i}`));
+      const rep = st.set({ mode: 'replace-workspace', ...W, arms: tenK });
+      await rej(rep, 'invalid_argument');
+      expect(await sn(aF, f)).toEqual(sCap);
+      await wr(aF, { version: 1, since: ISO, handled: Array<null>(50_001) });
+      const s50 = await sn(aF, f);
+      await rej(st.disarm({ ...W, targetId: 't1' }), 'handledMergeLimit');
+      expect(await sn(aF, f)).toEqual(s50);
+      await wr(f, { version: 1, arms: Array<null>(10_001) });
+      await rej(st.list(W), 'failed_precondition');
+      const bl = st.list({ workspaceId: 'bad-bot', checkBotStorage: true });
+      await rej(bl, 'botStorageUnavailable');
+    }, opt);
+  });
+
+  it('fails closed on oversized v1 archive key', async () =>
+    withS(async (st, aF, f) => {
+      await st.set({ mode: 'upsert', ...W, targetId: 't1', arm: m('t1', H1) });
+      const handled = [k('old', H2), 'k'.repeat(2_049)];
+      await wr(aF, { version: 1, since: ISO, handled });
+      const before = await sn(aF, f);
+      await rej(st.disarm({ ...W, targetId: 't1' }), 'failed_precondition');
+      expect(await sn(aF, f)).toEqual(before);
+    }));
+
+  it('revalidates lease after archive commit', async () => {
+    let rev = false;
+    const ac = new AbortController();
+    const tL = (): void => {
+      if (rev) throw new Error('lost');
+    };
+    const sL = (): void => (rev ? ac.abort() : undefined);
+    const opt = (aF: string): Dep => ({
+      renameFile: async (a, to) => {
+        await rename(a, to);
+        if (to === aF) rev = true;
+      },
+    });
+    await withS(async (st, aF) => {
+      const arms = [m('t1', H1), m('t2', H2)];
+      await st.set({ mode: 'replace-workspace', ...W, arms });
+      const d1 = st.disarm({ ...W, targetId: 't1' }, { checkLease: tL });
+      await rej(d1, 'outcomeUnknown');
+      rev = false;
+      // A caller cancel or deadline after the archive commit is not lease
+      // loss: the live lease lets the companion arms write finish.
+      const e2 = { signal: ac.signal, checkLease: sL };
+      const d2 = await st.disarm({ ...W, targetId: 't2' }, e2);
+      expect(d2).toMatchObject({ disarmed: true });
+      const [ar, ls] = await Promise.all([readFile(aF, 'utf8'), st.list(W)]);
+      expect(ar.includes(k('t1', H1)) && ar.includes(k('t2', H2))).toBe(true);
+      expect(ls.arms.map((x) => x.targetId)).toEqual(['t1']);
+    }, opt);
+  });
+
+  it('reports outcomeUnknown when a write fails after its rename', async () => {
+    let failSync = false;
+    const opt = (): Dep => ({
+      openDirectory: async (d, fl) => {
+        const h = await open(d, fl);
+        return {
+          stat: (o) => h.stat(o),
+          sync: () =>
+            failSync
+              ? Promise.reject(Object.assign(new Error('io'), { code: 'EIO' }))
+              : h.sync(),
+          close: () => h.close(),
+        };
+      },
+    });
+    await withS(async (st, aF, f) => {
+      await st.set({ mode: 'replace-workspace', ...W, arms: [m('t1', H1)] });
+      failSync = true;
+      // Archive rename lands, then its directory sync fails.
+      const d = st.disarm({ ...W, targetId: 't1' });
+      await rej(d, 'outcomeUnknown');
+      await rej(st.disarm({ ...W, targetId: 't1' }), 'unavailable');
+      expect(await readFile(aF, 'utf8')).toContain(k('t1', H1));
+      // Arms-only write: the rename lands, then the sync fails.
+      const up = st.set({ mode: 'upsert', ...W, targetId: 'c1', arm: c('c1') });
+      await rej(up, 'outcomeUnknown');
+      expect(await readFile(f, 'utf8')).toContain('"c1"');
+    }, opt);
+  });
+
+  it('restarts a missing cutoff at now and bounds file reads', async () => {
+    const NOW = '2026-12-20T00:00:00.000Z';
+    await withS(
+      async (st, aF, f) => {
+        await st.set({
+          mode: 'upsert',
+          ...W,
+          targetId: 't1',
+          arm: m('t1', H1),
+        });
+        await st.disarm({ ...W, targetId: 't1' });
+        expect(JSON.parse(await readFile(aF, 'utf8'))).toMatchObject({
+          since: NOW,
+          handled: [k('t1', H1)],
+        });
+        await wr(f, { version: 1, arms: [c('x'.repeat(4_096))] });
+        await rej(st.list(W), 'failed_precondition');
+      },
+      (): Dep => ({ nowIso: () => NOW, maxReadBytes: 2_048 }),
+    );
+  });
+
+  it('keeps a year-0000 leap-day arm', () => {
+    const leap = '0000-02-29T00:00:00.000Z';
+    expect(autoDeleteCodecs.isAutoDeleteIsoTimestamp(leap)).toBe(true);
+    expect(
+      autoDeleteCodecs.isAutoDeleteIsoTimestamp(leap.replace('0000', '1900')),
+    ).toBe(false);
+    const a = { ...c('t1'), armedAt: leap, identity: { createdAt: leap } };
+    expect(autoDeleteCodecs.decodeDiskArm(a)).not.toBeNull();
+  });
+
+  it('resolveBranch disarm removes minute-resolution v1 arm', async () =>
+    withS(async (st, aF, f) => {
+      await st.set({ mode: 'upsert', ...W, targetId: 't1', arm: c('t1') });
+      const stA = 'awaiting-branch-confirmation';
+      const m2 = { ...m('m2', H1), armedAt: MIN, identity: { createdAt: MIN } };
+      await wr(f, { version: 1, arms: [c('t1'), { ...m2, state: stA }] });
+      const p = { ...W, targetId: 'm2', answer: 'disarm' as const };
+      const exp = { status: 'disarmed', previousArm: null };
+      expect(await st.resolveBranch(p)).toEqual(exp);
+      expect(await readFile(aF, 'utf8')).toContain(`ws-1/m2/${MIN}/${H1}`);
+      expect(await readFile(f, 'utf8')).not.toContain('"m2"');
+      expect(await st.resolveBranch(p)).toEqual({ status: 'noop' });
+    }));
 });

@@ -173,6 +173,11 @@ export interface CoreWorktreeReadModuleOptions {
   >;
   /** Absent where this composition cannot list repositories. */
   readonly listRepoEntries?: WorktreeRepoEntriesLister;
+  /** Whether a summary regeneration is currently queued or running on the daemon. */
+  readonly isSummaryPending?: (scope: {
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+  }) => boolean;
 }
 
 /**
@@ -183,7 +188,7 @@ export interface CoreWorktreeReadModuleOptions {
 export function createCoreWorktreeReadModule(
   options: CoreWorktreeReadModuleOptions,
 ): RuntimeModule {
-  const { dataRoot, authorityId, listRepoEntries } = options;
+  const { dataRoot, authorityId, listRepoEntries, isSummaryPending } = options;
   const readEffective = createWorktreeEffectiveReader({
     dataRoot,
     ...options.effective,
@@ -216,7 +221,11 @@ export function createCoreWorktreeReadModule(
             parsed.workspaceId,
             parsed.worktreeId,
           );
-          return projectCoreSummaryGetResult(parsed, file, false);
+          return projectCoreSummaryGetResult(
+            parsed,
+            file,
+            isSummaryPending?.(parsed) ?? false,
+          );
         },
         'core.worktree.summary.get': async ({
           workspaceId,

@@ -1,6 +1,13 @@
-import type { CloudAccountAuthority } from './authority';
+import type {
+  CloudAccountAuthority,
+  CloudAccountChangeNotice,
+} from './authority';
 import { applyCloudAccountHeader } from './gateway-authorization';
 import { hasCloudAccountCredential } from './record';
+import {
+  createJsonFieldOmitter,
+  type JsonOmitFeed,
+} from './streaming-json-omit';
 import { LABS_EXPERIMENTS_VERSION_HEADER } from '@canopy/protocol/experiments';
 import {
   LEDGER_MIRROR_CAPABILITIES_HEADER,
@@ -128,6 +135,14 @@ export interface CloudAccountRequest {
   readonly expectedAccountId?: string;
   /** Per-request deadline, 1 ms to 120 s; the port's default otherwise. */
   readonly timeoutMs?: number;
+  /**
+   * Optional per-request cap for 2xx response bodies, 1 B to
+   * {@link CLOUD_ACCOUNT_REQUEST_MAX_RESPONSE_BYTES}. Defaults to the port's
+   * configured cap ({@link CLOUD_ACCOUNT_MAX_RESPONSE_BYTES}).
+   */
+  readonly maxResponseBytes?: number;
+  /** Top-level JSON object keys to omit while streaming a 2xx response over `maxResponseBytes`. */
+  readonly omitOversizedJsonFields?: readonly string[];
   readonly signal?: AbortSignal;
   /**
    * When true, two 401s evict custody (each fenced to the generation the
@@ -172,6 +187,8 @@ export interface CloudAccountResponse {
   readonly etag?: string;
   readonly requestId?: string;
   readonly retryAfterMs?: number;
+  /** True when `omitOversizedJsonFields` omitted oversized top-level fields. */
+  readonly omittedJsonFields?: boolean;
 }
 
 export type CloudAccountRequestResult =
@@ -191,14 +208,32 @@ export interface CloudAccountRequestPort {
   /** What `request` would present now, without a request. */
   current(): Promise<CloudAccountRequestIdentity>;
   request(input: CloudAccountRequest): Promise<CloudAccountRequestResult>;
-  /** Account change, sign-out, eviction or custody invalidation. */
-  onAccountChanged(listener: () => void): () => void;
+  /**
+   * Account change, sign-out, eviction or custody invalidation. A notice
+   * raised by a save carries that save's probe; custody invalidation carries
+   * none.
+   */
+  onAccountChanged(
+    listener: (notice?: CloudAccountChangeNotice) => void,
+  ): () => void;
 }
 
 export const CLOUD_ACCOUNT_REQUEST_TIMEOUT_MS = 30_000;
 export const CLOUD_ACCOUNT_REQUEST_MAX_TIMEOUT_MS = 120_000;
 export const CLOUD_ACCOUNT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+/** Upper bound for per-request response caps (e.g. full shared-plan detail with 5 MiB diagrams + 1 MiB content). */
+export const CLOUD_ACCOUNT_REQUEST_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES = 16 * 1024;
+/**
+ * A reply read with omitted fields keeps at most `maxResponseBytes`, so its
+ * memory never grows with the reply; this cap and the request deadline bound
+ * only how long it streams. It is set far above the largest shared-plan
+ * detail seen, so a committed write's reply is read rather than lost.
+ */
+const MAX_STREAMED_OMIT_BYTES = 1024 * 1024 * 1024;
+/** Nesting allowed in any value of a reply read with omitted fields. */
+const MAX_STREAMED_OMIT_DEPTH = 64;
+const OMIT_FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_REQUEST_ID_LENGTH = 128;
 const METHODS: ReadonlySet<string> = new Set([
   'GET',
@@ -339,7 +374,14 @@ function parseRetryAfterMs(header: string | null): number | undefined {
 async function readBounded(
   response: Response,
   maxBytes: number,
-): Promise<{ readonly text: string; readonly truncated: boolean }> {
+  omitFields?: readonly string[],
+  apiKey?: string,
+): Promise<{
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly omitted?: boolean;
+  readonly echoed?: boolean;
+}> {
   if (!response.body) return { text: '', truncated: false };
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -350,8 +392,19 @@ async function readBounded(
       if (next.done) break;
       total += next.value.byteLength;
       if (total > maxBytes) {
-        void reader.cancel().catch(() => undefined);
-        return { text: '', truncated: true };
+        if (!omitFields?.length) {
+          void reader.cancel().catch(() => undefined);
+          return { text: '', truncated: true };
+        }
+        chunks.push(next.value);
+        return await streamOmitFields(
+          reader,
+          chunks,
+          total,
+          maxBytes,
+          new Set(omitFields),
+          apiKey ?? '',
+        );
       }
       chunks.push(next.value);
     }
@@ -359,6 +412,70 @@ async function readBounded(
     reader.releaseLock();
   }
   return { text: Buffer.concat(chunks).toString('utf8'), truncated: false };
+}
+
+async function streamOmitFields(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  initialChunks: readonly Uint8Array[],
+  initialBytes: number,
+  maxKeptBytes: number,
+  omitSet: ReadonlySet<string>,
+  apiKey: string,
+): Promise<{
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly omitted?: boolean;
+  readonly echoed?: boolean;
+}> {
+  const fail = (
+    echoed = false,
+  ): {
+    readonly text: string;
+    readonly truncated: boolean;
+    readonly echoed?: boolean;
+  } => {
+    void reader.cancel().catch(() => undefined);
+    return { text: '', truncated: true, ...(echoed ? { echoed: true } : {}) };
+  };
+  if (initialBytes > MAX_STREAMED_OMIT_BYTES) return fail();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const omitter = createJsonFieldOmitter({
+    omit: omitSet,
+    maxKeptBytes,
+    maxDepth: MAX_STREAMED_OMIT_DEPTH,
+    apiKey,
+  });
+  // Decoding is the only step that throws here: malformed UTF-8 refuses the
+  // reply. A stream error (timeout, cancel) propagates like any other read.
+  const feed = (chunk: Uint8Array | undefined): JsonOmitFeed => {
+    let piece: string;
+    try {
+      piece = chunk
+        ? decoder.decode(chunk, { stream: true })
+        : decoder.decode();
+    } catch {
+      return 'fail';
+    }
+    return omitter.feed(piece);
+  };
+  let totalBytes = initialBytes;
+  for (const chunk of initialChunks) {
+    const s = feed(chunk);
+    if (s !== 'ok') return fail(s === 'echo');
+  }
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    if ((totalBytes += next.value.byteLength) > MAX_STREAMED_OMIT_BYTES)
+      return fail();
+    const s = feed(next.value);
+    if (s !== 'ok') return fail(s === 'echo');
+  }
+  const tail = feed(undefined);
+  if (tail !== 'ok') return fail(tail === 'echo');
+  const done = omitter.finish();
+  if (done.kind !== 'ok') return fail(done.kind === 'echo');
+  return { text: done.text, truncated: false, omitted: true };
 }
 
 /** The request fields, copied once: later caller mutation changes nothing. */
@@ -373,6 +490,8 @@ interface Snapshot {
   readonly expectedCredentialGeneration: number | undefined;
   readonly expectedAccountId: string | undefined;
   readonly timeoutMs: number;
+  readonly maxResponseBytes: number | undefined;
+  readonly omitOversizedJsonFields: readonly string[] | undefined;
   readonly signal: AbortSignal | undefined;
   readonly requireValidated401: boolean;
   readonly keepRefusalStatusOnBodyError: boolean;
@@ -395,6 +514,8 @@ function snapshot(
     expectedCredentialGeneration,
     expectedAccountId,
     timeoutMs = defaultTimeoutMs,
+    maxResponseBytes,
+    omitOversizedJsonFields: rawOmitFields,
     signal,
     requireValidated401 = false,
     keepRefusalStatusOnBodyError = false,
@@ -427,6 +548,29 @@ function snapshot(
     timeoutMs > CLOUD_ACCOUNT_REQUEST_MAX_TIMEOUT_MS
   )
     return refused('invalid_request');
+  if (
+    maxResponseBytes !== undefined &&
+    (!Number.isSafeInteger(maxResponseBytes) ||
+      maxResponseBytes < 1 ||
+      maxResponseBytes > CLOUD_ACCOUNT_REQUEST_MAX_RESPONSE_BYTES)
+  )
+    return refused('invalid_request');
+  let omitOversizedJsonFields: readonly string[] | undefined;
+  if (rawOmitFields !== undefined) {
+    if (
+      !Array.isArray(rawOmitFields) ||
+      rawOmitFields.length === 0 ||
+      rawOmitFields.length > 8
+    )
+      return refused('invalid_request');
+    const copied: string[] = [];
+    for (const f of rawOmitFields) {
+      if (typeof f !== 'string' || !OMIT_FIELD_PATTERN.test(f))
+        return refused('invalid_request');
+      copied.push(f);
+    }
+    omitOversizedJsonFields = copied;
+  }
   let body: string | undefined;
   if (rawBody !== undefined && method !== 'GET') {
     try {
@@ -447,6 +591,8 @@ function snapshot(
     expectedCredentialGeneration,
     expectedAccountId,
     timeoutMs,
+    maxResponseBytes,
+    omitOversizedJsonFields,
     signal,
     requireValidated401,
     keepRefusalStatusOnBodyError,
@@ -502,7 +648,15 @@ export function echoesDecoded(
 }
 
 export function createCloudAccountRequestPort(options: {
-  readonly authority: CloudAccountAuthority;
+  readonly authority: Pick<
+    CloudAccountAuthority,
+    | 'read'
+    | 'beginProbe'
+    | 'isProbeSuperseded'
+    | 'recordCredentialRejected'
+    | 'onAccountChanged'
+    | 'onCustodyInvalidated'
+  >;
   /** Null when the build has no Cloud: every request refuses `no_cloud`. */
   readonly baseUrl: string | null;
   readonly fetch?: typeof fetch;
@@ -591,7 +745,9 @@ export function createCloudAccountRequestPort(options: {
       };
     },
 
-    onAccountChanged(listener: () => void): () => void {
+    onAccountChanged(
+      listener: (notice?: CloudAccountChangeNotice) => void,
+    ): () => void {
       const offChanged = options.authority.onAccountChanged(listener);
       const offCustody = options.authority.onCustodyInvalidated?.(listener);
       return (): void => {
@@ -806,11 +962,24 @@ export function createCloudAccountRequestPort(options: {
         void response.body?.cancel().catch(() => undefined);
         return { ...meta, body: null };
       }
-      let read: { readonly text: string; readonly truncated: boolean };
+      const responseLimit =
+        request.maxResponseBytes !== undefined
+          ? options.maxResponseBytes !== undefined
+            ? Math.min(request.maxResponseBytes, options.maxResponseBytes)
+            : request.maxResponseBytes
+          : maxBytes;
+      let read: {
+        readonly text: string;
+        readonly truncated: boolean;
+        readonly omitted?: boolean;
+        readonly echoed?: boolean;
+      };
       try {
         read = await readBounded(
           response,
-          ok ? maxBytes : MAX_ERROR_RESPONSE_BYTES,
+          ok ? responseLimit : MAX_ERROR_RESPONSE_BYTES,
+          ok ? request.omitOversizedJsonFields : undefined,
+          held.apiKey,
         );
       } catch {
         request.signal?.throwIfAborted();
@@ -822,9 +991,13 @@ export function createCloudAccountRequestPort(options: {
           response.status <= 499
         )
           return { ...meta, body: null };
+        // A body that broke off proves nothing about a write: the caller
+        // reconciles it with Cloud before acknowledging or resending.
         return unreachable();
       }
-      if (echoes(read.text, held.apiKey)) return refused('invalid_response');
+      const unusable = (): CloudAccountRequestRefusal =>
+        refused('invalid_response');
+      if (read.echoed || echoes(read.text, held.apiKey)) return unusable();
       const json = (response.headers.get('content-type') ?? '')
         .toLowerCase()
         .includes('json');
@@ -833,13 +1006,16 @@ export function createCloudAccountRequestPort(options: {
         try {
           parsed = JSON.parse(read.text);
         } catch {
-          if (ok) return refused('invalid_response');
+          if (ok) return unusable();
         }
-      } else if (ok && read.truncated) return refused('invalid_response');
-      if (echoesDecoded(parsed, held.apiKey))
-        return refused('invalid_response');
+      } else if (ok && read.truncated) return unusable();
+      if (echoesDecoded(parsed, held.apiKey)) return unusable();
       if (!ok && !json) parsed = null;
-      return { ...meta, body: parsed };
+      return {
+        ...meta,
+        body: parsed,
+        ...(read.omitted ? { omittedJsonFields: true } : {}),
+      };
     },
   };
 }

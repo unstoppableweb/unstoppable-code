@@ -248,6 +248,7 @@ export const PlanImportParamsSchema = z.strictObject({
   /** Omitted, the import is recorded as the person's, as it always was. */
   initiationSource: PlanInitiationSourceSchema.optional(),
 });
+export type PlanImportParams = z.output<typeof PlanImportParamsSchema>;
 export const PlanImportResultSchema = z.strictObject({
   plan: PlanRecordSchema,
 });
@@ -429,6 +430,9 @@ export const PlanRecordWriteResultSchema = z.strictObject({
 });
 
 const text = z.string().max(1_000_000);
+/** Bounded comment caps shared by the daemon protocol and hosted read path. */
+export const MAX_PLAN_COMMENT_THREADS = 1_000;
+export const MAX_PLAN_COMMENTS_PER_THREAD = 2_000;
 /** Comment threads (CAN-9910), bounded; unknown fields are stripped. */
 export const PlanCommentThreadsSchema = z
   .array(
@@ -463,10 +467,10 @@ export const PlanCommentThreadsSchema = z
             submittedToChat: z.boolean().optional(),
           }),
         )
-        .max(1_000),
+        .max(MAX_PLAN_COMMENTS_PER_THREAD),
     }),
   )
-  .max(1_000);
+  .max(MAX_PLAN_COMMENT_THREADS);
 
 /** Exactly one of the renderer's `commentThreads` or an agent's `reply`. */
 export const PlanCommentsSaveParamsSchema = z.strictObject({
@@ -528,3 +532,72 @@ export const PlanCommentsRefreshResultSchema = z.strictObject({
   plan: z.record(z.string(), z.unknown()).nullable(),
   changed: z.boolean(),
 });
+
+// --- Sharing (CAN-9910) ------------------------------------------------------
+
+export const PlanShareScopeSchema = z.enum(['private', 'team', 'organization']);
+export type PlanShareScopeParam = z.output<typeof PlanShareScopeSchema>;
+
+export const PlanShareParamsSchema = z.strictObject({
+  scope: PlanScopeSchema,
+  planId: id,
+  shareScope: PlanShareScopeSchema.optional(),
+  teamId: id.optional(),
+  organizationId: id.optional(),
+});
+export type PlanShareParams = z.output<typeof PlanShareParamsSchema>;
+
+export const PlanUnshareParamsSchema = z.strictObject({
+  scope: PlanScopeSchema,
+  planId: id,
+});
+export type PlanUnshareParams = z.output<typeof PlanUnshareParamsSchema>;
+
+export const PlanShareSyncParamsSchema = z.strictObject({
+  scope: PlanScopeSchema,
+  planId: id,
+});
+export type PlanShareSyncParams = z.output<typeof PlanShareSyncParamsSchema>;
+
+export const PlanShareResultSchema = z.strictObject({
+  /** The updated stored plan record, or null when the scope lacks it. */
+  plan: z.record(z.string(), z.unknown()).nullable(),
+});
+export type PlanShareResult = z.output<typeof PlanShareResultSchema>;
+
+export const PlanShareSyncResultSchema = z.strictObject({
+  /** True when a debounced sync was scheduled or recorded for the shared plan. */
+  queued: z.boolean(),
+});
+export type PlanShareSyncResult = z.output<typeof PlanShareSyncResultSchema>;
+
+export const PlanShareEventsParamsSchema = z.strictObject({
+  /** Resume after this cursor; omitted or null starts from now. */
+  cursor: CanopyStreamCursorSchema.nullable().optional(),
+});
+export type PlanShareEventsParams = z.output<
+  typeof PlanShareEventsParamsSchema
+>;
+
+export const PlanShareEventSchema = z.strictObject({
+  type: z.literal('plan.updated'),
+  scope: PlanScopeSchema,
+  plan: z.record(z.string(), z.unknown()),
+});
+export type PlanShareEvent = z.output<typeof PlanShareEventSchema>;
+
+export const PLAN_SHARE_CLOUD_ERROR_CODES = [
+  'cloud-not-configured',
+  'missing-api-key',
+  'unsupported-capability',
+  'http-error',
+  'network-error',
+  'invalid-response',
+] as const;
+
+export const PLAN_SHARE_FAILURE_STAGES = [
+  'prepare',
+  'access',
+  'publish',
+  'finish',
+] as const;

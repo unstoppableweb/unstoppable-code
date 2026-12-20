@@ -69,6 +69,27 @@ export function withWorkflowScopeAccess(
         recentEntries: withoutHiddenWorkflowEntries(overview.recentEntries),
       };
     },
+    // The overview is filtered synchronously, so the pinned owners of its
+    // workflow rows are looked up first, from the unfiltered rows: a cold
+    // cache never hides the pinned owner's own rows. The lookup runs inside
+    // the model's read, so rows a write or purge changes meanwhile are
+    // read again rather than returned.
+    readAuditOverview: async () => {
+      const lookUpOwners = (
+        overview: ReturnType<ObservabilityReadModel['loadAuditOverview']>,
+      ): Promise<void> => resolveWorkflowScopeOwners(overview.recentEntries);
+      let overview: ReturnType<ObservabilityReadModel['loadAuditOverview']>;
+      if (model.readAuditOverview) {
+        overview = await model.readAuditOverview(lookUpOwners);
+      } else {
+        await lookUpOwners(model.loadAuditOverview());
+        overview = model.loadAuditOverview();
+      }
+      return {
+        ...overview,
+        recentEntries: withoutHiddenWorkflowEntries(overview.recentEntries),
+      };
+    },
     loadHistory: async (request): Promise<AgentAuditHistoryResponse> => {
       // Pages are picked and their cursor built from every row, so hidden
       // rows are skipped here: pages are filled from the following ones,
@@ -237,10 +258,10 @@ export function createCoreObservabilityAdapter(
   };
   const resolve = async (): Promise<CoreObservabilityHandlers> =>
     (await load()).handlers;
-  // The overview is filtered synchronously, so the pinned owners of its
-  // workflow rows are looked up first, from the unfiltered rows: a cold
-  // cache never hides the pinned owner's own rows from an overview it then
-  // has no reason to read again.
+  // The stream's opening overview is filtered synchronously, so the pinned
+  // owners of its workflow rows are looked up first, from the unfiltered
+  // rows: a cold cache never hides the pinned owner's own rows from an
+  // overview it then has no reason to read again.
   const resolveWithOverviewOwners =
     async (): Promise<CoreObservabilityHandlers> => {
       const { service, handlers } = await load();
@@ -288,11 +309,12 @@ export function createCoreObservabilityAdapter(
           params,
           context,
         ),
+      // The overview's owners are looked up on the rows it reads.
       'core.observability.summary.get': async (params, context) =>
-        (params.kind === 'overview'
-          ? await resolveWithOverviewOwners()
-          : await resolve()
-        ).queries['core.observability.summary.get'](params, context),
+        (await resolve()).queries['core.observability.summary.get'](
+          params,
+          context,
+        ),
     },
     streams: {
       'core.observability.audit.events': async (params, context, sink) => {

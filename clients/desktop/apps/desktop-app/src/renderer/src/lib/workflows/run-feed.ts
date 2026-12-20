@@ -66,6 +66,11 @@ export interface RunFeedNames {
    * `undefined` while Bots is off or the Bot is deleted.
    */
   readonly bot: (botId: string) => string | undefined;
+  /**
+   * A workflow's name by its ID, for a schedule that stored only the ID.
+   * Optional: a caller without the workflow list leaves it out.
+   */
+  readonly pipeline?: (pipelineId: string) => string | undefined;
   /** Where a watcher reports, such as `canopy · Inbox chat`. */
   readonly watcherDestination: (
     watcher: AppAdvisorWatcherSummary,
@@ -321,7 +326,15 @@ function automationActionPhrases(
       };
     }
     case 'worktree_pipeline': {
-      const name = action.pipelineName ?? action.pipelineId;
+      // Never show the workflow's ID: with no name known, say "a workflow".
+      const name = action.pipelineName ?? names.pipeline?.(action.pipelineId);
+      if (name === undefined) {
+        return {
+          running: 'Running a workflow',
+          done: 'Ran a workflow',
+          failed: 'The workflow failed',
+        };
+      }
       return {
         running: `Running workflow ${name}`,
         done: `Workflow ${name} finished`,

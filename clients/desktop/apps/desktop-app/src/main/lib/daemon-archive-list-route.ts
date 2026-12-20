@@ -8,13 +8,19 @@ import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
+  type ArchivedContainerListChangesRequest,
+  type ArchivedContainerListChangesResponse,
+  type ArchivedContainerReadChangeDiffRequest,
+  type ArchivedContainerReadChangeDiffResponse,
   type ArchivedContainerRefreshPullRequestsResponse,
+  type ArchivedContainerSummary,
 } from '@canopy/desktop-shared/types';
 import {
   ARCHIVE_GRANTS,
   type ArchiveChatGetParams,
   type ArchiveChatGetResult,
   type ArchiveContainerListResult,
+  type ArchiveWorkEntryListResult,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -176,7 +182,9 @@ function isLapsedLease(error: unknown): boolean {
   return (
     payload?.kind === 'not_found' &&
     payload.code !== 'core.archive.container.notFound' &&
-    payload.code !== 'core.archive.chat.notFound'
+    payload.code !== 'core.archive.chat.notFound' &&
+    payload.code !== 'core.archive.changes.fileNotFound' &&
+    payload.code !== 'core.archive.workEntry.projectNotFound'
   );
 }
 
@@ -289,6 +297,147 @@ export function refreshArchivedPullRequestsInDaemon(
       return { repos, fetchedAt };
     });
   return readInDaemon(workspaceId, read, local);
+}
+
+/**
+ * CAN-9912: full desktop archived container summaries for a local window's
+ * project folder, from the daemon on selected hosts; returns null only when
+ * unselected, not a project folder, or unoffered by an attached-only daemon.
+ * An outage or lapsed lease is refused unavailable with nothing read locally.
+ */
+export function listArchivedContainerSummariesInDaemon(
+  workspaceId: string,
+): Promise<{
+  containers: ArchivedContainerSummary[];
+  expiredIds: string[];
+} | null> {
+  if (!selectDaemonArchiveListRead() || !isProjectFolderId(workspaceId)) {
+    return Promise.resolve(null);
+  }
+  return readInDaemon(
+    workspaceId,
+    () =>
+      readOnSession('core.archive.container.summaries.list', async (client) => {
+        const { containers, expiredIds } = await client.query(
+          'core.archive.container.summaries.list',
+          { workspaceId },
+        );
+        return { containers, expiredIds };
+      }),
+    () => Promise.resolve(null),
+  );
+}
+
+/**
+ * CAN-9912: paginated archived Git changed files for a local window's project
+ * folder, from the daemon on selected hosts; falls back to `inProcess` only
+ * when unselected, not a project folder, or unoffered by an attached daemon.
+ */
+export function listArchivedContainerChangesInDaemon(
+  request: ArchivedContainerListChangesRequest,
+  inProcess: () => Promise<ArchivedContainerListChangesResponse>,
+): Promise<ArchivedContainerListChangesResponse> {
+  if (!selectDaemonArchiveListRead() || !isProjectFolderId(request.projectId)) {
+    return inProcess();
+  }
+  return readInDaemon(
+    request.projectId,
+    () =>
+      readOnSession('core.archive.container.changes.list', async (client) => {
+        const { files, totalCount, nextCursor, truncated } = await client.query(
+          'core.archive.container.changes.list',
+          {
+            workspaceId: request.projectId,
+            archiveId: request.containerId,
+            ...(request.cursor !== undefined ? { cursor: request.cursor } : {}),
+            ...(request.limit !== undefined ? { limit: request.limit } : {}),
+          },
+        );
+        return { files, totalCount, nextCursor, truncated };
+      }),
+    inProcess,
+  );
+}
+
+/**
+ * CAN-9912: archived Git file diff for a local window's project folder, from
+ * the daemon on selected hosts; falls back to `inProcess` only when unselected,
+ * not a project folder, or unoffered by an attached daemon.
+ */
+export function readArchivedContainerChangeDiffInDaemon(
+  request: ArchivedContainerReadChangeDiffRequest,
+  inProcess: () => Promise<ArchivedContainerReadChangeDiffResponse>,
+): Promise<ArchivedContainerReadChangeDiffResponse> {
+  if (!selectDaemonArchiveListRead() || !isProjectFolderId(request.projectId)) {
+    return inProcess();
+  }
+  return readInDaemon(
+    request.projectId,
+    () =>
+      readOnSession(
+        'core.archive.container.changeDiff.read',
+        async (client) => {
+          const {
+            oldValue,
+            newValue,
+            filePath,
+            source,
+            truncated,
+            binary,
+            imagePreview,
+          } = await client.query('core.archive.container.changeDiff.read', {
+            workspaceId: request.projectId,
+            archiveId: request.containerId,
+            repoId: request.repoId,
+            filePath: request.filePath,
+          });
+          return {
+            oldValue,
+            newValue,
+            filePath,
+            source,
+            truncated,
+            binary,
+            ...(imagePreview !== undefined ? { imagePreview } : {}),
+          };
+        },
+      ),
+    inProcess,
+  );
+}
+
+/**
+ * CAN-9912 (work-entries:list-archived): a cowork project's archived and
+ * deleted Work Entries and its archived legacy chats, from the daemon on the
+ * list's gate and session. `inProcess` answers only where the daemon serves
+ * none: an unselected host, a daemon that does not advertise the read, or a
+ * cowork home whose chats are still legacy files (main reads those, as their
+ * only migrator). An outage is unavailable, never read in process; the
+ * daemon's projectNotFound is the answer.
+ */
+export async function listArchivedWorkEntriesInDaemon(
+  workspaceId: string,
+  inProcess: () => Promise<ArchiveWorkEntryListResult>,
+): Promise<ArchiveWorkEntryListResult> {
+  if (!selectDaemonArchiveListRead() || !isProjectFolderId(workspaceId))
+    return inProcess();
+  try {
+    return await readInDaemon(
+      workspaceId,
+      () =>
+        readOnSession('core.archive.workEntry.list', (client) =>
+          client.query('core.archive.workEntry.list', { workspaceId }),
+        ),
+      inProcess,
+    );
+  } catch (error) {
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.code === 'core.archive.workEntry.legacyChats'
+    )
+      return inProcess();
+    throw error;
+  }
 }
 
 /**

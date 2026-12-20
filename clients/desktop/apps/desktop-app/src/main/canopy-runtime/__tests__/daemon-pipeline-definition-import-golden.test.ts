@@ -1,5 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { registerPipelineWorktreeReadsDesktopSuite } from './pipeline-worktree-reads-desktop-suite';
+import { registerAutomationManageDesktopSuite } from './automation-manage-desktop-suite';
+import { registerSummaryRouteDesktopSuite } from './summary-route-desktop-suite';
 import * as path from 'node:path';
 import {
   createCanopyDispatcher,
@@ -248,9 +250,13 @@ import {
   type WorkspaceContextBroadcast,
 } from '../../lib/workspace-context-service';
 import { readWorkspaceContextSnapshotForIpc } from '../../ipc/workspace-context';
+import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import * as CanopyCloudAccountStore from '../../lib/canopy-cloud-account-store';
 import * as DesktopPaths from '../../lib/paths';
 import * as HostedFeatures from '../../local-only/hosted-features';
+import * as DaemonMcpAccountRoute from '../../lib/daemon-mcp-account-route';
+import * as AccountMcpMainRoute from '../../mcp/account-mcp-main-route';
+import * as WorktreeSettingsAccess from '../electron-daemon-worktree-settings-access';
 import * as WorktreeUpdate from '../../lib/worktree-update';
 import { onSidebarItemGroupsChanged } from '../../lib/sidebar-item-groups';
 import { afterSave as worktreeSettingsAfterSave } from '../electron-daemon-worktree-settings-access';
@@ -9126,6 +9132,174 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
     },
   );
 
+  // CAN-10590: a daemon advertising useHere revision 2 resolves stored
+  // legacy account refs itself, for the fenced account main names, so main
+  // sends every add. Below it, or where main reads the account list in
+  // process, main keeps deciding a legacy add on its own read.
+  it("sends use here directly with the fenced account to a resolving daemon, and keeps the legacy decision for an older daemon or main's own list", async () => {
+    const electron = await import('electron');
+    const { registerRecommendedConnectorsHandlers } =
+      await import('../../ipc/recommended-connectors');
+    const handlers = new Map<
+      string,
+      (event: unknown, request: unknown) => Promise<unknown>
+    >();
+    const handle = jest.spyOn(electron.ipcMain, 'handle').mockImplementation(((
+      channel: string,
+      handler: (event: unknown, request: unknown) => Promise<unknown>,
+    ) => {
+      handlers.set(channel, handler);
+    }) as never);
+    const mockedRegister = jest.mocked(registerIpcHandler);
+    const previousImpl = mockedRegister.getMockImplementation();
+    mockedRegister.mockImplementation(
+      jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+        '../../ipc/register',
+      ).registerIpcHandler,
+    );
+    try {
+      registerRecommendedConnectorsHandlers({
+        dispatcher: { instruction: jest.fn() } as never,
+        resolveCaller: () => windowCaller,
+      });
+    } finally {
+      if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+      else mockedRegister.mockReset();
+      handle.mockRestore();
+    }
+    const useHere = handlers.get(IPC_CHANNELS.recommendedConnectorsUseHere);
+    if (!useHere) throw new Error('use-here handler missing');
+    let revision = 2;
+    const instruction = jest.fn(() => Promise.resolve({ outcome: 'added' }));
+    const routeSelected = jest
+      .spyOn(DaemonMcpAccountRoute, 'isDaemonMcpAccountReadRouteSelected')
+      .mockReturnValue(true);
+    let decided: unknown;
+    // The project as main reads it: still the owner the request names.
+    let owner = { organizationId: 'ORG-1', projectId: 'p-1' };
+    const spies = [
+      routeSelected,
+      jest
+        .spyOn(WorkspacePersistence, 'prepareDaemonPluginDefaultsSave')
+        .mockImplementation((_workspaceId, change) => {
+          // The stored bytes hold a legacy ref.
+          decided =
+            typeof change === 'function'
+              ? change(
+                  {
+                    version: 1,
+                    type: 'multi-repo',
+                    repos: [],
+                    owner: {
+                      type: 'organization',
+                      ...owner,
+                      instanceId: 'instance-1',
+                      bindingGeneration: 1,
+                    },
+                  } as never,
+                  { holdsLegacyAccountMcpRefs: true },
+                )
+              : change;
+          return Promise.resolve('golden-preimage');
+        }),
+      jest
+        .spyOn(WebCoreCalls, 'requireRecommendationAccount')
+        .mockResolvedValue('golden-account'),
+      jest.spyOn(WebCoreCalls, 'isRecommendationAccount').mockReturnValue(true),
+      jest
+        .spyOn(CanopyCloudAccountStore, 'withSignedInCanopyCloudAccount')
+        .mockImplementation(((
+          accepts: (signedIn: { accountId: string; apiKey: string }) => boolean,
+          run: () => unknown,
+        ) =>
+          accepts({ accountId: 'fenced-account', apiKey: 'k' })
+            ? run()
+            : undefined) as never),
+      jest
+        .spyOn(DaemonMcpCuratedRoute, 'selectDaemonMcpCuratedPeer')
+        .mockReturnValue(true),
+      jest
+        .spyOn(DaemonMcpCuratedRoute, 'onDaemonSession')
+        .mockImplementation((async (
+          run: (session: unknown) => Promise<unknown>,
+        ) =>
+          run({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (): boolean => true,
+              schemaRevisions: new Map([
+                ['core.catalog.recommendedConnectors.useHere', revision],
+              ]),
+            },
+          })) as never),
+      jest
+        .spyOn(WorkspacePluginDefaults, 'prepareLegacyMcpAccountAdd')
+        .mockResolvedValue({ kind: 'skipped', skipped: 'alreadySelected' }),
+      jest
+        .spyOn(WorktreeSettingsAccess, 'afterSave')
+        .mockResolvedValue(undefined),
+    ];
+    const request = {
+      accountKey: 'a'.repeat(64),
+      projectId: 'golden-ws',
+      ref: { serverId: 'linear', configId: 'cfg-1' },
+      replaceConfigIds: [],
+      expectedOwner: { organizationId: 'org-1', projectId: 'p-1' },
+    };
+    const ipcEvent = { sender: { id: 11, isDestroyed: (): boolean => false } };
+    try {
+      await expect(useHere(ipcEvent, request)).resolves.toMatchObject({
+        ok: true,
+        outcome: 'added',
+      });
+      expect(
+        WorkspacePluginDefaults.prepareLegacyMcpAccountAdd,
+      ).not.toHaveBeenCalled();
+      expect(decided).toBe(WorkspacePersistence.NORMALIZE_PROJECT_CHATS);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.catalog.recommendedConnectors.useHere',
+        request,
+        expect.objectContaining({
+          metadata: {
+            pluginDefaultsPreimage: 'golden-preimage',
+            expectedCloudAccountId: 'fenced-account',
+          },
+        }),
+      );
+      // A project bound to another owner since the recommendation was read:
+      // main normalizes none of its chats, and the daemon answers the add.
+      for (const changed of [
+        { organizationId: 'org-2', projectId: 'p-1' },
+        { organizationId: 'org-1', projectId: 'p-2' },
+      ]) {
+        owner = changed;
+        decided = undefined;
+        instruction.mockClear();
+        await useHere(ipcEvent, request);
+        expect(decided).toBeNull();
+        expect(instruction).toHaveBeenCalledTimes(1);
+      }
+      owner = { organizationId: 'org-1', projectId: 'p-1' };
+      // An older daemon, or main reading the list in process: main decides.
+      for (const older of [true, false]) {
+        instruction.mockClear();
+        revision = older ? 1 : 2;
+        routeSelected.mockReturnValue(older);
+        await expect(useHere(ipcEvent, request)).resolves.toMatchObject({
+          ok: true,
+          outcome: 'skipped',
+        });
+        expect(instruction).not.toHaveBeenCalled();
+      }
+      expect(
+        WorkspacePluginDefaults.prepareLegacyMcpAccountAdd,
+      ).toHaveBeenCalledTimes(2);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
   it('keeps Cowork outage payloads unchanged and propagates a throwing successful Cowork afterSave once', async () => {
     const refreshError = new Error('cowork refresh failed');
     const afterSave = jest.fn(() => Promise.reject(refreshError));
@@ -10770,6 +10944,601 @@ describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a
     expect(remoteDispatch).toHaveBeenCalledTimes(1);
     expect(instruction).not.toHaveBeenCalled();
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+  });
+});
+
+describe("a window's default plugins and Cowork saves with legacy account refs (CAN-10590)", () => {
+  /*
+   * A daemon advertising the operation's account refs revision resolves
+   * legacy `account:` refs from its own list, for the account the save
+   * started signed in as, so main sends them raw; an older daemon gets
+   * main's canonical selections. An account switch while the daemon session
+   * is set up never moves the save to the new account: a daemon on it
+   * refuses the named account's list and keeps the refs as sent.
+   */
+  const PLUGINS = 'core.workspace.plugins.update';
+  const COWORK = 'core.workspace.cowork.update';
+  const legacyRef = { serverId: 'account:conn-1', configId: 'default' };
+  const deletedRef = { serverId: 'account:deleted', configId: 'default' };
+  const linear = { serverId: 'linear', configId: 'default' };
+  const plugins = (
+    mcpServerRefs: { serverId: string; configId: string }[],
+  ): ChatTabPluginSelections => ({
+    collectionIds: [],
+    skillRefs: [],
+    pluginRefs: [],
+    mcpServerRefs,
+  });
+  const legacy = plugins([legacyRef]);
+  const mapped = plugins([linear]);
+  // Built per request, as each IPC handler builds them.
+  const commands = (): ReturnType<typeof projectedWorkspaceGuardedCommands> =>
+    projectedWorkspaceGuardedCommands({
+      caller: localCaller(new FakeSender(13)),
+      dispatcher: { instruction: jest.fn() } as never,
+    });
+  type Sent = [
+    string,
+    {
+      workspaceId: string;
+      change?: unknown;
+      settings?: unknown;
+      _meta?: { idempotencyKey: string };
+    },
+    { metadata: Record<string, unknown> },
+  ];
+  const instruction = jest.fn((...[name, params]: Sent) => {
+    CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+      name === PLUGINS ? PLUGINS : COWORK
+    ].params.parse(params);
+    return Promise.resolve(
+      name === PLUGINS
+        ? { workspaceId: params.workspaceId, written: true }
+        : { workspaceId: params.workspaceId },
+    );
+  });
+  const sent = (call: number): Sent => {
+    const at = instruction.mock.calls[call];
+    if (!at) throw new Error(`no send ${call}`);
+    return at;
+  };
+  const normalize = jest.fn((): Promise<void> => Promise.resolve());
+  let revisions = new Map<string, number>();
+  let signedIn: string | null = 'account-a';
+  // The account switched to while the daemon session is set up, if any.
+  let switchesTo: string | null = 'account-b';
+  // Main's list at its boundary: the account's connection maps its ref; a
+  // deleted one has no row, so its ref is dropped.
+  const conn1 = {
+    id: 'conn-1',
+    serverKey: linear.serverId,
+    configId: linear.configId,
+    displayName: 'Linear',
+    status: 'CONNECTED' as const,
+    routeId: 'route-1',
+    enabledTools: null,
+    kind: 'CURATED' as const,
+  };
+  let root = '';
+  let previous: string | undefined;
+  let closeStore: (() => Promise<void>) | undefined;
+  let unregister: () => void = () => undefined;
+  let spies: jest.SpyInstance[] = [];
+
+  beforeEach(async () => {
+    previous = process.env.CANOPY_DATA_DIR;
+    root = mkdtempSync(join(tmpdir(), 'legacy-refs-'));
+    const manifests = {
+      'legacy-multi': { type: 'multi-repo', defaultPluginSelections: mapped },
+      'legacy-cowork': { type: 'cowork', cowork: {} },
+    };
+    for (const [id, manifest] of Object.entries(manifests)) {
+      mkdirSync(join(root, 'workspaces', id), { recursive: true });
+      writeFileSync(
+        join(root, 'workspaces', id, 'workspace.json'),
+        JSON.stringify({ version: 1, repos: [], ...manifest }),
+      );
+    }
+    writeFileSync(
+      join(root, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: Object.entries(manifests).map(([id, { type }], order) => ({
+          id,
+          name: id,
+          type,
+          color: '#7C3AED',
+          collapsed: false,
+          order,
+        })),
+      }),
+    );
+    process.env.CANOPY_DATA_DIR = root;
+    const { installRoutedW5GoldenStore } =
+      await import('../../lib/__tests__/fixtures/w5-routed-golden-store');
+    closeStore = await installRoutedW5GoldenStore();
+    signedIn = 'account-a';
+    switchesTo = 'account-b';
+    spies = [
+      jest
+        .spyOn(CanopyCloudAccountStore, 'peekCanopyCloudAccountId')
+        .mockImplementation(() => signedIn),
+      jest
+        .spyOn(HostedFeatures, 'accountMcpConnectionsAvailable')
+        .mockReturnValue(true),
+      jest
+        .spyOn(DaemonMcpAccountRoute, 'isDaemonMcpAccountReadRouteSelected')
+        .mockReturnValue(true),
+      jest
+        .spyOn(AccountMcpMainRoute, 'listAccountMcpConnectionsOnMain')
+        .mockResolvedValue([conn1]),
+    ];
+    WorkspacePersistence.setBeforeProjectPluginDefaultsChangeHandler(normalize);
+    unregister = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'win32',
+        session: () => {
+          if (switchesTo !== null) signedIn = switchesTo;
+          return Promise.resolve({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' && (name === PLUGINS || name === COWORK),
+              schemaRevisions: revisions,
+            },
+          } as unknown as DaemonWorktreeSettingsClient);
+        },
+        unreachableReason: () => null,
+        readWorktreeRevision: () => Promise.resolve(null),
+      }),
+    );
+  });
+  afterEach(async () => {
+    unregister();
+    for (const spy of spies) spy.mockRestore();
+    WorkspacePersistence.setBeforeProjectPluginDefaultsChangeHandler(undefined);
+    await closeStore?.();
+    if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+    jest.clearAllMocks();
+  });
+
+  const saveDefaults = (
+    defaultPluginSelections: ChatTabPluginSelections,
+  ): ReturnType<ReturnType<typeof commands>['updatePlugins']> =>
+    commands().updatePlugins({
+      workspaceId: 'legacy-multi',
+      source: 'workspace_settings',
+      change: { kind: 'setDefaults', defaultPluginSelections },
+    });
+
+  it('sends a settings save raw with the account it started under to a resolving daemon, canonical to an older one, and a resend keeps its first payload across either skew', async () => {
+    for (const [first, second] of [
+      [3, 2],
+      [2, 3],
+    ] as const) {
+      instruction.mockClear();
+      normalize.mockClear();
+      revisions = new Map([[PLUGINS, first]]);
+      signedIn = 'account-a';
+      // An older daemon's canonical selections are main's for the same
+      // account; a switch there keeps the refs (tested below).
+      switchesTo = first === 3 ? 'account-b' : null;
+      instruction.mockRejectedValueOnce(new Error('lost reply'));
+      await expect(saveDefaults(legacy)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      revisions = new Map([[PLUGINS, second]]);
+      signedIn = 'account-a';
+      await expect(saveDefaults(legacy)).resolves.toMatchObject({
+        written: true,
+      });
+      // One payload and preimage per key, whichever daemon answers.
+      expect(sent(1)).toEqual(sent(0));
+      const [, params, options] = sent(0);
+      if (first === 3) {
+        expect(params.change).toMatchObject({
+          kind: 'setDefaults',
+          defaultPluginSelections: { mcpServerRefs: [legacyRef] },
+        });
+        expect(options.metadata.expectedCloudAccountId).toBe('account-a');
+        // Raw legacy refs always normalize the chats.
+        expect(normalize).toHaveBeenCalledTimes(1);
+      } else {
+        expect(params.change).toMatchObject({
+          kind: 'setDefaults',
+          defaultPluginSelections: { mcpServerRefs: [linear] },
+        });
+        expect(options.metadata).not.toHaveProperty('expectedCloudAccountId');
+        // Main's canonical defaults are the stored ones: no chat changes.
+        expect(normalize).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it("never replays one account's lost settings save for another: an unkeyed resend after an account switch is its own save, a keyed one keeps its key and payload", async () => {
+    revisions = new Map([[PLUGINS, 3]]);
+    const callerKey = '0b6f3c2e-8d4a-4f1b-9c7e-5a2d1e3f4b6c';
+    for (const idempotencyKey of [undefined, callerKey]) {
+      instruction.mockClear();
+      const save = (
+        account: string,
+      ): ReturnType<ReturnType<typeof commands>['updatePlugins']> => {
+        signedIn = account;
+        return commands().updatePlugins({
+          workspaceId: 'legacy-multi',
+          source: 'workspace_settings',
+          ...(idempotencyKey !== undefined && { idempotencyKey }),
+          change: { kind: 'setDefaults', defaultPluginSelections: legacy },
+        });
+      };
+      instruction.mockRejectedValueOnce(new Error('lost reply'));
+      await expect(save('account-a')).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      await expect(save('account-b')).resolves.toMatchObject({
+        written: true,
+      });
+      const key = (call: number): string | undefined =>
+        sent(call)[1]._meta?.idempotencyKey;
+      if (idempotencyKey === undefined) {
+        expect(key(1)).not.toBe(key(0));
+        expect(sent(0)[2].metadata.expectedCloudAccountId).toBe('account-a');
+        expect(sent(1)[2].metadata.expectedCloudAccountId).toBe('account-b');
+        // Account A's own resend still replays its first attempt.
+        await expect(save('account-a')).resolves.toMatchObject({
+          written: true,
+        });
+        expect(sent(2)).toEqual(sent(0));
+      } else {
+        expect(key(0)).toBe(callerKey);
+        expect(sent(1)).toEqual(sent(0));
+      }
+    }
+  });
+
+  it('prepares one payload for overlapping settings saves that share a retry key, and prepares again after that preparation fails', async () => {
+    revisions = new Map([[PLUGINS, 3]]);
+    // Only the first read finds the daemon's list serving the account, so a
+    // second preparation would send another payload under the same key.
+    let reads = 0;
+    jest
+      .mocked(DaemonMcpAccountRoute.isDaemonMcpAccountReadRouteSelected)
+      .mockImplementation(() => ++reads === 1);
+    // Both requests arrive before either's daemon session is set up.
+    const overlapping = [commands(), commands()];
+    await expect(
+      Promise.all(
+        overlapping.map((request) =>
+          request.updatePlugins({
+            workspaceId: 'legacy-multi',
+            source: 'workspace_settings',
+            change: { kind: 'setDefaults', defaultPluginSelections: legacy },
+          }),
+        ),
+      ),
+    ).resolves.toEqual([
+      expect.objectContaining({ written: true }),
+      expect.objectContaining({ written: true }),
+    ]);
+    expect(instruction).toHaveBeenCalledTimes(2);
+    expect(sent(1)).toEqual(sent(0));
+    expect(sent(0)[2].metadata.expectedCloudAccountId).toBe('account-a');
+    expect(normalize).toHaveBeenCalledTimes(1);
+
+    // A failed preparation sent nothing, so the key's held attempt must not
+    // keep replaying the failure: the caller's retry prepares again.
+    instruction.mockClear();
+    const callerKey = '1b6f3c2e-8d4a-4f1b-9c7e-5a2d1e3f4b6c';
+    const transient = new CanopyOperationError({
+      kind: 'unavailable',
+      message: 'Manifest read failed.',
+      retry: { kind: 'same_idempotency_key' },
+    });
+    const prepare = WorkspacePersistence.prepareDaemonPluginDefaultsSave;
+    const preparations = jest
+      .spyOn(WorkspacePersistence, 'prepareDaemonPluginDefaultsSave')
+      .mockImplementationOnce(() => Promise.reject(transient))
+      .mockImplementation((...args) => prepare(...args));
+    spies.push(preparations);
+    const keyed = (): ReturnType<
+      ReturnType<typeof commands>['updatePlugins']
+    > =>
+      commands().updatePlugins({
+        workspaceId: 'legacy-multi',
+        source: 'workspace_settings',
+        idempotencyKey: callerKey,
+        change: { kind: 'setDefaults', defaultPluginSelections: legacy },
+      });
+    await expect(Promise.allSettled([keyed(), keyed()])).resolves.toEqual([
+      { status: 'rejected', reason: transient },
+      { status: 'rejected', reason: transient },
+    ]);
+    expect(preparations).toHaveBeenCalledTimes(1);
+    expect(instruction).not.toHaveBeenCalled();
+    await expect(keyed()).resolves.toMatchObject({ written: true });
+    expect(preparations).toHaveBeenCalledTimes(2);
+    expect(sent(0)[1]._meta?.idempotencyKey).toBe(callerKey);
+  });
+
+  it("sends a resolving daemon main's own selections without an account when main reads the list in process, and the refs unchanged when the build has no account connections", async () => {
+    revisions = new Map([[PLUGINS, 3]]);
+    switchesTo = null;
+    for (const [gate, refs] of [
+      [DaemonMcpAccountRoute.isDaemonMcpAccountReadRouteSelected, [linear]],
+      [HostedFeatures.accountMcpConnectionsAvailable, [legacyRef]],
+    ] as const) {
+      instruction.mockClear();
+      normalize.mockClear();
+      jest.mocked(gate).mockReturnValue(false);
+      await expect(saveDefaults(legacy)).resolves.toMatchObject({
+        written: true,
+      });
+      jest.mocked(gate).mockReturnValue(true);
+      const [, params, options] = sent(0);
+      expect(params.change).toMatchObject({
+        defaultPluginSelections: { mcpServerRefs: refs },
+      });
+      expect(options.metadata).not.toHaveProperty('expectedCloudAccountId');
+      // Main's mapped defaults are the stored ones; kept legacy refs aren't.
+      expect(normalize).toHaveBeenCalledTimes(refs[0] === linear ? 0 : 1);
+    }
+  });
+
+  it("never waits for main's account list when the daemon resolves the refs, on a settings save, its resend or a Cowork save's default plugins; an older daemon still gets main's canonical selections", async () => {
+    revisions = new Map([
+      [PLUGINS, 3],
+      [COWORK, 4],
+    ]);
+    const mainList = jest.mocked(
+      AccountMcpMainRoute.listAccountMcpConnectionsOnMain,
+    );
+    instruction.mockRejectedValueOnce(new Error('lost reply'));
+    await expect(saveDefaults(legacy)).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    signedIn = 'account-a';
+    await expect(saveDefaults(legacy)).resolves.toMatchObject({
+      written: true,
+    });
+    signedIn = 'account-a';
+    const request = commands();
+    await request.updateCoworkSettings({
+      projectId: 'legacy-cowork',
+      presets: [{ id: 'p1', name: 'One', pluginSelections: legacy }],
+    });
+    await request.admitCoworkDefaultPlugins({
+      workspaceId: 'legacy-cowork',
+      defaultPluginSelections: legacy,
+    })();
+    expect(instruction.mock.calls.map(([name]) => name)).toEqual([
+      PLUGINS,
+      PLUGINS,
+      COWORK,
+      PLUGINS,
+    ]);
+    expect(sent(1)).toEqual(sent(0));
+    for (const call of [0, 3])
+      expect(sent(call)[1].change).toMatchObject({
+        defaultPluginSelections: { mcpServerRefs: [legacyRef] },
+      });
+    expect(
+      instruction.mock.calls.map(
+        ([, , options]) => options.metadata.expectedCloudAccountId,
+      ),
+    ).toEqual(['account-a', 'account-a', 'account-a', 'account-a']);
+    expect(mainList).not.toHaveBeenCalled();
+
+    instruction.mockClear();
+    revisions = new Map([
+      [PLUGINS, 2],
+      [COWORK, 3],
+    ]);
+    signedIn = 'account-a';
+    switchesTo = null;
+    await expect(saveDefaults(legacy)).resolves.toMatchObject({
+      written: true,
+    });
+    await commands().admitCoworkDefaultPlugins({
+      workspaceId: 'legacy-cowork',
+      defaultPluginSelections: legacy,
+    })();
+    for (const call of [0, 1]) {
+      expect(sent(call)[1].change).toMatchObject({
+        defaultPluginSelections: { mcpServerRefs: [linear] },
+      });
+      expect(sent(call)[2].metadata).not.toHaveProperty(
+        'expectedCloudAccountId',
+      );
+    }
+    expect(mainList).toHaveBeenCalledTimes(2);
+  });
+
+  it("never replays one account's lost Cowork save for another: an unkeyed resend of legacy presets after an account switch is its own save, a keyed one keeps its key and payload", async () => {
+    revisions = new Map([[COWORK, 4]]);
+    const callerKey = '2b6f3c2e-8d4a-4f1b-9c7e-5a2d1e3f4b6c';
+    for (const [idempotencyKey, selections] of [
+      [undefined, legacy],
+      [callerKey, legacy],
+      // Without legacy refs the account decides nothing: a replay.
+      [undefined, mapped],
+    ] as const) {
+      instruction.mockClear();
+      const save = (
+        account: string,
+      ): ReturnType<ReturnType<typeof commands>['updateCoworkSettings']> => {
+        signedIn = account;
+        return commands().updateCoworkSettings({
+          projectId: 'legacy-cowork',
+          ...(idempotencyKey !== undefined && { idempotencyKey }),
+          presets: [{ id: 'p1', name: 'One', pluginSelections: selections }],
+        });
+      };
+      instruction.mockRejectedValueOnce(new Error('lost reply'));
+      await expect(save('account-a')).rejects.toThrow();
+      await save('account-b');
+      const key = (call: number): string | undefined =>
+        sent(call)[1]._meta?.idempotencyKey;
+      if (idempotencyKey === undefined && selections === legacy) {
+        expect(key(1)).not.toBe(key(0));
+        expect(sent(0)[2].metadata.expectedCloudAccountId).toBe('account-a');
+        expect(sent(1)[2].metadata.expectedCloudAccountId).toBe('account-b');
+        // Account A's own resend still replays its first attempt.
+        await save('account-a');
+        expect(sent(2)).toEqual(sent(0));
+      } else {
+        expect(sent(1)).toEqual(sent(0));
+        if (idempotencyKey !== undefined) expect(key(0)).toBe(callerKey);
+      }
+    }
+  });
+
+  it('sends the canonical list when only it is within the wire limit, to either daemon, rather than refusing the save', async () => {
+    const atLimit = Array.from({ length: 1_000 }, (_, i) => ({
+      serverId: `server-${i}`,
+      configId: 'cfg',
+    }));
+    switchesTo = null;
+    for (const revision of [2, 3]) {
+      instruction.mockClear();
+      revisions = new Map([[PLUGINS, revision]]);
+      await expect(
+        saveDefaults(plugins([...atLimit, deletedRef])),
+      ).resolves.toMatchObject({ written: true });
+      const [, params, options] = sent(0);
+      expect(params.change).toMatchObject({
+        defaultPluginSelections: { mcpServerRefs: atLimit },
+      });
+      expect(options.metadata).not.toHaveProperty('expectedCloudAccountId');
+    }
+  });
+
+  it("names the account a Cowork save started under, not one switched to during the daemon session's setup", async () => {
+    revisions = new Map([
+      [PLUGINS, 3],
+      [COWORK, 4],
+    ]);
+    const presets = [{ id: 'p1', name: 'One', pluginSelections: legacy }];
+    await commands().updateCoworkSettings({
+      projectId: 'legacy-cowork',
+      presets,
+    });
+    expect(sent(0)[0]).toBe(COWORK);
+    expect(sent(0)[1].settings).toMatchObject({
+      presets: [{ pluginSelections: { mcpServerRefs: [legacyRef] } }],
+    });
+    expect(sent(0)[2].metadata.expectedCloudAccountId).toBe('account-a');
+  });
+
+  it('names the account a request arrived under when it switches before the save runs, as a queued project save waits', async () => {
+    revisions = new Map([
+      [PLUGINS, 3],
+      [COWORK, 4],
+    ]);
+    // One chat-project update's commands, built when its request arrives.
+    signedIn = 'account-a';
+    const request = commands();
+    signedIn = 'account-b';
+    await request.updateCoworkSettings({
+      projectId: 'legacy-cowork',
+      presets: [{ id: 'p1', name: 'One', pluginSelections: legacy }],
+    });
+    const save = request.admitCoworkDefaultPlugins({
+      workspaceId: 'legacy-cowork',
+      defaultPluginSelections: legacy,
+    });
+    await save();
+    signedIn = 'account-a';
+    const settings = commands();
+    signedIn = 'account-b';
+    await settings.updatePlugins({
+      workspaceId: 'legacy-multi',
+      source: 'project_settings',
+      change: { kind: 'setDefaults', defaultPluginSelections: legacy },
+    });
+    expect(instruction.mock.calls.map(([name]) => name)).toEqual([
+      COWORK,
+      PLUGINS,
+      PLUGINS,
+    ]);
+    expect(sent(0)[1].settings).toMatchObject({
+      presets: [{ pluginSelections: { mcpServerRefs: [legacyRef] } }],
+    });
+    for (const call of [1, 2])
+      expect(sent(call)[1].change).toMatchObject({
+        defaultPluginSelections: { mcpServerRefs: [legacyRef] },
+      });
+    expect(
+      instruction.mock.calls.map(
+        ([, , options]) => options.metadata.expectedCloudAccountId,
+      ),
+    ).toEqual(['account-a', 'account-a', 'account-a']);
+  });
+
+  it("keeps an older daemon's legacy refs unchanged, never mapped against another account's list, when the account switches during the daemon session's setup", async () => {
+    revisions = new Map([
+      [PLUGINS, 2],
+      [COWORK, 3],
+    ]);
+    // Only account A has the connection: B's list would drop A's ref.
+    const mainList = jest
+      .mocked(AccountMcpMainRoute.listAccountMcpConnectionsOnMain)
+      .mockImplementation(() =>
+        Promise.resolve(signedIn === 'account-a' ? [conn1] : []),
+      );
+    // Signed in as A, or signed out, when the request arrives.
+    for (const arrival of ['account-a', null]) {
+      instruction.mockClear();
+      normalize.mockClear();
+      mainList.mockClear();
+      signedIn = arrival;
+      switchesTo = arrival === null ? 'account-a' : 'account-b';
+      await expect(saveDefaults(legacy)).resolves.toMatchObject({
+        written: true,
+      });
+      signedIn = arrival;
+      const request = commands();
+      await request.updateCoworkSettings({
+        projectId: 'legacy-cowork',
+        defaultPresetId: 'p1',
+        presets: [{ id: 'p1', name: 'One', pluginSelections: legacy }],
+      });
+      signedIn = arrival;
+      await request.admitCoworkDefaultPlugins({
+        workspaceId: 'legacy-cowork',
+        defaultPluginSelections: legacy,
+      })();
+      expect(instruction.mock.calls.map(([name]) => name)).toEqual([
+        PLUGINS,
+        COWORK,
+        PLUGINS,
+      ]);
+      for (const call of [0, 2]) {
+        expect(sent(call)[1].change).toMatchObject({
+          defaultPluginSelections: { mcpServerRefs: [legacyRef] },
+        });
+        expect(sent(call)[2].metadata).not.toHaveProperty(
+          'expectedCloudAccountId',
+        );
+      }
+      expect(sent(1)[1].settings).toMatchObject({
+        presets: [{ pluginSelections: { mcpServerRefs: [legacyRef] } }],
+      });
+      // The kept refs differ from the stored defaults: the chats normalize.
+      expect(normalize).toHaveBeenCalled();
+    }
+    // Without a switch, the arrival account's own list maps them.
+    instruction.mockClear();
+    signedIn = 'account-a';
+    switchesTo = null;
+    await expect(saveDefaults(legacy)).resolves.toMatchObject({
+      written: true,
+    });
+    expect(sent(0)[1].change).toMatchObject({
+      defaultPluginSelections: { mcpServerRefs: [linear] },
+    });
   });
 });
 
@@ -13184,3 +13953,8 @@ describe('daemon execution status get route (CAN-9907 R208)', () => {
 
 // CAN-9910: desktop worktree pipeline and execution read routes.
 registerPipelineWorktreeReadsDesktopSuite();
+// CAN-9910 W611: the Automations page routes through core-daemon.
+registerAutomationManageDesktopSuite();
+
+// CAN-9910: desktop worktree summary write routes on core-daemon.
+registerSummaryRouteDesktopSuite();

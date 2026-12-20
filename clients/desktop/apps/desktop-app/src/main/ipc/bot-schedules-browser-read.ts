@@ -52,13 +52,17 @@ export interface BotSchedulesBrowserReadDependencies {
 
 const UNREADABLE: RemoteBotSchedulesReadReply = { status: 'unreadable' };
 
-/** Main's target read, as the Library and the Bots count take it. */
+/**
+ * Main's target read, as the Library and the Bots count take it, routed
+ * through core-daemon's `core.automation.manage.list` (CAN-9910 W625).
+ */
 export async function listBotScheduleSources(): Promise<
   readonly TargetedBotScheduleSource[]
 > {
-  const { listAutomationsForCaller } = await import('./automations');
+  const { automationManageDaemon } =
+    await import('../automations/daemon-automation-manage-route');
   return (
-    await listAutomationsForCaller({
+    await automationManageDaemon.list({
       includeWorkflowTargets: true,
       scope: 'selected-context',
     })

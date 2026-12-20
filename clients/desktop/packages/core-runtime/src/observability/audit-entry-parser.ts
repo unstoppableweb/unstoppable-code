@@ -53,6 +53,79 @@ const OBSERVED_COST_REASON_LOOKUP: ReadonlyMap<
   Object.values(OBSERVED_COST_REASON_VALUES).map((reason) => [reason, reason]),
 );
 
+type AuditModelSource = NonNullable<AgentAuditEntry['modelSource']>;
+type AuditExecutionHarness = NonNullable<AgentAuditEntry['executionHarness']>;
+type AuditChatMode = NonNullable<AgentAuditEntry['chatMode']>;
+
+/*
+ * Persisted enum fields, each mapped to itself. The exhaustive `Record`s make a
+ * new value a compile error here instead of a field that silently disappears
+ * when the row is read back from disk.
+ */
+const MODEL_SOURCE_VALUES: Record<AuditModelSource, AuditModelSource> = {
+  'claude-managed': 'claude-managed',
+  'codex-managed': 'codex-managed',
+  'cursor-managed': 'cursor-managed',
+  'copilot-managed': 'copilot-managed',
+  'antigravity-managed': 'antigravity-managed',
+  'opencode-managed': 'opencode-managed',
+  'ai-gateway': 'ai-gateway',
+  ollama: 'ollama',
+};
+const EXECUTION_HARNESS_VALUES: Record<
+  AuditExecutionHarness,
+  AuditExecutionHarness
+> = {
+  claude: 'claude',
+  codex: 'codex',
+  cursor: 'cursor',
+  opencode: 'opencode',
+  copilot: 'copilot',
+  antigravity: 'antigravity',
+};
+const CHAT_MODE_VALUES: Record<AuditChatMode, AuditChatMode> = {
+  canopy: 'canopy',
+  terminal: 'terminal',
+};
+
+function enumLookup<T extends string>(
+  values: Record<T, T>,
+): ReadonlyMap<string, T> {
+  return new Map(Object.values<T>(values).map((value) => [value, value]));
+}
+
+/** `Map`s so inherited `Object.prototype` keys never parse as values. */
+const MODEL_SOURCE_LOOKUP = enumLookup(MODEL_SOURCE_VALUES);
+const EXECUTION_HARNESS_LOOKUP = enumLookup(EXECUTION_HARNESS_VALUES);
+const CHAT_MODE_LOOKUP = enumLookup(CHAT_MODE_VALUES);
+
+function lookupEnum<T extends string>(
+  lookup: ReadonlyMap<string, T>,
+  value: unknown,
+): T | undefined {
+  return typeof value === 'string' ? lookup.get(value) : undefined;
+}
+
+/** The persisted fields only `{ complete: true }` keeps. */
+function readPersistedRowFields(
+  value: Record<string, unknown>,
+  entry: AgentAuditEntry,
+): void {
+  const modelSource = lookupEnum(MODEL_SOURCE_LOOKUP, value.modelSource);
+  if (modelSource !== undefined) entry.modelSource = modelSource;
+  const executionHarness = lookupEnum(
+    EXECUTION_HARNESS_LOOKUP,
+    value.executionHarness,
+  );
+  if (executionHarness !== undefined) entry.executionHarness = executionHarness;
+  const chatMode = lookupEnum(CHAT_MODE_LOOKUP, value.chatMode);
+  if (chatMode !== undefined) entry.chatMode = chatMode;
+  if (value.autonomous === true) entry.autonomous = true;
+  readOptionalStringField(value, 'contextWorkspaceId', (contextWorkspaceId) => {
+    entry.contextWorkspaceId = contextWorkspaceId;
+  });
+}
+
 function parseObservedCostReason(
   value: string | undefined,
 ): AgentObservedCostReason | undefined {
@@ -629,7 +702,21 @@ function parseDelegationLineage(
   return lineage;
 }
 
-export function normalizeAuditEntry(value: unknown): AgentAuditEntry | null {
+export interface NormalizeAuditEntryOptions {
+  /**
+   * Keep every persisted field this parser otherwise leaves out: Copilot
+   * rows, `modelSource`, `executionHarness`, `chatMode`, `autonomous` and a
+   * saved `contextWorkspaceId` (CAN-9913, the daemon audit list and overview).
+   * Off by default, so readers that checkpoint what they parsed (the cost
+   * index) keep the rows and fields their cursors already cover.
+   */
+  readonly complete?: boolean;
+}
+
+export function normalizeAuditEntry(
+  value: unknown,
+  options: NormalizeAuditEntryOptions = {},
+): AgentAuditEntry | null {
   if (!isRecord(value)) {
     return null;
   }
@@ -666,7 +753,8 @@ export function normalizeAuditEntry(value: unknown): AgentAuditEntry | null {
     provider !== 'ollama' &&
     provider !== 'cursor' &&
     provider !== 'antigravity' &&
-    provider !== 'opencode'
+    provider !== 'opencode' &&
+    (provider !== 'copilot' || options.complete !== true)
   ) {
     return null;
   }
@@ -819,6 +907,7 @@ export function normalizeAuditEntry(value: unknown): AgentAuditEntry | null {
   if (turnSource !== undefined) {
     entry.turnSource = turnSource;
   }
+  if (options.complete === true) readPersistedRowFields(value, entry);
 
   const billingBasis = readString(value, 'billingBasis');
   const parsedBillingBasis =

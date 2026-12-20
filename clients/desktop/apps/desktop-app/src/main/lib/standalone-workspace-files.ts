@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   ensureWorkspaceWriteDirectory,
   withCoworkWrite,
@@ -33,14 +34,13 @@ import { normalizeCloudAttachmentFilenameStem } from '@canopy/protocol/cloud-att
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import {
+  coworkWorkspaceRootDirFor,
   getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
   getDataDir,
 } from './paths';
 import { createDirectoryDurably } from './atomic-file';
 import { createWorkspaceItemStoreLocks } from '@canopy/core-runtime/node/workspace/workspace-note-items';
-import { withCoworkAttachmentStoreLock } from '@canopy/core-runtime/node/workspace/cowork-attachments';
-import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { type InstalledItemFile, installItemFile } from './item-file-install';
 import { logMainProcessWarn } from './main-process-logging';
 import { isRecord } from './type-guards';
@@ -48,12 +48,38 @@ import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-m
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isPathInside } from './path-safety';
 import {
-  checkedAttachmentDirectory,
   isSafeAttachmentLeaf,
   statAttachmentPath,
 } from './chat-draft-attachment-files';
-import { getCoworkRootDecision } from './workspace-registry';
 import { parseFrontmatterAndBody } from './frontmatter';
+
+export interface ResolvedCoworkWorkspaceOverride {
+  readonly requestedId: string;
+  readonly workspaceId: string;
+  readonly externalRoot: string | null;
+}
+
+const resolvedCoworkWorkspaceOverride =
+  new AsyncLocalStorage<ResolvedCoworkWorkspaceOverride>();
+
+/**
+ * Supplies a disk-resolved Cowork workspace identity and root for the duration
+ * of a read-only mixed-kind list while Electron's in-memory registry or
+ * migration map cache is cold (`CAN-9912`).
+ */
+export function runWithResolvedCoworkWorkspaceOverride<Result>(
+  override: ResolvedCoworkWorkspaceOverride,
+  operation: () => Promise<Result>,
+): Promise<Result> {
+  return resolvedCoworkWorkspaceOverride.run(override, operation);
+}
+
+export function getResolvedCoworkWorkspaceOverride(
+  projectId: string,
+): ResolvedCoworkWorkspaceOverride | null {
+  const override = resolvedCoworkWorkspaceOverride.getStore();
+  return override?.requestedId === projectId ? override : null;
+}
 
 /**
  * Resolves the legacy chat-project id (`projectId`) to the migrated cowork
@@ -65,6 +91,13 @@ import { parseFrontmatterAndBody } from './frontmatter';
 function getProjectHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) {
     return getBotHomeDirForProjectId(projectId);
+  }
+  const override = getResolvedCoworkWorkspaceOverride(projectId);
+  if (override !== null) {
+    return coworkWorkspaceRootDirFor(
+      override.workspaceId,
+      override.externalRoot ?? undefined,
+    );
   }
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }
@@ -566,23 +599,6 @@ export async function writeStagedOrPromotedAttachment(
   return { ...target, ...info };
 }
 
-interface CoworkAttachmentStoreTarget {
-  readonly dataRoot: string;
-  readonly base: string;
-  readonly directory: string;
-}
-
-function coworkAttachmentStoreTarget(
-  projectId: string,
-): CoworkAttachmentStoreTarget {
-  const workspaceId = resolveCoworkWorkspaceId(projectId);
-  const dataRoot = getDataDir();
-  const home = getProjectHomeDir(projectId);
-  const directory = getCoworkManagedSubdir(home, 'attachments');
-  const base = getCoworkRootDecision(workspaceId) === null ? dataRoot : home;
-  return { dataRoot, base, directory };
-}
-
 export async function withRegularAttachmentSource<Result>(
   path: string,
   copy: (read: () => AsyncIterable<Uint8Array>) => Promise<Result>,
@@ -607,69 +623,6 @@ export async function withRegularAttachmentSource<Result>(
       logMainProcessWarn('Could not close an attachment source', error);
     });
   }
-}
-
-/**
- * Runs a retained Cowork attachment write under the cross-process store lock
- * for the project's attachment folder (CAN-9912), bound to the exact folder
- * whose lock it holds: the folder is resolved once before waiting, resolved
- * again after the lock is taken, and the write is refused if the project was
- * rebound to another folder meanwhile. The task only gets the locked target.
- */
-async function withCoworkAttachmentLock<T>(
-  projectId: string,
-  task: (locked: CoworkAttachmentStoreTarget) => Promise<T>,
-): Promise<T> {
-  const locked = coworkAttachmentStoreTarget(projectId);
-  return withCoworkAttachmentStoreLock(
-    { ...locked, platform: hostOperatingSystem() },
-    () => {
-      const current = coworkAttachmentStoreTarget(projectId);
-      if (
-        current.dataRoot !== locked.dataRoot ||
-        current.base !== locked.base ||
-        current.directory !== locked.directory
-      ) {
-        throw new Error(
-          'Project attachment folder changed while waiting; try again',
-        );
-      }
-      return task(locked);
-    },
-  );
-}
-
-/** Refuses a write whose resolved folder is not the one whose lock it holds. */
-function assertLockedAttachmentDirectory(
-  dir: string,
-  locked: CoworkAttachmentStoreTarget | undefined,
-): void {
-  if (locked !== undefined && resolve(dir) !== resolve(locked.directory)) {
-    throw new Error(
-      'Project attachment folder changed while waiting; try again',
-    );
-  }
-}
-
-export async function promoteStagedCoworkAttachment(
-  projectId: string,
-  source: string,
-): Promise<CopiedAttachmentFile> {
-  return withCoworkAttachmentLock(projectId, (locked) =>
-    withCoworkWrite(projectId, async () => {
-      const dir = await checkedAttachmentDirectory(
-        locked.base,
-        locked.directory,
-        true,
-      );
-      if (!dir) throw new Error('Project attachment directory is unavailable');
-      return withRegularAttachmentSource(
-        source,
-        (read) => writeStagedOrPromotedAttachment(dir, basename(source), read),
-        true,
-      );
-    }),
-  );
 }
 
 async function copyAttachmentFileToDirUnchecked(
@@ -959,10 +912,8 @@ export async function listAttachments(
 async function importAttachmentUnchecked(
   projectId: string,
   sourcePath: string,
-  locked?: CoworkAttachmentStoreTarget,
 ): Promise<StandaloneAttachmentMeta> {
   const dir = await projectItemsDir(projectId, 'attachments');
-  assertLockedAttachmentDirectory(dir, locked);
   const copied = await copyAttachmentFileToDir(dir, sourcePath);
   return {
     id: copied.filename,
@@ -976,10 +927,8 @@ async function importAttachmentUnchecked(
 async function importClipboardAttachmentUnchecked(
   projectId: string,
   item: ClipboardAttachmentData,
-  locked?: CoworkAttachmentStoreTarget,
 ): Promise<StandaloneAttachmentMeta> {
   const dir = await projectItemsDir(projectId, 'attachments');
-  assertLockedAttachmentDirectory(dir, locked);
   const copied = await writeClipboardAttachmentToDir(dir, item);
   return {
     id: copied.filename,
@@ -993,10 +942,8 @@ async function importClipboardAttachmentUnchecked(
 async function deleteAttachmentUnchecked(
   projectId: string,
   relativePath: string,
-  locked?: CoworkAttachmentStoreTarget,
 ): Promise<void> {
   const attachmentsDir = await projectItemsDir(projectId, 'attachments');
-  assertLockedAttachmentDirectory(attachmentsDir, locked);
   if (relativePath.trim().length === 0) {
     throw new Error('Invalid attachment filename');
   }
@@ -1011,11 +958,10 @@ export async function deleteAttachment(
   projectId: string,
   relativePath: string,
 ): Promise<void> {
-  return isBotProjectId(projectId)
-    ? deleteAttachmentUnchecked(projectId, relativePath)
-    : withCoworkAttachmentLock(projectId, (locked) =>
-        deleteAttachmentUnchecked(projectId, relativePath, locked),
-      );
+  if (!isBotProjectId(projectId)) {
+    throw new Error('Cowork attachments are served by the background service.');
+  }
+  return deleteAttachmentUnchecked(projectId, relativePath);
 }
 
 /**
@@ -1054,30 +1000,24 @@ export async function importAttachment(
   projectId: string,
   sourcePath: string,
 ): Promise<StandaloneAttachmentMeta> {
-  return isBotProjectId(projectId)
-    ? withBotWrite(projectId, () =>
-        importAttachmentUnchecked(projectId, sourcePath),
-      )
-    : withCoworkAttachmentLock(projectId, (locked) =>
-        withCoworkWrite(projectId, () =>
-          importAttachmentUnchecked(projectId, sourcePath, locked),
-        ),
-      );
+  if (!isBotProjectId(projectId)) {
+    throw new Error('Cowork attachments are served by the background service.');
+  }
+  return withBotWrite(projectId, () =>
+    importAttachmentUnchecked(projectId, sourcePath),
+  );
 }
 
 export async function importClipboardAttachment(
   projectId: string,
   item: ClipboardAttachmentData,
 ): Promise<StandaloneAttachmentMeta> {
-  return isBotProjectId(projectId)
-    ? withBotWrite(projectId, () =>
-        importClipboardAttachmentUnchecked(projectId, item),
-      )
-    : withCoworkAttachmentLock(projectId, (locked) =>
-        withCoworkWrite(projectId, () =>
-          importClipboardAttachmentUnchecked(projectId, item, locked),
-        ),
-      );
+  if (!isBotProjectId(projectId)) {
+    throw new Error('Cowork attachments are served by the background service.');
+  }
+  return withBotWrite(projectId, () =>
+    importClipboardAttachmentUnchecked(projectId, item),
+  );
 }
 
 export async function copyAttachmentFileToDir(

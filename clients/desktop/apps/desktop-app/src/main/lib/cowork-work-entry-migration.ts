@@ -8,7 +8,7 @@
  * 1. For each chat-kind tab in the legacy flat chat file, write a single-tab
  *    `chats/{tab.id}.json` (skipped when it already exists — an existing
  *    destination is complete because writes are atomic).
- * 2. Best-effort move `chat-plugins/{ws}/home/{chatId}/` →
+ * 2. Best-effort move (by core-daemon) `chat-plugins/{ws}/home/{chatId}/` →
  *    `chat-plugins/{ws}/{chatId}/{chatId}/` so installed chat capability assets
  *    follow their chat into its entry.
  * 3. Append the registry rows (deduped by id), THEN delete the legacy file
@@ -24,8 +24,8 @@
  * the next launch (same posture as `cowork_workspaces`).
  */
 import { createHash } from 'node:crypto';
-import { mkdir, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   COWORK_HOME_WORKTREE_ID,
   type ChatTabsFile,
@@ -37,7 +37,8 @@ import { reportStartupStepFailure } from './startup-step';
 import { readWorkspaceIndexEntries } from './sidebar-items';
 import { readChatTabsFileForIndex } from './chat-tabs-reader';
 import { appendWorkEntryRows } from './cowork-work-entries';
-import { getChatPluginsRootDir, getWorkspaceChatTabsFilePath } from './paths';
+import { getWorkspaceChatTabsFilePath } from './paths';
+import { relocateChatPluginDir } from './daemon-chat-plugin-route';
 import { pathExists } from './fs-utils';
 import { ChatStorageV2 } from './chat-storage-v2';
 import { validateId } from './validation';
@@ -60,30 +61,15 @@ async function moveEntryChatPlugins(
   chatId: string,
   entryId: string,
   legacySlotId: string,
-  renamePath: typeof rename = rename,
 ): Promise<void> {
-  const source = join(
-    getChatPluginsRootDir(),
-    workspaceId,
-    legacySlotId,
-    chatId,
+  // Core-daemon owns `<data>/chat-plugins` (CAN-9911). Best-effort: chat
+  // capability assets re-resolve on next use when the move is skipped; never
+  // fail the migration over them.
+  await relocateChatPluginDir(
+    [workspaceId, legacySlotId, chatId],
+    [workspaceId, entryId, chatId],
+    'renameIfAbsent',
   );
-  const destination = join(
-    getChatPluginsRootDir(),
-    workspaceId,
-    entryId,
-    chatId,
-  );
-  try {
-    if (!(await pathExists(source)) || (await pathExists(destination))) {
-      return;
-    }
-    await mkdir(dirname(destination), { recursive: true });
-    await renamePath(source, destination);
-  } catch {
-    // Best-effort: chat capability assets re-resolve on next use when the move
-    // fails; never fail the migration over them.
-  }
 }
 
 /**
@@ -95,7 +81,6 @@ export async function splitFlatChatTabsIntoEntries(
   workspaceId: string,
   legacySlotId: string,
   options?: {
-    renamePath?: typeof rename;
     removeLegacySource?: typeof rm;
   },
 ): Promise<void> {
@@ -132,13 +117,7 @@ export async function splitFlatChatTabsIntoEntries(
       file,
     );
     rows.push({ id: entryId, createdAt: tab.createdAt });
-    await moveEntryChatPlugins(
-      workspaceId,
-      tab.id,
-      entryId,
-      legacySlotId,
-      options?.renamePath,
-    );
+    await moveEntryChatPlugins(workspaceId, tab.id, entryId, legacySlotId);
   }
 
   // Registry rows land before the legacy file is deleted: a crash in between

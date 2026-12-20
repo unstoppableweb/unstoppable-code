@@ -23,6 +23,7 @@ import {
   setWorkEntryRegistryReconciler,
 } from '../cowork-work-entries';
 import { getWorkspacesRootDir } from '../paths';
+import { registerWorkEntryLifecycleDaemonRouteSuite } from './work-entry-lifecycle-daemon-route-suite';
 
 const mockOwnerConnection = jest.fn(
   (): Promise<never> => new Promise<never>(() => undefined),
@@ -2185,3 +2186,5 @@ describe('cowork empty-entry reuse panel-layout verification (CAN-9905)', () => 
     expect(forcedFresh.entry.id).not.toBe(firstAbsent.entry.id);
   });
 });
+
+registerWorkEntryLifecycleDaemonRouteSuite();

@@ -50,6 +50,8 @@ const {
   'core.integration.githubCli.status.read': githubCliStatusRead,
   // CAN-9905: only core-daemon serves the effective usage-data policy read.
   'core.config.usageDataPolicy.get': usageDataPolicyGet,
+  // CAN-9910: Bot share import review is core-daemon's alone, owner only.
+  'core.bots.share.inspectImport': botShareInspectImport,
   ...DESKTOP_CANOPY_QUERY_DEFINITIONS
 } = CANOPY_QUERY_DEFINITIONS;
 void codeGraphSnapshotExport;
@@ -60,6 +62,7 @@ void attachmentPreviewBytes;
 void pipelineDefinitionMetadataRead;
 void githubCliStatusRead;
 void usageDataPolicyGet;
+void botShareInspectImport;
 
 const {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,

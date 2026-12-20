@@ -2943,3 +2943,48 @@ describe('gateway key rejection from a turn', () => {
     expect(await keyState(noHost.organizationId)).toEqual(REJECTED);
   });
 });
+
+describe('gateway key read (CAN-10596)', () => {
+  it.each<GatewayTarget>(['personal', 'organization', 'device'])(
+    'answers a saved %s key as status and a mask, never the key',
+    async (target) => {
+      const organizationId = await harness.useTarget(target);
+      const handler = handlers.get(IPC_CHANNELS.modelGatewayLoadCredential);
+      if (!handler) throw new Error('Missing gateway load handler');
+      expect(
+        await ipcSave({ organizationId, baseUrl: GATEWAY_URL, apiKey: SECRET }),
+      ).toEqual({ resolved: { valid: true, error: null } });
+      const saved = await handler(event, organizationId, GATEWAY_URL);
+      const otherUrl = await handler(
+        event,
+        organizationId,
+        'https://other-gateway.example.test',
+      );
+      expect(JSON.stringify([saved, otherUrl])).not.toContain(SECRET);
+      expect(saved).toMatchObject({
+        hasKey: true,
+        apiKey: 'present',
+        maskedSuffix: '…6789',
+        baseUrlAtSave: GATEWAY_URL,
+      });
+      expect(otherUrl).toMatchObject({ hasKey: false, apiKey: '' });
+      expect(otherUrl).not.toHaveProperty('maskedSuffix');
+    },
+  );
+
+  // prefix…last4 would show all or most of a short key, so its tail stays hidden.
+  it.each([
+    ['sk-12345', 'sk-…'],
+    ['k123456', '…'],
+  ])('masks the short key %j as %j', async (apiKey, maskedSuffix) => {
+    const organizationId = await harness.useTarget('personal');
+    const handler = handlers.get(IPC_CHANNELS.modelGatewayLoadCredential);
+    if (!handler) throw new Error('Missing gateway load handler');
+    expect(
+      await ipcSave({ organizationId, baseUrl: GATEWAY_URL, apiKey }),
+    ).toEqual({ resolved: { valid: true, error: null } });
+    const saved = await handler(event, organizationId, GATEWAY_URL);
+    expect(saved).toMatchObject({ hasKey: true, maskedSuffix });
+    expect(JSON.stringify(saved)).not.toContain(apiKey);
+  });
+});

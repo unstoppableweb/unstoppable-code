@@ -6,6 +6,7 @@ export type DaemonVaultFamily =
   | 'github-pat'
   | 'github-pat.owned'
   | 'linear-token'
+  | 'linear-token.owned'
   | 'user-environment-secrets'
   | 'copilot-account'
   | 'cloud-account'
@@ -194,6 +195,36 @@ export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
+ * CAN-10593 (L-3): the Linear token under owned custody, following
+ * `github-pat.owned`: its own family name and journal, so builds before it
+ * neither read nor delete it. Its one write here is the seed, fenced to
+ * main's file: the import. A plain `credential.set` or `clear` is
+ * unsupported; L-3b adds the owned save as its own instruction.
+ * Reserved (inert) until L-3b activates it with main's
+ * `LINEAR_TOKEN_OWNED_CUSTODY` and demotes the mirror row to `wire: none`,
+ * keeping that row's writer for the cleanup.
+ */
+export const LINEAR_TOKEN_OWNED_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'linear-token.owned',
+    state: 'reserved',
+    owner: 'CAN-10593',
+    wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
+    custody: 'owned',
+    seed: 'create-only',
+    clear: 'allowed',
+    codec: 'secret',
+    label: 'Linear',
+    legacy: Object.freeze({ fileName: 'linear-token.enc' }),
+    readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
+    epoch: false,
+    selection: null,
+    executionRead: 'debt',
+    maxBytes: VAULT_SECRET_MAX_BYTES,
+    journalSlot: 'linear-token.owned',
+  } as const);
+
+/**
  * The user's environments (CAN-10295): one document holding every
  * environment with plaintext values, the global runtimes and the workspace
  * assignments. A mirror of main's `<secure>/environments.json`, seeded over
@@ -330,6 +361,7 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
     GITHUB_PAT_FAMILY_ROW,
     GITHUB_PAT_OWNED_FAMILY_ROW,
     LINEAR_TOKEN_FAMILY_ROW,
+    LINEAR_TOKEN_OWNED_FAMILY_ROW,
     USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
     Object.freeze({
       family: 'copilot-account',

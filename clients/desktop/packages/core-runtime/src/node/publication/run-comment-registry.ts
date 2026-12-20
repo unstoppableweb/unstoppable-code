@@ -152,12 +152,14 @@ export interface SharedRunCommentRegistry {
     options?: { readonly ifUnwatched?: boolean },
   ): Promise<void>;
   /**
-   * Stop watching; false when the chat was not watched, or when
-   * `stillCurrent` fails just before the write.
+   * Stop watching; false when the chat was not watched, when `externalId`
+   * is given and the row names another run (checked in the same serialized
+   * update as the write), or when `stillCurrent` fails just before the write.
    */
   unregister(
     target: SharedRunCommentTarget,
     stillCurrent?: () => boolean,
+    externalId?: string,
   ): Promise<boolean>;
   /**
    * Record a poll, reconciled against the row as it is now. With
@@ -469,11 +471,16 @@ export function createSharedRunCommentRegistry(
         });
       }),
 
-    unregister: (target, stillCurrent) =>
+    unregister: (target, stillCurrent, externalId) =>
       serialUpdate(async () => {
         const state = await readForUpdate();
         const index = indexOf(state, target);
         if (index === -1) return false;
+        if (
+          externalId !== undefined &&
+          state.entries[index]?.externalId !== externalId
+        )
+          return false;
         return write(
           {
             ...state,

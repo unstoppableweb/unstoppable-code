@@ -447,6 +447,15 @@ export function createCoreBotsAdapter(
               enabled: await route.readBotAlwaysAllow(),
             };
           }
+          if (params.kind === 'routine_undo') {
+            return {
+              kind: 'routine_undo',
+              view: await route.getBotRoutineUndoInDaemon(
+                params.chatId,
+                params.undoId,
+              ),
+            };
+          }
           return {
             kind: 'view',
             view: await route.getBotProposalViewInDaemon(
@@ -483,27 +492,38 @@ export function createCoreBotsAdapter(
         withMonitorErrors(async () =>
           (await loadDaemonBotsRoute()).listBotMonitorsInDaemon(),
         ),
-      // CAN-10290 S3: the Bot tasks held for a free slot, read from main's
-      // held-start store (its only host until Bot task creation moves to
-      // core-daemon, CAN-3166).
-      'core.bots.heldTasks.list': async (): Promise<BotHeldTasksListResult> =>
+      // CAN-10290 S3 / CAN-9910: the Bot tasks held for a free slot, served
+      // through core-daemon (which asks main's held-start store over the owner
+      // channel until Bot task creation moves to core-daemon).
+      'core.bots.heldTasks.list': async (
+        _params,
+        context: CanopyHandlerContext,
+      ): Promise<BotHeldTasksListResult> =>
         withBotErrors(async () => {
           const enabled = currentHost().isEnabled ?? isBotsExperimentEnabled;
           if (!enabled()) throw new BotRegistryError('experiment_off');
-          const { listWaitingHeldTasks } =
-            await import('../bots/bot-work-limit');
-          const tasks = await listWaitingHeldTasks();
-          return {
-            tasks: tasks.map((task) => ({
-              botId: task.botId,
-              projectId: task.projectId,
-              taskId: task.taskId,
-              workAtOnce: normalizeBotWorkAtOnce(task.workAtOnce),
-              ...(task.firstMessage === undefined
-                ? {}
-                : { firstMessage: task.firstMessage }),
-            })),
+          const inProcess = async (): Promise<BotHeldTasksListResult> => {
+            const { listWaitingHeldTasks } =
+              await import('../bots/bot-work-limit');
+            const tasks = await listWaitingHeldTasks();
+            return {
+              tasks: tasks.map((task) => ({
+                botId: task.botId,
+                projectId: task.projectId,
+                taskId: task.taskId,
+                workAtOnce: normalizeBotWorkAtOnce(task.workAtOnce),
+                ...(task.firstMessage === undefined
+                  ? {}
+                  : { firstMessage: task.firstMessage }),
+              })),
+            };
           };
+          return routeToDaemon
+            ? (await loadDaemonBotsRoute()).listBotHeldTasksInDaemon(
+                inProcess,
+                isTrustedLocalDesktopBotCaller(context),
+              )
+            : inProcess();
         }),
       // CAN-9529: a copy of a shared Bot, never the default Bot. The checker
       // answers nothing while Bots is off in Labs. CAN-9910 B4b: core-daemon
@@ -1020,6 +1040,17 @@ export function createCoreBotsAdapter(
             await route.setBotAlwaysAllow(params.enabled);
             return { view: null, error: null };
           }
+          if (params.answer === 'undo_routine') {
+            const routineUndo = await route.undoBotRoutineChangeInDaemon(
+              params.chatId,
+              params.undoId,
+            );
+            return {
+              view: null,
+              error: routineUndo.error,
+              routineUndo,
+            };
+          }
           return await route.answerBotProposalInDaemon(params);
         } catch (error) {
           if (error instanceof BotRegistryError) {
@@ -1048,18 +1079,25 @@ export function createCoreBotsAdapter(
             route.dismissSharedBotUpdateInDaemon(params, inProcess),
           );
         }),
-      // CAN-9529 S7b: Update writes the version Review showed.
+      // CAN-9529 S7b / CAN-9910: Update writes the version Review showed,
+      // routed through core-daemon so the daemon updates its cache and
+      // announces `updates_changed`.
       'core.bots.sharedUpdates.apply': (
         params: BotSharedUpdateApplyParams,
+        context: CanopyHandlerContext,
       ): Promise<BotSharedUpdateApplyResult> =>
-        withBotErrors(async () =>
-          params.botId === APP_ADVISOR_BOT_ID
-            ? { status: 'refused', reason: 'failed' }
-            : (await sharedUpdates()).apply(
-                params.botId,
-                params.expectedLatestContentHash,
-              ),
-        ),
+        withBotErrors(async () => {
+          if (params.botId === APP_ADVISOR_BOT_ID)
+            return { status: 'refused', reason: 'failed' };
+          const inProcess = async (): Promise<BotSharedUpdateApplyResult> =>
+            (await sharedUpdates()).apply(
+              params.botId,
+              params.expectedLatestContentHash,
+            );
+          return routeLocalWrite(context, inProcess, (route) =>
+            route.applySharedBotUpdateInDaemon(params, inProcess),
+          );
+        }),
     },
     streams: {
       'core.bots.events': async (

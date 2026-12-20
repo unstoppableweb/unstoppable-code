@@ -296,12 +296,20 @@ export function queryCursorConnectionOnDaemon<
   operation: K,
   params: CoreCursorConnectionQueryParams<K>,
   signal?: AbortSignal,
+  options?: {
+    timeoutMs?: number;
+  },
 ): Promise<CoreCursorConnectionQueryResult<K>> {
   return runOnDaemon(
     operation,
     (session, callSignal) =>
       session.query(operation, params, { signal: callSignal }),
-    signal ? { signal } : {},
+    {
+      ...(signal ? { signal } : {}),
+      ...(options?.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    },
   );
 }
 
@@ -345,7 +353,9 @@ export function instructCursorConnectionOnDaemon<
     {
       ...options,
       bypassLatch:
-        options?.bypassLatch ?? operation === 'core.cursor.connection.cancel',
+        options?.bypassLatch ??
+        (operation === 'core.cursor.connection.cancel' ||
+          operation === 'core.cursor.connection.accountChange.release'),
     },
   );
 }

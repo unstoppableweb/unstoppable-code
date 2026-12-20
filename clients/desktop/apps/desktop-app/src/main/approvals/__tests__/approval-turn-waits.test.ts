@@ -568,6 +568,140 @@ describe('turn control on the worker (CAN-9115)', () => {
     run.settle('completed');
   });
 
+  it('a guarded approval-mode change queued on a live run is refused where it applies once its guard fails (CAN-9909)', async () => {
+    const run = await liveRun();
+    const handle = approvalModeHandle('ws', 'wt', 'chat');
+    if (!handle) throw new Error('no handle');
+    let release: () => void = () => undefined;
+    setApprovalMode.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const earlier = handle.setApprovalMode('ask');
+    for (
+      let attempt = 0;
+      attempt < 200 && setApprovalMode.mock.calls.length < 1;
+      attempt += 1
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    let paired = true;
+    const widening = handle.setApprovalMode('full-access', () => paired);
+    const widened = widening.then(
+      () => 'applied',
+      () => 'refused',
+    );
+    expect(await recordedControls(2)).toHaveLength(2);
+    // The remote controller unpairs while the widening waits in the run's
+    // queue behind the earlier change.
+    paired = false;
+    release();
+    await earlier;
+    expect(await widened).toBe('refused');
+    expect(setApprovalMode.mock.calls).toEqual([['ask']]);
+    run.settle('completed');
+  });
+
+  it('a guarded approval-mode change queued on a live run is refused on a replacement session once its guard fails (CAN-9909)', async () => {
+    const run = await liveRun();
+    const handle = approvalModeHandle('ws', 'wt', 'chat');
+    if (!handle) throw new Error('no handle');
+    let release: () => void = () => undefined;
+    setApprovalMode.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const earlier = handle.setApprovalMode('ask');
+    for (
+      let attempt = 0;
+      attempt < 200 && setApprovalMode.mock.calls.length < 1;
+      attempt += 1
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    let paired = true;
+    const widening = handle.setApprovalMode('full-access', () => paired);
+    const widened = widening.then(
+      () => 'applied',
+      () => 'refused',
+    );
+    expect(await recordedControls(2)).toHaveLength(2);
+    // Replace the chat's provider session and unpair while the widening waits
+    // in the run's queue behind the earlier change.
+    const replacementSetApprovalMode = jest.fn(() => Promise.resolve());
+    const replacementSession: Pick<AgentSession, 'setApprovalMode'> = {
+      setApprovalMode: replacementSetApprovalMode,
+    };
+    spies.push(
+      jest
+        .spyOn(agentSessionRuntime(), 'getSession')
+        .mockReturnValue(replacementSession as AgentSession),
+    );
+    paired = false;
+    release();
+    await earlier;
+    expect(await widened).toBe('refused');
+    expect(replacementSetApprovalMode).not.toHaveBeenCalled();
+    expect(setApprovalMode.mock.calls).toEqual([['ask']]);
+    run.settle('completed');
+  });
+
+  it('an approval-mode change whose run ended while its provider session was replaced never lands on the replacement (CAN-9909)', async () => {
+    const run = await liveRun();
+    const handle = approvalModeHandle('ws', 'wt', 'chat');
+    if (!handle) throw new Error('no handle');
+    let release: () => void = () => undefined;
+    setApprovalMode.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const earlier = handle.setApprovalMode('ask');
+    for (
+      let attempt = 0;
+      attempt < 200 && setApprovalMode.mock.calls.length < 1;
+      attempt += 1
+    )
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    const widening = handle.setApprovalMode('full-access');
+    expect(await recordedControls(2)).toHaveLength(2);
+    // A restriction destroys the provider session and a replacement opens,
+    // seeded from the saved mode; the run is gone when the widening runs.
+    const replacementSetApprovalMode = jest.fn(() => Promise.resolve());
+    const replacementSession: Pick<AgentSession, 'setApprovalMode'> = {
+      setApprovalMode: replacementSetApprovalMode,
+    };
+    spies.push(
+      jest
+        .spyOn(agentSessionRuntime(), 'getSession')
+        .mockReturnValue(replacementSession as AgentSession),
+      jest.spyOn(turnWorkerHost, 'servedTurnRun').mockReturnValue(undefined),
+    );
+    release();
+    await earlier;
+    await widening;
+    expect(replacementSetApprovalMode).not.toHaveBeenCalled();
+    expect(setApprovalMode.mock.calls).toEqual([['ask']]);
+    run.settle('completed');
+  });
+
+  it('a guarded approval-mode change that falls back to the idle session is refused once its guard fails (CAN-9909)', async () => {
+    const run = await liveRun();
+    spies.push(
+      jest.spyOn(turnWorkerHost, 'servedTurnRun').mockReturnValue(undefined),
+    );
+    const handle = approvalModeHandle('ws', 'wt', 'chat');
+    if (!handle) throw new Error('no handle');
+    await expect(
+      handle.setApprovalMode('full-access', () => false),
+    ).rejects.toThrow('Remote pairing ended');
+    expect(setApprovalMode).not.toHaveBeenCalled();
+    run.settle('completed');
+  });
+
   it('an interrupt the session cannot apply is refused, never reported done', async () => {
     const run = await liveRun();
     const interrupted = runtime.chatTurnRuns.control(

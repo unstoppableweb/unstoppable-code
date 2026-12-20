@@ -637,7 +637,16 @@ interface LiveBrowserSession {
   view: WebContentsView;
   /** Views that place and round `view` in its host window. */
   viewFrame: BrowserViewFrame;
+  /**
+   * The window whose renderer owns the page: it gets the page's events and
+   * dialogs, and closing it closes the page.
+   */
   hostWindow: BrowserWindow | null;
+  /**
+   * Where the page's views are attached and placed (see
+   * `BrowserServiceOptions.resolveViewPlacement`); null until attached.
+   */
+  viewPlacement: BrowserViewPlacement | null;
   hostClosedHandler?: () => void;
   resourceHandle?: ResourceRegistrationHandle;
   bounds: BrowserRectangle;
@@ -991,6 +1000,17 @@ export {
   setBrowserService,
 } from './browser-service-registry';
 
+/**
+ * Where a host renderer shows: the window holding it, its top-left corner in
+ * that window's content (DIP), where browser pane rectangles start, and
+ * whether it shows at all (a hidden or covered renderer hides its pages).
+ */
+export interface BrowserViewPlacement {
+  readonly window: BrowserWindow;
+  readonly origin: { readonly x: number; readonly y: number };
+  readonly visible: boolean;
+}
+
 export interface BrowserServiceOptions {
   /** Legacy/default host used for non-App-Advisor projects. */
   getWindow: () => BrowserWindow | null;
@@ -1003,6 +1023,14 @@ export interface BrowserServiceOptions {
    * must stay on top there (the early access App Advisor panel) can re-raise.
    */
   onViewAttached?: (window: BrowserWindow) => void;
+  /**
+   * Where a host window's renderer shows now, when that is not the host
+   * window itself: the docked Orchestrator page is a view in the main window,
+   * while its browsers belong to the Orchestrator's own window. Null keeps
+   * the views in the host window. Call `refreshViewPlacement` when it
+   * changes.
+   */
+  resolveViewPlacement?: (host: BrowserWindow) => BrowserViewPlacement | null;
   profileAuthority?: BrowserProfileAuthority;
   /** Reads the browser retention experiment; defaults to main's Labs projection. */
   experimentalFeaturesEnabled?: () => boolean;
@@ -1420,11 +1448,20 @@ function rectangleFromCapture(rect?: BrowserRectangle): Rectangle {
  */
 function hostZoomFactor(win: BrowserWindow | null): number {
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return 1;
-  const factor = win.webContents.getZoomFactor();
+  // The renderer the window stands for: App Advisor's is a view, which may
+  // show in another window, so the window's own blank page is not it.
+  const renderer = rendererContentsOf(win.webContents);
+  if (renderer.isDestroyed()) return 1;
+  const factor = renderer.getZoomFactor();
   return Number.isFinite(factor) && factor > 0 ? factor : 1;
 }
 
-/** The host renderer's viewport in its own CSS px, from the window's size. */
+/**
+ * The host renderer's viewport in its own CSS px, from the window's size.
+ * Only for a renderer that fills its window: a page placed elsewhere (see
+ * `BrowserViewPlacement`) has another viewport, so its resizes are not
+ * predicted.
+ */
 function hostViewport(
   win: BrowserWindow | null,
 ): { width: number; height: number } | null {
@@ -1889,8 +1926,11 @@ export class BrowserService {
       const state = this.sessions.get(browserId);
       if (state) this.captureConsole(state, { level: 'warning', text });
     },
-    hostWindowFor: (browserId): BrowserWindow | null =>
-      this.sessions.get(browserId)?.hostWindow ?? null,
+    // Popups open over the window the page shows in.
+    hostWindowFor: (browserId): BrowserWindow | null => {
+      const state = this.sessions.get(browserId);
+      return state?.viewPlacement?.window ?? state?.hostWindow ?? null;
+    },
     // A tab being disposed is gone for its popups: `closeFor` has already
     // run, so a popup adopted now would outlive the tab and hold its session.
     isOpenerLive: (browserId): boolean =>
@@ -3540,6 +3580,7 @@ export class BrowserService {
       view,
       viewFrame: createBrowserViewFrame(view),
       hostWindow: this.resolveHostWindow(request.projectId, request.worktreeId),
+      viewPlacement: null,
       bounds: { x: 0, y: 0, width: 1, height: 1 },
       visible: false,
       cornerRadii: { ...SQUARE_CORNERS },
@@ -4018,7 +4059,13 @@ export class BrowserService {
     }
     const follower = this.pageAreaFollower(state);
     let area = request.bounds;
-    if (request.visible && request.viewport) {
+    // Resizes are followed in the host window only: a renderer shown in
+    // another window (the docked Orchestrator page) is not that window's
+    // size, and its own next report places the page.
+    const inHostWindow =
+      state.viewPlacement === null ||
+      state.viewPlacement.window === state.hostWindow;
+    if (request.visible && request.viewport && inHostWindow) {
       follower.record({
         viewport: request.viewport,
         bounds: request.bounds,
@@ -4059,11 +4106,15 @@ export class BrowserService {
     // fires, so the view follows the zoom without a separate hook.
     const zoom = hostZoomFactor(state.hostWindow);
     const radii = state.cornerRadii;
+    const area = rectangleFromCapture(cssRectToWindowDips(bounds, zoom));
+    // The rectangle is in the host renderer's own page, which can sit
+    // anywhere in the window that holds it (the docked Orchestrator page).
+    const origin = state.viewPlacement?.origin ?? { x: 0, y: 0 };
     applyBrowserViewFrameLayout(
       state.viewFrame,
       state.view,
       layoutBrowserViewFrame(
-        rectangleFromCapture(cssRectToWindowDips(bounds, zoom)),
+        { ...area, x: area.x + origin.x, y: area.y + origin.y },
         {
           topLeft: radii.topLeft * zoom,
           topRight: radii.topRight * zoom,
@@ -4104,6 +4155,9 @@ export class BrowserService {
       if (!viewport || this.hostViewportTracked.get(host) !== true) return;
       for (const state of this.sessions.values()) {
         if (state.hostWindow !== host || !state.visible) continue;
+        if (state.viewPlacement && state.viewPlacement.window !== host) {
+          continue;
+        }
         const predicted = this.pageAreaFollowers.get(state)?.predict(viewport);
         if (predicted) this.placePageArea(state, predicted);
       }
@@ -4194,29 +4248,37 @@ export class BrowserService {
    * window to regain OS focus instead.
    */
   private showView(state: LiveBrowserSession, visible: boolean): void {
+    // The page shows only while its renderer does (see `viewPlacement`).
+    const shown = visible && (state.viewPlacement?.visible ?? true);
     const hidesFocusedPage =
-      !visible &&
+      !shown &&
       (state.cycledFromPage === true ||
         state.view.webContents?.isFocused() === true);
     state.cycledFromPage = undefined;
-    state.viewFrame.frame.setVisible(visible);
-    state.view.setVisible(visible);
+    state.viewFrame.frame.setVisible(shown);
+    state.view.setVisible(shown);
     const host = state.hostWindow;
-    if (visible && host) this.hidePagesWhenHostReloads(host);
-    if (hidesFocusedPage && host && !host.isDestroyed()) {
-      handFocusWithoutActivating(
-        host,
-        rendererContentsOf(host.webContents),
-        (): boolean => {
-          const page = state.view.webContents;
-          return (
-            page !== undefined &&
-            !page.isDestroyed() &&
-            page.isFocused() &&
-            !state.view.getVisible()
-          );
-        },
-      );
+    if (shown && host) this.hidePagesWhenHostReloads(host);
+    // Focus goes back to the renderer, in the window that holds it now. A
+    // renderer shown in another window and hidden there with the page (the
+    // docked Orchestrator page left or covered) can't take it: that window's
+    // own page, which is what shows, gets it instead.
+    const placement = state.viewPlacement;
+    const holder = placement?.window ?? host;
+    const recipient =
+      placement && placement.window !== host && !placement.visible
+        ? placement.window.webContents
+        : host && rendererContentsOf(host.webContents);
+    if (hidesFocusedPage && holder && recipient && !holder.isDestroyed()) {
+      handFocusWithoutActivating(holder, recipient, (): boolean => {
+        const page = state.view.webContents;
+        return (
+          page !== undefined &&
+          !page.isDestroyed() &&
+          page.isFocused() &&
+          !state.view.getVisible()
+        );
+      });
     }
   }
 
@@ -5524,7 +5586,8 @@ export class BrowserService {
                 nativeUnavailableField(field);
               }
             };
-            const host = state.hostWindow;
+            // The window holding the page's views, where they are placed.
+            const host = state.viewPlacement?.window ?? state.hostWindow;
             if (host) {
               hostDestroyed = boolean('host-destroyed', () =>
                 host.isDestroyed(),
@@ -9182,10 +9245,11 @@ export class BrowserService {
     state: LiveBrowserSession,
     options: OpenDialogOptions,
   ): Promise<string[]> {
+    // The window the page shows in: a sheet on its hidden host window would
+    // never be seen.
+    const shownIn = state.viewPlacement?.window ?? state.hostWindow;
     const window =
-      state.hostWindow && !state.hostWindow.isDestroyed()
-        ? state.hostWindow
-        : this.options.getWindow();
+      shownIn && !shownIn.isDestroyed() ? shownIn : this.options.getWindow();
     return (this.options.showOpenDialog ?? showNativeOpenDialog)(
       window,
       options,
@@ -11307,10 +11371,13 @@ export class BrowserService {
       // The native view may already be gone during teardown.
     }
     try {
-      win?.contentView.removeChildView(state.viewFrame.frame);
+      state.viewPlacement?.window.contentView.removeChildView(
+        state.viewFrame.frame,
+      );
     } catch {
       // The parent view may already be gone during teardown.
     }
+    state.viewPlacement = null;
     // Electron clears WebContentsView.webContents after a successful native
     // close. The profile-switch path deliberately waits for that close first.
     if (!webContents) {
@@ -11393,13 +11460,73 @@ export class BrowserService {
   }
 
   private attachView(state: LiveBrowserSession): void {
-    const win = state.hostWindow;
-    if (win && !win.isDestroyed()) {
+    const placement = this.resolveViewPlacement(state.hostWindow);
+    if (!placement) return;
+    const win = placement.window;
+    this.noteInputPresentation(state);
+    state.viewPlacement = placement;
+    win.contentView.addChildView(state.viewFrame.frame);
+    setWebContentsOwnerWindow(state.view.webContents, win);
+    this.showView(state, false);
+    this.options.onViewAttached?.(win);
+  }
+
+  /**
+   * Where `host`'s renderer shows (see
+   * `BrowserServiceOptions.resolveViewPlacement`): by default the host window
+   * itself, with nothing offset or hidden. Null without a live host.
+   */
+  private resolveViewPlacement(
+    host: BrowserWindow | null,
+  ): BrowserViewPlacement | null {
+    if (!host || host.isDestroyed()) return null;
+    const placement = this.options.resolveViewPlacement?.(host) ?? null;
+    if (placement && !placement.window.isDestroyed()) return placement;
+    return { window: host, origin: { x: 0, y: 0 }, visible: true };
+  }
+
+  /**
+   * Moves the pages `host`'s renderer owns to where that renderer shows now:
+   * into the window holding it, offset to its place there, and hidden while
+   * it is. Call after the renderer moves, resizes in place or is covered.
+   */
+  refreshViewPlacement(host: BrowserWindow): void {
+    const placement = this.resolveViewPlacement(host);
+    if (!placement) return;
+    for (const state of this.sessions.values()) {
+      if (state.hostWindow !== host) continue;
+      const previous = state.viewPlacement;
+      // Not attached yet: the attach places it.
+      if (!previous) continue;
+      const moved = previous.window !== placement.window;
+      if (
+        !moved &&
+        previous.origin.x === placement.origin.x &&
+        previous.origin.y === placement.origin.y &&
+        previous.visible === placement.visible
+      ) {
+        continue;
+      }
+      if (moved) {
+        if (!previous.window.isDestroyed()) {
+          previous.window.contentView.removeChildView(state.viewFrame.frame);
+        }
+        placement.window.contentView.addChildView(state.viewFrame.frame);
+      }
+      // Recorded once the frame is where it says.
+      state.viewPlacement = placement;
       this.noteInputPresentation(state);
-      win.contentView.addChildView(state.viewFrame.frame);
-      setWebContentsOwnerWindow(state.view.webContents, win);
-      this.showView(state, false);
-      this.options.onViewAttached?.(win);
+      if (moved) {
+        const contents = state.view.webContents;
+        if (contents && !contents.isDestroyed()) {
+          setWebContentsOwnerWindow(contents, placement.window);
+        }
+        // Its resize predictions were for the other window.
+        this.pageAreaFollowers.get(state)?.forget();
+      }
+      this.placePageArea(state, state.bounds);
+      this.showView(state, state.visible);
+      if (moved) this.options.onViewAttached?.(placement.window);
     }
   }
 

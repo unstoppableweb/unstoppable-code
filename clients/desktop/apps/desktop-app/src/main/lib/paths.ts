@@ -678,11 +678,6 @@ export function getModelGatewayMarkerFilePath(): string {
   return join(getDataDir(), 'model-gateway-marker.json');
 }
 
-/** Personal AI gateways this computer opts out of (CAN-7657). */
-export function getModelGatewayDeviceUseFilePath(): string {
-  return join(getDataDir(), 'model-gateway-device-use.json');
-}
-
 /** The app-wide usage-limit lock's saved check schedule (CAN-9814). */
 export function getProviderUsageLockFilePath(): string {
   return join(getDataDir(), 'provider-usage-lock.json');
@@ -1088,13 +1083,6 @@ export function getGitHubPrStateDir(
   );
 }
 
-export function getHookInvocationsDir(
-  workspaceId: string,
-  worktreeId: string,
-): string {
-  return join(getWorktreeDataDir(workspaceId, worktreeId), 'hook-invocations');
-}
-
 /**
  * Which data-root layout holds a worktree's legacy terminal state; the
  * daemon's record authority reads it there once, at import (CAN-7051).
@@ -1146,11 +1134,6 @@ export function getWorktreeTerminalReplayWitnessFilePath(
     getWorktreeDataDir(workspaceId, worktreeId),
     `terminal-replay-witness.${key}.json`,
   );
-}
-
-/** Ephemeral delegation transcript spools live outside user checkouts. */
-export function getDelegationTranscriptSpoolRootDir(): string {
-  return join(getDataDir(), 'delegation-transcript-spools');
 }
 
 /**
@@ -1240,14 +1223,6 @@ export function getClaudeTerminalRuntimeDir(
     'claude-terminal',
     chatId,
   );
-}
-
-export function getHookInvocationDir(
-  workspaceId: string,
-  worktreeId: string,
-  runId: string,
-): string {
-  return join(getHookInvocationsDir(workspaceId, worktreeId), runId);
 }
 
 export function resolveScriptRunDir(

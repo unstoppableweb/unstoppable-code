@@ -1,12 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import { ChatStorageV2 } from './chat-storage-v2';
 import {
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
+  readFile,
   rename,
   rm,
+  unlink,
 } from 'node:fs/promises';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import { basename, dirname, join, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -31,13 +37,24 @@ import {
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { relocateExecutionCheckout } from '../pipelines/execution-checkout-location';
 import { notifyDurablePausedPipelinesChanged } from '../pipelines/paused-pipeline-cache-signal';
-import { readChatTabsFile, readChatTabsFileForIndex } from './chat-tabs-reader';
+import {
+  isChatTabsFile,
+  readChatTabsFile,
+  readChatTabsFileForIndex,
+} from './chat-tabs-reader';
 import { writeChatTabsFile } from './chat-tabs';
 import {
+  readChatArchiveMetadata,
   readChatArchivesFileForIndex,
   removeChatArchive,
   writeChatArchivesFile,
 } from './chat-archives';
+import {
+  resolveChatArchivesFilePath,
+  resolveChatJournalFilePath,
+  resolveChatTabsFilePath,
+} from './resolve-worktree';
+import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import {
   deleteTrackedPlan,
   deleteTrackedPlansForWorktree,
@@ -51,7 +68,46 @@ import {
 } from './paths';
 import { deleteExecutionArtifacts } from '../pipelines/worktree-cleanup';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { CoreChatScopeSplitResultSchema } from '@canopy/protocol/canopy-core';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
+import type {
+  ChatScopeSplitParams,
+  ChatScopeSplitResult,
+} from '../canopy-runtime/daemon-chat-scope-split-route';
+
+let splitChatAdmissionOverride: (() => boolean) | undefined;
+
+/** Test hook to exercise the daemon chat-split branch on develop. */
+export function setSplitChatAdmissionForTests(admitted?: () => boolean): void {
+  splitChatAdmissionOverride = admitted;
+}
+
+let splitDirectoryFlushForTests:
+  | ((dirPath: string) => Promise<void>)
+  | undefined;
+
+/** Test seam: observe or fault split-recovery directory flushes (CAN-9908). */
+export function setSplitDirectoryFlushForTests(
+  flush?: (dirPath: string) => Promise<void>,
+): void {
+  splitDirectoryFlushForTests = flush;
+}
+
+async function flushSplitDirectory(dirPath: string): Promise<void> {
+  if (splitDirectoryFlushForTests) {
+    await splitDirectoryFlushForTests(dirPath);
+    return;
+  }
+  await flushDirectory(dirPath);
+}
+
+function splitChatStateAdmitted(): boolean {
+  return splitChatAdmissionOverride
+    ? splitChatAdmissionOverride()
+    : isChatStateConstructionAdmitted();
+}
 
 /**
  * Item ownership analysis for a temporary multi-repo worktree being split.
@@ -116,6 +172,51 @@ async function readOptionalSplitStore<T>(
   }
 }
 
+async function readDaemonSplitChatMetadata(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<{
+  chatsFile: ChatTabsFile;
+  archivesFile: ArchivedChatsFile;
+  backend?: ChatStateV2Backend;
+}> {
+  const store = ChatStorageV2.fromLegacyPaths({
+    tabs: resolveChatTabsFilePath(workspaceId, worktreeId),
+    archives: resolveChatArchivesFilePath(workspaceId, worktreeId),
+    journal: resolveChatJournalFilePath(workspaceId, worktreeId),
+  });
+  if ((await store.authority()) === 'v2') {
+    const backend = new ChatStateV2Backend(store);
+    const state = await backend.committedState({ chatIds: [] });
+    return {
+      chatsFile: state.tabsFile,
+      archivesFile: state.archivesFile,
+      backend,
+    };
+  }
+  const [chatsFile, archivesFile] = await settleAll([
+    readOptionalSplitStore(
+      async () => {
+        const raw = await readFile(
+          resolveChatTabsFilePath(workspaceId, worktreeId),
+          'utf8',
+        );
+        const parsed: unknown = JSON.parse(raw);
+        if (!isChatTabsFile(parsed)) {
+          throw new Error('Invalid chat tabs file.');
+        }
+        return parsed;
+      },
+      { version: 1, tabs: [], activeTabId: '' },
+    ),
+    readOptionalSplitStore(
+      () => readChatArchiveMetadata(workspaceId, worktreeId),
+      { version: 1, archived: [] },
+    ),
+  ]);
+  return { chatsFile, archivesFile };
+}
+
 async function readSplitChatTabs(
   workspaceId: string,
   worktreeId: string,
@@ -151,6 +252,15 @@ async function flushSplitChatState(
   workspaceId: string,
   worktreeId: string,
 ): Promise<void> {
+  if (!splitChatStateAdmitted()) {
+    const { getChatScopeSplitRoute } =
+      await import('../canopy-runtime/daemon-chat-scope-split-route');
+    await getChatScopeSplitRoute().flush({
+      projectId: workspaceId,
+      worktreeId,
+    });
+    return;
+  }
   // Defer the heavy canonical state service until a split actually needs to
   // flush chat state; index-only attribution paths must stay lightweight.
   const { getChatStateService } =
@@ -336,6 +446,7 @@ export async function analyzeSplitWorktreeItems(
   repos: WorkspaceRepoData[],
 ): Promise<SplitWorktreeItemsAnalysis> {
   await flushSplitChatState(workspaceId, worktreeId);
+  const daemonChatOwned = !splitChatStateAdmitted();
   const repoIds = repos.map((repo) => repo.id);
   const repoCheckoutPathById = new Map(
     repoIds.map((repoId) => [
@@ -344,37 +455,96 @@ export async function analyzeSplitWorktreeItems(
     ]),
   );
 
-  const [chatsFile, archivesFile, plans, executions, attachmentNames] =
-    await settleAll([
-      readSplitChatTabs(workspaceId, worktreeId),
-      readSplitChatArchives(workspaceId, worktreeId),
-      readSplitTrackedPlans(workspaceId, worktreeId),
-      listWorktreeExecutionSummaries(workspaceId, worktreeId),
-      listWorktreeAttachmentNames(workspaceId, worktreeId),
-    ]);
+  let chatsFile: ChatTabsFile;
+  let archivesFile: ArchivedChatsFile;
+  let daemonBackend: ChatStateV2Backend | undefined;
+  let plans: TrackedPlanData[];
+  let executions: ExecutionSummary[];
+  let attachmentNames: string[];
+  if (daemonChatOwned) {
+    const [chatMeta, loadedPlans, loadedExecutions, loadedAttachments] =
+      await settleAll([
+        readDaemonSplitChatMetadata(workspaceId, worktreeId),
+        readSplitTrackedPlans(workspaceId, worktreeId),
+        listWorktreeExecutionSummaries(workspaceId, worktreeId),
+        listWorktreeAttachmentNames(workspaceId, worktreeId),
+      ]);
+    chatsFile = chatMeta.chatsFile;
+    archivesFile = chatMeta.archivesFile;
+    daemonBackend = chatMeta.backend;
+    plans = loadedPlans;
+    executions = loadedExecutions;
+    attachmentNames = loadedAttachments;
+  } else {
+    [chatsFile, archivesFile, plans, executions, attachmentNames] =
+      await settleAll([
+        readSplitChatTabs(workspaceId, worktreeId),
+        readSplitChatArchives(workspaceId, worktreeId),
+        readSplitTrackedPlans(workspaceId, worktreeId),
+        listWorktreeExecutionSummaries(workspaceId, worktreeId),
+        listWorktreeAttachmentNames(workspaceId, worktreeId),
+      ]);
+  }
 
   const attachmentPathsByChatId = new Map<string, string[]>();
-  // Defer the heavy state service until canonical transcripts need scanning.
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
-  for (const tab of [
+  const allTabs = [
     ...chatsFile.tabs,
     ...archivesFile.archived.map((entry) => entry.tab),
-  ]) {
+  ];
+  const needsTranscriptScan = allTabs.some(
+    (tab) => tab.transcript !== undefined && tab.kind !== 'file',
+  );
+  const chatStateService =
+    !daemonChatOwned && needsTranscriptScan
+      ? (await import('../services/chat-state-service')).getChatStateService()
+      : undefined;
+  for (const tab of allTabs) {
     if (!tab.transcript) continue;
     const paths = tab.pendingRevertAttachmentPath
       ? [tab.pendingRevertAttachmentPath]
       : [];
-    if (tab.kind !== 'file')
-      await getChatStateService().consumeTranscript(
-        { projectId: workspaceId, worktreeId },
-        tab.id,
-        false,
-        async (messages) => {
-          for await (const message of messages)
-            paths.push(...chatAttachmentPaths({ ...tab, messages: [message] }));
-        },
-      );
+    if (tab.kind !== 'file') {
+      if (daemonChatOwned) {
+        if (daemonBackend) {
+          const loaded = await daemonBackend.committedState({
+            chatIds: [tab.id],
+            fullTranscript: true,
+          });
+          const loadedTab =
+            loaded.tabsFile.tabs.find((candidate) => candidate.id === tab.id) ??
+            loaded.archivesFile.archived.find(
+              (entry) => entry.tab.id === tab.id,
+            )?.tab;
+          if (loadedTab) {
+            for (const message of loadedTab.messages) {
+              paths.push(
+                ...chatAttachmentPaths({
+                  ...tab,
+                  pendingRevertAttachmentPath: undefined,
+                  messages: [message],
+                }),
+              );
+            }
+          }
+        }
+      } else if (chatStateService) {
+        await chatStateService.consumeTranscript(
+          { projectId: workspaceId, worktreeId },
+          tab.id,
+          false,
+          async (messages) => {
+            for await (const message of messages)
+              paths.push(
+                ...chatAttachmentPaths({
+                  ...tab,
+                  pendingRevertAttachmentPath: undefined,
+                  messages: [message],
+                }),
+              );
+          },
+        );
+      }
+    }
     attachmentPathsByChatId.set(tab.id, paths);
   }
 
@@ -398,14 +568,34 @@ export async function hasSplitWorktreeStoredItems(
   worktreeId: string,
 ): Promise<boolean> {
   await flushSplitChatState(workspaceId, worktreeId);
-  const [chatsFile, archivesFile, plans, executions, attachmentNames] =
-    await settleAll([
-      readSplitChatTabs(workspaceId, worktreeId),
-      readSplitChatArchives(workspaceId, worktreeId),
-      readSplitTrackedPlans(workspaceId, worktreeId),
-      listWorktreeExecutionSummaries(workspaceId, worktreeId),
-      listWorktreeAttachmentNames(workspaceId, worktreeId),
-    ]);
+  let chatsFile: ChatTabsFile;
+  let archivesFile: ArchivedChatsFile;
+  let plans: TrackedPlanData[];
+  let executions: ExecutionSummary[];
+  let attachmentNames: string[];
+  if (!splitChatStateAdmitted()) {
+    const [chatMeta, loadedPlans, loadedExecutions, loadedAttachments] =
+      await settleAll([
+        readDaemonSplitChatMetadata(workspaceId, worktreeId),
+        readSplitTrackedPlans(workspaceId, worktreeId),
+        listWorktreeExecutionSummaries(workspaceId, worktreeId),
+        listWorktreeAttachmentNames(workspaceId, worktreeId),
+      ]);
+    chatsFile = chatMeta.chatsFile;
+    archivesFile = chatMeta.archivesFile;
+    plans = loadedPlans;
+    executions = loadedExecutions;
+    attachmentNames = loadedAttachments;
+  } else {
+    [chatsFile, archivesFile, plans, executions, attachmentNames] =
+      await settleAll([
+        readSplitChatTabs(workspaceId, worktreeId),
+        readSplitChatArchives(workspaceId, worktreeId),
+        readSplitTrackedPlans(workspaceId, worktreeId),
+        listWorktreeExecutionSummaries(workspaceId, worktreeId),
+        listWorktreeAttachmentNames(workspaceId, worktreeId),
+      ]);
+  }
   return (
     chatsFile.tabs.length > 0 ||
     (chatsFile.pendingQuestions?.length ?? 0) > 0 ||
@@ -490,6 +680,21 @@ export interface SplitItemsMigrationUndo {
   }>;
   sourceAttachmentMoves?: Array<{ sourcePath: string; backupPath: string }>;
   sourceAttachmentBackupDir?: string;
+  /** Set when chat state is owned by core-daemon (CAN-9908). */
+  daemonChatOwned?: boolean;
+  /** Request key minted before dispatching `core.chat.scope.split`, kept for unknown-outcome reconciliation. */
+  daemonChatSplitRequestKey?: string;
+  /**
+   * Durable pending split journal (CAN-9908 R4). Kept from before dispatch
+   * until finalization or a confirmed undo, so a crash at any point can
+   * reconcile with the original key and the applied receipt.
+   */
+  pendingDaemonSplit?: PendingDaemonSplitRecord;
+  /** Daemon chat-split undo handle when chats or archives were split on daemon. */
+  daemonChatSplit?: {
+    recoveryLocation?: NonNullable<ChatScopeSplitResult['recoveryLocation']>;
+    destinations: ChatScopeSplitResult['destinations'];
+  };
 }
 
 type WrittenSplitChatFile = SplitItemsMigrationUndo['writtenChatFiles'][number];
@@ -573,8 +778,13 @@ function pruneUnchangedMigratedChats(
 export class SplitItemsMigrationRollbackError extends Error {
   readonly migrationError: unknown;
   readonly rollbackError: unknown;
+  readonly daemonSplitRequestKey?: string;
 
-  constructor(migrationError: unknown, rollbackError: unknown) {
+  constructor(
+    migrationError: unknown,
+    rollbackError: unknown,
+    options?: { readonly daemonSplitRequestKey?: string },
+  ) {
     const migrationMessage =
       migrationError instanceof Error
         ? migrationError.message
@@ -589,7 +799,617 @@ export class SplitItemsMigrationRollbackError extends Error {
     this.name = 'SplitItemsMigrationRollbackError';
     this.migrationError = migrationError;
     this.rollbackError = rollbackError;
+    if (options?.daemonSplitRequestKey !== undefined) {
+      this.daemonSplitRequestKey = options.daemonSplitRequestKey;
+    }
   }
+}
+
+function isUncertainDaemonSplitError(error: unknown): boolean {
+  if (error instanceof CanopyOutcomeUnknownError) return true;
+  if (error instanceof CanopyOperationError) {
+    const details = error.payload.details;
+    const splitOutcome =
+      typeof details === 'object' && details !== null && !Array.isArray(details)
+        ? details.splitOutcome
+        : undefined;
+    if (splitOutcome === 'uncertain') return true;
+    if (splitOutcome === 'compensated') return false;
+    return (
+      error.payload.kind === 'internal' ||
+      error.payload.kind === 'unavailable' ||
+      error.payload.kind === 'deadline_exceeded' ||
+      error.payload.kind === 'cancelled'
+    );
+  }
+  return false;
+}
+
+/**
+ * True only when the daemon itself answered that the original split holds no
+ * destination write: an error carrying `splitOutcome: 'compensated'`. (A
+ * returned `outcome: 'rejected'` is handled by the caller.) Every other error
+ * — transport, an unavailable route, format/confinement/admission refusals,
+ * invalid recovery state, key conflicts, untyped errors — is unresolved and
+ * keeps the pending record: the replay may have been refused before the
+ * daemon even looked at an earlier, still-uncertain attempt (CAN-9908 R4).
+ */
+function isDefiniteDaemonSplitRefusal(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const details = error.payload.details;
+  const splitOutcome =
+    typeof details === 'object' && details !== null && !Array.isArray(details)
+      ? details.splitOutcome
+      : undefined;
+  return splitOutcome === 'compensated';
+}
+
+/** Deterministic daemon keys so a restart replays, never re-executes, a step. */
+function pendingSplitUndoKey(splitKey: string): string {
+  return `reconcile-undo:${splitKey}`;
+}
+function pendingSplitFinalizeKey(splitKey: string): string {
+  return `finalize:${splitKey}`;
+}
+
+export interface PendingDaemonSplitReservation {
+  readonly workspaceId: string;
+  readonly worktreeId: string;
+  readonly createdAt: string;
+}
+
+export interface PendingDaemonSplitRecord {
+  readonly version: 1;
+  readonly source: { readonly projectId: string; readonly worktreeId: string };
+  readonly idempotencyKey: string;
+  readonly request: Omit<ChatScopeSplitParams, '_meta'>;
+  readonly reservations: PendingDaemonSplitReservation[];
+  readonly createdWorkspaceIds: string[];
+  readonly writtenAttachmentPaths: Array<{
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+    readonly sourcePath: string;
+    readonly destinationPath: string;
+  }>;
+  readonly writtenPlans: Array<{
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+    readonly migratedIds: string[];
+  }>;
+  reconciledSplitResult?: ChatScopeSplitResult;
+  /**
+   * Durable progress after the daemon applied the split: `applied` (receipt
+   * held), `undoing` (written before a daemon undo may discard recovery),
+   * `committed` (written after destination promotion, before any outside
+   * effect: the split is kept and a restart never undoes it) or `finalizing`
+   * (written before the recovery discard of a kept split).
+   */
+  stage?: 'applied' | 'undoing' | 'committed' | 'finalizing';
+  /**
+   * Set with `committed` when a Stage 2 restoration failed: the recovery copy
+   * is kept for repair and startup must not discard it.
+   */
+  retainRecovery?: true;
+  readonly createdAt: string;
+}
+
+const PENDING_DAEMON_SPLIT_PREFIX = 'pending-split-';
+const PENDING_DAEMON_SPLIT_SUFFIX = '.json';
+
+function pendingDaemonSplitDir(workspaceId: string): string {
+  return join(getWorkspaceDir(workspaceId), 'split-recovery');
+}
+
+function pendingDaemonSplitFilePath(
+  workspaceId: string,
+  worktreeId: string,
+): string {
+  return join(
+    pendingDaemonSplitDir(workspaceId),
+    `${PENDING_DAEMON_SPLIT_PREFIX}${worktreeId}${PENDING_DAEMON_SPLIT_SUFFIX}`,
+  );
+}
+
+/**
+ * Creates `dir` (recursively) and flushes the parent of every directory this
+ * call created, so a new entry survives power loss before dependent effects.
+ */
+async function mkdirDurable(dir: string): Promise<void> {
+  const missing: string[] = [];
+  let probe = dir;
+  for (;;) {
+    try {
+      await lstat(probe);
+      break;
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
+      missing.push(probe);
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  await mkdir(dir, { recursive: true });
+  for (const created of missing) await flushSplitDirectory(dirname(created));
+}
+
+let pendingSplitWriteHookForTests:
+  | ((record: PendingDaemonSplitRecord) => void)
+  | undefined;
+
+/** Test seam: observe or fault pending split journal writes (CAN-9908). */
+export function setPendingSplitWriteHookForTests(
+  hook?: (record: PendingDaemonSplitRecord) => void,
+): void {
+  pendingSplitWriteHookForTests = hook;
+}
+
+async function writePendingDaemonSplitRecord(
+  record: PendingDaemonSplitRecord,
+): Promise<void> {
+  pendingSplitWriteHookForTests?.(record);
+  const dir = pendingDaemonSplitDir(record.source.projectId);
+  await mkdirDurable(dir);
+  const targetPath = pendingDaemonSplitFilePath(
+    record.source.projectId,
+    record.source.worktreeId,
+  );
+  const tmpPath = join(
+    dir,
+    `.${PENDING_DAEMON_SPLIT_PREFIX}${record.source.worktreeId}.${randomUUID()}.tmp`,
+  );
+  let renamed = false;
+  try {
+    const handle = await open(tmpPath, 'wx');
+    try {
+      await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmpPath, targetPath);
+    renamed = true;
+    await flushSplitDirectory(dir);
+  } finally {
+    if (!renamed) await rm(tmpPath, { force: true }).catch(() => undefined);
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parsePendingScope(
+  value: unknown,
+): { readonly projectId: string; readonly worktreeId: string } | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (
+    typeof value.projectId !== 'string' ||
+    typeof value.worktreeId !== 'string'
+  )
+    return undefined;
+  return { projectId: value.projectId, worktreeId: value.worktreeId };
+}
+
+function parsePendingStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  if (!value.every((entry) => typeof entry === 'string')) return undefined;
+  return [...value];
+}
+
+function parsePendingDaemonSplitRecord(
+  raw: unknown,
+): PendingDaemonSplitRecord | undefined {
+  if (!isPlainRecord(raw) || raw.version !== 1) return undefined;
+  const source = parsePendingScope(raw.source);
+  if (
+    !source ||
+    typeof raw.idempotencyKey !== 'string' ||
+    typeof raw.createdAt !== 'string' ||
+    !isPlainRecord(raw.request) ||
+    !Array.isArray(raw.reservations) ||
+    !Array.isArray(raw.writtenAttachmentPaths) ||
+    !Array.isArray(raw.writtenPlans)
+  )
+    return undefined;
+  const createdWorkspaceIds = parsePendingStringArray(raw.createdWorkspaceIds);
+  if (!createdWorkspaceIds) return undefined;
+  const reqSource = parsePendingScope(raw.request.source);
+  if (!reqSource || !Array.isArray(raw.request.targets)) return undefined;
+  const targets: Omit<ChatScopeSplitParams, '_meta'>['targets'] = [];
+  for (const target of raw.request.targets) {
+    if (!isPlainRecord(target)) return undefined;
+    const destination = parsePendingScope(target.destination);
+    if (!destination) return undefined;
+    const chatIds =
+      target.chatIds === undefined
+        ? undefined
+        : parsePendingStringArray(target.chatIds);
+    if (target.chatIds !== undefined && !chatIds) return undefined;
+    const archiveIds =
+      target.archiveIds === undefined
+        ? undefined
+        : parsePendingStringArray(target.archiveIds);
+    if (target.archiveIds !== undefined && !archiveIds) return undefined;
+    let checkoutPathRewrite:
+      | { readonly fromPrefix: string; readonly toPrefix: string }
+      | undefined;
+    if (target.checkoutPathRewrite !== undefined) {
+      if (
+        !isPlainRecord(target.checkoutPathRewrite) ||
+        typeof target.checkoutPathRewrite.fromPrefix !== 'string' ||
+        typeof target.checkoutPathRewrite.toPrefix !== 'string'
+      )
+        return undefined;
+      checkoutPathRewrite = {
+        fromPrefix: target.checkoutPathRewrite.fromPrefix,
+        toPrefix: target.checkoutPathRewrite.toPrefix,
+      };
+    }
+    const attachmentNames =
+      target.attachmentNames === undefined
+        ? undefined
+        : parsePendingStringArray(target.attachmentNames);
+    if (target.attachmentNames !== undefined && !attachmentNames)
+      return undefined;
+    let attachmentDirRewrite:
+      | { readonly fromDir: string; readonly toDir: string }
+      | undefined;
+    if (target.attachmentDirRewrite !== undefined) {
+      if (
+        !isPlainRecord(target.attachmentDirRewrite) ||
+        typeof target.attachmentDirRewrite.fromDir !== 'string' ||
+        typeof target.attachmentDirRewrite.toDir !== 'string'
+      )
+        return undefined;
+      attachmentDirRewrite = {
+        fromDir: target.attachmentDirRewrite.fromDir,
+        toDir: target.attachmentDirRewrite.toDir,
+      };
+    }
+    targets.push({
+      destination,
+      ...(chatIds !== undefined ? { chatIds } : {}),
+      ...(archiveIds !== undefined ? { archiveIds } : {}),
+      ...(checkoutPathRewrite !== undefined ? { checkoutPathRewrite } : {}),
+      ...(attachmentNames !== undefined ? { attachmentNames } : {}),
+      ...(attachmentDirRewrite !== undefined ? { attachmentDirRewrite } : {}),
+    });
+  }
+  const hardDeleteChatIds =
+    raw.request.hardDeleteChatIds === undefined
+      ? undefined
+      : parsePendingStringArray(raw.request.hardDeleteChatIds);
+  if (raw.request.hardDeleteChatIds !== undefined && !hardDeleteChatIds)
+    return undefined;
+  const hardDeleteArchiveIds =
+    raw.request.hardDeleteArchiveIds === undefined
+      ? undefined
+      : parsePendingStringArray(raw.request.hardDeleteArchiveIds);
+  if (raw.request.hardDeleteArchiveIds !== undefined && !hardDeleteArchiveIds)
+    return undefined;
+
+  const reservations: PendingDaemonSplitReservation[] = [];
+  for (const item of raw.reservations) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item.workspaceId !== 'string' ||
+      typeof item.worktreeId !== 'string' ||
+      typeof item.createdAt !== 'string'
+    )
+      return undefined;
+    reservations.push({
+      workspaceId: item.workspaceId,
+      worktreeId: item.worktreeId,
+      createdAt: item.createdAt,
+    });
+  }
+  const writtenAttachmentPaths: PendingDaemonSplitRecord['writtenAttachmentPaths'] =
+    [];
+  for (const item of raw.writtenAttachmentPaths) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item.workspaceId !== 'string' ||
+      typeof item.worktreeId !== 'string' ||
+      typeof item.sourcePath !== 'string' ||
+      typeof item.destinationPath !== 'string'
+    )
+      return undefined;
+    writtenAttachmentPaths.push({
+      workspaceId: item.workspaceId,
+      worktreeId: item.worktreeId,
+      sourcePath: item.sourcePath,
+      destinationPath: item.destinationPath,
+    });
+  }
+  const writtenPlans: PendingDaemonSplitRecord['writtenPlans'] = [];
+  for (const item of raw.writtenPlans) {
+    if (
+      !isPlainRecord(item) ||
+      typeof item.workspaceId !== 'string' ||
+      typeof item.worktreeId !== 'string'
+    )
+      return undefined;
+    const migratedIds = parsePendingStringArray(item.migratedIds);
+    if (!migratedIds) return undefined;
+    writtenPlans.push({
+      workspaceId: item.workspaceId,
+      worktreeId: item.worktreeId,
+      migratedIds,
+    });
+  }
+  if (
+    raw.stage !== undefined &&
+    raw.stage !== 'applied' &&
+    raw.stage !== 'undoing' &&
+    raw.stage !== 'committed' &&
+    raw.stage !== 'finalizing'
+  )
+    return undefined;
+  const stage: PendingDaemonSplitRecord['stage'] = raw.stage;
+  if (raw.retainRecovery !== undefined && raw.retainRecovery !== true)
+    return undefined;
+  let reconciledSplitResult: ChatScopeSplitResult | undefined;
+  if (raw.reconciledSplitResult !== undefined) {
+    const parsedResult = CoreChatScopeSplitResultSchema.safeParse(
+      raw.reconciledSplitResult,
+    );
+    if (!parsedResult.success) return undefined;
+    reconciledSplitResult = parsedResult.data;
+  }
+  return {
+    version: 1,
+    source,
+    idempotencyKey: raw.idempotencyKey,
+    request: {
+      source: reqSource,
+      targets,
+      ...(hardDeleteChatIds !== undefined ? { hardDeleteChatIds } : {}),
+      ...(hardDeleteArchiveIds !== undefined ? { hardDeleteArchiveIds } : {}),
+    },
+    reservations,
+    createdWorkspaceIds,
+    writtenAttachmentPaths,
+    writtenPlans,
+    ...(reconciledSplitResult !== undefined ? { reconciledSplitResult } : {}),
+    ...(stage !== undefined ? { stage } : {}),
+    ...(raw.retainRecovery === true ? { retainRecovery: true } : {}),
+    createdAt: raw.createdAt,
+  };
+}
+
+export async function readPendingDaemonSplitRecord(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<PendingDaemonSplitRecord | undefined> {
+  const filePath = pendingDaemonSplitFilePath(workspaceId, worktreeId);
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(filePath);
+  } catch (error) {
+    if (isMissingFileError(error)) return undefined;
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(
+      `Pending daemon split recovery record for ${workspaceId}/${worktreeId} is invalid.`,
+    );
+  }
+  const raw = await readFile(filePath, 'utf8');
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(
+      `Pending daemon split recovery record for ${workspaceId}/${worktreeId} is corrupt: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  const parsed = parsePendingDaemonSplitRecord(decoded);
+  if (!parsed) {
+    throw new Error(
+      `Pending daemon split recovery record for ${workspaceId}/${worktreeId} failed validation.`,
+    );
+  }
+  return parsed;
+}
+
+export async function clearPendingDaemonSplitRecord(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<void> {
+  const filePath = pendingDaemonSplitFilePath(workspaceId, worktreeId);
+  try {
+    await unlink(filePath);
+  } catch (error) {
+    if (isMissingFileError(error)) return;
+    throw error;
+  }
+  await flushDirectory(pendingDaemonSplitDir(workspaceId)).catch(
+    () => undefined,
+  );
+}
+
+export async function listPendingDaemonSplitWorktreeIds(
+  workspaceId: string,
+): Promise<string[]> {
+  try {
+    const entries = await readdir(pendingDaemonSplitDir(workspaceId), {
+      withFileTypes: true,
+    });
+    const ids: string[] = [];
+    for (const entry of entries) {
+      if (
+        entry.isFile() &&
+        entry.name.startsWith(PENDING_DAEMON_SPLIT_PREFIX) &&
+        entry.name.endsWith(PENDING_DAEMON_SPLIT_SUFFIX)
+      ) {
+        const worktreeId = entry.name.slice(
+          PENDING_DAEMON_SPLIT_PREFIX.length,
+          -PENDING_DAEMON_SPLIT_SUFFIX.length,
+        );
+        if (worktreeId.length > 0) ids.push(worktreeId);
+      }
+    }
+    return ids;
+  } catch (error) {
+    if (isMissingFileError(error)) return [];
+    throw error;
+  }
+}
+
+/**
+ * Reconciles an interrupted daemon split for `workspaceId`/`worktreeId` using
+ * its persisted original idempotency key and request params (CAN-9908 J4).
+ * Returns `undefined` when no pending record exists; throws (keeping the
+ * record and all reservations) if the daemon cannot confirm or undo the split.
+ */
+export async function reconcilePendingDaemonSplitItems(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<
+  | {
+      readonly record: PendingDaemonSplitRecord;
+      readonly preservedDestinationKeys: ReadonlySet<string>;
+      /** The split was kept and only its recovery discard was retried. */
+      readonly finalized?: true;
+      /** Kept split whose recovery copy stays for repair (record kept). */
+      readonly retained?: true;
+    }
+  | undefined
+> {
+  const record = await readPendingDaemonSplitRecord(workspaceId, worktreeId);
+  if (!record) return undefined;
+  const { getChatScopeSplitRoute } =
+    await import('../canopy-runtime/daemon-chat-scope-split-route');
+  const route = getChatScopeSplitRoute();
+  const preservedDestinationKeys = new Set<string>();
+
+  if (record.stage === 'committed' || record.stage === 'finalizing') {
+    // The split was kept (destinations promoted); only the recovery discard
+    // may be outstanding. Destination data is the user's now: never roll
+    // anything back and never touch reservations.
+    if (record.stage === 'committed' && record.retainRecovery === true) {
+      return {
+        record,
+        preservedDestinationKeys,
+        finalized: true,
+        retained: true,
+      };
+    }
+    const location = record.reconciledSplitResult?.recoveryLocation;
+    if (location) {
+      const discard = await route.undo({
+        source: record.source,
+        recoveryLocation: location,
+        mode: 'discard',
+        idempotencyKey: pendingSplitFinalizeKey(record.idempotencyKey),
+      });
+      if (!discard.discardedRecovery) {
+        throw new Error(
+          `Daemon split (${record.idempotencyKey}) recovery cleanup is still pending.`,
+        );
+      }
+    }
+    return { record, preservedDestinationKeys, finalized: true };
+  }
+
+  let splitApplied = record.reconciledSplitResult?.outcome === 'applied';
+  if (!record.reconciledSplitResult) {
+    // RPC classification only: a local journal failure below is never
+    // mistaken for a daemon answer (CAN-9908 R4).
+    let splitResult: ChatScopeSplitResult | undefined;
+    try {
+      splitResult = await route.split({
+        ...record.request,
+        idempotencyKey: record.idempotencyKey,
+      });
+    } catch (error) {
+      if (!isDefiniteDaemonSplitRefusal(error)) {
+        throw new Error(
+          `Previous daemon split (${record.idempotencyKey}) is still unresolved; destination data was retained for recovery: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      // Definite compensated or pre-write refusal: no split applied.
+    }
+    if (splitResult?.outcome === 'applied') {
+      record.reconciledSplitResult = splitResult;
+      splitApplied = true;
+    }
+  }
+
+  if (splitApplied && record.reconciledSplitResult?.recoveryLocation) {
+    // The receipt and the undo intent must be durable before the daemon
+    // may discard recovery; a failed write keeps everything (fail closed).
+    if (record.stage !== 'undoing') {
+      record.stage = 'undoing';
+      await writePendingDaemonSplitRecord(record);
+    }
+    const undoResult = await route.undo({
+      source: record.source,
+      recoveryLocation: record.reconciledSplitResult.recoveryLocation,
+      destinations: record.reconciledSplitResult.destinations,
+      discardRecovery: true,
+      idempotencyKey: pendingSplitUndoKey(record.idempotencyKey),
+    });
+    if (undoResult.outcome !== 'applied') {
+      throw new Error(
+        `Daemon split reconciliation undo was rejected (${undoResult.refusal?.operation ?? 'protected'}).`,
+      );
+    }
+    for (const dest of undoResult.preservedDestinations) {
+      preservedDestinationKeys.add(
+        destinationItemKey(dest.projectId, dest.worktreeId),
+      );
+    }
+  } else if (!splitApplied) {
+    for (const res of record.reservations) {
+      try {
+        const meta = await readDaemonSplitChatMetadata(
+          res.workspaceId,
+          res.worktreeId,
+        );
+        if (
+          meta.chatsFile.tabs.length > 0 ||
+          (meta.chatsFile.pendingQuestions?.length ?? 0) > 0 ||
+          meta.archivesFile.archived.length > 0
+        ) {
+          preservedDestinationKeys.add(
+            destinationItemKey(res.workspaceId, res.worktreeId),
+          );
+        }
+      } catch {
+        preservedDestinationKeys.add(
+          destinationItemKey(res.workspaceId, res.worktreeId),
+        );
+      }
+    }
+  }
+
+  for (const written of record.writtenAttachmentPaths) {
+    if (
+      preservedDestinationKeys.has(
+        destinationItemKey(written.workspaceId, written.worktreeId),
+      )
+    )
+      continue;
+    await rm(written.destinationPath, { force: true });
+  }
+  for (const written of record.writtenPlans) {
+    if (
+      preservedDestinationKeys.has(
+        destinationItemKey(written.workspaceId, written.worktreeId),
+      )
+    )
+      continue;
+    for (const planId of written.migratedIds) {
+      await deleteTrackedPlan(written.workspaceId, written.worktreeId, planId);
+    }
+  }
+  return { record, preservedDestinationKeys };
 }
 
 export class SplitExecutionMigrationRollbackError extends Error {
@@ -758,6 +1578,8 @@ export async function migrateSplitChatsAndPlans(params: {
   analysis: SplitWorktreeItemsAnalysis;
   targets: SplitItemsMigrationTarget[];
   hardDeleteRepoIds?: ReadonlySet<string>;
+  reservations?: readonly PendingDaemonSplitReservation[];
+  createdWorkspaceIds?: readonly string[];
 }): Promise<SplitItemsMigrationUndo> {
   const {
     workspaceId,
@@ -765,13 +1587,23 @@ export async function migrateSplitChatsAndPlans(params: {
     analysis,
     targets,
     hardDeleteRepoIds = new Set<string>(),
+    reservations = [],
+    createdWorkspaceIds = [],
   } = params;
-  await flushSplitChatState(workspaceId, worktreeId);
-  const [sourceChatsFile, sourceArchivesFile, sourcePlans] = await settleAll([
-    readSplitChatTabs(workspaceId, worktreeId),
-    readSplitChatArchives(workspaceId, worktreeId),
-    readSplitTrackedPlans(workspaceId, worktreeId),
-  ]);
+  const daemonChatOwned = !splitChatStateAdmitted();
+  let sourceChatsFile: ChatTabsFile = { version: 1, tabs: [], activeTabId: '' };
+  let sourceArchivesFile: ArchivedChatsFile = { version: 1, archived: [] };
+  let sourcePlans: TrackedPlanData[];
+  if (daemonChatOwned) {
+    sourcePlans = await readSplitTrackedPlans(workspaceId, worktreeId);
+  } else {
+    await flushSplitChatState(workspaceId, worktreeId);
+    [sourceChatsFile, sourceArchivesFile, sourcePlans] = await settleAll([
+      readSplitChatTabs(workspaceId, worktreeId),
+      readSplitChatArchives(workspaceId, worktreeId),
+      readSplitTrackedPlans(workspaceId, worktreeId),
+    ]);
+  }
   const undo: SplitItemsMigrationUndo = {
     workspaceId,
     worktreeId,
@@ -783,11 +1615,14 @@ export async function migrateSplitChatsAndPlans(params: {
     writtenPlanFiles: [],
     writtenAttachmentFiles: [],
     sourceAttachmentMoves: [],
+    ...(daemonChatOwned ? { daemonChatOwned: true } : {}),
   };
-  const canonical = [
-    ...sourceChatsFile.tabs,
-    ...sourceArchivesFile.archived.map((entry) => entry.tab),
-  ].some((tab) => tab.transcript !== undefined);
+  const canonical =
+    !daemonChatOwned &&
+    [
+      ...sourceChatsFile.tabs,
+      ...sourceArchivesFile.archived.map((entry) => entry.tab),
+    ].some((tab) => tab.transcript !== undefined);
   if (canonical) {
     const backupParent = join(getWorkspaceDir(workspaceId), 'split-recovery');
     await mkdir(backupParent, { recursive: true });
@@ -810,6 +1645,17 @@ export async function migrateSplitChatsAndPlans(params: {
   const movedTabIds = new Set<string>();
   const movedArchivedIds = new Set<string>();
   const movedPlanIds = new Set<string>();
+  const daemonTargets: Array<{
+    destination: { projectId: string; worktreeId: string };
+    chatIds?: string[];
+    archiveIds?: string[];
+    checkoutPathRewrite: { fromPrefix: string; toPrefix: string };
+    attachmentNames?: string[];
+    attachmentDirRewrite?: { fromDir: string; toDir: string };
+  }> = [];
+  const hardDeleteChatIds: string[] = [];
+  const hardDeleteArchiveIds: string[] = [];
+  let daemonSplitAttempted = false;
   try {
     for (const target of targets) {
       const items = analysis.perRepo.get(target.repoId);
@@ -839,7 +1685,37 @@ export async function migrateSplitChatsAndPlans(params: {
       // the repo's checkout ride along (path-rewritten) but never surface in
       // the modal counters.
       const movingTabs = [...items.chatTabs, ...items.fileTabs];
-      if (movingTabs.length > 0) {
+      if (daemonChatOwned) {
+        const movingTabIds = movingTabs.map((tab) => tab.id);
+        const movingArchiveIds = items.archivedChats.map(
+          (entry) => entry.tab.id,
+        );
+        if (movingTabIds.length > 0 || movingArchiveIds.length > 0) {
+          daemonTargets.push({
+            destination: {
+              projectId: target.destinationWorkspaceId,
+              worktreeId: target.destinationWorktreeId,
+            },
+            ...(movingTabIds.length > 0 ? { chatIds: movingTabIds } : {}),
+            ...(movingArchiveIds.length > 0
+              ? { archiveIds: movingArchiveIds }
+              : {}),
+            checkoutPathRewrite: {
+              fromPrefix: target.oldCheckoutPath,
+              toPrefix: target.newCheckoutPath,
+            },
+            ...(attachmentNames.size > 0
+              ? {
+                  attachmentNames: Array.from(attachmentNames),
+                  attachmentDirRewrite: {
+                    fromDir: sourceAttachmentsDir,
+                    toDir: destinationAttachmentsDir,
+                  },
+                }
+              : {}),
+          });
+        }
+      } else if (movingTabs.length > 0) {
         const movingTabIds = new Set(movingTabs.map((tab) => tab.id));
         const tabs = movingTabs.map((tab) =>
           rewriteTabForDestination(
@@ -916,7 +1792,7 @@ export async function migrateSplitChatsAndPlans(params: {
           movedTabIds.add(tab.id);
         }
       }
-      if (items.archivedChats.length > 0) {
+      if (!daemonChatOwned && items.archivedChats.length > 0) {
         const destinationArchives: ArchivedChatsFile = {
           version: 1,
           archived: items.archivedChats.map((entry) => ({
@@ -1009,46 +1885,137 @@ export async function migrateSplitChatsAndPlans(params: {
       }
       for (const tab of [...items.chatTabs, ...items.fileTabs]) {
         movedTabIds.add(tab.id);
+        if (daemonChatOwned) hardDeleteChatIds.push(tab.id);
       }
       for (const entry of items.archivedChats) {
         movedArchivedIds.add(entry.tab.id);
+        if (daemonChatOwned) hardDeleteArchiveIds.push(entry.tab.id);
       }
       for (const plan of items.plans) {
         movedPlanIds.add(plan.id);
       }
     }
 
-    if (movedTabIds.size > 0) {
-      const remainingTabs = sourceChatsFile.tabs.filter(
-        (tab) => !movedTabIds.has(tab.id),
-      );
-      const remainingSource: ChatTabsFile = {
-        ...sourceChatsFile,
-        tabs: remainingTabs,
-        activeTabId: remainingTabs.some(
-          (tab) => tab.id === sourceChatsFile.activeTabId,
-        )
-          ? sourceChatsFile.activeTabId
-          : (remainingTabs[0]?.id ?? ''),
-        ...(sourceChatsFile.pendingQuestions !== undefined
-          ? {
-              pendingQuestions: sourceChatsFile.pendingQuestions.filter(
-                (question) => !movedTabIds.has(question.chatId),
-              ),
-            }
-          : {}),
-      };
-      await writeChatTabsFile(workspaceId, worktreeId, remainingSource, {
-        changedTabIds: [],
-        removedTabIds: Array.from(movedTabIds),
-      });
-    }
-    if (movedArchivedIds.size > 0) {
-      await settleAll(
-        Array.from(movedArchivedIds).map((chatId) =>
-          removeChatArchive(workspaceId, worktreeId, chatId),
-        ),
-      );
+    if (daemonChatOwned) {
+      if (
+        daemonTargets.length > 0 ||
+        hardDeleteChatIds.length > 0 ||
+        hardDeleteArchiveIds.length > 0
+      ) {
+        const { getChatScopeSplitRoute } =
+          await import('../canopy-runtime/daemon-chat-scope-split-route');
+        const requestKey = randomUUID();
+        undo.daemonChatSplitRequestKey = requestKey;
+        const daemonSplitRequest: Omit<ChatScopeSplitParams, '_meta'> = {
+          source: { projectId: workspaceId, worktreeId },
+          targets: daemonTargets,
+          ...(hardDeleteChatIds.length > 0 ? { hardDeleteChatIds } : {}),
+          ...(hardDeleteArchiveIds.length > 0 ? { hardDeleteArchiveIds } : {}),
+        };
+        // CAN-9908 J4: durably persist the exact split request and original
+        // idempotency key BEFORE dispatch so a lost reply + desktop restart
+        // can reconcile through the daemon using the original key and params.
+        const pendingRecord: PendingDaemonSplitRecord = {
+          version: 1,
+          source: { projectId: workspaceId, worktreeId },
+          idempotencyKey: requestKey,
+          request: daemonSplitRequest,
+          reservations: reservations.map((res) => ({
+            workspaceId: res.workspaceId,
+            worktreeId: res.worktreeId,
+            createdAt: res.createdAt,
+          })),
+          createdWorkspaceIds: [...createdWorkspaceIds],
+          writtenAttachmentPaths: (undo.writtenAttachmentFiles ?? []).map(
+            (entry) => ({
+              workspaceId: entry.workspaceId,
+              worktreeId: entry.worktreeId,
+              sourcePath: entry.sourcePath,
+              destinationPath: entry.destinationPath,
+            }),
+          ),
+          writtenPlans: undo.writtenPlanFiles.map((entry) => ({
+            workspaceId: entry.workspaceId,
+            worktreeId: entry.worktreeId,
+            migratedIds: [...entry.migratedIds],
+          })),
+          createdAt: new Date().toISOString(),
+        };
+        await writePendingDaemonSplitRecord(pendingRecord);
+        undo.pendingDaemonSplit = pendingRecord;
+        daemonSplitAttempted = true;
+        const result = await getChatScopeSplitRoute().split({
+          ...daemonSplitRequest,
+          idempotencyKey: requestKey,
+        });
+        if (result.outcome !== 'applied') {
+          throw new Error(
+            `Split chat migration was rejected (${result.refusal?.operation ?? 'protected'}).`,
+          );
+        }
+        // Install the undo handle before anything else can fail, then keep
+        // the journal (now with the applied receipt) until finalization or a
+        // confirmed undo. The receipt write is best effort: the journal
+        // already names the original key, and a same-key replay returns it.
+        undo.daemonChatSplit = {
+          recoveryLocation: result.recoveryLocation,
+          destinations: [...result.destinations],
+        };
+        pendingRecord.reconciledSplitResult = result;
+        pendingRecord.stage = 'applied';
+        await writePendingDaemonSplitRecord(pendingRecord).catch(
+          () => undefined,
+        );
+        for (const dest of result.destinations) {
+          if (dest.migratedChatIds.length > 0) {
+            undo.writtenChatFiles.push({
+              workspaceId: dest.destination.projectId,
+              worktreeId: dest.destination.worktreeId,
+              migratedIds: [...dest.migratedChatIds],
+            });
+          }
+          if (dest.migratedArchiveIds.length > 0) {
+            undo.writtenArchiveFiles.push({
+              workspaceId: dest.destination.projectId,
+              worktreeId: dest.destination.worktreeId,
+              migratedIds: [...dest.migratedArchiveIds],
+            });
+          }
+        }
+      }
+    } else {
+      if (movedTabIds.size > 0) {
+        const remainingTabs = sourceChatsFile.tabs.filter(
+          (tab) => !movedTabIds.has(tab.id),
+        );
+        const remainingSource: ChatTabsFile = {
+          ...sourceChatsFile,
+          tabs: remainingTabs,
+          activeTabId: remainingTabs.some(
+            (tab) => tab.id === sourceChatsFile.activeTabId,
+          )
+            ? sourceChatsFile.activeTabId
+            : (remainingTabs[0]?.id ?? ''),
+          ...(sourceChatsFile.pendingQuestions !== undefined
+            ? {
+                pendingQuestions: sourceChatsFile.pendingQuestions.filter(
+                  (question) => !movedTabIds.has(question.chatId),
+                ),
+              }
+            : {}),
+        };
+        await writeChatTabsFile(workspaceId, worktreeId, remainingSource, {
+          changedTabIds: [],
+          removedTabIds: Array.from(movedTabIds),
+        });
+      }
+      if (movedArchivedIds.size > 0) {
+        await settleAll(
+          Array.from(movedArchivedIds).map((chatId) =>
+            removeChatArchive(workspaceId, worktreeId, chatId),
+          ),
+        );
+      }
     }
     if (movedPlanIds.size > 0) {
       const remainingPlans = sourcePlans.filter(
@@ -1087,6 +2054,20 @@ export async function migrateSplitChatsAndPlans(params: {
     }
     return undo;
   } catch (error) {
+    if (
+      daemonChatOwned &&
+      daemonSplitAttempted &&
+      !undo.daemonChatSplit &&
+      isUncertainDaemonSplitError(error)
+    ) {
+      throw new SplitItemsMigrationRollbackError(
+        error,
+        new Error(
+          `Daemon split outcome is uncertain for request key ${undo.daemonChatSplitRequestKey ?? 'unknown'}; destination data was retained pending daemon reconciliation.`,
+        ),
+        { daemonSplitRequestKey: undo.daemonChatSplitRequestKey },
+      );
+    }
     try {
       await undoSplitChatsAndPlansMigration(undo);
     } catch (rollbackError) {
@@ -1096,10 +2077,83 @@ export async function migrateSplitChatsAndPlans(params: {
   }
 }
 
-/** Drop the reversible source-attachment backup after checkout moves succeed. */
+/** Durably records `stage` on the live pending split journal; throws on failure. */
+async function advancePendingDaemonSplit(
+  undo: SplitItemsMigrationUndo,
+  stage: NonNullable<PendingDaemonSplitRecord['stage']>,
+): Promise<void> {
+  const pending = undo.pendingDaemonSplit;
+  if (!pending) return;
+  pending.stage = stage;
+  await writePendingDaemonSplitRecord(pending);
+}
+
+/**
+ * Clears the live pending split journal after finalization or a confirmed
+ * undo. A failed unlink keeps the staged record; startup reconciliation then
+ * replays the same deterministic daemon key, so cleanup stays retryable.
+ */
+async function settlePendingDaemonSplit(
+  undo: SplitItemsMigrationUndo,
+): Promise<void> {
+  const pending = undo.pendingDaemonSplit;
+  if (!pending) return;
+  try {
+    await clearPendingDaemonSplitRecord(
+      pending.source.projectId,
+      pending.source.worktreeId,
+    );
+    undo.pendingDaemonSplit = undefined;
+  } catch {
+    // Retained for startup reconciliation.
+  }
+}
+
+/**
+ * Durably records that a daemon split was kept (destinations promoted) before
+ * any outside effect, so a restart never undoes it (CAN-9908 R4 I1). Throws on
+ * a failed write; the caller treats that as a promotion failure.
+ */
+export async function markSplitChatsAndPlansKept(
+  undo: SplitItemsMigrationUndo,
+  options: { readonly retainRecovery: boolean },
+): Promise<void> {
+  const pending = undo.pendingDaemonSplit;
+  if (!pending) return;
+  if (options.retainRecovery) pending.retainRecovery = true;
+  await advancePendingDaemonSplit(undo, 'committed');
+}
+
+/** Drop the reversible split recovery and attachment backups after checkout moves and archive handling settle. */
 export async function finalizeSplitChatsAndPlansMigration(
   undo: SplitItemsMigrationUndo,
 ): Promise<void> {
+  if (undo.daemonChatSplit?.recoveryLocation) {
+    // The kept split must be durable as `finalizing` before recovery goes:
+    // a restart then only retries the discard and never rolls back.
+    await advancePendingDaemonSplit(undo, 'finalizing');
+    const { getChatScopeSplitRoute } =
+      await import('../canopy-runtime/daemon-chat-scope-split-route');
+    const result = await getChatScopeSplitRoute().undo({
+      source: { projectId: undo.workspaceId, worktreeId: undo.worktreeId },
+      recoveryLocation: undo.daemonChatSplit.recoveryLocation,
+      mode: 'discard',
+      ...(undo.daemonChatSplitRequestKey !== undefined
+        ? {
+            idempotencyKey: pendingSplitFinalizeKey(
+              undo.daemonChatSplitRequestKey,
+            ),
+          }
+        : {}),
+    });
+    if (!result.discardedRecovery) {
+      throw new Error(
+        'Daemon split recovery cleanup is pending; recovery handle was retained.',
+      );
+    }
+    undo.daemonChatSplit = undefined;
+  }
+  await settlePendingDaemonSplit(undo);
   if (undo.sourceStorageBackupRoot) {
     await rm(undo.sourceStorageBackupRoot, { recursive: true, force: true });
     undo.sourceStorageBackupRoot = undefined;
@@ -1129,6 +2183,83 @@ export async function undoSplitChatsAndPlansMigration(
         force: true,
       });
     }
+  }
+  if (undo.daemonChatOwned) {
+    const preservedDestinations = new Set<string>();
+    if (undo.daemonChatSplit?.recoveryLocation) {
+      // Durable intent (with the applied receipt) before the daemon may
+      // discard recovery; the same deterministic key is what startup
+      // reconciliation replays, so a lost reply is acknowledged, not redone.
+      await advancePendingDaemonSplit(undo, 'undoing');
+      const { getChatScopeSplitRoute } =
+        await import('../canopy-runtime/daemon-chat-scope-split-route');
+      const result = await getChatScopeSplitRoute().undo({
+        source: { projectId: undo.workspaceId, worktreeId: undo.worktreeId },
+        recoveryLocation: undo.daemonChatSplit.recoveryLocation,
+        destinations: undo.daemonChatSplit.destinations,
+        discardRecovery: true,
+        ...(undo.daemonChatSplitRequestKey !== undefined
+          ? {
+              idempotencyKey: pendingSplitUndoKey(
+                undo.daemonChatSplitRequestKey,
+              ),
+            }
+          : {}),
+      });
+      if (result.outcome !== 'applied') {
+        throw new Error(
+          `Split chat undo was rejected (${result.refusal?.operation ?? 'protected'}).`,
+        );
+      }
+      for (const dest of result.preservedDestinations) {
+        preservedDestinations.add(
+          destinationItemKey(dest.projectId, dest.worktreeId),
+        );
+      }
+      if (result.discardedRecovery) {
+        undo.daemonChatSplit = undefined;
+      }
+    } else if (
+      undo.writtenChatFiles.length > 0 ||
+      undo.writtenArchiveFiles.length > 0
+    ) {
+      throw new Error(
+        'Cannot undo daemon split chats: recovery handle is missing.',
+      );
+    }
+    if (undo.sourcePlans.length > 0) {
+      await installRestoredTrackedPlans(
+        undo.workspaceId,
+        undo.worktreeId,
+        undo.sourcePlans,
+      );
+    }
+    for (const written of undo.writtenAttachmentFiles ?? []) {
+      if (
+        preservedDestinations.has(
+          destinationItemKey(written.workspaceId, written.worktreeId),
+        )
+      )
+        continue;
+      await rm(written.destinationPath, { force: true });
+    }
+    for (const written of undo.writtenPlanFiles) {
+      if (
+        preservedDestinations.has(
+          destinationItemKey(written.workspaceId, written.worktreeId),
+        )
+      )
+        continue;
+      for (const planId of written.migratedIds) {
+        await deleteTrackedPlan(
+          written.workspaceId,
+          written.worktreeId,
+          planId,
+        );
+      }
+    }
+    await settlePendingDaemonSplit(undo);
+    return;
   }
   if (undo.sourceStorageBackupRoot) {
     await restoreSplitChatBackup(undo);
@@ -1220,7 +2351,7 @@ export async function undoSplitChatsAndPlansMigration(
 export async function undoSplitChatsAndPlansTargetMigration(
   undo: SplitItemsMigrationUndo,
   target: SplitItemsMigrationTarget,
-): Promise<void> {
+): Promise<{ readonly preserved: boolean }> {
   const matchesTarget = (entry: {
     workspaceId: string;
     worktreeId: string;
@@ -1249,6 +2380,76 @@ export async function undoSplitChatsAndPlansTargetMigration(
   for (const attachment of attachmentFiles) {
     await mkdir(dirname(attachment.sourcePath), { recursive: true });
     await copyFile(attachment.destinationPath, attachment.sourcePath);
+  }
+
+  if (undo.daemonChatOwned) {
+    let preserveDestination = false;
+    if (undo.daemonChatSplit?.recoveryLocation) {
+      const destEntry = undo.daemonChatSplit.destinations.find(
+        (entry) =>
+          entry.destination.projectId === target.destinationWorkspaceId &&
+          entry.destination.worktreeId === target.destinationWorktreeId,
+      );
+      if (destEntry) {
+        const { getChatScopeSplitRoute } =
+          await import('../canopy-runtime/daemon-chat-scope-split-route');
+        const result = await getChatScopeSplitRoute().undo({
+          source: { projectId: undo.workspaceId, worktreeId: undo.worktreeId },
+          recoveryLocation: undo.daemonChatSplit.recoveryLocation,
+          restoreChatIds: destEntry.migratedChatIds,
+          restoreArchiveIds: destEntry.migratedArchiveIds,
+          destinations: [destEntry],
+          discardRecovery: false,
+        });
+        if (result.outcome !== 'applied') {
+          throw new Error(
+            `Split target chat undo was rejected (${result.refusal?.operation ?? 'protected'}).`,
+          );
+        }
+        preserveDestination = result.preservedDestinations.length > 0;
+        undo.daemonChatSplit.destinations =
+          undo.daemonChatSplit.destinations.filter(
+            (entry) => entry !== destEntry,
+          );
+      } else if (chatIds.size > 0 || archiveIds.size > 0) {
+        throw new Error(
+          'Cannot restore split chats for target: destination entry is missing from daemon split handle.',
+        );
+      }
+    } else if (chatIds.size > 0 || archiveIds.size > 0) {
+      throw new Error(
+        'Cannot restore split chats for target: daemon split recovery handle is missing.',
+      );
+    }
+    const restoredPlans = undo.sourcePlans.filter((plan) =>
+      planIds.has(plan.id),
+    );
+    if (restoredPlans.length > 0) {
+      const currentPlans = await readSplitTrackedPlans(
+        undo.workspaceId,
+        undo.worktreeId,
+      );
+      const currentPlanIds = new Set(currentPlans.map((plan) => plan.id));
+      await installRestoredTrackedPlans(undo.workspaceId, undo.worktreeId, [
+        ...currentPlans,
+        ...restoredPlans.filter((plan) => !currentPlanIds.has(plan.id)),
+      ]);
+    }
+    if (!preserveDestination) {
+      for (const written of undo.writtenPlanFiles.filter(matchesTarget)) {
+        for (const planId of written.migratedIds) {
+          await deleteTrackedPlan(
+            written.workspaceId,
+            written.worktreeId,
+            planId,
+          );
+        }
+      }
+      for (const attachment of attachmentFiles) {
+        await rm(attachment.destinationPath, { force: true });
+      }
+    }
+    return { preserved: preserveDestination };
   }
 
   if (undo.sourceStorageBackupRoot) {
@@ -1380,6 +2581,7 @@ export async function undoSplitChatsAndPlansTargetMigration(
       await rm(attachment.destinationPath, { force: true });
     }
   }
+  return { preserved: preserveDestination };
 }
 
 /** Delete exact execution artifacts owned by repositories selected for removal. */

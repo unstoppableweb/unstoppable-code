@@ -55,6 +55,7 @@ import { skillContextSnapshot } from '../skills/resource-lanes';
 import type { PipelinePackageResource } from '@canopy/protocol/pipelines';
 import {
   CollectionUpdateError,
+  CollectionUpdateRefusedBeforeWrite,
   type CollectionMutationPorts,
   type CollectionPluginResource,
   type CollectionUpdateSnapshot,
@@ -359,17 +360,14 @@ export const collectionMutationPorts: CollectionMutationPorts = {
       );
     const { resolveCollectionMcpRequirements } =
       await import('./collection-handlers');
-    const { getMcpServerStatusByCatalogId } =
-      await import('../mcp/connection-status');
     // Only exact server/catalog identities can drive membership replacement.
     // The name heuristic remains available for readiness warnings elsewhere.
     const mcp = await resolveCollectionMcpRequirements(
       download.manifest.environmentRequirements,
-      {
-        byCatalogId: getMcpServerStatusByCatalogId,
-        byName: () => Promise.resolve(null),
-      },
-    );
+      { catalogIdOnly: true },
+    ).catch((error: unknown) => {
+      throw new CollectionUpdateRefusedBeforeWrite(error);
+    });
     if (mcp.unmetRequirements.length)
       throw new Error('A Collection MCP requirement could not be resolved.');
     await assertCurrent();

@@ -1,3 +1,4 @@
+import type { BigIntStats, Dirent } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import {
@@ -37,10 +38,12 @@ import {
   ArchiveExecutionStateSchema,
   archiveRelativeOutputPath,
   isArchiveAppManagedProjectId,
+  isArchiveAttachmentFilename,
   mapArchiveExecutionArtifactPaths,
   mapArchiveExecutionOutputDirEnv,
   restoreArchiveExecutionOrigin,
   splitArchiveExecutionOrigin,
+  type ArchiveAttachmentEntry,
   type ArchiveExecutionErrorCode,
   type ArchiveExecutionLogLocator,
   type ArchiveExecutionState,
@@ -342,6 +345,7 @@ export function createDaemonArchiveExecutionReadsModule(
   const root = options.dataRoot;
   const windowsFs = options.windowsFs;
   type Folder = { readonly abs: string; readonly rel: string };
+  type OpenedContainer = Folder & { readonly archivedAt: string };
   // On Windows the absolute path is only for rehydrating persisted state.
   // The addon walks from the root handle on every read and enumeration.
   const folder = async (rel: string): Promise<Folder> => ({
@@ -391,7 +395,7 @@ export function createDaemonArchiveExecutionReadsModule(
     params: ContainerParams,
     signal: AbortSignal,
     budget?: { remaining: number },
-  ): Promise<Folder> => {
+  ): Promise<OpenedContainer> => {
     const { workspaceId, archiveId, layout } = params;
     if (
       !isValidId(workspaceId) ||
@@ -458,7 +462,7 @@ export function createDaemonArchiveExecutionReadsModule(
     ) {
       throw containerNotFound(archiveId);
     }
-    return dir;
+    return { ...dir, archivedAt: manifest.archivedAt };
   };
 
   /** The executions folder, or null when the container keeps none. */
@@ -588,6 +592,144 @@ export function createDaemonArchiveExecutionReadsModule(
   const queries: CanopyDispatcherHandlerMap<
     typeof CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS
   > = {
+    // CAN-9908: regular non-dotfile attachments inside <container>/attachments/,
+    // newest first, without exposing host paths on the wire.
+    'core.archive.attachment.list': async (params, { signal }) => {
+      const container = await openContainer(params, signal);
+      signal.throwIfAborted();
+      const attachmentsRel = `${container.rel}/attachments`;
+      const compare = (
+        left: ArchiveAttachmentEntry,
+        right: ArchiveAttachmentEntry,
+      ): number =>
+        right.createdAt.localeCompare(left.createdAt) ||
+        left.filename.localeCompare(right.filename);
+
+      if (windowsFs) {
+        const listing = await windowsFs().listDirectory(
+          root,
+          attachmentsRel.split('/'),
+          CONFINED_LIST_MAX_ENTRIES,
+        );
+        signal.throwIfAborted();
+        if (
+          listing.state === 'absent' ||
+          (listing.state === 'unreadable' && listing.reason === 'not-directory')
+        )
+          return { attachments: [] };
+        if (
+          listing.state === 'root-changed' ||
+          (listing.state === 'unreadable' && listing.reason === 'unsafe-path')
+        )
+          throw invalidPath();
+        if (listing.state !== 'listed') throw archiveUnavailable();
+        if (listing.truncated) throw tooLarge();
+        const attachments: ArchiveAttachmentEntry[] = [];
+        for (const entry of listing.entries) {
+          signal.throwIfAborted();
+          if (
+            entry.kind !== 'file' ||
+            !isArchiveAttachmentFilename(entry.name) ||
+            !Number.isSafeInteger(entry.size) ||
+            entry.size < 0
+          )
+            continue;
+          attachments.push({
+            filename: entry.name,
+            sizeBytes: entry.size,
+            createdAt: container.archivedAt,
+          });
+        }
+        attachments.sort(compare);
+        return { attachments };
+      }
+
+      let attachmentsDir: Folder;
+      try {
+        attachmentsDir = await folder(attachmentsRel);
+      } catch (error) {
+        if (isMissing(error)) return { attachments: [] };
+        throw error;
+      }
+      signal.throwIfAborted();
+
+      let dirBefore: BigIntStats;
+      try {
+        dirBefore = await lstat(attachmentsDir.abs, { bigint: true });
+      } catch (error) {
+        if (isMissing(error)) return { attachments: [] };
+        throw error;
+      }
+      if (dirBefore.isSymbolicLink()) throw invalidPath();
+      if (!dirBefore.isDirectory()) return { attachments: [] };
+
+      let entries: Dirent[];
+      try {
+        entries = await readdir(attachmentsDir.abs, { withFileTypes: true });
+      } catch (error) {
+        if (isMissing(error)) return { attachments: [] };
+        throw error;
+      }
+      if (entries.length > CONFINED_LIST_MAX_ENTRIES) throw tooLarge();
+
+      const attachments: ArchiveAttachmentEntry[] = [];
+      for (const entry of entries) {
+        signal.throwIfAborted();
+        if (!entry.isFile() || !isArchiveAttachmentFilename(entry.name))
+          continue;
+        let info: BigIntStats;
+        try {
+          info = await lstat(join(attachmentsDir.abs, entry.name), {
+            bigint: true,
+          });
+        } catch {
+          continue;
+        }
+        if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1n)
+          continue;
+        const sizeBytes = Number(info.size);
+        if (info.size < 0n || !Number.isSafeInteger(sizeBytes)) continue;
+        const birthMs = info.birthtime.getTime();
+        const mtimeMs = info.mtime.getTime();
+        const createdAt =
+          Number.isFinite(birthMs) && birthMs > 0
+            ? info.birthtime.toISOString()
+            : Number.isFinite(mtimeMs)
+              ? info.mtime.toISOString()
+              : container.archivedAt;
+        attachments.push({
+          filename: entry.name,
+          sizeBytes,
+          createdAt,
+        });
+      }
+
+      // Verify the attachments folder was not swapped or unlinked mid-listing.
+      let rechecked: string;
+      try {
+        rechecked = await typed(() => safePath(root, attachmentsDir.rel));
+      } catch (error) {
+        if (isMissing(error)) return { attachments: [] };
+        throw error;
+      }
+      let dirAfter: BigIntStats;
+      try {
+        dirAfter = await lstat(rechecked, { bigint: true });
+      } catch (error) {
+        if (isMissing(error)) return { attachments: [] };
+        throw error;
+      }
+      if (
+        dirAfter.isSymbolicLink() ||
+        !dirAfter.isDirectory() ||
+        dirAfter.dev !== dirBefore.dev ||
+        dirAfter.ino !== dirBefore.ino
+      )
+        throw invalidPath();
+
+      attachments.sort(compare);
+      return { attachments };
+    },
     'core.archive.execution.list': async (params, { signal }) => {
       const budget = { remaining: maxListBytes };
       const executions = await openExecutions(
@@ -963,6 +1105,9 @@ export function createDaemonArchiveExecutionReadsModule(
     },
     handlers: {
       queries: {
+        'core.archive.attachment.list': run(
+          queries['core.archive.attachment.list'],
+        ),
         'core.archive.execution.list': run(
           queries['core.archive.execution.list'],
         ),

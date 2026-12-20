@@ -15,14 +15,21 @@ import { createErrorReferenceId } from '@canopy/protocol/app-errors';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
+  CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
   CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_SUMMARY_REGENERATE_CANCEL,
+  CORE_WORKSPACE_ITEM_IMPORT_CANCEL,
   CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
   WORKER_GIT_BRANCH_LIST_CANCEL,
+  CANOPY_OVERLOAD_MESSAGE,
   CoreRuntimeHealthGetResultSchema,
   CoreRuntimeInitializeParamsSchema,
   CoreRuntimeManifestGetResultSchema,
+  CanopyErrorPayloadSchema,
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
   encodeCanopyError,
@@ -35,7 +42,15 @@ import {
   type CoreRuntimeInitializeResult,
 } from '@canopy/protocol/canopy-core';
 
-import type { RuntimeOperation } from '../../kernel/operation-registry';
+import type {
+  CanopyOverloadShape,
+  RuntimeOperation,
+} from '../../kernel/operation-registry';
+import {
+  attachDispatcherPreAdmissionToken,
+  consumeDispatcherNotAdmittedError,
+  releaseDispatcherPreAdmissionToken,
+} from '../../runtime/dispatcher';
 import {
   CanopyOperationError,
   DAEMON_LEASE_REQUIRED_MESSAGE,
@@ -127,10 +142,13 @@ const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
 ]);
 /** Instructions that take a request-scoped cancel the same way (CAN-9912). */
 const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
+  ['core.workspace.item.import', CORE_WORKSPACE_ITEM_IMPORT_CANCEL],
   [
     'core.workspace.item.rollbackPromoted',
     CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
   ],
+  ['core.summary.regenerate', CORE_SUMMARY_REGENERATE_CANCEL],
+  ['core.worktree.summary.refresh', CORE_WORKTREE_SUMMARY_REFRESH_CANCEL],
 ]);
 const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set([
   ...CANCELLABLE_QUERIES.values(),
@@ -188,7 +206,7 @@ export interface CanopyDaemonControlPlaneOptions {
     RuntimeOperation,
     'name' | 'kind' | 'declaresMeta'
   > &
-    Partial<Pick<RuntimeOperation, 'declaresNotAdmitted'>>)[];
+    Partial<RuntimeOperation>)[];
   /** Trusted host policy: principal and grants for an authenticated connection. */
   readonly callerFor: (
     connection: CanopyControlConnectionIdentity,
@@ -712,6 +730,42 @@ function serveControlConnection(
   const sameKeyFenced: ReadonlySet<string> = new Set(
     options.sameKeyFencedOperations ?? [],
   );
+  const ouPayload: CanopyErrorPayload = {
+    kind: 'unavailable',
+    message: 'The outcome is unknown.',
+    code: CANOPY_OUTCOME_UNKNOWN_CODE,
+    retry: { kind: 'never' },
+  };
+  // The fitter gets a detached copy, so one that edits it in place and then
+  // fails never corrupts the original the caller falls back to.
+  const fitErr = (m: string, e: unknown): unknown =>
+    options.fitReply && e instanceof CanopyOperationError
+      ? new CanopyOperationError(
+          options.fitReply.error(
+            m,
+            detachedPayload(e.payload),
+            clientCapabilities,
+          ),
+          e.runtimeCause,
+        )
+      : e;
+  const ouOps = new Set<string>();
+  const overloadByMethod = new Map<string, CanopyOverloadShape>();
+  for (const o of options.operations) {
+    if (
+      o.kind === 'instruction' &&
+      o.declaresOutcomeUnknown &&
+      o.idempotency !== 'keyed' &&
+      !sameKeyFenced.has(o.name)
+    )
+      ouOps.add(o.name);
+    if (o.overload !== undefined) overloadByMethod.set(o.name, o.overload);
+    else if (o.kind === 'instruction' && o.idempotency === 'keyed')
+      overloadByMethod.set(o.name, {
+        kind: 'resource_exhausted',
+        retry: { kind: 'same_idempotency_key', delayMs: 100 },
+      });
+  }
   const channelKinds = options.channels?.kinds ?? {};
   const mayOpenChannel = (
     caller: CanopyCallerDescriptor,
@@ -1072,40 +1126,78 @@ function serveControlConnection(
   const stream = async (
     request: CanopyJsonRpcRequest,
     caller: CanopyCallerDescriptor,
-    admittedLease?: { readonly leaseId: string } | null,
   ): Promise<void> => {
     const { id, method } = request;
-    const registration = registrations.beginStream(
-      connection.connectionId,
-      method,
-      String(id),
-    );
+    const fence = leaseBound.has(method)
+      ? fenceLeasedCall(
+          leases,
+          connection.connectionId,
+          { kind: 'never' },
+          declaringNotAdmitted.has(method),
+        )
+      : null;
+    let registration: ReturnType<typeof registrations.beginStream> | undefined;
     let finished = false;
     const finish = (disconnected: boolean): void => {
-      if (finished) return;
+      if (finished || !registration) return;
       finished = true;
       registration.finish(disconnected);
     };
     let dropped = false;
+    let openSent = false;
+    let wrote = false;
     let forget: (() => void) | undefined;
+    const closeOnUndeliveredEnd = (
+      sendError: unknown,
+      fallback: CanopyErrorPayload,
+    ): void => {
+      if (connection.signal.aborted) return;
+      const payload =
+        sendError instanceof CanopyTransportError
+          ? sendError.payload
+          : fallback;
+      connection.close(referenced(payload));
+    };
     try {
+      registration = registrations.beginStream(
+        connection.connectionId,
+        method,
+        String(id),
+      );
       const streamCaller = options.dispatchTagPrincipalFor
         ? withDispatchTagPrincipal(
             caller,
             options.dispatchTagPrincipalFor(identity()),
           )
         : caller;
+      const preOpenRefusal = fence?.refusal();
+      if (preOpenRefusal) throw preOpenRefusal;
+      const signals = [connection.signal, registration.signal];
+      if (fence) signals.push(fence.signal);
       const handle = await options.dispatcher.openStream(
         method,
         paramsFor(request),
         {
           caller: streamCaller,
-          ...(admittedLease && { lease: { leaseId: admittedLease.leaseId } }),
+          ...(fence && { lease: { leaseId: fence.leaseId } }),
           metadata: request.params._meta,
-          signal: AbortSignal.any([connection.signal, registration.signal]),
+          signal: AbortSignal.any(signals),
         },
       );
       registration.attach(() => handle.close());
+      const sendGuarded = (message: CanopyJsonRpcMessage): Promise<void> => {
+        wrote = false;
+        return connection.send(message, {
+          beforeWrite: (): void => {
+            const refused = fence?.refusal();
+            if (refused) throw refused;
+            wrote = true;
+          },
+        });
+      };
+      // Checked in the same turn and re-checked in beforeWrite before bytes go out.
+      const openRefusal = fence?.refusal();
+      if (openRefusal) throw openRefusal;
       const { subscriptionId } = handle.openResult;
       // Unsubscribed: the frame loop sends nothing more, not even the end
       // frame the close appends, and the registration's slot frees now.
@@ -1116,37 +1208,68 @@ function serveControlConnection(
         handle.close();
         finish(false);
       });
-      await connection.send({ jsonrpc: '2.0', id, result: handle.openResult });
+      await sendGuarded({ jsonrpc: '2.0', id, result: handle.openResult });
+      openSent = true;
       let delivered: CanopyStreamCursor | undefined;
+      const endFenced = (
+        cursor: CanopyStreamCursor,
+        error: CanopyErrorPayload,
+      ): Promise<void> => {
+        forget?.();
+        finish(connection.signal.aborted);
+        return connection
+          .send({
+            jsonrpc: '2.0',
+            method: `${method}.end`,
+            params: {
+              subscriptionId,
+              cursor,
+              outcome: error.kind === 'cancelled' ? 'cancelled' : 'error',
+              error: referenced(error),
+            },
+          })
+          .catch((sendError: unknown) => {
+            closeOnUndeliveredEnd(sendError, error);
+          });
+      };
       // Pulling applies the dispatcher's bounded buffer as backpressure.
       for await (const frame of handle.frames) {
         if (dropped) break;
-        if (frame.kind === 'item') {
-          const refusal = await connection
-            .send({
-              jsonrpc: '2.0',
-              method: `${method}.item`,
-              params: {
-                subscriptionId,
-                cursor: frame.cursor,
-                itemId: `item-${frame.cursor.sequence}`,
-                occurredAt: new Date(
-                  (options.clock ?? CANOPY_SYSTEM_CLOCK).now(),
-                ).toISOString(),
-                item: frame.item,
-              },
-            })
-            .then(
-              () => null,
-              (error: unknown) => {
-                if (
-                  connection.signal.aborted ||
-                  !(error instanceof CanopyTransportError)
+        const fenced = fence?.refusal();
+        if (fenced)
+          return await endFenced(
+            frame.kind === 'item'
+              ? streamPositionBefore(
+                  frame.cursor,
+                  delivered,
+                  handle.openResult.acceptedCursor,
                 )
-                  throw error;
-                return error.payload;
-              },
-            );
+              : (delivered ?? handle.openResult.acceptedCursor ?? frame.cursor),
+            fenced.payload,
+          );
+        if (frame.kind === 'item') {
+          const refusal = await sendGuarded({
+            jsonrpc: '2.0',
+            method: `${method}.item`,
+            params: {
+              subscriptionId,
+              cursor: frame.cursor,
+              itemId: `item-${frame.cursor.sequence}`,
+              occurredAt: new Date(
+                (options.clock ?? CANOPY_SYSTEM_CLOCK).now(),
+              ).toISOString(),
+              item: frame.item,
+            },
+          }).then(
+            () => null,
+            (error: unknown) => {
+              if (wrote || connection.signal.aborted) throw error;
+              const live = fence?.refusal();
+              if (live) return live.payload;
+              if (!(error instanceof CanopyTransportError)) throw error;
+              return error.payload;
+            },
+          );
           if (refusal === null) {
             delivered = frame.cursor;
             continue;
@@ -1155,23 +1278,17 @@ function serveControlConnection(
           // Refused before a byte was written, such as an item larger than
           // the client joins: only this stream ends, typed (CAN-5684), at
           // the position before the refused item so a resume reads it again.
-          handle.close();
-          return await connection.send({
-            jsonrpc: '2.0',
-            method: `${method}.end`,
-            params: {
-              subscriptionId,
-              cursor: streamPositionBefore(
-                frame.cursor,
-                delivered,
-                handle.openResult.acceptedCursor,
-              ),
-              outcome: 'error',
-              error: referenced(refusal),
-            },
-          });
-        } else
-          await connection.send({
+          return await endFenced(
+            streamPositionBefore(
+              frame.cursor,
+              delivered,
+              handle.openResult.acceptedCursor,
+            ),
+            fence?.refusal()?.payload ?? refusal,
+          );
+        } else {
+          let sendError: unknown = null;
+          const refusal = await sendGuarded({
             jsonrpc: '2.0',
             method: `${method}.end`,
             params: {
@@ -1179,11 +1296,38 @@ function serveControlConnection(
               ...without(frame, 'kind'),
               ...(frame.error && { error: referenced(frame.error) }),
             },
-          });
+          }).then(
+            () => null,
+            (error: unknown) => {
+              sendError = error;
+              return wrote || connection.signal.aborted
+                ? null
+                : (fence?.refusal()?.payload ?? null);
+            },
+          );
+          if (refusal && !dropped)
+            return await endFenced(
+              delivered ?? handle.openResult.acceptedCursor ?? frame.cursor,
+              refusal,
+            );
+          if (sendError !== null && !dropped)
+            closeOnUndeliveredEnd(
+              sendError,
+              frame.error ?? canopyInternalError().payload,
+            );
+        }
       }
+    } catch (error) {
+      if (!openSent && !wrote) throw fence?.refusal() ?? error;
+      if (!dropped)
+        closeOnUndeliveredEnd(
+          error,
+          fence?.refusal()?.payload ?? canopyInternalError().payload,
+        );
     } finally {
       forget?.();
       finish(connection.signal.aborted);
+      fence?.dispose();
     }
   };
 
@@ -1235,27 +1379,66 @@ function serveControlConnection(
         // on operations that do not accept it (CAN-5496).
         ...hostExecutionOption(execution),
       };
+      const [taggedCall, admissionToken] =
+        attachDispatcherPreAdmissionToken(call);
       let result: unknown;
       try {
         result = query
-          ? await options.dispatcher.query(method, params, call)
-          : await options.dispatcher.instruction(method, params, call);
+          ? await options.dispatcher.query(method, params, taggedCall)
+          : await options.dispatcher.instruction(method, params, taggedCall);
       } catch (error) {
-        const refusal = fence?.refusal() ?? error;
-        throw options.fitReply && refusal instanceof CanopyOperationError
-          ? new CanopyOperationError(
-              options.fitReply.error(
-                method,
-                refusal.payload,
-                clientCapabilities,
-              ),
-              refusal.runtimeCause,
-            )
-          : refusal;
+        const fenced = fence?.refusal();
+        const trustedPayload = consumeDispatcherNotAdmittedError(
+          error,
+          admissionToken,
+          method,
+        );
+        const tracked = !query && ouOps.has(method);
+        let refusal: unknown;
+        if (trustedPayload !== null) {
+          refusal = canopyNotAdmittedError(
+            trustedPayload,
+            tracked || declaringNotAdmitted.has(method),
+          );
+        } else {
+          let safeError: unknown = error;
+          if (error instanceof CanopyOperationError) {
+            const parsed = CanopyErrorPayloadSchema.safeParse(error.payload);
+            safeError = parsed.success
+              ? new CanopyOperationError(parsed.data, error.runtimeCause)
+              : canopyInternalError(
+                  'The operation returned an invalid error.',
+                  error,
+                );
+          }
+          const spoofed =
+            safeError instanceof CanopyOperationError &&
+            (safeError.payload.code === CANOPY_NOT_ADMITTED_CODE ||
+              (safeError.payload.kind === 'not_found' &&
+                safeError.payload.message === DAEMON_LEASE_REQUIRED_MESSAGE));
+          const p = tracked ? safeError : (fenced ?? safeError);
+          refusal = p;
+          if (
+            p instanceof CanopyOperationError &&
+            p.payload.code === CANOPY_OUTCOME_UNKNOWN_CODE
+          )
+            refusal = new CanopyOperationError(
+              { ...p.payload, kind: 'unavailable', retry: { kind: 'never' } },
+              p.runtimeCause,
+            );
+          else if (tracked && (fenced || spoofed))
+            refusal = new CanopyOperationError(ouPayload);
+        }
+        throw fitErr(method, refusal);
+      } finally {
+        releaseDispatcherPreAdmissionToken(admissionToken);
       }
       // Checked in the same turn as the send, so no lease change slips between.
       const refused = fence?.refusal();
-      if (refused) throw refused;
+      if (refused)
+        throw query || !ouOps.has(method)
+          ? refused
+          : fitErr(method, new CanopyOperationError(ouPayload));
       return await send({
         jsonrpc: '2.0',
         id,
@@ -1395,65 +1578,85 @@ function serveControlConnection(
         return await send({ jsonrpc: '2.0', id, result: unsubscribe(request) });
       if (kind !== 'stream')
         return await dispatch(request, kind === 'query', caller);
-      const streamLease = leaseBound.has(method)
-        ? leases.lease(connection.connectionId)
-        : null;
-      if (leaseBound.has(method) && !streamLease)
-        throw canopyNotAdmittedError(
-          LEASE_REQUIRED,
-          declaringNotAdmitted.has(method),
-        );
-      return await stream(request, caller, streamLease);
+      return await stream(request, caller);
     } catch (error) {
       return fail(id, error);
     }
   };
 
   void (async (): Promise<void> => {
-    for (;;) {
-      const message = await connection.receive().catch(() => null);
-      if (!message || planeSignal.aborted) break;
-      if (!('method' in message)) continue;
-      if (!('id' in message)) {
-        // Accept cancellation even at the in-flight limit. No tombstones:
-        // a late notification cannot affect a future request.
-        // A cancel aborts only a request of its own operation, so a search
-        // cancel never stops a branch list and the other way around.
-        if (CANCEL_NOTIFICATIONS.has(message.method)) {
-          const { requestId } = message.params;
-          if (typeof requestId === 'number' || typeof requestId === 'string') {
-            const pending = cancellable.get(requestId);
-            if (pending?.cancel === message.method) pending.controller.abort();
+    try {
+      for (;;) {
+        const message = await connection.receive().catch(() => null);
+        if (!message || planeSignal.aborted) break;
+        if (!('method' in message)) continue;
+        if (!('id' in message)) {
+          // Accept cancellation even at the in-flight limit. No tombstones:
+          // a late notification cannot affect a future request.
+          // A cancel aborts only a request of its own operation, so a search
+          // cancel never stops a branch list and the other way around.
+          if (CANCEL_NOTIFICATIONS.has(message.method)) {
+            const { requestId } = message.params;
+            if (
+              typeof requestId === 'number' ||
+              typeof requestId === 'string'
+            ) {
+              const pending = cancellable.get(requestId);
+              if (pending?.cancel === message.method)
+                pending.controller.abort();
+            }
           }
+          continue;
         }
-        continue;
+        if (
+          active >=
+          maxActive +
+            (LIMIT_EXEMPT_METHODS.has(message.method)
+              ? LIMIT_EXEMPT_HEADROOM
+              : 0)
+        ) {
+          // Awaited, so a peer that stops reading stops being read.
+          const shape = overloadByMethod.get(message.method);
+          const overload = canopyNotAdmittedError(
+            {
+              kind: shape?.kind ?? 'resource_exhausted',
+              message: CANOPY_OVERLOAD_MESSAGE,
+              retry: shape
+                ? { ...shape.retry }
+                : { kind: 'same_request', delayMs: 100 },
+            },
+            declaringNotAdmitted.has(message.method) ||
+              ouOps.has(message.method),
+          );
+          let fitted: CanopyOperationError = overload;
+          try {
+            const candidate = fitErr(message.method, overload);
+            if (candidate instanceof CanopyOperationError) fitted = candidate;
+          } catch {
+            // Contain fitting failures at saturation so the overload refusal is
+            // still sent and the receive loop stays alive.
+          }
+          await fail(message.id, fitted);
+          continue;
+        }
+        active += 1;
+        void serve(message).finally(() => {
+          active -= 1;
+        });
       }
-      if (
-        active >=
-        maxActive +
-          (LIMIT_EXEMPT_METHODS.has(message.method) ? LIMIT_EXEMPT_HEADROOM : 0)
-      ) {
-        // Awaited, so a peer that stops reading stops being read.
-        await fail(
-          message.id,
-          new CanopyOperationError({
-            kind: 'resource_exhausted',
-            message: 'Too many requests in flight on this connection.',
-            retry: { kind: 'same_request', delayMs: 100 },
-          }),
-        );
-        continue;
-      }
-      active += 1;
-      void serve(message).finally(() => {
-        active -= 1;
-      });
+    } finally {
+      // Detached only once frames buffered before the close have been served:
+      // lease operations apply synchronously, so a release sent just before
+      // hanging up ends the lease as released, and an acquire starts the grace.
+      leases.detach(connection.connectionId);
     }
-    // Detached only once frames buffered before the close have been served:
-    // lease operations apply synchronously, so a release sent just before
-    // hanging up ends the lease as released, and an acquire starts the grace.
-    leases.detach(connection.connectionId);
   })();
+}
+
+/** A copy of a validated payload that shares no object with it. */
+function detachedPayload(payload: CanopyErrorPayload): CanopyErrorPayload {
+  const copy: unknown = JSON.parse(JSON.stringify(payload));
+  return CanopyErrorPayloadSchema.parse(copy);
 }
 
 /**
@@ -1578,6 +1781,7 @@ export function serveCanopyControlStream(
     maxActiveRequests: options.maxActiveRequests,
     leaseBoundOperations: options.leaseBoundOperations,
     sameKeyFencedOperations: options.sameKeyFencedOperations,
+    fitReply: options.fitReply,
     clock: options.clock,
   });
   const release = options.obligations.hold('control stream');

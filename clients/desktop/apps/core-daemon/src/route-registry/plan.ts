@@ -5,9 +5,13 @@ const CORE_PLAN_TRACKED_WRITE_OPERATIONS: readonly string[] = [
   'core.plan.create',
   'core.plan.update',
   'core.plan.delete',
+  'core.plan.import',
   'core.plan.record.write',
   'core.plan.comments.save',
   'core.plan.comments.refresh',
+  'core.plan.share',
+  'core.plan.unshare',
+  'core.plan.share.sync',
 ];
 
 /** The detected-plans file's writes, all the daemon's (CAN-9910, CAN-4494). */
@@ -23,6 +27,7 @@ export const PLAN_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...CORE_PLAN_DETECTED_WRITE_OPERATIONS,
     'core.plan.list',
     'core.plan.get',
+    'core.plan.share.events',
     ...CORE_PLAN_TRACKED_WRITE_OPERATIONS,
   ],
   sameKeyFencedOperations: [

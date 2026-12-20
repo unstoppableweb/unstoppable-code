@@ -3,9 +3,11 @@
 // reads through `worker.git.remote.get`. Real data root, workspace records,
 // Git checkouts, bare origins and repository shadows; only IPC registration
 // is mocked. Results are recorded as JSON text, so key order is pinned too.
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   type PathLike,
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -18,12 +20,24 @@ import {
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { IpcMainInvokeEvent } from 'electron';
+import {
+  BrowserWindow as ElectronBrowserWindow,
+  ipcMain as electronIpcMain,
+  type IpcMainInvokeEvent,
+  type WebContents,
+} from 'electron';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
   type CanopyCallerDescriptor,
   type WorkerGitRemoteGetResult,
 } from '@canopy/protocol/canopy-core';
+import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
+import { connectCanopyClient } from '@canopy/core-client/node';
+import {
+  deriveLocalAuthorityIdentity,
+  hostLocalAuthorityObservation,
+  hostPlatformOperatingSystem,
+} from '@canopy/core-platform';
 import {
   IPC_CHANNELS,
   type WorkspaceReferenceRepoStatusEvent,
@@ -75,7 +89,11 @@ import { createDaemonLocalRepositoryModule } from '@canopy/core-runtime/node/wor
 import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-daemon-files-access';
 import { waitForElectronDaemonRetryLease } from '../canopy-runtime/electron-daemon-retry-lease';
 import { leaseElectronW5RecordPort } from '../canopy-runtime/electron-w5-record-port';
-import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import {
+  ELECTRON_DAEMON_DEFINITIONS,
+  type ElectronDaemonClient,
+} from '../canopy-runtime/electron-daemon-host';
+import { startCanopyDaemon } from '../../../../core-daemon/src/daemon';
 import {
   createDaemonGitWriteRoute,
   type DaemonGitWriteClient,
@@ -107,6 +125,8 @@ import {
   createWorkerGitRepoShadowHandlers,
   type GitRepositoryReader,
 } from '@canopy/core-runtime/node/git';
+import { createLocalProjectFactsReader } from '../remote-control/client/local-project-facts';
+import { registerPairedComputerIpc } from '../remote-control/electron-remote-control';
 import {
   DAEMON_REPO_SHADOW_PLATFORMS,
   refreshReferenceRepoInDaemon,
@@ -126,6 +146,7 @@ import {
 } from '../lib/canopy-json';
 import {
   createRuntimeProfileGraph,
+  type CanopyDispatcher,
   type RuntimeProfileGraph,
 } from '@canopy/core-runtime';
 import type { SendableBrowserWindow } from '../lib/window-send';
@@ -6600,5 +6621,1342 @@ describe('reference repository status owner on core-daemon (CAN-9912)', () => {
       linux: true,
       win32: true,
     });
+  });
+
+  it('answers remote-control:computer-project-facts via core.workspace.projectFacts.read on core-daemon with zero in-process reads (CAN-9912)', async () => {
+    const CRED_SINGLE = 'facts-cred-single-ws';
+    const CRED_MULTI = 'facts-cred-multi-ws';
+    const CRED_MULTI_GIT_ROOT = 'facts-cred-multi-git-root-ws';
+    const NESTED_PLAIN_ROOT_MULTI = 'facts-nested-plain-root-ws';
+    const LINKED_WORKTREE_MULTI = 'facts-linked-worktree-ws';
+    const SUBFOLDER_SINGLE = 'facts-subfolder-single-ws';
+    const SUBFOLDER_MEMBER_MULTI = 'facts-subfolder-member-multi-ws';
+    const MALFORMED_OWNER = 'facts-malformed-owner-ws';
+
+    const credRepo = localRepo('facts-cred-origin');
+    git(credRepo, ['remote', 'add', 'origin', NETWORK_URL]);
+    const sshRepo = localRepo('facts-ssh-origin');
+    git(sshRepo, [
+      'remote',
+      'add',
+      'origin',
+      'git@github.com:ExampleOrg/Repo.git',
+    ]);
+    // Credential-bearing Git source root + member for multi-repo redaction.
+    const credSourceRoot = localRepo('facts-cred-source-root');
+    git(credSourceRoot, [
+      'remote',
+      'add',
+      'origin',
+      'https://root-user:root-token-secret@example.invalid/org/source-root.git',
+    ]);
+    const credMemberRepo = localRepo('facts-cred-member');
+    git(credMemberRepo, [
+      'remote',
+      'add',
+      'origin',
+      'https://member-user:member-token-secret@example.invalid/org/member-repo.git',
+    ]);
+    // Plain multi-repo root nested INSIDE another Git checkout: must NOT inherit
+    // the parent checkout's origin (S1).
+    const parentCheckout = localRepo('facts-parent-checkout');
+    git(parentCheckout, [
+      'remote',
+      'add',
+      'origin',
+      'https://example.invalid/org/parent-leak.git',
+    ]);
+    const nestedPlainRoot = join(parentCheckout, 'nested-plain-root');
+    mkdirSync(nestedPlainRoot, { recursive: true });
+    // Linked Git worktree recorded as multi-repo source root: must STILL work (S1).
+    const linkedMain = localRepo('facts-linked-main');
+    git(linkedMain, [
+      'remote',
+      'add',
+      'origin',
+      'https://wt-user:wt-token-secret@example.invalid/org/linked-wt.git',
+    ]);
+    const linkedWorktree = join(dir, 'repos', 'facts-linked-wt');
+    git(linkedMain, [
+      'worktree',
+      'add',
+      '-q',
+      '-b',
+      'facts-wt',
+      linkedWorktree,
+    ]);
+    // Checkout subfolders persisted by import for single-repo and explicitly
+    // selected multi-repo members must still discover their repository origin (Item B).
+    const subfolderParent = localRepo('facts-subfolder-parent');
+    git(subfolderParent, [
+      'remote',
+      'add',
+      'origin',
+      'https://sub-user:sub-secret@example.invalid/org/subfolder-parent.git',
+    ]);
+    const subfolderApp = join(subfolderParent, 'packages', 'app');
+    const subfolderLib = join(subfolderParent, 'packages', 'lib');
+    mkdirSync(subfolderApp, { recursive: true });
+    mkdirSync(subfolderLib, { recursive: true });
+
+    const cloudBinding = {
+      version: 1 as const,
+      projectId: '11111111-1111-4111-8111-111111111111',
+      accountId: '22222222-2222-4222-8222-222222222222',
+      ownerType: 'user' as const,
+      organizationId: null,
+      instanceId: '33333333-3333-4333-8333-333333333333',
+      bindingGeneration: 2,
+      boundAt: '2026-12-19T00:00:00.000Z',
+      manifestRevision: 4,
+      repoListSource: 'canopy_json' as const,
+    };
+    addWorkspace(CRED_SINGLE, {
+      type: 'single-repo',
+      repoPath: credRepo,
+      cloudBinding,
+    });
+    addWorkspace(CRED_MULTI, {
+      type: 'multi-repo',
+      sourceRepoPath: repos.plainDir,
+      repos: [
+        { id: 'r1', name: 'r1', repoPath: sshRepo },
+        { id: 'r2', name: 'r2', repoPath: repos.noOrigin },
+      ],
+    });
+    addWorkspace(CRED_MULTI_GIT_ROOT, {
+      type: 'multi-repo',
+      sourceRepoPath: credSourceRoot,
+      repos: [
+        { id: 'r1', name: 'r1', repoPath: credMemberRepo },
+        { id: 'r2', name: 'r2', repoPath: sshRepo },
+      ],
+    });
+    addWorkspace(NESTED_PLAIN_ROOT_MULTI, {
+      type: 'multi-repo',
+      sourceRepoPath: nestedPlainRoot,
+      repos: [{ id: 'r1', name: 'r1', repoPath: sshRepo }],
+    });
+    addWorkspace(LINKED_WORKTREE_MULTI, {
+      type: 'multi-repo',
+      sourceRepoPath: linkedWorktree,
+      repos: [],
+    });
+    addWorkspace(SUBFOLDER_SINGLE, {
+      type: 'single-repo',
+      repoPath: subfolderApp,
+    });
+    addWorkspace(SUBFOLDER_MEMBER_MULTI, {
+      type: 'multi-repo',
+      sourceRepoPath: nestedPlainRoot,
+      repos: [{ id: 'sub', name: 'sub', repoPath: subfolderLib }],
+    });
+    addWorkspace(MALFORMED_OWNER, {
+      type: 'single-repo',
+      repoPath: credRepo,
+      owner: { type: 'organization' },
+    });
+
+    // Drive the REAL handler registered by `registerPairedComputerIpc` against
+    // a REAL `startCanopyDaemon` over a framed `connectCanopyClient` socket
+    // with real peer admission (`createCanopyDesktopPeerProof`), and assert an
+    // unproven connection (no peer proof) is refused (M2 + S1).
+    chmodSync(dataDir, 0o700);
+    const ownerSecret = randomBytes(32);
+    const dataRootHash = createHash('sha256').update(dataDir).digest('hex');
+    const daemon = await startCanopyDaemon({
+      ownerSecret,
+      dataRoot: dataDir,
+      runtimeMode: 'dev',
+      buildVersion: 'test',
+      brandId: 'canopy',
+      secureDataRoot: join(dir, 'secure-facts-golden'),
+      coworkManagedDirName: '.canopy',
+      environment: {
+        HOME: dir,
+        TMPDIR: tmpdir(),
+        PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/sbin:/sbin',
+      },
+    });
+    const endpoint = {
+      kind: 'socket' as const,
+      path: daemon.descriptor.endpoint.path,
+      auth: {
+        secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+        dataRootHash,
+      },
+    };
+    let provenClient: ElectronDaemonClient | undefined;
+    let unprovenClient: ElectronDaemonClient | undefined;
+    const ownWindowInstance = new ElectronBrowserWindow();
+    const ownSender = Object.assign(ownWindowInstance.webContents, {
+      id: 901,
+    }) as unknown as WebContents;
+    const remoteSurfaceSender = Object.assign(
+      new ElectronBrowserWindow().webContents,
+      { id: 902 },
+    ) as unknown as WebContents;
+    const nonAppSender = Object.assign(
+      new ElectronBrowserWindow().webContents,
+      { id: 903 },
+    ) as unknown as WebContents;
+    const bridgeSender = Object.assign(
+      new ElectronBrowserWindow().webContents,
+      { id: 904 },
+    ) as unknown as WebContents;
+    let oneWindowEnabled = true;
+
+    const hadFromWebContents = Object.prototype.hasOwnProperty.call(
+      ElectronBrowserWindow,
+      'fromWebContents',
+    );
+    const originalFromWebContents: unknown = Reflect.get(
+      ElectronBrowserWindow,
+      'fromWebContents',
+    );
+    const hadRemoveAllListeners = Object.prototype.hasOwnProperty.call(
+      electronIpcMain,
+      'removeAllListeners',
+    );
+    const originalRemoveAllListeners: unknown = Reflect.get(
+      electronIpcMain,
+      'removeAllListeners',
+    );
+    let activeClient: ElectronDaemonClient | undefined;
+    const daemonSpies: jest.SpyInstance[] = [];
+    const bridgeSpy = jest
+      .spyOn(repoSelectionBridge, 'resolveRemoteBridgeSender')
+      .mockImplementation((sender) =>
+        sender === bridgeSender ? 'paired-device-1' : null,
+      );
+    try {
+      Object.defineProperty(ElectronBrowserWindow, 'fromWebContents', {
+        configurable: true,
+        writable: true,
+        value: (sender: WebContents): ElectronBrowserWindow | null =>
+          sender === nonAppSender ? null : ownWindowInstance,
+      });
+      Object.defineProperty(electronIpcMain, 'removeAllListeners', {
+        configurable: true,
+        writable: true,
+        value: (): typeof electronIpcMain => electronIpcMain,
+      });
+
+      provenClient = await connectCanopyClient({
+        desktopPeerProof: (connectionId) =>
+          createCanopyDesktopPeerProof(ownerSecret, connectionId, dataRootHash),
+        endpoint,
+        clientName: 'facts-golden-proven-peer',
+        clientVersion: '1.0.0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+      });
+      unprovenClient = await connectCanopyClient({
+        endpoint,
+        clientName: 'facts-golden-unproven',
+        clientVersion: '1.0.0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+      });
+      const { authorityId: daemonAuthority } =
+        await deriveLocalAuthorityIdentity(
+          { brandId: 'canopy', dataRoot: dataDir },
+          hostLocalAuthorityObservation(),
+        );
+      activeClient = provenClient;
+      daemonSpies.push(
+        jest
+          .spyOn(localRepositoryAccess, 'getElectronDaemonConnections')
+          .mockImplementation(
+            () =>
+              ({
+                get: () => Promise.resolve({ client: activeClient }),
+              }) as unknown as ReturnType<
+                typeof localRepositoryAccess.getElectronDaemonConnections
+              >,
+          ),
+        jest
+          .spyOn(localRepositoryAccess, 'getElectronDaemonFilesContext')
+          .mockImplementation(
+            () => Promise.resolve({ authorityId: daemonAuthority }) as never,
+          ),
+        jest
+          .spyOn(localRepositoryHealth, 'getElectronDaemonHealth')
+          .mockImplementation(
+            () =>
+              ({
+                isLatched: () => false,
+                setConsumerEnabled: jest.fn(),
+                noteFallback: jest.fn(),
+              }) as unknown as ReturnType<
+                typeof localRepositoryHealth.getElectronDaemonHealth
+              >,
+          ),
+      );
+
+      registerPairedComputerIpc(
+        {
+          holdComputer: () => Promise.reject(new Error('unused')),
+          invokeComputer: () => Promise.reject(new Error('unused')),
+          sendToComputer: () => undefined,
+          onComputerEvent: () => (): void => undefined,
+          computerState: () => {
+            throw new Error('unused');
+          },
+          updateComputer: () => Promise.reject(new Error('unused')),
+        },
+        {
+          surfaceForSender: (sender) =>
+            sender === remoteSurfaceSender
+              ? ({} as ReturnType<
+                  Parameters<
+                    typeof registerPairedComputerIpc
+                  >[1]['surfaceForSender']
+                >)
+              : null,
+        },
+        { isEnabled: () => oneWindowEnabled },
+      );
+      const registeredHandler = mockHandlers.get(
+        IPC_CHANNELS.remoteControlComputerProjectFacts,
+      );
+      if (!registeredHandler) {
+        throw new Error(
+          'registerPairedComputerIpc did not register remote-control:computer-project-facts',
+        );
+      }
+
+      // Real peer admission: proven peer advertises the query; unproven peer does not.
+      expect(
+        provenClient.manifest.has(
+          'operations',
+          'core.workspace.projectFacts.read',
+        ),
+      ).toBe(true);
+      expect(
+        unprovenClient.manifest.has(
+          'operations',
+          'core.workspace.projectFacts.read',
+        ),
+      ).toBe(false);
+      await expect(
+        unprovenClient.query('core.workspace.projectFacts.read', {
+          workspaceIds: [CRED_SINGLE],
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'capability_unavailable' },
+      });
+
+      // Registered IPC handler rejects non-own senders and disabled one-window switch.
+      const provenQuerySpy = jest.spyOn(provenClient, 'query');
+      await expect(
+        registeredHandler({ sender: bridgeSender }, [CRED_SINGLE]),
+      ).rejects.toThrow("Only this computer's main window reads these.");
+      await expect(
+        registeredHandler({ sender: remoteSurfaceSender }, [CRED_SINGLE]),
+      ).rejects.toThrow("Only this computer's main window reads these.");
+      await expect(
+        registeredHandler({ sender: nonAppSender }, [CRED_SINGLE]),
+      ).rejects.toThrow("Only this computer's main window reads these.");
+      oneWindowEnabled = false;
+      await expect(
+        registeredHandler({ sender: ownSender }, [CRED_SINGLE]),
+      ).rejects.toThrow("Only this computer's main window reads these.");
+      oneWindowEnabled = true;
+      // Validation rejects invalid IDs and >2000 batches before any daemon call.
+      await expect(
+        registeredHandler({ sender: ownSender }, ['../escape']),
+      ).rejects.toThrow();
+      await expect(
+        registeredHandler(
+          { sender: ownSender },
+          Array.from({ length: 2001 }, (_, i) => `ws-${i}`),
+        ),
+      ).rejects.toThrow('Invalid project IDs.');
+      expect(provenQuerySpy).not.toHaveBeenCalled();
+
+      // Full end-to-end roundtrip through the registered IPC handler -> framed client
+      // -> real core-daemon with real peer admission.
+      const facts = await registeredHandler({ sender: ownSender }, [
+        CRED_SINGLE,
+        CRED_SINGLE,
+        CRED_MULTI,
+        CRED_MULTI_GIT_ROOT,
+        NESTED_PLAIN_ROOT_MULTI,
+        LINKED_WORKTREE_MULTI,
+        SUBFOLDER_SINGLE,
+        SUBFOLDER_MEMBER_MULTI,
+        COWORK,
+        MALFORMED_OWNER,
+        'missing-facts-ws',
+      ]);
+
+      expect(provenQuerySpy).toHaveBeenCalledWith(
+        'core.workspace.projectFacts.read',
+        {
+          workspaceIds: [
+            CRED_SINGLE,
+            CRED_MULTI,
+            CRED_MULTI_GIT_ROOT,
+            NESTED_PLAIN_ROOT_MULTI,
+            LINKED_WORKTREE_MULTI,
+            SUBFOLDER_SINGLE,
+            SUBFOLDER_MEMBER_MULTI,
+            COWORK,
+            MALFORMED_OWNER,
+            'missing-facts-ws',
+          ],
+        },
+        expect.anything(),
+      );
+      expect(inProcessCalls()).toBe(0);
+      expect(facts).toEqual({
+        [CRED_SINGLE]: {
+          cloudBinding,
+          repositoryRemotes: ['https://example.invalid/org/network.git'],
+        },
+        [CRED_MULTI]: {
+          cloudBinding: null,
+          repositoryRemotes: ['https://github.com/exampleorg/repo.git', null],
+        },
+        [CRED_MULTI_GIT_ROOT]: {
+          cloudBinding: null,
+          repositoryRemotes: [
+            'https://example.invalid/org/source-root.git',
+            'https://example.invalid/org/member-repo.git',
+            'https://github.com/exampleorg/repo.git',
+          ],
+        },
+        [NESTED_PLAIN_ROOT_MULTI]: {
+          cloudBinding: null,
+          repositoryRemotes: ['https://github.com/exampleorg/repo.git'],
+        },
+        [LINKED_WORKTREE_MULTI]: {
+          cloudBinding: null,
+          repositoryRemotes: ['https://example.invalid/org/linked-wt.git'],
+        },
+        [SUBFOLDER_SINGLE]: {
+          cloudBinding: null,
+          repositoryRemotes: [
+            'https://example.invalid/org/subfolder-parent.git',
+          ],
+        },
+        [SUBFOLDER_MEMBER_MULTI]: {
+          cloudBinding: null,
+          repositoryRemotes: [
+            'https://example.invalid/org/subfolder-parent.git',
+          ],
+        },
+        [COWORK]: {
+          cloudBinding: null,
+          repositoryRemotes: [],
+        },
+      });
+      // Credentials and parent-checkout origins never leak into returned facts.
+      const serializedFacts = JSON.stringify(facts);
+      expect(serializedFacts).not.toContain('x-access-token');
+      expect(serializedFacts).not.toContain('secret');
+      expect(serializedFacts).not.toContain('root-user');
+      expect(serializedFacts).not.toContain('member-user');
+      expect(serializedFacts).not.toContain('wt-user');
+      expect(serializedFacts).not.toContain('sub-user');
+      expect(serializedFacts).not.toContain('parent-leak');
+
+      // Driving the registered IPC handler over an unproven connection fails closed
+      // with zero in-process fallback.
+      activeClient = unprovenClient;
+      await expect(
+        registeredHandler({ sender: ownSender }, [CRED_SINGLE]),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(inProcessCalls()).toBe(0);
+    } finally {
+      bridgeSpy.mockRestore();
+      for (const spy of daemonSpies) spy.mockRestore();
+      if (hadFromWebContents) {
+        Object.defineProperty(ElectronBrowserWindow, 'fromWebContents', {
+          configurable: true,
+          writable: true,
+          value: originalFromWebContents,
+        });
+      } else {
+        Reflect.deleteProperty(ElectronBrowserWindow, 'fromWebContents');
+      }
+      if (hadRemoveAllListeners) {
+        Object.defineProperty(electronIpcMain, 'removeAllListeners', {
+          configurable: true,
+          writable: true,
+          value: originalRemoveAllListeners,
+        });
+      } else {
+        Reflect.deleteProperty(electronIpcMain, 'removeAllListeners');
+      }
+      await provenClient?.close();
+      await unprovenClient?.close();
+      await daemon.stop('test');
+    }
+
+    // 60-second remote TTL cache & failed-read retry (deterministic clock).
+    let clock = 1_000;
+    let originCalls = 0;
+    let shouldFailOrigin = true;
+    const baseProbe = await probePorts();
+    const cachedGraph = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: {
+        runtimeId: 'golden-cache',
+        hostId: 'host',
+        authorityId: null,
+      },
+      phaseDeadlineMs: 5_000,
+      shutdownTimeoutMs: 500,
+      modules: [
+        createCoreWorkspaceReferenceRepoModule({
+          dataRoot: dataDir,
+          normalizer: desktopWorkspaceConfigNormalizer,
+          canopyJson: {
+            candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+            read: () => Promise.resolve({ kind: 'missing' }),
+          },
+          repoRoot: referenceRoot,
+          productName: 'Golden',
+          now: () => clock,
+          probe: {
+            ...baseProbe,
+            readOriginUrl: async (repoPath) => {
+              originCalls += 1;
+              if (shouldFailOrigin) throw new Error('transient git error');
+              return baseProbe.readOriginUrl(repoPath);
+            },
+          },
+          fileIndexInputs: { searchOptions: () => Promise.reject(new Error()) },
+        }),
+      ],
+    });
+    await cachedGraph.start();
+    try {
+      const peerCaller: CanopyCallerDescriptor = {
+        principalId: 'local-user',
+        clientInstanceId: 'desktop-core-git',
+        authorityId: 'golden-cache',
+        interfaceKind: 'desktop',
+        grants: ['core.workspace.localRepository.read'],
+      };
+      const disp: CanopyDispatcher = cachedGraph.dispatcher;
+      // First read fails git -> returns null remote and does NOT cache the failure.
+      expect(
+        await disp.query(
+          'core.workspace.projectFacts.read',
+          { workspaceIds: [CRED_SINGLE] },
+          { caller: peerCaller },
+        ),
+      ).toEqual({
+        facts: { [CRED_SINGLE]: { cloudBinding, repositoryRemotes: [null] } },
+      });
+      expect(originCalls).toBe(1);
+      // Next call retries git and caches the normalized result for 60s.
+      shouldFailOrigin = false;
+      expect(
+        await disp.query(
+          'core.workspace.projectFacts.read',
+          { workspaceIds: [CRED_SINGLE] },
+          { caller: peerCaller },
+        ),
+      ).toEqual({
+        facts: {
+          [CRED_SINGLE]: {
+            cloudBinding,
+            repositoryRemotes: ['https://example.invalid/org/network.git'],
+          },
+        },
+      });
+      expect(originCalls).toBe(2);
+      // Within 60s TTL -> hits cache without calling git again.
+      clock += 59_999;
+      await disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [CRED_SINGLE] },
+        { caller: peerCaller },
+      );
+      expect(originCalls).toBe(2);
+      // Past 60s TTL -> refreshes from git.
+      clock += 2;
+      await disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [CRED_SINGLE] },
+        { caller: peerCaller },
+      );
+      expect(originCalls).toBe(3);
+    } finally {
+      await cachedGraph.shutdown('golden-cache');
+    }
+
+    // Fail-closed when the daemon is latched: refuses unavailable, reads nothing in process.
+    const latched = await referenceRepoOwner(PEER_GRANTS, true);
+    try {
+      await expect(
+        createLocalProjectFactsReader().read([CRED_SINGLE]),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      expect(latched.sent).not.toHaveBeenCalled();
+      expect(inProcessCalls()).toBe(0);
+    } finally {
+      await latched.stop();
+    }
+
+    // Caller without the proven-peer localRepository.read grant is refused.
+    const unauthorized = await referenceRepoOwner([]);
+    try {
+      await expect(
+        createLocalProjectFactsReader().read([CRED_SINGLE]),
+      ).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      expect(inProcessCalls()).toBe(0);
+    } finally {
+      await unauthorized.stop();
+    }
+  });
+
+  it('uses the daemon Git host configured executable outside PATH for projectFacts toplevel and origin reads (CAN-9912)', async () => {
+    const customGitDataDir = join(dir, 'data-custom-git-facts');
+    mkdirSync(join(customGitDataDir, 'workspaces'), { recursive: true });
+    chmodSync(customGitDataDir, 0o700);
+    const emptyPathDir = join(dir, 'empty-path-for-custom-git');
+    mkdirSync(emptyPathDir, { recursive: true });
+    const outsidePathBinDir = join(dir, 'outside-path-git-bin');
+    mkdirSync(outsidePathBinDir, { recursive: true });
+    const resolvedGit = await getResolvedGitExecutableForSpawn();
+    const customGitExe = join(
+      outsidePathBinDir,
+      hostPlatformOperatingSystem() === 'win32' ? 'git.exe' : 'git',
+    );
+    symlinkSync(resolvedGit, customGitExe);
+
+    // Save the custom Git executable path in daemon preferences.json.
+    writeFileSync(
+      join(customGitDataDir, 'preferences.json'),
+      JSON.stringify({
+        version: 1,
+        preferences: { gitExecutablePath: customGitExe },
+      }),
+    );
+
+    const customSource = localRepo('facts-custom-git-source');
+    git(customSource, [
+      'remote',
+      'add',
+      'origin',
+      'https://example.invalid/org/custom-git-source.git',
+    ]);
+    const customMember = localRepo('facts-custom-git-member');
+    git(customMember, [
+      'remote',
+      'add',
+      'origin',
+      'https://example.invalid/org/custom-git-member.git',
+    ]);
+    const customParent = localRepo('facts-custom-git-parent');
+    git(customParent, [
+      'remote',
+      'add',
+      'origin',
+      'https://example.invalid/org/custom-parent-leak.git',
+    ]);
+    const customNestedPlain = join(customParent, 'plain-nested');
+    mkdirSync(customNestedPlain, { recursive: true });
+
+    const writeCustomWs = (
+      id: string,
+      record: Record<string, unknown>,
+    ): void => {
+      const wsDir = join(customGitDataDir, 'workspaces', id);
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(
+        join(wsDir, 'workspace.json'),
+        JSON.stringify({ version: 1, repos: [], ...record }),
+      );
+    };
+    const CUSTOM_MULTI = 'facts-custom-git-multi-ws';
+    const CUSTOM_NESTED = 'facts-custom-git-nested-ws';
+    writeCustomWs(CUSTOM_MULTI, {
+      type: 'multi-repo',
+      sourceRepoPath: customSource,
+      repos: [{ id: 'm1', name: 'm1', repoPath: customMember }],
+    });
+    writeCustomWs(CUSTOM_NESTED, {
+      type: 'multi-repo',
+      sourceRepoPath: customNestedPlain,
+      repos: [{ id: 'm1', name: 'm1', repoPath: customMember }],
+    });
+
+    const ownerSecret = randomBytes(32);
+    const dataRootHash = createHash('sha256')
+      .update(customGitDataDir)
+      .digest('hex');
+    const savedPath = process.env.PATH;
+    process.env.PATH = emptyPathDir;
+    let daemon: Awaited<ReturnType<typeof startCanopyDaemon>> | undefined;
+    let client: ElectronDaemonClient | undefined;
+    try {
+      daemon = await startCanopyDaemon({
+        ownerSecret,
+        dataRoot: customGitDataDir,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(dir, 'secure-custom-git-facts'),
+        coworkManagedDirName: '.canopy',
+        environment: {
+          HOME: dir,
+          TMPDIR: tmpdir(),
+          PATH: emptyPathDir,
+        },
+      });
+      client = await connectCanopyClient({
+        desktopPeerProof: (connectionId) =>
+          createCanopyDesktopPeerProof(ownerSecret, connectionId, dataRootHash),
+        endpoint: {
+          kind: 'socket',
+          path: daemon.descriptor.endpoint.path,
+          auth: {
+            secret: readFileSync(daemon.descriptor.tokenRef, 'utf8'),
+            dataRootHash,
+          },
+        },
+        clientName: 'facts-custom-git-peer',
+        clientVersion: '1.0.0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+      });
+      const result = await client.query('core.workspace.projectFacts.read', {
+        workspaceIds: [CUSTOM_MULTI, CUSTOM_NESTED],
+      });
+      expect(result).toEqual({
+        facts: {
+          [CUSTOM_MULTI]: {
+            cloudBinding: null,
+            repositoryRemotes: [
+              'https://example.invalid/org/custom-git-source.git',
+              'https://example.invalid/org/custom-git-member.git',
+            ],
+          },
+          [CUSTOM_NESTED]: {
+            cloudBinding: null,
+            repositoryRemotes: [
+              'https://example.invalid/org/custom-git-member.git',
+            ],
+          },
+        },
+      });
+    } finally {
+      process.env.PATH = savedPath;
+      await client?.close();
+      await daemon?.stop('test');
+    }
+  });
+
+  it('binds remote-control:computer-project-facts IPC calls to sender lifetime without disturbing live siblings (CAN-9912)', async () => {
+    const winA = new ElectronBrowserWindow();
+    const senderA = Object.assign(winA.webContents, {
+      id: 951,
+    }) as unknown as WebContents;
+    const winB = new ElectronBrowserWindow();
+    const senderB = Object.assign(winB.webContents, {
+      id: 952,
+    }) as unknown as WebContents;
+    const destroyedWin = new ElectronBrowserWindow();
+    destroyedWin.webContents.isDestroyed = (): boolean => true;
+    const destroyedSender = Object.assign(destroyedWin.webContents, {
+      id: 953,
+    }) as unknown as WebContents;
+
+    interface CapturedQueryCall {
+      readonly workspaceIds: readonly string[];
+      readonly signal: AbortSignal | undefined;
+      readonly resolve: (value: unknown) => void;
+      readonly reject: (error: Error) => void;
+    }
+    const calls: CapturedQueryCall[] = [];
+    const callWaiters: Array<() => void> = [];
+    const waitForCalls = (count: number): Promise<void> =>
+      calls.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const check = (): void => {
+              if (calls.length >= count) resolve();
+              else callWaiters.push(check);
+            };
+            callWaiters.push(check);
+          });
+
+    const noteFallback = jest.fn();
+    const sharedClient = {
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' && name === 'core.workspace.projectFacts.read',
+      },
+      query: (
+        _name: string,
+        params: { workspaceIds: readonly string[] },
+        options?: { signal?: AbortSignal },
+      ): Promise<unknown> =>
+        new Promise((resolve, reject) => {
+          const signal = options?.signal;
+          if (signal?.aborted) {
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error('Aborted'),
+            );
+            return;
+          }
+          const onAbort = (): void => {
+            reject(
+              signal?.reason instanceof Error
+                ? signal.reason
+                : new Error('Aborted'),
+            );
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          calls.push({
+            workspaceIds: params.workspaceIds,
+            signal,
+            resolve: (value) => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve(value);
+            },
+            reject: (error) => {
+              signal?.removeEventListener('abort', onAbort);
+              reject(error);
+            },
+          });
+          for (const waiter of callWaiters.splice(0)) waiter();
+        }),
+    };
+
+    const hadFromWebContents = Object.prototype.hasOwnProperty.call(
+      ElectronBrowserWindow,
+      'fromWebContents',
+    );
+    const originalFromWebContents: unknown = Reflect.get(
+      ElectronBrowserWindow,
+      'fromWebContents',
+    );
+    const hadRemoveAllListeners = Object.prototype.hasOwnProperty.call(
+      electronIpcMain,
+      'removeAllListeners',
+    );
+    const originalRemoveAllListeners: unknown = Reflect.get(
+      electronIpcMain,
+      'removeAllListeners',
+    );
+    const spies: jest.SpyInstance[] = [
+      jest
+        .spyOn(localRepositoryAccess, 'getElectronDaemonConnections')
+        .mockImplementation(
+          () =>
+            ({
+              get: () => Promise.resolve({ client: sharedClient }),
+            }) as unknown as ReturnType<
+              typeof localRepositoryAccess.getElectronDaemonConnections
+            >,
+        ),
+      jest
+        .spyOn(localRepositoryAccess, 'getElectronDaemonFilesContext')
+        .mockImplementation(
+          () =>
+            Promise.resolve({ authorityId: 'sender-lifetime-auth' }) as never,
+        ),
+      jest
+        .spyOn(localRepositoryHealth, 'getElectronDaemonHealth')
+        .mockImplementation(
+          () =>
+            ({
+              isLatched: () => false,
+              setConsumerEnabled: jest.fn(),
+              noteFallback,
+            }) as unknown as ReturnType<
+              typeof localRepositoryHealth.getElectronDaemonHealth
+            >,
+        ),
+    ];
+
+    try {
+      Object.defineProperty(ElectronBrowserWindow, 'fromWebContents', {
+        configurable: true,
+        writable: true,
+        value: (sender: WebContents): ElectronBrowserWindow | null =>
+          sender === senderA
+            ? winA
+            : sender === senderB
+              ? winB
+              : sender === destroyedSender
+                ? destroyedWin
+                : null,
+      });
+      Object.defineProperty(electronIpcMain, 'removeAllListeners', {
+        configurable: true,
+        writable: true,
+        value: (): typeof electronIpcMain => electronIpcMain,
+      });
+
+      registerPairedComputerIpc(
+        {
+          holdComputer: () => Promise.reject(new Error('unused')),
+          invokeComputer: () => Promise.reject(new Error('unused')),
+          sendToComputer: () => undefined,
+          onComputerEvent: () => (): void => undefined,
+          computerState: () => {
+            throw new Error('unused');
+          },
+          updateComputer: () => Promise.reject(new Error('unused')),
+        },
+        { surfaceForSender: () => null },
+        { isEnabled: () => true },
+      );
+      const registeredHandler = mockHandlers.get(
+        IPC_CHANNELS.remoteControlComputerProjectFacts,
+      );
+      if (!registeredHandler) {
+        throw new Error('remote-control:computer-project-facts not registered');
+      }
+
+      // Already-destroyed sender aborts before reaching the daemon client.
+      const destroyedOutcome = await Promise.race([
+        registeredHandler({ sender: destroyedSender }, ['ws-gone']).then(
+          () => 'resolved',
+          () => 'rejected',
+        ),
+        new Promise<string>((resolve) =>
+          setTimeout(() => resolve('still-pending'), 200),
+        ),
+      ]);
+      expect(destroyedOutcome).toBe('rejected');
+      expect(calls).toHaveLength(0);
+
+      // All three renderer-reset events abort only the departing sender's call,
+      // leave the live sibling on the shared connection unaffected, never mark
+      // a daemon fallback, and clean up sender listeners after settlement.
+      for (const lifecycleEvent of [
+        'destroyed',
+        'render-process-gone',
+        'did-navigate',
+      ] as const) {
+        calls.length = 0;
+        const callA = registeredHandler({ sender: senderA }, ['ws-a']);
+        const callB = registeredHandler({ sender: senderB }, ['ws-b']);
+        await waitForCalls(2);
+        const [entryA, entryB] = calls;
+        expect(entryA.signal?.aborted).toBe(false);
+        expect(entryB.signal?.aborted).toBe(false);
+
+        winA.webContents.emit(lifecycleEvent);
+        expect(entryA.signal?.aborted).toBe(true);
+        await expect(callA).rejects.toThrow();
+        expect(entryB.signal?.aborted).toBe(false);
+
+        entryB.resolve({
+          facts: {
+            'ws-b': {
+              cloudBinding: null,
+              repositoryRemotes: ['https://example.invalid/org/live.git'],
+            },
+          },
+        });
+        await expect(callB).resolves.toEqual({
+          'ws-b': {
+            cloudBinding: null,
+            repositoryRemotes: ['https://example.invalid/org/live.git'],
+          },
+        });
+        expect(winA.webContents.listenerCount('destroyed')).toBe(0);
+        expect(winA.webContents.listenerCount('render-process-gone')).toBe(0);
+        expect(winA.webContents.listenerCount('did-navigate')).toBe(0);
+        expect(winB.webContents.listenerCount('destroyed')).toBe(0);
+        expect(winB.webContents.listenerCount('render-process-gone')).toBe(0);
+        expect(winB.webContents.listenerCount('did-navigate')).toBe(0);
+      }
+      expect(noteFallback).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      if (hadFromWebContents) {
+        Object.defineProperty(ElectronBrowserWindow, 'fromWebContents', {
+          configurable: true,
+          writable: true,
+          value: originalFromWebContents,
+        });
+      } else {
+        Reflect.deleteProperty(ElectronBrowserWindow, 'fromWebContents');
+      }
+      if (hadRemoveAllListeners) {
+        Object.defineProperty(electronIpcMain, 'removeAllListeners', {
+          configurable: true,
+          writable: true,
+          value: originalRemoveAllListeners,
+        });
+      } else {
+        Reflect.deleteProperty(electronIpcMain, 'removeAllListeners');
+      }
+    }
+  });
+
+  it('bounds concurrent project-facts Git probes across requests and cancels abandoned work (CAN-9912)', async () => {
+    // Shared concurrency bound (<= 8 across concurrent requests) and
+    // refcounted cancellation of queued/in-flight probes when last caller leaves (S2).
+    const boundedIds: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const wsId = `facts-bounded-${i}`;
+      boundedIds.push(wsId);
+      addWorkspace(wsId, {
+        type: 'single-repo',
+        repoPath: join(dir, 'repos', `facts-bounded-repo-${i}`),
+      });
+    }
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let startedProbes = 0;
+    let abortedSignals = 0;
+    let normalizedCalls = 0;
+    let gateMode: 'hold' | 'pass' = 'pass';
+    const releaseHolders: Array<() => void> = [];
+    const barrierListeners: Array<() => void> = [];
+    const notifyBarriers = (): void => {
+      for (const listener of barrierListeners.splice(0)) listener();
+    };
+    const waitUntil = (predicate: () => boolean): Promise<void> =>
+      predicate()
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const check = (): void => {
+              if (predicate()) resolve();
+              else barrierListeners.push(check);
+            };
+            barrierListeners.push(check);
+          });
+    const boundedProbe = await probePorts();
+    const boundedGraph = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: {
+        runtimeId: 'golden-bounded',
+        hostId: 'host',
+        authorityId: null,
+      },
+      phaseDeadlineMs: 5_000,
+      shutdownTimeoutMs: 500,
+      modules: [
+        createCoreWorkspaceReferenceRepoModule({
+          dataRoot: dataDir,
+          normalizer: {
+            normalizeWorkspaceConfig: (raw) => {
+              normalizedCalls += 1;
+              const result =
+                desktopWorkspaceConfigNormalizer.normalizeWorkspaceConfig(raw);
+              notifyBarriers();
+              return result;
+            },
+          },
+          canopyJson: {
+            candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+            read: () => Promise.resolve({ kind: 'missing' }),
+          },
+          repoRoot: referenceRoot,
+          productName: 'Golden',
+          probe: {
+            ...boundedProbe,
+            readToplevel: (repoPath) => Promise.resolve(repoPath),
+            readOriginUrl: (repoPath, signal?: AbortSignal) => {
+              startedProbes += 1;
+              inFlight += 1;
+              if (inFlight > maxInFlight) maxInFlight = inFlight;
+              notifyBarriers();
+              return new Promise<string | null>((resolve, reject) => {
+                if (signal?.aborted) {
+                  abortedSignals += 1;
+                  inFlight -= 1;
+                  notifyBarriers();
+                  reject(new Error('aborted'));
+                  return;
+                }
+                const onAbort = (): void => {
+                  abortedSignals += 1;
+                  inFlight -= 1;
+                  notifyBarriers();
+                  reject(new Error('aborted'));
+                };
+                signal?.addEventListener('abort', onAbort, { once: true });
+                const finish = (): void => {
+                  signal?.removeEventListener('abort', onAbort);
+                  inFlight -= 1;
+                  resolve(
+                    `https://example.invalid/org/${repoPath.split('/').pop()}.git`,
+                  );
+                };
+                if (gateMode === 'hold') {
+                  releaseHolders.push(finish);
+                  notifyBarriers();
+                } else {
+                  setTimeout(finish, 15);
+                }
+              });
+            },
+          },
+          fileIndexInputs: { searchOptions: () => Promise.reject(new Error()) },
+        }),
+      ],
+    });
+    await boundedGraph.start();
+    try {
+      const peerCaller: CanopyCallerDescriptor = {
+        principalId: 'local-user',
+        clientInstanceId: 'desktop-core-git',
+        authorityId: 'golden-bounded',
+        interfaceKind: 'desktop',
+        grants: ['core.workspace.localRepository.read'],
+      };
+      const disp: CanopyDispatcher = boundedGraph.dispatcher;
+
+      // Two concurrent requests spanning 20 distinct repos share the <= 8 bound.
+      await Promise.all([
+        disp.query(
+          'core.workspace.projectFacts.read',
+          { workspaceIds: boundedIds.slice(0, 10) },
+          { caller: peerCaller },
+        ),
+        disp.query(
+          'core.workspace.projectFacts.read',
+          { workspaceIds: boundedIds.slice(10, 20) },
+          { caller: peerCaller },
+        ),
+      ]);
+      expect(maxInFlight).toBeLessThanOrEqual(8);
+      expect(maxInFlight).toBeGreaterThanOrEqual(2);
+
+      // Shared probe survives when one caller aborts while another still awaits it;
+      // when the LAST caller aborts, in-flight probes abort and queued probes never start.
+      const cancelIds: string[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        const wsId = `facts-cancel-${i}`;
+        cancelIds.push(wsId);
+        addWorkspace(wsId, {
+          type: 'single-repo',
+          repoPath: join(dir, 'repos', `facts-cancel-repo-${i}`),
+        });
+      }
+      gateMode = 'hold';
+      startedProbes = 0;
+      abortedSignals = 0;
+      normalizedCalls = 0;
+      releaseHolders.length = 0;
+
+      // Two callers share cancelIds[0]: aborting caller A must NOT abort caller B.
+      const sharedAbortA = new AbortController();
+      const sharedCallA = disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [cancelIds[0]] },
+        { caller: peerCaller, signal: sharedAbortA.signal },
+      );
+      await waitUntil(() => releaseHolders.length === 1);
+      const sharedCallB = disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [cancelIds[0]] },
+        { caller: peerCaller },
+      );
+      // Wait until Caller B has read the manifest and registered as a waiter.
+      await waitUntil(() => normalizedCalls >= 2);
+      await Promise.resolve();
+      sharedAbortA.abort(new Error('caller A left'));
+      await expect(sharedCallA).rejects.toThrow();
+      expect(abortedSignals).toBe(0);
+      expect(releaseHolders.length).toBe(1);
+      releaseHolders.shift()?.();
+      await expect(sharedCallB).resolves.toEqual({
+        facts: {
+          [cancelIds[0]]: {
+            cloudBinding: null,
+            repositoryRemotes: [
+              'https://example.invalid/org/facts-cancel-repo-0.git',
+            ],
+          },
+        },
+      });
+
+      // Sole caller with 11 uncached repos (8 in-flight, 3 queued): aborting cancels
+      // all 8 in-flight probes AND prevents the 3 queued probes from starting.
+      startedProbes = 0;
+      abortedSignals = 0;
+      releaseHolders.length = 0;
+      const soleAbort = new AbortController();
+      const soleCall = disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: cancelIds.slice(1) },
+        { caller: peerCaller, signal: soleAbort.signal },
+      );
+      await waitUntil(() => releaseHolders.length === 8);
+      expect(startedProbes).toBe(8);
+      soleAbort.abort(new Error('sole caller left'));
+      await expect(soleCall).rejects.toThrow();
+      await waitUntil(() => abortedSignals === 8);
+      expect(abortedSignals).toBe(8);
+      expect(startedProbes).toBe(8);
+
+      // Sole caller with a 12-repo multi-repo workspace (8 in-flight, 4 queued
+      // inside the shared probe queue): aborting cancels all 8 in-flight probes
+      // AND removes the 4 queued probes before they ever start.
+      const multiCancelWs = 'facts-cancel-multi-12';
+      addWorkspace(multiCancelWs, {
+        type: 'multi-repo',
+        repos: Array.from({ length: 12 }, (_, i) => ({
+          id: `mc-${i}`,
+          name: `mc-${i}`,
+          repoPath: join(dir, 'repos', `facts-cancel-multi-repo-${i}`),
+        })),
+      });
+      startedProbes = 0;
+      abortedSignals = 0;
+      releaseHolders.length = 0;
+      const multiAbort = new AbortController();
+      const multiCall = disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [multiCancelWs] },
+        { caller: peerCaller, signal: multiAbort.signal },
+      );
+      await waitUntil(() => releaseHolders.length === 8);
+      expect(startedProbes).toBe(8);
+      multiAbort.abort(new Error('multi caller left'));
+      await expect(multiCall).rejects.toThrow();
+      await waitUntil(() => abortedSignals === 8);
+      expect(abortedSignals).toBe(8);
+      expect(startedProbes).toBe(8);
+
+      // Aborted probes were not cached: a fresh caller succeeds cleanly.
+      gateMode = 'pass';
+      const retried = await disp.query(
+        'core.workspace.projectFacts.read',
+        { workspaceIds: [cancelIds[1]] },
+        { caller: peerCaller },
+      );
+      expect(retried).toEqual({
+        facts: {
+          [cancelIds[1]]: {
+            cloudBinding: null,
+            repositoryRemotes: [
+              'https://example.invalid/org/facts-cancel-repo-1.git',
+            ],
+          },
+        },
+      });
+    } finally {
+      await boundedGraph.shutdown('golden-bounded');
+    }
+
+    // Explicit win32 platform injection: case-insensitive, slash-normalized,
+    // and extended-prefix root comparison matches checkout roots while omitting
+    // nested plain multi-repo roots without reading process.platform directly.
+    const WIN_ROOT_MATCH = 'facts-win32-root-match';
+    const WIN_EXTENDED_MATCH = 'facts-win32-ext-match';
+    const WIN_NESTED_OMIT = 'facts-win32-nested-omit';
+    addWorkspace(WIN_ROOT_MATCH, {
+      type: 'multi-repo',
+      sourceRepoPath: 'C:\\Users\\Alice\\SourceRoot\\',
+      repos: [],
+    });
+    addWorkspace(WIN_EXTENDED_MATCH, {
+      type: 'multi-repo',
+      sourceRepoPath: '\\\\?\\C:\\Users\\Alice\\ExtRoot',
+      repos: [],
+    });
+    addWorkspace(WIN_NESTED_OMIT, {
+      type: 'multi-repo',
+      sourceRepoPath: 'C:\\Users\\Alice\\Parent\\NestedPlain',
+      repos: [],
+    });
+    const win32Toplevels = new Map<string, string>([
+      ['C:\\Users\\Alice\\SourceRoot\\', 'c:/users/alice/sourceroot'],
+      ['\\\\?\\C:\\Users\\Alice\\ExtRoot', 'C:/Users/Alice/ExtRoot'],
+      ['C:\\Users\\Alice\\Parent\\NestedPlain', 'c:/Users/Alice/Parent'],
+    ]);
+    const win32Origins = new Map<string, string>([
+      [
+        'C:\\Users\\Alice\\SourceRoot\\',
+        'https://example.invalid/org/win-root.git',
+      ],
+      [
+        '\\\\?\\C:\\Users\\Alice\\ExtRoot',
+        'https://example.invalid/org/win-ext.git',
+      ],
+      [
+        'C:\\Users\\Alice\\Parent\\NestedPlain',
+        'https://example.invalid/org/win-parent-leak.git',
+      ],
+    ]);
+    const win32Graph = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: {
+        runtimeId: 'golden-win32-platform',
+        hostId: 'host',
+        authorityId: null,
+      },
+      phaseDeadlineMs: 5_000,
+      shutdownTimeoutMs: 500,
+      modules: [
+        createCoreWorkspaceReferenceRepoModule({
+          dataRoot: dataDir,
+          normalizer: desktopWorkspaceConfigNormalizer,
+          canopyJson: {
+            candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+            read: () => Promise.resolve({ kind: 'missing' }),
+          },
+          repoRoot: referenceRoot,
+          productName: 'Golden',
+          platform: 'win32',
+          probe: {
+            ...boundedProbe,
+            readToplevel: (repoPath) =>
+              Promise.resolve(win32Toplevels.get(repoPath) ?? null),
+            readOriginUrl: (repoPath) =>
+              Promise.resolve(win32Origins.get(repoPath) ?? null),
+          },
+          fileIndexInputs: { searchOptions: () => Promise.reject(new Error()) },
+        }),
+      ],
+    });
+    await win32Graph.start();
+    try {
+      const peerCaller: CanopyCallerDescriptor = {
+        principalId: 'local-user',
+        clientInstanceId: 'desktop-core-git',
+        authorityId: 'golden-win32-platform',
+        interfaceKind: 'desktop',
+        grants: ['core.workspace.localRepository.read'],
+      };
+      const disp: CanopyDispatcher = win32Graph.dispatcher;
+      expect(
+        await disp.query(
+          'core.workspace.projectFacts.read',
+          {
+            workspaceIds: [WIN_ROOT_MATCH, WIN_EXTENDED_MATCH, WIN_NESTED_OMIT],
+          },
+          { caller: peerCaller },
+        ),
+      ).toEqual({
+        facts: {
+          [WIN_ROOT_MATCH]: {
+            cloudBinding: null,
+            repositoryRemotes: ['https://example.invalid/org/win-root.git'],
+          },
+          [WIN_EXTENDED_MATCH]: {
+            cloudBinding: null,
+            repositoryRemotes: ['https://example.invalid/org/win-ext.git'],
+          },
+          [WIN_NESTED_OMIT]: {
+            cloudBinding: null,
+            repositoryRemotes: [],
+          },
+        },
+      });
+    } finally {
+      await win32Graph.shutdown('golden-win32-platform');
+    }
   });
 });

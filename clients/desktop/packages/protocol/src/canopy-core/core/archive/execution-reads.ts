@@ -72,6 +72,28 @@ export const ArchiveRelativePathSchema = z
   .max(2048)
   .refine(isArchiveRelativePath, 'Not an archive-relative path.');
 
+const ATTACHMENT_NAME_HIDDEN_CHARACTER = /[\p{Cc}\p{Cf}]/u;
+
+/**
+ * One regular non-dotfile attachment name directly inside
+ * `<container>/attachments/`: single path segment, no leading `.`, no `/`,
+ * `\`, `:`, control (`\p{Cc}`, C0 and C1) or format (`\p{Cf}`, such as a
+ * bidi override) character, at most 255 UTF-16 code units.
+ */
+export function isArchiveAttachmentFilename(value: string): boolean {
+  if (value.length === 0 || value.length > 255) return false;
+  if (value.startsWith('.')) return false;
+  if (value.includes('/') || value.includes('\\') || value.includes(':'))
+    return false;
+  return !ATTACHMENT_NAME_HIDDEN_CHARACTER.test(value);
+}
+
+export const ArchiveAttachmentFilenameSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .refine(isArchiveAttachmentFilename, 'Not a valid attachment filename.');
+
 /**
  * Where main files a project's archive: an enum, never a path. `appManaged`
  * is only ever an app-managed chat project (a Bot, plan explore, code
@@ -510,6 +532,31 @@ export type ArchiveExecutionLogReadResult = z.output<
 >;
 
 /**
+ * One regular non-dotfile attachment captured inside `<container>/attachments/`.
+ * No host path crosses the wire; Electron main reconstructs `absolutePath`
+ * locally under its own archive folder.
+ */
+export const ArchiveAttachmentEntrySchema = z.strictObject({
+  filename: ArchiveAttachmentFilenameSchema,
+  sizeBytes: z.number().int().min(0),
+  createdAt: z.iso.datetime({ offset: true }),
+});
+export type ArchiveAttachmentEntry = z.output<
+  typeof ArchiveAttachmentEntrySchema
+>;
+
+/**
+ * The attachments the container captured, newest first by `createdAt` (then
+ * ascending `filename`). A container with no attachments folder answers none.
+ */
+export const ArchiveAttachmentListResultSchema = z.strictObject({
+  attachments: z.array(ArchiveAttachmentEntrySchema),
+});
+export type ArchiveAttachmentListResult = z.output<
+  typeof ArchiveAttachmentListResultSchema
+>;
+
+/**
  * The plans the container captured, each as stored (keys in stored order),
  * newest first by updatedAt. A missing or damaged capture has none; one over
  * the per-file cap is refused, never truncated.
@@ -532,6 +579,17 @@ const error = inherentOperationErrorSchema([...ARCHIVE_EXECUTION_ERROR_CODES]);
  */
 export const CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
+    'core.archive.attachment.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'archive',
+      version: 2,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.archive.read'],
+      params: ArchiveExecutionListParamsSchema,
+      result: ArchiveAttachmentListResultSchema,
+      error,
+    }),
     'core.archive.execution.list': defineCanopyQuery({
       plane: 'core',
       domain: 'archive',
@@ -591,6 +649,7 @@ export const CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS =
 
 /** What a module serving these advertises (an operation's version alone is not). */
 export const CORE_ARCHIVE_EXECUTION_SCHEMA_REVISIONS = {
+  'core.archive.attachment.list': ARCHIVE_EXECUTION_OPERATION_VERSION,
   'core.archive.execution.list': ARCHIVE_EXECUTION_OPERATION_VERSION,
   'core.archive.execution.get': ARCHIVE_EXECUTION_OPERATION_VERSION,
   'core.archive.execution.report.read': ARCHIVE_EXECUTION_OPERATION_VERSION,

@@ -20,5 +20,13 @@ jest.mock('../main/lib/daemon-watcher-store-route', (): typeof StoreRoute => {
     commitWatcherStore: helper.commitWatcherStore,
     commitCanonicalWatcherStore: helper.commitCanonicalWatcherStore,
     serveWatcherSchedulerTicks: helper.serveWatcherSchedulerTicks,
+    serveWatcherControlRequests: helper.serveWatcherControlRequests,
+    listWatchersInDaemon: helper.listWatchersInDaemon,
+    createWatcherInDaemon: helper.createWatcherInDaemon,
+    deleteWatchersInDaemon: helper.deleteWatchersInDaemon,
+    holdWatcherFiringInDaemon: helper.holdWatcherFiringInDaemon,
+    releaseWatcherFiringInDaemon: helper.releaseWatcherFiringInDaemon,
+    acknowledgeWatcherMessageDeliveryInDaemon:
+      helper.acknowledgeWatcherMessageDeliveryInDaemon,
   };
 });

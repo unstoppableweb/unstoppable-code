@@ -6,12 +6,6 @@ import {
   type WorkspaceApprovalsReadResult,
 } from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
 import type { WorkspaceConfigFile } from '@canopy/desktop-shared/types';
-import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
-import {
-  createDirectoryDurably,
-  writeFileAtomically,
-  type AdmittedWriterTarget,
-} from './atomic-file';
 import { guardBotStorage } from '../bots/bot-entry-guard';
 import { getProjectConfigFileCandidates, readCanopyJson } from './canopy-json';
 import { getChatWorkspaceRootDir } from './paths';
@@ -23,25 +17,27 @@ import { logMainProcessError } from './main-process-logging';
 
 export type { WorkspaceApprovalsManifest, WorkspaceApprovalsReadResult };
 
-const WORKSPACE_APPROVALS_WRITER: AdmittedWriterTarget = {
-  namespace: 'workspace_approvals',
-  writer: 'electron_main',
-  module: 'main/lib/approvals-persistence',
-};
+/**
+ * The core daemon is the only writer of `workspace_approvals` on macOS, Linux
+ * and Windows (CAN-9909). Electron main keeps the store for reads, for the
+ * per-workspace barriers that make its readers wait while a daemon mutation is
+ * in flight, and for the unconfirmed-save latches; its file writes refuse.
+ */
+function refuseWorkspaceApprovalsWrite(): Promise<never> {
+  return Promise.reject(
+    new Error(
+      'Electron main does not write workspace approvals; the core daemon owns them.',
+    ),
+  );
+}
 
 const store = createWorkspaceApprovalsStore({
   workspaceRootDir: getChatWorkspaceRootDir,
   guardStorage: guardBotStorage,
   io: {
     readText: (filePath) => readFile(filePath, 'utf8'),
-    ensureDirectoryDurably: (directoryPath) =>
-      createDirectoryDurably(directoryPath, { dataRoot: getCanopyDataDir() }),
-    writeFileAtomically: (filePath, content) =>
-      writeFileAtomically(filePath, content, {
-        encoding: 'utf8',
-        durable: true,
-        admittedWriter: WORKSPACE_APPROVALS_WRITER,
-      }),
+    ensureDirectoryDurably: refuseWorkspaceApprovalsWrite,
+    writeFileAtomically: refuseWorkspaceApprovalsWrite,
   },
   revisions: approvalRuleRevisions,
   logError: logMainProcessError,
@@ -96,9 +92,6 @@ export const {
   getWorkspaceApprovalsFilePath,
   readWorkspaceApprovalsResult,
   readWorkspaceApprovals,
-  writeWorkspaceApprovals,
-  addWorkspaceApprovalRule,
-  removeWorkspaceApprovalRule,
   recordUnconfirmedWorkspaceSave,
   clearUnconfirmedWorkspaceSave,
   runWithWorkspaceWriteBarrier,

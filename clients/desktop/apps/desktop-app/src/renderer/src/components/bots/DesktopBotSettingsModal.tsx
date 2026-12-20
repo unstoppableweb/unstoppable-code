@@ -4,6 +4,7 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
+import type { OrchestratorSettingsTab } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
 import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
 import { openBotModeImpactSchedule } from '@/lib/bots/bot-mode-schedule-impact';
 import {
@@ -35,6 +36,7 @@ import {
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
+  BOT_TRIGGERS_COPY,
   BotPluginsSaveFailure,
   BotSettingsDialog,
   BotResumeAfterUsageLimitsSetting,
@@ -50,6 +52,7 @@ import {
   type BotGmailStatusHost,
   type BotGmailTrigger,
   type BotTelegramTrigger,
+  type BotTriggersPinProject,
   type BotWorkAtOnceValue,
   type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
@@ -65,6 +68,8 @@ import {
 } from '@canopy/ui-shared/lib';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
+import { useBotPinProject } from '@/components/bots/useBotPinProject';
+import { WorkspaceDropdown } from '@/components/shared/WorkspaceDropdown';
 import {
   readShareRecord,
   useBotShareRead,
@@ -102,6 +107,8 @@ export interface DesktopBotSettingsModalProps {
    * request (CAN-10290).
    */
   readonly focus?: BotSettingsFocusRequest;
+  /** The tab the settings open on; the first tab when absent. */
+  readonly initialTab?: OrchestratorSettingsTab;
 }
 
 const BOT_PLUGINS_LABEL = 'Plugins';
@@ -302,10 +309,13 @@ function BotTriggersTab({
   hasPinnedProjects,
   repositories,
   slack,
+  pinProject,
 }: {
   readonly botId: string;
   readonly botName: string;
   readonly hasPinnedProjects: boolean;
+  /** Turn on's inline project picker for a tab that needs a pin. */
+  readonly pinProject?: BotTriggersPinProject;
   readonly repositories: readonly string[];
   /** The Bot's Slack settings, Triggers' first tab (CAN-10305). */
   readonly slack: ReactNode | null;
@@ -350,6 +360,7 @@ function BotTriggersTab({
       onRetry={state.retry}
       onChange={state.change}
       hasPinnedProjects={hasPinnedProjects}
+      {...(pinProject === undefined ? {} : { pinProject })}
       repositories={repositories}
       linear={linear}
       webhook={webhook}
@@ -464,6 +475,13 @@ function DesktopTelegramTrigger({
     answers,
     onAnswersChange,
     onOpenConnections: openConnectionsOnWeb,
+    // Connect Telegram and Send Telegram here run the Connections row's
+    // own writes in the tab (CAN-10612).
+    startLink: (remoteId) =>
+      client.write('account.telegram.link.start', { remoteId }),
+    moveLink: (linkId, remoteId) =>
+      client.write('account.telegram.link.move', { linkId, remoteId }),
+    openUrl: openTelegramInBrowser,
     ...(setListening === undefined
       ? {}
       : {
@@ -472,6 +490,11 @@ function DesktopTelegramTrigger({
         }),
   });
   return render(telegram);
+}
+
+/** Telegram's one-time deep link opens in the person's browser. */
+function openTelegramInBrowser(url: string): void {
+  void window.api.browser.openExternal({ url });
 }
 
 /** Linear sign-in opens in the person's browser. */
@@ -656,6 +679,7 @@ export function DesktopBotSettingsModal({
   onClose,
   onDeleted,
   focus,
+  initialTab,
 }: DesktopBotSettingsModalProps): JSX.Element | null {
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
@@ -668,10 +692,35 @@ export function DesktopBotSettingsModal({
     [bots, botId],
   );
   // The Bot window and the docked Bot page never load the sidebar list.
-  const { offered: projects, all: allProjects } = useBotPinProjects();
+  const {
+    offered: projects,
+    all: allProjects,
+    offeredItems,
+  } = useBotPinProjects();
   const close = useCallback((): void => onClose(), [onClose]);
   const triggersEnabled = useDesktopBotTriggersEnabled();
   const bot = dialog.bot;
+  const pin = useBotPinProject(bots, bot);
+  // CAN-10616 P7: Home's project picker, over what General offers.
+  const pinProject = useMemo(
+    (): BotTriggersPinProject | undefined =>
+      pin === null || offeredItems.length === 0
+        ? undefined
+        : {
+            pin,
+            renderPicker: (picked, onPick): JSX.Element => (
+              <WorkspaceDropdown
+                workspaces={[...offeredItems]}
+                selectedWorkspaceId={picked}
+                allowUnset
+                placeholder={BOT_TRIGGERS_COPY.pickProject}
+                onSelect={onPick}
+                testIdPrefix="bot-settings-triggers-project"
+              />
+            ),
+          },
+    [offeredItems, pin],
+  );
   // The Bot's saved pins, whichever context the sidebar shows. Their names
   // only when every pin has one, so a partial list never reads as complete.
   const repositories = useMemo(() => {
@@ -687,6 +736,7 @@ export function DesktopBotSettingsModal({
   return (
     <BotSettingsDialog
       dialog={dialog}
+      {...(initialTab === undefined ? {} : { initialTab })}
       {...(settingsClient === undefined ? {} : { settingsClient })}
       projects={projects}
       plugins={
@@ -711,6 +761,7 @@ export function DesktopBotSettingsModal({
                 botId={botId}
                 botName={bot.name}
                 hasPinnedProjects={bot.pins.length > 0}
+                {...(pinProject === undefined ? {} : { pinProject })}
                 repositories={repositories}
                 slack={slack}
               />

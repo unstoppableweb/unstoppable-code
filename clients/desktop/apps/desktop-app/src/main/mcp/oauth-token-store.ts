@@ -123,6 +123,20 @@ function tokenKey(serverId: string, configId: string): string {
 }
 
 let tokenStoreMutationQueue: Promise<void> = Promise.resolve();
+interface PendingTake {
+  readonly serverId: string;
+  readonly key: string;
+  clearedSince: boolean;
+}
+// Takes that can still be restored, until restored or discarded. A clear
+// marks them in queue order, so a restore never brings back a sign-in
+// cleared after its take (a sign-out or a forced sign-in).
+const pendingTakes = new Set<PendingTake>();
+function noteClear(serverId: string, key?: string): void {
+  for (const take of pendingTakes)
+    if (take.serverId === serverId && (key === undefined || take.key === key))
+      take.clearedSince = true;
+}
 let tokensChangedListener: ((serverIds: string[]) => void) | null = null;
 
 export function setMcpOAuthTokensChangedListener(
@@ -721,6 +735,7 @@ export async function clearMcpOAuthToken(
       )
         return;
       matched = true;
+      noteClear(serverId, key);
       delete file.records[key];
     },
     undefined,
@@ -729,6 +744,65 @@ export async function clearMcpOAuthToken(
     validateCurrent,
   );
   return committed && matched;
+}
+
+/** A sign-in `takeMcpOAuthToken` cleared, kept as it was stored. */
+export interface TakenMcpOAuthToken {
+  /**
+   * Stores the cleared sign-in again, unless it was signed in again or
+   * cleared since the take.
+   */
+  restore(this: void): Promise<void>;
+  /** Settles the take without restoring it; a later restore does nothing. */
+  discard(this: void): void;
+}
+
+/**
+ * `clearMcpOAuthToken` for a removal that can still be refused after the
+ * clear: it keeps the stored record, encrypted as it was, to put back.
+ */
+export async function takeMcpOAuthToken(
+  serverId: string,
+  configId: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<TakenMcpOAuthToken> {
+  const key = tokenKey(serverId, configId);
+  const pending: PendingTake = { serverId, key, clearedSince: false };
+  let record: StoredMcpOAuthTokenRecord | undefined;
+  try {
+    await queueTokenStoreMutation(
+      (file): void => {
+        record = file.records[key];
+        if (record !== undefined) pendingTakes.add(pending);
+        delete file.records[key];
+      },
+      undefined,
+      undefined,
+      'cleared',
+      validateCurrent,
+    );
+  } catch (error) {
+    pendingTakes.delete(pending);
+    throw error;
+  }
+  const taken = record;
+  return {
+    restore: async (): Promise<void> => {
+      if (taken === undefined) return;
+      // No revocation: the handles the take revoked stay revoked, and the
+      // next use reads the restored record.
+      await queueTokenStoreMutation((file): void => {
+        const restorable =
+          pendingTakes.delete(pending) &&
+          !pending.clearedSince &&
+          file.records[key] === undefined;
+        if (restorable) file.records[key] = taken;
+      });
+    },
+    discard: (): void => {
+      pendingTakes.delete(pending);
+    },
+  };
 }
 
 /**
@@ -757,6 +831,7 @@ export async function clearMcpOAuthTokensForServer(
         )
       )
         throw new Error('Invalid MCP OAuth token identity');
+      noteClear(serverId);
       for (const [key, record] of entries) {
         if (record.serverId !== serverId) continue;
         delete file.records[key];

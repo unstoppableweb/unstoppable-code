@@ -1,3 +1,5 @@
+import { ProjectMarkIcon } from '../icons/AppIcons';
+import type { ProjectGlyph } from './project-badge-preference';
 import type { JSX } from 'react';
 import { CoworkWorkspaceIcon } from '../icons/CoworkWorkspaceIcon';
 import { MultiRepoIcon } from '../icons/MultiRepoIcon';
@@ -8,6 +10,7 @@ export { WORKSPACE_GLYPH_RADIUS_CLASS } from '../lib/workspace-glyph';
 export type WorkspaceKind = 'single-repo' | 'multi-repo' | 'cowork';
 
 export interface WorkspaceKindBadgeProps {
+  readonly glyph?: ProjectGlyph;
   /** Which workspace kind glyph to render inside the badge. */
   kind: WorkspaceKind;
   /**
@@ -92,6 +95,7 @@ export function resolveWorkspaceBadgeBackgroundColor(
  * The 16px slot keeps sidebar and picker labels aligned.
  */
 export function WorkspaceKindBadge({
+  glyph,
   kind,
   temporary,
   color,
@@ -127,16 +131,24 @@ export function WorkspaceKindBadge({
       {/* Solid badges keep white artwork; temporary badges use the neutral foreground. */}
       <span
         className={`flex items-center justify-center ${isTemporary ? 'fg-primary' : 'text-white'}`}
-        style={kind === 'multi-repo' ? undefined : { transform: 'scale(0.75)' }}
+        data-project-glyph={glyph}
+        style={
+          !glyph && kind === 'multi-repo'
+            ? undefined
+            : { transform: 'scale(0.75)' }
+        }
       >
-        {kind === 'single-repo' && <SingleRepoWorkspaceIcon size="sm" />}
-        {kind === 'cowork' && <CoworkWorkspaceIcon size="sm" />}
-        {kind === 'multi-repo' &&
-          (isTemporary ? (
-            <MultiRepoIcon className={temporaryIconSize} />
-          ) : (
-            <MultiRepoIcon size="sm" />
-          ))}
+        {glyph && glyph !== 'folder' ? (
+          <ProjectMarkIcon mark={glyph} size="sm" />
+        ) : glyph === 'folder' || kind === 'single-repo' ? (
+          <SingleRepoWorkspaceIcon size="sm" />
+        ) : kind === 'cowork' ? (
+          <CoworkWorkspaceIcon size="sm" />
+        ) : isTemporary ? (
+          <MultiRepoIcon className={temporaryIconSize} />
+        ) : (
+          <MultiRepoIcon size="sm" />
+        )}
       </span>
     </span>
   );

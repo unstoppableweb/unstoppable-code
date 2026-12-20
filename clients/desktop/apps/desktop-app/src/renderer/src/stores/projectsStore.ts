@@ -673,6 +673,7 @@ export interface ProjectsState {
     remoteUrl: string,
     destinationDir: string,
     options?: {
+      privateMemory?: boolean;
       /** Track the clone as a clone job the sidebar can take over. */
       jobId?: string;
     },
@@ -853,7 +854,7 @@ export interface ProjectsState {
     worktreeId: string,
     pluginSelections?: ChatTabPluginSelections,
   ) => Promise<void>;
-  createWorkspace: (name: string) => Promise<string>;
+  createWorkspace: (name: string, privateMemory?: boolean) => Promise<string>;
   importWorkspaceFromRepo: (repoPath: string) => Promise<string>;
   repairPendingWorkspaceWorktree: (restoreClaudeMd: boolean) => Promise<void>;
   cancelPendingWorkspaceRepair: () => Promise<void>;
@@ -5653,6 +5654,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         remoteUrl,
         destinationDir,
         ...(options?.jobId ? { jobId: options.jobId } : {}),
+        ...(options?.privateMemory ? { privateMemory: true } : {}),
       });
       await get().loadProjects();
       return workspace.id;
@@ -7214,9 +7216,12 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       });
     },
 
-    createWorkspace: async (name) => {
+    createWorkspace: async (name, privateMemory) => {
       // Main creates and indexes the project in one commit (CAN-3799 D11).
-      const result = await window.api.createWorkspace({ name });
+      const result = await window.api.createWorkspace({
+        name,
+        ...(privateMemory ? { privateMemory: true } : {}),
+      });
       await get().loadProjects();
 
       return result.id;

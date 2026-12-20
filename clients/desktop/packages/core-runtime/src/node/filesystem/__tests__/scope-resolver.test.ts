@@ -331,7 +331,11 @@ it('enforces auto-delete confinement, held-fd dir-sync, UTC-Z, and 50k cap', asy
       platform: 'linux',
       openDirectory: () => Promise.resolve(mkD(l, o)),
     }).writeAtomically(file, 'x');
-  const eio = { code: 'EIO' };
+  // A sync or close failure after rename() leaves durability unknown.
+  const eio = {
+    payload: { kind: 'unavailable', code: 'core.runtime.outcomeUnknown' },
+    runtimeCause: { code: 'EIO' },
+  };
   await expect(wr(bL, { i: ino + 1n })).rejects.toMatchObject(ref);
   await expect(wr(eL, { s: er('EIO') })).rejects.toMatchObject(eio);
   await expect(wr([], { c: er('EIO') })).rejects.toMatchObject(eio);

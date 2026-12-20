@@ -47,7 +47,8 @@
     "./trash": "./src/trash/index.ts",
     "./internal-root-cold": "./src/internal-root-cold/index.ts",
     "./secret-protection/owner": "./src/secret-protection/owner.ts",
-    "./user-environment": "./src/user-environment/index.ts"
+    "./user-environment": "./src/user-environment/index.ts",
+    "./packaged-runtime": "./src/packaged-runtime.ts"
   },
   "dependencies": {
     "@canopy/core-runtime": "workspace:*"

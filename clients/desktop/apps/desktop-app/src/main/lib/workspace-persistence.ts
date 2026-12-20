@@ -1469,8 +1469,10 @@ export async function runBeforeProjectPluginDefaultsChange(
 /**
  * CAN-9911: main's read of a project whose stored defaults hold a legacy
  * `account:` ref main resolves, with the defaults it resolves them to (as
- * main's own write saves them); null otherwise. The daemon cannot resolve
- * these refs, so main decides a recommended connector's add on this read.
+ * main's own write saves them); null otherwise. A daemon below useHere
+ * revision 2 cannot resolve these refs, so main decides a recommended
+ * connector's add on this read (compatibility debt until CAN-10573; a newer
+ * daemon resolves them itself, CAN-10590).
  */
 export async function legacyAccountResolvedView(workspaceId: string): Promise<{
   readonly config: WorkspaceConfigFile;
@@ -1495,6 +1497,8 @@ export async function legacyAccountResolvedView(workspaceId: string): Promise<{
  * decides it (`decide`): the owner, the person's accounts and the defaults
  * are unchanged since main read them, so the save never restores defaults
  * another writer changed, nor writes where the add would now skip (CAN-9911).
+ * Only for a daemon below useHere revision 2 (compatibility debt until
+ * CAN-10573, CAN-10590).
  */
 export function prepareDaemonLegacyAccountSave(
   workspaceId: string,
@@ -1513,16 +1517,29 @@ export function prepareDaemonLegacyAccountSave(
   });
 }
 
-/** Preserve the existing account-ref canonicalization before a settings save. */
+/**
+ * Preserve the existing account-ref canonicalization before a settings save.
+ * Sent only to a daemon that doesn't resolve legacy account refs itself
+ * (compatibility debt until CAN-10573, CAN-10590). The refs resolve only for
+ * `accountId`, the account the save started under; otherwise they're kept.
+ */
 export function normalizeWorkspacePluginDefaultsForSave(
   selections: ChatTabPluginSelections,
+  accountId: string | null,
 ): Promise<ChatTabPluginSelections> {
   return normalizeAccountMcpSelections(
     normalizePluginSelections(selections),
     undefined,
-    ACCOUNT_MCP_REF_LOADER_WAIT,
+    { ...ACCOUNT_MCP_REF_LOADER_WAIT, accountId },
   );
 }
+
+/**
+ * A `prepareDaemonPluginDefaultsSave` decision that normalizes the project's
+ * chats whatever the defaults become: the daemon resolves legacy account refs
+ * main can't predict (CAN-10590).
+ */
+export const NORMALIZE_PROJECT_CHATS = 'normalize-project-chats';
 
 /**
  * CAN-9912: prepare the legacy-chat effect before a daemon default-plugins
@@ -1535,12 +1552,18 @@ export async function prepareDaemonPluginDefaultsSave(
   /**
    * The defaults the save leaves, (CAN-9911) how the daemon's decision would
    * change this view's config (callback returning null writes nothing and
-   * skips normalization), or top-level null when the daemon derives the
-   * defaults (CAN-9911 T05: always normalize).
+   * skips normalization; `NORMALIZE_PROJECT_CHATS` always normalizes), or
+   * top-level null when the daemon derives the defaults (CAN-9911 T05:
+   * always normalize). The callback is also told whether the stored defaults
+   * it hashes hold a legacy account ref (CAN-10590): its config has them
+   * mapped where main could read the account list.
    */
   change:
     | ChatTabPluginSelections
-    | ((config: WorkspaceConfigFile) => ChatTabPluginSelections | null)
+    | ((
+        config: WorkspaceConfigFile,
+        stored: { readonly holdsLegacyAccountMcpRefs: boolean },
+      ) => ChatTabPluginSelections | typeof NORMALIZE_PROJECT_CHATS | null)
     | null,
   /** The caller's own refusal for a read's cause, before the generic one. */
   refuseUnreadable?: (cause: unknown) => Error | undefined,
@@ -1571,9 +1594,19 @@ export async function prepareDaemonPluginDefaultsSave(
   }
   if (manifest.authority !== 'ok' || detail.authority !== 'ok')
     throw new WorkspaceConfigUnreadableError();
-  const next = typeof change === 'function' ? change(detail.config) : change;
+  const next =
+    typeof change === 'function'
+      ? change(detail.config, {
+          holdsLegacyAccountMcpRefs: hasLegacyAccountMcpRefs(
+            normalizePluginSelections(
+              manifest.document.defaultPluginSelections,
+            ),
+          ),
+        })
+      : change;
   if (
     change === null ||
+    next === NORMALIZE_PROJECT_CHATS ||
     (next !== null &&
       !pluginSelectionsEqual(
         normalizePluginSelections(detail.config.defaultPluginSelections),

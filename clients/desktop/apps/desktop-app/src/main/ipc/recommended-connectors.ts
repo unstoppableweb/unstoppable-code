@@ -6,6 +6,7 @@ import {
   type RecommendedConnectorsUseHereIpcResult,
 } from '@canopy/desktop-shared/types';
 import {
+  CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION,
   CanopyErrorPayloadSchema,
   CatalogRecommendedConnectorsDismissParamsSchema,
   CatalogRecommendedConnectorsListParamsSchema,
@@ -43,14 +44,17 @@ import { afterSave } from '../canopy-runtime/electron-daemon-worktree-settings-a
 import { routeDefaultPluginsSave } from '../canopy-runtime/workspace-guarded-dispatch';
 import { assertWritableScope } from '../lib/read-only-scope';
 import {
+  mcpAccountAddOwnerChanged,
   mcpAccountAddSelections,
   prepareLegacyMcpAccountAdd,
 } from '../lib/workspace-plugin-defaults';
 import {
+  NORMALIZE_PROJECT_CHATS,
   WorkspaceConfigUnreadableError,
   prepareDaemonLegacyAccountSave,
   prepareDaemonPluginDefaultsSave,
 } from '../lib/workspace-persistence';
+import { daemonAccountMcpRefsAccount } from '../lib/daemon-account-mcp-refs';
 import { withSignedInCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
@@ -92,7 +96,9 @@ const UseHereArgs = z.tuple([
  * normalization against the manifest preimage the daemon checks, and the
  * plugin-defaults refresh after. It fails closed: an unselected host, a
  * latched or unreachable daemon, another data root or a daemon without the
- * host is a typed refusal, never an in-process write.
+ * host is a typed refusal, never an in-process write. A daemon advertising
+ * useHere revision 2 resolves legacy account refs in the stored defaults
+ * itself, for the fenced account main names (CAN-10590).
  */
 const USE_HERE = 'core.catalog.recommendedConnectors.useHere';
 
@@ -106,6 +112,8 @@ const SKIP_OUTCOMES = {
 async function useRecommendedConnectorHereInDaemon(
   request: z.output<typeof UseHereArgs>[0],
   caller: CanopyCallerDescriptor,
+  /** The signed-in account the fence holds across this call. */
+  signedInAccountId: string,
 ): Promise<CatalogRecommendedConnectorsUseHereResult> {
   const workspaceId = request.projectId;
   assertWritableScope(workspaceId);
@@ -124,9 +132,39 @@ async function useRecommendedConnectorHereInDaemon(
           kind: 'addMcpAccount' as const,
           onlyIfNoneSelected: true,
         };
-        // Legacy account refs only main can resolve: main decides on its
-        // resolved read, as its own add did. A skip answers here, writing
-        // nothing; an add saves the resolved defaults with the account added.
+        const account = await daemonAccountMcpRefsAccount(
+          session,
+          USE_HERE,
+          CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION,
+          signedInAccountId,
+        );
+        if (account !== null) {
+          // The daemon resolves stored legacy refs and decides the add on
+          // them. Their stored bytes always normalize the chats: its list
+          // may map them where main's read did not (CAN-10590). A project
+          // bound to another owner since is never normalized: the daemon
+          // answers `excluded` at commit, and main writes nothing for it.
+          const pluginDefaultsPreimage = await prepareDaemonPluginDefaultsSave(
+            workspaceId,
+            (config, stored) =>
+              stored.holdsLegacyAccountMcpRefs &&
+              !mcpAccountAddOwnerChanged(config, change)
+                ? NORMALIZE_PROJECT_CHATS
+                : mcpAccountAddSelections(config, change),
+          );
+          sent = true;
+          return session.instruction(USE_HERE, request, {
+            signal: session.signal,
+            metadata: {
+              pluginDefaultsPreimage,
+              expectedCloudAccountId: account,
+            },
+          });
+        }
+        // An older daemon can't resolve legacy account refs: main decides on
+        // its resolved read, as its own add did (compatibility debt until
+        // CAN-10573). A skip answers here, writing nothing; an add saves the
+        // resolved defaults with the account added.
         const legacy = await prepareLegacyMcpAccountAdd(workspaceId, change);
         if (legacy.kind === 'unchanged') return { outcome: 'unchanged' };
         if (legacy.kind === 'skipped')
@@ -321,9 +359,18 @@ export function registerRecommendedConnectorsHandlers(runtime: {
           // whole call, so sign-out or another account waits for it and it
           // never lands for an account or credential that changed meanwhile:
           // the key is checked again under the fence.
+          let fencedAccountId = '';
           const outcome = await withSignedInCanopyCloudAccount(
-            (signedIn) => isRecommendationAccount(request.accountKey, signedIn),
-            () => useRecommendedConnectorHereInDaemon(request, caller),
+            (signedIn) => {
+              fencedAccountId = signedIn.accountId;
+              return isRecommendationAccount(request.accountKey, signedIn);
+            },
+            () =>
+              useRecommendedConnectorHereInDaemon(
+                request,
+                caller,
+                fencedAccountId,
+              ),
           );
           if (outcome === undefined) throw recommendationAccountGone();
           return outcome;

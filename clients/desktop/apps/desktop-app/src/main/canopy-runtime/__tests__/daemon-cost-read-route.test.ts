@@ -1,10 +1,17 @@
 import type { StoredDelegation } from '@canopy/core-runtime/node/chat/delegation/broker';
 import { registerDaemonCodexSeedRouteSuite } from './daemon-codex-seed-route-suite';
 import { registerDaemonClaudeWorkerRuntimeRouteSuite } from './daemon-claude-worker-runtime-route-suite';
+import { registerDaemonCommandSpoolRouteSuite } from './daemon-command-spool-route-suite';
+import { registerDaemonChatPluginRouteSuite } from './daemon-chat-plugin-route-suite';
+import { registerDaemonClaudeWorkerRunnerRouteSuite } from './daemon-claude-worker-runner-route-suite';
+import { registerDaemonTelemetrySyncRouteSuite } from './daemon-telemetry-sync-route-suite';
+import { registerDaemonTerminalProfileRouteSuite } from './daemon-terminal-profile-route-suite';
+import { registerDaemonWorkspaceAccRouteSuite } from './daemon-workspace-acc-route-suite';
 import { registerDaemonProviderUsageFollowupSuite } from './daemon-provider-usage-followup-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
+import type * as ObsAdapterModule from '../core-observability-adapter';
 import type * as ObsReadDaemon from '../../../../../core-daemon/src/observability-reads';
 import type * as ObsServiceModule from '../../observability/service';
 import type * as ObsRuntime from '@canopy/core-runtime/observability';
@@ -249,7 +256,7 @@ describe('daemon cost read route', () => {
     });
 
     it.each(['darwin', 'linux', 'win32'] as const)(
-      'routes usage queries, tab summaries and audit lists on %s and keeps the overview and transcripts in process',
+      'routes usage queries, tab summaries, audit lists and the overview on %s and keeps the stream overview and transcripts in process',
       async (platform) => {
         mockPlatform.mockReturnValue(platform);
         const { model, spies } = stubModel();
@@ -364,18 +371,282 @@ describe('daemon cost read route', () => {
         expect(enrich).toHaveBeenCalledWith(daemonPage);
         expect(spies.loadHistory).not.toHaveBeenCalled();
 
-        // The overview and transcripts on this model never contact the daemon.
+        // The summary overview comes from the daemon too (CAN-9913).
+        const daemonOverview = {
+          version: 1 as const,
+          historicalMode: 'forward-only' as const,
+          retentionDays: 21,
+          recentEntries: [],
+        };
+        query.mockResolvedValueOnce({
+          kind: 'overview',
+          overview: daemonOverview,
+        });
+        await expect(routed.readAuditOverview?.()).resolves.toEqual(
+          daemonOverview,
+        );
+        const overviewCall = query.mock.calls[5] as unknown[];
+        expect(overviewCall.slice(0, 2)).toEqual([
+          'core.observability.summary.get',
+          { kind: 'overview' },
+        ]);
+        // The call carries the overview's deadline: as a signal, and as
+        // metadata so the daemon's scan stops with it.
+        const overviewOptions = overviewCall[2] as
+          | { signal?: unknown; metadata?: { deadlineAt?: string } }
+          | undefined;
+        expect(overviewOptions?.signal).toBeInstanceOf(AbortSignal);
+        expect(
+          Date.parse(overviewOptions?.metadata?.deadlineAt ?? '') - Date.now(),
+        ).toBeLessThanOrEqual(route.OVERVIEW_DAEMON_DEADLINE_MS);
+        expect(enrich).toHaveBeenLastCalledWith({ entries: [] });
+
+        // The stream's synchronous overview and transcripts on this model
+        // never contact the daemon.
         routed.loadAuditOverview();
         await routed.loadTranscript({
           id: 'audit-1',
           eventType: 'worktree_chat',
           startedAt: todayIso,
         });
-        expect(query).toHaveBeenCalledTimes(5);
+        expect(query).toHaveBeenCalledTimes(6);
         expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
         expect(spies.loadTranscript).toHaveBeenCalledTimes(1);
       },
     );
+
+    it('serves the overview from daemon rows with main enrichment, and reads in process when main state could differ', async () => {
+      mockPlatform.mockReturnValue('linux');
+      const { model, spies } = stubModel();
+      const row = (
+        id: string,
+        extra: Partial<ObsProtocol.AgentAuditEntry> = {},
+      ): ObsProtocol.AgentAuditEntry =>
+        ({
+          id,
+          eventType: 'worktree_chat',
+          status: 'success',
+          provider: 'claude',
+          label: id,
+          startedAt: todayIso,
+          completedAt: todayIso,
+          projectId: 'code-review',
+          worktreeId: `wt-${id}`,
+          hasTranscript: true,
+          ...extra,
+        }) as unknown as ObsProtocol.AgentAuditEntry;
+      // Main's history projection adds availability, current owners and the
+      // context workspace; the overview keeps only what each row was saved
+      // with, as main's in-process overview does.
+      const enrich = jest.fn(
+        (
+          page: ObsProtocol.AgentAuditHistoryResponse,
+        ): Promise<ObsProtocol.AgentAuditHistoryResponse> =>
+          Promise.resolve({
+            ...page,
+            entries: page.entries.map((entry) => ({
+              ...entry,
+              hasTranscript: false,
+              worktreeId: `${entry.worktreeId ?? ''}-current`,
+              contextWorkspaceId: 'ws-ctx',
+            })),
+          }),
+      );
+      const routed = route.routeObservabilityReadsOnDaemon(
+        model,
+        () => state,
+        enrich,
+      );
+      const overviewOf = (
+        recentEntries: ObsProtocol.AgentAuditEntry[],
+      ): unknown => ({
+        kind: 'overview',
+        overview: {
+          version: 1,
+          historicalMode: 'forward-only',
+          retentionDays: 9,
+          recentEntries,
+        },
+      });
+
+      query.mockResolvedValueOnce(
+        overviewOf([row('a'), row('b', { contextWorkspaceId: 'ws-saved' })]),
+      );
+      const served = await routed.readAuditOverview?.();
+      expect(served).toEqual({
+        version: 1,
+        historicalMode: 'forward-only',
+        retentionDays: 9,
+        recentEntries: [
+          { ...row('a'), hasTranscript: false, worktreeId: 'wt-a-current' },
+          {
+            ...row('b'),
+            hasTranscript: false,
+            worktreeId: 'wt-b-current',
+            contextWorkspaceId: 'ws-saved',
+          },
+        ],
+      });
+      expect(served?.recentEntries[0]).not.toHaveProperty('contextWorkspaceId');
+      expect(enrich).toHaveBeenCalledTimes(1);
+      expect(spies.loadAuditOverview).not.toHaveBeenCalled();
+
+      // Running turns or unflushed rows: main's live rows are the answer.
+      query.mockClear();
+      enrich.mockClear();
+      state = { pendingWrites: true, generation: 1 };
+      await routed.readAuditOverview?.();
+      expect(query).not.toHaveBeenCalled();
+      expect(enrich).not.toHaveBeenCalled();
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+
+      // A write or purge while the rows are read or enriched discards them.
+      state = { pendingWrites: false, generation: 2 };
+      spies.loadAuditOverview.mockClear();
+      query.mockImplementationOnce(() => {
+        state = { pendingWrites: false, generation: 3 };
+        return Promise.resolve(overviewOf([row('a')]));
+      });
+      await routed.readAuditOverview?.();
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+
+      // A daemon that predates the overview leaves it to main.
+      const { CanopyClientError } = jest.requireActual<
+        typeof ArchiveListCoreClient
+      >('@canopy/core-client');
+      spies.loadAuditOverview.mockClear();
+      query.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind: 'capability_unavailable',
+          message:
+            "The daemon doesn't serve this observability read (overview).",
+          retry: { kind: 'never' },
+        }),
+      );
+      await routed.readAuditOverview?.();
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+
+      // Work `prepare` awaits (the owner lookup) is inside the freshness
+      // check: a write landing while it waits discards the daemon rows, and
+      // the lookup runs again on main's rows.
+      spies.loadAuditOverview.mockClear();
+      state = { pendingWrites: false, generation: 4 };
+      query.mockResolvedValueOnce(overviewOf([row('a')]));
+      const prepare = jest.fn((): Promise<void> => {
+        if (prepare.mock.calls.length === 1)
+          state = { pendingWrites: false, generation: 5 };
+        return Promise.resolve();
+      });
+      await routed.readAuditOverview?.(prepare);
+      expect(prepare).toHaveBeenCalledTimes(2);
+      // Main's rows are read once for the lookup and once for the answer.
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(2);
+
+      // An unreachable or latched daemon leaves the overview to main's live
+      // rows (main is their single writer), so load-snapshot and its host-fed
+      // provider usage never fail with the daemon.
+      spies.loadAuditOverview.mockClear();
+      enrich.mockClear();
+      mockNoteFallback.mockClear();
+      mockFilesContext.mockRejectedValueOnce(new Error('offline'));
+      await routed.readAuditOverview?.();
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'observability_reads',
+        'host_unavailable',
+      );
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+      expect(enrich).not.toHaveBeenCalled();
+      spies.loadAuditOverview.mockClear();
+      query.mockClear();
+      mockIsLatched.mockReturnValueOnce(true);
+      await routed.readAuditOverview?.();
+      expect(query).not.toHaveBeenCalled();
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+      // The other reads still fail closed.
+      mockIsLatched.mockReturnValueOnce(true);
+      await expect(routed.loadHistory({})).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+
+      // A pool or session at capacity (unavailable, resource_exhausted) or a
+      // call past its carried deadline (deadline_exceeded): main answers.
+      for (const kind of [
+        'unavailable',
+        'resource_exhausted',
+        'deadline_exceeded',
+      ] as const) {
+        spies.loadAuditOverview.mockClear();
+        query.mockRejectedValueOnce(
+          new CanopyClientError({
+            kind,
+            message: 'busy',
+            retry: { kind: 'same_request' },
+          }),
+        );
+        await routed.readAuditOverview?.();
+        expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+      }
+
+      // A daemon that stalls past the deadline, attaching or answering,
+      // leaves the overview to main, and the pending call is aborted.
+      const abortedWith = (signal: AbortSignal | undefined): Promise<never> =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      jest.useFakeTimers();
+      try {
+        spies.loadAuditOverview.mockClear();
+        let querySignal: AbortSignal | undefined;
+        query.mockImplementationOnce(
+          (
+            _name: string,
+            _params: unknown,
+            options?: { signal?: AbortSignal },
+          ) => {
+            querySignal = options?.signal;
+            return abortedWith(querySignal);
+          },
+        );
+        const stalled = routed.readAuditOverview?.();
+        await jest.advanceTimersByTimeAsync(route.OVERVIEW_DAEMON_DEADLINE_MS);
+        await stalled;
+        expect(querySignal?.aborted).toBe(true);
+        expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+
+        // The shared pool keeps waiting on setup whatever the requester's
+        // signal, and is always joined under the route's one owner signal.
+        spies.loadAuditOverview.mockClear();
+        query.mockClear();
+        mockGet.mockClear();
+        mockGet.mockImplementationOnce(() => new Promise(() => undefined));
+        const attaching = routed.readAuditOverview?.();
+        await jest.advanceTimersByTimeAsync(route.OVERVIEW_DAEMON_DEADLINE_MS);
+        await attaching;
+        expect(query).not.toHaveBeenCalled();
+        expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+        const joinSignal = mockGet.mock.calls[0]?.[1] as AbortSignal;
+        expect(joinSignal.aborted).toBe(false);
+
+        // Main's projection of the rows counts against the same budget.
+        spies.loadAuditOverview.mockClear();
+        query.mockResolvedValueOnce(overviewOf([row('a')]));
+        enrich.mockImplementationOnce(() => new Promise(() => undefined));
+        const enriching = routed.readAuditOverview?.();
+        await jest.advanceTimersByTimeAsync(route.OVERVIEW_DAEMON_DEADLINE_MS);
+        await enriching;
+        expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      // Unselected hosts never contact the daemon.
+      spies.loadAuditOverview.mockClear();
+      mockPlatform.mockReturnValue('aix');
+      query.mockClear();
+      await routed.readAuditOverview?.();
+      expect(query).not.toHaveBeenCalled();
+      expect(spies.loadAuditOverview).toHaveBeenCalledTimes(1);
+    });
 
     it('falls back in process on pending writes, mid-flight generation change or capability_unavailable, and fails closed on an unreachable daemon', async () => {
       const { model, spies } = stubModel();
@@ -537,6 +808,122 @@ describe('daemon cost read route', () => {
       expect(enrich).not.toHaveBeenCalled();
     });
 
+    it('answers the summary overview from the routed read with workflow owners resolved on its rows first', async () => {
+      const pinned = new Set<string>();
+      const resolveOwners = jest.fn(
+        (entries: readonly { worktreeId?: string }[]): Promise<void> => {
+          for (const entry of entries)
+            if (entry.worktreeId === 'wf-mine') pinned.add(entry.worktreeId);
+          return Promise.resolve();
+        },
+      );
+      jest.doMock('../../pipeline-editor/workflow-scope-access', () => ({
+        ...jest.requireActual<Record<string, unknown>>(
+          '../../pipeline-editor/workflow-scope-access',
+        ),
+        resolveWorkflowScopeOwners: resolveOwners,
+        selectedWorkflowOwnerKeyNow: (): string => 'owner-1',
+        withoutHiddenWorkflowEntries: <
+          Entry extends { projectId?: string; worktreeId?: string },
+        >(
+          entries: readonly Entry[],
+        ): Entry[] =>
+          entries.filter(
+            (entry) =>
+              entry.projectId !== 'pipeline-editor' ||
+              (entry.worktreeId !== undefined && pinned.has(entry.worktreeId)),
+          ),
+      }));
+      try {
+        const adapterModule = jest.requireActual<typeof ObsAdapterModule>(
+          '../core-observability-adapter',
+        );
+        const { model, spies } = stubModel();
+        const entry = (id: string, worktreeId: string): unknown => ({
+          id,
+          eventType: 'worktree_chat',
+          status: 'success',
+          provider: 'claude',
+          label: id,
+          startedAt: todayIso,
+          projectId: 'pipeline-editor',
+          worktreeId,
+        });
+        const overviewRows = {
+          version: 1 as const,
+          historicalMode: 'forward-only' as const,
+          retentionDays: 9,
+          recentEntries: [
+            entry('mine', 'wf-mine'),
+            entry('theirs', 'wf-theirs'),
+          ] as ObsProtocol.AgentAuditEntry[],
+        };
+        // The routed read runs the owner lookup inside its guarded read.
+        const readAuditOverview = jest.fn(
+          async (
+            prepare?: (overview: typeof overviewRows) => Promise<void>,
+          ): Promise<typeof overviewRows> => {
+            await prepare?.(overviewRows);
+            return overviewRows;
+          },
+        );
+        const adapter = adapterModule.createCoreObservabilityAdapter(() =>
+          Promise.resolve({ ...model, readAuditOverview }),
+        );
+        const context = {
+          requestId: 'overview',
+          metadata: {},
+          signal: new AbortController().signal,
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'renderer:1',
+            authorityId: 'auth-obs',
+            interfaceKind: 'desktop' as const,
+            grants: ['core.observability.read' as const],
+          },
+        };
+        const result = await adapter.queries['core.observability.summary.get'](
+          { kind: 'overview' },
+          context,
+        );
+        expect(result.kind).toBe('overview');
+        if (result.kind === 'overview') {
+          expect(result.overview.retentionDays).toBe(9);
+          expect(result.overview.recentEntries.map(({ id }) => id)).toEqual([
+            'mine',
+          ]);
+        }
+        expect(readAuditOverview).toHaveBeenCalledTimes(1);
+        expect(resolveOwners).toHaveBeenCalledWith([
+          expect.objectContaining({ id: 'mine' }),
+          expect.objectContaining({ id: 'theirs' }),
+        ]);
+        // The synchronous in-process overview is not read for the query.
+        expect(spies.loadAuditOverview).not.toHaveBeenCalled();
+
+        // A model without the routed read looks owners up on main's rows
+        // first, then answers from a fresh in-process read.
+        spies.loadAuditOverview.mockReturnValue(overviewRows);
+        resolveOwners.mockClear();
+        pinned.clear();
+        const local = adapterModule.createCoreObservabilityAdapter(() =>
+          Promise.resolve(model),
+        );
+        const localResult = await local.queries[
+          'core.observability.summary.get'
+        ]({ kind: 'overview' }, context);
+        expect(resolveOwners).toHaveBeenCalledTimes(1);
+        expect(spies.loadAuditOverview).toHaveBeenCalledTimes(2);
+        expect(
+          localResult.kind === 'overview'
+            ? localResult.overview.recentEntries.map(({ id }) => id)
+            : null,
+        ).toEqual(['mine']);
+      } finally {
+        jest.dontMock('../../pipeline-editor/workflow-scope-access');
+      }
+    });
+
     it('daemon reader matches persisted JSONL usage queries and tab summaries directly', async () => {
       const fs = jest.requireActual<typeof CostReadNodeFs>('node:fs/promises');
       const os = jest.requireActual<typeof CostReadNodeOs>('node:os');
@@ -551,7 +938,10 @@ describe('daemon cost read route', () => {
         await fs.mkdir(usageDir, { recursive: true });
         await fs.writeFile(
           path.join(root, 'preferences.json'),
-          JSON.stringify({ auditRetentionDays: 21 }),
+          JSON.stringify({
+            version: 1,
+            preferences: { auditRetentionDays: 21 },
+          }),
           'utf8',
         );
         await fs.writeFile(
@@ -666,13 +1056,92 @@ describe('daemon cost read route', () => {
           expect(totalCard?.allTime).toBe(770);
         }
 
+        // The overview is the retention and the newest retained rows, as
+        // stored (CAN-9913), Copilot rows and persisted harness fields kept.
+        const earlier = new Date(now.getTime() - 60 * 1000).toISOString();
+        await fs.appendFile(
+          path.join(auditDir, `${todayDay}.jsonl`),
+          `${JSON.stringify({
+            id: 'equiv-copilot-1',
+            eventType: 'worktree_chat',
+            status: 'success',
+            provider: 'copilot',
+            modelSource: 'copilot-managed',
+            executionHarness: 'copilot',
+            chatMode: 'terminal',
+            autonomous: true,
+            label: 'Copilot turn',
+            startedAt: earlier,
+            completedAt: earlier,
+            tokens: { input: 1, output: 1 },
+            toolCounts: {},
+            messageCount: 1,
+            assistantMessageCount: 1,
+            toolUseCount: 0,
+            subAgentCount: 0,
+            hasTranscript: false,
+          })}\n`,
+          'utf8',
+        );
+        // Ten days back: kept by the profile's 21-day retention, which the
+        // daemon reads from the preferences envelope like main does.
+        const old = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+        await fs.writeFile(
+          path.join(auditDir, `${old.toISOString().slice(0, 10)}.jsonl`),
+          `${JSON.stringify({
+            id: 'equiv-old-1',
+            eventType: 'worktree_chat',
+            status: 'success',
+            provider: 'claude',
+            label: 'Older turn',
+            startedAt: old.toISOString(),
+            completedAt: old.toISOString(),
+            tokens: { input: 1, output: 1 },
+            toolCounts: {},
+            messageCount: 1,
+            assistantMessageCount: 1,
+            toolUseCount: 0,
+            subAgentCount: 0,
+            hasTranscript: false,
+            contextWorkspaceId: 'ws-saved',
+          })}\n`,
+          'utf8',
+        );
+        // A cancelled or expired call stops the scan.
         await expect(
-          daemonReads.readDaemonObservabilitySummaryGet(daemonHost, {
-            kind: 'overview',
-          }),
-        ).rejects.toMatchObject({
-          payload: { kind: 'capability_unavailable' },
-        });
+          daemonReads.readDaemonObservabilitySummaryGet(
+            daemonHost,
+            { kind: 'overview' },
+            AbortSignal.abort(),
+          ),
+        ).rejects.toThrow();
+        const overview = await daemonReads.readDaemonObservabilitySummaryGet(
+          daemonHost,
+          { kind: 'overview' },
+        );
+        expect(overview.kind).toBe('overview');
+        if (overview.kind === 'overview') {
+          expect(overview.overview.retentionDays).toBe(21);
+          expect(overview.overview.recentEntries.map(({ id }) => id)).toEqual([
+            'equiv-turn-1',
+            'equiv-copilot-1',
+            'equiv-old-1',
+          ]);
+          // A row's saved context workspace survives the read from disk.
+          expect(overview.overview.recentEntries[2]?.contextWorkspaceId).toBe(
+            'ws-saved',
+          );
+          expect(overview.overview.recentEntries[1]).toMatchObject({
+            provider: 'copilot',
+            modelSource: 'copilot-managed',
+            executionHarness: 'copilot',
+            chatMode: 'terminal',
+            autonomous: true,
+          });
+          expect(overview.overview.recentEntries[0]).not.toHaveProperty(
+            'contextWorkspaceId',
+          );
+        }
 
         // Audit lists apply the history filters to the retained rows.
         const listed = await daemonReads.readDaemonObservabilityAuditList(
@@ -7535,6 +8004,11 @@ registerDaemonCodexSeedRouteSuite();
 
 // CAN-9909 W-a1': Claude worker runtime folders through core-daemon.
 registerDaemonClaudeWorkerRuntimeRouteSuite();
+registerDaemonChatPluginRouteSuite();
+registerDaemonClaudeWorkerRunnerRouteSuite();
+
+// CAN-9909: delegated command output spools through core-daemon.
+registerDaemonCommandSpoolRouteSuite();
 
 // CAN-9909: provider-usage monotonic fencing and source-timeout recovery.
 registerDaemonProviderUsageFollowupSuite();
@@ -8039,6 +8513,11 @@ describe('Cloud key validate route (CAN-9905)', () => {
 
 import { registerLinearIssueSearchRouteSuite } from './daemon-linear-issue-search-route-suite';
 registerLinearIssueSearchRouteSuite();
+registerDaemonTelemetrySyncRouteSuite();
+registerDaemonTerminalProfileRouteSuite();
+registerDaemonWorkspaceAccRouteSuite();
+import { registerDaemonSplitPrMapRouteSuite } from './daemon-split-pr-map-route-suite';
+registerDaemonSplitPrMapRouteSuite();
 
 describe('worktree panel layout daemon route, IPC, persistence facade, and fork (CAN-9905)', () => {
   const SAMPLE_LAYOUT = {

@@ -10,6 +10,7 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { VaultIoClass, VaultMutationStep } from '../../vault/contracts';
 import {
   GITHUB_PAT_FAMILY_ROW,
+  LINEAR_TOKEN_OWNED_FAMILY_ROW,
   servedVaultFamilySeed,
   type DaemonVaultFamilyRow,
   type VaultCredentialKind,
@@ -57,6 +58,16 @@ function result(
   )
     throw refused('storageUnavailable', outcome.storage);
   throw refused(configured ? 'writeFailed' : 'removeFailed');
+}
+
+/**
+ * CAN-10593: the owned Linear row serves only its fenced seed here, the
+ * import of main's file. Its owned save is L-3b's own peer-only instruction,
+ * so a plain set or a clear is unsupported. Every other row, the PAT's owned
+ * row included, keeps its writes.
+ */
+function seedOnly(row: DaemonVaultFamilyRow): boolean {
+  return row.family === LINEAR_TOKEN_OWNED_FAMILY_ROW.family;
 }
 
 /** One `credential.set` family a core serves: its row, authority and generation. */
@@ -130,6 +141,7 @@ export function createIntegrationCredentialFamiliesModule(options: {
           // A seed this core doesn't serve for the row is unavailable.
           if (ifAbsent && servedVaultFamilySeed(family.row) === null)
             return unsupported();
+          if (!ifAbsent && seedOnly(family.row)) return unsupported();
           if (!expectedLegacyGeneration) throw refused('writeFailed');
           let generation: string | null;
           try {
@@ -159,7 +171,7 @@ export function createIntegrationCredentialFamiliesModule(options: {
         },
         'core.integration.credential.clear': async ({ credentialKind }) => {
           const family = served.get(credentialKind);
-          if (!family) return unsupported();
+          if (!family || seedOnly(family.row)) return unsupported();
           return result(credentialKind, await family.authority.clear(), false);
         },
       },

@@ -1,4 +1,6 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
+import { NewBotSetupHost } from '@/components/bots/NewBotSetupHost';
+import { useNewBotSetupActive } from '@/stores/newBotSetupStore';
 import { DesktopLiveShareViewer } from '@/live-share/DesktopLiveShare';
 import { useLiveShareViewerStore } from '@/live-share/live-share-viewer-store';
 import { HomeLoading } from '@/components/home/HomeLoading';
@@ -704,6 +706,10 @@ function App(): JSX.Element {
   const appAdvisorDocked = useAppAdvisorStore(
     (s) => s.open && s.layout === 'docked',
   );
+  // The New Bot setup stands in for every page, as the Orchestrator page
+  // does (CAN-10611). Starting it closes a docked page; until main has, the
+  // docked page wins.
+  const newBotSetupShown = useNewBotSetupActive() && !appAdvisorDocked;
   // An open live share replaces the page in this window's content area, over
   // the Orchestrator page too (CAN-10474).
   const liveShareOpen = useLiveShareViewerStore((s) => s.openGrantId !== null);
@@ -720,13 +726,14 @@ function App(): JSX.Element {
     setMainContentCover({
       appAdvisorDock: appAdvisorDocked,
       liveShare: liveShareOpen,
+      newBotSetup: newBotSetupShown,
     });
-    const covered = appAdvisorDocked || liveShareOpen;
+    const covered = appAdvisorDocked || liveShareOpen || newBotSetupShown;
     if (mainContentWasCoveredRef.current && !covered) {
       useChatStore.getState().acknowledgeSelectedWorktreeAttention();
     }
     mainContentWasCoveredRef.current = covered;
-  }, [appAdvisorDocked, liveShareOpen]);
+  }, [appAdvisorDocked, liveShareOpen, newBotSetupShown]);
   // Entry-keyed read-only mirrors — populated by `hydrateForNavigation()`
   // (which lists App Advisor Work Entries and loads each entry's tab
   // metadata) and updated via the shared `useChatEventSubscriptions` stream.
@@ -1783,7 +1790,10 @@ function App(): JSX.Element {
   // open live share is one card, whichever page it covers.
   const mainFrame = liveShareOpen
     ? 'card'
-    : appAdvisorDocked || visiblePage === 'main' || visiblePage === 'chat'
+    : appAdvisorDocked ||
+        newBotSetupShown ||
+        visiblePage === 'main' ||
+        visiblePage === 'chat'
       ? 'split'
       : visiblePage === 'home'
         ? 'card-below-bar'
@@ -1833,7 +1843,8 @@ function App(): JSX.Element {
   const readySignal = startupPhase === 'waiting' && (
     <StartupReady onReady={revealShell} />
   );
-  const showHome = !appAdvisorDocked && visiblePage === 'home';
+  const showHome =
+    !appAdvisorDocked && !newBotSetupShown && visiblePage === 'home';
   // A shortcut may replace the page during either part of the fade. Its
   // fallback takes over immediately, even if the previous page was ready.
   const pagePlaceholder = (
@@ -1884,8 +1895,11 @@ function App(): JSX.Element {
           data-testid="app-sidebar-page"
         >
           <AppSidebar
-            // On the Orchestrator page only its row is selected.
-            activePage={appAdvisorDocked ? 'main' : activePage}
+            // On the Orchestrator page and the New Bot setup only their row
+            // is selected.
+            activePage={
+              appAdvisorDocked || newBotSetupShown ? 'main' : activePage
+            }
             onNavigate={(page) => {
               if (appAdvisorDocked) useAppAdvisorStore.getState().closeDialog();
               dispatchUiAction({ type: 'navigation.go_to_page', page });
@@ -1984,12 +1998,16 @@ function App(): JSX.Element {
               >
                 <div
                   className={
-                    !appAdvisorDocked && visiblePage === 'main'
+                    !appAdvisorDocked &&
+                    !newBotSetupShown &&
+                    visiblePage === 'main'
                       ? 'h-full w-full'
                       : 'hidden'
                   }
                   data-main-page-hidden={
-                    !appAdvisorDocked && visiblePage === 'main'
+                    !appAdvisorDocked &&
+                    !newBotSetupShown &&
+                    visiblePage === 'main'
                       ? undefined
                       : 'true'
                   }
@@ -1997,6 +2015,7 @@ function App(): JSX.Element {
                   <MainPage />
                 </div>
                 {appAdvisorDocked && <AppAdvisorDockPage />}
+                <NewBotSetupHost docked={appAdvisorDocked} />
                 {/* Keyed so a section returning to its root from the sidebar
                 mounts fresh. Entering Customize from another page restores
                 where it was left (CAN-4267); its root return clears that. */}
@@ -2005,11 +2024,15 @@ function App(): JSX.Element {
                 them as they were, and no page's teardown (a Cowork chat
                 restoring the previous selection) reads as navigation. */}
                 <div
-                  className={appAdvisorDocked ? 'hidden' : 'contents'}
+                  className={
+                    appAdvisorDocked || newBotSetupShown ? 'hidden' : 'contents'
+                  }
                   data-testid="app-pages"
                   // Hidden like the worktree page above: the inset frame rules
                   // skip what a hidden page holds (styles/globals.css).
-                  data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
+                  data-main-page-hidden={
+                    appAdvisorDocked || newBotSetupShown ? 'true' : undefined
+                  }
                 >
                   <Suspense
                     fallback={

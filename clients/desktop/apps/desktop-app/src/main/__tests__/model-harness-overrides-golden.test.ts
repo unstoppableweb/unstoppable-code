@@ -28,6 +28,9 @@ import type * as DaemonConnectionModule from '../canopy-runtime/electron-daemon-
 import type * as PathsModule from '../lib/paths';
 import type * as OpenCodeAvailabilityModule from '../opencode/runtime-availability';
 import type * as DesktopTypesModule from '@canopy/desktop-shared/types';
+import type { CopilotConnectionBackend } from '../copilot/connection-proxy';
+import type * as CopilotConnectionModule from '../copilot/connection';
+import type { CopilotConnectionStatus } from '@canopy/desktop-shared/types/copilot-connection';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,6 +41,21 @@ import {
   initOllamaModels,
 } from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirCache } from '@canopy/execution-engine/canopy-paths';
+import {
+  CopilotLocalRequestSchema,
+  type CopilotRecipientResult,
+} from '@canopy/protocol/copilot-recipient';
+import type { CopilotConsumerPort } from '@canopy/desktop-shared/node/copilot/consumer-transport';
+import type {
+  CopilotUseCompletion,
+  CopilotVaultGrant,
+  MigrationWireFrame,
+} from '@canopy/core-runtime/node/vault';
+import type { CopilotPilotState } from '../../../../../packages/core-runtime/src/node/vault/repository/copilot-pilot-state';
+import type { VaultReadRepository } from '../../../../../packages/core-runtime/src/node/vault/repository/read-repository';
+import type { VaultStore } from '../../../../../packages/core-runtime/src/node/vault/repository/store';
+import type { StoreFolder } from '../../../../../packages/core-runtime/src/node/vault/repository/__tests__/store-fixtures';
+import type * as CopilotCleanupModule from '../../../../../packages/core-runtime/src/node/vault/copilot-cleanup';
 
 const mockFaults: { read?: string; rename?: string } = {};
 
@@ -115,6 +133,12 @@ const mockDaemon: {
 };
 
 const mockFallbacks: { consumer: string; reason: string }[] = [];
+
+/**
+ * Main's daemon preferences session (CAN-10601), when a test serves one.
+ * Otherwise a preferences store finds no session, as before.
+ */
+let mockPreferenceSessions: object | null = null;
 
 /** Main's own assignment policy runs (CAN-5092): none while the daemon answers. */
 const mockMainPolicy = { build: 0, apply: 0 };
@@ -225,6 +249,10 @@ jest.mock('../canopy-runtime/electron-daemon-access', () => {
     }
   }
   return {
+    getElectronDaemonPreferenceSessions: (): object => {
+      if (!mockPreferenceSessions) throw new Error('No preferences session');
+      return mockPreferenceSessions;
+    },
     // Each reconnect's lease: main publishes its catalog again.
     onElectronDaemonLeaseActive: (listener: () => void): (() => void) => {
       mockDaemon.leaseActive.add(listener);
@@ -315,7 +343,7 @@ jest.mock('../canopy-runtime/electron-daemon-access', () => {
 });
 
 // The test reads and writes the file itself without the fault seam.
-const { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } =
+const { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } =
   jest.requireActual<typeof FsPromises>('node:fs/promises');
 
 const mockHandlers = new Map<
@@ -411,6 +439,7 @@ const CORRUPT_FILE = '{"version": 1, "overrides": {';
 
 let root = '';
 let originalDataDir: string | undefined;
+let originalSecureDataDir: string | undefined;
 
 function overridesPath(): string {
   return join(root, 'model-harness-overrides.json');
@@ -569,6 +598,10 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'harness-overrides-golden-'));
   originalDataDir = process.env.CANOPY_DATA_DIR;
   process.env.CANOPY_DATA_DIR = root;
+  // An inherited secure root would win over the data root: Copilot credential
+  // calls below must never reach a developer's real profile.
+  originalSecureDataDir = process.env.CANOPY_SECURE_DATA_DIR;
+  process.env.CANOPY_SECURE_DATA_DIR = join(root, 'secure-storage');
   resetResolvedCanopyDataDirCache();
   delete mockFaults.read;
   delete mockFaults.rename;
@@ -591,6 +624,9 @@ beforeEach(async () => {
 afterEach(async () => {
   if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = originalDataDir;
+  if (originalSecureDataDir === undefined)
+    delete process.env.CANOPY_SECURE_DATA_DIR;
+  else process.env.CANOPY_SECURE_DATA_DIR = originalSecureDataDir;
   resetResolvedCanopyDataDirCache();
   resetModelHarnessRegistryForTests();
   setModelHarnessReadRetryDelayForTests(undefined);
@@ -2396,5 +2432,978 @@ describe('the AI Gateway model catalog on core-daemon (CAN-9909)', () => {
     await settle();
     expect(labels(applied)).toEqual(['A2', 'B1']);
     main.dispose();
+  });
+});
+
+// CAN-10601: the Copilot connection proxy behind the registered
+// `copilot-connection:*` handlers routes by the durable vault selection only:
+// an unselected or unreadable selection never reaches the vault, a failed read
+// never falls back to legacy custody, and selecting the vault revokes legacy
+// runtimes and advances the generation open handles are admitted against.
+describe('Copilot connection routing by durable selection (CAN-10601)', () => {
+  type Backend = CopilotConnectionBackend;
+  function backend(name: string, calls: string[]): Backend {
+    const status: CopilotConnectionStatus = {
+      supported: true,
+      installed: true,
+      enabled: true,
+      version: '1.0.0',
+      phase: 'connected',
+      account: null,
+    };
+    return {
+      copilotConnectionStatus: () => {
+        calls.push(`${name}:status`);
+        return Promise.resolve(status);
+      },
+      openManagedCopilotRuntime: () =>
+        Promise.reject(new Error(`${name} open is not exercised`)),
+      connectCopilot: () => {
+        calls.push(`${name}:connect`);
+        return Promise.resolve(status);
+      },
+      disconnectCopilot: () => {
+        calls.push(`${name}:disconnect`);
+        return Promise.resolve();
+      },
+      listCopilotModels: () => Promise.resolve([]),
+      readCopilotAccountUsage: () =>
+        Promise.reject(new Error(`${name} usage is not exercised`)),
+      revokeCopilotRuntimes: () => {
+        calls.push(`${name}:revoke`);
+        return Promise.resolve();
+      },
+      shutdownCopilotRuntimes: () => Promise.resolve(),
+      recoverCopilotAtStartup: () => Promise.resolve(),
+    };
+  }
+
+  it('reaches the vault only once selection is durable, and refuses rather than falling back', async () => {
+    // Main's real composition: the registered status handler, connection.ts's
+    // proxy and its durable preferences reader over a daemon preferences
+    // session. Only the trusted vault binding is a recording backend, and the
+    // daemon's document is the persisted preferences.
+    let stored: Record<string, unknown> = {};
+    // `unreachable`: the daemon doesn't answer. `corrupt`: it answers, but
+    // the preferences file it loaded is unreadable and it serves defaults.
+    let readable: true | 'unreachable' | 'corrupt' = true;
+    const document = (): object =>
+      readable === 'corrupt'
+        ? {
+            revision: `sha256:${'2'.repeat(64)}`,
+            value: {},
+            stored: {},
+            enforcedPaths: [],
+            loadError: {
+              timestamp: '2026-12-19T00:00:00.000Z',
+              reason: 'parse',
+              backedUp: true,
+              restored: false,
+            },
+            legacyClientLocal: { kind: 'pending', served: {} },
+          }
+        : {
+            revision: `sha256:${'1'.repeat(64)}`,
+            value: stored,
+            stored,
+            enforcedPaths: [],
+            loadError: null,
+            // A saved document reads as persisted; none reads as absent.
+            legacyClientLocal:
+              Object.keys(stored).length > 0
+                ? { kind: 'read', values: {} }
+                : { kind: 'missing' },
+          };
+    const daemon = {
+      signal: new AbortController().signal,
+      identity: {
+        runtimeId: 'copilot-selection',
+        authorityId: 'authority-local',
+        daemonEpoch: 1,
+      },
+      manifest: { has: (): boolean => true },
+      query: (): Promise<object> =>
+        readable === 'unreachable'
+          ? Promise.reject(new Error('preferences unreadable'))
+          : Promise.resolve(document()),
+      instruction: (): Promise<object> => Promise.resolve(document()),
+      stream: (): never => {
+        throw new Error('No stream.');
+      },
+    };
+    mockPreferenceSessions = {
+      client: (): typeof daemon => daemon,
+      ownerClient: (): Promise<never> =>
+        Promise.reject(new Error('Not the owner.')),
+      isAnotherBuild: (): boolean => false,
+      attempted: Promise.resolve(),
+      onReached: (): (() => void) => () => undefined,
+    };
+    const selected = {
+      version: 1,
+      identity: {
+        operationId: 'operation',
+        epoch: 'epoch',
+        account: { host: 'github.com', login: 'pilot', id: '123' },
+        origin: 'setup',
+      },
+      pinGeneration: 'pin',
+      pin: { ref: { vaultId: 'vault', entryId: 'entry' }, revision: 1 },
+      state: 'selected',
+    };
+    /** One main process: a fresh module world, driven only through its handler. */
+    async function mainProcess(
+      run: (main: {
+        status: () => Promise<unknown>;
+        invoke: (channel: string) => Promise<unknown>;
+        calls: string[];
+        connection: typeof CopilotConnectionModule;
+        refreshPreferences: () => Promise<void>;
+      }) => Promise<void>,
+      bind = true,
+    ): Promise<void> {
+      await jest.isolateModulesAsync(async () => {
+        const { BrowserWindow } = await import('electron');
+        Reflect.set(BrowserWindow, 'fromWebContents', () => ({}));
+        try {
+          const { registerCopilotConnectionHandlers } =
+            await import('../ipc/copilot-connection');
+          const connection = await import('../copilot/connection');
+          const { syncPreferencesFromAuthority } =
+            await import('../lib/preferences-store');
+          const calls: string[] = [];
+          if (bind)
+            connection.bindCopilotVaultConnection(backend('vault', calls));
+          registerCopilotConnectionHandlers();
+          const frame = {};
+          const event = {
+            sender: Object.assign(new EventEmitter(), {
+              isDestroyed: () => false,
+              mainFrame: frame,
+              id: 1,
+            }),
+            senderFrame: frame,
+          };
+          const invoke = async (channel: string): Promise<unknown> => {
+            const handler = mockHandlers.get(channel);
+            if (!handler) throw new Error(`Missing ${channel} handler`);
+            return handler(event, undefined);
+          };
+          await run({
+            status: () => invoke(IPC_CHANNELS.copilotConnectionStatus),
+            invoke,
+            calls,
+            connection,
+            refreshPreferences: () =>
+              syncPreferencesFromAuthority().catch(() => undefined),
+          });
+        } finally {
+          Reflect.deleteProperty(BrowserWindow, 'fromWebContents');
+        }
+      });
+    }
+    try {
+      // No saved selection: legacy custody answers; the vault is untouched.
+      await mainProcess(async ({ status, calls }) => {
+        await expect(status()).resolves.toMatchObject({ enabled: false });
+        expect(calls).toEqual([]);
+      });
+
+      // Unreadable preferences refuse: never legacy custody, never the vault.
+      // That holds whether the daemon is unreachable or serves defaults in
+      // place of a preferences file it couldn't read.
+      for (const unreadable of ['unreachable', 'corrupt'] as const) {
+        readable = unreadable;
+        await mainProcess(async ({ status, calls, connection }) => {
+          const generation = connection.getCopilotAccountGeneration();
+          await expect(status()).rejects.toThrow(
+            'Copilot runtime is unavailable.',
+          );
+          expect(calls).toEqual([]);
+          expect(connection.getCopilotAccountGeneration()).toBe(generation);
+        });
+      }
+
+      // A saved vault selection routes to the vault and revokes legacy
+      // runtimes, advancing the generation open handles are admitted on.
+      readable = true;
+      stored = { copilotVaultSelection: selected };
+      await mainProcess(
+        async ({ status, invoke, calls, connection, refreshPreferences }) => {
+          const generation = connection.getCopilotAccountGeneration();
+          await expect(status()).resolves.toMatchObject({
+            phase: 'connected',
+          });
+          expect(calls).toEqual(['vault:status']);
+          expect(connection.getCopilotAccountGeneration()).toBe(generation + 1);
+          expect(() =>
+            connection.assertCopilotConnectionGeneration(generation),
+          ).toThrow('Copilot connection was revoked.');
+
+          // Disconnect and Connect revoke every runtime before the vault acts.
+          await invoke(IPC_CHANNELS.copilotConnectionDisconnect);
+          await invoke(IPC_CHANNELS.copilotConnectionConnect);
+          expect(calls).toEqual([
+            'vault:status',
+            'vault:revoke',
+            'vault:disconnect',
+            'vault:revoke',
+            'vault:connect',
+          ]);
+          calls.length = 0;
+
+          // Selection never reverts: a later unselected read still reaches
+          // the vault, and a later unreadable one refuses.
+          stored = {};
+          await refreshPreferences();
+          await expect(status()).resolves.toMatchObject({
+            phase: 'connected',
+          });
+          readable = 'unreachable';
+          await refreshPreferences();
+          await expect(status()).rejects.toThrow(
+            'Copilot runtime is unavailable.',
+          );
+          expect(calls).toEqual(['vault:status']);
+        },
+      );
+
+      // Selected custody with no bound vault refuses instead of falling back.
+      readable = true;
+      stored = { copilotVaultSelection: selected };
+      await mainProcess(async ({ status }) => {
+        await expect(status()).rejects.toThrow(
+          'Copilot runtime is unavailable.',
+        );
+      }, false);
+    } finally {
+      mockPreferenceSessions = null;
+    }
+  });
+});
+
+// CAN-10601: a legacy Copilot credential imported into the vault, used, and
+// its source removed. Core's production importer takes the serialized grant
+// and publishes on the host's matching receipt; actual use is a model
+// discovery through the core-daemon pilot's real authority and local
+// recipient, with only the provider stubbed; and main's cleanup adapter
+// detaches and removes the real source file under the vault's phases.
+describe('Copilot import, actual use and source cleanup (CAN-10601)', () => {
+  const PILOT_ACCESS = 'pilot-access-sentinel';
+  const grant: CopilotVaultGrant = {
+    version: 1,
+    clientId: 'client',
+    host: 'github.com',
+    login: 'pilot',
+    id: '123',
+    accessToken: PILOT_ACCESS,
+    refreshToken: 'pilot-refresh-sentinel',
+    accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    refreshTokenExpiresAt: '2099-02-01T00:00:00.000Z',
+  };
+  const account = { host: 'github.com', login: 'pilot', id: '123' };
+  const source = { flavorId: 'canopy-internal', secureMode: 'development' };
+  let folder: StoreFolder;
+  let store: VaultStore;
+  let vault: VaultReadRepository;
+
+  beforeEach(async () => {
+    const { storeFolder, storeFixtureClock } =
+      await import('../../../../../packages/core-runtime/src/node/vault/repository/__tests__/store-fixtures');
+    const { openVaultReadRepository } =
+      await import('../../../../../packages/core-runtime/src/node/vault/repository/read-repository');
+    const { createFakeSecretProtection } =
+      await import('@canopy/core-runtime/platform/testing/fake-secret-protection');
+    folder = storeFolder();
+    store = await folder.opened();
+    const opened = await openVaultReadRepository({
+      store,
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+      signal: new AbortController().signal,
+      clock: storeFixtureClock,
+    });
+    if (opened.kind !== 'opened') throw new Error('Vault unavailable');
+    vault = opened.vault;
+  });
+  afterEach(() => {
+    vault.dispose();
+    store.close();
+    folder.remove();
+  });
+
+  /** The legacy source as main stores it, and its ciphertext generation. */
+  async function legacySource(): Promise<{ path: string; generation: string }> {
+    const { getCopilotCredentialFilePath } = await import('../lib/paths');
+    const { createHash } = await import('node:crypto');
+    const path = getCopilotCredentialFilePath();
+    expect(path.startsWith(root)).toBe(true);
+    const bytes = Buffer.from(`legacy-ciphertext:${JSON.stringify(grant)}`);
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, bytes);
+    return {
+      path,
+      generation: createHash('sha256').update(bytes).digest('hex'),
+    };
+  }
+
+  /** Import, use through the real recipient, and authorize source cleanup. */
+  async function importedAndUsed(generation: string): Promise<{
+    state: CopilotPilotState;
+    context: {
+      attemptId: string;
+      epoch: number;
+      source: typeof source;
+      generation: string;
+      pin: { ref: { vaultId: string; entryId: string }; revision: number };
+      successorKeys: readonly string[];
+      operationId: string;
+    };
+    delivered: string[];
+  }> {
+    const { createCopilotImportControls, createCopilotMigrationUse } =
+      await import('@canopy/core-runtime/node/vault');
+    const { createCopilotVaultPilot } =
+      await import('../../../../core-daemon/src/copilot-pilot');
+    const { CopilotLocalFrameSchema } =
+      await import('@canopy/protocol/copilot-recipient');
+    const { randomUUID } = await import('node:crypto');
+    const state = vault.openCopilotPilotState({
+      kind: 'initialize-unused',
+      hostFence: 'absent',
+    });
+    const attempt = state.migration.prepare(
+      {
+        brand: 'canopy',
+        build: 'internal',
+        sourceFlavor: source.flavorId,
+        sourceMode: source.secureMode,
+        slot: 'copilot-account',
+        generation,
+      },
+      1,
+    );
+    const key = state.migration.importKey(attempt.id);
+    const attemptContext = {
+      attemptId: attempt.id,
+      epoch: 1,
+      source,
+      generation,
+    };
+    const controls = createCopilotImportControls({
+      state,
+      admitted: () => true,
+      epoch: () => 1,
+      selection: {
+        prepare: () => Promise.resolve(true),
+        confirm: (request) =>
+          Promise.resolve({
+            kind: 'confirmed',
+            receipt: { ...structuredClone(request), pinGeneration: 'import' },
+          }),
+        disable: () => Promise.resolve({ kind: 'disabled' }),
+      },
+      closeAdmission: () => undefined,
+      published: () => undefined,
+    });
+    await controls.begin({
+      ...attemptContext,
+      idempotencyKey: key,
+      account,
+      predecessorGeneration: null,
+    });
+    await controls.import({
+      ...attemptContext,
+      idempotencyKey: key,
+      value: new TextEncoder().encode(JSON.stringify(grant)),
+    });
+    state.migration.reconcile(attempt.id, 1);
+    state.migration.select(attempt.id, 1);
+    await controls.finalize(attemptContext);
+    const resolved = state.migration.resolve(attempt.id);
+    if (resolved.kind !== 'committed') throw new Error('Import unresolved');
+    const lineage = {
+      ...attemptContext,
+      pin: resolved.pin,
+      successorKeys: resolved.successorKeys,
+    };
+
+    // The pilot composes the real P4 authority and local recipient over the
+    // pilot state; the provider is the only stub.
+    const delivered: string[] = [];
+    let report: ((evidence: CopilotUseCompletion) => void) | undefined;
+    const pilot = createCopilotVaultPilot({
+      journal: state.journal,
+      repository: () => Promise.resolve(vault.repository),
+      writer: () => Promise.resolve(state.writer),
+      probeKeyIfDue: () => vault.probeKeyIfDue(),
+      refresh: () => Promise.reject(new Error('No refresh is due')),
+      selection: {
+        confirm: () => Promise.reject(new Error('Already published')),
+        disable: () => Promise.resolve({ kind: 'disabled' }),
+        prepare: () => Promise.resolve(false),
+        abandon: () => Promise.resolve(),
+      },
+      platform: 'darwin',
+      capable: () => true,
+      classifyProbeFailure: () => 'network',
+      completed: (evidence) => report?.(evidence),
+      start: () =>
+        Promise.resolve({
+          identity: { runtimeId: 'provider', pid: 123, started: 1 },
+          isClosed: () => false,
+          exited: new Promise<void>(() => undefined),
+          close: () => Promise.resolve(),
+          async execute(purpose, context) {
+            context.admit();
+            delivered.push(await context.token());
+            context.admit();
+            if (purpose !== 'models') throw new Error('Models only');
+            return { kind: 'models', models: [] };
+          },
+        }),
+    });
+    const use = createCopilotMigrationUse({
+      state,
+      current: () => controls.current(),
+      async discoverModels(operationId, completed): Promise<void> {
+        report = completed;
+        try {
+          const frames: unknown[] = [];
+          const audience = { kind: 'create' as const, operationId };
+          const channel = await pilot.open(
+            'models',
+            audience,
+            undefined,
+            (encoded) => {
+              frames.push(JSON.parse(encoded));
+              return Promise.resolve();
+            },
+          );
+          if (channel.opened.kind !== 'opened')
+            throw new Error('Models open refused');
+          await channel.receive(
+            JSON.stringify({
+              requestId: 1,
+              command: {
+                version: 1,
+                kind: 'run',
+                handle: channel.opened.handle,
+                generation: channel.opened.generation,
+                purpose: 'models',
+                audience,
+              },
+            }),
+          );
+          channel.disconnect();
+          expect(
+            frames
+              .map((frame) => CopilotLocalFrameSchema.parse(frame))
+              .some(
+                (frame) =>
+                  frame.kind === 'response' &&
+                  frame.outcome.kind === 'completed',
+              ),
+          ).toBe(true);
+        } finally {
+          report = undefined;
+        }
+      },
+    });
+    const used = await use.use(lineage);
+    if (used.kind !== 'used') throw new Error('Use was not recorded');
+    // The imported credential itself reached the provider.
+    expect(delivered).toEqual([PILOT_ACCESS]);
+    expect(used.receipt.pin).toEqual(lineage.pin);
+    pilot.close();
+    const operationId = randomUUID();
+    state.migration.recordUse(attempt.id, 1, used.receipt);
+    state.migration.authorizeDeletion(attempt.id, 1, operationId);
+    state.migration.deletionReceipt(
+      attempt.id,
+      1,
+      operationId,
+      generation,
+      null,
+    );
+    return { state, context: { ...lineage, operationId }, delivered };
+  }
+
+  /** Core's cleanup phases over main's real source queue and cleanup adapter. */
+  async function cleanup(
+    state: CopilotPilotState,
+    afterStep?: (step: string) => Promise<void>,
+  ): Promise<{
+    port: ReturnType<typeof CopilotCleanupModule.createCopilotMigrationCleanup>;
+    steps: string[];
+  }> {
+    const { createCopilotMigrationCleanup } =
+      await import('../../../../../packages/core-runtime/src/node/vault/copilot-cleanup');
+    const { observeCopilotLegacyCiphertext } =
+      await import('@canopy/core-runtime/node/vault');
+    const { CopilotHandoffActionSchema } =
+      await import('@canopy/protocol/copilot-handoff');
+    const { withCopilotMigrationSource } =
+      await import('../copilot/credential-store');
+    const steps: string[] = [];
+    const port = createCopilotMigrationCleanup({
+      state,
+      admitted: () => true,
+      action: async (value) => {
+        const action = CopilotHandoffActionSchema.parse(value);
+        if (action.kind !== 'cleanup') throw new Error(action.kind);
+        steps.push(action.step);
+        const result = await withCopilotMigrationSource((legacy) =>
+          legacy.cleanup(
+            root,
+            action.operationId,
+            action.generation,
+            action.step,
+          ),
+        );
+        await afterStep?.(action.step);
+        return JSON.stringify(result);
+      },
+      observeClaim: (operationId) =>
+        observeCopilotLegacyCiphertext({
+          read: async () => {
+            try {
+              return {
+                kind: 'present',
+                bytes: await readFile(
+                  join(
+                    root,
+                    'copilot-qualification',
+                    'claims',
+                    `${operationId}.enc`,
+                  ),
+                ),
+              };
+            } catch {
+              return { kind: 'outcome_unknown' };
+            }
+          },
+        }),
+      withQueue: (run) => run(),
+    });
+    return { port, steps };
+  }
+
+  it('removes the legacy source and its claim after actual use of the imported grant, keeping the vault credential', async () => {
+    const { path, generation } = await legacySource();
+    const { state, context } = await importedAndUsed(generation);
+    const host = await cleanup(state);
+    const removed = await host.port.remove(context);
+    expect(removed).toMatchObject({
+      kind: 'completed',
+      operationId: context.operationId,
+      generation,
+    });
+    expect(host.steps).toEqual(['claim', 'detach', 'remove']);
+    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      readdir(join(root, 'copilot-qualification', 'claims')),
+    ).resolves.toEqual([]);
+    expect(state.read().controls).toEqual([
+      expect.objectContaining({
+        kind: 'deletion',
+        operationId: context.operationId,
+        phase: 'completed',
+      }),
+    ]);
+    // Only the legacy source went: the imported credential still resolves.
+    expect(state.migration.resolve(context.attemptId)).toMatchObject({
+      kind: 'committed',
+      pin: context.pin,
+    });
+    expect(store.listEntries()).toHaveLength(1);
+  });
+
+  it('leaves a source replaced after the claim, and refuses another attempt generation before any effect', async () => {
+    const { path, generation } = await legacySource();
+    const { state, context } = await importedAndUsed(generation);
+    const replacement = Buffer.from('replacement-ciphertext');
+    const mismatched = await cleanup(state);
+    expect(
+      await mismatched.port.remove({
+        ...context,
+        generation: 'f'.repeat(64),
+      }),
+    ).toEqual({ kind: 'outcome_unknown' });
+    expect(mismatched.steps).toEqual([]);
+    expect(state.read().controls).toEqual([]);
+
+    const host = await cleanup(state, async (step) => {
+      if (step !== 'claim') return;
+      // A writer replaces the source between the claim and the detach.
+      await writeFile(`${path}.next`, replacement);
+      await rename(`${path}.next`, path);
+    });
+    expect(await host.port.remove(context)).toEqual({ kind: 'changed' });
+    expect(host.steps).toEqual(['claim', 'detach']);
+    await expect(readFile(path)).resolves.toEqual(replacement);
+    expect(state.read().controls[0]).toMatchObject({ phase: 'claim_ready' });
+  });
+});
+
+// CAN-10601: the two Copilot vault pilot timers on main's side of the local
+// channel. A qualification freeze holds the legacy credential queue for at
+// most thirty seconds from its start, and a vault consumer renews its lease
+// right after open and every sixty seconds from its own send while a run is
+// outstanding, cancelling the run when a renewal goes unacknowledged.
+describe('Copilot vault pilot timers (CAN-10601)', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('interrupts a qualification freeze at its absolute bound, releasing the legacy credential queue and keeping the durable fence', async () => {
+    // The approved handoff design's absolute bound, independent of the
+    // production constant so a longer bound fails here.
+    const APPROVED_BOUND_MS = 30_000;
+    const {
+      COPILOT_HANDOFF_PROTOCOL,
+      encodeCopilotHandoffFrame,
+      encodeMigrationFrame,
+      parseCopilotHandoffFrame,
+    } = await import('@canopy/core-runtime/node/vault');
+    const { CopilotCleanupFreezeSchema } =
+      await import('@canopy/protocol/copilot-handoff');
+    const { DEFAULT_PREFERENCES } =
+      await import('@canopy/core-runtime/node/preferences/domain');
+    // Fresh modules: the freeze leaves the legacy migration gate fenced, as
+    // it does in production, and no other test here may inherit that.
+    await jest.isolateModulesAsync(async () => {
+      const { createCopilotQualificationHandoff } =
+        await import('../copilot/qualification-handoff');
+      const { clearCopilotCredential } =
+        await import('../copilot/credential-store');
+      const { createCopilotSetupLineage } =
+        await import('../copilot/setup-lineage');
+      const { getCopilotCredentialFilePath } = await import('../lib/paths');
+      expect(getCopilotCredentialFilePath().startsWith(root)).toBe(true);
+      // Real I/O and a real clock for waits; the freeze bound reads Date.
+      jest.useFakeTimers({
+        doNotFake: [
+          'nextTick',
+          'setImmediate',
+          'queueMicrotask',
+          'performance',
+        ],
+      });
+      const settleRealIo = async (): Promise<void> => {
+        const until = performance.now() + 250;
+        while (performance.now() < until)
+          await new Promise((resolve) => setImmediate(resolve));
+      };
+      const startedAt = Date.now();
+      const source = { flavorId: 'canopy-internal', secureMode: 'development' };
+      let retired = 0;
+      const replyDeadlines: number[] = [];
+      let entered = (): void => undefined;
+      const frozen = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let continueCore = (): void => undefined;
+      const coreContinues = new Promise<void>((resolve) => {
+        continueCore = resolve;
+      });
+      const handoff = createCopilotQualificationHandoff({
+        dataRoot: root,
+        source,
+        setupLineage: createCopilotSetupLineage(),
+        // Synthetic fixtures inject the selection read; nothing is saved to
+        // preferences, so no queued save can interrupt the freeze early.
+        readSelection: () => Promise.resolve(DEFAULT_PREFERENCES),
+        retireChannel: () => {
+          retired += 1;
+        },
+        cancelAdmission: () => undefined,
+        exchange: async (frame, metadata) => {
+          if (frame.protocol !== COPILOT_HANDOFF_PROTOCOL)
+            return {
+              frames: [
+                encodeMigrationFrame({
+                  type: 'offer',
+                  sessionId: 'a'.repeat(32),
+                  slot: 'copilot-account',
+                  challenge: 'c'.repeat(43),
+                  operation: 'import',
+                  purpose: 'migration',
+                  expiresAt: new Date(startedAt + 60_000).toISOString(),
+                }),
+              ],
+            };
+          const sent = parseCopilotHandoffFrame(frame);
+          const action = (
+            requestId: number,
+            payload: object,
+            freezeId: string | null = null,
+          ): { frames: MigrationWireFrame[] } => ({
+            frames: [
+              encodeCopilotHandoffFrame({
+                protocol: COPILOT_HANDOFF_PROTOCOL,
+                version: 1,
+                type: 'action',
+                correlation: {
+                  ...sent.correlation,
+                  incarnation: 'core',
+                  runId: 'run',
+                  requestId,
+                  freezeId,
+                },
+                payload: JSON.stringify(payload),
+              }),
+            ],
+          });
+          if (sent.type === 'command')
+            return action(1, { kind: 'freeze-cleanup' });
+          replyDeadlines.push(metadata.deadlineMs);
+          if (replyDeadlines.length === 1) {
+            // The freeze is entered and replied to; core asks once more later.
+            entered();
+            await coreContinues;
+            return action(
+              2,
+              { kind: 'read' },
+              CopilotCleanupFreezeSchema.parse(JSON.parse(sent.payload))
+                .freezeId,
+            );
+          }
+          // Core never answers the second reply.
+          return new Promise((_resolve, reject) => {
+            metadata.signal.addEventListener('abort', () =>
+              reject(new Error('channel retired')),
+            );
+          });
+        },
+      });
+      const connecting = handoff.connect().then(
+        () => 'resolved',
+        (error: unknown) => (error instanceof Error ? error.message : 'failed'),
+      );
+      await frozen;
+
+      // The freeze holds the legacy writer queue: a clear waits behind it.
+      let cleared = false;
+      const clearing = clearCopilotCredential().then(() => {
+        cleared = true;
+      });
+      await settleRealIo();
+      expect(cleared).toBe(false);
+
+      // A later exchange carries the same absolute deadline, never a new one.
+      await jest.advanceTimersByTimeAsync(10_000);
+      continueCore();
+      await jest.advanceTimersByTimeAsync(0);
+      await settleRealIo();
+      expect(replyDeadlines).toEqual([
+        startedAt + APPROVED_BOUND_MS,
+        startedAt + APPROVED_BOUND_MS,
+      ]);
+
+      // One millisecond before the bound: the queue and channel are held.
+      await jest.advanceTimersByTimeAsync(
+        startedAt + APPROVED_BOUND_MS - 1 - Date.now(),
+      );
+      expect(Date.now()).toBe(startedAt + APPROVED_BOUND_MS - 1);
+      await settleRealIo();
+      expect(retired).toBe(0);
+      expect(cleared).toBe(false);
+
+      // Exactly at the bound the channel retires.
+      await jest.advanceTimersByTimeAsync(1);
+      expect(Date.now()).toBe(startedAt + APPROVED_BOUND_MS);
+      expect(retired).toBe(1);
+      expect(await connecting).toBe('channel retired');
+      jest.useRealTimers();
+      await clearing;
+      expect(cleared).toBe(true);
+      // The redacted durable fence survives the volatile interruption.
+      const fence: unknown = JSON.parse(
+        await readFile(
+          join(root, 'copilot-qualification', 'handoff-control.v1.json'),
+          'utf8',
+        ),
+      );
+      expect(fence).toMatchObject({
+        version: 1,
+        source,
+        slot: 'copilot-account',
+        disposition: 'preparing',
+        binding: null,
+      });
+      await expect(handoff.connect()).rejects.toThrow('Handoff busy.');
+      await handoff.close();
+      expect(retired).toBe(1);
+    });
+  });
+
+  describe('a vault consumer renews its lease while a run is outstanding', () => {
+    type Port = CopilotConsumerPort;
+    const models: CopilotRecipientResult = {
+      kind: 'models',
+      models: [
+        {
+          id: 'gpt-5',
+          name: 'GPT-5',
+          supportsVision: false,
+          reasoningEfforts: ['low'],
+        },
+      ],
+    };
+    /** A recipient that answers renewals until told to hang, and holds the run. */
+    function recipient(): {
+      port: Port;
+      commands: string[];
+      /** When each command arrived, on the fake clock. */
+      sentAt: number[];
+      hangRenewals(): void;
+      /** Holds the next renewal's acknowledgement until the returned release. */
+      holdNextRenewal(): () => Promise<void>;
+      completeRun(): Promise<void>;
+      disconnected(): boolean;
+    } {
+      const commands: string[] = [];
+      const sentAt: number[] = [];
+      let hang = false;
+      let held: Promise<void> | undefined;
+      let disconnected = false;
+      let completeRun: () => Promise<void> = () =>
+        Promise.reject(new Error('no run'));
+      const port: Port = {
+        projectPolicy: () => Promise.resolve('policy'),
+        releasePolicy: () => undefined,
+        open: (_purpose, _audience, _policy, write) =>
+          Promise.resolve({
+            opened: { kind: 'opened', handle: 'handle-1', generation: 1 },
+            disconnect: () => {
+              disconnected = true;
+            },
+            receive: async (encoded) => {
+              const parsed = CopilotLocalRequestSchema.parse(
+                JSON.parse(encoded),
+              );
+              commands.push(parsed.command.kind);
+              sentAt.push(performance.now());
+              const respond = (outcome: object): Promise<void> =>
+                write(
+                  JSON.stringify({
+                    kind: 'response',
+                    requestId: parsed.requestId,
+                    outcome,
+                  }),
+                );
+              if (parsed.command.kind === 'renew') {
+                if (hang) return new Promise<void>(() => undefined);
+                const gate = held;
+                held = undefined;
+                await gate;
+                await respond({ kind: 'accepted' });
+                return;
+              }
+              await new Promise<void>((delivered) => {
+                completeRun = async (): Promise<void> => {
+                  await respond({ kind: 'completed', result: models });
+                  delivered();
+                };
+              });
+            },
+          }),
+      };
+      return {
+        port,
+        commands,
+        sentAt,
+        hangRenewals: () => {
+          hang = true;
+        },
+        holdNextRenewal: () => {
+          let release = (): void => undefined;
+          held = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return async (): Promise<void> => {
+            release();
+            await jest.advanceTimersByTimeAsync(0);
+          };
+        },
+        completeRun: () => completeRun(),
+        disconnected: () => disconnected,
+      };
+    }
+    async function listing(port: Port): Promise<{
+      settled: () => 'pending' | 'listed' | 'unavailable';
+    }> {
+      const { createCopilotConsumerHandle } =
+        await import('@canopy/desktop-shared/node/copilot/consumer-transport');
+      const handle = createCopilotConsumerHandle({
+        port,
+        account: null,
+        generation: 1,
+        signal: new AbortController().signal,
+        purpose: 'models',
+        current: () => true,
+      });
+      let state: 'pending' | 'listed' | 'unavailable' = 'pending';
+      void handle.listModels(new AbortController().signal).then(
+        (listed) => {
+          state = listed.some((model) => model.rawModelId === 'gpt-5')
+            ? 'listed'
+            : 'unavailable';
+        },
+        () => {
+          state = 'unavailable';
+        },
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      return { settled: () => state };
+    }
+
+    it('renews right after open, then every sixty seconds from its own send, and stops once the run answers', async () => {
+      jest.useFakeTimers();
+      const peer = recipient();
+      const release = peer.holdNextRenewal();
+      const run = await listing(peer.port);
+      const opened = performance.now();
+      expect(peer.commands).toEqual(['renew']);
+      // The run waits for the first renewal's acknowledgement, however late.
+      await jest.advanceTimersByTimeAsync(7_000);
+      expect(peer.commands).toEqual(['renew']);
+      await release();
+      expect(peer.commands).toEqual(['renew', 'run']);
+      expect(peer.sentAt).toEqual([opened, opened + 7_000]);
+
+      // The next renewal is sixty seconds after the first one's send, not
+      // after its acknowledgement.
+      await jest.advanceTimersByTimeAsync(60_000 - 7_000 - 1);
+      expect(peer.commands).toEqual(['renew', 'run']);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(peer.commands).toEqual(['renew', 'run', 'renew']);
+      expect(peer.sentAt[2]).toBe(opened + 60_000);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(peer.commands).toEqual(['renew', 'run', 'renew', 'renew']);
+      expect(peer.sentAt[3]).toBe(opened + 120_000);
+
+      await peer.completeRun();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(run.settled()).toBe('listed');
+      await jest.advanceTimersByTimeAsync(180_000);
+      expect(peer.commands).toEqual(['renew', 'run', 'renew', 'renew']);
+    });
+
+    it('cancels the run when a renewal goes unacknowledged for the callback bound', async () => {
+      jest.useFakeTimers();
+      const peer = recipient();
+      const run = await listing(peer.port);
+      peer.hangRenewals();
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(peer.commands).toEqual(['renew', 'run', 'renew']);
+
+      await jest.advanceTimersByTimeAsync(29_000);
+      expect(run.settled()).toBe('pending');
+      expect(peer.disconnected()).toBe(false);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(run.settled()).toBe('unavailable');
+      expect(peer.disconnected()).toBe(true);
+    });
   });
 });

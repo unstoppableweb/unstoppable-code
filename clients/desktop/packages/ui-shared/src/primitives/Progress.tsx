@@ -40,6 +40,8 @@ function clampPercent(value: number): number {
 }
 
 export interface ProgressBarProps {
+  /** Fill a relatively positioned row behind its name and percentage. */
+  readonly presentation?: 'bar' | 'row';
   /** 0–100, clamped. Ignored while indeterminate. */
   readonly value: number;
   /**
@@ -74,6 +76,7 @@ export interface ProgressBarProps {
  * motion.
  */
 export function ProgressBar({
+  presentation = 'bar',
   value,
   label,
   hideLabel = false,
@@ -85,6 +88,21 @@ export function ProgressBar({
   dataTestId,
 }: ProgressBarProps): JSX.Element {
   const clamped = clampPercent(value);
+  if (presentation === 'row' && hideLabel && !indeterminate) {
+    return (
+      <span
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(clamped)}
+        aria-valuetext={valueText}
+        data-testid={dataTestId}
+        className="pointer-events-none absolute inset-0 -z-10 origin-left bg-linear-to-r from-transparent to-fg-primary opacity-6 motion-safe:transition-transform"
+        style={{ transform: `scaleX(${clamped / 100})` }}
+      />
+    );
+  }
   const bar = (
     <div
       role="progressbar"

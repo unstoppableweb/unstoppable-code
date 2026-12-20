@@ -48,10 +48,7 @@ import { trackCloudWrites } from '../canopy-cloud/cloud-write-tracking';
 import { recordSharedItemInstall } from '../canopy-cloud/shared-item-subscriptions';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { RESOURCE_REFUSAL } from '../lib/resource-context-error';
-import {
-  getMcpServerStatusByCatalogId,
-  getMcpServerStatusByName,
-} from '../mcp/connection-status';
+import { mcpServerStatusLookups } from '../mcp/connection-status';
 import { listSharedTeams } from '../pipelines/canopy-server-client';
 import { operationHostError } from './daemon-agent-sharing-host-error';
 import {
@@ -539,20 +536,25 @@ export async function executeAgentSharingHostRequest(
       case 'plugins.mapPortable': {
         // CAN-10086: the daemon's strict result schema admits only these two
         // keys; a shared Agent document carries plugin refs, not MCP servers.
+        // So the MCP mapping, dropped here, reads no device index; package
+        // analysis reads it for the share's MCP servers.
         const { refs, unresolved } = await mapPluginSelectionsToPortable(
           payload.pluginSelections,
+          undefined,
+          { includeMcpServers: false },
         );
         return { refs, unresolved };
       }
 
       case 'plugins.resolvePackageMcpRefs': {
         const refs = new Map<string, { serverId: string; configId: string }>();
+        const lookups = mcpServerStatusLookups(options.signal);
         for (const requirement of payload.packageSummary
           .environmentRequirements) {
           if (requirement.kind !== 'mcp') continue;
           const status =
-            (await getMcpServerStatusByCatalogId(requirement.displayName)) ??
-            (await getMcpServerStatusByName(requirement.displayName));
+            (await lookups.byCatalogId(requirement.displayName)) ??
+            (await lookups.byName(requirement.displayName));
           const config = status?.configs[0];
           if (!status || !config) continue;
           refs.set(`${status.serverId}/${config.configId}`, {

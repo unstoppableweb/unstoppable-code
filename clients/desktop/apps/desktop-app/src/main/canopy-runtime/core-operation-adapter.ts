@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
 import { createRemoteCoreOperationHandlers } from '@canopy/core-runtime/node/operations/handlers';
+import { CORE_SUMMARY_REGENERATE_KIND } from '@canopy/core-runtime/node/summary';
 import {
   type CoreOperationHandlers,
   type OperationLedgerTransport,
@@ -85,25 +86,59 @@ export async function daemonOperationServiceAdmitting(options?: {
   await daemonOperationService?.admitting(options);
 }
 
-/** The hook queue child kinds core-daemon runs itself (CAN-9909 H2 A). */
+/** The operation kinds core-daemon runs itself (CAN-9909 H2 A, CAN-9910). */
 const DAEMON_DOMAIN_KINDS = [
   CORE_INITIATED_WORK_HOOK_CHAT_KIND,
   CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
   CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
+  CORE_SUMMARY_REGENERATE_KIND,
 ] as const;
 const cancelSessions = new AbortController();
 
+type LocalSummaryOperationCanceller = (
+  operationId: string,
+) => Promise<'cancelled' | 'requested' | null>;
+
+let localSummaryOperationCanceller: LocalSummaryOperationCanceller | null =
+  null;
+
+/**
+ * Registers Electron main's local fallback/sentinel `CoreSummarySchedule`
+ * canceller so `core.operation.cancel` cancels any locally owned
+ * `core.summary.regenerate` run in process before forwarding to core-daemon
+ * (CAN-9910).
+ */
+export function setLocalSummaryOperationCanceller(
+  canceller: LocalSummaryOperationCanceller | null,
+): void {
+  localSummaryOperationCanceller = canceller;
+}
+
 /**
  * Delivers a cancel of a daemon-run kind to the daemon's domain, over main's
- * peer session to `core.operation.cancel`. The requester was already
- * recorded over the owner lane (`ledgerDomainCancel`); the ledger keeps that
- * first intent, so this session's caller never replaces it. Its refusals
- * come back as they are.
+ * peer session to `core.operation.cancel`. For `core.summary.regenerate`,
+ * checks Electron main's local fallback schedule first so sentinel or
+ * pre-cutover fallback runs are aborted by the schedule that owns them.
  */
 async function deliverCancelInDaemon(
   operationId: string,
   request: { reason: string },
 ): Promise<CoreOperationCancelResult> {
+  if (localSummaryOperationCanceller) {
+    const localOutcome = await localSummaryOperationCanceller(operationId);
+    if (localOutcome !== null) {
+      const operation = await daemonOperationService?.get(operationId);
+      if (operation) {
+        return {
+          operation,
+          outcome:
+            operation.status === 'completed' || operation.status === 'failed'
+              ? 'already-terminal'
+              : localOutcome,
+        };
+      }
+    }
+  }
   const access = await import('./electron-daemon-access');
   const { authorityId } = await access.getElectronDaemonFilesContext();
   const session = await access.getElectronDaemonConnections().get(

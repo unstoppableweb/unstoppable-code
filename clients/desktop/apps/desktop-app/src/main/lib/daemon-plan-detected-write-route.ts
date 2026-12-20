@@ -7,6 +7,7 @@ import {
   canopyCancelledError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import { isRecord } from './type-guards';
 import {
   PLAN_GRANTS,
   type CanopyCallerDescriptor,
@@ -57,9 +58,13 @@ export type PlanWrite =
   | 'core.plan.create'
   | 'core.plan.update'
   | 'core.plan.delete'
+  | 'core.plan.import'
   | 'core.plan.record.write'
   | 'core.plan.comments.save'
-  | 'core.plan.comments.refresh';
+  | 'core.plan.comments.refresh'
+  | 'core.plan.share'
+  | 'core.plan.unshare'
+  | 'core.plan.share.sync';
 
 /** Where a family of plan writes leaves, and how its refusals read. */
 export interface PlanWriteRoute {
@@ -268,6 +273,7 @@ export async function sendPlanWriteOnDaemon<T>(
   )
     throw unavailable();
   let opened = reopening ? await reopening : await reachSession(unavailable);
+  if (signal?.aborted) throw canopyCancelledError();
   // The daemon offers the writes only to the launching desktop's proven
   // peer. A session opened before this app reclaimed ownership (a quick quit
   // and reopen) never gains them, so it is replaced once, at most every
@@ -316,6 +322,8 @@ export async function sendPlanWriteOnDaemon<T>(
     Date.now() + DAEMON_PLAN_DETECTED_WRITE_DEADLINE_MS,
     Number.isFinite(callerDeadline) ? callerDeadline : Number.POSITIVE_INFINITY,
   );
+  // Session setup exhausted the caller's deadline before anything was sent.
+  if (deadline <= Date.now()) throw unavailable();
   // Past the deadline, or once the caller's own call ends, the reply is no
   // longer waited for, even from a client that never gives it up: the
   // outcome is then uncertain.
@@ -351,11 +359,17 @@ export async function sendPlanWriteOnDaemon<T>(
       throw mayHaveCompleted();
     // A lease that ended after dispatch is fenced with the same-key retry
     // (the writes are sameKeyFenced): the write may have committed. A lease
-    // missing at dispatch is not_found that never retries: nothing ran. The
-    // writes themselves never answer not_found.
+    // missing at dispatch is not_found that never retries: nothing ran.
+    // Preserve structured Cloud not_found errors (which carry details.cloudCode)
+    // so callers classify them as Cloud 404s rather than daemon unavailability.
     if (error.payload.retry.kind === 'same_idempotency_key')
       throw mayHaveCompleted();
-    if (error.payload.kind === 'not_found') throw unavailable();
+    const isCloudNotFound =
+      error.payload.kind === 'not_found' &&
+      isRecord(error.payload.details) &&
+      typeof error.payload.details['cloudCode'] === 'string';
+    if (error.payload.kind === 'not_found' && !isCloudNotFound)
+      throw unavailable();
     throw new CanopyOperationError(error.payload, error);
   } finally {
     clearTimeout(timer);
@@ -444,9 +458,13 @@ const PLAN_WRITES_BESIDE_CLEAR: Readonly<
   'core.plan.create': true,
   'core.plan.update': true,
   'core.plan.delete': true,
+  'core.plan.import': true,
   'core.plan.record.write': true,
   'core.plan.comments.save': true,
   'core.plan.comments.refresh': true,
+  'core.plan.share': true,
+  'core.plan.unshare': true,
+  'core.plan.share.sync': true,
 };
 
 /**

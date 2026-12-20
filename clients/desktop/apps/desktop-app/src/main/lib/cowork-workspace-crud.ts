@@ -41,7 +41,10 @@ import {
 } from './cowork-workspace-records';
 import { resolveAutoArchiveDays } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizePluginSelections } from '@canopy/desktop-shared/lib/plugin-selections-normalization';
-import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import {
+  hasLegacyAccountMcpRefs,
+  pluginSelectionsEqual,
+} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   ACCOUNT_MCP_REF_LOADER_WAIT,
   normalizeAccountMcpSelections,
@@ -817,9 +820,12 @@ export function admitCoworkSettingsDaemonSave(
 
 /**
  * Runs main's pre-decision host effects before a daemon-decided
- * `core.workspace.cowork.update` (CAN-9912): canonicalizes legacy account MCP
- * refs in incoming presets, and normalizes legacy chats when preset-derived
- * plugin defaults change. With a daemon older than revision 3
+ * `core.workspace.cowork.update` (CAN-9912): normalizes legacy chats when
+ * preset-derived plugin defaults change. A daemon advertising revision 4
+ * (`resolvesAccountMcpRefsFor`, CAN-10590) resolves legacy account MCP refs
+ * in incoming presets itself; for an older one main canonicalizes them here,
+ * only for `startedAs`, the account the save arrived under (compatibility
+ * debt until CAN-10573). With a daemon older than revision 3
  * (`stampsWorkEntryBaseline` false) it also stamps every Work Entry's recency
  * when Auto Delete turns on (compatibility debt until CAN-8315). The config
  * is read only for a save that may need either (CAN-10387). A resend reruns
@@ -829,18 +835,35 @@ export function admitCoworkSettingsDaemonSave(
 export async function prepareCoworkSettingsDaemonSave(
   workspaceId: string,
   settings: CoworkSettingsPatch,
-  daemon: { readonly stampsWorkEntryBaseline: boolean },
+  daemon: {
+    readonly stampsWorkEntryBaseline: boolean;
+    readonly resolvesAccountMcpRefsFor?: string | null;
+  },
+  startedAs: string | null,
 ): Promise<CoworkSettingsPatch> {
+  const daemonResolvesRefs =
+    (daemon.resolvesAccountMcpRefsFor ?? null) !== null;
+  const forSaveAccount = {
+    ...ACCOUNT_MCP_REF_LOADER_WAIT,
+    accountId: startedAs,
+  };
   const presets = settings.presets
     ? await Promise.all(
-        settings.presets.map(async (preset) => ({
-          ...preset,
-          pluginSelections: await normalizeAccountMcpSelections(
-            normalizePluginSelections(preset.pluginSelections),
-            undefined,
-            ACCOUNT_MCP_REF_LOADER_WAIT,
-          ),
-        })),
+        settings.presets.map(async (preset) => {
+          const pluginSelections = normalizePluginSelections(
+            preset.pluginSelections,
+          );
+          return {
+            ...preset,
+            pluginSelections: daemonResolvesRefs
+              ? pluginSelections
+              : await normalizeAccountMcpSelections(
+                  pluginSelections,
+                  undefined,
+                  forSaveAccount,
+                ),
+          };
+        }),
       )
     : undefined;
   const prepared: CoworkSettingsPatch = {
@@ -909,6 +932,23 @@ export async function prepareCoworkSettingsDaemonSave(
     }
   }
 
+  // The daemon compares the stored preset with the one its list resolves,
+  // which main can't predict: a selected preset holding a legacy ref always
+  // normalizes the chats (CAN-10590). Otherwise refs map to themselves.
+  if (
+    daemonResolvesRefs &&
+    hasLegacyAccountMcpRefs(
+      nextCowork.presets?.find(({ id }) => id === nextCowork.defaultPresetId)
+        ?.pluginSelections,
+    )
+  ) {
+    await runBeforeProjectPluginDefaultsChange(
+      workspaceId,
+      config.defaultPluginSelections,
+      config.disabledGlobalPluginSelections,
+    );
+    return prepared;
+  }
   const selectedPreset = changedDefaultPreset(
     prevCowork,
     nextCowork,
@@ -918,7 +958,7 @@ export async function prepareCoworkSettingsDaemonSave(
     const nextDefaults = await normalizeAccountMcpSelections(
       normalizePluginSelections(selectedPreset.pluginSelections),
       undefined,
-      ACCOUNT_MCP_REF_LOADER_WAIT,
+      forSaveAccount,
     );
     const defaultsChanged = !pluginSelectionsEqual(
       normalizePluginSelections(config.defaultPluginSelections),

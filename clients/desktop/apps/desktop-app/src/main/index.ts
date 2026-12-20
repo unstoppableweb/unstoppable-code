@@ -93,11 +93,7 @@ import {
   setBotAlwaysAllow,
 } from './lib/daemon-bots-route';
 import { registerDaemonLiveStateOwnerHandler } from './canopy-runtime/live-state-owner-responder';
-import {
-  createBotAsPerson,
-  registerBotCreateHandler,
-  type BotCreateDependencies,
-} from './ipc/bot-create';
+import { registerBotCreateHandler } from './ipc/bot-create';
 import { createBotTemplateRoutine } from './bots/bot-template-routines';
 import { resolveCuratedBotTemplate } from './bots/curated-bot-template-source';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
@@ -119,7 +115,6 @@ import {
   registerBotShareHandlers,
   registerBotShareImportHandlers,
 } from './ipc/bot-share-lazy';
-import type { SharedBotImporter } from './bots/share/import-shared-bot';
 import {
   admitBotWindowTarget,
   botWindowLayout,
@@ -450,7 +445,10 @@ import {
   decideMainWindowPermissionRequest,
 } from './lib/window-permission-policy';
 import { attachMainWindowStateTracking } from './lib/window-state-tracking';
-import { getBrowserService } from './browser/browser-service';
+import {
+  getBrowserService,
+  type BrowserViewPlacement,
+} from './browser/browser-service';
 import {
   getDefaultBrowserRegistrationService,
   initializeDefaultBrowserRegistrationService,
@@ -1013,6 +1011,12 @@ let mainWindowRendererReady = false;
  * leave it, and `mainWindowRendererReady`, alone.
  */
 let mainWindowPageDown = false;
+/**
+ * Set when the main window's page goes down, cleared by the next page's first
+ * dock report: until then the dock rectangle is the old page's, so App
+ * Advisor's docked browser panels stay hidden.
+ */
+let appAdvisorDockAwaitingReport = false;
 
 function linkContextMenuDeps(contents: WebContents): LinkContextMenuDeps {
   return createLinkContextMenuDeps(contents, {
@@ -2997,6 +3001,14 @@ async function cleanupRuntimeResources(
     await stages
       .run('ledger-storage', () => shutdownLedgerStorageHost())
       .catch(() => undefined);
+    // A resolved blocker queues a clear and flushes immediately. Drain the
+    // attention tracker before telemetry closes ingress and daemon connections
+    // close so pending clears are not skipped or dropped.
+    const attentionTracker = getAttentionTracker();
+    attentionTracker.dispose();
+    await stages
+      .run('attention-tracker', () => attentionTracker.drain())
+      .catch(() => undefined);
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
@@ -3092,13 +3104,6 @@ async function cleanupRuntimeResources(
     getSharedRunAutoUpdater().shutdown();
     // Stop relaying shared-run comment updates and focus polls (CAN-10301 A2).
     getSharedRunCommentRelay().shutdown();
-    // A resolved blocker queues a clear and flushes immediately. Let that
-    // operation finish before telemetry closes ingress for its final drain.
-    const attentionTracker = getAttentionTracker();
-    attentionTracker.dispose();
-    await stages
-      .run('attention-tracker', () => attentionTracker.drain())
-      .catch(() => undefined);
     // Unsubscribes from observability and cancels pending signal retries.
     disposeProductActivityReporter();
     // Scheduling halted when quit began (`appIsQuitting`); this waits for a
@@ -3448,6 +3453,8 @@ async function setAppAdvisorDock(
   }
   const wasOnScreen = isAppAdvisorOnScreen();
   host.setDock(dipRect, visible);
+  appAdvisorDockAwaitingReport = false;
+  refreshAppAdvisorBrowserPlacement();
   // Leaving or covering the docked page changes whether it is on screen.
   if (isAppAdvisorOnScreen() !== wasOnScreen) broadcastAppAdvisorWindowState();
   return { state: getAppAdvisorWindowState(), ...(frame ? { frame } : {}) };
@@ -3464,7 +3471,39 @@ async function setAppAdvisorDock(
 function markMainWindowPageDown(): void {
   mainWindowRendererReady = false;
   mainWindowPageDown = true;
+  // Docked browser panels sit over the main page, which no longer draws the
+  // Orchestrator page under them; they show again once the next page reports
+  // where the docked page goes.
+  appAdvisorDockAwaitingReport = true;
+  refreshAppAdvisorBrowserPlacement();
   broadcastAppAdvisorWindowState();
+}
+
+/**
+ * Where App Advisor's browser panels go: docked, the page is a view in the
+ * main window, so its panels join it there, offset to its place and hidden
+ * while it is (or while a reloaded main page has not reported the dock yet).
+ * Everywhere else they stay in App Advisor's own window, whose page fills it
+ * (the floating panel shows no browser panels).
+ */
+function appAdvisorBrowserViewPlacement(
+  host: BrowserWindow,
+): BrowserViewPlacement | null {
+  if (host !== appAdvisorWindow) return null;
+  const area = appAdvisorHost?.dockedArea();
+  if (!area) return null;
+  return {
+    window: area.window,
+    origin: { x: area.rect?.x ?? 0, y: area.rect?.y ?? 0 },
+    visible: area.visible && !appAdvisorDockAwaitingReport,
+  };
+}
+
+/** Moves App Advisor's browser panels after its page moved or resized. */
+function refreshAppAdvisorBrowserPlacement(): void {
+  const host = appAdvisorWindow;
+  if (!host || host.isDestroyed()) return;
+  getBrowserService()?.refreshViewPlacement(host);
 }
 
 function broadcastAppAdvisorWindowState(): void {
@@ -4153,7 +4192,10 @@ async function createAppAdvisorWindowIfMissing(
             appAdvisorPanelZoom,
             appAdvisorFloatingSize,
           ),
-        onPlacementChange: broadcastAppAdvisorWindowState,
+        onPlacementChange: (): void => {
+          refreshAppAdvisorBrowserPlacement();
+          broadcastAppAdvisorWindowState();
+        },
         whenPainted: (layout, size): Promise<void> =>
           whenAppAdvisorPainted(contents, layout, size),
       });
@@ -6221,6 +6263,7 @@ void app.whenReady().then(async (): Promise<void> => {
         overlayLayerHost.raise(window);
         appAdvisorHost?.raise(window);
       },
+      resolveBrowserViewPlacement: appAdvisorBrowserViewPlacement,
       unsavedCloseGuard,
       // Deep-link unlock is intentionally outside unlockStartupWork's
       // idempotence guard: every fresh renderer process sends this IPC once,
@@ -6371,46 +6414,16 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
   });
-  // CAN-9910: Share, Publish update and Stop sharing are core-daemon's.
+  // CAN-9910: Share, Publish update, Stop sharing and Add shared Bot are core-daemon's.
   registerBotShareHandlers({ isTrustedSender: isOwnAppWindowSender });
-  let sharedBotImporter: Promise<SharedBotImporter> | null = null;
   registerBotShareImportHandlers({
+    isTrustedSender: isOwnAppWindowSender,
     onImportAnswered: () => {
       void import('./organization-capabilities/suggested-bots-host').then(
         ({ rebroadcastOrganizationSuggestedBots }) =>
           rebroadcastOrganizationSuggestedBots(),
       );
     },
-    isTrustedSender: isOwnAppWindowSender,
-    // Loaded on first use, and kept: it serializes imports per share.
-    importer: () =>
-      (sharedBotImporter ??= import('./bots/share/main-bot-share-import').then(
-        ({ createMainSharedBotImporter }) => {
-          const person: Required<BotCreateDependencies> = {
-            runtime: getDesktopCanopyRuntime,
-            readInstructions: async (botId) =>
-              (await import('./bots/bot-home')).readBotInstructions(botId),
-            saveInstructions: async (botId, request) =>
-              (await import('./bots/bot-home')).saveBotInstructions(
-                botId,
-                request,
-              ),
-          };
-          // The importer saves the instructions itself, after its account
-          // check (Rule I), so its create carries none.
-          return createMainSharedBotImporter({
-            createBot: (request) =>
-              createBotAsPerson(person, request, 'bots.import'),
-            readInstructions: person.readInstructions,
-            saveInstructions: person.saveInstructions,
-            // Rule P: the pending import goes only once these are on disk.
-            flushInstructions: async (botId) =>
-              (await import('./bots/bot-home')).flushBotInstructionsDurably(
-                botId,
-              ),
-          });
-        },
-      )),
   });
   registerLegacyTaskMigrationHandler({
     isTrustedSender: isOwnAppWindowSender,

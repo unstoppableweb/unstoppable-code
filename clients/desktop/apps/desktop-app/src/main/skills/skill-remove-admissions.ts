@@ -6,6 +6,11 @@ export interface SkillRemoveAdmission {
   readonly context?: WorkspaceContext;
   readonly validateCurrent?: () => Promise<void>;
   readonly parentId?: number;
+  /**
+   * The remove request's own key (CAN-9911): a callback carrying another
+   * request's key never binds this admission.
+   */
+  readonly requestKey?: string;
 }
 export class SkillRemoveAdmissionChangedError extends Error {
   constructor() {
@@ -21,6 +26,7 @@ export interface SkillRemoveAdmissionSnapshot {
 interface Entry {
   readonly context: WorkspaceContext | undefined;
   readonly validateCurrent: (() => Promise<void>) | undefined;
+  readonly requestKey: string | undefined;
   parentId: number | undefined;
   released: boolean;
 }
@@ -104,6 +110,7 @@ export async function runWithSkillRemoveAdmission<T>(
     entry = {
       context,
       validateCurrent,
+      requestKey: admission.requestKey,
       parentId: initialParentId,
       released: false,
     };
@@ -126,8 +133,13 @@ export async function runWithSkillRemoveAdmission<T>(
 export function bindSkillRemoveAdmissionParent(
   localId: string,
   parentId: number,
+  requestKey?: string,
 ): SkillRemoveAdmissionSnapshot {
   const entry = active.get(localId);
+  // A keyed admission binds only its own request's callback: a late one from
+  // a timed-out earlier remove of the same skill is refused.
+  if (entry?.requestKey !== undefined && entry.requestKey !== requestKey)
+    throw new SkillRemoveAdmissionChangedError();
   const outer = heldKeys.getStore();
   const badAls =
     outer !== undefined && outer.get(localId.toLowerCase()) !== entry;
@@ -151,4 +163,9 @@ export function snapshotSkillRemoveAdmission(
   if (parentId === undefined ? !sameAls : outer !== undefined && !sameAls)
     return undefined;
   return makeSnapshot(localId, entry, parentId);
+}
+
+/** Runs `run` with no remove admission in its async context (long-lived listeners). */
+export function outsideSkillRemoveAdmission<T>(run: () => T): T {
+  return heldKeys.exit(run);
 }

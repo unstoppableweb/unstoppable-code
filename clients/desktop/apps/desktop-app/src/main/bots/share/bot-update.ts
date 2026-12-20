@@ -72,7 +72,8 @@ export interface SharedBotUpdateDependencies {
     botId: BotId,
     installed: BotInstalledFrom,
     target: SharedBotUpdateTarget,
-  ) => Promise<'applied' | 'failed'>;
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<'applied' | 'login_required' | 'failed'>;
   logCheckFailure: (error: unknown) => void;
   now: () => number;
   /**
@@ -110,6 +111,18 @@ export interface SharedBotUpdateChecker {
     botId: BotId,
     expectedLatestContentHash: string,
   ) => Promise<BotSharedUpdateApplyResult>;
+  /**
+   * Apply for core-daemon (`owner.bots.sharedUpdates.apply`): the same
+   * result, and what its read found instead of recording it here.
+   */
+  applyRead: (
+    botId: BotId,
+    expectedLatestContentHash: string,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<{
+    readonly result: BotSharedUpdateApplyResult;
+    readonly read: SharedBotUpdateReviewedRead | null;
+  }>;
 }
 
 /** What a read of the share found, for `reader` (main's own reader name). */
@@ -248,6 +261,7 @@ export function createSharedBotUpdateChecker(
         source: installed.source,
         document: checked.document,
         contentHash,
+        reader,
       },
     };
   };
@@ -299,17 +313,24 @@ export function createSharedBotUpdateChecker(
     return stored !== null && upToDate(stored, expected);
   };
 
-  const apply: SharedBotUpdateChecker['apply'] = async (botId, expected) => {
+  const applyWith = async (
+    botId: BotId,
+    expected: string,
+    note: (read: SharedBotUpdateReviewedRead) => void,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<BotSharedUpdateApplyResult> => {
     const failed: BotSharedUpdateApplyResult = {
       status: 'refused',
       reason: 'failed',
     };
+    if (options?.signal?.aborted) return failed;
     if (!dependencies.isEnabled())
       return { status: 'refused', reason: 'experiment_off' };
     if (await isUpToDate(botId, expected)) return { status: 'applied' };
-    const loaded = await loadLatest(botId, noteHere(botId));
+    const loaded = await loadLatest(botId, note);
     if (!loaded.ok)
       return loaded.result.status === 'refused' ? loaded.result : failed;
+    if (options?.signal?.aborted) return failed;
     // U1: only the version Review showed; nothing is written.
     if (loaded.target.contentHash !== expected)
       return { status: 'refused', reason: 'newer_version' };
@@ -317,15 +338,39 @@ export function createSharedBotUpdateChecker(
       botId,
       loaded.installed,
       loaded.target,
+      options,
     );
+    if (outcome === 'login_required')
+      return { status: 'refused', reason: 'login_required' };
     return outcome === 'applied' || (await isUpToDate(botId, expected))
       ? { status: 'applied' }
       : failed;
   };
 
+  const apply: SharedBotUpdateChecker['apply'] = (botId, expected) =>
+    applyWith(botId, expected, noteHere(botId));
+
+  const applyRead: SharedBotUpdateChecker['applyRead'] = async (
+    botId,
+    expected,
+    options,
+  ) => {
+    let read: SharedBotUpdateReviewedRead | null = null;
+    const result = await applyWith(
+      botId,
+      expected,
+      (found) => {
+        read = found;
+      },
+      options,
+    );
+    return { result, read };
+  };
+
   return {
     check: reads.check,
     apply,
+    applyRead,
     checkAll: reads.checkAll,
     review,
     reviewRead,

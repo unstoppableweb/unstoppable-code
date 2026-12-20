@@ -102,15 +102,15 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "746b7b3cb74d8acbf06039ae33815721",
-    "github:commit-and-push": "6360736dd917355c3bb44e9b5cb5320e",
-    "github:create-pr": "aa43e4415e7e0460fb3961a6a7a56f01",
+    "github:commit-and-push": "919b56b894c66a23f1db678dc8ea61bf",
+    "github:create-pr": "0cea2dc8e87266f1e78595dd5837ce04",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "86fef79e139330fd142756d7b3164fc8",
+    "github:merge-pr": "bfc4f6ef66eed3eb1d25fbb3448f4159",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "96e342ff2ecbd5841e7c1db2500f61b8",
-    "github:push-only": "41691f50e2bc4227b822b5bb5890d5b8",
+    "github:pull": "8e7cdf3fdbc7a104449d85cd948b206f",
+    "github:push-only": "fe3af0be81fc7373c648771b5caba976",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -172,8 +172,8 @@
     "pipelines:retry-execution": "c44a34c31059170ee5d7ebe6341277a9",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "7956090b357220f7f4fbdfe390477f7f",
-    "plugins:install-plugin": "869a6439bad260e0f344607a8147a671",
+    "plugins:install-built-in-plugin": "b903aea96bc77f87e85510182bec2927",
+    "plugins:install-plugin": "4c8c28312ab61af61d0c0e6e9fc0b7b5",
     "plugins:loadCacheOnly": "2df1da7221fb06b78c37be3ae74af26e",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
     "preferences:load": "4eb877d41b61654773bb609c145d6faf",
@@ -213,10 +213,10 @@
     "slack-interest:list-terms": "d820dc6bf83710a444e40ae890378195",
     "slack-interest:remove-term": "78948752bfce418d67696ed19b1bb124",
     "tracked-plans:delete": "4f614c1da3835370fd7e229344b88b00",
-    "tracked-plans:get": "ebba3e25bdaa1eb13d6cadd834ec3112",
-    "tracked-plans:list": "1918f9d7d0a26e8f487b85cd5202e236",
-    "tracked-plans:update": "439e9ed248be28330f6f721ae6683b81",
-    "tracked-plans:updated": "3e0848032c8d15b37bc10ba22f5b73bd",
+    "tracked-plans:get": "1b6504e00a758b3d28a32c9efcd410ae",
+    "tracked-plans:list": "2fb35ddad3a5beb515a112dcfe23168d",
+    "tracked-plans:update": "b35d42fac535257a862f312e741c754e",
+    "tracked-plans:updated": "476cacc38661c3a3b0ea2e316514027d",
     "voice-call:event": "031ac267d0f823410a1950993c415587",
     "voice-call:signal": "cf60611792755900467429ab608f1237",
     "work-entries:create": "391e597dd9a42e0a893326e275414d01",
@@ -226,7 +226,7 @@
     "work-entries:update": "efb54952985e28537c14d8717221b086",
     "workspace-items:delete-attachment": "f8299aa8625cadb22944f0548cf52d99",
     "workspace-items:import-attachments": "5ff4a616f492ae7d9b2dc205ea0747e4",
-    "workspace:add-from-remote": "c8988e1a28255eb9bae31721296d78b7",
+    "workspace:add-from-remote": "fa069005abb955392a089bc6a65a5c8f",
     "workspace:archive-worktree": "7dc314172862ef5481a0382404e3e86c",
     "workspace:create-worktree": "ac39d58186d4a95678db525a0c55d341",
     "workspace:delete": "de0b53515eed4ec4f73a3c91b8742f9a",
@@ -250,7 +250,7 @@
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "bf32244f07f22292159372b70ea33bf2",
+    "worktree:git-failed": "f6347d0b45a776346f294418d9fbcf1c",
     "worktree:git-ready": "321c3a3e79d9c75a12b1b6bf29606de7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -586,8 +586,8 @@
       },
       "tracked-plans:list": {
         "capability": "activityReads",
-        "shape": "1918f9d7d0a26e8f487b85cd5202e236",
-        "fingerprint": "4bada774126c9ef450ee7e1f0cae8b32"
+        "shape": "2fb35ddad3a5beb515a112dcfe23168d",
+        "fingerprint": "af53c315be08a0f44e0f2921c5d97a7b"
       },
       "tracked-plans:update": {
         "capability": "planReview",
@@ -605,13 +605,13 @@
           "worktreeId"
         ],
         "allFieldsRequired": true,
-        "shape": "439e9ed248be28330f6f721ae6683b81",
-        "fingerprint": "be669930142c81baf4b5f0d1c4246c8c"
+        "shape": "b35d42fac535257a862f312e741c754e",
+        "fingerprint": "120b62e913b8206ccf896aec8413fa72"
       },
       "tracked-plans:updated": {
         "capability": "activityReads",
-        "shape": "3e0848032c8d15b37bc10ba22f5b73bd",
-        "fingerprint": "ba00588cb38003bd1008806f05b2282e"
+        "shape": "476cacc38661c3a3b0ea2e316514027d",
+        "fingerprint": "ff7da2e8aefef803607b5690f42983db"
       },
       "worktree-summary:generating": {
         "capability": "activityReads",
@@ -863,11 +863,6 @@
     },
     "reviews": [
       {
-        "channel": "tracked-plans:list",
-        "fingerprint": "4bada774126c9ef450ee7e1f0cae8b32",
-        "reason": "CAN-9481: one-window plan cards may include the request ID of their latest proposal revision, without revision history. Older controllers ignore the optional field, and newer controllers use generic approval copy when an older host omits it. Requests and required fields are unchanged."
-      },
-      {
         "channel": "terminal:task-kill",
         "fingerprint": "84ca05d55db5eaebf914995fde5424b2",
         "reason": "Compatible (CAN-9478): the host answers a kill only once its queued close ran, so the handler returns a promise of the same empty reply. A close that never ran is refused with external.service_unavailable. A kill could already be refused (offline, input.not_accepted), and every controller release from 29 up handles this refusal the same way. Requests and the reply value are unchanged."
@@ -1031,6 +1026,21 @@
         "channel": "chat:command#chat.send_message",
         "fingerprint": "6e0b073366d99ca16f95a7ccef2077b3",
         "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+      },
+      {
+        "channel": "tracked-plans:list",
+        "fingerprint": "af53c315be08a0f44e0f2921c5d97a7b",
+        "reason": "Additive (CAN-9910): a tracked plan's share state gains an optional ownerAccountId, the Canopy Cloud account that created the hosted share, so a share is never synced or unshared under another account. Older readers ignore the key, requests from older peers are unchanged, and a plan without it behaves as before."
+      },
+      {
+        "channel": "tracked-plans:update",
+        "fingerprint": "120b62e913b8206ccf896aec8413fa72",
+        "reason": "Additive (CAN-9910): a tracked plan's share state gains an optional ownerAccountId, the Canopy Cloud account that created the hosted share, so a share is never synced or unshared under another account. Older readers ignore the key, requests from older peers are unchanged, and a plan without it behaves as before."
+      },
+      {
+        "channel": "tracked-plans:updated",
+        "fingerprint": "ff7da2e8aefef803607b5690f42983db",
+        "reason": "Additive (CAN-9910): a tracked plan's share state gains an optional ownerAccountId, the Canopy Cloud account that created the hosted share, so a share is never synced or unshared under another account. Older readers ignore the key, requests from older peers are unchanged, and a plan without it behaves as before."
       }
     ]
   },

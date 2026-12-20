@@ -1,12 +1,32 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, mkdir } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readlink,
+  realpath,
+  type FileHandle,
+} from 'node:fs/promises';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import {
   CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
+  CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
+  CORE_PLAN_SHARE_STREAM_DEFINITIONS,
   CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
+  MAX_PLAN_COMMENTS_PER_THREAD,
+  MAX_PLAN_COMMENT_THREADS,
   PLAN_ERROR_CODES,
   PlanCommentThreadsSchema,
   type PlanCommentsRefreshParams,
@@ -14,8 +34,10 @@ import {
   type PlanCommentsSaveResult,
   type PlanCreateParams,
   type PlanDeleteParams,
+  type PlanImportParams,
   type PlanRecord,
   type PlanRecordWriteParams,
+  type PlanShareEvent,
   type PlanUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
@@ -31,6 +53,7 @@ import {
   canopyDeadlineExceededError,
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import {
   mergeCommentThreads,
   mergeRemoteCommentThreads,
@@ -44,6 +67,7 @@ import {
 } from '../../plans';
 import type { PlanCommentThread, TrackedPlanData } from '../../plans';
 import type { CloudAccountRequestPort } from '../cloud-account/request-port';
+import type { ConfinedWindowReader } from '../bounded-file-reader';
 import type { PlanDiagramArtifact } from '@canopy/protocol/plans';
 import { worktreeDataFenceKey } from '../filesystem/worktree-fence-key';
 import { validateId } from '../identifiers';
@@ -68,6 +92,239 @@ import {
 } from './engine';
 import { planRefreshStage } from './state-file';
 import { trackedPlansFileUnder } from './tracked-plans-path';
+import {
+  createSharedPlanSyncCoordinator,
+  type CorePlanShareSources,
+  type SharedPlanSyncCoordinator,
+} from './share/sync-coordinator';
+
+export type { CorePlanShareSources } from './share/sync-coordinator';
+
+/** Upper bound on a single imported plan document (5 MiB). */
+const MAX_IMPORT_PLAN_BYTES = 5 * 1024 * 1024;
+/** Darwin `open(2)` flag refusing a symlink in any path component. */
+const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
+
+/**
+ * Opens `realFilePath` inside canonical `realCwd` without following a symlink
+ * in any component, binding containment to the opened descriptor.
+ * - Linux: walks directory descriptors via `/proc/self/fd/<dirfd>` with
+ *   `O_NOFOLLOW`, then verifies `/proc/self/fd/<fd>` resolves to `realFilePath`.
+ * - macOS: opens with `O_NOFOLLOW_ANY`.
+ * - Other platforms: walks every component with `lstat` before opening with
+ *   `O_NOFOLLOW` where available.
+ */
+async function openContainedPlanFile(
+  os: PlatformOperatingSystem,
+  realCwd: string,
+  realFilePath: string,
+): Promise<FileHandle> {
+  const rel = relative(realCwd, realFilePath);
+  const segments = rel.split(sep).filter(Boolean);
+  if (segments.length === 0) {
+    throw importPathRefusal(
+      undefined,
+      'Plan import path must stay inside the worktree.',
+    );
+  }
+  const baseFlags =
+    constants.O_RDONLY |
+    (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
+  const noFollow =
+    typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+
+  if (os === 'linux') {
+    const dirFlags = baseFlags | constants.O_DIRECTORY | noFollow;
+    let dirHandle = await open(realCwd, dirFlags);
+    try {
+      const heldCwdPath = await readlink(`/proc/self/fd/${dirHandle.fd}`);
+      if (heldCwdPath !== realCwd) {
+        throw importPathRefusal(
+          undefined,
+          'Plan import path must stay inside the worktree.',
+        );
+      }
+      for (const segment of segments.slice(0, -1)) {
+        const next = await open(
+          `/proc/self/fd/${dirHandle.fd}/${segment}`,
+          dirFlags,
+        );
+        await dirHandle.close();
+        dirHandle = next;
+      }
+      const leaf = segments[segments.length - 1] ?? '';
+      const handle = await open(
+        `/proc/self/fd/${dirHandle.fd}/${leaf}`,
+        baseFlags | noFollow,
+      );
+      try {
+        const heldFilePath = await readlink(`/proc/self/fd/${handle.fd}`);
+        if (heldFilePath !== realFilePath) {
+          throw importPathRefusal(
+            undefined,
+            'Plan import path must stay inside the worktree.',
+          );
+        }
+        return handle;
+      } catch (error) {
+        await handle.close().catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      await dirHandle.close().catch(() => undefined);
+    }
+  }
+
+  if (os === 'darwin') {
+    return open(realFilePath, baseFlags | O_NOFOLLOW_ANY_DARWIN);
+  }
+
+  throw importPathRefusal(
+    undefined,
+    'Plan import path must stay inside the worktree.',
+  );
+}
+
+async function verifyNoSymlinkComponents(
+  realCwd: string,
+  segments: readonly string[],
+): Promise<void> {
+  const rootInfo = await lstat(realCwd, { bigint: true });
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw importPathRefusal(
+      undefined,
+      'Plan import path must stay inside the worktree.',
+    );
+  }
+  let current = realCwd;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = join(current, segments[index] ?? '');
+    const info = await lstat(current, { bigint: true });
+    if (info.isSymbolicLink()) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import path must stay inside the worktree.',
+      );
+    }
+    if (index < segments.length - 1 && !info.isDirectory()) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import path must stay inside the worktree.',
+      );
+    }
+  }
+}
+
+/** Matches `@canopy/desktop-shared/importable-plan-file`: `.md` or `.txt`, no dotfiles. */
+function isImportablePlanFileName(fileName: string): boolean {
+  if (fileName.startsWith('.')) return false;
+  const dotIndex = fileName.lastIndexOf('.');
+  if (dotIndex <= 0) return false;
+  const extension = fileName.slice(dotIndex + 1).toLowerCase();
+  return extension === 'md' || extension === 'txt';
+}
+
+/**
+ * One root path, name for name, ignoring a trailing separator and the case of
+ * a drive letter: a root whose resolved path is its own reached no reparse
+ * point. Other names compare exactly, as a case-sensitive directory may hold
+ * names that differ only in case.
+ */
+function sameRootPath(a: string, b: string): boolean {
+  const norm = (value: string): string => {
+    const trimmed =
+      value.length > 1 && value.endsWith(sep) ? value.slice(0, -1) : value;
+    return /^[A-Za-z]:/.test(trimmed)
+      ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
+      : trimmed;
+  };
+  return norm(a) === norm(b);
+}
+
+/**
+ * Whether `child` lies beneath `parent` name for name. relative() folds case
+ * on Windows, so a case-only sibling of a case-sensitive directory would
+ * otherwise pass as contained.
+ */
+function extendsPathExactly(parent: string, child: string): boolean {
+  return child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
+function isStrictlyContained(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${sep}`) &&
+    !isAbsolute(rel)
+  );
+}
+
+async function readBoundedUtf8(
+  handle: Awaited<ReturnType<typeof open>>,
+  maxBytes: number,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = 64 * 1024;
+  for (;;) {
+    const remaining = maxBytes + 1 - total;
+    const buffer = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw importPathRefusal();
+    }
+    chunks.push(
+      bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead),
+    );
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+function toPosixPath(value: string): string {
+  return value.split(sep).join('/');
+}
+
+function importPathRefusal(
+  cause?: unknown,
+  message = 'Could not read the selected file.',
+): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'invalid_argument',
+      code: PLAN_ERROR_CODES.IMPORT_PATH,
+      message,
+      details: { reason: 'IMPORT_PATH' },
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
+}
+
+/**
+ * Host-supplied checkout resolution for `core.plan.import` (CAN-9910).
+ * Resolves the worktree/repository or Bot-home root and enforces Bot-folder
+ * isolation before the daemon reads the confined file.
+ */
+export interface CorePlanImportSources {
+  resolveImportTarget(input: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly repoId: string;
+    readonly relativePath: string;
+  }): Promise<{
+    readonly cwd: string;
+    readonly containmentRoot?: string;
+    readonly resolvedFilePath: string;
+    readonly sourceRepoId: string | undefined;
+    readonly guardEntry?: () => Promise<void>;
+  }>;
+  readonly isHostAbsolute?: (value: string) => boolean;
+  /** The host's operating system, read when an import opens its file. */
+  readonly os: () => PlatformOperatingSystem;
+}
 
 /**
  * The daemon's tracked-plans file for a scope: the file Electron main
@@ -186,6 +443,9 @@ export interface SharedCommentsSource {
 /** A push's threads whose account no longer holds custody: not merged. */
 class PushAccountMoved extends Error {}
 
+/** An unshare started before the comment merge committed: drop the merge cleanly. */
+class CommentMergeUnsharing extends Error {}
+
 /** One Cloud read: an older read never replaces a newer one's merge. */
 export interface SharedCommentsRead {
   threads: unknown;
@@ -237,7 +497,10 @@ function appendCommentPage(
   if (!isRecord(body) || !Array.isArray(body.commentThreads))
     throw cloudUnavailable();
   const page: unknown[] = body.commentThreads;
-  if (page.length > 1_000 || (threads.length && !page.length))
+  if (
+    page.length > MAX_PLAN_COMMENT_THREADS ||
+    (threads.length && !page.length)
+  )
     throw cloudUnavailable();
   if (body.continued === true) {
     const last = threads[threads.length - 1];
@@ -247,7 +510,9 @@ function appendCommentPage(
       !isRecord(first) ||
       first.id !== last.id ||
       !Array.isArray(last.comments) ||
-      !Array.isArray(first.comments)
+      !Array.isArray(first.comments) ||
+      last.comments.length + first.comments.length >
+        MAX_PLAN_COMMENTS_PER_THREAD
     )
       throw cloudUnavailable();
     last.comments = last.comments.concat(first.comments);
@@ -255,7 +520,7 @@ function appendCommentPage(
   } else {
     threads.push(...page);
   }
-  if (threads.length > 1_000) throw cloudUnavailable();
+  if (threads.length > MAX_PLAN_COMMENT_THREADS) throw cloudUnavailable();
   const cursor = body.nextCursor;
   if (cursor === undefined) return undefined;
   if (
@@ -272,6 +537,7 @@ async function readCommentPages(
   requests: CloudAccountRequestPort,
   path: string,
   expected: string,
+  signal?: AbortSignal,
 ): Promise<{ threads: unknown[]; credentialGeneration: number }> {
   const threads: unknown[] = [];
   const seen = new Set<string>();
@@ -279,6 +545,7 @@ async function readCommentPages(
   let cursor: string | undefined;
   let generation: number | undefined;
   for (;;) {
+    if (signal?.aborted) throw cloudUnavailable();
     const timeoutMs = cursor
       ? deadline - Date.now()
       : SHARED_PLAN_READ_TIMEOUT_MS;
@@ -292,9 +559,11 @@ async function readCommentPages(
       timeoutMs,
       expectedAccountId: expected,
       expectedCredentialGeneration: generation,
+      signal,
       // A gateway's 401 is an outage, not the Cloud refusing the account.
       requireValidated401: true,
     });
+    if (signal?.aborted) throw cloudUnavailable();
     if (reply.kind !== 'response' || reply.status !== 200)
       throw cloudUnavailable();
     generation ??= reply.credentialGeneration;
@@ -329,8 +598,10 @@ export function createTrackedPlanWriter(options: {
     observed: Map<string, number>;
     accepting: Map<string, Promise<void>>;
   };
+  /** True while an unshare is in flight for the plan; checked under the file lock. */
+  isUnsharing?: (scope: PlanScopeIds, planId: string) => boolean;
 }): TrackedPlanWriter {
-  const { statePath, engineFor } = options;
+  const { statePath, engineFor, isUnsharing } = options;
   const { observed, accepting } = options.refreshes ?? {
     observed: new Map<string, number>(),
     accepting: new Map<string, Promise<void>>(),
@@ -546,16 +817,28 @@ export function createTrackedPlanWriter(options: {
       const incoming = threads.map(toLocalThread);
       // One plan's refreshes are decided, written and recorded one at a time:
       // an older one never undoes a newer one, even a no-op.
+      const gatedCheck = async (): Promise<void> => {
+        if (isUnsharing?.(scope, params.planId) === true) {
+          throw new CommentMergeUnsharing();
+        }
+        await check?.();
+        // Recheck synchronously after all awaits so unshare cannot interleave
+        // between custody verification and the file-locked commit.
+        if (isUnsharing?.(scope, params.planId) === true) {
+          throw new CommentMergeUnsharing();
+        }
+      };
       const run = (accepting.get(key) ?? Promise.resolve()).then(async () => {
         let accepted = false;
         const result = await mergeComments(
           scope,
           params.planId,
           (stored) => {
-            // Stale (a newer refresh was accepted), or unshared or shared
-            // again since the read: nothing to merge.
+            // Stale (a newer refresh was accepted), unsharing in flight, or
+            // unshared / re-shared since the read: nothing to merge.
             accepted =
               order > (observed.get(key) ?? 0) &&
+              isUnsharing?.(scope, params.planId) !== true &&
               stored.share?.remoteId === remoteId;
             if (!accepted) return null;
             const merged = mergeRemoteCommentThreads(
@@ -570,9 +853,13 @@ export function createTrackedPlanWriter(options: {
               ? null
               : { commentThreads: next };
           },
-          check,
+          gatedCheck,
         ).catch(async (error: unknown) => {
-          if (!(error instanceof PushAccountMoved)) throw error;
+          if (
+            !(error instanceof PushAccountMoved) &&
+            !(error instanceof CommentMergeUnsharing)
+          )
+            throw error;
           // Dropped, and not accepted: answered as the plan stands.
           accepted = false;
           return {
@@ -644,6 +931,10 @@ export function createTrackedPlanWriter(options: {
 export function createCorePlanReadModule(options: {
   dataRoot: string;
   writes?: CorePlanWriteSources;
+  /** Host worktree/Bot-home path resolver for `core.plan.import` (CAN-9910). */
+  importSources?: CorePlanImportSources;
+  /** Native handle-confined Windows file reader for `core.plan.import`. */
+  windowsFs?: () => ConfinedWindowReader;
   /** The Cloud port (CAN-6997) a shared plan's comment refresh reads with. */
   sharedPlans?: {
     requests: CloudAccountRequestPort;
@@ -651,6 +942,10 @@ export function createCorePlanReadModule(options: {
     /** Most prefetched reads kept at once (default 64). */
     prefetchLimit?: number;
   };
+  /** Cloud + Git sources for `core.plan.share`/`.unshare`/`.share.sync` (CAN-9910). */
+  shareSources?: CorePlanShareSources;
+  /** Receives the share coordinator's async cleanup callback for daemon shutdown. */
+  onDispose?: (dispose: () => Promise<void>) => void;
 }): RuntimeModule {
   const statePath = createDaemonTrackedPlansPathResolver(options.dataRoot);
   const engine = createPlanEngine({ statePath });
@@ -792,6 +1087,7 @@ export function createCorePlanReadModule(options: {
     observed: new Map<string, number>(),
     accepting: new Map<string, Promise<void>>(),
   };
+  let shareCoordinator: SharedPlanSyncCoordinator | undefined;
   const writer = (
     context: CanopyHandlerContext,
     refreshStage?: string,
@@ -801,6 +1097,8 @@ export function createCorePlanReadModule(options: {
       engineFor: (admission, check) =>
         engineFor(context, admission, check, refreshStage),
       refreshes,
+      isUnsharing: (scope, planId) =>
+        shareCoordinator?.isUnsharing(scope, planId) === true,
     });
 
   /** One Cloud read per account and shared plan in flight; others join it. */
@@ -911,6 +1209,10 @@ export function createCorePlanReadModule(options: {
     reusedError: keyReused,
     forget,
   });
+  const imports = new KeyedOutcomes<{ plan: PlanRecord }>({
+    reusedError: keyReused,
+    forget,
+  });
   // Restores carry whole plans files, so only recent outcomes are kept.
   const recordWrites = new KeyedOutcomes<{
     plan: Record<string, unknown> | null;
@@ -925,6 +1227,523 @@ export function createCorePlanReadModule(options: {
     plan: Record<string, unknown> | null;
     changed: boolean;
   }>({ reusedError: keyReused, forget, max: 64 });
+  const shares = new KeyedOutcomes<{ plan: Record<string, unknown> | null }>({
+    reusedError: keyReused,
+    forget,
+    max: 64,
+  });
+  const unshares = new KeyedOutcomes<{ plan: Record<string, unknown> | null }>({
+    reusedError: keyReused,
+    forget,
+    max: 64,
+  });
+  const shareSyncs = new KeyedOutcomes<{ queued: boolean }>({
+    reusedError: keyReused,
+    forget,
+    max: 64,
+  });
+
+  const writeScopeCheck = (scope: PlanScopeIds): PlanScopeIds => {
+    validateId(scope.projectId, 'projectId');
+    validateId(scope.worktreeId, 'worktreeId');
+    assertWritable(scope.projectId);
+    try {
+      statePath(scope);
+    } catch (cause) {
+      throw unsupportedScope(cause);
+    }
+    return scope;
+  };
+
+  /**
+   * Shared per-plan ordered comment merge used by background pulls and
+   * post-push replies so all three comment merge paths serialize through the
+   * same `refreshes` tracker and recheck the unshare fence under the file lock.
+   */
+  async function mergeOrderedRemoteComments(input: {
+    readonly scope: PlanScopeIds;
+    readonly planId: string;
+    readonly remoteId: string;
+    readonly remoteThreads: unknown;
+    readonly order: number;
+    readonly fenceHeld?: boolean;
+    readonly assertCustody: () => Promise<void>;
+  }): Promise<{ plan: StoredPlan | null; changed: boolean }> {
+    const salvaged = salvageCommentThreads(input.remoteThreads);
+    if (!salvaged) return { plan: null, changed: false };
+    const incoming = salvaged.map(toLocalThread);
+    const key = `${statePath(input.scope)}\0${input.planId}`;
+    const bgEngine = createPlanEngine({
+      statePath,
+      onContentChange: withContentDerivedFields,
+      admit: async (targetScope) => {
+        let release = (): void => undefined;
+        if (writes && !input.fenceHeld) {
+          try {
+            release = writes.admitKey(
+              worktreeDataFenceKey(
+                targetScope.projectId,
+                targetScope.worktreeId,
+              ),
+            );
+          } catch (cause) {
+            throw admissionRefusal(cause);
+          }
+        }
+        try {
+          await backUp(targetScope);
+          if (shareCoordinator?.isUnsharing(targetScope, input.planId)) {
+            throw new CommentMergeUnsharing();
+          }
+          await input.assertCustody();
+          // Recheck synchronously after all awaits so unshare cannot interleave
+          // between custody verification and the file-locked commit.
+          if (shareCoordinator?.isUnsharing(targetScope, input.planId)) {
+            throw new CommentMergeUnsharing();
+          }
+        } catch (error) {
+          release();
+          throw error;
+        }
+        return release;
+      },
+    });
+    const run = (refreshes.accepting.get(key) ?? Promise.resolve()).then(
+      async (): Promise<{ plan: StoredPlan | null; changed: boolean }> => {
+        let accepted = false;
+        try {
+          for (let attempt = 1; ; attempt += 1) {
+            const stored = await bgEngine.get(input.scope, input.planId);
+            const tracked = toTrackedPlan(stored);
+            if (!stored || !tracked) return { plan: null, changed: false };
+            accepted =
+              input.order > (refreshes.observed.get(key) ?? 0) &&
+              shareCoordinator?.isUnsharing(input.scope, input.planId) !==
+                true &&
+              tracked.share?.remoteId === input.remoteId;
+            if (!accepted) return { plan: stored, changed: false };
+            const existing = tracked.commentThreads ?? [];
+            const merged =
+              reevaluateCommentAnchors(
+                mergeRemoteCommentThreads(existing, incoming),
+                tracked.content,
+              ) ?? [];
+            if (JSON.stringify(merged) === JSON.stringify(existing)) {
+              refreshes.observed.set(key, input.order);
+              return { plan: stored, changed: false };
+            }
+            try {
+              const written = await bgEngine.replace(
+                input.scope,
+                input.planId,
+                storedPlanHash(stored),
+                { ...stored, commentThreads: merged },
+              );
+              refreshes.observed.set(key, input.order);
+              return { plan: written, changed: written !== null };
+            } catch (error) {
+              if (error instanceof CommentMergeUnsharing) {
+                accepted = false;
+                return {
+                  plan: await engine.get(input.scope, input.planId),
+                  changed: false,
+                };
+              }
+              if (
+                attempt >= 3 ||
+                !(error instanceof CanopyOperationError) ||
+                error.payload.code !== PLAN_ERROR_CODES.REVISION_CONFLICT
+              ) {
+                throw error;
+              }
+            }
+          }
+        } catch (error) {
+          if (error instanceof CommentMergeUnsharing) {
+            return {
+              plan: await engine.get(input.scope, input.planId),
+              changed: false,
+            };
+          }
+          throw error;
+        }
+      },
+    );
+    const tail = run.then(noop, noop);
+    refreshes.accepting.set(key, tail);
+    void tail.then(() => {
+      if (refreshes.accepting.get(key) === tail)
+        refreshes.accepting.delete(key);
+    });
+    return run;
+  }
+
+  if (options.shareSources) {
+    const coordinator = createSharedPlanSyncCoordinator({
+      sources: options.shareSources,
+      readPlan: (scope, planId) => engine.get(scope, planId),
+      engineFor: (check, engineOptions) =>
+        createPlanEngine({
+          statePath,
+          onContentChange: withContentDerivedFields,
+          admit: async (scope) => {
+            let release = (): void => undefined;
+            if (writes && !engineOptions?.fenceHeld) {
+              try {
+                release = writes.admitKey(
+                  worktreeDataFenceKey(scope.projectId, scope.worktreeId),
+                );
+              } catch (cause) {
+                throw admissionRefusal(cause);
+              }
+            }
+            try {
+              await backUp(scope);
+              await check?.();
+            } catch (error) {
+              release();
+              throw error;
+            }
+            return release;
+          },
+        }),
+      admitFence: writes
+        ? (scope): (() => void) => {
+            try {
+              return writes.admitKey(
+                worktreeDataFenceKey(scope.projectId, scope.worktreeId),
+              );
+            } catch (cause) {
+              throw admissionRefusal(cause);
+            }
+          }
+        : undefined,
+      nextCommentRefreshOrder,
+      drainCommentRefreshes: async (scope, planId): Promise<void> => {
+        const key = `${statePath(scope)}\0${planId}`;
+        while (refreshes.accepting.has(key)) {
+          await refreshes.accepting.get(key);
+        }
+      },
+      writeScope: writeScopeCheck,
+      supportedScope,
+      mergeRemoteComments: ({
+        scope,
+        planId,
+        remoteId,
+        commentThreads,
+        order,
+        fenceHeld,
+        assertCustody,
+      }) =>
+        mergeOrderedRemoteComments({
+          scope,
+          planId,
+          remoteId,
+          remoteThreads: commentThreads,
+          order: order ?? nextCommentRefreshOrder(),
+          fenceHeld,
+          assertCustody,
+        }),
+      ...(options.sharedPlans
+        ? {
+            pullLatestComments: async (
+              scope,
+              planId,
+              expectedAccountId,
+              expectedCredentialGeneration,
+              signal,
+            ): Promise<{
+              plan: StoredPlan | null;
+              changed: boolean;
+              remoteThreads?: unknown;
+            }> => {
+              const shared = options.sharedPlans;
+              if (!shared || signal?.aborted) {
+                return { plan: null, changed: false };
+              }
+              const current = toTrackedPlan(await engine.get(scope, planId));
+              if (signal?.aborted) return { plan: null, changed: false };
+              const remoteId = current?.share?.remoteId;
+              if (!remoteId) return { plan: null, changed: false };
+              const order = nextCommentRefreshOrder();
+              const { threads, credentialGeneration } = await readCommentPages(
+                shared.requests,
+                `${shared.apiPrefix}/plans/${encodeURIComponent(remoteId)}?view=comments`,
+                expectedAccountId,
+                signal,
+              );
+              if (
+                signal?.aborted ||
+                credentialGeneration !== expectedCredentialGeneration
+              ) {
+                throw cloudUnavailable();
+              }
+              const merged = await mergeOrderedRemoteComments({
+                scope,
+                planId,
+                remoteId,
+                remoteThreads: threads,
+                order,
+                assertCustody: async () => {
+                  if (signal?.aborted) throw cloudUnavailable();
+                  const now = await shared.requests.current();
+                  if (
+                    signal?.aborted ||
+                    now.kind !== 'ready' ||
+                    now.accountId !== expectedAccountId ||
+                    now.credentialGeneration !== credentialGeneration
+                  ) {
+                    throw cloudUnavailable();
+                  }
+                },
+              });
+              return { ...merged, remoteThreads: threads };
+            },
+          }
+        : {}),
+    });
+    shareCoordinator = coordinator;
+    options.onDispose?.(() => coordinator.dispose());
+  }
+
+  const shareUnavailableError = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: 'Canopy Cloud is not configured.',
+      details: {
+        cloudCode: 'cloud-not-configured',
+        writeSent: false,
+        stage: 'access',
+      },
+      retry: { kind: 'never' },
+    });
+
+  async function runImport(
+    params: PlanImportParams,
+    context: CanopyHandlerContext,
+  ): Promise<{ plan: PlanRecord }> {
+    const scope = writeScopeCheck(params.scope);
+    await supportedScope(scope);
+    const importSources = options.importSources;
+    if (!importSources) {
+      throw canopyUnavailableError(
+        'Plan import is unavailable on this daemon.',
+        { kind: 'never' },
+      );
+    }
+    if (
+      isAbsolute(params.path) ||
+      importSources.isHostAbsolute?.(params.path) === true
+    ) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import paths must be relative to the worktree.',
+      );
+    }
+    let target: Awaited<
+      ReturnType<CorePlanImportSources['resolveImportTarget']>
+    >;
+    try {
+      target = await importSources.resolveImportTarget({
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        repoId: params.repoId,
+        relativePath: params.path,
+      });
+    } catch (cause) {
+      if (cause instanceof CanopyOperationError) throw cause;
+      throw importPathRefusal(cause);
+    }
+    if (!isImportablePlanFileName(basename(target.resolvedFilePath))) {
+      throw importPathRefusal(
+        undefined,
+        'Only Markdown (.md) and plain text (.txt) plan documents can be imported.',
+      );
+    }
+    if (target.guardEntry) {
+      try {
+        await target.guardEntry();
+      } catch (cause) {
+        if (cause instanceof CanopyOperationError) throw cause;
+        throw importPathRefusal(cause);
+      }
+    }
+    const relativeToCwd = relative(target.cwd, target.resolvedFilePath);
+    if (!isStrictlyContained(target.cwd, target.resolvedFilePath)) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import path must stay inside the worktree.',
+      );
+    }
+    let realContainmentRoot: string;
+    let realCwd: string;
+    let realFilePath: string;
+    try {
+      realContainmentRoot = await realpath(
+        target.containmentRoot ?? target.cwd,
+      );
+      realCwd = await realpath(target.cwd);
+      realFilePath = await realpath(target.resolvedFilePath);
+    } catch (cause) {
+      throw importPathRefusal(cause);
+    }
+    if (
+      realCwd !== realContainmentRoot &&
+      !isStrictlyContained(realContainmentRoot, realCwd)
+    ) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import path must stay inside the worktree.',
+      );
+    }
+    if (!isStrictlyContained(realCwd, realFilePath)) {
+      throw importPathRefusal(
+        undefined,
+        'Plan import path must stay inside the worktree.',
+      );
+    }
+    if (!isImportablePlanFileName(basename(realFilePath))) {
+      throw importPathRefusal(
+        undefined,
+        'Only Markdown (.md) and plain text (.txt) plan documents can be imported.',
+      );
+    }
+    let content: string;
+    const os = importSources.os();
+    if (os === 'win32' || options.windowsFs) {
+      // The native reader confines the walk beneath the root it is handed and
+      // checks only that the root's handle still names that path. So the root
+      // must be the configured one, not where a reparse point at or above it
+      // leads: its resolved path must be its own path, name for name (only a
+      // drive letter's case may differ; a case-sensitive directory makes
+      // other case differences distinct names). The components are the
+      // resolved ones beneath it, already proven contained, each opened
+      // without following a reparse point, so a junction swapped in later
+      // reads `root-changed` or `unsafe-path`.
+      const configuredRoot = resolve(target.containmentRoot ?? target.cwd);
+      // The selected repository's directory too: a member reached through a
+      // reparse point (even to a case-only sibling inside the worktree) would
+      // read another repository's file under this one's sourceRepoId.
+      if (
+        !sameRootPath(configuredRoot, realContainmentRoot) ||
+        !sameRootPath(resolve(target.cwd), realCwd)
+      ) {
+        throw importPathRefusal(
+          undefined,
+          "Plans can't be imported from a worktree reached through a link or junction.",
+        );
+      }
+      const winSegments =
+        isStrictlyContained(configuredRoot, resolve(target.resolvedFilePath)) &&
+        isStrictlyContained(realContainmentRoot, realFilePath) &&
+        // Name for name: on a case-sensitive directory, relative() would map
+        // a case-only sibling onto a different file beneath the root.
+        extendsPathExactly(realContainmentRoot, realFilePath) &&
+        extendsPathExactly(realCwd, realFilePath) &&
+        (realCwd === realContainmentRoot ||
+          extendsPathExactly(realContainmentRoot, realCwd))
+          ? relative(realContainmentRoot, realFilePath)
+              .split(sep)
+              .filter(Boolean)
+          : [];
+      if (!options.windowsFs || winSegments.length === 0) {
+        throw importPathRefusal(
+          undefined,
+          'Plan import path must stay inside the worktree.',
+        );
+      }
+      const winRead = await options
+        .windowsFs()
+        .readWindow(
+          realContainmentRoot,
+          winSegments,
+          MAX_IMPORT_PLAN_BYTES,
+          'full',
+        );
+      if (
+        winRead.state !== 'present' ||
+        winRead.truncated ||
+        winRead.bytes.byteLength > MAX_IMPORT_PLAN_BYTES
+      ) {
+        throw importPathRefusal(
+          undefined,
+          'Plan import path must stay inside the worktree.',
+        );
+      }
+      return writer(context).create({
+        scope,
+        source: 'imported',
+        content: Buffer.from(winRead.bytes).toString('utf8'),
+        sourceFilePath: toPosixPath(relativeToCwd),
+        ...(target.sourceRepoId ? { sourceRepoId: target.sourceRepoId } : {}),
+        ...(params.initiationSource
+          ? { initiationSource: params.initiationSource }
+          : {}),
+      });
+    }
+    let handle: FileHandle | undefined;
+    try {
+      handle = await openContainedPlanFile(os, realCwd, realFilePath);
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || opened.size > BigInt(MAX_IMPORT_PLAN_BYTES)) {
+        throw importPathRefusal();
+      }
+      // Re-verify containment and bind the opened descriptor's (dev, ino)
+      // identity to the verified symlink-free path inside the worktree.
+      const reachedContainmentRoot = await realpath(
+        target.containmentRoot ?? target.cwd,
+      );
+      const reachedCwd = await realpath(target.cwd);
+      const reachedFilePath = await realpath(target.resolvedFilePath);
+      if (
+        reachedContainmentRoot !== realContainmentRoot ||
+        reachedCwd !== realCwd ||
+        reachedFilePath !== realFilePath ||
+        (reachedCwd !== reachedContainmentRoot &&
+          !isStrictlyContained(reachedContainmentRoot, reachedCwd)) ||
+        !isStrictlyContained(reachedCwd, reachedFilePath)
+      ) {
+        throw importPathRefusal(
+          undefined,
+          'Plan import path must stay inside the worktree.',
+        );
+      }
+      const reachedSegments = relative(realCwd, realFilePath)
+        .split(sep)
+        .filter(Boolean);
+      await verifyNoSymlinkComponents(realCwd, reachedSegments);
+      const reached = await lstat(realFilePath, { bigint: true });
+      if (
+        reached.isSymbolicLink() ||
+        !reached.isFile() ||
+        opened.ino === 0n ||
+        opened.dev !== reached.dev ||
+        opened.ino !== reached.ino
+      ) {
+        throw importPathRefusal(
+          undefined,
+          'Plan import path must stay inside the worktree.',
+        );
+      }
+      content = await readBoundedUtf8(handle, MAX_IMPORT_PLAN_BYTES);
+    } catch (cause) {
+      if (cause instanceof CanopyOperationError) throw cause;
+      throw importPathRefusal(cause);
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+    return writer(context).create({
+      scope,
+      source: 'imported',
+      content,
+      sourceFilePath: toPosixPath(relativeToCwd),
+      ...(target.sourceRepoId ? { sourceRepoId: target.sourceRepoId } : {}),
+      ...(params.initiationSource
+        ? { initiationSource: params.initiationSource }
+        : {}),
+    });
+  }
 
   return defineRuntimeModule({
     name: 'core.plan.read',
@@ -938,11 +1757,16 @@ export function createCorePlanReadModule(options: {
           CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'],
         'core.plan.delete':
           CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.delete'],
+        'core.plan.import':
+          CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.import'],
         'core.plan.record.write':
           CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS['core.plan.record.write'],
         ...CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
+        ...CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
       },
-      streams: {},
+      streams: {
+        ...CORE_PLAN_SHARE_STREAM_DEFINITIONS,
+      },
     },
     handlers: {
       queries,
@@ -950,17 +1774,45 @@ export function createCorePlanReadModule(options: {
         'core.plan.create': (params, context) =>
           creates.run(context, params, () => writer(context).create(params)),
         'core.plan.update': (params, context) =>
-          updates.run(context, params, () => writer(context).update(params)),
+          updates.run(context, params, async () => {
+            const result = await writer(context).update(params);
+            if (result.plan && shareCoordinator) {
+              const latest = await engine.get(params.scope, result.plan.id);
+              if (latest) shareCoordinator.onPlanMutated(latest);
+            }
+            return result;
+          }),
         'core.plan.delete': (params, context) =>
           deletes.run(context, params, () => writer(context).delete(params)),
+        'core.plan.import': (params, context) =>
+          imports.run(context, params, () => runImport(params, context)),
         'core.plan.record.write': (params, context) =>
-          recordWrites.run(context, params, () =>
-            writer(context).recordWrite(params),
-          ),
+          recordWrites.run(context, params, async () => {
+            const result = await writer(context).recordWrite(params);
+            if (
+              shareCoordinator &&
+              (params.write.kind === 'diagram' ||
+                params.write.kind === 'removeDataModelDiagram') &&
+              result.plan &&
+              isStoredPlan(result.plan)
+            ) {
+              shareCoordinator.onPlanMutated(result.plan);
+            }
+            return result;
+          }),
         'core.plan.comments.save': (params, context) =>
-          commentSaves.run(context, params, () =>
-            writer(context).commentsSave(params),
-          ),
+          commentSaves.run(context, params, async () => {
+            const result = await writer(context).commentsSave(params);
+            if (
+              shareCoordinator &&
+              result.outcome === 'applied' &&
+              result.plan &&
+              isStoredPlan(result.plan)
+            ) {
+              shareCoordinator.onPlanMutated(result.plan);
+            }
+            return result;
+          }),
         'core.plan.comments.refresh': (params, context) =>
           // A key's replay is bound to the account its Cloud read was for.
           commentRefreshes.run(
@@ -971,6 +1823,13 @@ export function createCorePlanReadModule(options: {
                 throw canopyInvalidArgumentError(
                   'A refresh needs a commit token.',
                 );
+              if (
+                shareCoordinator?.isUnsharing(params.scope, params.planId) ===
+                true
+              ) {
+                const stored = await engine.get(params.scope, params.planId);
+                return { plan: stored, changed: false };
+              }
               const stage =
                 params.commitToken &&
                 planRefreshStage(options.dataRoot, params.commitToken);
@@ -980,8 +1839,70 @@ export function createCorePlanReadModule(options: {
               );
             },
           ),
+        'core.plan.share': (params, context) =>
+          shares.run(
+            context,
+            { ...params, account: context.metadata.expectedCloudAccountId },
+            async () => {
+              if (!shareCoordinator) throw shareUnavailableError();
+              return shareCoordinator.share(params, context);
+            },
+          ),
+        'core.plan.unshare': (params, context) =>
+          unshares.run(
+            context,
+            { ...params, account: context.metadata.expectedCloudAccountId },
+            async () => {
+              if (!shareCoordinator) throw shareUnavailableError();
+              return shareCoordinator.unshare(params, context);
+            },
+          ),
+        'core.plan.share.sync': (params, context) =>
+          shareSyncs.run(context, params, async () => {
+            if (!shareCoordinator) return { queued: false };
+            return shareCoordinator.queueSync(params.scope, params.planId);
+          }),
       },
-      streams: {},
+      streams: {
+        'core.plan.share.events': (
+          params,
+          context,
+          sink,
+        ): Promise<() => void> => {
+          if (context.signal.aborted || !shareCoordinator) {
+            return Promise.resolve((): void => undefined);
+          }
+          let open = true;
+          let unsubscribe: (() => void) | undefined;
+          const cleanup = (): void => {
+            open = false;
+            context.signal.removeEventListener('abort', cleanup);
+            unsubscribe?.();
+            unsubscribe = undefined;
+          };
+          try {
+            unsubscribe = shareCoordinator.subscribeEvents(
+              (event: PlanShareEvent, cursor) => {
+                if (!open) return;
+                if (sink.emitAt(cursor, event) === null) {
+                  cleanup();
+                }
+              },
+              params.cursor ?? null,
+            );
+          } catch (error) {
+            return Promise.reject(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+          }
+          if (!open) {
+            cleanup();
+            return Promise.resolve((): void => undefined);
+          }
+          context.signal.addEventListener('abort', cleanup, { once: true });
+          return Promise.resolve(cleanup);
+        },
+      },
     },
   });
 }

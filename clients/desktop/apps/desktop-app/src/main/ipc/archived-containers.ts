@@ -50,7 +50,14 @@ import {
   setArchivedContainerLocked,
   withArchivedWorkspaceOperationLock,
 } from '../lib/archived-containers';
-import { refreshArchivedPullRequestsInDaemon } from '../lib/daemon-archive-list-route';
+import {
+  listArchivedContainerChangesInDaemon,
+  listArchivedContainerSummariesInDaemon,
+  readArchivedContainerChangeDiffInDaemon,
+  readArchivedContainerChatInDaemon,
+  refreshArchivedPullRequestsInDaemon,
+} from '../lib/daemon-archive-list-route';
+import { readRetainedEntryCost } from '../cost-index/lifecycle';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { restoreArchivedContainer } from '../lib/archived-container-restore';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
@@ -59,13 +66,11 @@ import {
   projectedWorkspaceLifecycleCommands,
 } from '../canopy-runtime/workspace-lifecycle-dispatch';
 import type { DesktopIpcCallerResolver } from './file-tree';
-import { listAttachmentsInDir } from '../lib/agent-attachments';
 import { RESTORE_WINDOW_MS, toArchivedChatSummary } from '../lib/chat-archives';
-import { readArchivedContainerChatInDaemon } from '../lib/daemon-archive-list-route';
 import { archivedTabForDisplay } from '../canopy-runtime/daemon-chat-archive-route';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
-import { getArchivedContainerAttachmentsDir } from '../lib/paths';
 import {
+  listArchivedAttachmentsOnDaemon,
   listArchivedExecutionsOnDaemon,
   listArchivedPlansOnDaemon,
   readArchivedExecutionOnDaemon,
@@ -412,10 +417,13 @@ export function registerArchivedContainerHandlers(
     dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>;
     resolveCaller: DesktopIpcCallerResolver;
   },
-  changesService: ArchivedContainerChangesService = getArchivedContainerChangesService(),
+  changesService?: ArchivedContainerChangesService,
 ): void {
-  // CAN-9912: only a verified local window reads an archive's chats on the
-  // daemon; a Remote Control bridge or any other sender reads in process.
+  const useDefaultChangesService = changesService === undefined;
+  const resolvedChangesService =
+    changesService ?? getArchivedContainerChangesService();
+  // CAN-9912: only a verified local window reads an archive on the daemon;
+  // a Remote Control bridge or any other sender reads in process.
   const routesChatsToDaemon = (event: IpcMainInvokeEvent): boolean => {
     try {
       return isDaemonRoutableCaller(runtime.resolveCaller(event));
@@ -426,15 +434,69 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainersListRequest],
     ArchivedContainersListResponse
-  >(IPC_CHANNELS.archivedContainersList, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersList, async (event, request) => {
     validateId(request.projectId, 'projectId');
+    const routed = !routesChatsToDaemon(event)
+      ? null
+      : await listArchivedContainerSummariesInDaemon(request.projectId);
+    if (routed) {
+      if (routed.expiredIds.length > 0) {
+        const {
+          hasExpiredPurgeToAttempt,
+          purgeExpiredArchivedContainersForWorkspace,
+        } = await import('../lib/archived-container-retention');
+        if (hasExpiredPurgeToAttempt(request.projectId, routed.expiredIds)) {
+          await purgeExpiredArchivedContainersForWorkspace(
+            request.projectId,
+            Date.now(),
+            { skipRecentFailures: true },
+          );
+        }
+      }
+      const needsMeasurement = routed.containers.some(
+        (container) =>
+          container.diskUsage === undefined ||
+          (container.version === 2 &&
+            container.diskUsage.gitBytesComplete !== true),
+      );
+      if (needsMeasurement) {
+        const { scheduleArchivedContainerDiskUsage } =
+          await import('../lib/archived-container-disk-usage');
+        for (const container of routed.containers) {
+          if (container.diskUsage === undefined) {
+            scheduleArchivedContainerDiskUsage(request.projectId, container.id);
+          } else if (
+            container.version === 2 &&
+            container.diskUsage.gitBytesComplete !== true
+          ) {
+            scheduleArchivedContainerDiskUsage(
+              request.projectId,
+              container.id,
+              { retryIncomplete: true },
+            );
+          }
+        }
+      }
+      return Promise.all(
+        routed.containers.map(async (container) => {
+          const read = await readRetainedEntryCost(
+            container.projectId,
+            container.id,
+            container.createdAt,
+          );
+          return read?.observedCostUsd === null || read === null
+            ? container
+            : { ...container, observedCostUsd: read.observedCostUsd };
+        }),
+      );
+    }
     return listArchivedContainers(request.projectId);
   });
 
   registerIpcHandler<
     [ArchivedContainerListChangesRequest],
     ArchivedContainerListChangesResponse
-  >(IPC_CHANNELS.archivedContainersListChanges, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersListChanges, async (event, request) => {
     validateListChangesRequest(request);
     const safeRequest: ArchivedContainerListChangesRequest = {
       projectId: request.projectId,
@@ -442,7 +504,12 @@ export function registerArchivedContainerHandlers(
       ...(request.cursor !== undefined ? { cursor: request.cursor } : {}),
       ...(request.limit !== undefined ? { limit: request.limit } : {}),
     };
-    const response = await changesService.listChanges(safeRequest);
+    const response =
+      useDefaultChangesService && routesChatsToDaemon(event)
+        ? await listArchivedContainerChangesInDaemon(safeRequest, () =>
+            resolvedChangesService.listChanges(safeRequest),
+          )
+        : await resolvedChangesService.listChanges(safeRequest);
     return sanitizeListChangesResponse(
       response,
       safeRequest.limit ?? ARCHIVED_CONTAINER_CHANGES_DEFAULT_PAGE_SIZE,
@@ -452,7 +519,7 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerReadChangeDiffRequest],
     ArchivedContainerReadChangeDiffResponse
-  >(IPC_CHANNELS.archivedContainersReadChangeDiff, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersReadChangeDiff, async (event, request) => {
     validateIdentity(request);
     validateArchivedRepoId(request.repoId);
     validateArchivedFilePath(request.filePath);
@@ -462,7 +529,12 @@ export function registerArchivedContainerHandlers(
       repoId: request.repoId,
       filePath: request.filePath,
     };
-    const response = await changesService.readChangeDiff(safeRequest);
+    const response =
+      useDefaultChangesService && routesChatsToDaemon(event)
+        ? await readArchivedContainerChangeDiffInDaemon(safeRequest, () =>
+            resolvedChangesService.readChangeDiff(safeRequest),
+          )
+        : await resolvedChangesService.readChangeDiff(safeRequest);
     return sanitizeReadChangeDiffResponse(response, safeRequest.filePath);
   });
 
@@ -624,17 +696,12 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerIdentityRequest],
     ArchivedContainerListAttachmentsResponse
-  >(IPC_CHANNELS.archivedContainersListAttachments, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersListAttachments, async (event, request) => {
     validateIdentity(request);
-    await readArchivedContainerManifest(request.projectId, request.containerId);
-    return {
-      attachments: await listAttachmentsInDir(
-        getArchivedContainerAttachmentsDir(
-          request.projectId,
-          request.containerId,
-        ),
-      ),
-    };
+    return listArchivedAttachmentsOnDaemon(event.sender, {
+      projectId: request.projectId,
+      containerId: request.containerId,
+    });
   });
 
   registerIpcHandler<

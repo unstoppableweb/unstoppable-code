@@ -15,6 +15,13 @@ import {
  * also takes the digest form, so every stored item stays addressable. Each
  * item has exactly one ID. IDs never hold host paths, and the requested
  * workspace ID is encoded as given.
+ *
+ * A Cowork attachment ID the daemon issues is exact-bound:
+ * `attachment:=<workspaceId>@<generation>:<key>`. `=` marks it (percent
+ * encoding always escapes `=`, so no legacy ID starts with it), and since an
+ * exact ID never names a worktree, the `@` part is the 16-hex generation of
+ * the workspace instance it was listed from. A workspace ID can be reused
+ * after a detach; the generation cannot, so a stale ID names no item.
  */
 
 export interface CoreWorkspaceItemScope {
@@ -30,9 +37,19 @@ export type CoreWorkspaceItemKey =
 export interface CoreWorkspaceItemRef extends CoreWorkspaceItemScope {
   readonly kind: CoreWorkspaceItemKind;
   readonly key: CoreWorkspaceItemKey;
+  readonly exactWorkspace?: true;
+  /** The workspace instance an exact ID is bound to; set with `exactWorkspace`. */
+  readonly generation?: string;
+}
+
+/** Binding of an exact ID: the exact marker and its workspace generation. */
+export interface CoreWorkspaceItemExactBinding {
+  readonly exactWorkspace?: boolean;
+  readonly generation?: string;
 }
 
 export const CORE_WORKSPACE_ITEM_ID_MAX_LENGTH = 512;
+const GENERATION_PATTERN = /^[0-9a-f]{16}$/;
 const DIGEST_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 function isKind(value: string): value is CoreWorkspaceItemKind {
@@ -60,17 +77,32 @@ function decodePart(part: string): string | null {
 
 function scopePrefix(
   kind: CoreWorkspaceItemKind,
-  scope: CoreWorkspaceItemScope,
+  scope: CoreWorkspaceItemScope & CoreWorkspaceItemExactBinding,
 ): string {
-  const worktree =
-    scope.worktreeId === null ? '' : `@${encodeURIComponent(scope.worktreeId)}`;
-  return `${kind}:${encodeURIComponent(scope.workspaceId)}${worktree}:`;
+  const ex = scope.exactWorkspace ? '=' : '';
+  const suffix = scope.exactWorkspace
+    ? `@${scope.generation ?? ''}`
+    : scope.worktreeId === null
+      ? ''
+      : `@${encodeURIComponent(scope.worktreeId)}`;
+  return `${kind}:${ex}${encodeURIComponent(scope.workspaceId)}${suffix}:`;
 }
 
-type CoreWorkspaceItemIdInput = CoreWorkspaceItemScope & {
-  readonly kind: CoreWorkspaceItemKind;
-  readonly name: string;
-};
+type CoreWorkspaceItemIdInput = CoreWorkspaceItemScope &
+  CoreWorkspaceItemExactBinding & {
+    readonly kind: CoreWorkspaceItemKind;
+    readonly name: string;
+  };
+
+const badScope = (i: CoreWorkspaceItemIdInput): boolean =>
+  !i.workspaceId ||
+  i.worktreeId === '' ||
+  Boolean(
+    i.exactWorkspace &&
+    (i.kind !== 'attachment' ||
+      i.worktreeId ||
+      !GENERATION_PATTERN.test(i.generation ?? '')),
+  );
 
 /** The percent-encoded name, or null for a string with a lone surrogate. */
 function encodeName(name: string): string | null {
@@ -93,7 +125,7 @@ function digestedId(input: CoreWorkspaceItemIdInput): string | null {
 export function encodeWorkspaceItemId(
   input: CoreWorkspaceItemIdInput,
 ): string | null {
-  if (input.workspaceId === '' || input.worktreeId === '') return null;
+  if (badScope(input)) return null;
   const encoded = isWorkspaceItemName(input.name)
     ? encodeName(input.name)
     : null;
@@ -112,7 +144,7 @@ export function encodeWorkspaceItemId(
 export function encodeStoredWorkspaceItemId(
   input: CoreWorkspaceItemIdInput,
 ): string | null {
-  if (input.workspaceId === '' || input.worktreeId === '') return null;
+  if (badScope(input)) return null;
   if (input.name === '' || input.name === '.' || input.name === '..')
     return null;
   return encodeWorkspaceItemId(input) ?? digestedId(input);
@@ -129,9 +161,14 @@ export function decodeWorkspaceItemId(
   const scopeParts = scopePart.split('@');
   if (scopeParts.length > 2 || scopeParts.some((part) => part === ''))
     return null;
-  const workspaceId = decodePart(scopeParts[0]);
-  const worktreeId = scopeParts.length === 2 ? decodePart(scopeParts[1]) : null;
-  if (workspaceId === null || (scopeParts.length === 2 && worktreeId === null))
+  const [w0, w1] = scopeParts;
+  const ex = (kind === 'attachment' && w0[0] === '=') || undefined;
+  // An exact ID's `@` part is its workspace generation, never a worktree.
+  const generation = ex ? w1 : undefined;
+  if (ex && !GENERATION_PATTERN.test(generation ?? '')) return null;
+  const workspaceId = decodePart(ex ? w0.slice(1) : w0);
+  const worktreeId = w1 && !ex ? decodePart(w1) : null;
+  if (!workspaceId || (scopeParts.length === 2 && !ex && worktreeId === null))
     return null;
   let key: CoreWorkspaceItemKey;
   if (keyPart.startsWith('#')) {
@@ -142,13 +179,19 @@ export function decodeWorkspaceItemId(
     const name = decodePart(keyPart);
     if (name === null || !isWorkspaceItemName(name)) return null;
     // A name that fits is always spelled out, so each item has one ID.
-    if (
-      encodeWorkspaceItemId({ kind, workspaceId, worktreeId, name }) !== itemId
-    )
-      return null;
+    const check = {
+      kind,
+      workspaceId,
+      worktreeId,
+      name,
+      exactWorkspace: ex,
+      generation,
+    };
+    if (encodeWorkspaceItemId(check) !== itemId) return null;
     key = { form: 'name', name };
   }
-  return { kind, workspaceId, worktreeId, key };
+  const ref = { kind, workspaceId, worktreeId, key };
+  return ex ? { ...ref, exactWorkspace: ex, generation } : ref;
 }
 
 /**
@@ -180,6 +223,8 @@ export function workspaceItemRefMatches(
     workspaceId: ref.workspaceId,
     worktreeId: ref.worktreeId,
     name,
+    exactWorkspace: ref.exactWorkspace,
+    generation: ref.generation,
   });
   if (id === null) return false;
   const digested = id.charAt(scopePrefix(ref.kind, ref).length) === '#';

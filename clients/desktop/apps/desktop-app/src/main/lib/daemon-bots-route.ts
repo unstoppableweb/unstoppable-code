@@ -65,6 +65,7 @@ import {
   type BotApprovalRow,
   type BotEventsItem,
   type BotGetParams,
+  type BotHeldTasksListResult,
   type BotLegacyMigrationGetResult,
   type BotLegacyMigrationListing,
   type BotLegacyMigrationRunParams,
@@ -86,11 +87,14 @@ import {
   type BotProposer,
   type BotRecord,
   type BotResult,
+  type BotRoutineUndoView,
   type BotSetPinsParams,
   type BotSettingsGetParams,
   type BotSettingsGetResult,
   type BotSettingsSaveParams,
   type BotSettingsSaveResult,
+  type BotSharedUpdateApplyParams,
+  type BotSharedUpdateApplyResult,
   type BotSharedUpdateDismissParams,
   type BotSharedUpdateDismissResult,
   type BotSharedUpdatesCheckParams,
@@ -103,6 +107,7 @@ import {
   type CanopyErrorPayload,
   type WorkerPipelineHostRequest,
   BOT_ARCHIVE_SHARE_REFUSALS,
+  normalizeBotWorkAtOnce,
 } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -1121,11 +1126,39 @@ function ownerOk(
 
 const BOTS_DISABLED_OWNER_MESSAGE =
   'Bots are unavailable while the experiment is off.';
+const OWNER_REQUEST_CANCELLED_MESSAGE = 'Desktop owner request was cancelled.';
 
 const botOwnerHandler = async (
   envelope: WorkerPipelineHostRequest,
+  signal?: AbortSignal,
 ): Promise<DaemonPipelineOwnerAnswer> => {
   const req = envelope.request;
+  const controller = new AbortController();
+  const onAbort = (): void => {
+    controller.abort();
+  };
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  const deadlineMs =
+    typeof envelope.deadlineAt === 'string'
+      ? Date.parse(envelope.deadlineAt)
+      : Number.NaN;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  if (Number.isFinite(deadlineMs)) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      controller.abort();
+    } else {
+      deadlineTimer = setTimeout(() => controller.abort(), remaining);
+      deadlineTimer.unref?.();
+    }
+  }
+  const requestSignal = controller.signal;
   try {
     switch (req.action) {
       case 'owner.bots.provisionPrimary': {
@@ -1191,6 +1224,211 @@ const botOwnerHandler = async (
           kind: 'bots.sharedUpdates.review',
           ...(await reviewSharedBotUpdateForDaemon(req.botId)),
         });
+      }
+      case 'owner.bots.sharedUpdates.apply': {
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const { applySharedBotUpdateForDaemon } =
+          await import('../bots/share/main-bot-update');
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        return ownerOk({
+          kind: 'bots.sharedUpdates.apply',
+          ...(await applySharedBotUpdateForDaemon(
+            req.botId,
+            req.expectedLatestContentHash,
+            requestSignal,
+          )),
+        });
+      }
+      case 'owner.bots.heldTasks.list': {
+        if (!isBotsExperimentEnabled())
+          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
+        const { listWaitingHeldTasks } = await import('../bots/bot-work-limit');
+        const tasks = await listWaitingHeldTasks();
+        return ownerOk({
+          kind: 'bots.heldTasks.list',
+          tasks: tasks.map((task) => ({
+            botId: task.botId,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            workAtOnce: normalizeBotWorkAtOnce(task.workAtOnce),
+            ...(task.firstMessage === undefined
+              ? {}
+              : { firstMessage: task.firstMessage }),
+          })),
+        });
+      }
+      case 'owner.bots.routineUndo.canResume': {
+        if (!isBotsExperimentEnabled())
+          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
+        const { canResumeRoutineForDaemon } =
+          await import('../automations/routine-change-undo');
+        return ownerOk({
+          kind: 'bots.routineUndo.canResume',
+          state: await canResumeRoutineForDaemon(req.botId, req.routineId),
+        });
+      }
+      case 'owner.bots.routineUndo.restore': {
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        if (!isBotsExperimentEnabled())
+          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
+        const { restoreRoutineForDaemon } =
+          await import('../automations/routine-change-undo');
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const entry =
+          req.entry.undo.kind !== 'update'
+            ? { ...req.entry, undo: req.entry.undo }
+            : {
+                ...req.entry,
+                undo: {
+                  ...req.entry.undo,
+                  before: {
+                    ...(req.entry.undo.before.name !== undefined
+                      ? { name: req.entry.undo.before.name }
+                      : {}),
+                    ...(req.entry.undo.before.enabled !== undefined
+                      ? { enabled: req.entry.undo.before.enabled }
+                      : {}),
+                    ...(req.entry.undo.before.schedule !== undefined
+                      ? {
+                          schedule: Object.fromEntries(
+                            Object.entries(req.entry.undo.before.schedule),
+                          ),
+                        }
+                      : {}),
+                    ...(req.entry.undo.before.action !== undefined
+                      ? {
+                          action: Object.fromEntries(
+                            Object.entries(req.entry.undo.before.action),
+                          ),
+                        }
+                      : {}),
+                  },
+                },
+              };
+        return ownerOk({
+          kind: 'bots.routineUndo.restore',
+          outcome: await restoreRoutineForDaemon(entry, requestSignal),
+        });
+      }
+      case 'owner.bots.shareImport.resolvePlugins': {
+        const { resolveSharedBotPluginsCacheOnly } =
+          await import('../bots/share/main-bot-share-import');
+        const plugins = await resolveSharedBotPluginsCacheOnly(req.refs);
+        return ownerOk({
+          kind: 'bots.shareImport.resolvePlugins',
+          plugins:
+            plugins === null
+              ? null
+              : {
+                  missingRefs: [...plugins.missingRefs],
+                  uninstallableRefs: [...plugins.uninstallableRefs],
+                  present: [...plugins.present],
+                },
+        });
+      }
+      case 'owner.bots.shareImport.recordSharedRefs': {
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const { recordSharedPluginRefs } =
+          await import('../plugins/plugin-service');
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        await recordSharedPluginRefs(req.refs);
+        return ownerOk({ kind: 'bots.shareImport.recordSharedRefs' });
+      }
+      case 'owner.bots.shareImport.installPlugins': {
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const { installSharedBotPlugins } =
+          await import('../bots/share/main-bot-share-import');
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const outcomes = await installSharedBotPlugins(req.refs, requestSignal);
+        return ownerOk({
+          kind: 'bots.shareImport.installPlugins',
+          outcomes: [...outcomes],
+        });
+      }
+      case 'owner.bots.shareImport.createRoutine': {
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        const { createSharedBotRoutineFromWire } =
+          await import('../bots/share/main-bot-share-import');
+        if (requestSignal.aborted)
+          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+        return ownerOk({
+          kind: 'bots.shareImport.createRoutine',
+          outcome: await createSharedBotRoutineFromWire(
+            req.request,
+            req.key,
+            requestSignal,
+          ),
+        });
+      }
+      case 'owner.bots.shareImport.workflow': {
+        const { sharedWorkflowStores } =
+          await import('../bots/share/main-bot-share-import');
+        switch (req.call.op) {
+          case 'hasRoutine':
+            return ownerOk({
+              kind: 'bots.shareImport.workflow',
+              result: {
+                op: 'hasRoutine',
+                exists: await sharedWorkflowStores.hasRoutine(req.call.key),
+              },
+            });
+          case 'readPipeline': {
+            const pipeline = await sharedWorkflowStores.readPipeline(
+              req.call.pipelineId,
+            );
+            return ownerOk({
+              kind: 'bots.shareImport.workflow',
+              result: {
+                op: 'readPipeline',
+                pipeline:
+                  pipeline === null
+                    ? null
+                    : {
+                        ...(pipeline.rawContent === undefined
+                          ? {}
+                          : { rawContent: pipeline.rawContent }),
+                        ...(pipeline.owner === undefined
+                          ? {}
+                          : { owner: pipeline.owner }),
+                      },
+              },
+            });
+          }
+          case 'savePipeline':
+            if (requestSignal.aborted)
+              return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+            await sharedWorkflowStores.savePipeline({
+              pipelineId: req.call.pipelineId,
+              name: req.call.name,
+              rawContent: req.call.rawContent,
+            });
+            return ownerOk({
+              kind: 'bots.shareImport.workflow',
+              result: { op: 'savePipeline' },
+            });
+          case 'claimPipeline':
+            if (requestSignal.aborted)
+              return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
+            await sharedWorkflowStores.claimPipeline(
+              req.call.key,
+              req.call.pipelineId,
+            );
+            return ownerOk({
+              kind: 'bots.shareImport.workflow',
+              result: { op: 'claimPipeline' },
+            });
+          default:
+            return ownerFailure('Unsupported workflow routine request.');
+        }
       }
       // The owner cloud transport (CAN-9910 B4b): main keeps the cloud
       // credential and reads the share for core-daemon's update check.
@@ -1846,6 +2084,9 @@ const botOwnerHandler = async (
   } catch (error) {
     logBotsWarn(`Failed Bot owner request ${req.action}.`, error);
     return ownerFailure(`Failed Bot owner request ${req.action}.`);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
   }
 };
 
@@ -2121,7 +2362,10 @@ async function runDaemonWrite<Client extends DaemonBotsClientShape, Result>(
   invoke: (client: Client) => Promise<Result>,
   inProcess: () => Promise<Result>,
   /** `null`: a write no listener needs to hear about. */
-  onSuccessEvent: BotEventsItem | null,
+  onSuccessEvent:
+    | BotEventsItem
+    | ((result: Result) => BotEventsItem | null)
+    | null,
   onUnavailable: () => Promise<Result> = botsDaemonUnavailable,
 ): Promise<Result> {
   const client = await openDaemonBotsClient(acquireClient, operation);
@@ -2137,8 +2381,13 @@ async function runDaemonWrite<Client extends DaemonBotsClientShape, Result>(
   } catch (error) {
     throw toPostSendWriteError(error, client.signal.aborted, keyed);
   }
-  if (sharedEventsStream === null && onSuccessEvent !== null)
-    emitLocalBotEvent(onSuccessEvent);
+  if (sharedEventsStream === null && onSuccessEvent !== null) {
+    const event =
+      typeof onSuccessEvent === 'function'
+        ? onSuccessEvent(result)
+        : onSuccessEvent;
+    if (event !== null) emitLocalBotEvent(event);
+  }
   return result;
 }
 
@@ -2613,6 +2862,50 @@ export function reviewSharedBotUpdateInDaemon(
     getReadyOwnerClient,
     'core.bots.sharedUpdates.review',
     (client) => client.query('core.bots.sharedUpdates.review', params),
+    inProcess,
+    failClosed,
+  );
+}
+
+/**
+ * Apply update of a shared Bot's copy (CAN-9529 S7b / CAN-9910). core-daemon
+ * delegates the copy's write to Electron main (`owner.bots.sharedUpdates.apply`),
+ * updates its own update cache from what the read saw, and announces
+ * `updates_changed`.
+ */
+export function applySharedBotUpdateInDaemon(
+  params: BotSharedUpdateApplyParams,
+  inProcess: () => Promise<BotSharedUpdateApplyResult>,
+): Promise<BotSharedUpdateApplyResult> {
+  return runDaemonWrite(
+    getReadyOwnerClient,
+    'core.bots.sharedUpdates.apply',
+    false,
+    (client) =>
+      client.instruction('core.bots.sharedUpdates.apply', params, {
+        signal: client.signal,
+      }),
+    inProcess,
+    (result) =>
+      result.status === 'applied'
+        ? { kind: 'updates_changed', botId: params.botId }
+        : null,
+  );
+}
+
+/**
+ * Lists the Bot tasks currently held for a free slot (CAN-10290 S3 / CAN-9910).
+ * core-daemon asks main's held-start store over `owner.bots.heldTasks.list`
+ * over the proven owner session.
+ */
+export function listBotHeldTasksInDaemon(
+  inProcess: () => Promise<BotHeldTasksListResult>,
+  failClosed: boolean,
+): Promise<BotHeldTasksListResult> {
+  return runDaemonRead(
+    getReadyOwnerClient,
+    'core.bots.heldTasks.list',
+    (client) => client.query('core.bots.heldTasks.list', {}),
     inProcess,
     failClosed,
   );
@@ -3392,7 +3685,10 @@ export async function getBotProposalViewInDaemon(
 }
 
 export async function answerBotProposalInDaemon(
-  params: Exclude<BotProposalAnswerParams, { answer: 'set_always_allow' }>,
+  params: Exclude<
+    BotProposalAnswerParams,
+    { answer: 'set_always_allow' | 'undo_routine' }
+  >,
 ): Promise<BotProposalAnswerResult> {
   if (!isBotsExperimentEnabled()) {
     return { view: null, error: 'unavailable' };
@@ -3421,6 +3717,82 @@ export async function answerBotProposalInDaemon(
           : clientAborted || proposalError?.outcomeUnknown
             ? 'outcome_unknown'
             : 'try_again',
+      };
+    },
+  );
+}
+
+/**
+ * CAN-9953 / CAN-9910: reads a card-free routine-change undo view from
+ * core-daemon (`core.bots.proposals.get` kind `routine_undo`).
+ */
+export async function getBotRoutineUndoInDaemon(
+  chatId: string,
+  undoId: string,
+): Promise<BotRoutineUndoView> {
+  if (!isBotsExperimentEnabled()) return { state: null, error: null };
+  return runDaemonBotsRead(
+    getReadyOwnerClient,
+    'core.bots.proposals.get',
+    async (client) => {
+      const result = await client.query('core.bots.proposals.get', {
+        kind: 'routine_undo',
+        chatId,
+        undoId,
+      });
+      return result.kind === 'routine_undo'
+        ? result.view
+        : { state: null, error: null };
+    },
+    () => ({ state: null, error: null }),
+    () => ({ state: null, error: null }),
+  );
+}
+
+/**
+ * CAN-9953 / CAN-9910: undoes a card-free routine change through core-daemon
+ * (`core.bots.proposals.answer` answer `undo_routine`), which owns the undo
+ * store and calls main to restore the routine.
+ */
+export async function undoBotRoutineChangeInDaemon(
+  chatId: string,
+  undoId: string,
+): Promise<BotRoutineUndoView> {
+  if (!isBotsExperimentEnabled()) {
+    return { state: null, error: 'unavailable' };
+  }
+  return runDaemonBotsWrite(
+    getReadyOwnerClient,
+    'core.bots.proposals.answer',
+    async (client) => {
+      const result = await client.instruction(
+        'core.bots.proposals.answer',
+        { answer: 'undo_routine', chatId, undoId },
+        { signal: client.signal },
+      );
+      if (result.routineUndo !== undefined) return result.routineUndo;
+      return {
+        state: null,
+        error:
+          result.error === 'unavailable' ||
+          result.error === 'undo_changed' ||
+          result.error === 'undo_gone'
+            ? result.error
+            : 'try_again',
+      };
+    },
+    () => ({ state: 'available', error: 'try_again' }),
+    () => ({ state: 'available', error: 'try_again' }),
+    (error) => {
+      const proposalError = extractProposalFailure(error);
+      const unavailable =
+        proposalError?.reason === 'experiment_off' ||
+        ((error instanceof CanopyClientError ||
+          error instanceof CanopyOperationError) &&
+          error.payload.kind === 'capability_unavailable');
+      return {
+        state: unavailable ? null : 'available',
+        error: unavailable ? 'unavailable' : 'try_again',
       };
     },
   );

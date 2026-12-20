@@ -823,6 +823,12 @@ export function createCoreAgentSharingModule(
           }
           const installMissing = params.installMissing === true;
           await host.assertBaseModel(detail.agent.baseModel, context.signal);
+          // Before resolvePluginRefs, which installs: a refused device MCP
+          // read then leaves nothing installed (CAN-10595).
+          const mcpServerRefs =
+            installMissing && detail.package
+              ? await host.resolvePackageMcpRefs(detail.package, context.signal)
+              : undefined;
           const resolved = await host.resolvePluginRefs(
             {
               refs: installRefs ?? detail.agent.plugins,
@@ -840,10 +846,6 @@ export function createCoreAgentSharingModule(
               retry: { kind: 'never' },
             });
           }
-          const mcpServerRefs =
-            installMissing && detail.package
-              ? await host.resolvePackageMcpRefs(detail.package, context.signal)
-              : undefined;
           const pluginSelections = {
             ...resolved.selections,
             ...(mcpServerRefs !== undefined ? { mcpServerRefs } : {}),

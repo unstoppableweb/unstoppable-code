@@ -2,6 +2,8 @@ import {
   BOT_GRANTS,
   BOT_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
+  type BotSharedUpdateApplyParams,
+  type BotSharedUpdateApplyResult,
   type BotSharedUpdateDismissParams,
   type BotSharedUpdateDismissResult,
   type BotSharedUpdateReviewParams,
@@ -51,6 +53,8 @@ export type SharedBotUpdateReviewRead =
 export const CORE_BOTS_SHARED_UPDATES_INSTRUCTION_DEFINITIONS = {
   'core.bots.sharedUpdates.dismiss':
     BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.dismiss'],
+  'core.bots.sharedUpdates.apply':
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.apply'],
 } as const;
 
 /**
@@ -94,6 +98,17 @@ export interface CoreBotsSharedUpdatesModuleOptions {
     readonly review: BotSharedUpdateReviewResult;
     readonly read: SharedBotUpdateReviewRead | null;
   } | null>;
+  /**
+   * Apply update, made by Electron main (routine writes are main's
+   * automations), with what its read found; null when no owner answers.
+   */
+  readonly ownerApply?: (
+    botId: BotId,
+    expectedLatestContentHash: string,
+  ) => Promise<{
+    readonly result: BotSharedUpdateApplyResult;
+    readonly read: SharedBotUpdateReviewRead | null;
+  } | null>;
   readonly logCheckFailure: (error: unknown) => void;
   readonly now?: () => number;
 }
@@ -132,6 +147,22 @@ export function createCoreBotsSharedUpdatesModule(
     logCheckFailure: options.logCheckFailure,
     now: options.now ?? ((): number => Date.now()),
   });
+  // Monotonic observation generation per Bot so a late Apply reply cannot
+  // overwrite a newer update observation (e.g. a concurrent check seeing V3
+  // while Apply wrote V2).
+  let nextObservationGen = 0;
+  let globalObservationGen = 0;
+  const botObservationGen = new Map<BotId, number>();
+  const currentGen = (botId: BotId): number =>
+    Math.max(globalObservationGen, botObservationGen.get(botId) ?? 0);
+  const bumpBotGen = (botId: BotId): void => {
+    nextObservationGen += 1;
+    botObservationGen.set(botId, nextObservationGen);
+  };
+  const bumpAllGen = (): void => {
+    nextObservationGen += 1;
+    globalObservationGen = nextObservationGen;
+  };
   // A state that differs from the last one reported reaches every window.
   const report = createSharedBotUpdateReporter(() =>
     options.bots.emitEvent({ kind: 'updates_changed' }),
@@ -164,6 +195,7 @@ export function createCoreBotsSharedUpdatesModule(
         read.contentHash,
         read.installedContentHash,
       );
+    bumpBotGen(botId);
     return true;
   };
   const assertServing = (): void => {
@@ -208,11 +240,13 @@ export function createCoreBotsSharedUpdatesModule(
             const { botId } = params;
             if (botId === undefined) {
               const updates = await reads.checkAll();
+              bumpAllGen();
               report(updates);
               return { updates };
             }
             if (botId === APP_ADVISOR_BOT_ID) return { updates: {} };
             const state = await reads.check(botId);
+            bumpBotGen(botId);
             report({ [botId]: state });
             return { updates: state === null ? {} : { [botId]: state } };
           } catch (error) {
@@ -270,6 +304,7 @@ export function createCoreBotsSharedUpdatesModule(
               params.contentHash,
             );
             if (dismissed) {
+              bumpBotGen(params.botId);
               // Announced just below, with the copy it names.
               report({ [params.botId]: null }, false);
               options.bots.emitEvent({
@@ -278,6 +313,60 @@ export function createCoreBotsSharedUpdatesModule(
               });
             }
             return { dismissed };
+          } catch (error) {
+            throw toCoreBotOperationError(error);
+          }
+        },
+        // CAN-9529 S7b / CAN-9910: Apply runs through Electron main's owner
+        // callback so its read updates the daemon's cache and announces
+        // `updates_changed` once applied. Guarded by observation generation so
+        // a late pre-write read never clobbers a concurrent newer observation.
+        'core.bots.sharedUpdates.apply': async (
+          params: BotSharedUpdateApplyParams,
+        ): Promise<BotSharedUpdateApplyResult> => {
+          assertServing();
+          try {
+            if (options.refreshEnabled) await options.refreshEnabled();
+            const { botId, expectedLatestContentHash } = params;
+            if (botId === APP_ADVISOR_BOT_ID)
+              return { status: 'refused', reason: 'failed' };
+            if (!options.isEnabled())
+              return { status: 'refused', reason: 'experiment_off' };
+            const genBefore = currentGen(botId);
+            const answer = options.ownerApply
+              ? await options.ownerApply(botId, expectedLatestContentHash)
+              : null;
+            if (answer === null) return { status: 'refused', reason: 'failed' };
+            const concurrentObservation = currentGen(botId) !== genBefore;
+            if (answer.result.status === 'applied') {
+              if (!concurrentObservation) {
+                if (answer.read !== null && !answer.read.gone) {
+                  // Record the confirmed post-write version, not the stale
+                  // pre-write installedContentHash from before Apply ran.
+                  await recordReview(botId, {
+                    gone: false,
+                    reader: answer.read.reader,
+                    contentHash: expectedLatestContentHash,
+                    installedContentHash: expectedLatestContentHash,
+                  });
+                } else {
+                  bumpBotGen(botId);
+                }
+                report({ [botId]: null }, false);
+              } else {
+                // Preserve the newer concurrent observation and re-report from
+                // the cache against the updated installed copy.
+                report({ [botId]: await reads.check(botId) }, false);
+              }
+              options.bots.emitEvent({
+                kind: 'updates_changed',
+                botId,
+              });
+            } else if (answer.read !== null && !concurrentObservation) {
+              await recordReview(botId, answer.read);
+              report({ [botId]: await reads.check(botId) });
+            }
+            return answer.result;
           } catch (error) {
             throw toCoreBotOperationError(error);
           }

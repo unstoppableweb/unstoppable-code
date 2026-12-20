@@ -64,6 +64,7 @@ import {
   type ModelGatewayCredentialInput,
   type ModelGatewayCredentialState,
   type ModelGatewayCredentialValidation,
+  type ModelGatewayKeyStatus,
   type ResetUnreadableCanopyCloudAccountResult,
   type SecureStorageFailure,
   type CredentialReadFailure,
@@ -197,6 +198,8 @@ import {
   validateStoredLinearTokenForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
 import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
+import { readLinearCredentialPresenceOnDaemon } from '../canopy-runtime/daemon-linear-token-route';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
 import {
@@ -1762,6 +1765,13 @@ async function loadLinearCredentialPresence(): Promise<
   // Sampled before the read: a write that lands during it leaves a newer
   // revision, so this answer never passes for the key that write saved.
   const revision = linearCredentialRevision;
+  // CAN-10593: under owned custody the daemon's vault is the only copy.
+  if (LINEAR_TOKEN_OWNED_CUSTODY) {
+    const state = await readLinearCredentialPresenceOnDaemon();
+    return state === 'unreadable'
+      ? { success: false, error: "Couldn't read saved credentials." }
+      : { success: true, stored: state === 'stored', revision };
+  }
   const result = credentialReadResult(await readStoredLinearTokenWithStatus());
   return typeof result === 'string'
     ? { success: true, stored: result.trim().length > 0, revision }
@@ -2922,8 +2932,12 @@ export function registerSettingsHandlers(runtime: {
           (await hasModelGatewayCredential(organizationId, gatewayId));
         // An opt-out yields to "Use only my AI gateway", which keeps the
         // gateway routing here.
+        // An unknown choice (background service down) shows as not used here,
+        // as routing treats it.
         notUsedOnThisComputer =
-          !(await isModelGatewayUsedOnThisComputer(organizationId)) &&
+          !(await isModelGatewayUsedOnThisComputer(organizationId).catch(
+            () => false,
+          )) &&
           !getCurrentModelGatewayIndex().byOrganization.has(
             normalizeUuid(organizationId) ?? organizationId,
           );
@@ -2952,10 +2966,27 @@ export function registerSettingsHandlers(runtime: {
           throw error;
         }
       }
+      // CAN-10596: key status only; the key never leaves main. A blank key
+      // reads as none, as routing treats it.
+      const savedKey = record?.apiKey ?? '';
+      const keyPrefix = /^[a-z]{2,4}-/i.exec(savedKey)?.[0] ?? '';
+      // The mask always hides at least four characters: a short key drops
+      // its last four, and a key barely longer than its prefix drops both.
+      const hiddenLength = savedKey.length - keyPrefix.length;
+      const maskedSuffix =
+        hiddenLength >= 8
+          ? `${keyPrefix}…${savedKey.slice(-4)}`
+          : hiddenLength >= 4
+            ? `${keyPrefix}…`
+            : '…';
+      const keyStatus: ModelGatewayKeyStatus =
+        savedKey.trim() === ''
+          ? { hasKey: false, apiKey: '' }
+          : { hasKey: true, apiKey: 'present', maskedSuffix };
       return {
+        ...keyStatus,
         organizationId,
         ...(gatewayId ? { gatewayId } : {}),
-        apiKey: record?.apiKey ?? '',
         baseUrlAtSave: record?.baseUrlAtSave ?? '',
         updatedAt: record?.updatedAt,
         lastValidatedAt: record?.lastValidatedAt,

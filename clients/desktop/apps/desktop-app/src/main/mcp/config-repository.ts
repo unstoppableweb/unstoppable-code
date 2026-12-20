@@ -204,6 +204,33 @@ export class McpConfigRepository {
   }
 
   /**
+   * The config ids of the stored definition, read outside the shared disk
+   * queue so a slow file holds up only its caller. It is opened only after
+   * `lstat` shows a regular file, and counts only when it parses strictly and
+   * is the same file afterwards; otherwise null.
+   */
+  async readDefinitionConfigIds(id: string): Promise<string[] | null> {
+    const source = this.requireRemovalSource();
+    const fileIdentity = async (): Promise<McpRemovalLeafIdentity | null> => {
+      try {
+        const leaf = await source.source(id);
+        return leaf.kind === 'file' ? leaf.identity : null;
+      } catch {
+        return null;
+      }
+    };
+    const before = await fileIdentity();
+    if (before === null) return null;
+    const server = classifyServerDocument(
+      await this.readServerDocument(id),
+      id,
+    );
+    if (server.kind !== 'valid') return null;
+    if (!sameMcpRemovalLeaf(before, await fileIdentity())) return null;
+    return server.value.file.server.configs.map((config) => config.id);
+  }
+
+  /**
    * Finish an ordinary removal whose server file is already gone. The server
    * lease fences same-ID recreation while the stale index row is removed.
    */
@@ -388,11 +415,18 @@ export class McpConfigRepository {
     return this.withDiskMutation(() => this.readRemovalPlan(id));
   }
 
-  /** Re-reads the latest index before unlink, retaining intervening other-server writes. */
+  /**
+   * Re-reads the latest index before unlink, retaining intervening
+   * other-server writes. `beforeFirstPublication` runs in the disk turn
+   * right before the unlink, and again before the index write while the
+   * unlink found nothing to remove; once a definition is gone the index
+   * write completes, so both files agree.
+   */
   removePrepared(
     plan: McpRemovalPlan,
     observe: RemoveStepObserver = unobserved,
     validateCurrent?: () => Promise<void>,
+    beforeFirstPublication?: () => void,
   ): Promise<void> {
     return this.withDiskMutation(async () => {
       const latest = await this.readRemovalPlan(plan.serverId);
@@ -401,9 +435,12 @@ export class McpConfigRepository {
         throw new McpRemovalRefusedError('state_changed');
       await validateCurrent?.();
       this.assertAdmission();
+      beforeFirstPublication?.();
+      let unlinked = false;
       await observe('serverUnlink', async () => {
         try {
           await this.disk.unlink(this.paths.server(plan.serverId));
+          unlinked = true;
         } catch (error) {
           if (!isAbsentError(error)) throw error;
         }
@@ -414,6 +451,7 @@ export class McpConfigRepository {
           const admitted = async (): Promise<void> => {
             await validateCurrent?.();
             this.assertAdmission();
+            if (!unlinked) beforeFirstPublication?.();
           };
           await admitted();
           await this.writeText(this.paths.index(), indexText, admitted);

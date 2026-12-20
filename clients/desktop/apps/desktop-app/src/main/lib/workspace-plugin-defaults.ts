@@ -511,6 +511,25 @@ function applyChange(
 }
 
 /**
+ * Whether the workspace is no longer the organization project an
+ * `addMcpAccount` was read for: main then writes nothing for it, chats
+ * included, and the daemon answers `ownerChanged`.
+ */
+export function mcpAccountAddOwnerChanged(
+  config: WorkspaceConfigFile,
+  change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
+): boolean {
+  const expected = change.expectedOwner;
+  return (
+    expected !== undefined &&
+    (config.owner?.type !== 'organization' ||
+      config.owner.organizationId.toLowerCase() !==
+        expected.organizationId.toLowerCase() ||
+      config.owner.projectId !== expected.projectId)
+  );
+}
+
+/**
  * Why an `addMcpAccount` leaves the manifest as it is: the workspace is no
  * longer the organization project it was read for, or (with
  * `onlyIfNoneSelected`) it already picks one of the person's accounts of the
@@ -521,15 +540,7 @@ function skipsAddMcpAccount(
   change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
 ): 'alreadySelected' | 'ownerChanged' | 'unresolvedSelection' | null {
   if (change.kind !== 'addMcpAccount') return null;
-  const expected = change.expectedOwner;
-  if (
-    expected !== undefined &&
-    (config.owner?.type !== 'organization' ||
-      config.owner.organizationId.toLowerCase() !==
-        expected.organizationId.toLowerCase() ||
-      config.owner.projectId !== expected.projectId)
-  )
-    return 'ownerChanged';
+  if (mcpAccountAddOwnerChanged(config, change)) return 'ownerChanged';
   if (!change.onlyIfNoneSelected) return null;
   if (
     selectsPersonalMcpAccount(

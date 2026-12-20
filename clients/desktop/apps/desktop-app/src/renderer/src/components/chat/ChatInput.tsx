@@ -1,4 +1,5 @@
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import { ComposerPlaceholderContext } from './composerPlaceholderContext';
 import {
   LiveShareMentionMenu,
   LiveShareQuoteReference,
@@ -112,6 +113,7 @@ import {
   memo,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -4633,6 +4635,9 @@ function ChatInputContent({
         : [],
     [fileTypeaheadEnabled, fileRepos, workspaceItemSearch],
   );
+  // A host's hint for this composer (the New Bot setup's steps); null
+  // elsewhere, so the composer keeps its own placeholder.
+  const hostPlaceholder = useContext(ComposerPlaceholderContext);
   const chatPlaceholder = useMemo(
     () => defaultChatPlaceholder(slashTypeaheadEnabled, fileTypeaheadEnabled),
     [fileTypeaheadEnabled, slashTypeaheadEnabled],
@@ -10217,7 +10222,9 @@ function ChatInputContent({
                           ? runningTurnPlaceholder(runningTurnSendMode)
                           : isAccountHarness
                             ? 'Send a message'
-                            : (promptSuggestion ?? chatPlaceholder)
+                            : (promptSuggestion ??
+                              hostPlaceholder ??
+                              chatPlaceholder)
       }
       placeholderSuffix={
         promptSuggestion !== null ? <PromptSuggestionKeyHint /> : undefined

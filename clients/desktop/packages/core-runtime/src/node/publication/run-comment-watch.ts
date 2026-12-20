@@ -11,6 +11,7 @@ import {
   type CanopyRetryDirective,
   type PublicationCommentEvent,
   type PublicationCommentListResult,
+  type PublicationRunUnshareResult,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -21,7 +22,10 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import type { CloudAccountRequestPort } from '../cloud-account/request-port';
 import { KeyedOutcomes } from '../operations/keyed-outcomes';
-import type { SharedRunCommentTarget } from './run-comment-keys';
+import {
+  sharedRunIdempotencyKey,
+  type SharedRunCommentTarget,
+} from './run-comment-keys';
 import {
   countUnreadComments,
   type SharedRunCommentEntry,
@@ -97,6 +101,10 @@ export function createUnreadableRunBackoff(
 const MAX_PENDING_MARKS = 512;
 
 const RUN_COMMENTS_CAPABILITY = 'run-comments-v1';
+/** Hosted run CRUD, which the unshare's delete needs. */
+const RUNS_CAPABILITY = 'runs-crud-v1';
+/** How long an unshare waits to drop its watch, as main's unwatch did. */
+export const UNSHARE_UNWATCH_BUDGET_MS = 10_000;
 
 const NEVER: CanopyRetryDirective = { kind: 'never' };
 const SAME_REQUEST: CanopyRetryDirective = { kind: 'same_request' };
@@ -421,7 +429,8 @@ function keyReused(): CanopyOperationError {
 
 /**
  * `core.publication.comment.list`, `.markSeen`, `.watch`, `.unwatch`,
- * `.poll` and `.events` over one registry and one poller.
+ * `.poll` and `.events` over one registry and one poller, and
+ * `core.publication.run.unshare`, which ends the run's watch as it deletes it.
  */
 export function createCorePublicationCommentWatchModule(
   ports: PublicationCommentWatchPorts,
@@ -631,6 +640,197 @@ export function createCorePublicationCommentWatchModule(
       }
     });
 
+  /**
+   * `core.publication.run.unshare` (CAN-9910): the hosted run is hard-deleted
+   * by the chat's clientLocalRunId (never a stored externalId, which can be
+   * stale), as the account the caller names, then the chat stops being
+   * watched. The Cloud answers a missing run and one this account may not
+   * delete with the same 404, which is `unshared: false`, so a chat unshared
+   * from another device still converges.
+   *
+   * Nothing is sent for a caller that names no account, a Cloud whose run
+   * CRUD is not confirmed (`runs-crud-v1` must be listed, as main's client
+   * required, so a proxy's 404 never reads as an unshare), or a call that
+   * ended first. A failure before the send may be retried as is. One after
+   * it is never retried: the delete may have landed, and a re-share reuses
+   * the chat's clientLocalRunId, so a blind retry could delete the new run.
+   */
+  const unshareRun = async (
+    params: SharedRunCommentTarget,
+    context: CanopyHandlerContext,
+  ): Promise<PublicationRunUnshareResult> => {
+    const { expectedAccountId } = expectedAccount(context);
+    if (expectedAccountId === undefined)
+      throw operationError(
+        'failed_precondition',
+        'An unshare must name the signed-in cloud account.',
+        NEVER,
+      );
+    // A deadline could end a delete that may have landed as a retryable
+    // deadline_exceeded, and a re-share reuses the run key. Main sends none.
+    if (context.metadata.deadlineAt !== undefined)
+      throw operationError(
+        'invalid_argument',
+        'An unshare takes no deadline.',
+        NEVER,
+      );
+    const supported = await ports.supports(RUNS_CAPABILITY, expectedAccountId);
+    if (supported === false)
+      throw operationError(
+        'capability_unavailable',
+        'This server does not support shared runs.',
+        NEVER,
+      );
+    if (supported !== true)
+      throw operationError(
+        'unavailable',
+        'Shared runs could not be confirmed on this server. Try again.',
+        SAME_REQUEST,
+      );
+    if (context.signal.aborted)
+      throw operationError(
+        'cancelled',
+        'The unshare was cancelled before it was sent.',
+        NEVER,
+      );
+    const clientLocalRunId = sharedRunIdempotencyKey(
+      params.projectId,
+      params.worktreeId,
+      params.chatId,
+    );
+    // The row as the delete found it: cleanup drops only this watch, never
+    // one a concurrent share installed meanwhile.
+    const watchedBefore = await ports.registry.find(params).catch(() => null);
+    const result = await ports.requests.request({
+      audience: {
+        operation: 'core.publication.run.unshare',
+        key: randomUUID(),
+      },
+      method: 'DELETE',
+      path: `${ports.apiPrefix}/runs/${encodeURIComponent(clientLocalRunId)}`,
+      expectedAccountId,
+      requireValidated401: true,
+      signal: context.signal,
+    });
+    const uncertain = (): CanopyOperationError =>
+      operationError(
+        'unavailable',
+        'The run may already be unshared. Reload before trying again.',
+        NEVER,
+      );
+    let unshared: boolean;
+    if (result.kind === 'refused') {
+      switch (result.reason) {
+        case 'inactive':
+        case 'no_cloud':
+          throw operationError(
+            'capability_unavailable',
+            'The background service has no cloud account for shared runs.',
+            NEVER,
+          );
+        // Custody is still catching up with a sign-in: nothing was sent.
+        case 'signed_out':
+          throw operationError(
+            'unavailable',
+            'The background service is still signing in to your cloud account. Try again.',
+            SAME_REQUEST,
+          );
+        // Custody could not be read or moved: nothing was sent.
+        case 'unavailable':
+        case 'stale':
+        case 'source_failed':
+          throw operationError(
+            'unavailable',
+            'The cloud account is unavailable. Try again.',
+            SAME_REQUEST,
+          );
+        // Before the send, or the Cloud's own 401: nothing was deleted.
+        case 'session_expired':
+        case 'rejected':
+          throw operationError(
+            'unauthenticated',
+            validatedMessage(result.body) ??
+              'The cloud account is not signed in.',
+            REFRESH,
+          );
+        case 'account_mismatch':
+          throw operationError(
+            'failed_precondition',
+            "The background service's cloud account is not the signed-in account.",
+            REFRESH,
+          );
+        case 'audience':
+        case 'path':
+        case 'invalid_request':
+          throw operationError(
+            'internal',
+            'The unshare request could not be sent.',
+            NEVER,
+          );
+        // `revoked`, `unreachable`, `invalid_response`: the request may have
+        // reached the Cloud.
+        default:
+          throw uncertain();
+      }
+    }
+    // A gateway's 404 is not the Cloud's: only its JSON refusal means gone.
+    const refusedWith = validatedMessage(result.body);
+    if (result.status === 404 && refusedWith !== undefined) {
+      unshared = false;
+    } else if (
+      (result.status === 400 || result.status === 403) &&
+      refusedWith !== undefined
+    ) {
+      // The Cloud's own refusal: nothing was deleted.
+      throw operationError(
+        result.status === 400 ? 'invalid_argument' : 'permission_denied',
+        refusedWith,
+        NEVER,
+      );
+    } else if (result.status < 200 || result.status > 299) {
+      throw uncertain();
+    } else {
+      const answered: unknown =
+        typeof result.body === 'object' &&
+        result.body !== null &&
+        !Array.isArray(result.body)
+          ? Reflect.get(result.body, 'unshared')
+          : undefined;
+      if (typeof answered !== 'boolean') throw uncertain();
+      unshared = answered;
+    }
+    await dropWatchAfterUnshare(params, watchedBefore?.externalId ?? null);
+    return { unshared };
+  };
+
+  /**
+   * The threads cascaded away with the run, so its watch goes too: only the
+   * run the delete found watched, compared in the registry's own serialized
+   * update, never a run a concurrent share watched since. Nothing watched
+   * before the delete means nothing to drop. Best effort and bounded, as
+   * main's unwatch was: the unshare is already done, and a row left behind
+   * is dropped by its next poll (404).
+   */
+  const dropWatchAfterUnshare = async (
+    chat: SharedRunCommentTarget,
+    externalIdBefore: string | null,
+  ): Promise<void> => {
+    if (externalIdBefore === null) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bounded = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, UNSHARE_UNWATCH_BUDGET_MS);
+      timer.unref?.();
+    });
+    const drop = ports.registry
+      .unregister(chat, undefined, externalIdBefore)
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+    await Promise.race([drop, bounded]);
+    clearTimeout(timer);
+  };
+
   return defineRuntimeModule({
     name: 'core.publication.comment.watch',
     plane: 'core',
@@ -669,6 +869,8 @@ export function createCorePublicationCommentWatchModule(
         }),
         'core.publication.comment.poll': () =>
           Promise.resolve({ started: poller.request() }),
+        'core.publication.run.unshare': (params, context) =>
+          unshareRun(params, context),
       },
       streams: {
         'core.publication.comment.events': (_params, context, sink) =>

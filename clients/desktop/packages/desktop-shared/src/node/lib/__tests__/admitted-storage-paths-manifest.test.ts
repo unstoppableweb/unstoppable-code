@@ -184,6 +184,38 @@ it('claims only the Claude worker runtime folder shape for the worker row', () =
     expect(admittedStorageRowForPath(path, ROOT)).toBeUndefined();
 });
 
+// CAN-9909: a run generation's directory and its spool files only.
+it('claims only the delegated command spool directory shape for the spool row', () => {
+  const spools = join(ROOT, 'delegation-transcript-spools');
+  const run = join(spools, '3b9f0a6e-1c2d-4e5f-8a7b-9c0d1e2f3a4b');
+  for (const path of [
+    spools,
+    run,
+    join(run, '.7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f.tmp'),
+  ]) {
+    expect(admittedStorageRowForPath(path, ROOT)).toBe(
+      'delegation_transcript_spools',
+    );
+    expect(admittedStorageRowForSyncWrite(path)).toBe(
+      'delegation_transcript_spools',
+    );
+  }
+  // A folder of the same name elsewhere keeps its own files' rows.
+  const elsewhere = join(
+    resolve('/volumes/delegation-transcript-spools/canopy'),
+    'pipeline-local-metadata.json',
+  );
+  expect(admittedStorageRowForSyncWrite(elsewhere)).toBe(
+    'pipeline_local_metadata',
+  );
+  for (const path of [
+    join(run, 'notes.txt'),
+    join(run, '.7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'),
+    join(run, 'nested', '.7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f.tmp'),
+  ])
+    expect(admittedStorageRowForPath(path, ROOT)).toBeUndefined();
+});
+
 it('classifies delegation records by native segments, binding synchronous writes to the data root (CAN-9909 B4-0)', () => {
   const scope = join(ROOT, 'app-workspaces', 'p', 'worktree-data', 'w');
   const runs = join(scope, 'delegation', 'runs');
@@ -1054,10 +1086,12 @@ describe('agent host route selector (CAN-9129)', () => {
         : entry,
     );
 
-    // CAN-9909 Proposal S: only the PID rows, the Codex seeds (P4a) and the
-    // Claude worker runtime folders (W-a1') flip ahead of the others, with the
-    // daemon their only writer; hosting still needs every row.
-    it('keeps compiled agent host rows unflipped except the early-flipped PID, Codex seed and Claude worker runtime rows (chat_search_index and delegation_records are legacy)', () => {
+    // CAN-9909 Proposal S: only the PID rows, the Codex seeds (P4a), the
+    // Claude worker runtime folders (W-a1'), since CAN-9911 Option A the
+    // generated chat plugin folders, and the delegated command output
+    // spools (CAN-9909) flip ahead of the others, with the daemon their
+    // only writer; hosting still needs every row.
+    it('keeps compiled agent host rows unflipped except the early-flipped PID, Codex seed, Claude worker runtime, chat plugin and command spool rows (chat_search_index and delegation_records are legacy)', () => {
       const pidRow = (id: string): StorageOwnershipRow => ({
         id,
         transitionOwner: 'daemon',
@@ -1073,6 +1107,16 @@ describe('agent host route selector (CAN-9129)', () => {
           (AGENT_HOST_NAMESPACES as readonly string[]).includes(entry.id),
         ),
       ).toEqual([
+        {
+          id: 'chat_plugins',
+          transitionOwner: 'daemon',
+          currentWriters: ['daemon'],
+          schemaVersion: 'none',
+          backupPolicy: 'none',
+          admittedWriters: [
+            'packages/core-runtime/src/node/catalog/chat-plugins/chat-plugin-store.ts',
+          ],
+        },
         {
           id: 'chat_search_index',
           transitionOwner: 'legacy',
@@ -1112,6 +1156,16 @@ describe('agent host route selector (CAN-9129)', () => {
           admittedWriters: [
             'packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts',
             'main/e2e-fixtures/delegation-stream-fixture',
+          ],
+        },
+        {
+          id: 'delegation_transcript_spools',
+          transitionOwner: 'daemon',
+          currentWriters: ['daemon'],
+          schemaVersion: 'none',
+          backupPolicy: 'none',
+          admittedWriters: [
+            'packages/core-runtime/src/node/chat/storage/command-output-spools.ts',
           ],
         },
       ]);
@@ -1181,12 +1235,15 @@ describe('agent host route selector (CAN-9129)', () => {
         }
         // CAN-9909 Proposal S: the daemon alone writes the PID rows and,
         // since P4a, the Codex reconstruction seeds and, since W-a1', the
-        // Claude worker runtime folders.
+        // Claude worker runtime folders; since CAN-9911 Option A, the
+        // generated chat plugin folders; and the delegated command spools.
         if (
           namespace === 'claude_process_pids' ||
           namespace === 'codex_app_server_pids' ||
           namespace === 'codex_reconstruction_seeds' ||
-          namespace === 'claude_worker_runtime'
+          namespace === 'claude_worker_runtime' ||
+          namespace === 'chat_plugins' ||
+          namespace === 'delegation_transcript_spools'
         ) {
           expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
             allowed: true,

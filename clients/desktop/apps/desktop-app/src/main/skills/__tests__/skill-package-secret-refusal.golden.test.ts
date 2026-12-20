@@ -73,6 +73,7 @@ import {
 } from '../../remote-control/__tests__/session-pair';
 
 import type * as InProcessCollectionStore from '../../collections/__tests__/in-process-collection-store';
+import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
 import type * as CollectionStorePaths from '../../lib/paths';
 
 // CAN-9911 T02: the collection store is the core daemon's; without a daemon
@@ -87,6 +88,16 @@ jest.mock('../../collections/collection-store', () =>
         .requireActual<typeof CollectionStorePaths>('../../lib/paths')
         .getDataDir(),
     ),
+);
+
+// CAN-9911: the `<data>/skills` writer is core-daemon's; without a daemon
+// socket here, its route exports run core-runtime's store in process.
+jest.mock('../../lib/daemon-skill-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessSkillWriteRoute
+    >('./in-process-skill-write-route')
+    .inProcessSkillWriteRouteModule(),
 );
 
 type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
@@ -229,7 +240,7 @@ beforeAll(async () => {
   // Written before the first analysis, which loads the skill inventory.
   const { writeRawSkill } = await import('../skill-service');
   for (const [skillName, rawSkill] of Object.entries(SKILLS))
-    writeRawSkill({ skillName, rawSkill });
+    await writeRawSkill({ skillName, rawSkill });
   const { getSkillDir } = await import('../paths');
   writeFileSync(
     join(getSkillDir('custom:app', 'keep-step'), 'notes.md'),

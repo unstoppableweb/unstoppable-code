@@ -36,6 +36,7 @@ import {
   type CanopyErrorPayload,
   type CoreWorkspaceCoworkUpdateResult,
   type CoreWorkspaceRetentionUpdateResult,
+  type CoreWorkspacePluginsUpdateParams,
   type CoreWorkspacePluginsUpdateResult,
   type CoreWorktreePipelineResultsMarkSeenResult,
 } from '@canopy/protocol/canopy-core';
@@ -794,6 +795,91 @@ function retentionUnserved(
 }
 
 /**
+ * A plugin defaults save whose selections hold legacy `account:` MCP refs
+ * (CAN-10590). A daemon that resolves them is sent the selections as they
+ * are, naming the account `account(client)` returns, and main never reads
+ * its own account list. Any other gets main's canonical change, computed
+ * only then, inside the send (compatibility debt until CAN-10573).
+ */
+export interface DaemonPluginDefaultsLegacyAccountRefs {
+  /** The account signed in when the save's request arrived. */
+  readonly startedAs: string | null;
+  readonly account: (
+    client: DaemonWorktreeSettingsClient,
+  ) => Promise<string | null>;
+  /** Main's canonical change and its preimage; may wait for main's list. */
+  readonly canonicalize: () => Promise<{
+    readonly change: unknown;
+    readonly prepare: () => Promise<string>;
+  }>;
+}
+
+/** The change sent and its call metadata, chosen once per session. */
+interface PluginDefaultsPayload {
+  readonly change: CoreWorkspacePluginsUpdateParams['change'];
+  readonly pluginDefaultsPreimage: string;
+  readonly expectedCloudAccountId?: string;
+}
+
+function invalidPluginDefaults(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'invalid_argument',
+    message:
+      "Couldn't save these default plugins. Choose the plugins again and try saving.",
+    retry: { kind: 'never' },
+  });
+}
+
+type PluginDefaultsChange = CoreWorkspacePluginsUpdateParams['change'];
+
+const PLUGIN_DEFAULTS_CHANGE_SCHEMA =
+  CoreWorkspacePluginsUpdateParamsSchema.shape.change;
+
+/**
+ * The change as asked, or null when the wire refuses it. A legacy ref's raw
+ * list may be over a limit its canonical one, sent to an older daemon, is
+ * within (CAN-10590): it is refused only when neither can be sent, which
+ * for a list holding legacy refs is known only once main canonicalizes it.
+ */
+function parseRawPluginDefaultsChange(
+  change: unknown,
+  legacy: DaemonPluginDefaultsLegacyAccountRefs | undefined,
+): PluginDefaultsChange | null {
+  const raw = PLUGIN_DEFAULTS_CHANGE_SCHEMA.safeParse(change);
+  if (raw.success) return raw.data;
+  if (!legacy) throw invalidPluginDefaults();
+  return null;
+}
+
+/**
+ * The daemon gate first: a daemon that resolves the refs gets the raw change
+ * with no wait for main's list. Main canonicalizes only for one that doesn't,
+ * or when only the canonical change fits the wire.
+ */
+async function choosePluginDefaultsPayload(
+  client: DaemonWorktreeSettingsClient,
+  raw: PluginDefaultsChange | null,
+  prepare: () => Promise<string>,
+  legacy: DaemonPluginDefaultsLegacyAccountRefs | undefined,
+): Promise<PluginDefaultsPayload> {
+  const account = legacy ? await legacy.account(client) : null;
+  if (raw !== null && (!legacy || account !== null))
+    return {
+      change: raw,
+      pluginDefaultsPreimage: await prepare(),
+      ...(account !== null && { expectedCloudAccountId: account }),
+    };
+  if (!legacy) throw invalidPluginDefaults();
+  const canonical = await legacy.canonicalize();
+  const change = PLUGIN_DEFAULTS_CHANGE_SCHEMA.safeParse(canonical.change);
+  if (!change.success) throw invalidPluginDefaults();
+  return {
+    change: change.data,
+    pluginDefaultsPreimage: await canonical.prepare(),
+  };
+}
+
+/**
  * Settings' setDefaults save only. Once selected, even attach or manifest
  * failures are typed refusals. An explicit retry retains its caller's key;
  * neither an unknown outcome nor a keyed retry can decide in process.
@@ -807,6 +893,7 @@ export async function routeWorkspacePluginDefaultsUpdate(
   },
   caller: CanopyCallerDescriptor,
   prepare: () => Promise<string>,
+  legacyAccountRefs?: DaemonPluginDefaultsLegacyAccountRefs,
 ): Promise<CoreWorkspacePluginsUpdateResult | null> {
   const route = active;
   if (
@@ -817,21 +904,20 @@ export async function routeWorkspacePluginDefaultsUpdate(
   )
     return null;
   const key = request.idempotencyKey ?? randomUUID();
-  const params = CoreWorkspacePluginsUpdateParamsSchema.safeParse({
+  const params = CoreWorkspacePluginsUpdateParamsSchema.omit({
+    change: true,
+  }).safeParse({
     workspaceId: request.workspaceId,
     ...(request.expectedRevision !== undefined && {
       expectedRevision: request.expectedRevision,
     }),
-    change: request.change,
     _meta: { idempotencyKey: key },
   });
-  if (!params.success)
-    throw new CanopyOperationError({
-      kind: 'invalid_argument',
-      message:
-        "Couldn't save these default plugins. Choose the plugins again and try saving.",
-      retry: { kind: 'never' },
-    });
+  if (!params.success) throw invalidPluginDefaults();
+  const raw = parseRawPluginDefaultsChange(request.change, legacyAccountRefs);
+  // The request as asked identifies a retry, whichever change it sends. An
+  // unkeyed save's legacy refs resolve for the account it started under, so
+  // another account's save is another request; a keyed one keeps its key.
   const identity = createHash('sha256')
     .update(
       JSON.stringify([
@@ -840,7 +926,10 @@ export async function routeWorkspacePluginDefaultsUpdate(
         request.workspaceId,
         request.expectedRevision,
         request.idempotencyKey,
-        params.data.change,
+        raw ?? request.change,
+        ...(request.idempotencyKey === undefined && legacyAccountRefs
+          ? [legacyAccountRefs.startedAs]
+          : []),
       ]),
     )
     .digest('hex');
@@ -852,7 +941,7 @@ export async function routeWorkspacePluginDefaultsUpdate(
         "Couldn't save default plugins while earlier saves are unresolved. Check those projects and try again.",
       retry: { kind: 'after_refresh', resource: 'workspaces' },
     });
-  const attempt: { key: string; preimage?: string } = held ?? { key };
+  const attempt: PluginDefaultsAttempt = held ?? { key };
   pluginDefaultAttempts.set(identity, attempt);
   const settle = (): void => {
     if (pluginDefaultAttempts.get(identity) === attempt)
@@ -864,11 +953,27 @@ export async function routeWorkspacePluginDefaultsUpdate(
         operation: 'core.workspace.plugins.update',
         workspaceId: request.workspaceId,
       },
-      async () => {
-        // Reusing an uncertain save's key also reuses its prepared preimage:
-        // a replay must not rerun normalization against newer defaults.
-        attempt.preimage ??= await prepare();
-        const pluginDefaultsPreimage = attempt.preimage;
+      async (session) => {
+        // Reusing an uncertain save's key also reuses its prepared payload
+        // and preimage: a replay must not rerun normalization against newer
+        // defaults, nor send another change under the key (CAN-10590). Held
+        // before it settles, so an overlapping save under the key awaits it.
+        const preparing = (attempt.payload ??= choosePluginDefaultsPayload(
+          session,
+          raw,
+          prepare,
+          legacyAccountRefs,
+        ));
+        let payload: PluginDefaultsPayload;
+        try {
+          payload = await preparing;
+        } catch (error) {
+          // Nothing was sent with it: a later send prepares again.
+          if (attempt.payload === preparing) delete attempt.payload;
+          throw error;
+        }
+        const { change, pluginDefaultsPreimage, expectedCloudAccountId } =
+          payload;
         return async (
           client,
           options,
@@ -878,11 +983,18 @@ export async function routeWorkspacePluginDefaultsUpdate(
               'core.workspace.plugins.update',
               {
                 ...params.data,
+                change,
                 _meta: { ...params.data._meta, idempotencyKey: attempt.key },
               },
               {
                 ...options,
-                metadata: { ...options.metadata, pluginDefaultsPreimage },
+                metadata: {
+                  ...options.metadata,
+                  pluginDefaultsPreimage,
+                  ...(expectedCloudAccountId !== undefined && {
+                    expectedCloudAccountId,
+                  }),
+                },
               },
             ),
           );
@@ -923,30 +1035,36 @@ export function admitCoworkPluginDefaults(
 ): (
   change: unknown,
   prepare: () => Promise<string>,
+  legacyAccountRefs?: DaemonPluginDefaultsLegacyAccountRefs,
 ) => Promise<CoreWorkspacePluginsUpdateResult> {
   if (!isDaemonIpcSaveSender(caller)) throw refuseSender();
   const route = admitDaemonOnlySave(workspaceId);
-  return async (change, prepare) => {
+  return async (change, prepare, legacyAccountRefs) => {
     if (active !== route) throw daemonOnlyRouteNotReady();
     // A placeholder key: the send mints the one on the wire.
-    const params = CoreWorkspacePluginsUpdateParamsSchema.safeParse({
+    const params = CoreWorkspacePluginsUpdateParamsSchema.omit({
+      change: true,
+    }).safeParse({
       workspaceId,
-      change,
       _meta: { idempotencyKey: randomUUID() },
     });
-    if (!params.success)
-      throw new CanopyOperationError({
-        kind: 'invalid_argument',
-        message:
-          "Couldn't save these default plugins. Choose the plugins again and try saving.",
-        retry: { kind: 'never' },
-      });
+    if (!params.success) throw invalidPluginDefaults();
+    const raw = parseRawPluginDefaultsChange(change, legacyAccountRefs);
     let sent: { readonly result: unknown } | null;
     try {
       sent = await route.send(
         { operation: PLUGINS_OPERATION, workspaceId },
-        async () => {
-          const pluginDefaultsPreimage = await prepare();
+        async (session) => {
+          const {
+            change: sentChange,
+            pluginDefaultsPreimage,
+            expectedCloudAccountId,
+          } = await choosePluginDefaultsPayload(
+            session,
+            raw,
+            prepare,
+            legacyAccountRefs,
+          );
           return async (
             client,
             options,
@@ -956,6 +1074,7 @@ export function admitCoworkPluginDefaults(
                 PLUGINS_OPERATION,
                 {
                   ...params.data,
+                  change: sentChange,
                   _meta: {
                     ...params.data._meta,
                     idempotencyKey: options.metadata.idempotencyKey,
@@ -963,7 +1082,13 @@ export function admitCoworkPluginDefaults(
                 },
                 {
                   ...options,
-                  metadata: { ...options.metadata, pluginDefaultsPreimage },
+                  metadata: {
+                    ...options.metadata,
+                    pluginDefaultsPreimage,
+                    ...(expectedCloudAccountId !== undefined && {
+                      expectedCloudAccountId,
+                    }),
+                  },
                 },
               ),
             );
@@ -989,16 +1114,23 @@ let active: RegisteredRoute | null = null;
 const heldPluginKeys = new WeakSet<CanopyOperationError>();
 /** A plugins save the daemon doesn't offer, refused before the send. */
 const unservedPluginDefaults = new WeakSet<CanopyOperationError>();
+interface PluginDefaultsAttempt {
+  key: string;
+  /** Prepared once per key; every send under the key awaits it. */
+  payload?: Promise<PluginDefaultsPayload>;
+}
 /** Uncertain settings saves retain their keys until the same window retries. */
-const pluginDefaultAttempts = new Map<
-  string,
-  { key: string; preimage?: string }
->();
+const pluginDefaultAttempts = new Map<string, PluginDefaultsAttempt>();
 interface CoworkSettingsAttempt {
   key: string;
   settings?: Record<string, unknown>;
   /** Prepared for a revision-3 daemon, so main didn't stamp (CAN-10387). */
   baselineLeftToDaemon?: boolean;
+  /**
+   * The account named when the settings were prepared for a daemon that
+   * resolves legacy account refs (CAN-10590); a resend names it again.
+   */
+  expectedCloudAccountId?: string;
 }
 /** The same, for Cowork settings saves, with their prepared settings. */
 const coworkSettingsAttempts = new Map<string, CoworkSettingsAttempt>();
@@ -1994,12 +2126,24 @@ export async function routeCoworkSettingsUpdate(
     settings: Record<string, unknown>;
     /**
      * Runs pre-decision host effects once the daemon session is ready, told
-     * whether that daemon stamps the Work Entry baseline (revision 3). Its
-     * effects must be safe to rerun: a resend reruns them for an older daemon.
+     * whether that daemon stamps the Work Entry baseline (revision 3) and
+     * which account it resolves legacy account refs for (revision 4,
+     * CAN-10590; null: main canonicalizes them). Its effects must be safe to
+     * rerun: a resend reruns them for an older daemon.
      */
     prepareSettings: (daemon: {
       readonly stampsWorkEntryBaseline: boolean;
+      readonly resolvesAccountMcpRefsFor: string | null;
     }) => Promise<Record<string, unknown>>;
+    /** The account `client`'s daemon resolves legacy refs for, or null. */
+    readonly accountMcpRefsAccount?: (
+      client: DaemonWorktreeSettingsClient,
+    ) => Promise<string | null>;
+    /**
+     * Set only when the presets hold legacy account refs (CAN-10590): the
+     * account signed in when the request arrived, which they resolve for.
+     */
+    readonly legacyAccountRefs?: { readonly startedAs: string | null };
   },
   caller: CanopyCallerDescriptor,
   refused: (reason: CoworkSettingsRefusal, message: string) => Error,
@@ -2016,6 +2160,11 @@ export async function routeCoworkSettingsUpdate(
         request.expectedRevision,
         request.idempotencyKey,
         request.settings,
+        // As plugin defaults: another account's unkeyed save of the same
+        // legacy refs is another request; a keyed one keeps its key.
+        ...(request.idempotencyKey === undefined && request.legacyAccountRefs
+          ? [request.legacyAccountRefs.startedAs]
+          : []),
       ]),
     )
     .digest('hex');
@@ -2054,17 +2203,28 @@ export async function routeCoworkSettingsUpdate(
           (client.manifest.schemaRevisions?.get(
             'core.workspace.cowork.update',
           ) ?? 1) >= CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION;
-        // A resent key replays its first settings.
+        // A resent key replays its first settings, and names the account its
+        // first attempt named: an older daemon then keeps the refs as sent,
+        // and the chats stay normalized as that attempt left them.
         if (attempt.settings === undefined) {
+          const account =
+            (await request.accountMcpRefsAccount?.(client)) ?? null;
           attempt.settings = await request.prepareSettings({
             stampsWorkEntryBaseline,
+            resolvesAccountMcpRefsFor: account,
           });
           attempt.baselineLeftToDaemon = stampsWorkEntryBaseline;
+          if (account !== null) attempt.expectedCloudAccountId = account;
         } else if (attempt.baselineLeftToDaemon && !stampsWorkEntryBaseline) {
           // The daemon changed between attempts and this one won't stamp: rerun
           // the host effects for main's stamp, keeping the first settings.
+          // The first attempt's chat normalization stands: the rerun doesn't
+          // redo CAN-10590's conservative one.
           try {
-            await request.prepareSettings({ stampsWorkEntryBaseline });
+            await request.prepareSettings({
+              stampsWorkEntryBaseline,
+              resolvesAccountMcpRefsFor: null,
+            });
           } catch (error) {
             resendPrepareFailed = true;
             throw error;
@@ -2084,12 +2244,18 @@ export async function routeCoworkSettingsUpdate(
             'invalid-request',
             "These project settings can't be saved. Check them and try again.",
           );
+        const { expectedCloudAccountId } = attempt;
         const call: Call = async (client, options) =>
           CoreWorkspaceCoworkUpdateResultSchema.parse(
             await client.instruction(
               'core.workspace.cowork.update',
               params.data,
-              options,
+              expectedCloudAccountId === undefined
+                ? options
+                : {
+                    ...options,
+                    metadata: { ...options.metadata, expectedCloudAccountId },
+                  },
             ),
           );
         return call;

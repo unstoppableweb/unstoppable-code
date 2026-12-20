@@ -31,6 +31,7 @@ import { CanopyTransportError } from '@canopy/core-transport';
 import { connectCanopyHttp } from '@canopy/core-transport/http';
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
 import {
+  CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
@@ -209,6 +210,11 @@ export interface DaemonCatalogMcpCuratedOptions {
     context: CanopyHandlerContext,
   ) => Promise<CatalogRecommendedConnectorsUseHereResult>;
   /**
+   * That add resolves legacy account refs from the daemon's own account
+   * list (CAN-10590): advertised as useHere revision 2.
+   */
+  readonly useHereResolvesAccountMcpRefs?: boolean;
+  /**
    * The `core.catalog.mcpServer` module's locked repository (CAN-10223), so
    * removal and the server writes share one instance and lock. Without it
    * (tests), this module builds its own locked one.
@@ -265,13 +271,15 @@ function useHereError(error: unknown): unknown {
  * Main normalized the project's chats against the manifest preimage it
  * sends; a manifest changed since is refused. No cloud call is made, and
  * `accountKey` stays main's: main holds the signed-in account fence across
- * the call.
+ * the call. The account main names (`expectedCloudAccountId`) goes on to the
+ * plugins update, which resolves stored legacy account refs from that
+ * account's list where the host has one (CAN-10590).
  */
 export function createDaemonRecommendedConnectorUseHere(
   updatePlugins: PluginsUpdate,
 ): NonNullable<DaemonCatalogMcpCuratedOptions['useRecommendedConnectorHere']> {
   return async (params, context) => {
-    const { pluginDefaultsPreimage } = context.metadata;
+    const { pluginDefaultsPreimage, expectedCloudAccountId } = context.metadata;
     if (pluginDefaultsPreimage === undefined)
       throw new CanopyOperationError({
         kind: 'invalid_argument',
@@ -290,7 +298,11 @@ export function createDaemonRecommendedConnectorUseHere(
         onlyIfNoneSelected: true,
         expectedOwner: params.expectedOwner,
       },
-      _meta: { idempotencyKey, pluginDefaultsPreimage },
+      _meta: {
+        idempotencyKey,
+        pluginDefaultsPreimage,
+        ...(expectedCloudAccountId !== undefined && { expectedCloudAccountId }),
+      },
     });
     // A project id the plugins update cannot carry, refused before any effect.
     if (!nested.success)
@@ -1160,6 +1172,11 @@ export function createDaemonCatalogMcpCurated(
       'core.catalog.organizationDefaults.update': 2,
       'core.catalog.projectSetup.update': 2,
       'core.catalog.recommendedConnectors.projects.update': 2,
+      ...(options.useRecommendedConnectorHere &&
+        options.useHereResolvesAccountMcpRefs === true && {
+          'core.catalog.recommendedConnectors.useHere':
+            CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION,
+        }),
     },
   });
 }

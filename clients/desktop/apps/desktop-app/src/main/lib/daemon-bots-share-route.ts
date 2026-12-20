@@ -23,6 +23,8 @@ import {
 } from '@canopy/core-runtime';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
 import {
+  BotShareImportParamsSchema,
+  BotShareInspectImportParamsSchema,
   BotSharePublishParamsSchema,
   BotShareStateParamsSchema,
   BotShareStopParamsSchema,
@@ -31,7 +33,9 @@ import {
   type BotShareStateParams,
 } from '@canopy/protocol/canopy-core';
 import type {
+  BotShareImportResponse,
   BotShareInclude,
+  BotShareInspectImportResponse,
   BotSharePublishResponse,
   BotShareRecordState,
   BotShareState,
@@ -81,6 +85,7 @@ const ALL_INCLUDES: readonly BotShareInclude[] = [
 
 /** The share handlers' own refusal of a request that isn't one. */
 const INVALID_REQUEST_MESSAGE = 'Invalid Bot share request.';
+const INVALID_IMPORT_REQUEST_MESSAGE = 'Invalid shared Bot request.';
 
 /** The daemon route's own refusal while sharing isn't served. */
 const UNAVAILABLE_MESSAGE = 'Bot sharing isn’t available right now. Try again.';
@@ -172,7 +177,9 @@ async function call<Result>(
     | 'core.bots.share.state'
     | 'core.bots.share.publish'
     | 'core.bots.share.stop'
-    | 'core.bots.share.deletion',
+    | 'core.bots.share.deletion'
+    | 'core.bots.share.inspectImport'
+    | 'core.bots.share.import',
   invoke: (client: ElectronDaemonOwnerClient) => Promise<Result>,
 ): Promise<Result> {
   if (!isBotShareServedByDaemon()) throw new Error(UNAVAILABLE_MESSAGE);
@@ -232,6 +239,43 @@ export async function stopBotShareInDaemon(
   return call('core.bots.share.stop', (client) =>
     client.instruction(
       'core.bots.share.stop',
+      { request: parsed.data },
+      { signal: client.signal },
+    ),
+  );
+}
+
+/**
+ * `bots:share:inspect-import` (CAN-9527 / CAN-9910): reviews a shared Bot
+ * for the install modal through `core-daemon` (`core.bots.share.inspectImport`).
+ */
+export async function inspectSharedBotImportInDaemon(
+  request: unknown,
+): Promise<BotShareInspectImportResponse> {
+  const parsed =
+    BotShareInspectImportParamsSchema.shape.request.safeParse(request);
+  if (!parsed.success) throw new Error(INVALID_IMPORT_REQUEST_MESSAGE);
+  return call('core.bots.share.inspectImport', (client) =>
+    client.query(
+      'core.bots.share.inspectImport',
+      { request: parsed.data },
+      { signal: client.signal },
+    ),
+  );
+}
+
+/**
+ * `bots:share:import` (CAN-9527 / CAN-9910): adds a copy of a shared Bot
+ * through `core-daemon` (`core.bots.share.import`).
+ */
+export async function importSharedBotInDaemon(
+  request: unknown,
+): Promise<BotShareImportResponse> {
+  const parsed = BotShareImportParamsSchema.shape.request.safeParse(request);
+  if (!parsed.success) throw new Error(INVALID_IMPORT_REQUEST_MESSAGE);
+  return call('core.bots.share.import', (client) =>
+    client.instruction(
+      'core.bots.share.import',
       { request: parsed.data },
       { signal: client.signal },
     ),

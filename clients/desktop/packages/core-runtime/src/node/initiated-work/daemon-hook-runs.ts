@@ -37,8 +37,11 @@ import {
   type CoreHookInspectChatPluginDependenciesResult,
   type CoreHookRunEvent,
   type CoreHookRunEventsParams,
+  type CoreHookRunHistoryParams,
+  type CoreHookRunHistoryResult,
   type CoreHookRunListParams,
   type CoreHookRunListResult,
+  type CoreHookRunRecord,
   type CoreHookRunResult,
   type CoreHookRunSnapshot,
   type CoreHookRunStartParams,
@@ -766,6 +769,8 @@ export interface DaemonHookRunsService {
     context?: CanopyHandlerContext,
   ): Promise<CoreHookRunStopResult>;
   list(params: CoreHookRunListParams): Promise<CoreHookRunListResult>;
+  /** Kept run records with their ids (CAN-9909: main's only read of the store). */
+  history(params: CoreHookRunHistoryParams): Promise<CoreHookRunHistoryResult>;
   inspectChatPluginDependencies(
     params: CoreHookInspectChatPluginDependenciesParams,
   ): Promise<CoreHookInspectChatPluginDependenciesResult>;
@@ -1889,6 +1894,95 @@ export function createDaemonHookRunsService(
       };
     },
 
+    async history(params) {
+      try {
+        validateId(params.workspaceId, 'projectId');
+        validateId(params.worktreeId, 'worktreeId');
+        if (params.runId !== undefined) validateId(params.runId, 'runId');
+      } catch (error) {
+        mapValidationError(error);
+      }
+      const scope = {
+        projectId: params.workspaceId,
+        worktreeId: params.worktreeId,
+        maxLines: params.maxLines ?? 1_000,
+      };
+      let entries: Awaited<ReturnType<typeof invocationStore.listTails>>;
+      if (params.runId !== undefined) {
+        const one = await invocationStore.readTail({
+          ...scope,
+          runId: params.runId,
+        });
+        entries = one.meta ? [{ meta: one.meta, lines: one.lines }] : [];
+      } else if (params.operationId !== undefined) {
+        // Restart recovery's lookup (CAN-9909): the status as persisted, so a
+        // run a crash left `running` stays `running` (lost, interrupted) and
+        // is never reported as a user's cancellation.
+        const meta = await invocationStore.findByOperation({
+          projectId: params.workspaceId,
+          worktreeId: params.worktreeId,
+          operationId: params.operationId,
+        });
+        entries = meta
+          ? [
+              {
+                meta,
+                lines:
+                  scope.maxLines > 0
+                    ? (
+                        await invocationStore.readTail({
+                          ...scope,
+                          runId: meta.runId,
+                        })
+                      ).lines
+                    : [],
+              },
+            ]
+          : [];
+      } else {
+        entries = await invocationStore.listTails(scope);
+      }
+      const runs = entries
+        .filter(
+          ({ meta }) =>
+            params.operationId === undefined ||
+            meta.operationId === params.operationId,
+        )
+        .map(
+          ({ meta, lines }): CoreHookRunRecord => ({
+            runId: meta.runId,
+            invocation: meta.invocation,
+            ...(meta.operationId !== undefined
+              ? { operationId: meta.operationId }
+              : {}),
+            ...(meta.stoppedBy !== undefined
+              ? { stoppedBy: meta.stoppedBy }
+              : {}),
+            projectId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            hook: meta.hook,
+            status: meta.status,
+            outputLines: lines,
+            exitCode: meta.exitCode,
+            timedOut: meta.timedOut,
+            durationMs: meta.durationMs,
+            startedAt: meta.startedAt,
+            ...(meta.activeActionIndex !== undefined
+              ? { activeActionIndex: meta.activeActionIndex }
+              : {}),
+            ...(meta.completedAt !== undefined
+              ? { completedAt: meta.completedAt }
+              : {}),
+          }),
+        )
+        .sort(
+          (left, right) =>
+            left.startedAt.localeCompare(right.startedAt) ||
+            left.runId.localeCompare(right.runId),
+        );
+      return { runs };
+    },
+
     async inspectChatPluginDependencies(params) {
       try {
         validateId(params.workspaceId, 'projectId');
@@ -2105,6 +2199,8 @@ export function createCoreInitiatedWorkHookRunModule(
     handlers: {
       queries: {
         'core.initiatedWork.hookRun.list': (params) => service.list(params),
+        'core.initiatedWork.hookRun.history': (params) =>
+          service.history(params),
         'core.initiatedWork.hookRun.inspectChatPluginDependencies': (params) =>
           service.inspectChatPluginDependencies(params),
       },

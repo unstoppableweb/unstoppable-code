@@ -7,11 +7,14 @@ import {
   BotTriggerChangeSchema,
   BotTriggerSettingsSchema,
 } from '../../../bots/bot-triggers';
-import type {
-  BotContentFinding,
-  SharedBotDocument,
-  SharedBotScreeningResult,
-  SharedBotSummary,
+import {
+  SHARED_BOT_MAX_BYTES,
+  SHARED_BOT_MAX_ROUTINE_ID_LENGTH,
+  SHARED_BOT_MAX_ROUTINES,
+  type BotContentFinding,
+  type SharedBotDocument,
+  type SharedBotScreeningResult,
+  type SharedBotSummary,
 } from '../../../bots';
 import { BOT_SHARE_FAILURE_REASONS } from '../../../bots/share-desktop';
 import { canopyJsonObjectSchemaWithin } from '../../errors';
@@ -587,7 +590,24 @@ export const BotProposalCreateResultSchema = z.strictObject({
   savedPart: BotProposalSavedPartSchema.optional(),
 });
 
-/** Reads a Bot proposal card view or the person's Always allow switch (`core.bots.proposals.get`). */
+export const BotRoutineUndoIdSchema = z
+  .string()
+  .regex(
+    /^routine_undo_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
+
+/**
+ * CAN-9953: whether a card-free routine change can be taken back here.
+ * `open`: a paused routine the person turns on in its own settings.
+ */
+export const BotRoutineUndoViewSchema = z.strictObject({
+  state: z.enum(['available', 'open', 'undone']).nullable(),
+  error: z
+    .enum(['try_again', 'unavailable', 'undo_changed', 'undo_gone'])
+    .nullable(),
+});
+
+/** Reads a Bot proposal card view, a routine-change undo view, or the person's Always allow switch (`core.bots.proposals.get`). */
 export const BotProposalGetParamsSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('view'),
@@ -596,6 +616,11 @@ export const BotProposalGetParamsSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('always_allow'),
+  }),
+  z.strictObject({
+    kind: z.literal('routine_undo'),
+    chatId: botChatId,
+    undoId: BotRoutineUndoIdSchema,
   }),
 ]);
 
@@ -608,9 +633,13 @@ export const BotProposalGetResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('always_allow'),
     enabled: z.boolean(),
   }),
+  z.strictObject({
+    kind: z.literal('routine_undo'),
+    view: BotRoutineUndoViewSchema,
+  }),
 ]);
 
-/** Records the person's accept, decline or undo answer, or sets the Always allow switch (`core.bots.proposals.answer`). */
+/** Records the person's accept, decline or undo answer, undoes a routine change, or sets the Always allow switch (`core.bots.proposals.answer`). */
 export const BotProposalAnswerParamsSchema = z.discriminatedUnion('answer', [
   z.strictObject({
     answer: z.literal('accept'),
@@ -630,6 +659,12 @@ export const BotProposalAnswerParamsSchema = z.discriminatedUnion('answer', [
     chatId: botChatId,
     proposalId: BotProposalIdSchema,
   }),
+  /** CAN-9953: Undo, Turn off or Resume on a card-free routine change. */
+  z.strictObject({
+    answer: z.literal('undo_routine'),
+    chatId: botChatId,
+    undoId: BotRoutineUndoIdSchema,
+  }),
   z.strictObject({
     answer: z.literal('set_always_allow'),
     enabled: z.boolean(),
@@ -647,6 +682,8 @@ export const BotProposalAnswerResultSchema = z.strictObject({
       'undo_gone',
     ])
     .nullable(),
+  /** Set for `answer: 'undo_routine'`: the updated routine-undo view. */
+  routineUndo: BotRoutineUndoViewSchema.optional(),
 });
 
 export const BotListResultSchema = z.strictObject({
@@ -1333,15 +1370,9 @@ export const BotChangeUndoEntrySchema = z.strictObject({
   undo: BotChangeUndoSchema.nullable(),
 });
 
-export const BotRoutineUndoIdSchema = z
-  .string()
-  .regex(
-    /^routine_undo_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
-  );
-
 /**
- * CAN-9953: a Bot's routine change that applied without a card. Electron
- * main, which owns routines, writes and reads these.
+ * CAN-9953: a Bot's routine change that applied without a card. core-daemon
+ * owns the undo store; Electron main restores the routine on request.
  */
 export const BotRoutineUndoEntrySchema = z.strictObject({
   undoId: BotRoutineUndoIdSchema,
@@ -1859,6 +1890,7 @@ export const BotShareDeletionResultSchema = z.discriminatedUnion('call', [
   }),
 ]);
 
+export type BotRoutineUndoView = z.output<typeof BotRoutineUndoViewSchema>;
 export type BotShareBuild = z.output<typeof BotShareBuildSchema>;
 export type BotSharePublishRequest = z.output<
   typeof BotSharePublishRequestSchema
@@ -1879,3 +1911,186 @@ export type BotShareDeletionParams = z.output<
 export type BotShareDeletionResult = z.output<
   typeof BotShareDeletionResultSchema
 >;
+
+/*
+ * Adding a shared Bot (CAN-9527) on core-daemon (CAN-9910):
+ * `core.bots.share.inspectImport` and `core.bots.share.import`.
+ */
+
+const shareImportSourceId = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
+export const BotShareImportSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('public'),
+    externalId: shareImportSourceId,
+  }),
+  z.strictObject({
+    kind: z.literal('shared'),
+    sharedBotId: shareImportSourceId,
+  }),
+]);
+
+export const BotShareResolvedSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('public'),
+    externalId: shareImportSourceId,
+    linkId: shareImportSourceId.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('shared'),
+    sharedBotId: shareImportSourceId,
+  }),
+]);
+
+export const BotShareInspectImportRequestSchema = z.strictObject({
+  source: BotShareImportSourceSchema,
+});
+
+export const BotShareImportRequestSchema = z.strictObject({
+  source: BotShareImportSourceSchema,
+  expectedContentHash: sharedContentHash,
+  addAnotherCopy: z.boolean(),
+  idempotencyKey: z
+    .string()
+    .min(8)
+    .max(100)
+    .regex(/^[A-Za-z0-9_-]+$/),
+  // CAN-9652 Rule I: the account the review was read as; null signed out.
+  reviewerDigest: sharedContentHash.nullable(),
+  linkAudience: z.enum(['PUBLIC', 'TEAM', 'ORGANIZATION']).optional(),
+  // CAN-9819: the routines the dialog listed with "Turn on routines" ticked.
+  routinesConsent: z
+    .strictObject({
+      contentHash: sharedContentHash,
+      routineIds: z
+        .array(z.string().min(1).max(SHARED_BOT_MAX_ROUTINE_ID_LENGTH))
+        .max(SHARED_BOT_MAX_ROUTINES),
+    })
+    .optional(),
+  // CAN-9774: the missing set the review listed, and Install missing plugins.
+  installMissing: z
+    .strictObject({
+      reviewedMissingRefs: z
+        .array(z.string().min(1))
+        .max(Math.floor(SHARED_BOT_MAX_BYTES / 16))
+        .refine(
+          (keys) =>
+            keys.reduce((total, key) => total + key.length, 0) <=
+            2 * SHARED_BOT_MAX_BYTES,
+        ),
+      install: z.boolean(),
+    })
+    .optional(),
+  // CAN-10048: "Open it" names the copy it opens; creates nothing.
+  openBotId: shareCustomBotId.optional(),
+});
+
+export const BotShareInspectImportParamsSchema = z.strictObject({
+  request: BotShareInspectImportRequestSchema,
+});
+
+export const BotShareImportParamsSchema = z.strictObject({
+  request: BotShareImportRequestSchema,
+});
+
+const shareImportFailureReason = z.enum([
+  'experiment_off',
+  'login_required',
+  'account_changed',
+  'not_found',
+  'not_installable',
+  'name_conflict',
+  'archived_copy',
+  'failed',
+]);
+
+const botShareImportRefusalSchema = z.strictObject({
+  status: z.literal('refused'),
+  reason: shareImportFailureReason,
+  message: z.string(),
+});
+
+const botShareImportInspectionShape = {
+  document: sharedBotShape<SharedBotDocument>(),
+  authorUsername: z.string().nullable(),
+  contentHash: sharedContentHash,
+  missingRefs: z.array(z.string()).readonly().nullable(),
+  uninstallableRefs: z.array(z.string()).readonly(),
+  existingBotIds: z.array(BotIdSchema).readonly(),
+  archivedBotIds: z.array(BotIdSchema).readonly(),
+  pendingImport: z.boolean(),
+  botsEnabled: z.boolean(),
+  reviewerDigest: sharedContentHash.nullable(),
+  signedIn: z.boolean(),
+};
+
+export const BotSharePluginInstallFailureSchema = z.enum([
+  'occupied',
+  'not_found',
+  'ambiguous',
+  'not_offered',
+  'install_failed',
+  'unsupported_source',
+  'revision_unavailable',
+]);
+
+export const BotSharePluginOutcomeSchema = z.discriminatedUnion('outcome', [
+  z.strictObject({
+    key: z.string(),
+    outcome: z.literal('installed'),
+  }),
+  z.strictObject({
+    key: z.string(),
+    outcome: z.literal('kept'),
+  }),
+  z.strictObject({
+    key: z.string(),
+    outcome: z.literal('failed'),
+    reason: BotSharePluginInstallFailureSchema,
+  }),
+]);
+
+export const BotShareInspectImportResultSchema = z.discriminatedUnion(
+  'status',
+  [
+    z.strictObject({
+      status: z.literal('ready'),
+      ...botShareImportInspectionShape,
+    }),
+    botShareImportRefusalSchema,
+  ],
+);
+
+export const BotShareImportResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('imported'),
+    outcome: z.enum(['created', 'existing']),
+    botId: BotIdSchema,
+    finishedEarlierAdd: z.boolean(),
+    source: BotShareResolvedSourceSchema,
+    routinesCreated: z.number().int().nonnegative(),
+    pluginOutcomes: z.array(BotSharePluginOutcomeSchema).readonly(),
+  }),
+  z.strictObject({
+    status: z.literal('changed'),
+    ...botShareImportInspectionShape,
+  }),
+  z.strictObject({
+    status: z.literal('plugins_changed'),
+    ...botShareImportInspectionShape,
+  }),
+  botShareImportRefusalSchema,
+]);
+
+export type BotShareInspectImportParams = z.output<
+  typeof BotShareInspectImportParamsSchema
+>;
+export type BotShareInspectImportResult = z.output<
+  typeof BotShareInspectImportResultSchema
+>;
+export type BotShareImportParams = z.output<typeof BotShareImportParamsSchema>;
+export type BotShareImportResult = z.output<typeof BotShareImportResultSchema>;

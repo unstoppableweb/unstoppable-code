@@ -4,7 +4,7 @@ import {
   type OrgProjectRelationshipActions,
 } from './OrgProjectRelationshipNotice';
 import { useRef, type JSX, type ReactNode } from 'react';
-import { SidebarList } from '@canopy/ui-app';
+import { FailedProjectRow, SidebarList } from '@canopy/ui-app';
 import { LoadingSpinner } from '../shared/loading';
 import { Button, Tooltip } from '@canopy/ui-shared/components';
 import { FolderIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -85,6 +85,32 @@ export function OrgProjectPlaceholderRow({
         );
     });
   };
+  const setup = (): void =>
+    actOnSetup((projectId) => onSetup(projectId, rowRef.current));
+  const notice = relationship && actionable && !running && (
+    <OrgProjectRelationshipNotice
+      actions={relationship}
+      onSetupSeparately={setup}
+    />
+  );
+  if (failed || (unfinished && !running)) {
+    return (
+      <div
+        ref={rowRef}
+        tabIndex={-1}
+        data-testid={`sidebar-org-project-placeholder-${project.id}`}
+      >
+        <FailedProjectRow
+          project={project}
+          message={progress?.message ?? statusText}
+          retryTestId={`sidebar-org-project-retry-${project.id}`}
+          onRetry={actionable && available ? setup : undefined}
+        >
+          {notice}
+        </FailedProjectRow>
+      </div>
+    );
+  }
   return (
     <div
       ref={rowRef}
@@ -127,17 +153,12 @@ export function OrgProjectPlaceholderRow({
             <Button
               variant="link"
               disabled={!available}
-              aria-label={`${failed ? 'Try again for' : 'Set up'} ${project.name}`}
-              data-testid={`sidebar-org-project-${failed ? 'retry' : 'setup'}-${project.id}`}
+              aria-label={`Set up ${project.name}`}
+              data-testid={`sidebar-org-project-setup-${project.id}`}
               className="shrink-0"
-              onClick={(): void =>
-                actOnSetup(
-                  (projectId): Promise<void> =>
-                    onSetup(projectId, rowRef.current),
-                )
-              }
+              onClick={setup}
             >
-              {failed ? 'Try again' : 'Set up'}
+              Set up
             </Button>
           )}
         </div>
@@ -155,19 +176,7 @@ export function OrgProjectPlaceholderRow({
           </Button>
         </div>
       )}
-      {relationship && actionable && running === false && (
-        <div className="w-full min-w-0">
-          <OrgProjectRelationshipNotice
-            actions={relationship}
-            onSetupSeparately={(): void =>
-              actOnSetup(
-                (projectId): Promise<void> =>
-                  onSetup(projectId, rowRef.current),
-              )
-            }
-          />
-        </div>
-      )}
+      {notice && <div className="w-full min-w-0">{notice}</div>}
     </div>
   );
 }

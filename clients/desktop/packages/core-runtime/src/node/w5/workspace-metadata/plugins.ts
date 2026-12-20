@@ -22,15 +22,25 @@ import type {
   WorkspaceManifestRead,
   WorkspaceManifestRepository,
 } from '../workspace-manifest-repository';
-import type {
-  W5WorkspaceCommandHost,
-  W5WorkspaceCommandStorage,
+import {
+  hasLegacyAccountMcpRef,
+  loadAccountMcpRefMapper,
+  withMappedAccountMcpRefs,
+  type W5AccountMcpRefMapper,
+  type W5AccountMcpRefs,
+  type W5WorkspaceCommandHost,
+  type W5WorkspaceCommandStorage,
 } from './ports';
 
 export interface W5PluginDefaultsSave extends W5BoundaryOptions {
   readonly workspaceId: string;
   readonly defaultPluginSelections: CoreWorkspacePluginSelections;
   readonly pluginDefaultsPreimage: string;
+  /**
+   * The account main is signed in as (CAN-10590): legacy account refs in the
+   * selections are resolved from that account's list. Absent, none are.
+   */
+  readonly expectedCloudAccountId?: string;
 }
 
 export interface W5PluginDefaultsHost extends W5WorkspaceCommandHost<'workspace_settings'> {
@@ -40,6 +50,8 @@ export interface W5PluginDefaultsHost extends W5WorkspaceCommandHost<'workspace_
   >;
   readonly storage: Pick<W5WorkspaceCommandStorage, 'manifest'>;
   readonly normalizeSelections: (value: unknown) => unknown;
+  /** Absent, legacy account refs are saved as they came (CAN-10590). */
+  readonly accountMcpRefs?: W5AccountMcpRefs;
 }
 
 /**
@@ -47,6 +59,10 @@ export interface W5PluginDefaultsHost extends W5WorkspaceCommandHost<'workspace_
  * normalized legacy chats against exactly the preimage it sends. Every
  * stale-file retry rechecks that preimage; a concurrent edit is refused,
  * never applied against defaults those chats did not normalize under.
+ * With the caller's account, legacy account refs are resolved from its list
+ * under the reservation, before the commit (CAN-10590): the keyed parameters
+ * stay the selections as sent, so a same-key retry replays whatever the list
+ * answers then.
  */
 export function createW5PluginDefaultsCommand(
   host: W5PluginDefaultsHost,
@@ -61,6 +77,7 @@ export function createW5PluginDefaultsCommand(
     const selections = CoreWorkspacePluginSelectionsSchema.parse(
       host.normalizeSelections(request.defaultPluginSelections),
     );
+    let written = selections;
     return decision(
       {
         ...request,
@@ -69,6 +86,16 @@ export function createW5PluginDefaultsCommand(
           workspaceId,
           change: { kind: 'setDefaults', defaultPluginSelections: selections },
         },
+        reservedAdmit: async () => {
+          const mapper = await loadAccountMcpRefMapper(
+            host.accountMcpRefs,
+            request.expectedCloudAccountId,
+            hasLegacyAccountMcpRef(selections),
+          );
+          written = CoreWorkspacePluginSelectionsSchema.parse(
+            withMappedAccountMcpRefs(selections, mapper),
+          );
+        },
       },
       ({ document }) => {
         const optOuts = document.recommendedPluginOptOutKeys;
@@ -76,7 +103,7 @@ export function createW5PluginDefaultsCommand(
           result: {
             workspaceId,
             written: true,
-            defaultPluginSelections: selections,
+            defaultPluginSelections: written,
             recommendedPluginOptOutKeys: Array.isArray(optOuts)
               ? [
                   ...new Set(
@@ -90,7 +117,7 @@ export function createW5PluginDefaultsCommand(
                 ].sort()
               : [],
           },
-          document: { ...document, defaultPluginSelections: selections },
+          document: { ...document, defaultPluginSelections: written },
         };
       },
     );
@@ -159,6 +186,11 @@ function createW5PluginsDecision<Source extends string>(
     readonly parameters: unknown;
     /** Runs in the commit queue right before the decision is submitted. */
     readonly beforeDecision?: () => void;
+    /**
+     * Under the reservation, before the commit and its locks; a replay never
+     * runs it, a stale-file retry runs it again.
+     */
+    readonly reservedAdmit?: () => Promise<void>;
   },
   decide: (previous: Extract<ManifestRead, { authority: 'ok' }>) => {
     /** Parsed as the result schema before it is saved. */
@@ -183,6 +215,7 @@ function createW5PluginsDecision<Source extends string>(
         // not intent: a same-key retry replays before rechecking either.
         parameters: () => request.parameters,
         storage: [host.storage.manifest],
+        ...(request.reservedAdmit && { reservedAdmit: request.reservedAdmit }),
       },
       () => Promise.resolve(),
       (value) => CoreWorkspacePluginsUpdateResultSchema.parse(value),
@@ -234,6 +267,12 @@ export interface W5PluginMcpAccountAdd extends W5BoundaryOptions {
   };
   readonly pluginDefaultsPreimage: string;
   /**
+   * The account main is signed in as (CAN-10590): legacy account refs in the
+   * stored defaults are resolved from that account's list before deciding.
+   * Absent, such a project is skipped as `unresolvedSelection`.
+   */
+  readonly expectedCloudAccountId?: string;
+  /**
    * Aborted when the caller's connection closes. Main holds its signed-in
    * account fence only while the call is open, so a decision still queued
    * then writes nothing (CAN-9911).
@@ -249,8 +288,9 @@ export type W5PluginMcpAccountHost = Omit<
     /**
      * Electron main's manifest read (`normalizeWorkspaceConfig`): the
      * canonical owner and the normalized, owned default selections main's
-     * in-process add decided on. Main resolves legacy account refs it can
-     * before it sends (CAN-9911).
+     * in-process add decided on. It maps no legacy account ref: with the
+     * caller's account, `accountMcpRefs` does (CAN-10590); an older app
+     * resolves the ones it can before it sends (CAN-9911).
      */
     readonly normalizeConfig: (manifest: WorkspaceManifestRead) => {
       readonly authority: string;
@@ -262,6 +302,8 @@ export type W5PluginMcpAccountHost = Omit<
         readonly mcpScopeFills?: unknown;
       };
     };
+    /** Absent, legacy account refs stay unresolved (CAN-10590). */
+    readonly accountMcpRefs?: W5AccountMcpRefs;
   };
 
 /**
@@ -319,6 +361,13 @@ const EMPTY_DEFAULTS = {
  * their accounts, or holds an unresolved legacy account ref). Main has
  * normalized the project's chats against the preimage it sends. Only the MCP
  * refs change; every other stored field is kept as it is.
+ *
+ * With the caller's account (CAN-10590), an unlocked read under the
+ * reservation finds stored legacy account refs, and the account's list is
+ * read once, outside the commit's locks. The decision then maps the locked
+ * read's refs with it, before its skips, and writes the mapped defaults with
+ * the account added. Without the list, or with a legacy ref the unlocked
+ * read did not see, the add is still skipped as `unresolvedSelection`.
  */
 export function createW5PluginMcpAccountCommand(
   host: W5PluginMcpAccountHost,
@@ -342,6 +391,7 @@ export function createW5PluginMcpAccountCommand(
         },
       }),
     };
+    let mapper: W5AccountMcpRefMapper | null = null;
     return decision(
       {
         workspaceId,
@@ -365,6 +415,31 @@ export function createW5PluginMcpAccountCommand(
         },
         // Main's keyed parameters for the same change.
         parameters: { workspaceId, change },
+        reservedAdmit: async () => {
+          mapper = null;
+          if (
+            host.accountMcpRefs === undefined ||
+            !request.expectedCloudAccountId?.trim()
+          )
+            return;
+          // The decision's own locked read refuses what this one can't read.
+          const involved = await host.manifest.read(workspaceId).then(
+            (unlocked) => {
+              if (unlocked.authority !== 'ok') return false;
+              const detail = host.normalizeConfig(unlocked);
+              return (
+                detail.authority === 'ok' &&
+                hasLegacyAccountMcpRef(detail.config.defaultPluginSelections)
+              );
+            },
+            () => false,
+          );
+          mapper = await loadAccountMcpRefMapper(
+            host.accountMcpRefs,
+            request.expectedCloudAccountId,
+            involved,
+          );
+        },
       },
       (previous) => {
         const detail = host.normalizeConfig(previous);
@@ -374,7 +449,8 @@ export function createW5PluginMcpAccountCommand(
             'Project configuration is unavailable',
           );
         const { config } = detail;
-        const current = config.defaultPluginSelections ?? EMPTY_DEFAULTS;
+        const stored = config.defaultPluginSelections ?? EMPTY_DEFAULTS;
+        const current = withMappedAccountMcpRefs(stored, mapper);
         const skipped = mcpAccountAddSkip(current, config.owner, change);
         if (skipped !== null)
           return {

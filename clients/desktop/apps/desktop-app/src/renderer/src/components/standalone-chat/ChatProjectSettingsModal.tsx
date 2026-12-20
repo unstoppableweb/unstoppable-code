@@ -1,4 +1,3 @@
-import { ColorSwatchPreview } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -6,16 +5,14 @@ import {
   useRef,
   useState,
   type JSX,
-  type ReactNode,
 } from 'react';
 import {
   Stack,
   Button,
-  Heading,
+  clearProjectAppearance,
   InstructionsEditor,
   Notice,
   NoticeButton,
-  Surface,
 } from '@canopy/ui-shared/components';
 import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -40,24 +37,27 @@ import {
 } from '@/lib/archiveRetentionSettings';
 import { brandText } from '@/lib/brand';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
-import { DialogModal } from '../shared';
 import { DesktopErrorBanner } from '../shared/DesktopErrorBanner';
+import { ProjectSettingsFrame } from '../worktree/project-settings/ProjectSettingsFrame';
 import {
-  FormField,
+  SettingsPage,
+  SettingsSection,
+  SettingsGroup,
+  SettingsRow,
+  SettingsTextField,
+  SettingsTextArea,
+} from '../settings/SettingsLayout';
+import {
   PluginSelectionScopeHelp,
-  SettingsTabBar,
-  TextArea,
-  TextInput,
+  ColorSwatchPicker,
+  ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import { PluginSelector } from '../shared/PluginSelector';
-import { ClaudeLogo } from '../ClaudeLogo';
-import { PluginsIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   AutoArchiveSettingsControl,
   PrivateMemoryCard,
 } from '@canopy/ui-shared';
 import { usePrivateMemoryDraft } from '@/hooks/usePrivateMemoryDraft';
-import { AlwaysShowWorkspaceCard } from '../worktree/WorktreeSettingsControls';
 import { WorkspaceEnvironmentTab } from '../worktree/WorkspaceEnvironmentTab';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -80,19 +80,18 @@ type ChatProjectSettingsTab =
   | 'plugins'
   | 'environment'
   | 'share'
-  | 'danger';
+  | 'start-page';
 
-interface DangerTabCopy {
+interface RemovalCopy {
   title: string;
   description: string;
-  deletePermanentlyLabel: string;
   deletePermanentlyDescription: string;
   triggerButtonLabel: string;
   confirmButtonLabel: string;
 }
 
 /**
- * Danger-tab copy branches on whether the cowork workspace is external
+ * Removal copy branches on whether the cowork workspace is external
  * (`externalPath` set): removal there is a detach that never touches the
  * user's folder, so the wording must not read like a delete. Extracted from
  * the component body to keep its cyclomatic/cognitive complexity down.
@@ -101,16 +100,15 @@ interface DangerTabCopy {
  * default disposition, so this copy must never promise that chats can be
  * preserved by moving them elsewhere.
  */
-function getDangerTabCopy(
+function getRemovalCopy(
   isExternalWorkspace: boolean,
   isDeleting: boolean,
-): DangerTabCopy {
+): RemovalCopy {
   if (!isExternalWorkspace) {
     return {
       title: 'Delete project',
       description:
         'Deletes the project and all of its chat data permanently. This cannot be undone.',
-      deletePermanentlyLabel: 'Delete permanently',
       deletePermanentlyDescription:
         'Removes the project folder and all chat data stored in it.',
       triggerButtonLabel: 'Delete project…',
@@ -121,7 +119,6 @@ function getDangerTabCopy(
   return {
     title: 'Detach project',
     description: `Detaching removes this project from ${brandText.appName} — your folder and its files are never touched.`,
-    deletePermanentlyLabel: 'Detach permanently',
     deletePermanentlyDescription: `Removes chat data ${brandText.appName} stored for this project. Your folder itself, and anything inside it, is left exactly as it is.`,
     triggerButtonLabel: 'Detach project…',
     confirmButtonLabel: isDeleting ? 'Detaching…' : 'Confirm detach',
@@ -210,7 +207,7 @@ interface ChatProjectSettingsModalProps {
   project: ChatProjectData | null;
   /**
    * Set when the cowork workspace is attached to an external folder rather
-   * than a Canopy-managed one. Drives the danger-tab copy: removal of an
+   * than a Canopy-managed one. Drives the removal copy: removal of an
    * external workspace is a detach (the folder and its `.{brand}/` managed
    * subfolder are left untouched), not a delete.
    */
@@ -379,7 +376,7 @@ export function ChatProjectSettingsModal({
 
   const isDefaultProject = isDefaultCoworkWorkspaceId(currentProject.id);
   const isExternalWorkspace = externalPath !== undefined;
-  const dangerTabCopy = getDangerTabCopy(isExternalWorkspace, isDeleting);
+  const removalCopy = getRemovalCopy(isExternalWorkspace, isDeleting);
   const nameDirty = name.trim() !== currentProject.name;
   const descriptionDirty = description !== (currentProject.description ?? '');
   const colorDirty = color !== (currentProject.color ?? '');
@@ -425,7 +422,7 @@ export function ChatProjectSettingsModal({
     privateMemory.dirty;
 
   async function handleSave(): Promise<void> {
-    if (!startPageValid) return;
+    if (!startPageValid || !name.trim()) return;
     const saveToken = instructionsSessionToken.current;
     const isCurrentSave = (): boolean =>
       saveToken === instructionsSessionToken.current;
@@ -484,6 +481,7 @@ export function ChatProjectSettingsModal({
       // the dialog open on the reloaded value with everything else saved.
       if (!(await privateMemory.save())) {
         if (!isCurrentSave()) return;
+        setActiveTab('general');
         // The save used up the loaded revision; load the current one.
         if (savedInstructions) void loadInstructions(currentProject.id);
         return;
@@ -535,6 +533,7 @@ export function ChatProjectSettingsModal({
         return;
       }
       await onDelete(currentProject.id);
+      clearProjectAppearance(currentProject.id);
       onClose();
     } catch (cause) {
       offerLifecycleJournalQuarantine(cause);
@@ -550,129 +549,236 @@ export function ChatProjectSettingsModal({
     }
   }
 
-  const tabs: Array<{
-    id: ChatProjectSettingsTab;
-    label: string;
-    icon?: ReactNode;
-    danger?: boolean;
-  }> = isDefaultProject
-    ? [
-        { id: 'general', label: 'General' },
-        {
-          id: 'instructions',
-          label: 'Instructions',
-          icon: <ClaudeLogo width={14} height={14} />,
-        },
-        { id: 'plugins', label: 'Plugins', icon: <PluginsIcon /> },
-        { id: 'environment', label: 'Environment' },
-        { id: 'share', label: 'Share' },
-      ]
-    : [
-        { id: 'general', label: 'General' },
-        {
-          id: 'instructions',
-          label: 'Instructions',
-          icon: <ClaudeLogo width={14} height={14} />,
-        },
-        { id: 'plugins', label: 'Plugins', icon: <PluginsIcon /> },
-        { id: 'environment', label: 'Environment' },
-        { id: 'share', label: 'Share' },
-        { id: 'danger', label: 'Danger', danger: true },
-      ];
-
+  const pages: { id: ChatProjectSettingsTab; label: string }[] = [
+    { id: 'general', label: 'General' },
+    { id: 'instructions', label: 'Instructions' },
+    { id: 'plugins', label: 'Plugins' },
+    { id: 'environment', label: 'Environment' },
+    { id: 'start-page', label: 'Start page' },
+    { id: 'share', label: 'Share' },
+  ];
   return (
-    <DialogModal
-      inset="flush"
-      onClose={onClose}
-      title={currentProject.name}
+    <ProjectSettingsFrame
+      projectName={currentProject.name}
+      projectColor={color || undefined}
+      workspaceId={currentProject.id}
+      kind="cowork"
       titleId="chat-project-settings-title"
-      maxWidth="5xl"
-      minHeight="28rem"
+      pages={pages}
+      activePage={activeTab}
+      onNavigate={(next) => {
+        setConfirmingDelete(false);
+        setActiveTab(next);
+      }}
+      onClose={() => {
+        if (!isSaving && !isDeleting) onClose();
+      }}
     >
-      <SettingsTabBar
-        tabs={tabs}
-        activeTab={activeTab}
-        onChange={setActiveTab}
-      />
-
-      <div
-        data-testid="chat-project-settings-body"
-        className={`flex-1 p-6 ${
+      <SettingsPage
+        title={pages.find((page) => page.id === activeTab)?.label ?? 'General'}
+        dataTestId="chat-project-settings-body"
+        fill={
           activeTab === 'plugins' ||
           activeTab === 'instructions' ||
           activeTab === 'environment'
-            ? 'flex min-h-0 flex-col'
-            : 'overflow-y-auto'
-        }`}
+        }
+        headerTrailing={
+          isDirty && activeTab !== 'environment' && activeTab !== 'share' ? (
+            <Button
+              variant="primary"
+              size="compact"
+              onClick={() => void handleSave()}
+              disabled={
+                isSaving || isDeleting || !startPageValid || !name.trim()
+              }
+            >
+              {isSaving ? 'Saving…' : 'Save'}
+            </Button>
+          ) : undefined
+        }
       >
+        {failure && (
+          <DesktopErrorBanner
+            errorSource="chat-project-settings-modal"
+            error={failure.error}
+            className=""
+            {...(failure.details ? { details: failure.details } : {})}
+          />
+        )}
         {activeTab === 'general' && (
-          <Stack gap="group">
-            <FormField id="chat-project-name" label="Name">
-              {(control) => (
-                <TextInput
-                  {...control}
-                  density="settings"
-                  type="text"
-                  value={name}
-                  onChange={(event) => setName(event.target.value)}
+          <>
+            <SettingsSection title="Project">
+              <SettingsGroup>
+                <SettingsRow
+                  label="Name"
+                  htmlFor="chat-project-name"
+                  control={
+                    <SettingsTextField
+                      id="chat-project-name"
+                      type="text"
+                      value={name}
+                      onChange={(event) => setName(event.target.value)}
+                    />
+                  }
                 />
-              )}
-            </FormField>
-
-            <FormField id="chat-project-description" label="Description">
-              {(control) => (
-                <TextArea
-                  {...control}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  rows={2}
-                  placeholder="Optional project description"
-                />
-              )}
-            </FormField>
-
-            <FormField id="chat-project-color" label="Color">
-              {(control) => (
-                <div className="w-40">
-                  <TextInput
-                    {...control}
-                    density="settings"
-                    type="text"
-                    leading={<ColorSwatchPreview color={color} />}
-                    value={color}
-                    onChange={(e) => setColor(e.target.value)}
-                    placeholder="#hex"
+                <SettingsRow
+                  label="Description"
+                  htmlFor="chat-project-description"
+                >
+                  <SettingsTextArea
+                    id="chat-project-description"
+                    rows={2}
+                    placeholder="Optional project description"
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
                   />
-                </div>
-              )}
-            </FormField>
-
-            <Surface variant="subtle">
-              <div className="flex flex-col px-3 py-3 gap-1">
-                <div className="text-xs font-medium fg-secondary">Created</div>
-                <div className="text-s fg-primary">
-                  {new Date(currentProject.createdAt).toLocaleString()}
-                </div>
-              </div>
-            </Surface>
-
-            <AlwaysShowWorkspaceCard
-              checked={alwaysShow}
-              onChange={setAlwaysShow}
-              workspaceKind="cowork"
-            />
-
-            <PrivateMemoryCard
-              checked={privateMemory.checked}
-              onChange={privateMemory.setChecked}
-              disabled={isSaving}
-              managed={privateMemory.managed}
-              organizationName={privateMemory.organizationName}
-              error={privateMemory.error}
-              dataTestId="chat-project-settings-private-memory"
-            />
-
+                </SettingsRow>
+                <SettingsRow
+                  label="Color"
+                  control={
+                    <ColorSwatchPicker
+                      size="compact"
+                      label="Project color"
+                      value={color}
+                      onChange={setColor}
+                    />
+                  }
+                />
+                <SettingsRow
+                  label="Created"
+                  control={
+                    <span className="text-s fg-secondary">
+                      {new Date(currentProject.createdAt).toLocaleString()}
+                    </span>
+                  }
+                />
+              </SettingsGroup>
+            </SettingsSection>
+            <SettingsSection title="Behavior">
+              <SettingsGroup>
+                <SettingsRow
+                  label="Always show project"
+                  description="Keep it in the sidebar when it has no work entries."
+                  htmlFor="chat-project-always-show"
+                  control={
+                    <ToggleSwitch
+                      id="chat-project-always-show"
+                      label="Always show project"
+                      checked={alwaysShow}
+                      onChange={setAlwaysShow}
+                    />
+                  }
+                />
+                <PrivateMemoryCard
+                  surface="inline"
+                  checked={privateMemory.checked}
+                  onChange={privateMemory.setChecked}
+                  disabled={isSaving}
+                  managed={privateMemory.managed}
+                  organizationName={privateMemory.organizationName}
+                  error={privateMemory.error}
+                  dataTestId="chat-project-settings-private-memory"
+                />
+              </SettingsGroup>
+            </SettingsSection>
+            <SettingsSection title="Deletion retention">
+              <SettingsGroup dataTestId="chat-project-settings-retention">
+                <SettingsRow
+                  label="Keep deleted chats for"
+                  htmlFor="chat-project-settings-retention-days"
+                  dataTestId="chat-project-settings-retention-card"
+                  description="This includes legacy archived chats. Archived work entries are kept until you delete them."
+                  control={
+                    <SettingsTextField
+                      width="compact"
+                      id="chat-project-settings-retention-days"
+                      type="number"
+                      trailing="days"
+                      value={retentionDays}
+                      onChange={(event) =>
+                        setRetentionDays(
+                          Math.max(
+                            1,
+                            Math.min(
+                              MAX_ARCHIVE_RETENTION_DAYS,
+                              parseInt(event.target.value) ||
+                                DEFAULT_ARCHIVE_RETENTION_DAYS,
+                            ),
+                          ),
+                        )
+                      }
+                      min={1}
+                      max={MAX_ARCHIVE_RETENTION_DAYS}
+                      data-testid="chat-project-settings-retention-days"
+                    />
+                  }
+                />
+                <AutoArchiveSettingsControl
+                  enabled={autoArchiveEnabled}
+                  days={autoArchiveDays}
+                  maxDays={MAX_ARCHIVE_RETENTION_DAYS}
+                  fallbackDays={DEFAULT_AUTO_ARCHIVE_DAYS}
+                  description="Delete fully idle work entries after a period of inactivity."
+                  toggleTestId="chat-project-settings-auto-archive-toggle"
+                  daysTestId="chat-project-settings-auto-archive-days"
+                  onEnabledChange={setAutoArchiveEnabled}
+                  onDaysChange={setAutoArchiveDays}
+                  daysLabel="days"
+                  textSize="s"
+                />
+              </SettingsGroup>
+            </SettingsSection>
+            {!isDefaultProject && (
+              <SettingsSection title="Manage">
+                <SettingsGroup>
+                  <SettingsRow
+                    label={removalCopy.title}
+                    description={
+                      confirmingDelete
+                        ? removalCopy.deletePermanentlyDescription
+                        : removalCopy.description
+                    }
+                    control={
+                      !confirmingDelete ? (
+                        <Button
+                          className="self-start"
+                          variant="ghost-destructive"
+                          size="compact"
+                          onClick={() => setConfirmingDelete(true)}
+                        >
+                          {removalCopy.triggerButtonLabel}
+                        </Button>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <Button
+                            variant="destructive"
+                            size="compact"
+                            onClick={() => void handleDelete()}
+                            disabled={isDeleting}
+                          >
+                            {removalCopy.confirmButtonLabel}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="compact"
+                            onClick={() => setConfirmingDelete(false)}
+                            disabled={isDeleting}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      )
+                    }
+                  />
+                </SettingsGroup>
+              </SettingsSection>
+            )}
+          </>
+        )}
+        {activeTab === 'start-page' && (
+          <SettingsGroup>
             <StartPageSettingControl
+              layout="row"
               workspaceId={currentProject.id}
               target={{ kind: 'cowork' }}
               projectType="cowork"
@@ -680,76 +786,8 @@ export function ChatProjectSettingsModal({
               onChange={setStartPage}
               onValidityChange={setStartPageValid}
             />
-
-            <Surface
-              variant="outline"
-              padding="default"
-              data-testid="chat-project-settings-retention"
-            >
-              <Stack
-                gap="item"
-                data-testid="chat-project-settings-retention-card"
-              >
-                <Stack gap="tight">
-                  <Heading level={3} variant="title">
-                    Deletion retention
-                  </Heading>
-                  <p className="text-xs fg-secondary">
-                    {`Deleted chats and legacy archived chats are kept for ${retentionDays} ${retentionDays === 1 ? 'day' : 'days'} before they're removed. Archived work entries are kept until you delete them.`}
-                  </p>
-                </Stack>
-                <div className="flex flex-col gap-0">
-                  <div className="flex items-center gap-3">
-                    <span
-                      id="chat-project-settings-retention-days-label"
-                      className="text-s fg-primary"
-                    >
-                      Keep deleted chats for
-                    </span>
-                    <div className="w-28">
-                      <TextInput
-                        density="settings"
-                        trailing="days"
-                        aria-labelledby="chat-project-settings-retention-days-label"
-                        type="number"
-                        value={retentionDays}
-                        onChange={(e) =>
-                          setRetentionDays(
-                            Math.max(
-                              1,
-                              Math.min(
-                                MAX_ARCHIVE_RETENTION_DAYS,
-                                parseInt(e.target.value) ||
-                                  DEFAULT_ARCHIVE_RETENTION_DAYS,
-                              ),
-                            ),
-                          )
-                        }
-                        min={1}
-                        max={MAX_ARCHIVE_RETENTION_DAYS}
-                        data-testid="chat-project-settings-retention-days"
-                      />
-                    </div>
-                  </div>
-                  <AutoArchiveSettingsControl
-                    enabled={autoArchiveEnabled}
-                    days={autoArchiveDays}
-                    maxDays={MAX_ARCHIVE_RETENTION_DAYS}
-                    fallbackDays={DEFAULT_AUTO_ARCHIVE_DAYS}
-                    description="Delete fully idle work entries after a period of inactivity."
-                    toggleTestId="chat-project-settings-auto-archive-toggle"
-                    daysTestId="chat-project-settings-auto-archive-days"
-                    onEnabledChange={setAutoArchiveEnabled}
-                    onDaysChange={setAutoArchiveDays}
-                    daysLabel="days"
-                    textSize="s"
-                  />
-                </div>
-              </Stack>
-            </Surface>
-          </Stack>
+          </SettingsGroup>
         )}
-
         {activeTab === 'plugins' && (
           <Stack gap="item" className="flex-1 min-h-0">
             <PluginSelectionScopeHelp />
@@ -851,8 +889,8 @@ export function ChatProjectSettingsModal({
             <p className="text-xs fg-secondary">Loading sharing details…</p>
           ) : instructionsLoadFailed ? (
             <p className="text-xs fg-secondary">
-              Sharing needs this project&apos;s instructions. Load them from the
-              Instructions tab first.
+              Load this project&apos;s instructions on the Instructions page
+              before sharing.
             </p>
           ) : (
             <WorkspaceTemplateShareTab
@@ -860,93 +898,7 @@ export function ChatProjectSettingsModal({
               draft={templateDraft}
             />
           ))}
-
-        {activeTab === 'danger' && !isDefaultProject && (
-          <Surface variant="outline" gap="group" padding="default">
-            <Stack gap="tight">
-              <Heading level={3} variant="title" tone="destructive">
-                {dangerTabCopy.title}
-              </Heading>
-              <p className="text-xs fg-secondary">
-                {dangerTabCopy.description}
-              </p>
-            </Stack>
-
-            <Surface variant="outline" className="">
-              <div className="px-3 py-2">
-                <div className="text-s fg-primary">
-                  {dangerTabCopy.deletePermanentlyLabel}
-                </div>
-                <div className="text-xs fg-secondary">
-                  {dangerTabCopy.deletePermanentlyDescription}
-                </div>
-              </div>
-            </Surface>
-
-            {!confirmingDelete ? (
-              <Button
-                className="self-start"
-                variant="ghost-destructive"
-                size="compact"
-                onClick={() => setConfirmingDelete(true)}
-              >
-                {dangerTabCopy.triggerButtonLabel}
-              </Button>
-            ) : (
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="destructive"
-                  size="compact"
-                  onClick={() => void handleDelete()}
-                  disabled={isDeleting}
-                >
-                  {dangerTabCopy.confirmButtonLabel}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  onClick={() => setConfirmingDelete(false)}
-                  disabled={isDeleting}
-                >
-                  Cancel
-                </Button>
-              </div>
-            )}
-          </Surface>
-        )}
-      </div>
-
-      {activeTab !== 'danger' &&
-        activeTab !== 'environment' &&
-        activeTab !== 'share' &&
-        isDirty && (
-          <Surface
-            variant="section"
-            boundary="top"
-            padding="dialog-footer"
-            className="flex justify-end"
-          >
-            <Button
-              variant="primary"
-              size="compact"
-              onClick={() => void handleSave()}
-              disabled={isSaving || !startPageValid}
-            >
-              {isSaving ? 'Saving…' : 'Save'}
-            </Button>
-          </Surface>
-        )}
-
-      {failure && (
-        <div className="shrink-0 px-6 pb-4">
-          <DesktopErrorBanner
-            errorSource="chat-project-settings-modal"
-            error={failure.error}
-            className=""
-            {...(failure.details ? { details: failure.details } : {})}
-          />
-        </div>
-      )}
-    </DialogModal>
+      </SettingsPage>
+    </ProjectSettingsFrame>
   );
 }

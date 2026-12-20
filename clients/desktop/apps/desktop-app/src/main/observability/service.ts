@@ -4427,6 +4427,40 @@ export class ObservabilityService {
   }
 
   /**
+   * Scoped durability check for Share Run (CAN-9905): returns true only when
+   * the last flush failed or unflushed audit/transcript records exist for the
+   * target `(projectId, worktreeId, chatId)` session. Unrelated active turns
+   * in other chats never block sharing a fully persisted session.
+   */
+  hasPendingSessionWrites(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): boolean {
+    if (this.lastFlushFailed) return true;
+    const savedRefs = new Set(worktreeSavedReferences(projectId, worktreeId));
+    const matchesEntry = (entry: AgentAuditEntry | undefined): boolean =>
+      entry !== undefined &&
+      entry.projectId === projectId &&
+      entry.chatId === chatId &&
+      entry.worktreeId !== undefined &&
+      savedRefs.has(entry.worktreeId);
+    if (this.pendingPersistedEntries.some((entry) => matchesEntry(entry))) {
+      return true;
+    }
+    for (const state of [
+      ...Array.from(this.retiringTranscriptStates),
+      ...Array.from(this.transcriptStates.values()),
+    ]) {
+      if (state.queuedLines.length === 0) continue;
+      if (matchesEntry(state.finalizedEntry)) return true;
+      const openEntry = this.openEntries.get(state.key)?.entry;
+      if (matchesEntry(openEntry)) return true;
+    }
+    return false;
+  }
+
+  /**
    * Bump the history generation for every purge. Sealed scopes are keyed by
    * worktree id alone, so only a workflow-project purge clears that scope's
    * availability or invalidates its in-flight reads.

@@ -2356,6 +2356,7 @@ export const PrStatusBar = memo(function PrStatusBar({
                 aria-label={`${projectName} project settings`}
               >
                 <ProjectIcon
+                  workspaceId={projectId}
                   kind={projectType ?? 'single-repo'}
                   color={projectColor}
                   temporary={projectTemporary}

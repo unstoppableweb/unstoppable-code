@@ -281,10 +281,14 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
     });
     expect(credentials).toHaveLength(2);
     for (const credential of credentials) {
+      // Only key status crosses into the window, never the key (CAN-10596):
+      // apiKey is a presence marker, '' or 'present'.
       expect(credential).toMatchObject({
         apiKey: '',
+        hasKey: false,
         organizationId: '11111111-1111-4111-8111-111111111111',
       });
+      expect(credential).not.toHaveProperty('maskedSuffix');
     }
     await expect(
       window.evaluate(() =>
@@ -389,8 +393,10 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
     });
     expect(device.key).toMatchObject({
       apiKey: '',
+      hasKey: false,
       organizationId: device.before.organizationId,
     });
+    expect(device.key).not.toHaveProperty('maskedSuffix');
     expect(device.after.gateway?.revision).toBe(device.saved.value.revision);
     expect(device.choice).toEqual({ ok: true, value: null });
     expect(device.chooseSignedOut).toMatchObject({

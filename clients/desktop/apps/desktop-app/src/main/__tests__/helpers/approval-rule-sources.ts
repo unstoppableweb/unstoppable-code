@@ -1,8 +1,40 @@
-import { writeWorkspaceApprovals } from '../../lib/approvals-persistence';
+import {
+  createNodeApprovalsFileIo,
+  createWorkspaceApprovalsStore,
+} from '@canopy/core-runtime/node/agent/approvals';
+import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import { approvalRuleRevisions } from '../../approvals/live-approval-modes';
+import { getChatWorkspaceRootDir } from '../../lib/paths';
 import {
   flushPreferencesWrites,
   updatePreferencesFile,
 } from '../../lib/preferences-store';
+
+/**
+ * Seeds a workspace's saved approval rules as the core daemon writes them:
+ * Electron main has no approvals writer (CAN-9909). The daemon's store and file
+ * I/O run here over the test data root and bump main's rule revisions, as a
+ * daemon commit does.
+ */
+export async function seedWorkspaceApprovals(
+  workspaceId: string,
+  file: unknown,
+): Promise<void> {
+  const store = createWorkspaceApprovalsStore({
+    workspaceRootDir: getChatWorkspaceRootDir,
+    io: createNodeApprovalsFileIo({
+      dataRoot: getCanopyDataDir(),
+      // A test data root needs no power-loss durability; the daemon refuses
+      // a folder whose flush is unsupported, so report it flushed.
+      syncDirectory: () => Promise.resolve('flushed'),
+      platform: process.platform,
+    }),
+    revisions: approvalRuleRevisions,
+  });
+  if (!(await store.writeWorkspaceApprovals(workspaceId, file))) {
+    throw new Error(`Could not seed approval rules for ${workspaceId}`);
+  }
+}
 
 /**
  * Writes empty approval rule tiers for these workspaces and the profile, so
@@ -21,7 +53,7 @@ export async function seedEmptyApprovalRuleSources(
 ): Promise<void> {
   await Promise.all(
     workspaceIds.map((workspaceId) =>
-      writeWorkspaceApprovals(workspaceId, { version: 1, rules: [] }),
+      seedWorkspaceApprovals(workspaceId, { version: 1, rules: [] }),
     ),
   );
   await updatePreferencesFile(() => ({ globalApprovalRules: [] }));

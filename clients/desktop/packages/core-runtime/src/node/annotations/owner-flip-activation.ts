@@ -304,10 +304,14 @@ export async function activateFileAnnotationsOwnerFlip(
     if ((await options.syncDirectory(folder)) !== 'flushed')
       throw new Error('A folder flush was not confirmed.');
   };
+  const stateWriteOptions = options.flushRequiresWriteHandle
+    ? { platform: 'win32' as const }
+    : undefined;
   const writes = {
     syncDirectory: options.syncDirectory,
     isOutsideCheckouts: isOwnCopy,
     ownership: rows,
+    ...(options.flushRequiresWriteHandle && { platform: 'win32' }),
   };
 
   let files: StateFile[];
@@ -353,6 +357,7 @@ export async function activateFileAnnotationsOwnerFlip(
           !(await isOccupied(
             hostPath(dataRoot, `${backup.backupPath}/${file.copy}`),
           )),
+        stateWriteOptions,
       );
   } catch (error) {
     log.error(
@@ -452,7 +457,22 @@ async function backUp(
       if (fileSetDigest(await fileSetManifest(scratch)) !== digest)
         throw new Error('The restore test does not match the backup.');
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      // Best-effort bounded cleanup so a transient Windows sharing violation
+      // after the restore test already verified cannot abort the backup and
+      // leave annotation writes closed until restart. Any leftover scratch
+      // directory is swept on the next discardUncitedCopies pass.
+      try {
+        await rm(scratch, {
+          recursive: true,
+          force: true,
+          ...(writeHandle && { maxRetries: 5, retryDelay: 50 }),
+        });
+      } catch (cleanupError) {
+        options.log.error(
+          'The file annotations restore-test scratch folder could not be removed.',
+          cleanupError,
+        );
+      }
     }
 
     const record = createNamespaceBackupRecord(
@@ -493,6 +513,7 @@ async function rewriteAtVersion2(
   file: StateFile,
   flush: (folder: string) => Promise<void>,
   unbacked: boolean,
+  writeOptions?: Parameters<typeof writeAnnotationStateText>[4],
 ): Promise<void> {
   const statePath = hostPath(dataRoot, file.path);
   await withAnnotationStateLock(statePath, async () => {
@@ -516,12 +537,14 @@ async function rewriteAtVersion2(
         bytes,
         dataRoot,
         flush,
+        writeOptions,
       );
     await writeAnnotationStateText(
       statePath,
       JSON.stringify({ ...value, version: 2 }, null, 2),
       dataRoot,
       flush,
+      writeOptions,
     );
   });
 }

@@ -33,8 +33,9 @@ export interface ColorSwatchPickerProps {
   /**
    * `compact` is the 20px swatch that sits in a settings row beside its
    * label; `default` is the 24px swatch of a menu or a page of its own.
+   * `icon-grid` centers a 16px swatch in a compact icon button's 28px cell.
    */
-  size?: 'default' | 'compact';
+  size?: 'default' | 'compact' | 'icon-grid';
   /** The radio group's accessible name. */
   label?: string;
 }
@@ -44,11 +45,14 @@ export interface ColorSwatchPickerProps {
 const SWATCH_SIZE_CLASS_NAMES = {
   default: 'h-6 w-6 pointer-coarse:before:-inset-2.5',
   compact: 'h-5 w-5 pointer-coarse:before:-inset-3',
+  'icon-grid':
+    'size-7 bg-clip-content p-1.5 pointer-coarse:before:-inset-2 after:absolute after:inset-0 after:rounded-field-button-md after:transition-colors enabled:hover:after:bg-subtle',
 } as const;
 
 const ROW_GAP_CLASS_NAMES = {
   default: 'gap-2 pointer-coarse:gap-5',
   compact: 'gap-2 pointer-coarse:gap-6',
+  'icon-grid': 'gap-2 pointer-coarse:gap-4',
 } as const;
 
 // The app checkmark's compact tier, as in a checkbox.
@@ -119,12 +123,11 @@ function useRenderedColorNames(
 }
 
 /**
- * The app's one color chooser: a row of fixed palette swatches, the selected
- * one marked with a checkmark inside it (never a ring).
+ * The New project mock tests a colored border with a white inset. Other
+ * sizes follow the ColorSwatchPicker checkmark rule in design/interaction.
  *
  * Every surface that lets a user color something — workspaces, sidebar
- * groups, browser profiles — renders this, so a swatch is the same size, the
- * same shape, and marked the same way wherever it appears. There is
+ * groups, browser profiles — renders this. There is
  * deliberately no free-form color input: an arbitrary hue cannot be checked
  * for contrast against the surfaces it lands on, and the palette is what
  * keeps the app's colored marks legible in both color modes.
@@ -212,11 +215,17 @@ export function ColorSwatchPicker({
             onClick={() => onChange(option.value)}
             onKeyDown={(event) => onKeyDown(event, index)}
             className={`focus-ring relative inline-flex shrink-0 before:absolute before:inset-0 before:content-[''] items-center justify-center rounded-full text-white transition-[opacity,scale] duration-150 ease-out active:scale-97 disabled:scale-100 disabled:opacity-60 ${SWATCH_SIZE_CLASS_NAMES[size]} ${
-              selected ? '' : 'hover:opacity-80'
+              selected || size === 'icon-grid' ? '' : 'hover:opacity-80'
             }`}
             style={{ backgroundColor: option.color, color: option.ink }}
           >
-            {selected ? (
+            {selected && size === 'icon-grid' ? (
+              <span
+                aria-hidden="true"
+                className="z-1 size-4 shrink-0 rounded-full bg-current ring-2 ring-current inset-ring-2 inset-ring-white"
+                style={{ color: option.color }}
+              />
+            ) : selected ? (
               <CheckIcon size={CHECK_SIZE} aria-hidden={true} />
             ) : null}
           </button>

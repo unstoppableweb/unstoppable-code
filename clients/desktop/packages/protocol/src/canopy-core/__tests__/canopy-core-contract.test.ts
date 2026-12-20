@@ -317,6 +317,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
     | 'core.bots.heldTasks.list'
+    | 'core.bots.share.inspectImport'
     | 'core.bots.sharedUpdates.check'
     | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
@@ -435,6 +436,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
     | 'core.bots.heldTasks.list'
+    | 'core.bots.share.inspectImport'
     | 'core.bots.sharedUpdates.check'
     | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
@@ -1540,6 +1542,26 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
       tabs: [{ id: 't1', title: 'T', createdAt: 'c', messages: [] }],
       ...key,
     },
+    'core.chat.scope.split': {
+      source: scope,
+      targets: [
+        {
+          destination: { projectId: 'p2', worktreeId: 'w2' },
+          chatIds: ['c1'],
+        },
+      ],
+      ...key,
+    },
+    'core.chat.scope.split.undo': {
+      source: scope,
+      recoveryLocation: {
+        kind: 'splitRecovery',
+        projectId: 'p',
+        recoveryId: 'r1',
+      },
+      mode: 'discard',
+      ...key,
+    },
   };
 
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
@@ -1683,6 +1705,182 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
         importedChatIds: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1).map(
           ({ id }) => id,
         ),
+      }).success,
+    ).toBe(false);
+  });
+
+  it('bounds core.chat.scope.split and core.chat.scope.split.undo (CAN-9908)', () => {
+    const splitDef = definitions['core.chat.scope.split'];
+    const undoDef = definitions['core.chat.scope.split.undo'];
+    const dest = { projectId: 'p2', worktreeId: 'w2' };
+    const recoveryLocation = {
+      kind: 'splitRecovery' as const,
+      projectId: 'p',
+      recoveryId: 'r1',
+    };
+    const sha = 'a'.repeat(64);
+    expect(
+      splitDef.params.safeParse({
+        source: scope,
+        targets: [
+          {
+            destination: dest,
+            chatIds: ['c1'],
+            archiveIds: ['a1'],
+            checkoutPathRewrite: { fromPrefix: '/old/r', toPrefix: '/new/r' },
+            attachmentNames: ['pic.png'],
+            attachmentDirRewrite: { fromDir: '/src/att', toDir: '/dst/att' },
+          },
+        ],
+        hardDeleteChatIds: ['c2'],
+        ...key,
+      }).success,
+    ).toBe(true);
+    for (const bad of [
+      {
+        source: scope,
+        targets: [{ destination: scope, chatIds: ['c1'] }],
+        ...key,
+      },
+      {
+        source: scope,
+        targets: [
+          { destination: dest, chatIds: ['c1'] },
+          { destination: dest, chatIds: ['c2'] },
+        ],
+        ...key,
+      },
+      {
+        source: scope,
+        targets: [{ destination: dest, chatIds: ['c1'] }],
+        hardDeleteChatIds: ['c1'],
+        ...key,
+      },
+      {
+        source: scope,
+        targets: [{ destination: dest, attachmentNames: ['../escape.png'] }],
+        ...key,
+      },
+      {
+        source: scope,
+        targets: [{ destination: dest, attachmentNames: ['sub/file.png'] }],
+        ...key,
+      },
+    ])
+      expect(splitDef.params.safeParse(bad).success).toBe(false);
+
+    expect(
+      undoDef.params.safeParse({
+        source: scope,
+        recoveryLocation,
+        destinations: [
+          {
+            destination: dest,
+            migratedChatIds: ['c1'],
+            migratedArchiveIds: ['a1'],
+            chatBaselines: [
+              { chatId: 'c1', tabSha256: sha, questionsSha256: sha },
+            ],
+            archiveBaselines: [{ chatId: 'a1', entrySha256: sha }],
+          },
+        ],
+        discardRecovery: true,
+        ...key,
+      }).success,
+    ).toBe(true);
+    expect(
+      undoDef.params.safeParse({
+        source: scope,
+        recoveryLocation,
+        mode: 'discard',
+        restoreChatIds: ['c1'],
+        ...key,
+      }).success,
+    ).toBe(false);
+    expect(
+      undoDef.result.safeParse({
+        outcome: 'applied',
+        restoredChatIds: ['c1'],
+        restoredArchiveIds: [],
+        prunedDestinations: [
+          {
+            destination: dest,
+            removedChatIds: ['c1'],
+            removedArchiveIds: [],
+            preserved: false,
+          },
+        ],
+        preservedDestinations: [],
+        discardedRecovery: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      undoDef.result.safeParse({
+        outcome: 'applied',
+        restoredChatIds: ['c1'],
+        restoredArchiveIds: [],
+        prunedDestinations: [
+          {
+            destination: dest,
+            removedChatIds: [],
+            removedArchiveIds: [],
+            preserved: true,
+          },
+        ],
+        preservedDestinations: [dest],
+        discardedRecovery: false,
+        recoveryCleanupPending: true,
+      }).success,
+    ).toBe(true);
+
+    // CAN-9908 F4: undo bounds distinct entries across restoreChatIds/restoreArchiveIds
+    // and destinations, so a valid 5,001- or 10,000-entry split round-trips through
+    // target undo without double-counting the same IDs, while 10,001 distinct fail.
+    for (const count of [5_001, 10_000]) {
+      const ids = Array.from({ length: count }, (_, idx) => `c-${idx}`);
+      expect(
+        splitDef.params.safeParse({
+          source: scope,
+          targets: [{ destination: dest, chatIds: ids }],
+          ...key,
+        }).success,
+      ).toBe(true);
+      expect(
+        undoDef.params.safeParse({
+          source: scope,
+          recoveryLocation,
+          restoreChatIds: ids,
+          destinations: [
+            {
+              destination: dest,
+              migratedChatIds: ids,
+              migratedArchiveIds: [],
+              chatBaselines: [],
+            },
+          ],
+          discardRecovery: false,
+          ...key,
+        }).success,
+      ).toBe(true);
+    }
+    expect(
+      undoDef.params.safeParse({
+        source: scope,
+        recoveryLocation,
+        restoreChatIds: Array.from({ length: 5_001 }, (_, idx) => `r-${idx}`),
+        destinations: [
+          {
+            destination: dest,
+            migratedChatIds: Array.from(
+              { length: 5_000 },
+              (_, idx) => `d-${idx}`,
+            ),
+            migratedArchiveIds: [],
+            chatBaselines: [],
+          },
+        ],
+        discardRecovery: false,
+        ...key,
       }).success,
     ).toBe(false);
   });
@@ -2040,6 +2238,7 @@ describe('universal Canopy query registry', () => {
       // CAN-9910.
       'core.bots.settings.get',
       'core.bots.proposals.get',
+      'core.bots.share.inspectImport',
       // CAN-5899.
       'core.update.status.get',
       // CAN-7231.
@@ -3390,6 +3589,7 @@ describe('common request and error contracts', () => {
       'core.bots.monitors.list',
       'core.bots.proposals.get',
       'core.bots.settings.get',
+      'core.bots.share.inspectImport',
       'core.bots.sharedUpdates.check',
       'core.bots.sharedUpdates.review',
       'core.chat.archive.get',
@@ -3494,6 +3694,7 @@ describe('common request and error contracts', () => {
       'core.bots.proposals.create',
       'core.bots.settings.save',
       'core.bots.share.deletion',
+      'core.bots.share.import',
       'core.bots.share.publish',
       'core.bots.share.state',
       'core.bots.share.stop',
@@ -7997,5 +8198,23 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
     };
     const parsed = def.result.safeParse(additiveResult);
     expect(parsed.success).toBe(true);
+  });
+
+  it('fits every owner kind served in one worker.pipeline.hostRequests open, still bounded (CAN-9910)', () => {
+    // The desktop owner and the daemon bots suites open with the whole
+    // served-revisions table: past the cap, the open is refused as invalid
+    // and the owner serves none of its kinds.
+    const schema = canopyCore.WorkerPipelineHostRequestsParamsSchema;
+    const max = canopyCore.WORKER_PIPELINE_HOST_REQUESTS_MAX_SERVES;
+    const serves = Object.entries(
+      canopyCore.WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+    ).map(([kind, revision]) => ({ kind, revision }));
+    expect(serves.length).toBeLessThanOrEqual(max);
+    expect(schema.safeParse({ serves }).success).toBe(true);
+    const tooMany = Array.from({ length: max + 1 }, (_, index) => ({
+      kind: `owner.example.${index}`,
+      revision: 1,
+    }));
+    expect(schema.safeParse({ serves: tooMany }).success).toBe(false);
   });
 });

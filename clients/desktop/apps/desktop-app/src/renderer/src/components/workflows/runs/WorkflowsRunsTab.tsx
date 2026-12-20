@@ -124,6 +124,7 @@ export function WorkflowsRunsTab({
           useNavigationStore.getState().navigate('plugins')
         }
         libraryPreview={libraryPreview}
+        layout="sectioned"
       />
       {feed.loadMoreFailed && (
         <Notice intent="attention" data-testid="workflows-runs-load-more-error">

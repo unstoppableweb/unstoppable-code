@@ -9,7 +9,7 @@ import { notifyModelGatewayCredentialChanged } from '@/lib/integrationConnection
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
-/** Shared credential presentation; the host alone loads and writes the secret. */
+/** Shared credential presentation; the host writes the secret and reads back only its status. */
 export function DesktopAiGatewayConnectionKey({
   organizationId,
   baseUrl,
@@ -55,14 +55,13 @@ export function DesktopAiGatewayConnectionKey({
           const matches =
             normalizeModelGatewayBaseUrl(stored.baseUrlAtSave) ===
             normalizeModelGatewayBaseUrl(baseUrl);
-          const ready = Boolean(stored.apiKey && matches && !stored.lastError);
+          const ready = stored.hasKey && matches && !stored.lastError;
           onReadinessChange?.(ready);
-          const prefix = /^[a-z]{2,4}-/i.exec(stored.apiKey)?.[0] ?? '';
           setState(
-            stored.apiKey && matches
+            stored.hasKey && matches
               ? {
                   kind: 'stored',
-                  suffix: `${prefix}…${stored.apiKey.slice(-4)}`,
+                  suffix: stored.maskedSuffix,
                   failed: Boolean(stored.lastError),
                 }
               : { kind: 'missing' },

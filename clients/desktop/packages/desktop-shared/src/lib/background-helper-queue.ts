@@ -11,17 +11,30 @@ export const DEFAULT_BACKGROUND_HELPER_INTER_TASK_DELAY_MS = 500;
 
 export const BACKGROUND_HELPER_QUEUE_SHUTDOWN_MESSAGE =
   'Background helper queue is shutting down';
+export const BACKGROUND_HELPER_QUEUE_ABORTED_MESSAGE =
+  'Background helper task was aborted';
+
+function abortedHelperError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error(BACKGROUND_HELPER_QUEUE_ABORTED_MESSAGE);
+  error.name = 'AbortError';
+  return error;
+}
 
 interface PendingBackgroundHelperTask {
   priority: BackgroundHelperPriority;
   sequence: number;
+  signal?: AbortSignal;
+  cleanup: () => void;
   run: () => Promise<void>;
   reject: (error: Error) => void;
 }
 
 /**
  * Runs background LLM helpers one at a time. Pending work is priority
- * ordered, while an already-running helper is allowed to finish. Foreground
+ * ordered, while an already-running helper is allowed to finish. Pending
+ * entries whose `signal` aborts before they start are dropped immediately so
+ * cleanup callers never wait behind unrelated queued tasks. Foreground
  * agents do not gate this queue and are never enqueued into it. Each host
  * process owns one instance.
  */
@@ -46,14 +59,44 @@ export class BackgroundHelperQueue implements HelperQueue {
   enqueue<T>(options: {
     priority: BackgroundHelperPriority;
     task: () => Promise<T>;
+    signal?: AbortSignal;
   }): Promise<T> {
     if (this.shuttingDown) return Promise.reject(this.shutdownError);
+    if (options.signal?.aborted) {
+      return Promise.reject(abortedHelperError(options.signal));
+    }
     const promise = new Promise<T>((resolve, reject) => {
-      this.pending.push({
+      const signal = options.signal;
+      const onAbort = (): void => {
+        const index = this.pending.indexOf(entry);
+        if (index === -1) return;
+        this.pending.splice(index, 1);
+        entry.cleanup();
+        if (
+          this.pending.length === 0 &&
+          !this.taskRunning &&
+          this.drainTimer !== null
+        ) {
+          clearTimeout(this.drainTimer);
+          this.drainTimer = null;
+          this.drainScheduled = false;
+        }
+        reject(
+          signal
+            ? abortedHelperError(signal)
+            : new Error(BACKGROUND_HELPER_QUEUE_ABORTED_MESSAGE),
+        );
+      };
+      const cleanup = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const entry: PendingBackgroundHelperTask = {
         priority: options.priority,
         sequence: this.nextSequence++,
+        ...(signal ? { signal } : {}),
+        cleanup,
         reject,
-        run: async () => {
+        run: async (): Promise<void> => {
           try {
             resolve(await options.task());
           } catch (error) {
@@ -64,7 +107,9 @@ export class BackgroundHelperQueue implements HelperQueue {
             );
           }
         },
-      });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.pending.push(entry);
     });
     this.scheduleDrain(this.delays.initialMs);
     return promise;
@@ -84,6 +129,7 @@ export class BackgroundHelperQueue implements HelperQueue {
     }
     this.drainScheduled = false;
     for (const entry of this.pending.splice(0, this.pending.length)) {
+      entry.cleanup();
       entry.reject(this.shutdownError);
     }
   }
@@ -91,7 +137,9 @@ export class BackgroundHelperQueue implements HelperQueue {
   /** Test support: clears all state and switches to zero delays. */
   resetForTests(): void {
     if (this.drainTimer !== null) clearTimeout(this.drainTimer);
-    this.pending.splice(0, this.pending.length);
+    for (const entry of this.pending.splice(0, this.pending.length)) {
+      entry.cleanup();
+    }
     this.nextSequence = 0;
     this.drainScheduled = false;
     this.taskRunning = false;
@@ -123,7 +171,15 @@ export class BackgroundHelperQueue implements HelperQueue {
       (left, right) =>
         left.priority - right.priority || left.sequence - right.sequence,
     );
-    const entry = this.pending.shift();
+    let entry: PendingBackgroundHelperTask | undefined;
+    while ((entry = this.pending.shift()) !== undefined) {
+      entry.cleanup();
+      if (entry.signal?.aborted) {
+        entry.reject(abortedHelperError(entry.signal));
+        continue;
+      }
+      break;
+    }
     if (!entry) return;
     this.taskRunning = true;
     try {

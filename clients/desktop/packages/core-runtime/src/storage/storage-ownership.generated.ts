@@ -147,6 +147,18 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "chat_plugins",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/catalog/chat-plugins/chat-plugin-store.ts"
+    ]
+  },
+  {
     "id": "chat_search_index",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -488,6 +500,18 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "delegation_transcript_spools",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/chat/storage/command-output-spools.ts"
+    ]
+  },
+  {
     "id": "detected_plans",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -548,6 +572,15 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "packages/core-runtime/src/node/github/refresh-ledger-store.ts"
     ]
+  },
+  {
+    "id": "hook_invocations",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
   },
   {
     "id": "invocable_inventory_cache",
@@ -1052,6 +1085,15 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none"
   },
   {
+    "id": "skills",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
+  },
+  {
     "id": "slack_interest_block_list",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -1073,6 +1115,16 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "split_recovery",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
     "id": "startup_migrations",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -1083,6 +1135,33 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/lib/migrations"
     ]
+  },
+  {
+    "id": "telemetry_sync_map",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "telemetry_sync_queue",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "telemetry_sync_root",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
   },
   {
     "id": "terminal_presentation",
@@ -1204,14 +1283,13 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_approvals",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/lib/approvals-persistence",
       "packages/core-runtime/src/node/agent/approvals/approvals-persistence.ts"
     ]
   },

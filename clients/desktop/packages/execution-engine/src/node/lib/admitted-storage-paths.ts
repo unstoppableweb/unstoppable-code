@@ -152,6 +152,62 @@ function isClaudeWorkerRuntimePath(
       CLAUDE_WORKER_BIN_FILE.test(inside[1] ?? ''))
   );
 }
+const SPOOL_RUN_DIR = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** A spool file: FieldSpool's `.{uuid}.tmp`. */
+const SPOOL_FILE = /^\..+\.tmp$/;
+/**
+ * `<data>/delegation-transcript-spools`, a run generation's random directory
+ * and its spool files: core-daemon's command output spools alone (CAN-9909).
+ * Without a data root only that shape matches, so a folder of the same name
+ * elsewhere claims nothing else.
+ */
+function isDelegationTranscriptSpoolPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  const parts = (
+    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
+  ).split(sep);
+  const index =
+    dataRoot === null ? parts.lastIndexOf('delegation-transcript-spools') : 0;
+  if (index < 0 || parts[index] !== 'delegation-transcript-spools')
+    return false;
+  const rest = parts.slice(index + 1);
+  if (rest.length === 0) return true;
+  if (!SPOOL_RUN_DIR.test(rest[0] ?? '')) return false;
+  return (
+    rest.length === 1 || (rest.length === 2 && SPOOL_FILE.test(rest[1] ?? ''))
+  );
+}
+/**
+ * `<data>/chat-plugins` and its generated shapes: `{projectId}/{worktreeKey}/
+ * {chatId}`, a chat's `skills/<name>` links, its `.claude-plugin/plugin.json`
+ * and its `projected-plugins/` copies (whole plugin trees). Core-daemon's chat
+ * plugin writer alone (CAN-9911). Without a data root only that shape
+ * matches, so a folder of the same name elsewhere claims nothing else.
+ */
+function isChatPluginsPath(target: string, dataRoot: string | null): boolean {
+  const parts = (
+    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
+  ).split(sep);
+  const index = dataRoot === null ? parts.lastIndexOf('chat-plugins') : 0;
+  if (index < 0 || parts[index] !== 'chat-plugins') return false;
+  const rest = parts.slice(index + 1);
+  if (rest.some((part) => part === '' || part === '..')) return false;
+  if (rest.length <= 3) return true;
+  switch (rest[3]) {
+    case 'skills':
+      return rest.length <= 5;
+    case '.claude-plugin':
+      return (
+        rest.length === 4 || (rest.length === 5 && rest[4] === 'plugin.json')
+      );
+    case 'projected-plugins':
+      return true;
+    default:
+      return false;
+  }
+}
 const PREFERENCES_BACKUP = /^preferences\.backup-.+\.json$/;
 const CLIENT_PREFERENCES_BACKUP = /^client-preferences\.backup-.+\.json$/;
 const MIGRATIONS_DAMAGED = /^migrations\.damaged-.+\.json$/;
@@ -722,6 +778,8 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isPluginCachePath(target, null) ||
     isCodexSeedPath(target, null) ||
     isClaudeWorkerRuntimePath(target, null) ||
+    isDelegationTranscriptSpoolPath(target, null) ||
+    isChatPluginsPath(target, null) ||
     WORKSPACE_FILES.has(name) ||
     TERMINAL_RECORD_FILE.test(name) ||
     isBotMemoryPath(target, null) ||
@@ -783,6 +841,9 @@ function fileRowForPath(
   if (isCodexSeedPath(target, dataRoot)) return 'codex_reconstruction_seeds';
   if (isClaudeWorkerRuntimePath(target, dataRoot))
     return 'claude_worker_runtime';
+  if (isDelegationTranscriptSpoolPath(target, dataRoot))
+    return 'delegation_transcript_spools';
+  if (isChatPluginsPath(target, dataRoot)) return 'chat_plugins';
   if (isRepoShadowAcceptancePath(target, dataRoot))
     return 'repo_shadow_acceptance';
   const labs = labsFileRow(target, dataRoot);

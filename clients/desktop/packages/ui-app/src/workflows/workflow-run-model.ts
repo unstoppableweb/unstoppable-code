@@ -342,6 +342,20 @@ export function workflowRunStatusFromWatcher(
   }
 }
 
+/**
+ * A run's status in words. A Bot mode stop (CAN-10162 R5) keeps its
+ * `failure` status but reads as waiting on the person.
+ */
+export function workflowRunStatusLabel(
+  status: WorkflowRunStatus,
+  attention?: WorkflowRunRow['attention'],
+): string {
+  if (attention?.kind !== 'bot-mode') return WORKFLOW_RUN_STATUS_LABELS[status];
+  return attention.needsApproval
+    ? 'Needs your approval'
+    : 'Stopped by Bot mode';
+}
+
 /** Running, waiting for a response, or watching: the rows pinned on top. */
 export function isActiveWorkflowRunStatus(status: WorkflowRunStatus): boolean {
   return (

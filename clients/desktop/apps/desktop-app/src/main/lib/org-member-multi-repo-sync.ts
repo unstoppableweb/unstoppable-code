@@ -192,7 +192,7 @@ export function createOrgMemberMultiRepoSync(
   }
 
   async function organizationCatalog(
-    binding: OrganizationBinding,
+    binding: Pick<OrganizationBinding, 'organizationId' | 'organizationName'>,
   ): Promise<OrgProjectSummary[]> {
     const snapshot = await deps.catalog
       .refresh(binding.organizationId)
@@ -366,7 +366,15 @@ export function createOrgMemberMultiRepoSync(
     async checkRepositories(
       request,
     ): Promise<OrgMultiRepoRepositoryCheckResult> {
-      const binding = bindingOf(await deps.readConfig(request.workspaceId));
+      const binding =
+        request.organizationId !== undefined
+          ? {
+              organizationId: request.organizationId,
+              organizationName:
+                deps.organizationName(request.organizationId) ??
+                'your organization',
+            }
+          : bindingOf(await deps.readConfig(request.workspaceId));
       if (binding === null) return { kind: 'not-organization' };
       const repositories: Record<string, OrgMultiRepoRepositoryEligibility> =
         {};

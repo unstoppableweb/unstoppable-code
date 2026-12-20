@@ -70,7 +70,10 @@ import {
   type SaveWorktreeBrowserStateRequest,
 } from '@canopy/desktop-shared/types';
 import { validateId } from '../lib/validation';
-import { BrowserService } from '../browser/browser-service';
+import {
+  BrowserService,
+  type BrowserViewPlacement,
+} from '../browser/browser-service';
 import { validateBrowserAutomationCommand } from '../browser/actions/automation-validation';
 import { registerBrowserAutomationCancellation } from '../browser/automation-cancellation';
 import { assertNotSplitLocked } from '../services/split-lock-service';
@@ -706,10 +709,16 @@ export function registerBrowserHandlers(
   service?: BrowserService,
   resolveHostWindow?: (projectId: string) => BrowserWindow | null,
   onViewAttached?: (window: BrowserWindow) => void,
+  resolveViewPlacement?: (host: BrowserWindow) => BrowserViewPlacement | null,
 ): BrowserService {
   const browserService =
     service ??
-    new BrowserService({ getWindow, resolveHostWindow, onViewAttached });
+    new BrowserService({
+      getWindow,
+      resolveHostWindow,
+      onViewAttached,
+      resolveViewPlacement,
+    });
   isRemotePreviewTab = (browserId, deviceId): boolean =>
     browserService.isRemotePreviewTab(browserId, deviceId);
 

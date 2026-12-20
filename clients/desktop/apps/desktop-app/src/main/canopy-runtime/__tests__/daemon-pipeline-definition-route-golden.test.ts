@@ -6101,17 +6101,23 @@ posix('CAN-9055 Electron migration launch', () => {
   });
 
   // CAN-9055 B3: Remote Control writes the public record the daemon's copy
-  // reads only where that copy runs, so no other host gains a file.
-  it.each([
-    ['darwin', 'internal', true],
-    ['darwin', 'rc', false],
-    ['darwin', 'stable', false],
-    ['darwin', 'dev', false],
-    ['win32', 'internal', false],
-    ['linux', 'internal', false],
+  // reads only where that copy runs, so no other host gains a file. Since
+  // CAN-5865 L10c, Windows writes it only in internal x64 builds, so each row
+  // pins the architecture: the gate reads the binary's own process.arch.
+  it.each<[string, string, NodeJS.Architecture, boolean]>([
+    ['darwin', 'internal', 'arm64', true],
+    ['darwin', 'internal', 'x64', true],
+    ['darwin', 'rc', 'arm64', false],
+    ['darwin', 'stable', 'arm64', false],
+    ['darwin', 'dev', 'arm64', false],
+    ['win32', 'internal', 'x64', true],
+    ['win32', 'internal', 'arm64', false],
+    ['win32', 'rc', 'x64', false],
+    ['linux', 'internal', 'x64', false],
   ])(
-    'writes the device ID record on %s in a %s build: %p',
-    async (os, build, enabled) => {
+    'writes the device ID record on %s in a %s %s build: %p',
+    async (os, build, arch, enabled) => {
+      const realArch = Object.getOwnPropertyDescriptor(process, 'arch');
       jest.doMock('@canopy/core-platform/host-platform', () => ({
         ...jest.requireActual<object>('@canopy/core-platform/host-platform'),
         hostOperatingSystem: (): string => os,
@@ -6122,14 +6128,126 @@ posix('CAN-9055 Electron migration launch', () => {
         ): { brandId: string; build: string } => ({ brandId, build }),
       }));
       try {
+        Object.defineProperty(process, 'arch', { value: arch });
         await jest.isolateModulesAsync(async () => {
           const store =
             await import('../../remote-control/remote-access-store');
           expect(store.REMOTE_CONTROL_DEVICE_ID_RECORD.enabled).toBe(enabled);
         });
       } finally {
+        if (realArch) Object.defineProperty(process, 'arch', realArch);
         jest.dontMock('@canopy/core-platform/host-platform');
         jest.dontMock('@canopy/core-runtime/node/build-identity');
+      }
+    },
+  );
+});
+
+import type * as SpawnProofCoreClientNode from '@canopy/core-client/node';
+
+// CAN-10604: the real host asks a daemon it spawned for its server proof
+// exactly where the route's sealed workflow-keys entry joins, so macOS and
+// Linux follow the workflow data keys' switch, not the device key's.
+posix('the daemon host asks for the spawn server proof (CAN-10604)', () => {
+  const { mkdtempSync } =
+    jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+  const { tmpdir } =
+    jest.requireActual<typeof MigrationLaunchNodeOs>('node:os');
+  it.each([
+    // [this leg's switch, the device key's switch, asks]
+    [true, false, true],
+    [true, true, true],
+    [false, true, false],
+    [false, false, false],
+  ])(
+    'off Windows, workflow sender %s and Windows sender %s: asks %s',
+    async (workflowSender, windowsSender, asks) => {
+      const connect = jest.fn(
+        (options: {
+          readonly serverIdentity?: unknown;
+        }): Promise<{ close(): Promise<void>; options: unknown }> =>
+          Promise.resolve({ close: () => Promise.resolve(), options }),
+      );
+      const credentials: ReturnType<
+        typeof SpawnProofCoreClientNode.createDaemonOwnerCredential
+      >[] = [];
+      jest.doMock('@canopy/core-client/node', () => {
+        const actual = jest.requireActual<typeof SpawnProofCoreClientNode>(
+          '@canopy/core-client/node',
+        );
+        return {
+          ...actual,
+          connectCanopyClient: connect,
+          createDaemonOwnerCredential: (): ReturnType<
+            typeof actual.createDaemonOwnerCredential
+          > => {
+            const credential = actual.createDaemonOwnerCredential();
+            credentials.push(credential);
+            return credential;
+          },
+          // No daemon runs here: the runtime checks around a connect pass.
+          createCanopyDaemonHostLaunch: (
+            ...args: Parameters<typeof actual.createCanopyDaemonHostLaunch>
+          ): ReturnType<typeof actual.createCanopyDaemonHostLaunch> =>
+            new Proxy(actual.createCanopyDaemonHostLaunch(...args), {
+              get: (target, property): unknown =>
+                property === 'verifyRuntime'
+                  ? (): Promise<void> => Promise.resolve()
+                  : Reflect.get(target, property),
+            }),
+        };
+      });
+      jest.doMock('../../lib/workflow-vault-key-seed-sender', () => ({
+        WORKFLOW_VAULT_KEY_SEED_SENDER: workflowSender,
+      }));
+      jest.doMock(
+        '../../remote-control/windows-device-key-seed-sender',
+        () => ({
+          WINDOWS_DEVICE_KEY_SEED_SENDER: windowsSender,
+        }),
+      );
+      const dataRoot = mkdtempSync(join(tmpdir(), 'can-10604-proof-'));
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const host = await import('../electron-daemon-host');
+          const composed = await host.createElectronDaemonHost({
+            dataRoot,
+            executable: '/usr/bin/false',
+            migration: undefined,
+          });
+          const options: Parameters<typeof composed.connect>[0] = {
+            endpoint: {
+              kind: 'socket',
+              path: join(dataRoot, 'core.sock'),
+              auth: { secret: 'token', dataRootHash: 'a'.repeat(64) },
+            },
+            definitions: host.ELECTRON_DAEMON_DEFINITIONS,
+            clientName: 'desktop',
+            clientVersion: '0.0.0',
+          };
+          // Before any spawn there is no spawn secret, so nothing to ask with.
+          await composed.connect(options);
+          // A spawn-origin credential, as the supervisor's spawn records it.
+          const [credential] = credentials;
+          if (!credential) throw new Error('No owner credential.');
+          credential.rotate();
+          credential.recordSpawn({ pid: 4321 });
+          await composed.connect(options);
+          // A takeover's credential is never a spawn's.
+          credential.candidate();
+          credential.adoptCandidate({ pid: 4322 });
+          await composed.connect(options);
+          expect(
+            connect.mock.calls.map(
+              ([sent]) => sent.serverIdentity !== undefined,
+            ),
+          ).toEqual([false, asks, false]);
+        });
+      } finally {
+        jest.dontMock('@canopy/core-client/node');
+        jest.dontMock('../../lib/workflow-vault-key-seed-sender');
+        jest.dontMock('../../remote-control/windows-device-key-seed-sender');
+        rmSync(dataRoot, { recursive: true, force: true });
       }
     },
   );
@@ -16758,6 +16876,172 @@ describe('CAN-9910 s20v2 archived execution reads (main gate)', () => {
       'core.archive.execution.get',
       'core.archive.plan.list',
     ]);
+  });
+
+  /** CAN-9908: archived-containers:list-attachments is read on the daemon. */
+  const attachmentsChannel = 'archived-containers:list-attachments';
+  const attachmentsDir = (): string => pjoin(containerDir(), 'attachments');
+  const listAttachments = (
+    request: Record<string, unknown> = identity,
+    event: { sender: unknown } = defaultSender.event,
+  ): Promise<unknown> => {
+    const handler = handlers.get(attachmentsChannel);
+    if (!handler) throw new Error('no list-attachments handler');
+    return handler(event, request);
+  };
+  const { link, symlink } =
+    jest.requireActual<typeof ArchivedExecV2Promises>('node:fs/promises');
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'answers list-attachments from the daemon with main-built paths, skipping dotfiles, folders and links, on every transport',
+    async () => {
+      await mkdir(pjoin(attachmentsDir(), 'nested'), { recursive: true });
+      await writeFile(pjoin(attachmentsDir(), 'notes.txt'), 'hello');
+      await writeFile(pjoin(attachmentsDir(), 'image.png'), 'png!png!');
+      await writeFile(pjoin(attachmentsDir(), '.hidden'), 'x');
+      const outside = pjoin(dataDir, 'outside.txt');
+      await writeFile(outside, 'secret');
+      await symlink(outside, pjoin(attachmentsDir(), 'escape.txt'));
+      // A second hard link to a file outside the folder is skipped (POSIX).
+      await link(outside, pjoin(attachmentsDir(), 'twin.txt'));
+      // A name with a bidi override or a C1 control is hidden.
+      await writeFile(pjoin(attachmentsDir(), 'invoice\u202Etxt.exe'), 'x');
+      await writeFile(pjoin(attachmentsDir(), 'c1\u0085.txt'), 'x');
+      const result = (await listAttachments()) as {
+        attachments: {
+          filename: string;
+          absolutePath: string;
+          sizeBytes: number;
+          createdAt: string;
+        }[];
+      };
+      expect(
+        result.attachments
+          .map((entry) => [entry.filename, entry.absolutePath, entry.sizeBytes])
+          .sort(),
+      ).toEqual([
+        ['image.png', pjoin(attachmentsDir(), 'image.png'), 8],
+        ['notes.txt', pjoin(attachmentsDir(), 'notes.txt'), 5],
+      ]);
+      for (const entry of result.attachments)
+        expect(Number.isFinite(Date.parse(entry.createdAt))).toBe(true);
+      // Newest first, then by name.
+      const order = [...result.attachments].sort(
+        (left, right) =>
+          right.createdAt.localeCompare(left.createdAt) ||
+          left.filename.localeCompare(right.filename),
+      );
+      expect(result.attachments).toEqual(order);
+      // A Remote Control bridge's tunnelled read takes the same route and DTO.
+      const bridge = newSender();
+      expect(await listAttachments(identity, bridge.event)).toEqual(result);
+      expect(sent.map((entry) => [entry.op, entry.params])).toEqual([
+        [
+          'core.archive.attachment.list',
+          { workspaceId: PROJECT, archiveId: CONTAINER, layout: 'workspace' },
+        ],
+        [
+          'core.archive.attachment.list',
+          { workspaceId: PROJECT, archiveId: CONTAINER, layout: 'workspace' },
+        ],
+      ]);
+      for (const entry of sent)
+        expect(JSON.stringify(entry.params)).not.toContain(dataDir);
+      expect(protocol.CORE_ARCHIVE_EXECUTION_SCHEMA_REVISIONS).toMatchObject({
+        'core.archive.attachment.list': 2,
+      });
+      // The IPC module lists no attachments folder itself.
+      const source = readFileSync(
+        pjoin(__dirname, '..', '..', 'ipc', 'archived-containers.ts'),
+        'utf8',
+      );
+      expect(source).not.toContain('listAttachmentsInDir');
+    },
+  );
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'answers list-attachments with none without a folder, keeps the container refusal and refuses a linked folder or a climbing name',
+    async () => {
+      expect(await listAttachments()).toEqual({ attachments: [] });
+      expect(
+        String(
+          Reflect.get(
+            Object(
+              await rejection(
+                listAttachments({ projectId: PROJECT, containerId: 'missing' }),
+              ),
+            ),
+            'message',
+          ),
+        ),
+      ).toBe('Archived container missing was not found');
+      // A linked attachments folder (here, at a sibling folder) is refused.
+      const elsewhere = pjoin(dataDir, 'elsewhere');
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(pjoin(elsewhere, 'stolen.txt'), 'x');
+      await symlink(elsewhere, attachmentsDir());
+      // The daemon refuses it typed (core.archive.execution.invalidPath);
+      // main keeps the archive refusal's message, as for the other reads.
+      expect(
+        String(
+          Reflect.get(Object(await rejection(listAttachments())), 'message'),
+        ),
+      ).toBe('Invalid archived output path');
+      // A daemon answer naming a file outside the folder is refused by main.
+      for (const filename of [
+        '../container.json',
+        'a/b',
+        '.env',
+        '',
+        'invoice\u202Etxt.exe',
+        'c1\u0085.txt',
+      ]) {
+        queryHook = (): Promise<unknown> =>
+          Promise.resolve({
+            attachments: [
+              {
+                filename,
+                sizeBytes: 1,
+                createdAt: '2026-11-02T00:00:00.000Z',
+              },
+            ],
+          });
+        expect(payloadOf(await rejection(listAttachments()))).toMatchObject({
+          kind: 'internal',
+        });
+      }
+      queryHook = undefined;
+      // An expired container is not found, as for the other archive reads.
+      daemonModule = createDaemonArchiveExecutionReadsModule({
+        dataRoot: dataDir,
+        now: () => Date.now() + 365 * DAY,
+      });
+      expect(
+        String(
+          Reflect.get(Object(await rejection(listAttachments())), 'message'),
+        ),
+      ).toBe(`Archived container ${CONTAINER} was not found`);
+    },
+  );
+
+  it('refuses list-attachments unavailable, never in process, when the daemon cannot serve it', async () => {
+    await mkdir(attachmentsDir(), { recursive: true });
+    await writeFile(pjoin(attachmentsDir(), 'notes.txt'), 'hello');
+    const expectUnavailable = async (): Promise<void> =>
+      expect(payloadOf(await rejection(listAttachments()))).toMatchObject({
+        kind: 'unavailable',
+        retry: { kind: 'same_request' },
+      });
+    advertised = false;
+    await expectUnavailable();
+    advertised = true;
+    revision = undefined;
+    await expectUnavailable();
+    revision = 2;
+    unreachable = true;
+    await expectUnavailable();
+    unreachable = false;
+    expect(sent).toEqual([]);
   });
 });
 

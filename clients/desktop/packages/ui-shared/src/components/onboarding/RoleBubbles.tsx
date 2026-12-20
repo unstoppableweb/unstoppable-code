@@ -950,7 +950,7 @@ function usePrefersReducedMotion(): boolean {
 
 export interface ChoiceBubble {
   readonly id: string;
-  /** One or two short words: the label never wraps. */
+  /** One or two short words: one line, unless the bubbles `wrapLabels`. */
   readonly label: string;
   /** The bubble's glyph, drawn at `iconSize`. */
   readonly icon: (props: { size?: number }) => ReactNode;
@@ -977,7 +977,18 @@ export interface RoleBubblesProps {
    * the bubbles first appear and on every change after.
    */
   readonly tuning?: Partial<BubbleTuning>;
+  /**
+   * Wrap a long label onto centred lines inside its bubble, capped to two
+   * thirds of its width, instead of one line. Off by default, so the
+   * onboarding steps keep their one-line labels.
+   */
+  readonly wrapLabels?: boolean;
 }
+
+const LABEL_CLASS =
+  'relative flex shrink-0 flex-col items-center gap-2 whitespace-nowrap text-center text-xs font-medium leading-3.5';
+const WRAPPED_LABEL_CLASS =
+  'relative flex shrink-0 flex-col items-center gap-2 max-w-2/3 whitespace-normal text-balance break-words text-center text-xs font-medium leading-3.5';
 
 interface Drag {
   readonly at: number;
@@ -998,6 +1009,7 @@ export function RoleBubbles({
   selectedIds,
   onChoose,
   iconSize = 16,
+  wrapLabels = false,
   tuning,
 }: RoleBubblesProps): JSX.Element {
   const { groupRef, onKeyDown } = useRadioGrid(1);
@@ -1310,7 +1322,7 @@ export function RoleBubbles({
               ref={(element): void => {
                 labelRefs.current[at] = element;
               }}
-              className="relative flex shrink-0 flex-col items-center gap-2 whitespace-nowrap text-center text-xs font-medium leading-3.5"
+              className={wrapLabels ? WRAPPED_LABEL_CLASS : LABEL_CLASS}
             >
               {/* Picked, the glyph takes the bubble's own ink. */}
               <span className={selected ? '' : 'fg-secondary'}>

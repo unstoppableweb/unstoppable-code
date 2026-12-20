@@ -146,6 +146,10 @@ export interface PullRequestRecord {
   /** Current state on GitHub. */
   state: PrStateValue;
   openedAt: string;
+  /** GitHub's `updatedAt` timestamp for this PR when available. */
+  prUpdatedAt?: string;
+  /** Producer-side timestamp captured before reading the page from GitHub. */
+  lastCheckedAt?: string;
   /** Present only when `state` is `merged`. */
   mergedAt?: string;
   /** Head branch, used to skip PRs the live poller still owns. */
@@ -365,6 +369,12 @@ export function toPullRequestPayload(
     openedAt: record.openedAt,
   };
   if (record.mergedAt !== undefined) payload.mergedAt = record.mergedAt;
+  if (record.prUpdatedAt !== undefined) {
+    payload.prUpdatedAt = record.prUpdatedAt;
+  }
+  if (record.lastCheckedAt !== undefined) {
+    payload.lastCheckedAt = record.lastCheckedAt;
+  }
   if (record.additions !== undefined) payload.additions = record.additions;
   if (record.deletions !== undefined) payload.deletions = record.deletions;
   if (record.changedFiles !== undefined) {

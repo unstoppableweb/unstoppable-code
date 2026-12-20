@@ -60,7 +60,16 @@ jest.mock('../remote-control/host/bridge-window', () => ({
   resolveRemoteBridgeSender: (sender: { id: number }): string | null =>
     sender.id === CONTROLLER_SENDER ? 'controller-device' : null,
 }));
-jest.mock('../canopy-runtime/mcp-removal-dispatch', () => ({}));
+/** Server ids whose harness install records a completed removal forgot. */
+const mockForgottenHarnessInstalls: string[] = [];
+jest.mock('../canopy-runtime/mcp-removal-dispatch', () => ({
+  mcpHarnessInstallRecordsThroughCore: {
+    forget: (serverId: string): Promise<boolean> => {
+      mockForgottenHarnessInstalls.push(serverId);
+      return Promise.resolve(false);
+    },
+  },
+}));
 // Registering the handlers hands account lists to the "All projects" fill
 // (CAN-7661); this golden reads none.
 jest.mock('../canopy-cloud/mcp-connections', () => ({
@@ -122,8 +131,12 @@ jest.mock('../mcp/oauth-token-store', () => ({
   }),
   getMcpOAuthTokenRevision: jest.fn().mockResolvedValue(0),
   getMcpOAuthCredentialRevision: jest.fn().mockResolvedValue(0),
-  clearMcpOAuthToken: jest.fn().mockResolvedValue(undefined),
+  clearMcpOAuthToken: jest.fn().mockResolvedValue(true),
   clearMcpOAuthTokensForServer: jest.fn().mockResolvedValue(undefined),
+  takeMcpOAuthToken: jest.fn().mockResolvedValue({
+    restore: () => Promise.resolve(),
+    discard: () => undefined,
+  }),
 }));
 jest.mock('../lib/window-send', () => ({}));
 // Installed Items lists device MCP configs past an empty plugin catalog.
@@ -4145,9 +4158,11 @@ describe('CAN-9913 7.11ap MCP server window IPC ops refuse daemon outages', () =
       const tokens = jest.requireMock<{
         clearMcpOAuthToken: jest.Mock;
         clearMcpOAuthTokensForServer: jest.Mock;
+        takeMcpOAuthToken: jest.Mock;
       }>('../mcp/oauth-token-store');
       tokens.clearMcpOAuthToken.mockClear();
       tokens.clearMcpOAuthTokensForServer.mockClear();
+      tokens.takeMcpOAuthToken.mockClear();
       const channel = MCP_SERVER_CHANNELS.DELETE_SERVER;
       const thrown = await settle(() => handler(channel)(WINDOW, SERVER_ID));
       const rejection = toIpcRejection(channel, thrown);
@@ -4164,6 +4179,7 @@ describe('CAN-9913 7.11ap MCP server window IPC ops refuse daemon outages', () =
       // the server file are untouched.
       expect(tokens.clearMcpOAuthToken).not.toHaveBeenCalled();
       expect(tokens.clearMcpOAuthTokensForServer).not.toHaveBeenCalled();
+      expect(tokens.takeMcpOAuthToken).not.toHaveBeenCalled();
       expect(await readStored()).toMatchObject({ url: STORED.url });
       if (previousIndex !== null) await writeFile(indexPath, previousIndex);
     },
@@ -5496,4 +5512,990 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
     }
     // 30 s: the first call loads the Installed Items graph cold.
   }, 30_000);
+});
+
+import {
+  link as linkFile,
+  lstat as lstatFile,
+  rm,
+  unlink as unlinkFile,
+} from 'node:fs/promises';
+import { closeSync, constants as fsConstants, openSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
+import { CatalogMcpServerDeleteParamsSchema } from '@canopy/protocol/canopy-core';
+import { deleteMcpServerOutcome } from '../ipc/mcp-servers';
+import { mcpConfigDisk } from '../mcp/config-repository';
+import {
+  clearMcpOAuthToken,
+  clearMcpOAuthTokensForServer,
+  takeMcpOAuthToken,
+} from '../mcp/oauth-token-store';
+import type * as OAuthTokenStore from '../mcp/oauth-token-store';
+import type { McpServerDeleteOutcome } from '../mcp/server-ref-rewrite-outcome';
+
+/**
+ * CAN-8607, absorbed by CAN-10242: the window's device MCP server delete
+ * reports a typed outcome around the same steps, run once. Core-daemon
+ * deletes the definition and its index row; main then clears the server's
+ * sign-ins, which only main holds. An installed plugin's sign-in server id is
+ * 32 hex digits, so for such an id main clears exactly the config ids of the
+ * device definition it read before the send, and for any other id every
+ * sign-in the token store records for the server. Deleted means every step
+ * completed. Because the daemon removes first, `signInNotCleared` means
+ * "removed; sign-in not cleared". Where the daemon can't serve the delete
+ * (until W2b retires that path) main clears each planned config first, so a
+ * failed clear there removes nothing and reports `deleteIncomplete`. The
+ * legacy IPC handler still resolves nothing and rejects unmarked.
+ */
+describe("the window's device MCP server delete on the daemon, and its typed outcome (CAN-8607, CAN-10242)", () => {
+  /** A UUID, as product device server ids are. */
+  const DELETE_ID = 'd8607000-0000-4000-8000-000000000000';
+  const CONFIG_IDS = ['c1', 'c2'];
+  const created = '2026-12-07T00:00:00.000Z';
+  /** The server-wide sign-in clear. */
+  const clear = jest.mocked(clearMcpOAuthTokensForServer);
+  /** The per-config sign-in clear. */
+  const clearConfig = jest.mocked(clearMcpOAuthToken);
+  /** The in-process removal's per-config clear, which keeps what it cleared. */
+  const take = jest.mocked(takeMcpOAuthToken);
+  const restorable = {
+    restore: (): Promise<void> => Promise.resolve(),
+    discard: (): void => undefined,
+  };
+  const sent: { op: string; params: Record<string, unknown> }[] = [];
+  /**
+   * What the fake daemon does next with a delete: run it, refuse it, fail a
+   * step, or run it and lose the reply (the lease fence's code-free answer,
+   * the connection, or the dispatcher's deadline).
+   */
+  let daemonDelete:
+    | 'run'
+    | 'refuse'
+    | 'indexWriteFailed'
+    | 'unlinkFailed'
+    | 'leaseExpired'
+    | 'connectionLost'
+    | 'deadlineExceeded' = 'run';
+  let daemonReachable = true;
+  /** The delete revision the fake daemon advertises: 1 is an older daemon. */
+  let deleteRevision = 2;
+  /** Closes main's daemon session, as a disconnect does. */
+  let sessionClosure = new AbortController();
+  /** A closed client refuses before anything reaches the wire. */
+  const refuseIfClosed = (): void => {
+    if (sessionClosure.signal.aborted)
+      throw new CanopyClientError({
+        kind: 'cancelled',
+        message: 'The client was closed.',
+        retry: { kind: 'never' },
+      });
+  };
+  /** The daemon's real delete handler on this test's data root. */
+  let daemonHandlers: ReturnType<typeof createCoreMcpServerHandlers> | null =
+    null;
+  const handlerContext = {
+    requestId: 'mcp-delete-golden',
+    metadata: {},
+    signal: new AbortController().signal,
+    caller: {
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop' as const,
+      clientInstanceId: 'electron-main:mcp-servers',
+      principalId: 'local-desktop-user',
+      grants: ['core.catalog.read' as const, 'core.catalog.write' as const],
+    },
+  };
+  const handlers = (): ReturnType<typeof createCoreMcpServerHandlers> => {
+    if (daemonHandlers === null) throw new Error('no daemon handlers');
+    return daemonHandlers;
+  };
+
+  const serverPath = (id = DELETE_ID): string => getMcpServerFilePath(id);
+
+  async function seedServer(
+    id = DELETE_ID,
+    configIds: readonly string[] = CONFIG_IDS,
+  ): Promise<void> {
+    await mkdir(dirname(serverPath(id)), { recursive: true });
+    await writeFile(
+      serverPath(id),
+      JSON.stringify({
+        version: 1,
+        server: {
+          definition: {
+            id,
+            name: 'Delete fixture',
+            description: '',
+            type: 'http',
+            url: 'https://example.test/mcp',
+            createdAt: created,
+            updatedAt: created,
+          },
+          configs: configIds.map((id) => ({
+            id,
+            name: id,
+            description: '',
+            enabled: true,
+            envVars: {},
+            extraArgs: [],
+            extraHeaders: {},
+            createdAt: created,
+            updatedAt: created,
+          })),
+        },
+      }),
+    );
+    await writeFile(
+      getMcpServersIndexFilePath(),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id,
+            name: 'Delete fixture',
+            description: '',
+            type: 'http',
+            updatedAt: created,
+            configs: configIds.map((id) => ({ id, name: id, enabled: true })),
+          },
+        ],
+      }),
+    );
+  }
+
+  async function serverExists(id = DELETE_ID): Promise<boolean> {
+    return readFile(serverPath(id), 'utf8').then(
+      () => true,
+      () => false,
+    );
+  }
+
+  async function indexedConfigIds(): Promise<string[]> {
+    const index: unknown = JSON.parse(
+      await readFile(getMcpServersIndexFilePath(), 'utf8'),
+    );
+    const servers =
+      isRecord(index) && Array.isArray(index.servers) ? index.servers : [];
+    const row: unknown = servers.find(
+      (entry: unknown) => isRecord(entry) && entry.id === DELETE_ID,
+    );
+    const configs =
+      isRecord(row) && Array.isArray(row.configs) ? row.configs : [];
+    return configs.flatMap((config: unknown) =>
+      isRecord(config) && typeof config.id === 'string' ? [config.id] : [],
+    );
+  }
+
+  /** The daemon's delete (both revisions), on this test's data root. */
+  const daemon = {
+    query: jest.fn((op: string): Promise<never> => {
+      refuseIfClosed();
+      return Promise.reject(new Error(`unexpected ${op}`));
+    }),
+    instruction: jest.fn(
+      async (op: string, params: Record<string, unknown>) => {
+        refuseIfClosed();
+        sent.push({ op, params });
+        if (op !== 'core.catalog.mcpServer.delete')
+          throw new Error(`unexpected ${op}`);
+        if (daemonDelete === 'refuse')
+          throw new CanopyClientError({
+            kind: 'failed_precondition',
+            message: 'Refused.',
+            retry: { kind: 'never' },
+          });
+        if (daemonDelete === 'indexWriteFailed') {
+          // The unlink landed; the index write did not.
+          await unlinkFile(serverPath());
+          throw new CanopyClientError({
+            kind: 'unavailable',
+            code: 'core.catalog.mcpServer.indexWriteFailed',
+            message: 'Index write failed.',
+            retry: { kind: 'never' },
+          });
+        }
+        // Revision 1 doesn't declare `unlinkFailed`; it reads as its index
+        // failure, as the daemon answers it.
+        if (daemonDelete === 'unlinkFailed')
+          throw new CanopyClientError({
+            kind: 'unavailable',
+            code:
+              params.revision === 2
+                ? 'core.catalog.mcpServer.unlinkFailed'
+                : 'core.catalog.mcpServer.indexWriteFailed',
+            message: 'Unlink failed.',
+            retry: { kind: 'same_request' },
+          });
+        const result = await handlers().instructions[op](
+          CatalogMcpServerDeleteParamsSchema.parse(params),
+          handlerContext,
+        );
+        if (daemonDelete === 'leaseExpired')
+          throw new CanopyClientError({
+            kind: 'not_found',
+            message: 'The client lease expired.',
+            retry: { kind: 'never' },
+          });
+        if (daemonDelete === 'connectionLost')
+          throw electronDaemonConnection.markUnreachable(
+            new Error('socket closed'),
+            'connection_lost',
+          );
+        // The dispatcher's deadline abort while the handler ran.
+        if (daemonDelete === 'deadlineExceeded')
+          throw new CanopyClientError({
+            kind: 'deadline_exceeded',
+            message: 'The operation deadline was exceeded.',
+            retry: { kind: 'same_request' },
+          });
+        return result;
+      },
+    ),
+  };
+
+  const deletes = (): { op: string; params: Record<string, unknown> }[] =>
+    sent.filter(({ op }) => op === 'core.catalog.mcpServer.delete');
+
+  /** `signInNotCleared`: the server is removed, a sign-in may remain. */
+  const signInNotCleared = {
+    ok: false,
+    error: {
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.signInNotCleared',
+      details: {
+        phase: 'tokenClear',
+        phases: ['tokenClear'],
+        effects: 'unknown',
+      },
+      retry: { kind: 'never' },
+    },
+  };
+
+  beforeEach(() => {
+    jest.restoreAllMocks();
+    sent.length = 0;
+    daemonDelete = 'run';
+    daemonReachable = true;
+    deleteRevision = 2;
+    sessionClosure = new AbortController();
+    clear.mockReset();
+    clear.mockResolvedValue({ cleared: CONFIG_IDS.length });
+    clearConfig.mockReset();
+    clearConfig.mockResolvedValue(true);
+    take.mockReset();
+    take.mockResolvedValue(restorable);
+    daemon.query.mockClear();
+    daemon.instruction.mockClear();
+    mockForgottenHarnessInstalls.length = 0;
+    const dataRoot = paths.getDataDir();
+    const repository = new McpServerDiskRepository(dataRoot);
+    daemonHandlers = createCoreMcpServerHandlers({
+      listStatuses: jest.fn(),
+      loadIndex: jest.fn(),
+      loadServer: jest.fn(),
+      saveServer: jest.fn(),
+      deleteServer: (serverId, signal, precondition, scopeFence) => {
+        // The window's delete sends neither.
+        if (precondition || scopeFence)
+          return Promise.reject(new Error('unexpected delete precondition'));
+        return repository.deleteServer(serverId, signal);
+      },
+      planDelete: jest.fn(),
+      setConfigEnabled: jest.fn(),
+      checkHealth: jest.fn(),
+      testConnection: jest.fn(),
+      getTools: jest.fn(),
+      listDetected: jest.fn(),
+    });
+    jest
+      .spyOn(corePlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('darwin');
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => false,
+        getHold: () => 'none',
+        noteFallback: jest.fn(),
+        setConsumerEnabled: jest.fn(),
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockImplementation(() =>
+        daemonReachable
+          ? Promise.resolve({
+              authorityId: 'local-desktop',
+              canonicalDataRoot: dataRoot,
+            })
+          : Promise.reject(new Error('daemon socket dir missing')),
+      );
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: {
+            get signal(): AbortSignal {
+              return sessionClosure.signal;
+            },
+            manifest: {
+              has: (): boolean => true,
+              get schemaRevisions(): Map<string, number> {
+                return new Map([
+                  ['core.catalog.mcpServer.delete', deleteRevision],
+                ]);
+              },
+            },
+            query: daemon.query,
+            instruction: daemon.instruction,
+          },
+        }),
+      } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+  });
+
+  afterAll(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("a full delete runs on the daemon's revision 2, with no precondition, and then clears the server's sign-ins once, server-wide", async () => {
+    await seedServer();
+    await expect(deleteMcpServerOutcome(DELETE_ID, true)).resolves.toEqual({
+      ok: true,
+      value: { deleted: true },
+    });
+    expect(deletes().map(({ params }) => params)).toEqual([
+      { serverId: DELETE_ID, revision: 2 },
+    ]);
+    expect(clear.mock.calls.map(([server]) => server)).toEqual([DELETE_ID]);
+    expect(clearConfig).not.toHaveBeenCalled();
+    expect(mockForgottenHarnessInstalls).toEqual([DELETE_ID]);
+    expect(await serverExists()).toBe(false);
+  });
+
+  it('a clear that rejects after the daemon removed the server is signInNotCleared: removed, sign-in not cleared', async () => {
+    await seedServer();
+    clear.mockRejectedValueOnce(new Error('Invalid MCP OAuth token identity'));
+    const outcome = await deleteMcpServerOutcome(DELETE_ID, true);
+    expect(outcome).toMatchObject(signInNotCleared);
+    // The removal itself already committed, and is still published.
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(mockForgottenHarnessInstalls).toEqual([DELETE_ID]);
+    expect(await serverExists()).toBe(false);
+  });
+
+  it('a delete the daemon refuses changes nothing, clears nothing and says so; an older daemon gets main strict checks first', async () => {
+    await seedServer();
+    daemonDelete = 'refuse';
+    await expect(
+      deleteMcpServerOutcome(DELETE_ID, true),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        kind: 'invalid_argument',
+        code: 'core.catalog.mcpServer.removalRefused',
+        details: { phase: 'removalPreflight', effects: 'none' },
+      },
+    });
+    expect(clear).not.toHaveBeenCalled();
+    expect(await serverExists()).toBe(true);
+
+    // An older daemon's delete (revision 1 only) skips the strict checks, so
+    // main runs its own first: a definition linked from two places sends
+    // nothing.
+    daemonDelete = 'run';
+    deleteRevision = 1;
+    sent.length = 0;
+    const linked = `${serverPath()}.link`;
+    await linkFile(serverPath(), linked);
+    try {
+      await expect(
+        deleteMcpServerOutcome(DELETE_ID, true),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: {
+          code: 'core.catalog.mcpServer.removalRefused',
+          details: { phase: 'removalPreflight', effects: 'none' },
+        },
+      });
+    } finally {
+      await unlinkFile(linked);
+    }
+    expect(deletes()).toEqual([]);
+    expect(clear).not.toHaveBeenCalled();
+    await expect(deleteMcpServerOutcome(DELETE_ID, true)).resolves.toEqual({
+      ok: true,
+      value: { deleted: true },
+    });
+    expect(deletes().map(({ params }) => params)).toEqual([
+      { serverId: DELETE_ID },
+    ]);
+    expect(clear.mock.calls.map(([id]) => id)).toEqual([DELETE_ID]);
+  });
+
+  it("an index write that fails after the daemon's unlink, or an unlink that fails, is deleteIncomplete, with no clears", async () => {
+    await seedServer();
+    daemonDelete = 'indexWriteFailed';
+    const outcome = await deleteMcpServerOutcome(DELETE_ID, true);
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: {
+        code: 'core.catalog.mcpServer.deleteIncomplete',
+        details: { phase: 'indexUpdate', effects: 'unknown' },
+        retry: { kind: 'never' },
+      },
+    });
+    expect(clear).not.toHaveBeenCalled();
+    expect(await serverExists()).toBe(false);
+
+    // A definition the daemon could not unlink is still there, and is not
+    // reported as removed.
+    await seedServer();
+    daemonDelete = 'unlinkFailed';
+    await expect(
+      deleteMcpServerOutcome(DELETE_ID, true),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'core.catalog.mcpServer.deleteIncomplete',
+        details: { phase: 'serverUnlink', effects: 'unknown' },
+      },
+    });
+    expect(clear).not.toHaveBeenCalled();
+    expect(await serverExists()).toBe(true);
+
+    // An older daemon's revision 1 says only that the index failed, which
+    // main reads as unknown effects, as before.
+    deleteRevision = 1;
+    sent.length = 0;
+    await expect(
+      deleteMcpServerOutcome(DELETE_ID, true),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'core.catalog.mcpServer.deleteIncomplete',
+        details: { phase: 'indexUpdate', effects: 'unknown' },
+      },
+    });
+    expect(deletes().map(({ params }) => params)).toEqual([
+      { serverId: DELETE_ID },
+    ]);
+    expect(clear).not.toHaveBeenCalled();
+    expect(await serverExists()).toBe(true);
+  });
+
+  it('a window delete whose reply is lost after it ran reports unknown effects and is never replayed; its retry clears the sign-ins', async () => {
+    for (const lost of [
+      'leaseExpired',
+      'connectionLost',
+      'deadlineExceeded',
+    ] as const) {
+      // The route's refresh-first refusal, recorded as deleteIncomplete with
+      // unknown effects. Nothing replays in process.
+      await seedServer();
+      sent.length = 0;
+      daemonDelete = lost;
+      const outcome = await deleteMcpServerOutcome(DELETE_ID, true);
+      expect([lost, outcome]).toMatchObject([
+        lost,
+        {
+          ok: false,
+          error: {
+            code: 'core.catalog.mcpServer.deleteIncomplete',
+            details: { phase: 'serverUnlink', effects: 'unknown' },
+          },
+        },
+      ]);
+      if (outcome.ok || !('legacyError' in outcome))
+        throw new Error('expected a rejected delete');
+      expect([
+        lost,
+        readErrorClassification(outcome.legacyError)?.code,
+      ]).toEqual([lost, 'external.state_changed']);
+      expect([lost, deletes().length, clear.mock.calls]).toEqual([lost, 1, []]);
+      expect([lost, clearConfig.mock.calls]).toEqual([lost, []]);
+      // The delete had run: a retry finds the definition gone, the daemon
+      // confirms that delete, and the sign-ins are cleared server-wide.
+      daemonDelete = 'run';
+      await expect(deleteMcpServerOutcome(DELETE_ID, true)).resolves.toEqual({
+        ok: true,
+        value: { deleted: true },
+      });
+      expect([lost, clear.mock.calls.map(([id]) => id)]).toEqual([
+        lost,
+        [DELETE_ID],
+      ]);
+      clear.mockClear();
+    }
+  });
+
+  it("a 32-hex id, which an installed plugin's sign-in can share, clears exactly the config ids of the device definition read before the send; with none to read it clears nothing and reports signInNotCleared", async () => {
+    const sharedId = '5ca1ab1e0123456789abcdef01234567';
+    const pluginConfigId = 'feedface0123456789abcdef01234567';
+    // A device config id may be 32 hex digits itself; it is still cleared.
+    const deviceConfigIds = ['c1', 'abcdef0123456789abcdef0123456789'];
+    const tokenStorePath = paths.getMcpOAuthTokenStorePath();
+    const { clearMcpOAuthToken: realClearConfig } = jest.requireActual<
+      typeof OAuthTokenStore
+    >('../mcp/oauth-token-store');
+    clearConfig.mockImplementation(realClearConfig);
+    const signIn = (configId: string): Record<string, string> => ({
+      serverId: sharedId,
+      configId,
+      encryptedAccessTokenBase64: 'c2lnbmVkLWlu',
+      tokenType: 'Bearer',
+      updatedAt: created,
+    });
+    const seedSignIns = async (configIds: string[]): Promise<void> => {
+      await mkdir(dirname(tokenStorePath), { recursive: true });
+      await writeFile(
+        tokenStorePath,
+        JSON.stringify({
+          version: 1,
+          records: Object.fromEntries(
+            configIds.map((id) => [`${sharedId}:${id}`, signIn(id)]),
+          ),
+        }),
+      );
+    };
+    const storedSignIns = async (): Promise<string[]> => {
+      const store: unknown = JSON.parse(await readFile(tokenStorePath, 'utf8'));
+      return isRecord(store) && isRecord(store.records)
+        ? Object.keys(store.records).sort()
+        : [];
+    };
+    try {
+      await seedSignIns([pluginConfigId, ...deviceConfigIds]);
+      await seedServer(sharedId, deviceConfigIds);
+      await expect(deleteMcpServerOutcome(sharedId, true)).resolves.toEqual({
+        ok: true,
+        value: { deleted: true },
+      });
+      expect(await serverExists(sharedId)).toBe(false);
+      expect(await storedSignIns()).toEqual([`${sharedId}:${pluginConfigId}`]);
+      expect(clear).not.toHaveBeenCalled();
+
+      // A retry after a lost reply finds no definition: the daemon confirms
+      // its delete, the removal is published, and no sign-in is guessed.
+      await seedSignIns([pluginConfigId, ...deviceConfigIds]);
+      await seedServer(sharedId, deviceConfigIds);
+      daemonDelete = 'connectionLost';
+      expect((await deleteMcpServerOutcome(sharedId, true)).ok).toBe(false);
+      expect(await serverExists(sharedId)).toBe(false);
+      daemonDelete = 'run';
+      mockForgottenHarnessInstalls.length = 0;
+      clearConfig.mockClear();
+      await expect(
+        deleteMcpServerOutcome(sharedId, true),
+      ).resolves.toMatchObject(signInNotCleared);
+      expect(mockForgottenHarnessInstalls).toEqual([sharedId]);
+      expect(clearConfig).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect((await storedSignIns()).length).toBe(3);
+
+      // So does an installed plugin's sign-in id with no device definition.
+      const pluginId = '0123456789abcdef0123456789abcdef';
+      await expect(
+        deleteMcpServerOutcome(pluginId, true),
+      ).resolves.toMatchObject(signInNotCleared);
+      expect(deletes().at(-1)?.params).toEqual({
+        serverId: pluginId,
+        revision: 2,
+      });
+      expect(clearConfig).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+    } finally {
+      await rm(tokenStorePath, { force: true });
+    }
+  });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    "a 32-hex delete whose definition is a FIFO is refused without opening it, so MCP's disk queue never stalls",
+    async () => {
+      const hexId = 'fedcba9876543210fedcba9876543210';
+      const fifo = serverPath(hexId);
+      await mkdir(dirname(fifo), { recursive: true });
+      execFileSync('mkfifo', [fifo]);
+      // A blocked open of the FIFO is released by a writer's open and close.
+      const release = (): void => {
+        try {
+          closeSync(
+            openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK),
+          );
+        } catch {
+          // ENXIO: nothing is reading it.
+        }
+      };
+      const settledSoon = <T>(work: Promise<T>): Promise<T | 'stalled'> =>
+        Promise.race([
+          work,
+          new Promise<'stalled'>((resolve) => {
+            setTimeout(() => resolve('stalled'), 5_000).unref();
+          }),
+        ]);
+      try {
+        for (const daemonServes of [true, false]) {
+          daemonReachable = daemonServes;
+          const outcome = await settledSoon(
+            deleteMcpServerOutcome(hexId, daemonServes),
+          );
+          release();
+          expect([daemonServes, outcome]).toMatchObject([
+            daemonServes,
+            {
+              ok: false,
+              error: {
+                code: 'core.catalog.mcpServer.removalRefused',
+                details: { phase: 'removalPreflight', effects: 'none' },
+              },
+            },
+          ]);
+          // Another MCP disk operation still gets its turn.
+          expect(
+            await settledSoon(mcpConfigRepository.readIndexForPresentation()),
+          ).not.toBe('stalled');
+          expect((await lstatFile(fifo)).isFIFO()).toBe(true);
+        }
+        expect(clear).not.toHaveBeenCalled();
+        expect(clearConfig).not.toHaveBeenCalled();
+        expect(take).not.toHaveBeenCalled();
+      } finally {
+        release();
+        await unlinkFile(fifo);
+      }
+    },
+  );
+
+  it('in process, where the daemon cannot serve it, a failed clear stops before the unlink as deleteIncomplete', async () => {
+    daemonReachable = false;
+    await seedServer();
+    take.mockResolvedValueOnce(restorable);
+    take.mockRejectedValueOnce(new Error('x'));
+    await expect(
+      deleteMcpServerOutcome(DELETE_ID, false),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'core.catalog.mcpServer.deleteIncomplete',
+        details: { phase: 'tokenClear', effects: 'unknown' },
+      },
+    });
+    expect(await serverExists()).toBe(true);
+    expect(sent).toEqual([]);
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it('the legacy IPC delete still resolves nothing, and rejects with the unmarked original error', async () => {
+    await seedServer();
+    await expect(
+      handler(MCP_SERVER_CHANNELS.DELETE_SERVER)({}, DELETE_ID),
+    ).resolves.toBeUndefined();
+    expect(await serverExists()).toBe(false);
+
+    await seedServer();
+    clear.mockRejectedValueOnce(new Error('locked'));
+    const rejection: unknown = await Promise.resolve(
+      handler(MCP_SERVER_CHANNELS.DELETE_SERVER)({}, DELETE_ID),
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+    expect(readIpcOperationFailure(rejection)).toBeUndefined();
+    // A failed clear after the removal: the server is gone all the same.
+    expect(await serverExists()).toBe(false);
+  });
+
+  it("a window delete whose session closes while it waits for its disk turn or an older daemon's preflight sent nothing: the outage for this computer's window, in process otherwise, never an unconfirmed delete", async () => {
+    const queueDiskTurn =
+      mcpConfigRepository.withExternalDiskMutation.bind(mcpConfigRepository);
+    const closeInDiskTurn = (): void => {
+      jest
+        .spyOn(mcpConfigRepository, 'withExternalDiskMutation')
+        .mockImplementationOnce((mutation) =>
+          queueDiskTurn(() => {
+            sessionClosure.abort();
+            return mutation();
+          }),
+        );
+    };
+    // The service's outage (nothing changed), never deleteIncomplete.
+    const expectOutage = (outcome: McpServerDeleteOutcome): void => {
+      if (outcome.ok || !('legacyError' in outcome))
+        throw new Error('expected a refused delete');
+      expect(outcome.error.code).toBeUndefined();
+      expect(readErrorClassification(outcome.legacyError)?.code).toBe(
+        'external.service_unavailable',
+      );
+    };
+
+    await seedServer();
+    closeInDiskTurn();
+    expectOutage(await deleteMcpServerOutcome(DELETE_ID, true));
+    sessionClosure = new AbortController();
+    deleteRevision = 1;
+    const prepareRemoval =
+      mcpConfigRepository.prepareRemoval.bind(mcpConfigRepository);
+    jest
+      .spyOn(mcpConfigRepository, 'prepareRemoval')
+      .mockImplementationOnce((id) => {
+        sessionClosure.abort();
+        return prepareRemoval(id);
+      });
+    expectOutage(await deleteMcpServerOutcome(DELETE_ID, true));
+    expect(sent).toEqual([]);
+    expect(clear).not.toHaveBeenCalled();
+    expect(clearConfig).not.toHaveBeenCalled();
+    expect(take).not.toHaveBeenCalled();
+    expect(await serverExists()).toBe(true);
+
+    // Outside a window the delete runs in process.
+    sessionClosure = new AbortController();
+    deleteRevision = 2;
+    closeInDiskTurn();
+    await expect(deleteMcpServerOutcome(DELETE_ID, false)).resolves.toEqual({
+      ok: true,
+      value: { deleted: true },
+    });
+    expect(sent).toEqual([]);
+    expect(take).toHaveBeenCalledTimes(CONFIG_IDS.length);
+    expect(await serverExists()).toBe(false);
+  });
+
+  it('an in-process delete still queued for its disk turn when W5 recovery begins refuses as the outage in that turn, before its first publication, with the sign-ins it cleared stored again; one whose unlink has landed finishes', async () => {
+    // The real token store: the in-process delete clears each planned
+    // sign-in before its unlink turn, so a refusal there must put them back.
+    const tokenStorePath = paths.getMcpOAuthTokenStorePath();
+    const { takeMcpOAuthToken: realTake } = jest.requireActual<
+      typeof OAuthTokenStore
+    >('../mcp/oauth-token-store');
+    take.mockImplementation(realTake);
+    const OTHER_ID = 'd8607000-0000-4000-8000-0000000000ff';
+    const signIn = (
+      serverId: string,
+      configId: string,
+      token = 'c2lnbmVkLWlu',
+    ): Record<string, string> => ({
+      serverId,
+      configId,
+      encryptedAccessTokenBase64: token,
+      tokenType: 'Bearer',
+      updatedAt: created,
+    });
+    const seededSignIns = Object.fromEntries(
+      [
+        ...CONFIG_IDS.map((configId) => signIn(DELETE_ID, configId)),
+        signIn(OTHER_ID, 'c1'),
+      ].map((record) => [`${record.serverId}:${record.configId}`, record]),
+    );
+    const writeSignIns = async (
+      records: Record<string, Record<string, string>>,
+    ): Promise<void> => {
+      await mkdir(dirname(tokenStorePath), { recursive: true });
+      await writeFile(tokenStorePath, JSON.stringify({ version: 1, records }));
+    };
+    const storedSignIns = async (): Promise<unknown> => {
+      const store: unknown = JSON.parse(await readFile(tokenStorePath, 'utf8'));
+      return isRecord(store) ? store.records : undefined;
+    };
+    let hold: 'none' | 'recovery' = 'none';
+    jest
+      .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+      .mockReturnValue({
+        isLatched: () => false,
+        getHold: () => hold,
+        noteFallback: jest.fn(),
+        setConsumerEnabled: jest.fn(),
+      } as unknown as ReturnType<
+        typeof electronDaemonHealth.getElectronDaemonHealth
+      >);
+    // Outside recovery the daemon is down, so each delete runs in process.
+    daemonReachable = false;
+    /** Another writer ahead in main's disk queue, which begins recovery. */
+    const queueRecoveryBehindWriter = (): void =>
+      void mcpConfigRepository.withExternalDiskMutation(
+        () =>
+          new Promise<void>((resolve) =>
+            setImmediate(() => {
+              hold = 'recovery';
+              resolve();
+            }),
+          ),
+      );
+    const prepareRemoval =
+      mcpConfigRepository.prepareRemoval.bind(mcpConfigRepository);
+    const removePrepared =
+      mcpConfigRepository.removePrepared.bind(mcpConfigRepository);
+    /**
+     * Recovery begins while the delete waits for its preflight or unlink
+     * turn. `meanwhile` runs once the sign-ins are cleared, before that turn.
+     */
+    const queueAt = (
+      turn: 'preflight' | 'unlink',
+      meanwhile?: () => Promise<void>,
+    ): void => {
+      if (turn === 'preflight')
+        jest
+          .spyOn(mcpConfigRepository, 'prepareRemoval')
+          .mockImplementationOnce((id) => {
+            queueRecoveryBehindWriter();
+            return prepareRemoval(id);
+          });
+      else
+        jest
+          .spyOn(mcpConfigRepository, 'removePrepared')
+          .mockImplementationOnce(async (...args) => {
+            await meanwhile?.();
+            queueRecoveryBehindWriter();
+            return removePrepared(...args);
+          });
+    };
+    const outageCode = (error: unknown): string | undefined =>
+      readErrorClassification(error)?.code;
+    const reset = async (): Promise<void> => {
+      hold = 'none';
+      await seedServer();
+      await writeSignIns(seededSignIns);
+      sent.length = 0;
+      take.mockClear();
+    };
+    /** A Remote Control or other unflagged delete, refused as the outage. */
+    const expectOutage = async (label: string): Promise<void> => {
+      const deleted = await deleteMcpServerOutcome(DELETE_ID, false);
+      if (deleted.ok || !('legacyError' in deleted))
+        throw new Error('expected a refused delete');
+      expect([label, deleted.error.code]).toEqual([label, undefined]);
+      expect([label, outageCode(deleted.legacyError)]).toEqual([
+        label,
+        'external.service_unavailable',
+      ]);
+    };
+
+    try {
+      for (const turn of ['preflight', 'unlink'] as const) {
+        await reset();
+        queueAt(turn);
+        await expectOutage(turn);
+        expect([turn, await serverExists(), await indexedConfigIds()]).toEqual([
+          turn,
+          true,
+          CONFIG_IDS,
+        ]);
+        // Sign-ins clear before the unlink turn, so before recovery began;
+        // the refusal there stores each again as it was.
+        expect([turn, take.mock.calls.length]).toEqual([
+          turn,
+          turn === 'unlink' ? CONFIG_IDS.length : 0,
+        ]);
+        expect([turn, await storedSignIns()]).toEqual([turn, seededSignIns]);
+      }
+
+      // A sign-in made again while the refused delete waited is the one kept.
+      await reset();
+      const renewed = signIn(DELETE_ID, 'c1', 'cmVuZXdlZA==');
+      const untouched = { [`${OTHER_ID}:c1`]: seededSignIns[`${OTHER_ID}:c1`] };
+      let whileWaiting: unknown;
+      queueAt('unlink', async () => {
+        whileWaiting = await storedSignIns();
+        await writeSignIns({ ...untouched, [`${DELETE_ID}:c1`]: renewed });
+      });
+      await expectOutage('renewed');
+      // Both were cleared before the unlink turn; c1 was signed in again.
+      expect(whileWaiting).toEqual(untouched);
+      expect(await storedSignIns()).toEqual({
+        ...seededSignIns,
+        [`${DELETE_ID}:c1`]: renewed,
+      });
+
+      // One the person signed out of meanwhile (a sign-out, or a forced
+      // sign-in's clear) stays signed out.
+      await reset();
+      const { clearMcpOAuthToken: realClear } = jest.requireActual<
+        typeof OAuthTokenStore
+      >('../mcp/oauth-token-store');
+      const signedOut = `${DELETE_ID}:${CONFIG_IDS[0]}`;
+      queueAt('unlink', async () => {
+        await realClear(DELETE_ID, CONFIG_IDS[0]);
+      });
+      await expectOutage('signed out');
+      expect(await storedSignIns()).toEqual(
+        Object.fromEntries(
+          Object.entries(seededSignIns).filter(([key]) => key !== signedOut),
+        ),
+      );
+
+      // A cleared sign-in that can't be stored again is reported: the delete
+      // stopped after its token clear, with the server kept.
+      await reset();
+      take.mockImplementation(async (...args) => {
+        const taken = await realTake(...args);
+        return {
+          restore: (): Promise<void> =>
+            Promise.reject(new Error('token store locked')),
+          discard: taken.discard,
+        };
+      });
+      queueAt('unlink');
+      await expect(
+        deleteMcpServerOutcome(DELETE_ID, false),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: {
+          code: 'core.catalog.mcpServer.deleteIncomplete',
+          details: { phase: 'tokenClear', effects: 'unknown' },
+        },
+      });
+      expect([await serverExists(), await indexedConfigIds()]).toEqual([
+        true,
+        CONFIG_IDS,
+      ]);
+      take.mockImplementation(realTake);
+
+      // Recovery begins once the unlink, the first publication, has landed:
+      // the delete finishes, so the definition and its row agree, and the
+      // server's sign-ins stay cleared.
+      const unlink = mcpConfigDisk.unlink.bind(mcpConfigDisk);
+      await reset();
+      jest
+        .spyOn(mcpConfigDisk, 'unlink')
+        .mockImplementationOnce(async (path) => {
+          await unlink(path);
+          hold = 'recovery';
+        });
+      await expect(deleteMcpServerOutcome(DELETE_ID, false)).resolves.toEqual({
+        ok: true,
+        value: { deleted: true },
+      });
+      expect([await serverExists(), await indexedConfigIds()]).toEqual([
+        false,
+        [],
+      ]);
+      expect(await storedSignIns()).toEqual(untouched);
+
+      // A delete retried after a failed index write finds the definition
+      // gone, so its unlink publishes nothing and the index write is the
+      // first: refused there, its sign-ins are stored again too.
+      await reset();
+      await unlinkFile(serverPath());
+      jest
+        .spyOn(mcpConfigDisk, 'unlink')
+        .mockImplementationOnce(async (path) => {
+          try {
+            await unlink(path);
+          } finally {
+            hold = 'recovery';
+          }
+        });
+      await expectOutage('retry');
+      expect(await indexedConfigIds()).toEqual(CONFIG_IDS);
+      expect(take).toHaveBeenCalledTimes(CONFIG_IDS.length);
+      expect(await storedSignIns()).toEqual(seededSignIns);
+      expect(sent).toEqual([]);
+      expect(clear).not.toHaveBeenCalled();
+    } finally {
+      await rm(tokenStorePath, { force: true });
+    }
+  });
 });

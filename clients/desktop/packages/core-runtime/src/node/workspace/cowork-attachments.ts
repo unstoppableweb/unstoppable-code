@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -16,6 +17,7 @@ import { performance } from 'node:perf_hooks';
 import {
   basename,
   dirname,
+  extname,
   isAbsolute,
   join,
   posix,
@@ -29,6 +31,7 @@ import {
   type CoreWorkspaceItemRollbackPromotedResult,
 } from '@canopy/protocol/canopy-core';
 import { CoreWorkspaceRecordsWorkspaceIdSchema } from '@canopy/protocol/canopy-core/core';
+import { normalizeCloudAttachmentFilenameStem } from '@canopy/protocol/cloud-attachments';
 import {
   isBotProjectId,
   STANDALONE_CHAT_PROJECT_ID,
@@ -47,6 +50,14 @@ import {
   filesystemErrorCode,
 } from './cowork-folder';
 import { readCoworkMigrationWorkspaceId } from './cowork-migration-lookup';
+import {
+  workspaceItemRefMatches,
+  type CoreWorkspaceItemRef,
+} from './workspace-item-ids';
+import {
+  workspaceItemRevisionConflict,
+  type CoreWorkspaceAttachmentEntry,
+} from './workspace-items';
 
 /*
  * CAN-4735 / CAN-9912 (Cowork S1): Core-daemon's Cowork attachment store
@@ -69,7 +80,12 @@ import { readCoworkMigrationWorkspaceId } from './cowork-migration-lookup';
  */
 
 export const COWORK_MANAGED_DIR_NAME_PATTERN = /^\.[a-z0-9][a-z0-9-]*$/;
+export const COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX = 'draft-';
+export const COWORK_ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE =
+  'Attachment extension is too long';
 const PORTABLE_FILENAME_MAX_BYTES = 255;
+const COWORK_DRAFT_SCOPE_MAX_LENGTH = 255;
+const WINDOWS_DRAFT_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
 const MAX_RECEIPT_TIMESTAMP_LENGTH = 64;
 const MAX_W5_METADATA_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -82,6 +98,11 @@ const APP_MANAGED_SENTINELS = new Set([
 ]);
 const NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
 const NONBLOCK_FLAG = fsConstants.O_NONBLOCK ?? 0;
+const EXCLUSIVE_CREATE_FLAGS =
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_EXCL |
+  NOFOLLOW_FLAG;
 const WINDOWS_QUALIFIED_ROOT_PATTERN =
   /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/;
 
@@ -101,6 +122,46 @@ export class UnsafeCoworkAttachmentDirectoryError extends Error {
     super(message);
     this.name = 'UnsafeCoworkAttachmentDirectoryError';
   }
+}
+
+export class InvalidCoworkAttachmentFilenameError extends Error {
+  public constructor(message = COWORK_ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE) {
+    super(message);
+    this.name = 'InvalidCoworkAttachmentFilenameError';
+  }
+}
+
+export function isCoworkDraftScopePrefix(
+  worktreeId: string | null | undefined,
+): boolean {
+  return (
+    typeof worktreeId === 'string' &&
+    worktreeId.startsWith(COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX)
+  );
+}
+
+export function isValidCoworkDraftSegment(segment: unknown): segment is string {
+  return (
+    typeof segment === 'string' &&
+    /^[a-z0-9]/.test(segment) &&
+    !/[^a-z0-9-]/.test(segment) &&
+    !WINDOWS_DRAFT_DEVICE_NAME.test(segment) &&
+    segment.length + COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX.length <=
+      COWORK_DRAFT_SCOPE_MAX_LENGTH
+  );
+}
+
+export function parseCoworkDraftAttachmentScope(
+  worktreeId: unknown,
+): string | null {
+  if (
+    typeof worktreeId !== 'string' ||
+    !worktreeId.startsWith(COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX)
+  ) {
+    return null;
+  }
+  const chatId = worktreeId.slice(COWORK_DRAFT_ATTACHMENT_SCOPE_PREFIX.length);
+  return isValidCoworkDraftSegment(chatId) ? chatId : null;
 }
 
 export interface CheckedCoworkAttachmentDirectory {
@@ -1552,4 +1613,1107 @@ export async function rollbackPromotedCoworkAttachmentsInDaemon(options: {
     },
     signal,
   );
+}
+
+function truncateUtf8ForCowork(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  let end = value.length;
+  while (end > 0) {
+    const candidate = value.slice(0, end);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      return /[\uD800-\uDBFF]$/.test(candidate)
+        ? candidate.slice(0, -1)
+        : candidate;
+    }
+    end -= 1;
+  }
+  return '';
+}
+
+function uniqueCoworkAttachmentCandidate(
+  dirPath: string,
+  normalizedBase: string,
+  counter: number,
+  extension: string,
+): { readonly absolutePath: string; readonly filename: string } {
+  const suffix = counter === 1 ? '' : `-${counter}`;
+  const reservedBytes =
+    Buffer.byteLength(suffix, 'utf8') + Buffer.byteLength(extension, 'utf8');
+  const maxBaseBytes = PORTABLE_FILENAME_MAX_BYTES - reservedBytes;
+  if (maxBaseBytes < 1) throw new InvalidCoworkAttachmentFilenameError();
+  const base = truncateUtf8ForCowork(normalizedBase, maxBaseBytes) || 'item';
+  const filename = `${base}${suffix}${extension}`;
+  if (!isSafeAttachmentLeaf(filename)) {
+    throw new InvalidCoworkAttachmentFilenameError(
+      'Invalid attachment filename',
+    );
+  }
+  const absolutePath = join(dirPath, filename);
+  if (!isLexicalPathInside(dirPath, absolutePath)) {
+    throw new InvalidCoworkAttachmentFilenameError(
+      'Invalid attachment filename',
+    );
+  }
+  return { absolutePath, filename };
+}
+
+async function assertReadRootIdentityMatches(
+  workspaceId: string,
+  externalRoot: string | null,
+  initial: ExternalRootIdentity | null,
+): Promise<void> {
+  if (externalRoot === null || initial === null) return;
+  const current = await observeExternalRootIdentity(workspaceId, externalRoot);
+  if (
+    current.dev !== initial.dev ||
+    current.ino !== initial.ino ||
+    current.canonicalPath !== initial.canonicalPath
+  ) {
+    throw coworkFolderMissingError(
+      new CoworkFolderMissingError(workspaceId, externalRoot),
+    );
+  }
+}
+
+export async function listDraftAttachmentsInDaemon(
+  dataRoot: string,
+  workspaceId: string,
+  chatId: string,
+): Promise<readonly CoreWorkspaceAttachmentEntry[]> {
+  if (
+    !isValidCoworkDraftSegment(workspaceId) ||
+    !isValidCoworkDraftSegment(chatId)
+  ) {
+    return [];
+  }
+  const draftDir = join(
+    dataRoot,
+    'chat-draft-attachments',
+    workspaceId,
+    chatId,
+  );
+  let dir: CheckedCoworkAttachmentDirectory | null;
+  try {
+    dir = await checkedAttachmentDirectory(dataRoot, draftDir, false);
+  } catch (error) {
+    if (error instanceof UnsafeCoworkAttachmentDirectoryError) return [];
+    throw error;
+  }
+  if (dir === null) return [];
+  let names: string[];
+  try {
+    names = await readdir(dir.path);
+  } catch (error) {
+    if (filesystemErrorCode(error) === 'ENOENT') return [];
+    throw error;
+  }
+  const entries: CoreWorkspaceAttachmentEntry[] = [];
+  for (const name of names) {
+    if (!isSafeAttachmentLeaf(name)) continue;
+    const target = join(dir.path, name);
+    if (!isLexicalPathInside(dir.path, target)) continue;
+    const info = await statAttachmentPath(target);
+    if (
+      info === null ||
+      !info.isFile() ||
+      !(await isPathInside(dir.path, target))
+    ) {
+      continue;
+    }
+    entries.push({
+      name,
+      sizeBytes: Number(info.size),
+      createdAt: receiptBirthtimeIsoFromNs(info.birthtimeNs),
+    });
+  }
+  return entries.sort(
+    (left, right) =>
+      right.createdAt.localeCompare(left.createdAt) ||
+      left.name.localeCompare(right.name),
+  );
+}
+
+export async function openCheckedDraftAttachmentInDaemon(
+  dataRoot: string,
+  workspaceId: string,
+  chatId: string,
+  name: string,
+): Promise<{ readonly handle: FileHandle; readonly sizeBytes: number } | null> {
+  if (
+    !isValidCoworkDraftSegment(workspaceId) ||
+    !isValidCoworkDraftSegment(chatId) ||
+    !isSafeAttachmentLeaf(name)
+  ) {
+    return null;
+  }
+  const draftDir = join(
+    dataRoot,
+    'chat-draft-attachments',
+    workspaceId,
+    chatId,
+  );
+  let dir: CheckedCoworkAttachmentDirectory | null;
+  try {
+    dir = await checkedAttachmentDirectory(dataRoot, draftDir, false);
+  } catch (error) {
+    if (error instanceof UnsafeCoworkAttachmentDirectoryError) return null;
+    throw error;
+  }
+  if (dir === null) return null;
+  const target = join(dir.path, name);
+  if (
+    !isLexicalPathInside(dir.path, target) ||
+    !(await isPathInside(dir.path, target))
+  ) {
+    return null;
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      target,
+      fsConstants.O_RDONLY | NOFOLLOW_FLAG | NONBLOCK_FLAG,
+    );
+  } catch (error) {
+    const code = filesystemErrorCode(error);
+    if (code === 'ENOENT' || code === 'ELOOP') return null;
+    throw error;
+  }
+  try {
+    const opened = await handle.stat({ bigint: true });
+    await assertAdmittedDirectoryUnchanged(dir);
+    const current = await statAttachmentPath(target);
+    if (
+      !opened.isFile() ||
+      current === null ||
+      !current.isFile() ||
+      current.dev !== opened.dev ||
+      current.ino !== opened.ino
+    ) {
+      await handle.close();
+      return null;
+    }
+    return { handle, sizeBytes: Number(opened.size) };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    if (error instanceof UnsafeCoworkAttachmentDirectoryError) return null;
+    throw error;
+  }
+}
+
+export type CoworkAttachmentListResult =
+  | { readonly kind: 'not_cowork' }
+  | {
+      readonly kind: 'cowork';
+      readonly workspaceId: string;
+      readonly entries: readonly CoreWorkspaceAttachmentEntry[];
+    };
+
+/**
+ * Lists top-level regular files in a Cowork workspace's attachments store
+ * (`<coworkRoot>/.{brand}/attachments/`). Validates the external root (never
+ * masking a missing or swapped folder as `[]`), enforces link-free directory
+ * traversal, and lists dotfiles and existing native POSIX filenames (such as
+ * `report: Q1.pdf` or `..notes.txt`) newest first.
+ */
+export async function listCoworkAttachmentsInDaemon(options: {
+  readonly dataRoot: string;
+  readonly platform: PlatformOperatingSystem;
+  readonly coworkManagedDirName: string;
+  readonly workspaceId: string;
+}): Promise<CoworkAttachmentListResult> {
+  const { dataRoot, platform, coworkManagedDirName } = options;
+  const resolved = await resolveCoworkWorkspaceRoot(
+    dataRoot,
+    options.workspaceId,
+    platform,
+  );
+  if (resolved.kind !== 'cowork') {
+    return { kind: 'not_cowork' };
+  }
+  const { workspaceId, externalRoot } = resolved;
+  const storeTarget = coworkAttachmentsDirectoryPaths(
+    dataRoot,
+    coworkManagedDirName,
+    workspaceId,
+    externalRoot,
+  );
+  const initialIdentity =
+    externalRoot === null
+      ? null
+      : await observeExternalRootIdentity(workspaceId, externalRoot);
+
+  let dir: CheckedCoworkAttachmentDirectory | null;
+  try {
+    dir = await checkedAttachmentDirectory(
+      storeTarget.base,
+      storeTarget.directory,
+      false,
+    );
+  } catch (error) {
+    await assertReadRootIdentityMatches(
+      workspaceId,
+      externalRoot,
+      initialIdentity,
+    );
+    if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+      throw unsupportedCoworkScope(error.message, error);
+    }
+    throw error;
+  }
+  if (dir === null) {
+    await assertReadRootIdentityMatches(
+      workspaceId,
+      externalRoot,
+      initialIdentity,
+    );
+    return { kind: 'cowork', workspaceId, entries: [] };
+  }
+
+  let dirEntries;
+  try {
+    dirEntries = await readdir(dir.path, { withFileTypes: true });
+  } catch (error) {
+    await assertReadRootIdentityMatches(
+      workspaceId,
+      externalRoot,
+      initialIdentity,
+    );
+    if (filesystemErrorCode(error) === 'ENOENT') {
+      return { kind: 'cowork', workspaceId, entries: [] };
+    }
+    throw error;
+  }
+
+  const entries: CoreWorkspaceAttachmentEntry[] = [];
+  for (const entry of dirEntries) {
+    if (!entry.isFile()) continue;
+    const filePath = join(dir.path, entry.name);
+    if (!isLexicalPathInside(dir.path, filePath)) continue;
+    let info: BigIntStats | null;
+    try {
+      info = await statAttachmentPath(filePath);
+    } catch {
+      continue;
+    }
+    if (
+      info === null ||
+      !info.isFile() ||
+      !(await isPathInside(dir.path, filePath))
+    ) {
+      continue;
+    }
+    entries.push({
+      name: entry.name,
+      sizeBytes: Number(info.size),
+      createdAt: receiptBirthtimeIsoFromNs(info.birthtimeNs),
+    });
+  }
+
+  await assertReadRootIdentityMatches(
+    workspaceId,
+    externalRoot,
+    initialIdentity,
+  );
+  try {
+    await assertAdmittedDirectoryUnchanged(dir);
+  } catch (error) {
+    await assertReadRootIdentityMatches(
+      workspaceId,
+      externalRoot,
+      initialIdentity,
+    );
+    if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+      throw unsupportedCoworkScope(error.message, error);
+    }
+    throw error;
+  }
+
+  entries.sort(
+    (left, right) =>
+      right.createdAt.localeCompare(left.createdAt) ||
+      left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }),
+  );
+  return { kind: 'cowork', workspaceId, entries };
+}
+
+export type CoworkAttachmentImportInput =
+  | {
+      readonly kind: 'inline';
+      readonly filename: string;
+      readonly bytes: Uint8Array;
+    }
+  | {
+      readonly kind: 'stream';
+      readonly filename: string;
+      readonly openSource: () => Promise<{
+        readonly handle: FileHandle;
+        readonly sizeBytes: number;
+      }>;
+    };
+
+export type CoworkAttachmentImportResult =
+  | { readonly kind: 'not_cowork' }
+  | {
+      readonly kind: 'cowork';
+      readonly workspaceId: string;
+      readonly entry: CoreWorkspaceAttachmentEntry;
+    };
+
+/**
+ * Imports one attachment into a Cowork workspace's attachments store under the
+ * shared cross-process canonical store lock (`withDaemonCoworkWrite`),
+ * creating a fresh exclusive `0o600` regular file with portable filename
+ * normalization and collision suffixing (`-2`, `-3`, ...).
+ */
+export async function importCoworkAttachmentInDaemon(options: {
+  readonly dataRoot: string;
+  readonly platform: PlatformOperatingSystem;
+  readonly coworkManagedDirName: string;
+  readonly workspaceId: string;
+  readonly source: CoworkAttachmentImportInput;
+  readonly commitVerified?: CoworkAttachmentCommit;
+  readonly signal?: AbortSignal;
+}): Promise<CoworkAttachmentImportResult> {
+  const {
+    dataRoot,
+    platform,
+    coworkManagedDirName,
+    source,
+    commitVerified,
+    signal,
+  } = options;
+  throwIfAborted(signal);
+  const resolved = await resolveCoworkWorkspaceRoot(
+    dataRoot,
+    options.workspaceId,
+    platform,
+  );
+  if (resolved.kind !== 'cowork') {
+    return { kind: 'not_cowork' };
+  }
+  const { workspaceId, externalRoot } = resolved;
+  const storeTarget = coworkAttachmentsDirectoryPaths(
+    dataRoot,
+    coworkManagedDirName,
+    workspaceId,
+    externalRoot,
+  );
+
+  const entry = await withDaemonCoworkWrite(
+    { ...storeTarget, platform },
+    async (assertRootIdentity) => {
+      throwIfAborted(signal);
+      const currentBinding = await resolveCoworkWorkspaceRoot(
+        dataRoot,
+        options.workspaceId,
+        platform,
+      );
+      if (currentBinding.kind !== 'cowork') {
+        throw unsupportedCoworkScope('This scope does not hold attachments.');
+      }
+      if (
+        currentBinding.workspaceId !== workspaceId ||
+        currentBinding.externalRoot !== externalRoot
+      ) {
+        throw coworkSettingsUnavailable();
+      }
+      await assertRootIdentity();
+
+      let dir: CheckedCoworkAttachmentDirectory | null;
+      try {
+        dir = await checkedAttachmentDirectory(
+          storeTarget.base,
+          storeTarget.directory,
+          true,
+        );
+      } catch (error) {
+        await assertRootIdentity();
+        if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+          throw unsupportedCoworkScope(error.message, error);
+        }
+        throw error;
+      }
+      if (dir === null) {
+        await assertRootIdentity();
+        throw unsupportedCoworkScope(
+          'Project attachment directory is unavailable',
+        );
+      }
+
+      if (!commitVerified) {
+        throw unsupportedCoworkScope(
+          'Attachment import cannot publish files safely without the native commit helper.',
+        );
+      }
+
+      const rawName = source.filename.replace(/^.*[/\\]/, '');
+      const extension = extname(rawName);
+      const stem =
+        rawName.slice(0, rawName.length - extension.length) || 'attachment';
+      const normalizedBase =
+        normalizeCloudAttachmentFilenameStem(stem) || 'item';
+      // Validate filename syntax/length before opening the source or creating
+      // a private staging folder.
+      uniqueCoworkAttachmentCandidate(dir.path, normalizedBase, 1, extension);
+
+      const openedSource =
+        source.kind === 'stream' ? await source.openSource() : null;
+      let stageDir: CheckedCoworkAttachmentDirectory | null = null;
+      let stageParentIdentity: string | null = null;
+      let tmpName: string | null = null;
+      let owned: BigIntStats | null = null;
+      let published = false;
+      try {
+        throwIfAborted(signal);
+        await assertRootIdentity();
+        await assertAdmittedDirectoryUnchanged(dir);
+
+        // Stage into a private sibling directory under the brand folder
+        // (`.import-<uuid>`, created and removed only via `commitVerified`),
+        // then publish into `attachments/` with a no-replace rename so
+        // concurrent readers or a mid-copy failure/crash never observe a
+        // partial file under its final name.
+        const parent = await checkedAttachmentDirectory(
+          storeTarget.base,
+          dirname(storeTarget.directory),
+          false,
+        );
+        if (parent === null || parent.anchor !== dir.anchor) {
+          throw new UnsafeCoworkAttachmentDirectoryError(
+            'Unable to establish private import staging directory',
+          );
+        }
+        const stageName = `.import-${randomUUID()}`;
+        const parentIdentity = `${parent.dev}:${parent.ino}`;
+        try {
+          await commitVerified('mkdir', dir.anchor, {
+            components: [...parent.components, stageName],
+            folder: parentIdentity,
+            entry: 'absent',
+          });
+        } catch {
+          throw new UnsafeCoworkAttachmentDirectoryError(
+            'Unable to establish private import staging directory',
+          );
+        }
+        const checkedStage = await checkedAttachmentDirectory(
+          storeTarget.base,
+          join(dirname(storeTarget.directory), stageName),
+          false,
+        );
+        if (checkedStage === null || checkedStage.anchor !== dir.anchor) {
+          throw new UnsafeCoworkAttachmentDirectoryError(
+            'Unable to establish private import staging directory',
+          );
+        }
+        stageDir = checkedStage;
+        stageParentIdentity = parentIdentity;
+        const stageIdentity = `${stageDir.dev}:${stageDir.ino}`;
+
+        tmpName = `${randomUUID()}.tmp`;
+        const tmpPath = join(stageDir.path, tmpName);
+        let destHandle: FileHandle;
+        try {
+          destHandle = await open(tmpPath, EXCLUSIVE_CREATE_FLAGS, 0o600);
+        } catch (error) {
+          if (filesystemErrorCode(error) === 'ELOOP') {
+            throw new InvalidCoworkAttachmentFilenameError(
+              'Attachment path must not traverse a symbolic link',
+            );
+          }
+          throw error;
+        }
+        let finalStat: BigIntStats;
+        try {
+          owned = await destHandle.stat({ bigint: true });
+          if (source.kind === 'inline') {
+            await destHandle.writeFile(source.bytes);
+          } else if (openedSource !== null) {
+            const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+            let position = 0;
+            for (;;) {
+              throwIfAborted(signal);
+              const { bytesRead } = await openedSource.handle.read(
+                chunk,
+                0,
+                chunk.length,
+                position,
+              );
+              if (bytesRead === 0) break;
+              let written = 0;
+              while (written < bytesRead) {
+                const result = await destHandle.write(
+                  chunk,
+                  written,
+                  bytesRead - written,
+                  position + written,
+                );
+                written += result.bytesWritten;
+              }
+              position += bytesRead;
+            }
+          }
+          finalStat = await destHandle.stat({ bigint: true });
+          if (!finalStat.isFile()) {
+            throw new Error('Attachment is not a regular file');
+          }
+        } finally {
+          await destHandle.close();
+        }
+
+        const dirIdentity = `${dir.dev}:${dir.ino}`;
+        const tmpIdentity = `${finalStat.dev}:${finalStat.ino}`;
+        for (let counter = 1; ; counter += 1) {
+          throwIfAborted(signal);
+          await assertRootIdentity();
+          await assertAdmittedDirectoryUnchanged(dir);
+          await assertAdmittedDirectoryUnchanged(stageDir);
+          const candidate = uniqueCoworkAttachmentCandidate(
+            dir.path,
+            normalizedBase,
+            counter,
+            extension,
+          );
+          if ((await statAttachmentPath(candidate.absolutePath)) !== null) {
+            continue;
+          }
+          try {
+            await commitVerified(
+              'rename',
+              dir.anchor,
+              {
+                components: [...stageDir.components, tmpName],
+                folder: stageIdentity,
+                entry: tmpIdentity,
+              },
+              {
+                components: [...dir.components, candidate.filename],
+                folder: dirIdentity,
+                entry: 'absent',
+              },
+            );
+            published = true;
+          } catch (error) {
+            const code = filesystemErrorCode(error);
+            if (code === 'EEXIST') continue;
+            if (code === 'ERR_MEMORY_FOLDER_CHANGED') {
+              await assertRootIdentity();
+              throw unsupportedCoworkScope(
+                'Attachment directory changed during import',
+                error,
+              );
+            }
+            throw error;
+          }
+          await assertRootIdentity();
+          return {
+            name: candidate.filename,
+            sizeBytes:
+              Number(finalStat.size) ||
+              (source.kind === 'inline'
+                ? source.bytes.byteLength
+                : (openedSource?.sizeBytes ?? 0)),
+            createdAt: receiptBirthtimeIsoFromNs(finalStat.birthtimeNs),
+          };
+        }
+      } catch (error) {
+        if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+          await assertRootIdentity();
+          throw unsupportedCoworkScope(error.message, error);
+        }
+        throw error;
+      } finally {
+        await openedSource?.handle.close().catch(() => undefined);
+        if (stageDir !== null) {
+          const stageIdentity = `${stageDir.dev}:${stageDir.ino}`;
+          if (!published && owned !== null && tmpName !== null) {
+            try {
+              await commitVerified('unlink', stageDir.anchor, {
+                components: [...stageDir.components, tmpName],
+                folder: stageIdentity,
+                entry: `${owned.dev}:${owned.ino}`,
+              });
+            } catch {
+              // Best-effort cleanup of the unpublished temp file.
+            }
+          }
+          if (stageParentIdentity !== null) {
+            try {
+              await commitVerified('rmdir', stageDir.anchor, {
+                components: stageDir.components,
+                folder: stageParentIdentity,
+                entry: stageIdentity,
+              });
+            } catch {
+              // Best-effort cleanup of the empty private staging folder.
+            }
+          }
+        }
+      }
+    },
+    signal,
+  );
+  return { kind: 'cowork', workspaceId, entry };
+}
+
+export type CoworkAttachmentDeleteResult =
+  | { readonly kind: 'not_cowork' }
+  | { readonly kind: 'cowork'; readonly deleted: boolean };
+
+/**
+ * Deletes one attachment from a Cowork workspace's attachments store
+ * atomically inside `withDaemonCoworkWrite` (covering W5 binding re-check,
+ * external-root verification, exact-name lookup including existing native
+ * POSIX filenames, `expectedRevision === 0` check, and handle-relative
+ * no-follow `commitVerified('unlink')`).
+ */
+export async function deleteCoworkAttachmentInDaemon(options: {
+  readonly dataRoot: string;
+  readonly platform: PlatformOperatingSystem;
+  readonly coworkManagedDirName: string;
+  readonly workspaceId: string;
+  readonly ref: CoreWorkspaceItemRef;
+  readonly expectedRevision: number;
+  readonly commitVerified?: CoworkAttachmentCommit;
+  readonly signal?: AbortSignal;
+}): Promise<CoworkAttachmentDeleteResult> {
+  const {
+    dataRoot,
+    platform,
+    coworkManagedDirName,
+    ref,
+    expectedRevision,
+    commitVerified,
+    signal,
+  } = options;
+  throwIfAborted(signal);
+  const resolved = await resolveCoworkWorkspaceRoot(
+    dataRoot,
+    options.workspaceId,
+    platform,
+  );
+  if (resolved.kind !== 'cowork') {
+    return { kind: 'not_cowork' };
+  }
+  const { workspaceId, externalRoot } = resolved;
+  // A canonical exact-workspace ID never follows a migration alias.
+  if (ref.exactWorkspace && workspaceId !== options.workspaceId) {
+    return { kind: 'cowork', deleted: false };
+  }
+  const storeTarget = coworkAttachmentsDirectoryPaths(
+    dataRoot,
+    coworkManagedDirName,
+    workspaceId,
+    externalRoot,
+  );
+
+  const deleted = await withDaemonCoworkWrite(
+    { ...storeTarget, platform },
+    async (assertRootIdentity) => {
+      throwIfAborted(signal);
+      const currentBinding = await resolveCoworkWorkspaceRoot(
+        dataRoot,
+        options.workspaceId,
+        platform,
+      );
+      if (currentBinding.kind !== 'cowork') {
+        return false;
+      }
+      if (
+        currentBinding.workspaceId !== workspaceId ||
+        currentBinding.externalRoot !== externalRoot
+      ) {
+        throw coworkSettingsUnavailable();
+      }
+      // An exact ID names one workspace instance (FU-L6-S21A-5): a stale
+      // generation, checked under the store lock, names no item.
+      if (ref.exactWorkspace) {
+        const exact = await resolveCoworkWorkspaceForRead(
+          dataRoot,
+          options.workspaceId,
+          platform,
+          true,
+        );
+        if (exact.kind !== 'cowork' || exact.generation !== ref.generation)
+          return false;
+      }
+      await assertRootIdentity();
+
+      let dir: CheckedCoworkAttachmentDirectory | null;
+      try {
+        dir = await checkedAttachmentDirectory(
+          storeTarget.base,
+          storeTarget.directory,
+          false,
+        );
+      } catch (error) {
+        await assertRootIdentity();
+        if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+          throw unsupportedCoworkScope(error.message, error);
+        }
+        throw error;
+      }
+      if (dir === null) {
+        await assertRootIdentity();
+        return false;
+      }
+
+      let dirEntries;
+      try {
+        dirEntries = await readdir(dir.path, { withFileTypes: true });
+      } catch (error) {
+        await assertRootIdentity();
+        if (filesystemErrorCode(error) === 'ENOENT') return false;
+        throw error;
+      }
+      const matched = dirEntries.find(
+        (entry) => entry.isFile() && workspaceItemRefMatches(ref, entry.name),
+      );
+      if (!matched) {
+        await assertRootIdentity();
+        try {
+          await assertAdmittedDirectoryUnchanged(dir);
+        } catch (error) {
+          await assertRootIdentity();
+          if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+            throw unsupportedCoworkScope(error.message, error);
+          }
+          throw error;
+        }
+        return false;
+      }
+
+      if (expectedRevision !== 0) {
+        throw workspaceItemRevisionConflict(0);
+      }
+
+      const target = join(dir.path, matched.name);
+      if (
+        !isLexicalPathInside(dir.path, target) ||
+        !(await isPathInside(dir.path, target))
+      ) {
+        throw new InvalidCoworkAttachmentFilenameError(
+          'Invalid attachment filename',
+        );
+      }
+      const info = await statAttachmentPath(target);
+      if (info === null) {
+        await assertRootIdentity();
+        return false;
+      }
+      if (!info.isFile()) {
+        throw new InvalidCoworkAttachmentFilenameError(
+          'Invalid attachment filename',
+        );
+      }
+      if (!commitVerified) {
+        throw unsupportedCoworkScope(
+          'Attachment delete cannot remove files safely without the native commit helper.',
+        );
+      }
+      throwIfAborted(signal);
+      await assertRootIdentity();
+      try {
+        await assertAdmittedDirectoryUnchanged(dir);
+      } catch (error) {
+        await assertRootIdentity();
+        if (error instanceof UnsafeCoworkAttachmentDirectoryError) {
+          throw unsupportedCoworkScope(error.message, error);
+        }
+        throw error;
+      }
+      try {
+        await commitVerified('unlink', dir.anchor, {
+          components: [...dir.components, matched.name],
+          folder: `${dir.dev}:${dir.ino}`,
+          entry: `${info.dev}:${info.ino}`,
+        });
+      } catch (error) {
+        const code = filesystemErrorCode(error);
+        if (code === 'ENOENT') {
+          await assertRootIdentity();
+          try {
+            await assertAdmittedDirectoryUnchanged(dir);
+          } catch (dirError) {
+            await assertRootIdentity();
+            if (dirError instanceof UnsafeCoworkAttachmentDirectoryError) {
+              throw unsupportedCoworkScope(dirError.message, dirError);
+            }
+            throw dirError;
+          }
+          if ((await statAttachmentPath(target)) === null) return false;
+        }
+        if (code === 'ERR_MEMORY_FOLDER_CHANGED') {
+          await assertRootIdentity();
+          throw unsupportedCoworkScope(
+            'Attachment directory or entry changed during delete',
+            error,
+          );
+        }
+        throw error;
+      }
+      await assertRootIdentity();
+      return true;
+    },
+    signal,
+  );
+  return { kind: 'cowork', deleted };
+}
+
+const isSentinelId = (id: string): boolean =>
+  id === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+  isBotProjectId(id) ||
+  APP_MANAGED_SENTINELS.has(id);
+
+/**
+ * A read resolution; a Cowork one carries the `generation` of the workspace
+ * instance, which exact item IDs and list cursors bind to.
+ */
+export type CoworkWorkspaceReadResolution =
+  | (Extract<CoworkWorkspaceRootResolution, { kind: 'cowork' }> & {
+      readonly generation: string;
+    })
+  | Extract<CoworkWorkspaceRootResolution, { kind: 'not_cowork' }>;
+
+/**
+ * The generation of a Cowork workspace instance (FU-L6-S21A-5): 16 hex
+ * characters over its attach-time `cowork.createdAt` and the identity
+ * (`dev`, `ino`, birth time) of its metadata folder. Detach removes both and
+ * a later attach creates new ones, so a reattach that reuses the workspace
+ * ID gets a new generation; settings updates rewrite the manifest inside the
+ * folder and keep it.
+ */
+async function coworkWorkspaceGeneration(
+  wsRoot: string,
+  id: string,
+  doc: Record<string, unknown>,
+): Promise<string> {
+  const cowork = doc.cowork;
+  const createdAt =
+    typeof cowork === 'object' &&
+    cowork !== null &&
+    'createdAt' in cowork &&
+    typeof cowork.createdAt === 'string'
+      ? cowork.createdAt
+      : null;
+  const st = await lstat(join(wsRoot, id), { bigint: true }).catch(
+    (): null => null,
+  );
+  if (!st?.isDirectory()) throw coworkSettingsUnavailable();
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        createdAt,
+        String(st.dev),
+        String(st.ino),
+        String(st.birthtimeNs),
+      ]),
+    )
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/** Read-only Cowork scope resolver for `core.workspace.item.{get,list}`. */
+export async function resolveCoworkWorkspaceForRead(
+  dataRoot: string,
+  projectId: string,
+  platform: PlatformOperatingSystem,
+  exactOnly = false,
+): Promise<CoworkWorkspaceReadResolution> {
+  const notCowork = { kind: 'not_cowork' as const, workspaceId: projectId };
+  if (isSentinelId(projectId)) return notCowork;
+  const wsRoot = join(dataRoot, 'workspaces');
+  const readers = createW5RecordImageReaders({
+    root: () => wsRoot,
+    store: { read: createConfinedW5MetadataReader(wsRoot) },
+  });
+  const idx = await readers.index(() => undefined).readStored();
+  if (
+    idx.authority !== 'ok' ||
+    new Set(idx.entries.map((r) => r.id)).size !== idx.entries.length
+  )
+    throw coworkSettingsUnavailable();
+  const readDoc = async (
+    id: string,
+  ): Promise<Record<string, unknown> | null> => {
+    if (!CoreWorkspaceRecordsWorkspaceIdSchema.safeParse(id).success)
+      return null;
+    const m = await readers.manifest().read(id);
+    if (m.authority === 'unreadable') throw coworkSettingsUnavailable();
+    return m.authority === 'ok' ? m.document : null;
+  };
+  const readCowork = async (
+    id: string,
+  ): Promise<CoworkWorkspaceReadResolution> => {
+    const d = await readDoc(id);
+    if (
+      d?.type !== 'cowork' ||
+      (d.id !== undefined && d.id !== id) ||
+      (d.workspaceId !== undefined && d.workspaceId !== id)
+    )
+      throw coworkSettingsUnavailable();
+    const r = (k: 'externalPath' | 'folderPath'): string | undefined =>
+      Object.prototype.hasOwnProperty.call(d, k) && d[k] !== undefined
+        ? parseValidatedManifestRootPath(d[k], platform)
+        : undefined;
+    const [ext, fld] = [r('externalPath'), r('folderPath')];
+    if (ext && fld && ext !== fld) throw coworkSettingsUnavailable();
+    return {
+      kind: 'cowork',
+      workspaceId: id,
+      externalRoot: ext ?? fld ?? null,
+      generation: await coworkWorkspaceGeneration(wsRoot, id, d),
+    };
+  };
+  const exact = idx.entries.find(({ id }) => id === projectId);
+  if (exact) {
+    if (exact.type === 'cowork') return readCowork(projectId);
+    if ((await readDoc(projectId))?.type === 'cowork')
+      throw coworkSettingsUnavailable();
+    if (
+      !exactOnly &&
+      (await readCoworkMigrationWorkspaceId(dataRoot, projectId)) !== projectId
+    )
+      throw unsupportedCoworkScope(
+        'Workspace ID collides with a migrated Cowork alias; use the canonical workspace ID.',
+      );
+    return notCowork;
+  }
+  const [doc, alias] = [
+    await readDoc(projectId),
+    exactOnly
+      ? projectId
+      : await readCoworkMigrationWorkspaceId(dataRoot, projectId),
+  ];
+  if (doc?.type === 'cowork' || (doc && alias !== projectId))
+    throw coworkSettingsUnavailable();
+  if (doc || alias === projectId) return notCowork;
+  const row = isSentinelId(alias)
+    ? undefined
+    : idx.entries.find(({ id }) => id === alias);
+  if (row?.type !== 'cowork') throw coworkSettingsUnavailable();
+  return readCowork(alias);
+}
+
+export async function prepareCoworkAttachmentsRead(opts: {
+  readonly dataRoot: string;
+  readonly platform: PlatformOperatingSystem;
+  readonly coworkManagedDirName: string;
+  readonly workspaceId: string;
+  readonly worktreeId?: string | null;
+  readonly exactOnly?: boolean;
+}): Promise<
+  | { readonly kind: 'not_cowork' }
+  | {
+      readonly kind: 'cowork';
+      readonly workspaceId: string;
+      /** The workspace instance; the read fails if it changes. */
+      readonly generation: string;
+      readonly read: () => Promise<readonly CoreWorkspaceAttachmentEntry[]>;
+    }
+> {
+  const { dataRoot, platform, coworkManagedDirName: dirName } = opts;
+  const resolveRead = (): Promise<CoworkWorkspaceReadResolution> => {
+    const { workspaceId: w, exactOnly: ex } = opts;
+    return resolveCoworkWorkspaceForRead(dataRoot, w, platform, ex);
+  };
+  const res = await resolveRead();
+  if (res.kind !== 'cowork') return { kind: 'not_cowork' };
+  if (opts.worktreeId)
+    throw unsupportedCoworkScope(
+      'Cowork attachments are scoped to the workspace; omit worktreeId.',
+    );
+  const { workspaceId: ws, externalRoot: ext, generation } = res;
+  const read = async (): Promise<readonly CoreWorkspaceAttachmentEntry[]> => {
+    const target = coworkAttachmentsDirectoryPaths(dataRoot, dirName, ws, ext);
+    const unavail = (): CanopyOperationError =>
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The Cowork attachment store could not be read.',
+        retry: { kind: 'same_request' },
+      });
+    const probe = async (): Promise<ExternalRootIdentity | null> => {
+      if (!ext) return null;
+      try {
+        return await observeExternalRootIdentity(ws, ext);
+      } catch (e) {
+        if (e instanceof CanopyOperationError) throw e;
+        throw unavail();
+      }
+    };
+    const init = await probe();
+    const verify = async (): Promise<void> => {
+      const cur = await resolveRead();
+      if (
+        cur.kind !== 'cowork' ||
+        cur.workspaceId !== ws ||
+        cur.generation !== generation ||
+        cur.externalRoot !== ext
+      )
+        throw coworkSettingsUnavailable();
+      if (!ext || !init) return;
+      const id = await probe();
+      if (
+        !id ||
+        id.dev !== init.dev ||
+        id.ino !== init.ino ||
+        id.canonicalPath !== init.canonicalPath
+      )
+        throw coworkFolderMissingError(new CoworkFolderMissingError(ws, ext));
+    };
+    const drop = (e: unknown, loop = false): null => {
+      const c = filesystemErrorCode(e);
+      if (c === 'ENOENT' || c === 'ENOTDIR' || (loop && c === 'ELOOP'))
+        return null;
+      throw e;
+    };
+    try {
+      const dir = await checkedAttachmentDirectory(
+        target.base,
+        target.directory,
+      );
+      const raw = dir
+        ? await readdir(dir.path, { withFileTypes: true }).catch(
+            (e: unknown): null => {
+              if (filesystemErrorCode(e) === 'ENOENT') return null;
+              throw e;
+            },
+          )
+        : null;
+      if (!dir || !raw) {
+        await verify();
+        return [];
+      }
+      const entries: CoreWorkspaceAttachmentEntry[] = [];
+      for (const ent of raw) {
+        if (!ent.isFile()) continue;
+        const p = join(dir.path, ent.name);
+        if (!isLexicalPathInside(dir.path, p)) continue;
+        const st = await lstat(p, { bigint: true }).catch(drop);
+        if (!st?.isFile()) continue;
+        const canon = await realpath(p).catch((e: unknown) => drop(e, true));
+        if (!canon || !isLexicalPathInside(dir.path, canon)) continue;
+        entries.push({
+          name: ent.name,
+          sizeBytes: Number(st.size),
+          createdAt: receiptBirthtimeIsoFromNs(st.birthtimeNs),
+        });
+      }
+      await verify();
+      await assertAdmittedDirectoryUnchanged(dir);
+      entries.sort(
+        (a, b) =>
+          b.createdAt.localeCompare(a.createdAt) ||
+          a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+      );
+      return entries;
+    } catch (error) {
+      if (error instanceof CanopyOperationError) throw error;
+      await verify();
+      if (error instanceof UnsafeCoworkAttachmentDirectoryError)
+        throw unsupportedCoworkScope(error.message, error);
+      throw unavail();
+    }
+  };
+  return { kind: 'cowork', workspaceId: ws, generation, read };
 }

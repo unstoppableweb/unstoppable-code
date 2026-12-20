@@ -22,6 +22,12 @@ const ADMIN_METHODS: ReadonlySet<string> = new Set([
   'worker.catalog.materialize',
   'worker.catalog.materialization.get',
   'worker.catalog.materialization.release',
+  // CAN-9910: summary regeneration and refresh trigger charged model calls;
+  // only Electron main's proven peer sends them to core-daemon.
+  'core.summary.regenerate',
+  'core.worktree.summary.refresh',
+  'core.worktree.summary.schedule',
+  'core.worktree.summary.cancel',
 ]);
 const ADMIN_PREFIXES: readonly string[] = [
   'core.client.lease.',
@@ -39,8 +45,12 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.skillSuggestion.',
   // Scheduler records and unprojected run history require the verified desktop peer.
   'core.automation.',
-  // Electron main's own App Advisor watcher store port (CAN-9910 advwatch S2).
-  'core.initiatedWork.watcher.store.',
+  // The Automations page's list and writes are Electron main's own (CAN-9910 W611).
+  'core.automation.manage.',
+  // Electron main's own App Advisor watcher store, control and agent tool ports (CAN-9910).
+  'core.initiatedWork.watcher.',
+  // Electron main's own generated chat plugin folders (CAN-9911).
+  'core.catalog.chatPlugin.',
   // Electron main's own harness assignments and catalog facts (CAN-5092).
   'core.model.harnessAssignments.',
   'core.model.catalog.',
@@ -58,6 +68,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.chat.scope.',
   // Default panel layout templates and layout modes serve Electron main only (CAN-9905).
   'core.panelLayout.',
+  // Telemetry sync single-writer operations serve Electron main's proven peer only (CAN-9905).
+  'core.config.telemetrySync.',
   // Script actions preferences and scanning serve Electron main's proven peer only (CAN-9910).
   'core.scriptActions.',
   // Deferred tools serve desktop agent tools through Electron main only (CAN-9909).
@@ -68,6 +80,10 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.agent.codexReconstructionSeed.',
   // Electron main's own Claude worker runtime folders (CAN-9909 W-a1').
   'core.agent.claudeWorkerRuntime.',
+  // Electron main's own delegated command output spools (CAN-9909).
+  'core.agent.commandSpool.',
+  // Electron main's own daemon Claude worker runner control plane (CAN-9909 B4).
+  'core.agent.claudeWorker.',
   // Electron main's own PR watcher refresh ledger (CAN-9912).
   'core.pullRequest.watchLedger.',
   // Electron main's own external project imports ledger (CAN-9912 L6).

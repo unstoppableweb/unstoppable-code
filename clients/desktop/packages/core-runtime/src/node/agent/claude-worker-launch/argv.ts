@@ -137,11 +137,11 @@ export function buildClaudeWorkerArgs(
     const allowed = list(permission.allowedTools, TOOL_RULE, 'allowed tool');
     if (allowed.length > 0) args.push(`--allowedTools=${allowed.join(',')}`);
   }
-  const disallowed = list(
-    permission.disallowedTools ?? [],
-    TOOL_RULE,
-    'disallowed tool',
-  );
+  // Only an absent deny list is empty; an explicit `null` is refused.
+  const disallowed =
+    permission.disallowedTools === undefined
+      ? []
+      : list(permission.disallowedTools, TOOL_RULE, 'disallowed tool');
   args.push(
     `--disallowedTools=${[...new Set([...disallowed, 'ScheduleWakeup'])].join(',')}`,
   );

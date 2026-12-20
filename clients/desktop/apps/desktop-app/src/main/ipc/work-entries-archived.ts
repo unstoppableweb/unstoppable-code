@@ -10,6 +10,11 @@
  * lists `work-entries:list-archived` (desktop and browser; mobile and hosted
  * are refused before this runs), and Portal keeps its own pairing check.
  * Nothing is written: manifests and the legacy chat registry are read only.
+ *
+ * CAN-9912: core-daemon answers it (`core.archive.workEntry.list`) on the
+ * archive list's gate and session. The in-process read stays only for a
+ * daemon that does not advertise it and for a cowork home whose chats are
+ * still legacy files, which main alone reads and migrates.
  */
 import type {
   RemoteControlArchivedWorkEntriesListResult,
@@ -20,6 +25,8 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
 import { chatDisplayLabel } from '@canopy/desktop-shared/lib/chat-display-label';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { listArchivedWorkEntriesInDaemon } from '../lib/daemon-archive-list-route';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { IdentifierValidationError, validateId } from '../lib/validation';
 import { RemoteControlServiceError } from '../services/remote-control-service-error';
@@ -81,9 +88,9 @@ export function readArchivedWorkEntriesRequest(
  * Typed refusals: `not_found` for a project this computer does not list,
  * `forbidden` ({@link ArchivedWorkEntriesForbiddenError}) when
  * `stillAuthorized` turns false while the read runs, and `execution_failed`
- * with fixed, path-free copy for anything else (the cause stays in desktop
- * logs). A result above {@link ARCHIVED_WORK_ENTRIES_MAX_BYTES} is refused,
- * never truncated.
+ * with fixed, path-free copy for anything else, a daemon outage included (the
+ * cause stays in desktop logs). A result above
+ * {@link ARCHIVED_WORK_ENTRIES_MAX_BYTES} is refused, never truncated.
  */
 export async function readArchivedWorkEntries(
   projectLocalId: string,
@@ -94,62 +101,11 @@ export async function readArchivedWorkEntries(
   validateId(projectLocalId, 'projectLocalId');
   let result: RemoteControlArchivedWorkEntriesListResult;
   try {
-    const { listCoworkWorkspacesAsChatProjects } =
-      await import('../lib/cowork-workspace-crud');
     const projectId = resolveCoworkWorkspaceId(projectLocalId);
-    const { readAllSidebarItemsSnapshot } =
-      await import('../lib/sidebar-items');
-    const sidebar = await readAllSidebarItemsSnapshot({
-      persistRemovalCleanup: false,
-    });
-    const projects = await listCoworkWorkspacesAsChatProjects(sidebar, {
-      provisionDefaults: false,
-    });
-    if (!projects.some((project) => project.id === projectId)) {
-      throw new RemoteControlServiceError(
-        'not_found',
-        'The cowork project is unavailable.',
-      );
-    }
-    const { listArchivedContainerManifests } =
-      await import('../lib/archived-containers');
-    const [manifests, legacy] = await Promise.all([
-      listArchivedContainerManifests(projectId),
-      listChats(projectId, { readOnly: true }),
-    ]);
+    result = await listArchivedWorkEntriesInDaemon(projectId, () =>
+      readArchivedWorkEntriesInProcess(projectId),
+    );
     if (!stillAuthorized()) throw new ArchivedWorkEntriesForbiddenError();
-    const now = Date.now();
-    const items: RemoteControlArchivedWorkEntry[] = [];
-    for (const manifest of manifests) {
-      if (
-        manifest.kind !== 'work-entry' ||
-        isArchivedContainerExpired(manifest, now)
-      )
-        continue;
-      items.push({
-        id: manifest.id,
-        title: manifest.name.slice(0, 512),
-        state: manifest.lockedAt === undefined ? 'deleted' : 'archived',
-        archivedAt: manifest.lockedAt ?? manifest.archivedAt,
-        expiresAt: manifest.expiresAt,
-      });
-    }
-    for (const chat of legacy.chats) {
-      if (chat.archived !== true) continue;
-      items.push({
-        id: chat.id,
-        title: chatDisplayLabel({
-          customTitle: chat.customTitle,
-          title: chat.title,
-          description: chat.description,
-          fallback: `New ${CHAT_UNIT_LABEL}`,
-        }).slice(0, 512),
-        state: 'archived',
-        archivedAt: chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
-        legacyChat: true,
-      });
-    }
-    result = { items, nextOffset: null };
     if (
       Buffer.byteLength(JSON.stringify(result), 'utf8') >
       ARCHIVED_WORK_ENTRIES_MAX_BYTES
@@ -162,10 +118,80 @@ export async function readArchivedWorkEntries(
       error instanceof ArchivedWorkEntriesForbiddenError
     )
       throw error;
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.code === 'core.archive.workEntry.projectNotFound'
+    )
+      throw new RemoteControlServiceError(
+        'not_found',
+        'The cowork project is unavailable.',
+      );
     logMainProcessWarn('Archived Work Entry list failed', { error });
     throw new RemoteControlServiceError('execution_failed', LOAD_FAILED);
   }
   return result;
+}
+
+/**
+ * The same overview read in Electron main, for a daemon that serves none
+ * (see {@link listArchivedWorkEntriesInDaemon}).
+ */
+async function readArchivedWorkEntriesInProcess(
+  projectId: string,
+): Promise<RemoteControlArchivedWorkEntriesListResult> {
+  const { listCoworkWorkspacesAsChatProjects } =
+    await import('../lib/cowork-workspace-crud');
+  const { readAllSidebarItemsSnapshot } = await import('../lib/sidebar-items');
+  const sidebar = await readAllSidebarItemsSnapshot({
+    persistRemovalCleanup: false,
+  });
+  const projects = await listCoworkWorkspacesAsChatProjects(sidebar, {
+    provisionDefaults: false,
+  });
+  if (!projects.some((project) => project.id === projectId)) {
+    throw new RemoteControlServiceError(
+      'not_found',
+      'The cowork project is unavailable.',
+    );
+  }
+  const { listArchivedContainerManifests } =
+    await import('../lib/archived-containers');
+  const [manifests, legacy] = await Promise.all([
+    listArchivedContainerManifests(projectId),
+    listChats(projectId, { readOnly: true }),
+  ]);
+  const now = Date.now();
+  const items: RemoteControlArchivedWorkEntry[] = [];
+  for (const manifest of manifests) {
+    if (
+      manifest.kind !== 'work-entry' ||
+      isArchivedContainerExpired(manifest, now)
+    )
+      continue;
+    items.push({
+      id: manifest.id,
+      title: manifest.name.slice(0, 512),
+      state: manifest.lockedAt === undefined ? 'deleted' : 'archived',
+      archivedAt: manifest.lockedAt ?? manifest.archivedAt,
+      expiresAt: manifest.expiresAt,
+    });
+  }
+  for (const chat of legacy.chats) {
+    if (chat.archived !== true) continue;
+    items.push({
+      id: chat.id,
+      title: chatDisplayLabel({
+        customTitle: chat.customTitle,
+        title: chat.title,
+        description: chat.description,
+        fallback: `New ${CHAT_UNIT_LABEL}`,
+      }).slice(0, 512),
+      state: 'archived',
+      archivedAt: chat.archivedAt ?? chat.lastMessageAt ?? chat.createdAt,
+      legacyChat: true,
+    });
+  }
+  return { items, nextOffset: null };
 }
 
 export function registerArchivedWorkEntryHandlers(): void {

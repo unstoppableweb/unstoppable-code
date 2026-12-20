@@ -29,6 +29,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   beginApprovalModeTransition,
+  boundingApprovalMode,
+  clampToLiveApprovalMode,
   endApprovalModeTransition,
   getLiveApprovalMode,
   getPendingApprovalMode,
@@ -89,13 +91,16 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * Electron main's approval rules, default-mode resolution and mode transitions
  * over the core daemon (CAN-3166).
  *
- * On macOS and Linux, approval rules, default-mode resolution, and mode
- * transitions route strictly to the daemon over main's own proven peer session
- * with zero silent fallback to Electron main's legacy writer when the daemon
- * is latched or unreachable (typed `unavailable` failure instead). Remote-
- * control bridge senders check `remoteBridgeCommitGuard` synchronously at IPC
- * entry and again before daemon dispatch so a revoked or closed bridge commits
- * nothing.
+ * On macOS, Linux and Windows, all five approval operations route strictly to
+ * the daemon over main's own proven peer session (CAN-9909). The daemon is the
+ * only writer of `workspace_approvals`: Electron main reads the files and keeps
+ * its in-memory save barriers, but has no writer left to fall back to. There is
+ * zero silent fallback when the daemon is latched or unreachable (typed
+ * `unavailable` failure instead), and rule add/remove on a host whose platform
+ * cannot be identified is refused the same way. Remote-control bridge senders
+ * check `remoteBridgeCommitGuard` synchronously at IPC entry, again right before
+ * daemon dispatch, and on mode escalation again right before applying locally
+ * so a revoked or closed bridge commits nothing.
  *
  * Enforcement safety invariants (while Electron main hosts live sessions):
  * - Mode escalations reserve a local transition generation BEFORE awaiting the
@@ -117,16 +122,35 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  */
 
 /**
- * All five operations require the launching desktop's proven peer. Windows
- * can prove that identity too. Its route switches with the follow-up that
- * moves live enforcement and separates attached-reader grants (CAN-9909).
+ * Platform gate for the three approval rule operations (`rules.list`,
+ * `rule.add`, `rule.remove`). All five approval operations require the
+ * launching desktop's proven peer (CAN-5771 D19 / CAN-6986 on Windows). The
+ * daemon's approvals writer retries Windows transient rename failures inside
+ * its confinement checks (#14925), and every caller holds both approval grants
+ * on the same peer session the mode operations already use, so Windows routes
+ * too and Electron main's `workspace_approvals` writer is retired (CAN-9909).
  */
 export const DAEMON_APPROVAL_RULES_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  win32: false,
+  win32: true,
+};
+
+/**
+ * Platform gate for approval mode operations (`defaultMode.resolve` and
+ * `mode.set`). Windows main proves launching-desktop peer identity
+ * (CAN-5771 D19 / CAN-6986) and neither operation writes `workspace_approvals`,
+ * so both route strictly through the core daemon on macOS, Linux and Windows
+ * (CAN-9909).
+ */
+export const DAEMON_APPROVAL_MODE_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
 };
 
 const owner = new AbortController();
@@ -140,9 +164,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
 }
 
 /**
- * Whether this host routes approval rules and mode operations strictly through
- * the core daemon (macOS and Linux). Never falls back to Electron main's
- * legacy writer on selected hosts when the daemon is latched or unreachable.
+ * Whether this host routes approval rule operations (`rules.list`, `rule.add`,
+ * `rule.remove`) strictly through the core daemon (macOS, Linux and Windows).
+ * Never falls back to Electron main when the daemon is latched or unreachable.
  */
 export function selectDaemonApprovalRules(
   platform: PlatformOperatingSystem | null = hostPlatform(),
@@ -150,6 +174,18 @@ export function selectDaemonApprovalRules(
   return (
     platform !== null && DAEMON_APPROVAL_RULES_PLATFORMS[platform] === true
   );
+}
+
+/**
+ * Whether this host routes approval default-mode resolution and mode
+ * transitions (`defaultMode.resolve`, `mode.set`) strictly through the core
+ * daemon (macOS, Linux and Windows). Never falls back to Electron main on
+ * selected hosts when the daemon is latched or unreachable.
+ */
+export function selectDaemonApprovalMode(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
+  return platform !== null && DAEMON_APPROVAL_MODE_PLATFORMS[platform] === true;
 }
 
 /**
@@ -203,6 +239,15 @@ function isUncertainMutationOutcome(
     payload.code === 'core.approval.storageOutcomeUnknown' ||
     sessionAborted
   );
+}
+
+function modeChangeNotApplied(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'conflict',
+    message:
+      'The approval mode change did not apply on this computer: a newer change or an ended pairing overtook it. Check the chat approval mode before trying again.',
+    retry: { kind: 'never' },
+  });
 }
 
 function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
@@ -330,6 +375,22 @@ async function requireSession(
   return session;
 }
 
+/**
+ * The last checks before a rule mutation is handed to the transport, after
+ * the awaited authority snapshot: a Remote Control pairing that ended during
+ * the read commits nothing, and a session that already closed cannot send, so
+ * its refusal is certain and queues no replay (CAN-9909).
+ */
+function mayDispatchRuleMutation(
+  session: DaemonApprovalRulesSessionClient,
+  commitGuard: (() => boolean) | undefined,
+  operation: string,
+): boolean {
+  if (commitGuard !== undefined && !commitGuard()) return false;
+  if (session.signal.aborted) throw daemonUnavailable(operation);
+  return true;
+}
+
 function handleQueryError(
   error: unknown,
   session: DaemonApprovalRulesSessionClient,
@@ -379,6 +440,14 @@ async function runProjectRuleMutation(options: {
           readCurrentForSave,
           options.extraDenyRule,
         );
+        if (
+          !mayDispatchRuleMutation(
+            session,
+            options.commitGuard,
+            options.operation,
+          )
+        )
+          return;
         const idempotencyKey = randomUUID();
         try {
           await options.send(session, idempotencyKey);
@@ -400,6 +469,13 @@ async function runProjectRuleMutation(options: {
 async function runGlobalRuleMutation(options: {
   operation: 'core.approval.rule.add' | 'core.approval.rule.remove';
   narrowsFileWrites: boolean;
+  /**
+   * Whether an uncertain outcome is settled by resending the change. Only a
+   * narrowing (a deny added, an allow removed) is resent; a widening the
+   * caller was told failed is never installed later by a resend, only
+   * adopted if the daemon had already committed it (CAN-9909).
+   */
+  replaysUncertainOutcome: () => boolean;
   commitGuard: (() => boolean) | undefined;
   sessionProvider: () => Promise<DaemonApprovalRulesSessionClient | null>;
   captureAuthority: (
@@ -422,6 +498,14 @@ async function runGlobalRuleMutation(options: {
       if (options.commitGuard !== undefined && !options.commitGuard()) return;
       const confirmedBefore =
         await options.captureAuthority(readAuthorityDirect);
+      if (
+        !mayDispatchRuleMutation(
+          session,
+          options.commitGuard,
+          options.operation,
+        )
+      )
+        return;
       const idempotencyKey = randomUUID();
       try {
         await options.send(session, idempotencyKey);
@@ -432,10 +516,18 @@ async function runGlobalRuleMutation(options: {
             idempotencyKey,
             narrowsFileWrites: options.narrowsFileWrites,
             settle: async () => {
+              // A Remote Control pairing that has ended replays nothing: the
+              // settlement only re-reads what the daemon committed, so a
+              // change that never reached it is dropped (CAN-9909).
+              if (options.commitGuard !== undefined && !options.commitGuard())
+                return;
+              if (!options.replaysUncertainOutcome()) return;
               const retrySession = await requireSession(
                 options.sessionProvider,
                 options.operation,
               );
+              if (options.commitGuard !== undefined && !options.commitGuard())
+                return;
               await runMutationInstruction(retrySession, idempotencyKey, () =>
                 options.send(retrySession, idempotencyKey),
               );
@@ -496,6 +588,7 @@ function sendApprovalModeSet(
   mode: ApprovalMode,
   previousMode: ApprovalMode | undefined,
   idempotencyKey: string,
+  markDispatched?: () => void,
 ): Promise<unknown> {
   return session.instruction(
     'core.approval.mode.set',
@@ -507,15 +600,18 @@ function sendApprovalModeSet(
       ...(previousMode !== undefined && { previousMode }),
       _meta: { idempotencyKey },
     },
-    { signal: session.signal },
+    {
+      signal: session.signal,
+      ...(markDispatched !== undefined && { markDispatched }),
+    },
   );
 }
 
 /**
  * `IPC_CHANNELS.approvalRulesList` routed through `core.approval.rules.list`
- * on selected hosts. Selected hosts never fall back to Electron main's legacy
- * reader when the daemon is unavailable; only unselected hosts (Windows) run
- * `inProcess`.
+ * on selected hosts. Selected hosts never fall back to Electron main's reader
+ * when the daemon is unavailable; only a host whose platform cannot be
+ * identified reads `inProcess` (a read, never a write).
  */
 export async function listApprovalRulesInDaemon(
   req: ApprovalRulesListRequest,
@@ -575,7 +671,7 @@ export async function resolveApprovalDefaultInDaemon(
   if (commitGuard !== undefined && !commitGuard()) {
     return UNRESOLVABLE_TARGET_APPROVAL_MODE;
   }
-  if (!selectDaemonApprovalRules()) {
+  if (!selectDaemonApprovalMode()) {
     return inProcess();
   }
   const resolvedProjectId = resolveApprovalProjectId(
@@ -589,14 +685,26 @@ export async function resolveApprovalDefaultInDaemon(
   const surface = surfaceForChat(resolvedProjectId);
   await waitForPendingApprovalDefaultWrites(defaultsKeyForSurface(surface));
   await flushPreferencesWrites();
+  if (commitGuard !== undefined && !commitGuard()) {
+    return UNRESOLVABLE_TARGET_APPROVAL_MODE;
+  }
 
-  const session = await requireSession(
-    sessionProvider,
-    'core.approval.defaultMode.resolve',
-  );
+  const session = await sessionProvider();
+  if (commitGuard !== undefined && !commitGuard()) {
+    return UNRESOLVABLE_TARGET_APPROVAL_MODE;
+  }
+  if (
+    !session ||
+    !session.manifest.has('operations', 'core.approval.defaultMode.resolve')
+  ) {
+    throw daemonUnavailable('core.approval.defaultMode.resolve');
+  }
   try {
     const { value, confirmed } = await readPreferencesApprovalAuthority(
       async () => {
+        if (commitGuard !== undefined && !commitGuard()) {
+          return null;
+        }
         const [daemonResult, localPrefs] = await Promise.all([
           session.query(
             'core.approval.defaultMode.resolve',
@@ -614,10 +722,16 @@ export async function resolveApprovalDefaultInDaemon(
         return { daemonResult, localPrefs };
       },
     );
+    if (value === null || (commitGuard !== undefined && !commitGuard())) {
+      return UNRESOLVABLE_TARGET_APPROVAL_MODE;
+    }
     const { daemonResult: result, localPrefs } = value;
     const workspaceApprovals =
       await readWorkspaceApprovalsResult(resolvedProjectId);
-    if (workspaceApprovals.status === 'unreadable') {
+    if (
+      workspaceApprovals.status === 'unreadable' ||
+      (commitGuard !== undefined && !commitGuard())
+    ) {
       return UNRESOLVABLE_TARGET_APPROVAL_MODE;
     }
     if (workspaceApprovals.file.defaultMode !== undefined) {
@@ -646,14 +760,13 @@ export async function resolveApprovalDefaultInDaemon(
  * `approval-service.ts`) routed through `core.approval.rule.add` on selected
  * hosts. Registers local save/read-wait and file-write narrowing barriers
  * before sending, serializes global writes on Electron's preferences queue,
- * fails closed with a typed error when the daemon is unavailable (never
- * falling back to Electron main's legacy writer), and propagates uncertain
- * outcomes into Electron main enforcement.
+ * fails closed with a typed error when the daemon is unavailable (Electron
+ * main has no approvals writer), and propagates uncertain outcomes into
+ * Electron main enforcement.
  */
 export async function addApprovalRuleInDaemon(
   req: ApprovalRuleAddRequest,
   sender: object,
-  inProcess: () => Promise<void>,
   sessionProvider: () => Promise<DaemonApprovalRulesSessionClient | null> = trySessionBeforeSend,
 ): Promise<void> {
   validateId(req.rule.id, 'rule.id');
@@ -664,8 +777,8 @@ export async function addApprovalRuleInDaemon(
     return;
   }
   if (!selectDaemonApprovalRules()) {
-    await inProcess();
-    return;
+    // Electron main no longer writes approval rules anywhere (CAN-9909).
+    throw daemonUnavailable('core.approval.rule.add');
   }
 
   // The daemon add never replaces a stored rule (a same-id add with different
@@ -700,6 +813,7 @@ export async function addApprovalRuleInDaemon(
   await runGlobalRuleMutation({
     operation: 'core.approval.rule.add',
     narrowsFileWrites,
+    replaysUncertainOutcome: () => req.rule.behavior === 'deny',
     commitGuard,
     sessionProvider,
     captureAuthority: (readAuthorityDirect) =>
@@ -722,14 +836,13 @@ export async function addApprovalRuleInDaemon(
  * on selected hosts. Registers local save/read-wait and file-write narrowing
  * barriers synchronously BEFORE awaiting the daemon so active delegated
  * runners and main's policy readers wait until removal settles, fails closed
- * with a typed error when the daemon is unavailable (never falling back to
- * Electron main's legacy writer), and propagates uncertain outcomes into
- * Electron main enforcement.
+ * with a typed error when the daemon is unavailable (Electron main has no
+ * approvals writer), and propagates uncertain outcomes into Electron main
+ * enforcement.
  */
 export async function removeApprovalRuleInDaemon(
   req: ApprovalRuleRemoveRequest,
   sender: object,
-  inProcess: () => Promise<void>,
   sessionProvider: () => Promise<DaemonApprovalRulesSessionClient | null> = trySessionBeforeSend,
 ): Promise<void> {
   validateId(req.ruleId, 'ruleId');
@@ -740,8 +853,8 @@ export async function removeApprovalRuleInDaemon(
     return;
   }
   if (!selectDaemonApprovalRules()) {
-    await inProcess();
-    return;
+    // Electron main no longer writes approval rules anywhere (CAN-9909).
+    throw daemonUnavailable('core.approval.rule.remove');
   }
 
   // Removing any rule may revoke a file-write allow; register the narrowing
@@ -769,14 +882,21 @@ export async function removeApprovalRuleInDaemon(
     return;
   }
 
+  // Removing a deny widens authority; removing an allow (or a rule this
+  // machine cannot see) narrows it.
+  let removesDeny = false;
   await runGlobalRuleMutation({
     operation: 'core.approval.rule.remove',
     narrowsFileWrites: true,
+    replaysUncertainOutcome: () => !removesDeny,
     commitGuard,
     sessionProvider,
     captureAuthority: async (readAuthorityDirect) => {
       const captured =
         await capturePreferencesAuthorityBeforeSend(readAuthorityDirect);
+      removesDeny = captured.globalApprovalRules.some(
+        (rule) => rule.id === req.ruleId && rule.behavior === 'deny',
+      );
       // If the outcome turns out uncertain, enforcement must already treat the
       // allow being removed as revoked: readers only honor allows present in
       // this snapshot, so drop it here while keeping every deny.
@@ -801,6 +921,179 @@ export async function removeApprovalRuleInDaemon(
 }
 
 /**
+ * What Electron main's local approval-mode applier receives from the route.
+ */
+export interface ApprovalModeApplyOptions {
+  /**
+   * The remote-bridge pairing guard captured at IPC entry. The applier checks
+   * it again right before a wider mode is saved or applied, and refuses the
+   * change once the pairing is gone.
+   */
+  readonly commitGuard?: () => boolean;
+  /** Receives the chat's mode before this change, as the applier read it. */
+  readonly onPreviousMode?: (mode: ApprovalMode | undefined) => void;
+  /**
+   * Called when the applier returns without leaving this change applied:
+   * refused by `commitGuard`, or overtaken by a newer transition.
+   */
+  readonly onAbandoned?: () => void;
+}
+
+export type ApprovalModeApplier = (
+  req: ApprovalModeSetRequest,
+  options?: ApprovalModeApplyOptions,
+) => Promise<void>;
+
+/**
+ * Per-chat highest sequence number among `approvals.setMode` requests whose
+ * `core.approval.mode.set` write has been accepted by the transport. Sequence
+ * numbers are assigned at request creation, so a delayed older request sending
+ * late can never overwrite a newer request's marker, while a newer request
+ * rejected before transport handoff never blocks an older rollback. A daemon
+ * rollback runs only while no newer request for this chat has been sent since
+ * `requestNumber` (compare-and-set, CAN-9909).
+ */
+const latestSentApprovalModeRequestByChat = new Map<string, number>();
+/** Per-chat highest sequence number among requests started (CAN-9909). */
+const latestStartedApprovalModeRequestByChat = new Map<string, number>();
+/**
+ * Per-chat highest sequence number among requests that restricted this
+ * machine locally, kept after they finish, failed or not (CAN-9909).
+ */
+const latestLocalRestrictionByChat = new Map<string, number>();
+/** Per-chat modes of the requests still in flight, by sequence number. */
+const inFlightApprovalModeRequestsByChat = new Map<
+  string,
+  Map<number, ApprovalMode>
+>();
+const activeApprovalModeRequestsByChat = new Map<string, number>();
+let approvalModeRequestCounter = 0;
+
+function approvalModeRequestKey(req: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+}): string {
+  return `${req.projectId}:${req.worktreeId}:${req.chatId}`;
+}
+
+/**
+ * Records `requestNumber` once the transport accepts its write, advancing the
+ * per-chat marker monotonically so an older request can never become latest
+ * over a newer one.
+ */
+function markApprovalModeRequestSent(
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+): void {
+  const key = approvalModeRequestKey(req);
+  const current = latestSentApprovalModeRequestByChat.get(key);
+  if (current === undefined || requestNumber > current) {
+    latestSentApprovalModeRequestByChat.set(key, requestNumber);
+  }
+}
+
+/**
+ * Whether a newer request for this chat overtook `requestNumber`: one already
+ * reached the daemon, one restricted this machine locally, or one still in
+ * flight asks for a narrower mode (it restricts before its daemon call). A
+ * newer, wider request not yet sent does not: it may still be refused
+ * (CAN-9909).
+ */
+function isApprovalModeRequestOvertaken(
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+): boolean {
+  if (isNewerApprovalModeRequestSent(req, requestNumber)) return true;
+  // A newer request already restricted this machine, even if it then
+  // failed before reaching the daemon: the chat enforces its mode now.
+  const restricted = latestLocalRestrictionByChat.get(
+    approvalModeRequestKey(req),
+  );
+  if (restricted !== undefined && restricted > requestNumber) return true;
+  for (const [number, mode] of inFlightApprovalModeRequestsByChat.get(
+    approvalModeRequestKey(req),
+  ) ?? []) {
+    if (number > requestNumber && isApprovalModeDowngrade(req.mode, mode))
+      return true;
+  }
+  return false;
+}
+
+/** Whether a request for this chat newer than `requestNumber` has started. */
+function isNewerApprovalModeRequestStarted(
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+): boolean {
+  const latest = latestStartedApprovalModeRequestByChat.get(
+    approvalModeRequestKey(req),
+  );
+  return latest !== undefined && latest > requestNumber;
+}
+
+/** Whether a request for this chat newer than `requestNumber` was sent. */
+function isNewerApprovalModeRequestSent(
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+): boolean {
+  const latest = latestSentApprovalModeRequestByChat.get(
+    approvalModeRequestKey(req),
+  );
+  return latest !== undefined && latest > requestNumber;
+}
+
+async function sendTrackedApprovalModeSet(
+  session: DaemonApprovalRulesSessionClient,
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+  mode: ApprovalMode,
+  previousMode: ApprovalMode | undefined,
+  idempotencyKey: string,
+): Promise<unknown> {
+  const markSent = (): void => {
+    markApprovalModeRequestSent(req, requestNumber);
+  };
+  const result = await sendApprovalModeSet(
+    session,
+    req,
+    mode,
+    previousMode,
+    idempotencyKey,
+    markSent,
+  );
+  // Real CanopyClient invokes markDispatched at transport handoff; marking on
+  // resolve also covers custom clients that omit the callback.
+  markSent();
+  return result;
+}
+
+/**
+ * Best-effort, fail-closed daemon rollback after a widened mode was recorded
+ * on the daemon but not kept locally. Sends `rollbackMode` only when no newer
+ * request for this chat has been sent to the daemon since `requestNumber`.
+ */
+async function rollBackDaemonApprovalMode(
+  session: DaemonApprovalRulesSessionClient,
+  req: ApprovalModeSetRequest,
+  requestNumber: number,
+  rollbackMode: ApprovalMode,
+): Promise<void> {
+  if (
+    latestSentApprovalModeRequestByChat.get(approvalModeRequestKey(req)) !==
+    requestNumber
+  ) {
+    return;
+  }
+  await sendApprovalModeSet(
+    session,
+    req,
+    rollbackMode,
+    req.mode,
+    randomUUID(),
+  ).catch(() => undefined);
+}
+
+/**
  * `IPC_CHANNELS.approvalModeSet` routed through `core.approval.mode.set` on
  * selected hosts, keeping synchronous remote-bridge commit guard semantics,
  * synchronous transition generation fencing before awaiting the daemon, and
@@ -809,7 +1102,7 @@ export async function removeApprovalRuleInDaemon(
 export async function setApprovalModeInDaemon(
   req: ApprovalModeSetRequest,
   sender: object,
-  applyLocalMode: ((req: ApprovalModeSetRequest) => Promise<void>) | null,
+  applyLocalMode: ApprovalModeApplier | null,
   sessionProvider: () => Promise<DaemonApprovalRulesSessionClient | null> = trySessionBeforeSend,
 ): Promise<void> {
   validateId(req.projectId, 'projectId');
@@ -825,11 +1118,57 @@ export async function setApprovalModeInDaemon(
   if (commitGuard !== undefined && !commitGuard()) {
     return;
   }
-  if (!selectDaemonApprovalRules()) {
-    await applyLocalMode(req);
+  if (!selectDaemonApprovalMode()) {
+    await applyLocalMode(req, { commitGuard });
     return;
   }
 
+  const requestKey = approvalModeRequestKey(req);
+  const requestNumber = ++approvalModeRequestCounter;
+  latestStartedApprovalModeRequestByChat.set(requestKey, requestNumber);
+  let inFlight = inFlightApprovalModeRequestsByChat.get(requestKey);
+  if (!inFlight) {
+    inFlight = new Map();
+    inFlightApprovalModeRequestsByChat.set(requestKey, inFlight);
+  }
+  inFlight.set(requestNumber, req.mode);
+  activeApprovalModeRequestsByChat.set(
+    requestKey,
+    (activeApprovalModeRequestsByChat.get(requestKey) ?? 0) + 1,
+  );
+  try {
+    await setApprovalModeOnSelectedHost(
+      req,
+      applyLocalMode,
+      sessionProvider,
+      commitGuard,
+      requestNumber,
+    );
+  } finally {
+    const requests = inFlightApprovalModeRequestsByChat.get(requestKey);
+    requests?.delete(requestNumber);
+    if (requests?.size === 0)
+      inFlightApprovalModeRequestsByChat.delete(requestKey);
+    const remaining =
+      (activeApprovalModeRequestsByChat.get(requestKey) ?? 1) - 1;
+    if (remaining <= 0) {
+      activeApprovalModeRequestsByChat.delete(requestKey);
+      latestSentApprovalModeRequestByChat.delete(requestKey);
+      latestStartedApprovalModeRequestByChat.delete(requestKey);
+      latestLocalRestrictionByChat.delete(requestKey);
+    } else {
+      activeApprovalModeRequestsByChat.set(requestKey, remaining);
+    }
+  }
+}
+
+async function setApprovalModeOnSelectedHost(
+  req: ApprovalModeSetRequest,
+  applyLocalMode: ApprovalModeApplier,
+  sessionProvider: () => Promise<DaemonApprovalRulesSessionClient | null>,
+  commitGuard: (() => boolean) | undefined,
+  requestNumber: number,
+): Promise<void> {
   const liveMode = getLiveApprovalMode(
     req.projectId,
     req.worktreeId,
@@ -840,7 +1179,10 @@ export async function setApprovalModeInDaemon(
     req.worktreeId,
     req.chatId,
   );
-  const currentAuthorityMode = liveMode ?? req.previousMode;
+  // Classify escalation vs downgrade solely from trusted live state, never
+  // caller-supplied `req.previousMode`. When there is no live entry, treat the
+  // transition as an escalation so daemon approval runs before `applyLocalMode`.
+  const currentAuthorityMode = liveMode;
   const restrictsCurrentAuthority =
     currentAuthorityMode !== undefined &&
     isApprovalModeDowngrade(currentAuthorityMode, req.mode);
@@ -849,16 +1191,47 @@ export async function setApprovalModeInDaemon(
     isApprovalModeDowngrade(req.mode, currentAuthorityMode);
   const cancelsPendingEscalation =
     pendingMode !== undefined && isApprovalModeDowngrade(pendingMode, req.mode);
+  // Ask is the narrowest mode, so a chat with no live entry (a cold chat, or
+  // a terminal that holds its own saved mode) is restricted locally first
+  // too, and stays restricted while the daemon is unavailable (CAN-9909).
   const isLocalDowngrade =
-    restrictsCurrentAuthority ||
-    (cancelsPendingEscalation && !widensCurrentAuthority);
+    (currentAuthorityMode === undefined && req.mode === 'ask') ||
+    (currentAuthorityMode !== undefined &&
+      (restrictsCurrentAuthority ||
+        (cancelsPendingEscalation && !widensCurrentAuthority)));
+  const mayWidenAuthority =
+    (widensCurrentAuthority && currentAuthorityMode !== undefined) ||
+    (currentAuthorityMode === undefined && req.mode !== 'ask');
 
   if (isLocalDowngrade) {
     // Restrict live local sessions synchronously first so their downgrade
     // prefix claims a newer transition generation (invalidating any in-flight
     // escalation) and restricts active runtimes before any daemon round-trip.
-    const localPending = applyLocalMode(req);
+    // The applier reports when it left this restriction unapplied (a chat
+    // with no live entry waits for its saved mode, and a newer transition can
+    // overtake it there): the request then fails rather than report a
+    // restriction this machine does not hold (CAN-9909).
+    latestLocalRestrictionByChat.set(
+      approvalModeRequestKey(req),
+      requestNumber,
+    );
+    let abandoned = false;
+    const localApplied = applyLocalMode(req, {
+      commitGuard,
+      onAbandoned: () => {
+        abandoned = true;
+      },
+    });
+    const localPending = localApplied.then(() => {
+      if (abandoned) throw modeChangeNotApplied();
+    });
+    // Observed below on every path; never an unhandled rejection meanwhile.
+    localPending.catch(() => undefined);
     const session = await sessionProvider();
+    if (commitGuard !== undefined && !commitGuard()) {
+      await localPending;
+      return;
+    }
     if (
       !session ||
       !session.manifest.has('operations', 'core.approval.mode.set')
@@ -866,13 +1239,21 @@ export async function setApprovalModeInDaemon(
       await localPending;
       throw daemonUnavailable('core.approval.mode.set');
     }
+    if (isNewerApprovalModeRequestSent(req, requestNumber)) {
+      // A newer request for this chat already reached the daemon and owns its
+      // mode: sending this older downgrade now would overwrite it, and the
+      // caller is told it did not take effect (CAN-9909).
+      await localPending;
+      throw modeChangeNotApplied();
+    }
     const idempotencyKey = randomUUID();
     const daemonPending = runMutationInstruction(session, idempotencyKey, () =>
-      sendApprovalModeSet(
+      sendTrackedApprovalModeSet(
         session,
         req,
+        requestNumber,
         req.mode,
-        req.previousMode,
+        currentAuthorityMode,
         idempotencyKey,
       ),
     );
@@ -882,7 +1263,29 @@ export async function setApprovalModeInDaemon(
     ]);
     if (localResult.status === 'rejected') throw localResult.reason;
     if (daemonResult.status === 'rejected') throw daemonResult.reason;
+    // A newer change for this chat overtook this one while it waited on its
+    // reply: the chat's mode is that change's now (CAN-9909).
+    if (isApprovalModeRequestOvertaken(req, requestNumber))
+      throw modeChangeNotApplied();
     return;
+  }
+
+  // A chat with no live entry asking for Auto may be narrowing a saved Full
+  // Access (a restored terminal holds its own saved mode), which this machine
+  // cannot tell before the daemon answers. Ask is never wider than any saved
+  // mode, so the chat is restricted to Ask locally first; Auto applies only
+  // once the daemon approves it, and a failure leaves the chat at Ask
+  // (CAN-9909).
+  if (currentAuthorityMode === undefined && req.mode === 'auto') {
+    latestLocalRestrictionByChat.set(
+      approvalModeRequestKey(req),
+      requestNumber,
+    );
+    await applyLocalMode({ ...req, mode: 'ask' }, { commitGuard });
+    // A newer change started while the restriction saved owns the chat now;
+    // this older Auto never takes a fresh generation over it.
+    if (isNewerApprovalModeRequestStarted(req, requestNumber))
+      throw modeChangeNotApplied();
   }
 
   // Reserve the transition generation synchronously BEFORE awaiting the daemon
@@ -904,7 +1307,9 @@ export async function setApprovalModeInDaemon(
         preGen,
       )
     ) {
-      return;
+      // A newer change overtook this one: it never applies, and the caller
+      // is told so rather than shown a mode that is not in effect.
+      throw modeChangeNotApplied();
     }
     if (commitGuard !== undefined && !commitGuard()) {
       return;
@@ -918,11 +1323,12 @@ export async function setApprovalModeInDaemon(
 
     const idempotencyKey = randomUUID();
     await runMutationInstruction(session, idempotencyKey, () =>
-      sendApprovalModeSet(
+      sendTrackedApprovalModeSet(
         session,
         req,
+        requestNumber,
         req.mode,
-        req.previousMode,
+        currentAuthorityMode,
         idempotencyKey,
       ),
     );
@@ -935,38 +1341,110 @@ export async function setApprovalModeInDaemon(
         preGen,
       )
     ) {
-      // An intervening transition (e.g., downgrade to 'ask') superseded this
-      // escalation while the daemon call was in flight: do NOT apply locally,
-      // and best-effort reconcile the daemon back to the superseding mode.
-      const supersedingMode =
-        getPendingApprovalMode(req.projectId, req.worktreeId, req.chatId) ??
-        getLiveApprovalMode(req.projectId, req.worktreeId, req.chatId) ??
-        'ask';
-      await sendApprovalModeSet(
-        session,
-        req,
-        supersedingMode,
-        req.mode,
-        randomUUID(),
-      ).catch(() => undefined);
+      // An intervening transition superseded this escalation while the daemon
+      // call was in flight: do NOT apply locally, and never carry an
+      // uncommitted pending widening (its own pairing check or commit may still
+      // fail). Best-effort reconcile the daemon only down to the strictest
+      // current committed live or pending mode (falling back to 'ask'), and
+      // only while no newer request for this chat has reached the daemon: that
+      // request owns the daemon's mode now, and rolls itself back if it is not
+      // kept locally (compare-and-set, CAN-9909).
+      const liveModeAfterSend = getLiveApprovalMode(
+        req.projectId,
+        req.worktreeId,
+        req.chatId,
+      );
+      const supersedingMode = boundingApprovalMode(
+        req.projectId,
+        req.worktreeId,
+        req.chatId,
+        liveModeAfterSend ?? 'ask',
+      );
+      if (isApprovalModeDowngrade(req.mode, supersedingMode)) {
+        await rollBackDaemonApprovalMode(
+          session,
+          req,
+          requestNumber,
+          supersedingMode,
+        );
+      }
+      throw modeChangeNotApplied();
+    }
+
+    // The mode the daemon returns to when this widening is not kept locally:
+    // the chat's previously saved mode as the local applier read it, else
+    // the trusted live mode. Only a chat with no known mode at all falls back
+    // to `ask`. Clamped like the local rollback, so the daemon never ends up
+    // wider than this machine.
+    let reportedPreviousMode: { mode: ApprovalMode | undefined } | undefined;
+    const daemonRollbackMode = (): ApprovalMode => {
+      const target =
+        (reportedPreviousMode !== undefined
+          ? reportedPreviousMode.mode
+          : (getLiveApprovalMode(req.projectId, req.worktreeId, req.chatId) ??
+            currentAuthorityMode)) ?? 'ask';
+      return (
+        clampToLiveApprovalMode(
+          req.projectId,
+          req.worktreeId,
+          req.chatId,
+          target,
+        ) ?? target
+      );
+    };
+
+    if (commitGuard !== undefined && !commitGuard()) {
+      // Pairing was revoked while the daemon call was in flight: do NOT apply
+      // locally, and best-effort roll back daemon authority if it could widen.
+      if (mayWidenAuthority) {
+        await rollBackDaemonApprovalMode(
+          session,
+          req,
+          requestNumber,
+          daemonRollbackMode(),
+        );
+      }
       return;
     }
 
+    let abandoned = false;
     try {
-      await applyLocalMode(req);
+      await applyLocalMode(req, {
+        commitGuard,
+        onPreviousMode: (mode) => {
+          reportedPreviousMode = { mode };
+        },
+        onAbandoned: () => {
+          abandoned = true;
+        },
+      });
     } catch (error) {
-      if (widensCurrentAuthority && currentAuthorityMode !== undefined) {
+      if (mayWidenAuthority) {
         // Best-effort fail-closed rollback on the daemon if local canonical
-        // commit or session escalation failed after the daemon recorded it.
-        await sendApprovalModeSet(
+        // commit or session escalation failed after the daemon recorded it,
+        // unless a newer request for this chat has been sent since.
+        await rollBackDaemonApprovalMode(
           session,
           req,
-          currentAuthorityMode,
-          req.mode,
-          randomUUID(),
-        ).catch(() => undefined);
+          requestNumber,
+          daemonRollbackMode(),
+        );
       }
       throw error;
+    }
+    if (abandoned) {
+      // The applier refused the widening (pairing revoked) or a newer
+      // transition overtook it: the daemon must not keep the wider mode, and
+      // the caller is told the change did not apply.
+      if (mayWidenAuthority) {
+        await rollBackDaemonApprovalMode(
+          session,
+          req,
+          requestNumber,
+          daemonRollbackMode(),
+        );
+      }
+      throw modeChangeNotApplied();
     }
   } finally {
     endApprovalModeTransition(

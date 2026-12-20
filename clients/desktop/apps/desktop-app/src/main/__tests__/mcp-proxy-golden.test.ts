@@ -1,8 +1,12 @@
 /**
- * CAN-9911 S14b: `core.catalog.mcpServer.proxy.getState` and `applyPort`,
- * served in process by Electron main through the canopy dispatcher. Covers
- * schema validation at the boundary, the handler error contract, and the
- * desktop host's port rollback.
+ * CAN-9911: `core.catalog.mcpServer.proxy.getState` and `applyPort` on
+ * core-daemon, which owns the `mcpProxyPort` preference and every port
+ * decision, while Electron main keeps the loopback listener and answers the
+ * daemon's `core.catalog.mcpServer.proxyHost.*` requests. Covers main's real
+ * route and responder against a real daemon dispatcher composed from the
+ * daemon module: schema validation at the boundary, today's port order and
+ * rollback, the lost-reply outcome, the proven-peer gate on the channel, and
+ * the fail-closed route.
  */
 
 jest.mock('../lib/preferences-store', () => ({
@@ -16,28 +20,25 @@ jest.mock('../mcp/http-proxy-service', () => ({
   getMcpHttpProxyService: jest.fn(),
 }));
 
-import {
+// Loaded up front, as the suite always has: later suites' first dynamic
+// imports would otherwise compile it inside their 5 s test budget.
+import '@canopy/core-runtime';
+import type {
   CanopyOperationError,
   createCanopyDispatcher,
-  type CanopyDispatcher,
 } from '@canopy/core-runtime';
 import {
+  CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
   CATALOG_GRANTS,
-  CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
-  CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS,
+  MCP_PROXY_HOST_PEER_GRANT,
   type CanopyCallerDescriptor,
   type McpProxyState,
 } from '@canopy/protocol/canopy-core';
-import {
-  readPreferencesFile,
-  writePreferencesFile,
-} from '../lib/preferences-store';
+import { readPreferencesFile } from '../lib/preferences-store';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
-import {
-  createDesktopMcpProxyHandlers,
-  createDesktopMcpProxyHost,
-  type DesktopMcpProxyHost,
-} from '../canopy-runtime/core-mcp-proxy-host';
+import { createMcpProxyHostResponder } from '../mcp/mcp-proxy-host-responder';
+import type * as McpProxyRoute from '../lib/daemon-mcp-proxy-route';
+import type * as McpProxyPortModule from '../../../../core-daemon/src/mcp-proxy-port';
 
 import type * as S14CoreClient from '@canopy/core-client';
 import type * as S14CoreRuntime from '@canopy/core-runtime';
@@ -112,8 +113,6 @@ import {
 import { resolveBundledBinary as t14ResolveBundledBinary } from '@canopy/execution-engine/pipelines/config-paths';
 import { registerPluginHarnessInstallDaemonSuite } from '../plugins/__tests__/plugin-harness-install-daemon-suite';
 
-const PROXY_STATE: McpProxyState = { port: 4321, status: 'stopped' };
-
 const caller: CanopyCallerDescriptor = {
   principalId: 'test-user',
   clientInstanceId: 'test-instance',
@@ -122,35 +121,13 @@ const caller: CanopyCallerDescriptor = {
   grants: [CATALOG_GRANTS.read, CATALOG_GRANTS.write],
 };
 
-function makeDispatcher(
-  host: DesktopMcpProxyHost,
-): CanopyDispatcher<
-  typeof CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS,
-  typeof CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
-  Record<never, never>
-> {
-  const handlers = createDesktopMcpProxyHandlers(host);
-  return createCanopyDispatcher({
-    profile: 'core',
-    definitions: {
-      queries: CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS,
-      instructions: CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
-      streams: {},
-    },
-    handlers: {
-      queries: handlers.queries,
-      instructions: handlers.instructions,
-      streams: {},
-    },
-  });
-}
-
+/** Main's proxy service, for the suites that register main's MCP handlers. */
 function mockProxy(
   overrides: Partial<Record<string, jest.Mock>> = {},
 ): Record<string, jest.Mock> {
   const proxy = {
     setPreferredPort: jest.fn(),
-    getState: jest.fn().mockReturnValue(PROXY_STATE),
+    getState: jest.fn().mockReturnValue({ port: 4321, status: 'stopped' }),
     isRunning: jest.fn().mockReturnValue(false),
     assertPortAvailable: jest.fn().mockResolvedValue(undefined),
     updatePort: jest.fn().mockResolvedValue(undefined),
@@ -171,117 +148,597 @@ beforeEach(() => {
   } as Awaited<ReturnType<typeof readPreferencesFile>>);
 });
 
-describe('core.catalog.mcpServer.proxy handlers', () => {
-  it('getState returns the proxy state', async () => {
-    const host: DesktopMcpProxyHost = {
-      getState: jest.fn().mockResolvedValue(PROXY_STATE),
-      applyPort: jest.fn(),
+describe('core.catalog.mcpServer.proxy on core-daemon over the proxy host channel (CAN-9911)', () => {
+  type Platform = 'darwin' | 'linux' | 'win32';
+  const LEASE = { leaseId: 'lease-main' };
+  const PEER: CanopyCallerDescriptor = {
+    principalId: CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
+    clientInstanceId: 'electron-main:mcp-proxy',
+    authorityId: 'local',
+    interfaceKind: 'desktop',
+    grants: [
+      CATALOG_GRANTS.read,
+      CATALOG_GRANTS.write,
+      MCP_PROXY_HOST_PEER_GRANT,
+    ],
+  };
+  const state: { platform: Platform; latched: boolean } = {
+    platform: 'darwin',
+    latched: false,
+  };
+  const health = {
+    setConsumerEnabled: jest.fn(),
+    isLatched: (): boolean => state.latched,
+  };
+  const filesContext = jest.fn<Promise<unknown>, []>();
+  const connectionGet = jest.fn<Promise<unknown>, [unknown, unknown]>();
+  let route: typeof McpProxyRoute;
+  let portModule: typeof McpProxyPortModule;
+  // The route, the daemon module and its dispatcher share one registry.
+  let makeDispatcher: typeof createCanopyDispatcher;
+  let ClientError: typeof S14CoreClient.CanopyClientError;
+  let hostPlatformModule: { hostPlatformOperatingSystem: () => Platform };
+  let hostPlatformSpy: jest.SpyInstance | undefined;
+  const MOCKED = [
+    '../canopy-runtime/electron-daemon-health',
+    '../canopy-runtime/electron-daemon-access',
+    '../lib/paths',
+  ];
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): typeof health => health,
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> => filesContext(),
+        getElectronDaemonConnections: (): { get: typeof connectionGet } => ({
+          get: connectionGet,
+        }),
+      }));
+      jest.doMock('../lib/paths', () => ({
+        ...jest.requireActual<object>('../lib/paths'),
+        getDataDir: (): string => '/data',
+        isSameDataRoot: (a: string, b: string): Promise<boolean> =>
+          Promise.resolve(a === b),
+      }));
+      route = await import('../lib/daemon-mcp-proxy-route');
+      portModule = await import('../../../../core-daemon/src/mcp-proxy-port');
+      ({ createCanopyDispatcher: makeDispatcher } =
+        await import('@canopy/core-runtime'));
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      hostPlatformModule = await import('@canopy/core-platform');
+    });
+  });
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+  afterEach(() => {
+    hostPlatformSpy?.mockRestore();
+    route.resetDaemonMcpProxyBridgeForTests();
+  });
+
+  /** Mocks as properties, so assertions never unbind a method. */
+  interface FakeListener {
+    preferred: number;
+    current: number | null;
+    getState: () => McpProxyState;
+    setPreferredPort: jest.Mock<void, [number]>;
+    isRunning: () => boolean;
+    assertPortAvailable: jest.Mock<Promise<void>, [number]>;
+    updatePort: jest.Mock<Promise<void>, [number]>;
+  }
+
+  /** Main's listener as McpHttpProxyService behaves, in memory. */
+  function fakeListener(
+    options: {
+      running?: boolean;
+      taken?: ReadonlySet<number>;
+      bindFails?: string;
+    } = {},
+  ): FakeListener {
+    const listener: FakeListener = {
+      preferred: 4321,
+      current: options.running ? 4321 : null,
+      getState: (): McpProxyState => ({
+        port: listener.current ?? listener.preferred,
+        status: listener.current === null ? 'stopped' : 'running',
+      }),
+      setPreferredPort: jest.fn((port: number): void => {
+        listener.preferred = port;
+      }),
+      isRunning: (): boolean => listener.current !== null,
+      assertPortAvailable: jest.fn(
+        (port: number): Promise<void> =>
+          options.taken?.has(port)
+            ? Promise.reject(
+                new Error(
+                  `MCP proxy port ${String(port)} is already in use. Choose another port.`,
+                ),
+              )
+            : Promise.resolve(),
+      ),
+      updatePort: jest.fn((port: number): Promise<void> => {
+        if (options.bindFails) {
+          // The real service rebinds its previous port before throwing.
+          return Promise.reject(new Error(options.bindFails));
+        }
+        listener.current = port;
+        listener.preferred = port;
+        return Promise.resolve();
+      }),
     };
+    return listener;
+  }
+
+  /** The daemon's preferences document, in memory, recording each save. */
+  function fakePreferences(port = 4321): {
+    read: jest.Mock;
+    update: jest.Mock;
+    saved: number[];
+  } {
+    const doc = { mcpProxyPort: port };
+    const saved: number[] = [];
+    return {
+      saved,
+      read: jest.fn(() => Promise.resolve({ ...doc })),
+      update: jest.fn(
+        async (updater: (latest: typeof doc) => Partial<typeof doc> | null) => {
+          const patch = updater({ ...doc });
+          if (patch?.mcpProxyPort !== undefined) {
+            doc.mcpProxyPort = patch.mcpProxyPort;
+            saved.push(patch.mcpProxyPort);
+          }
+          return Promise.resolve({ ...doc });
+        },
+      ),
+    };
+  }
+
+  /**
+   * A real daemon dispatcher over the module, and a main session whose
+   * client sends to it as the proven peer under one live lease.
+   */
+  function compose(
+    options: {
+      preferences?: ReturnType<typeof fakePreferences>;
+      listener?: ReturnType<typeof fakeListener>;
+      timeoutMs?: number;
+      dropReplies?: boolean;
+    } = {},
+  ): {
+    preferences: ReturnType<typeof fakePreferences>;
+    listener: ReturnType<typeof fakeListener>;
+    daemon: ReturnType<typeof makeDispatcher>;
+    port: McpProxyPortModule.DaemonMcpProxyPort;
+  } {
+    const preferences = options.preferences ?? fakePreferences();
+    const listener = options.listener ?? fakeListener();
+    const port = portModule.createDaemonMcpProxyPort({
+      preferences: () => preferences,
+    });
+    const daemon = makeDispatcher({
+      profile: 'core',
+      definitions: port.module.definitions,
+      handlers: port.module.handlers,
+    });
+    route.resetDaemonMcpProxyBridgeForTests(() =>
+      createMcpProxyHostResponder({
+        listener: () => Promise.resolve(listener),
+      }),
+    );
+    if (options.timeoutMs !== undefined) {
+      const send = port.channel.send.bind(port.channel);
+      jest
+        .spyOn(port.channel, 'send')
+        .mockImplementation((method, params, sendOptions) =>
+          send(method, params, {
+            ...sendOptions,
+            timeoutMs: options.timeoutMs,
+          }),
+        );
+    }
+    const signal = new AbortController().signal;
+    // Like the socket client, a daemon refusal arrives as its payload.
+    const wire = <T>(call: Promise<T>): Promise<T> =>
+      call.catch((error: { payload: S14Protocol.CanopyErrorPayload }) => {
+        throw new ClientError(error.payload);
+      });
+    connectionGet.mockResolvedValue({
+      signal,
+      client: {
+        signal,
+        manifest: { has: (): boolean => true },
+        openStream: (name: string, params: unknown) =>
+          daemon.openStream(name as never, params, {
+            caller: PEER,
+            lease: LEASE,
+          }),
+        query: (name: string, params: unknown) =>
+          wire(
+            daemon.query(name as never, params as never, {
+              caller: PEER,
+              lease: LEASE,
+            }),
+          ),
+        instruction: (name: string, params: unknown) =>
+          options.dropReplies &&
+          name === 'core.catalog.mcpServer.proxyHost.respond'
+            ? new Promise(() => undefined)
+            : wire(
+                daemon.instruction(name as never, params as never, {
+                  caller: PEER,
+                  lease: LEASE,
+                }),
+              ),
+      },
+    });
+    return { preferences, listener, daemon, port };
+  }
+
+  function handlers(): ReturnType<typeof route.createDaemonMcpProxyHandlers> {
+    return route.createDaemonMcpProxyHandlers();
+  }
+
+  const context = (): {
+    caller: CanopyCallerDescriptor;
+    signal: AbortSignal;
+    metadata: Record<string, never>;
+    markDispatched: jest.Mock;
+  } => ({
+    caller,
+    signal: new AbortController().signal,
+    metadata: {},
+    markDispatched: jest.fn(),
+  });
+
+  async function applyPort(port: number): Promise<unknown> {
+    return Promise.resolve(
+      handlers().instructions['core.catalog.mcpServer.proxy.applyPort'](
+        { port },
+        context() as never,
+      ),
+    ).catch((error: unknown) => error);
+  }
+
+  beforeEach(() => {
+    hostPlatformSpy = jest
+      .spyOn(hostPlatformModule, 'hostPlatformOperatingSystem')
+      .mockImplementation((): Platform => state.platform);
+    state.platform = 'darwin';
+    state.latched = false;
+    health.setConsumerEnabled.mockReset();
+    filesContext.mockReset().mockResolvedValue({
+      authorityId: 'local',
+      canonicalDataRoot: '/data',
+    });
+    connectionGet.mockReset();
+  });
+
+  it('getState prefers the daemon-owned port on main listener and returns its state', async () => {
+    const { listener } = compose({ preferences: fakePreferences(5555) });
     await expect(
-      makeDispatcher(host).query(
-        'core.catalog.mcpServer.proxy.getState',
+      handlers().queries['core.catalog.mcpServer.proxy.getState'](
         {},
-        { caller },
+        context() as never,
       ),
-    ).resolves.toEqual(PROXY_STATE);
+    ).resolves.toEqual({ port: 5555, status: 'stopped' });
+    expect(listener.setPreferredPort).toHaveBeenCalledWith(5555);
   });
 
-  it('getState wraps host errors as unavailable', async () => {
-    const host: DesktopMcpProxyHost = {
-      getState: jest.fn().mockRejectedValue(new Error('not ready')),
-      applyPort: jest.fn(),
-    };
-    const err = await makeDispatcher(host)
-      .query('core.catalog.mcpServer.proxy.getState', {}, { caller })
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(CanopyOperationError);
-    expect((err as CanopyOperationError).payload.code).toBe(
-      'core.catalog.mcpServer.proxy.unavailable',
-    );
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'applyPort persists the port on the daemon, then prefers it on a stopped listener (%s)',
+    async (platform) => {
+      state.platform = platform;
+      const { preferences, listener } = compose();
+      await expect(applyPort(9090)).resolves.toEqual({
+        port: 9090,
+        status: 'stopped',
+      });
+      expect(preferences.saved).toEqual([9090]);
+      expect(listener.setPreferredPort).toHaveBeenLastCalledWith(9090);
+      // Main never writes the preference itself.
+      expect(jest.mocked(readPreferencesFile)).not.toHaveBeenCalled();
+    },
+  );
+
+  it('applyPort rebinds a running listener after persisting', async () => {
+    const { preferences, listener } = compose({
+      listener: fakeListener({ running: true }),
+    });
+    await expect(applyPort(9090)).resolves.toEqual({
+      port: 9090,
+      status: 'running',
+    });
+    expect(preferences.saved).toEqual([9090]);
+    expect(listener.updatePort).toHaveBeenCalledWith(9090);
   });
 
-  it('applyPort returns the new proxy state', async () => {
-    const newState: McpProxyState = { port: 9090, status: 'stopped' };
-    const applyPort = jest.fn().mockResolvedValue(newState);
-    const host: DesktopMcpProxyHost = { getState: jest.fn(), applyPort };
+  it('applyPort leaves preferences alone when the port is taken, keeping the listener message', async () => {
+    const { preferences, listener } = compose({
+      listener: fakeListener({ taken: new Set([9090]) }),
+    });
+    const error = await applyPort(9090);
+    expect((error as CanopyOperationError).payload).toMatchObject({
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.proxy.portInUse',
+      message: 'MCP proxy port 9090 is already in use. Choose another port.',
+      retry: { kind: 'never' },
+    });
+    expect(preferences.saved).toEqual([]);
+    expect(listener.setPreferredPort).toHaveBeenLastCalledWith(4321);
+  });
+
+  it('applyPort restores the persisted port when the running listener cannot move', async () => {
+    const { preferences } = compose({
+      listener: fakeListener({ running: true, bindFails: 'listen failed' }),
+    });
+    const error = await applyPort(9090);
+    expect((error as CanopyOperationError).payload).toMatchObject({
+      code: 'core.catalog.mcpServer.proxy.portInUse',
+      message: 'listen failed',
+    });
+    expect(preferences.saved).toEqual([9090, 4321]);
+  });
+
+  it('applyPort rejects an out-of-range port at the daemon schema boundary', async () => {
+    const { daemon, listener, preferences } = compose();
     await expect(
-      makeDispatcher(host).instruction(
-        'core.catalog.mcpServer.proxy.applyPort',
-        { port: 9090 },
-        { caller },
+      daemon.instruction(
+        'core.catalog.mcpServer.proxy.applyPort' as never,
+        { port: 70000 } as never,
+        { caller: PEER, lease: LEASE },
       ),
-    ).resolves.toEqual(newState);
-    expect(applyPort).toHaveBeenCalledWith(9090);
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(listener.assertPortAvailable).not.toHaveBeenCalled();
+    expect(preferences.saved).toEqual([]);
   });
 
-  it('applyPort rejects an out-of-range port at the schema boundary', async () => {
-    const applyPort = jest.fn();
-    const host: DesktopMcpProxyHost = { getState: jest.fn(), applyPort };
-    await expect(
-      makeDispatcher(host).instruction(
-        'core.catalog.mcpServer.proxy.applyPort',
-        { port: 70000 },
-        { caller },
-      ),
-    ).rejects.toBeInstanceOf(CanopyOperationError);
-    expect(applyPort).not.toHaveBeenCalled();
+  it('a lost port check reply changes nothing and may be retried', async () => {
+    const { preferences, listener } = compose({
+      dropReplies: true,
+      timeoutMs: 50,
+    });
+    const error = await applyPort(9090);
+    expect((error as CanopyOperationError).payload).toMatchObject({
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.proxy.unavailable',
+      retry: { kind: 'same_request' },
+    });
+    // The check is a read: nothing was persisted or bound.
+    expect(preferences.saved).toEqual([]);
+    expect(listener.updatePort).not.toHaveBeenCalled();
   });
 
-  it('applyPort keeps the host error message', async () => {
-    const host: DesktopMcpProxyHost = {
-      getState: jest.fn(),
-      applyPort: jest
-        .fn()
-        .mockRejectedValue(new Error('Port 9090 is already in use.')),
+  it('a bind reply lost after the preference was saved keeps the new preference and is never retried', async () => {
+    const preferences = fakePreferences();
+    const listener = fakeListener();
+    const { port } = compose({ preferences, listener });
+    // Main stops answering only once the bind went out.
+    const send = port.channel.send.bind(port.channel);
+    const sent = jest
+      .spyOn(port.channel, 'send')
+      .mockImplementation((method, params, sendOptions) =>
+        method === 'bindPort'
+          ? Promise.resolve({ ok: false, reason: 'outcomeUnknown' })
+          : send(method, params, sendOptions),
+      );
+    const error = await applyPort(9090);
+    expect((error as CanopyOperationError).payload).toMatchObject({
+      code: 'core.catalog.mcpServer.proxy.unavailable',
+      retry: { kind: 'never' },
+    });
+    expect(preferences.saved).toEqual([9090]);
+    expect(
+      sent.mock.calls.filter(([method]) => method === 'bindPort'),
+    ).toHaveLength(1);
+  });
+
+  it('only the proven peer under a live lease binds the host channel, once', async () => {
+    const { daemon, port } = compose();
+    /** `open` while bound; else the refusal kind, at open or as its end. */
+    const opened = async (
+      who: CanopyCallerDescriptor,
+      lease?: typeof LEASE,
+    ): Promise<{ outcome: string; close: () => void }> => {
+      try {
+        const handle = await daemon.openStream(
+          'core.catalog.mcpServer.proxyHost.requests' as never,
+          {} as never,
+          { caller: who, ...(lease && { lease }) },
+        );
+        const outcome = await new Promise<string>((resolve) => {
+          handle.onFrame(
+            (frame: {
+              kind: string;
+              error?: { kind: string } | null;
+            }): void => {
+              if (frame.kind === 'end') resolve(frame.error?.kind ?? 'ended');
+            },
+          );
+          setTimeout(() => resolve('open'), 50);
+        });
+        return { outcome, close: () => handle.close() };
+      } catch (error) {
+        return {
+          outcome: (error as CanopyOperationError).payload.kind,
+          close: () => undefined,
+        };
+      }
     };
-    const err = await makeDispatcher(host)
-      .instruction(
-        'core.catalog.mcpServer.proxy.applyPort',
-        { port: 9090 },
-        { caller },
-      )
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(CanopyOperationError);
-    expect((err as CanopyOperationError).message).toBe(
-      'Port 9090 is already in use.',
-    );
-  });
-});
-
-describe('createDesktopMcpProxyHost', () => {
-  it('applyPort persists the port and applies it to a stopped proxy', async () => {
-    const proxy = mockProxy();
-    await createDesktopMcpProxyHost().applyPort(9090);
-    expect(jest.mocked(writePreferencesFile)).toHaveBeenCalledWith({
-      mcpProxyPort: 9090,
-    });
-    expect(proxy.setPreferredPort).toHaveBeenCalledWith(9090);
+    const window: CanopyCallerDescriptor = {
+      ...PEER,
+      principalId: 'window-principal',
+      grants: [CATALOG_GRANTS.read, CATALOG_GRANTS.write],
+    };
+    expect((await opened(window, LEASE)).outcome).toBe('permission_denied');
+    expect((await opened(PEER)).outcome).toBe('permission_denied');
+    const first = await opened(PEER, LEASE);
+    expect(first.outcome).toBe('open');
+    expect((await opened(PEER, LEASE)).outcome).toBe('failed_precondition');
+    // Its lease ends: the responder goes, and nothing waits on it.
+    port.channel.leaseEnded(LEASE.leaseId);
+    await expect(
+      port.channel.send('checkPort', { port: 9090 }, { parentId: 1 }),
+    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    first.close();
   });
 
-  it('applyPort leaves preferences alone when the port is taken', async () => {
-    const proxy = mockProxy({
-      assertPortAvailable: jest
-        .fn()
-        .mockRejectedValue(new Error('Port 9090 in use')),
-    });
-    await expect(createDesktopMcpProxyHost().applyPort(9090)).rejects.toThrow(
-      'Port 9090 in use',
-    );
-    expect(jest.mocked(writePreferencesFile)).not.toHaveBeenCalled();
-    expect(proxy.setPreferredPort).toHaveBeenCalledWith(4321);
+  it('the port operations refuse a caller without the peer grant', async () => {
+    const { daemon, listener } = compose();
+    await expect(
+      daemon.query(
+        'core.catalog.mcpServer.proxy.getState' as never,
+        {},
+        {
+          caller: { ...PEER, grants: [CATALOG_GRANTS.read] },
+          lease: LEASE,
+        },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    expect(listener.setPreferredPort).not.toHaveBeenCalled();
   });
 
-  it('applyPort restores the persisted port when the running proxy cannot move', async () => {
-    mockProxy({
-      isRunning: jest.fn().mockReturnValue(true),
-      updatePort: jest.fn().mockRejectedValue(new Error('listen failed')),
+  it('fails closed before sending when the daemon is latched or on another data root', async () => {
+    compose();
+    state.latched = true;
+    const latched = await applyPort(9090);
+    expect((latched as CanopyOperationError).payload).toMatchObject({
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.proxy.unavailable',
     });
-    await expect(createDesktopMcpProxyHost().applyPort(9090)).rejects.toThrow(
-      'listen failed',
+    state.latched = false;
+    filesContext.mockResolvedValue({
+      authorityId: 'local',
+      canonicalDataRoot: '/other',
+    });
+    const otherRoot = await applyPort(9090);
+    expect((otherRoot as CanopyOperationError).payload).toMatchObject({
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.proxy.unavailable',
+    });
+    expect(connectionGet).not.toHaveBeenCalled();
+  });
+
+  it("main's registered mcp-servers:get-proxy-state and mcp-servers:apply-proxy-port handlers send core.catalog.mcpServer.proxy.getState and core.catalog.mcpServer.proxy.applyPort to the daemon", async () => {
+    const { preferences, listener } = compose({
+      preferences: fakePreferences(5555),
+    });
+    type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
+    const registered = new Map<string, Handler>();
+    const sent: string[] = [];
+    const daemonOps = handlers();
+    const MOCKS = [
+      '../ipc/register',
+      '../canopy-runtime/desktop-runtime-access',
+    ];
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../ipc/register', () => ({
+        registerIpcHandler: (channel: string, handler: Handler): unknown =>
+          registered.set(channel, handler),
+      }));
+      // Main's dispatcher hands both operations to the catalog adapter's
+      // daemon route, as core-catalog-adapter.ts composes it.
+      jest.doMock('../canopy-runtime/desktop-runtime-access', () => ({
+        getDesktopCanopyRuntime: (): unknown => ({
+          query: (name: string, params: object): unknown => {
+            sent.push(name);
+            return daemonOps.queries['core.catalog.mcpServer.proxy.getState'](
+              params,
+              context() as never,
+            );
+          },
+          instruction: (name: string, params: { port: number }): unknown => {
+            sent.push(name);
+            return daemonOps.instructions[
+              'core.catalog.mcpServer.proxy.applyPort'
+            ](params, context() as never);
+          },
+        }),
+      }));
+      mockProxy({
+        setWindowAccessor: jest.fn(),
+        setBroadcastHandlers: jest.fn(),
+        refreshPreferredPortStatus: jest.fn(),
+      });
+      const { registerMcpServerHandlers } = await import('../ipc/mcp-servers');
+      registerMcpServerHandlers(() => null);
+    });
+    for (const name of MOCKS) jest.dontMock(name);
+    const event = { sender: { id: 1 } };
+    const getState = registered.get(S14_MCP_SERVER_CHANNELS.GET_PROXY_STATE);
+    const applyPort = registered.get(S14_MCP_SERVER_CHANNELS.APPLY_PROXY_PORT);
+    expect(S14_MCP_SERVER_CHANNELS.GET_PROXY_STATE).toBe(
+      'mcp-servers:get-proxy-state',
     );
-    expect(jest.mocked(writePreferencesFile).mock.calls).toEqual([
-      [{ mcpProxyPort: 9090 }],
-      [{ mcpProxyPort: 4321 }],
+    expect(S14_MCP_SERVER_CHANNELS.APPLY_PROXY_PORT).toBe(
+      'mcp-servers:apply-proxy-port',
+    );
+    await expect(getState?.(event)).resolves.toEqual({
+      port: 5555,
+      status: 'stopped',
+    });
+    await expect(applyPort?.(event, 9090)).resolves.toEqual({
+      port: 9090,
+      status: 'stopped',
+    });
+    // The IPC range check refuses before anything is sent.
+    await expect(applyPort?.(event, 70000)).rejects.toThrow(
+      'Port must be an integer between 1 and 65535.',
+    );
+    expect(sent).toEqual([
+      'core.catalog.mcpServer.proxy.getState',
+      'core.catalog.mcpServer.proxy.applyPort',
+    ]);
+    expect(preferences.saved).toEqual([9090]);
+    expect(listener.setPreferredPort).toHaveBeenLastCalledWith(9090);
+  });
+
+  it('every host is selected, Windows included', () => {
+    expect(route.DAEMON_MCP_PROXY_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it('only ports, the status, the refresh time, the lock and a screened message cross to the daemon', async () => {
+    const replies: unknown[] = [];
+    const responder = createMcpProxyHostResponder({
+      listener: () =>
+        Promise.resolve({
+          ...fakeListener(),
+          assertPortAvailable: () =>
+            Promise.reject(
+              new Error(
+                'Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789',
+              ),
+            ),
+        }),
+    });
+    await responder.handle(
+      {
+        parentId: 1,
+        requestId: 1,
+        deadlineAtMs: Date.now() + 10_000,
+        method: 'checkPort',
+        params: { port: 9090 },
+      },
+      (reply) => {
+        replies.push(reply);
+        return Promise.resolve();
+      },
+    );
+    expect(replies).toEqual([
+      {
+        parentId: 1,
+        requestId: 1,
+        method: 'checkPort',
+        ok: false,
+        reason: 'portInUse',
+        message: 'Could not apply MCP proxy port.',
+      },
     ]);
   });
 });

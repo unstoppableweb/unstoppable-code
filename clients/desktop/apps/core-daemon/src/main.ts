@@ -375,7 +375,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   // CAN-9911 M8: remove ambient GITHUB_TOKEN/GH_TOKEN from process.env before
   // snapshotting `options.environment`, so scripts, hooks, Git commands, and
   // execution hosts never inherit them (skill store binding stays unrouted until S-b).
-  consumeAmbientGitHubTokens(process.env);
+  const skillGitHubTokens = consumeAmbientGitHubTokens(process.env);
   const { claimHandle, ownerSecret, ownerProcess, migrationAuth } = handoff;
   startupTiming.mark('handoff_consumed');
   const buildVersion =
@@ -443,6 +443,8 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     githubCredentialIdentity: buildIdentity,
     // Taken after the handoff consumed its marker, so Git children never see it.
     environment: { ...process.env },
+    // The stripped GitHub tokens reach only the skill store's GitHub reads.
+    skillGitHubTokens,
     brandId: buildIdentity.brandId,
     ...(typeof __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__ === 'string' && {
       brandDisplayName: __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__,
