@@ -82,7 +82,7 @@ class CoreBridge
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 559408891;
+  int get rustContentHash => 68881193;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'cc_ffi_dart',
@@ -468,12 +468,26 @@ abstract class CoreBridgeApi extends BaseApi {
     required String path,
   });
 
+  Future<FileChunkOutcome> crateApiFilesFileReaderReadChunk({
+    required FileReader that,
+    required String path,
+    required int offset,
+    required int length,
+    String? version,
+  });
+
   Future<FileTextOutcome> crateApiFilesFileReaderReadText({
     required FileReader that,
     required String path,
   });
 
   void crateApiFilesFilesServiceClear({required FilesService that});
+
+  Future<DirectoryOutcome> crateApiFilesFilesServiceDirectory({
+    required FilesService that,
+    required FileRootView root,
+    required String relativeDir,
+  });
 
   Future<LocateOutcome> crateApiFilesFilesServiceLocate({
     required FilesService that,
@@ -483,6 +497,19 @@ abstract class CoreBridgeApi extends BaseApi {
   FileReader crateApiFilesFilesServiceReader({
     required FilesService that,
     required FileLocationView location,
+  });
+
+  Future<LinkOutcome> crateApiFilesFilesServiceResolveLink({
+    required FilesService that,
+    required String projectId,
+    required String worktreeId,
+    required String href,
+  });
+
+  Future<RootsOutcome> crateApiFilesFilesServiceRoots({
+    required FilesService that,
+    required String projectId,
+    required String worktreeId,
   });
 
   void crateApiHomeHomeServiceBindChats({
@@ -604,6 +631,12 @@ abstract class CoreBridgeApi extends BaseApi {
 
   Future<OverviewView> crateApiOverviewOverviewServiceWatchOverview({
     required OverviewService that,
+  });
+
+  Future<ChatRefView?> crateApiOverviewOverviewServiceWorkEntryChat({
+    required OverviewService that,
+    required String projectId,
+    required String entryId,
   });
 
   FormRulesView crateApiPipelinesPipelinesServiceFormRules({
@@ -3945,6 +3978,50 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       );
 
   @override
+  Future<FileChunkOutcome> crateApiFilesFileReaderReadChunk({
+    required FileReader that,
+    required String path,
+    required int offset,
+    required int length,
+    String? version,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFileReader(
+            that,
+            serializer,
+          );
+          sse_encode_String(path, serializer);
+          sse_encode_CastedPrimitive_u_64(offset, serializer);
+          sse_encode_CastedPrimitive_u_64(length, serializer);
+          sse_encode_opt_String(version, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 83,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_file_chunk_outcome,
+          decodeErrorData: sse_decode_core_failure,
+        ),
+        constMeta: kCrateApiFilesFileReaderReadChunkConstMeta,
+        argValues: [that, path, offset, length, version],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFilesFileReaderReadChunkConstMeta =>
+      const TaskConstMeta(
+        debugName: "FileReader_read_chunk",
+        argNames: ["that", "path", "offset", "length", "version"],
+      );
+
+  @override
   Future<FileTextOutcome> crateApiFilesFileReaderReadText({
     required FileReader that,
     required String path,
@@ -3961,7 +4038,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 83,
+            funcId: 84,
             port: port_,
           );
         },
@@ -3992,7 +4069,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 84)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 85)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4007,6 +4084,46 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
 
   TaskConstMeta get kCrateApiFilesFilesServiceClearConstMeta =>
       const TaskConstMeta(debugName: "FilesService_clear", argNames: ["that"]);
+
+  @override
+  Future<DirectoryOutcome> crateApiFilesFilesServiceDirectory({
+    required FilesService that,
+    required FileRootView root,
+    required String relativeDir,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFilesService(
+            that,
+            serializer,
+          );
+          sse_encode_box_autoadd_file_root_view(root, serializer);
+          sse_encode_String(relativeDir, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 86,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_directory_outcome,
+          decodeErrorData: sse_decode_core_failure,
+        ),
+        constMeta: kCrateApiFilesFilesServiceDirectoryConstMeta,
+        argValues: [that, root, relativeDir],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFilesFilesServiceDirectoryConstMeta =>
+      const TaskConstMeta(
+        debugName: "FilesService_directory",
+        argNames: ["that", "root", "relativeDir"],
+      );
 
   @override
   Future<LocateOutcome> crateApiFilesFilesServiceLocate({
@@ -4025,7 +4142,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 87,
             port: port_,
           );
         },
@@ -4060,7 +4177,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_file_location_view(location, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 86)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 88)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -4081,6 +4198,88 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       );
 
   @override
+  Future<LinkOutcome> crateApiFilesFilesServiceResolveLink({
+    required FilesService that,
+    required String projectId,
+    required String worktreeId,
+    required String href,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFilesService(
+            that,
+            serializer,
+          );
+          sse_encode_String(projectId, serializer);
+          sse_encode_String(worktreeId, serializer);
+          sse_encode_String(href, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 89,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_link_outcome,
+          decodeErrorData: sse_decode_core_failure,
+        ),
+        constMeta: kCrateApiFilesFilesServiceResolveLinkConstMeta,
+        argValues: [that, projectId, worktreeId, href],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFilesFilesServiceResolveLinkConstMeta =>
+      const TaskConstMeta(
+        debugName: "FilesService_resolve_link",
+        argNames: ["that", "projectId", "worktreeId", "href"],
+      );
+
+  @override
+  Future<RootsOutcome> crateApiFilesFilesServiceRoots({
+    required FilesService that,
+    required String projectId,
+    required String worktreeId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFilesService(
+            that,
+            serializer,
+          );
+          sse_encode_String(projectId, serializer);
+          sse_encode_String(worktreeId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 90,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_roots_outcome,
+          decodeErrorData: sse_decode_core_failure,
+        ),
+        constMeta: kCrateApiFilesFilesServiceRootsConstMeta,
+        argValues: [that, projectId, worktreeId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFilesFilesServiceRootsConstMeta =>
+      const TaskConstMeta(
+        debugName: "FilesService_roots",
+        argNames: ["that", "projectId", "worktreeId"],
+      );
+
+  @override
   void crateApiHomeHomeServiceBindChats({
     required HomeService that,
     required ChatsService chats,
@@ -4097,7 +4296,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             chats,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 87)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 91)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4133,7 +4332,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             overview,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 88)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 92)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4169,7 +4368,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             worktrees,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 89)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 93)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4204,7 +4403,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           );
           sse_encode_String(context, serializer);
           sse_encode_box_autoadd_home_inventory_view(inventory, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 90)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 94)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_CastedPrimitive_u_64,
@@ -4237,7 +4436,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_home_intent(intent, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 91)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 95)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_CastedPrimitive_u_64,
@@ -4270,7 +4469,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_home_intent(intent, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 92)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 96)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4306,7 +4505,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 93,
+            funcId: 97,
             port: port_,
           );
         },
@@ -4341,7 +4540,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_new_task_request(request, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 94)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 98)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_CastedPrimitive_u_64,
@@ -4376,7 +4575,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 95,
+              funcId: 99,
               port: port_,
             );
           },
@@ -4419,7 +4618,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 96,
+              funcId: 100,
               port: port_,
             );
           },
@@ -4454,7 +4653,11 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 97)!;
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 101,
+          )!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -4488,7 +4691,11 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_orchestrator_intent(intent, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 98)!;
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 102,
+          )!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_CastedPrimitive_u_64,
@@ -4521,7 +4728,11 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             serializer,
           );
           sse_encode_box_autoadd_orchestrator_intent(intent, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 99)!;
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 103,
+          )!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4557,7 +4768,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 100,
+            funcId: 104,
             port: port_,
           );
         },
@@ -4596,7 +4807,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 101,
+              funcId: 105,
               port: port_,
             );
           },
@@ -4634,7 +4845,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 102,
+            funcId: 106,
             port: port_,
           );
         },
@@ -4670,7 +4881,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 103,
+            funcId: 107,
             port: port_,
           );
         },
@@ -4714,7 +4925,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 104,
+            funcId: 108,
             port: port_,
           );
         },
@@ -4756,7 +4967,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 105,
+            funcId: 109,
             port: port_,
           );
         },
@@ -4791,7 +5002,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 106,
+            funcId: 110,
           )!;
         },
         codec: SseCodec(
@@ -4826,7 +5037,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 107,
+            funcId: 111,
             port: port_,
           );
         },
@@ -4862,7 +5073,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 108,
+            funcId: 112,
             port: port_,
           );
         },
@@ -4898,7 +5109,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 109,
+            funcId: 113,
             port: port_,
           );
         },
@@ -4936,7 +5147,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 110,
+            funcId: 114,
             port: port_,
           );
         },
@@ -4975,7 +5186,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 111,
+              funcId: 115,
               port: port_,
             );
           },
@@ -5013,7 +5224,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 112,
+            funcId: 116,
             port: port_,
           );
         },
@@ -5035,6 +5246,46 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       );
 
   @override
+  Future<ChatRefView?> crateApiOverviewOverviewServiceWorkEntryChat({
+    required OverviewService that,
+    required String projectId,
+    required String entryId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerOverviewService(
+            that,
+            serializer,
+          );
+          sse_encode_String(projectId, serializer);
+          sse_encode_String(entryId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 117,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_box_autoadd_chat_ref_view,
+          decodeErrorData: sse_decode_core_failure,
+        ),
+        constMeta: kCrateApiOverviewOverviewServiceWorkEntryChatConstMeta,
+        argValues: [that, projectId, entryId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiOverviewOverviewServiceWorkEntryChatConstMeta =>
+      const TaskConstMeta(
+        debugName: "OverviewService_work_entry_chat",
+        argNames: ["that", "projectId", "entryId"],
+      );
+
+  @override
   FormRulesView crateApiPipelinesPipelinesServiceFormRules({
     required PipelinesService that,
     required DispatchFormView form,
@@ -5053,7 +5304,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 113,
+            funcId: 118,
           )!;
         },
         codec: SseCodec(
@@ -5090,7 +5341,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 114,
+            funcId: 119,
           )!;
         },
         codec: SseCodec(
@@ -5127,7 +5378,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 115,
+            funcId: 120,
           )!;
         },
         codec: SseCodec(
@@ -5164,7 +5415,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 116,
+            funcId: 121,
             port: port_,
           );
         },
@@ -5207,7 +5458,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 117,
+              funcId: 122,
               port: port_,
             );
           },
@@ -5250,7 +5501,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 118,
+              funcId: 123,
               port: port_,
             );
           },
@@ -5295,7 +5546,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 119,
+              funcId: 124,
               port: port_,
             );
           },
@@ -5335,7 +5586,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 120,
+            funcId: 125,
           )!;
         },
         codec: SseCodec(
@@ -5372,7 +5623,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 121,
+            funcId: 126,
           )!;
         },
         codec: SseCodec(
@@ -5409,7 +5660,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 122,
+            funcId: 127,
             port: port_,
           );
         },
@@ -5448,7 +5699,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 123,
+              funcId: 128,
               port: port_,
             );
           },
@@ -5488,7 +5739,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 124,
+            funcId: 129,
             port: port_,
           );
         },
@@ -5527,7 +5778,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 125,
+              funcId: 130,
               port: port_,
             );
           },
@@ -5563,7 +5814,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 126,
+            funcId: 131,
           )!;
         },
         codec: SseCodec(
@@ -5600,7 +5851,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 127,
+            funcId: 132,
           )!;
         },
         codec: SseCodec(
@@ -5637,7 +5888,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 128,
+            funcId: 133,
             port: port_,
           );
         },
@@ -5673,7 +5924,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 129,
+            funcId: 134,
             port: port_,
           );
         },
@@ -5709,7 +5960,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 130,
+            funcId: 135,
             port: port_,
           );
         },
@@ -5747,7 +5998,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 131,
+            funcId: 136,
             port: port_,
           );
         },
@@ -5785,7 +6036,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 132,
+            funcId: 137,
             port: port_,
           );
         },
@@ -5821,7 +6072,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 133,
+            funcId: 138,
             port: port_,
           );
         },
@@ -5861,7 +6112,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 134,
+            funcId: 139,
             port: port_,
           );
         },
@@ -5901,7 +6152,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 135,
+            funcId: 140,
             port: port_,
           );
         },
@@ -5941,7 +6192,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 136,
+              funcId: 141,
               port: port_,
             );
           },
@@ -5979,7 +6230,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 137,
+            funcId: 142,
             port: port_,
           );
         },
@@ -6017,7 +6268,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 138,
+            funcId: 143,
             port: port_,
           );
         },
@@ -6053,7 +6304,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 139,
+            funcId: 144,
             port: port_,
           );
         },
@@ -6093,7 +6344,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 140,
+            funcId: 145,
             port: port_,
           );
         },
@@ -6129,7 +6380,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 141,
+            funcId: 146,
             port: port_,
           );
         },
@@ -6169,7 +6420,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 142,
+            funcId: 147,
           )!;
         },
         codec: SseCodec(
@@ -6204,7 +6455,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 143,
+            funcId: 148,
             port: port_,
           );
         },
@@ -6244,7 +6495,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 144,
+            funcId: 149,
             port: port_,
           );
         },
@@ -6286,7 +6537,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 145,
+            funcId: 150,
             port: port_,
           );
         },
@@ -6322,7 +6573,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 146,
+            funcId: 151,
             port: port_,
           );
         },
@@ -6362,7 +6613,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 147,
+            funcId: 152,
             port: port_,
           );
         },
@@ -6401,7 +6652,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 148,
+              funcId: 153,
               port: port_,
             );
           },
@@ -6441,7 +6692,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 149,
+            funcId: 154,
             port: port_,
           );
         },
@@ -6485,7 +6736,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 150,
+            funcId: 155,
             port: port_,
           );
         },
@@ -6525,7 +6776,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 151,
+            funcId: 156,
           )!;
         },
         codec: SseCodec(
@@ -6562,7 +6813,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 152,
+            funcId: 157,
           )!;
         },
         codec: SseCodec(
@@ -6599,7 +6850,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 153,
+            funcId: 158,
           )!;
         },
         codec: SseCodec(
@@ -6636,7 +6887,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 154,
+            funcId: 159,
             port: port_,
           );
         },
@@ -6675,7 +6926,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 155,
+              funcId: 160,
               port: port_,
             );
           },
@@ -6707,7 +6958,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 156,
+            funcId: 161,
             port: port_,
           );
         },
@@ -6734,7 +6985,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 157,
+            funcId: 162,
             port: port_,
           );
         },
@@ -6764,7 +7015,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 158,
+            funcId: 163,
             port: port_,
           );
         },
@@ -6791,7 +7042,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 159,
+            funcId: 164,
             port: port_,
           );
         },
@@ -6819,7 +7070,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 160,
+            funcId: 165,
             port: port_,
           );
         },
@@ -6849,7 +7100,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 161,
+            funcId: 166,
             port: port_,
           );
         },
@@ -8374,6 +8625,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  FileRootView dco_decode_box_autoadd_file_root_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_file_root_view(raw);
+  }
+
+  @protected
   FileTabView dco_decode_box_autoadd_file_tab_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_file_tab_view(raw);
@@ -8969,8 +9226,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   ChatHeaderView dco_decode_chat_header_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 25)
-      throw Exception('unexpected arr length: expect 25 but see ${arr.length}');
+    if (arr.length != 26)
+      throw Exception('unexpected arr length: expect 26 but see ${arr.length}');
     return ChatHeaderView(
       revision: dco_decode_CastedPrimitive_i_64(arr[0]),
       transcriptRevision: dco_decode_CastedPrimitive_i_64(arr[1]),
@@ -8997,6 +9254,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       feedbackSeeds: dco_decode_list_feedback_seed_view(arr[22]),
       questions: dco_decode_list_question_view(arr[23]),
       bot: dco_decode_opt_box_autoadd_bot_identity_view(arr[24]),
+      promptSuggestion: dco_decode_opt_String(arr[25]),
     );
   }
 
@@ -9475,27 +9733,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  CoworkChatView dco_decode_cowork_chat_view(dynamic raw) {
+  CoworkEntryView dco_decode_cowork_entry_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
-    return CoworkChatView(
-      chatId: dco_decode_String(arr[0]),
-      unread: dco_decode_bool(arr[1]),
-      working: dco_decode_bool(arr[2]),
-    );
-  }
-
-  @protected
-  CoworkScopeView dco_decode_cowork_scope_view(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return CoworkScopeView(
-      scopeKey: dco_decode_String(arr[0]),
-      chats: dco_decode_list_cowork_chat_view(arr[1]),
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return CoworkEntryView(
+      projectId: dco_decode_String(arr[0]),
+      id: dco_decode_String(arr[1]),
+      title: dco_decode_String(arr[2]),
+      unread: dco_decode_bool(arr[3]),
+      working: dco_decode_bool(arr[4]),
+      notificationSpaceId: dco_decode_opt_String(arr[5]),
     );
   }
 
@@ -9582,6 +9831,37 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       insertions: dco_decode_opt_CastedPrimitive_i_64(arr[5]),
       deletions: dco_decode_opt_CastedPrimitive_i_64(arr[6]),
     );
+  }
+
+  @protected
+  DirectoryEntryView dco_decode_directory_entry_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return DirectoryEntryView(
+      name: dco_decode_String(arr[0]),
+      relativePath: dco_decode_String(arr[1]),
+      isDirectory: dco_decode_bool(arr[2]),
+      isIgnored: dco_decode_bool(arr[3]),
+    );
+  }
+
+  @protected
+  DirectoryOutcome dco_decode_directory_outcome(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return DirectoryOutcome_Entries(
+          entries: dco_decode_list_directory_entry_view(raw[1]),
+        );
+      case 1:
+        return DirectoryOutcome_Problem(
+          problem: dco_decode_file_problem(raw[1]),
+        );
+      default:
+        throw Exception("unreachable");
+    }
   }
 
   @protected
@@ -9756,6 +10036,31 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  FileChunkOutcome dco_decode_file_chunk_outcome(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return FileChunkOutcome_Chunk(
+          bytes: dco_decode_list_prim_u_8_strict(raw[1]),
+          sizeBytes: dco_decode_CastedPrimitive_u_64(raw[2]),
+          version: dco_decode_String(raw[3]),
+        );
+      case 1:
+        return FileChunkOutcome_TooLarge(
+          maxBytes: dco_decode_CastedPrimitive_u_64(raw[1]),
+        );
+      case 2:
+        return FileChunkOutcome_Changed();
+      case 3:
+        return FileChunkOutcome_Problem(
+          problem: dco_decode_file_problem(raw[1]),
+        );
+      default:
+        throw Exception("unreachable");
+    }
+  }
+
+  @protected
   FileDiffView dco_decode_file_diff_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -9815,6 +10120,22 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   FileProblem dco_decode_file_problem(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return FileProblem.values[raw as int];
+  }
+
+  @protected
+  FileRootView dco_decode_file_root_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return FileRootView(
+      projectId: dco_decode_String(arr[0]),
+      worktreeId: dco_decode_String(arr[1]),
+      id: dco_decode_String(arr[2]),
+      name: dco_decode_String(arr[3]),
+      path: dco_decode_String(arr[4]),
+      separator: dco_decode_String(arr[5]),
+    );
   }
 
   @protected
@@ -10418,6 +10739,23 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  LinkOutcome dco_decode_link_outcome(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return LinkOutcome_Located(
+          location: dco_decode_box_autoadd_file_location_view(raw[1]),
+        );
+      case 1:
+        return LinkOutcome_NotFound();
+      case 2:
+        return LinkOutcome_Problem(problem: dco_decode_file_problem(raw[1]));
+      default:
+        throw Exception("unreachable");
+    }
+  }
+
+  @protected
   LinkPhase dco_decode_link_phase(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return LinkPhase.values[raw as int];
@@ -10518,15 +10856,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  List<CoworkChatView> dco_decode_list_cowork_chat_view(dynamic raw) {
+  List<CoworkEntryView> dco_decode_list_cowork_entry_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_cowork_chat_view).toList();
-  }
-
-  @protected
-  List<CoworkScopeView> dco_decode_list_cowork_scope_view(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_cowork_scope_view).toList();
+    return (raw as List<dynamic>).map(dco_decode_cowork_entry_view).toList();
   }
 
   @protected
@@ -10539,6 +10871,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   List<DiffLineView> dco_decode_list_diff_line_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_diff_line_view).toList();
+  }
+
+  @protected
+  List<DirectoryEntryView> dco_decode_list_directory_entry_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_directory_entry_view).toList();
   }
 
   @protected
@@ -10575,6 +10913,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   List<FileGroupView> dco_decode_list_file_group_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_file_group_view).toList();
+  }
+
+  @protected
+  List<FileRootView> dco_decode_list_file_root_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_file_root_view).toList();
   }
 
   @protected
@@ -10681,16 +11025,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   List<NewTaskView> dco_decode_list_new_task_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_new_task_view).toList();
-  }
-
-  @protected
-  List<NotificationSpaceView> dco_decode_list_notification_space_view(
-    dynamic raw,
-  ) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>)
-        .map(dco_decode_notification_space_view)
-        .toList();
   }
 
   @protected
@@ -11330,18 +11664,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   NoticeCode dco_decode_notice_code(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return NoticeCode.values[raw as int];
-  }
-
-  @protected
-  NotificationSpaceView dco_decode_notification_space_view(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return NotificationSpaceView(
-      chatId: dco_decode_String(arr[0]),
-      spaceId: dco_decode_String(arr[1]),
-    );
   }
 
   @protected
@@ -12045,10 +12367,10 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       catalogRevision: dco_decode_CastedPrimitive_u_64(arr[16]),
       catalog: dco_decode_list_chat_ref_view(arr[17]),
       catalogWorkspaces: dco_decode_list_catalog_workspace_view(arr[18]),
-      cowork: dco_decode_list_cowork_scope_view(arr[19]),
-      hasRecents: dco_decode_bool(arr[20]),
-      recents: dco_decode_list_recents_view(arr[21]),
-      notificationSpaces: dco_decode_list_notification_space_view(arr[22]),
+      coworkEntries: dco_decode_list_cowork_entry_view(arr[19]),
+      failedEntryReads: dco_decode_u_32(arr[20]),
+      hasRecents: dco_decode_bool(arr[21]),
+      recents: dco_decode_list_recents_view(arr[22]),
       skippedWorktrees: dco_decode_list_skipped_worktree_view(arr[23]),
     );
   }
@@ -13213,6 +13535,21 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       turn: dco_decode_CastedPrimitive_u_64(arr[0]),
       rev: dco_decode_CastedPrimitive_u_64(arr[1]),
     );
+  }
+
+  @protected
+  RootsOutcome dco_decode_roots_outcome(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    switch (raw[0]) {
+      case 0:
+        return RootsOutcome_Roots(
+          roots: dco_decode_list_file_root_view(raw[1]),
+        );
+      case 1:
+        return RootsOutcome_Problem(problem: dco_decode_file_problem(raw[1]));
+      default:
+        throw Exception("unreachable");
+    }
   }
 
   @protected
@@ -15841,6 +16178,14 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  FileRootView sse_decode_box_autoadd_file_root_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_file_root_view(deserializer));
+  }
+
+  @protected
   FileTabView sse_decode_box_autoadd_file_tab_view(
     SseDeserializer deserializer,
   ) {
@@ -16584,6 +16929,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_feedbackSeeds = sse_decode_list_feedback_seed_view(deserializer);
     var var_questions = sse_decode_list_question_view(deserializer);
     var var_bot = sse_decode_opt_box_autoadd_bot_identity_view(deserializer);
+    var var_promptSuggestion = sse_decode_opt_String(deserializer);
     return ChatHeaderView(
       revision: var_revision,
       transcriptRevision: var_transcriptRevision,
@@ -16610,6 +16956,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       feedbackSeeds: var_feedbackSeeds,
       questions: var_questions,
       bot: var_bot,
+      promptSuggestion: var_promptSuggestion,
     );
   }
 
@@ -17203,24 +17550,22 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  CoworkChatView sse_decode_cowork_chat_view(SseDeserializer deserializer) {
+  CoworkEntryView sse_decode_cowork_entry_view(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_chatId = sse_decode_String(deserializer);
+    var var_projectId = sse_decode_String(deserializer);
+    var var_id = sse_decode_String(deserializer);
+    var var_title = sse_decode_String(deserializer);
     var var_unread = sse_decode_bool(deserializer);
     var var_working = sse_decode_bool(deserializer);
-    return CoworkChatView(
-      chatId: var_chatId,
+    var var_notificationSpaceId = sse_decode_opt_String(deserializer);
+    return CoworkEntryView(
+      projectId: var_projectId,
+      id: var_id,
+      title: var_title,
       unread: var_unread,
       working: var_working,
+      notificationSpaceId: var_notificationSpaceId,
     );
-  }
-
-  @protected
-  CoworkScopeView sse_decode_cowork_scope_view(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_scopeKey = sse_decode_String(deserializer);
-    var var_chats = sse_decode_list_cowork_chat_view(deserializer);
-    return CoworkScopeView(scopeKey: var_scopeKey, chats: var_chats);
   }
 
   @protected
@@ -17316,6 +17661,40 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       insertions: var_insertions,
       deletions: var_deletions,
     );
+  }
+
+  @protected
+  DirectoryEntryView sse_decode_directory_entry_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_name = sse_decode_String(deserializer);
+    var var_relativePath = sse_decode_String(deserializer);
+    var var_isDirectory = sse_decode_bool(deserializer);
+    var var_isIgnored = sse_decode_bool(deserializer);
+    return DirectoryEntryView(
+      name: var_name,
+      relativePath: var_relativePath,
+      isDirectory: var_isDirectory,
+      isIgnored: var_isIgnored,
+    );
+  }
+
+  @protected
+  DirectoryOutcome sse_decode_directory_outcome(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        var var_entries = sse_decode_list_directory_entry_view(deserializer);
+        return DirectoryOutcome_Entries(entries: var_entries);
+      case 1:
+        var var_problem = sse_decode_file_problem(deserializer);
+        return DirectoryOutcome_Problem(problem: var_problem);
+      default:
+        throw UnimplementedError('');
+    }
   }
 
   @protected
@@ -17505,6 +17884,34 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  FileChunkOutcome sse_decode_file_chunk_outcome(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        var var_bytes = sse_decode_list_prim_u_8_strict(deserializer);
+        var var_sizeBytes = sse_decode_CastedPrimitive_u_64(deserializer);
+        var var_version = sse_decode_String(deserializer);
+        return FileChunkOutcome_Chunk(
+          bytes: var_bytes,
+          sizeBytes: var_sizeBytes,
+          version: var_version,
+        );
+      case 1:
+        var var_maxBytes = sse_decode_CastedPrimitive_u_64(deserializer);
+        return FileChunkOutcome_TooLarge(maxBytes: var_maxBytes);
+      case 2:
+        return FileChunkOutcome_Changed();
+      case 3:
+        var var_problem = sse_decode_file_problem(deserializer);
+        return FileChunkOutcome_Problem(problem: var_problem);
+      default:
+        throw UnimplementedError('');
+    }
+  }
+
+  @protected
   FileDiffView sse_decode_file_diff_view(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_phase = sse_decode_diff_phase(deserializer);
@@ -17566,6 +17973,25 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return FileProblem.values[inner];
+  }
+
+  @protected
+  FileRootView sse_decode_file_root_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_projectId = sse_decode_String(deserializer);
+    var var_worktreeId = sse_decode_String(deserializer);
+    var var_id = sse_decode_String(deserializer);
+    var var_name = sse_decode_String(deserializer);
+    var var_path = sse_decode_String(deserializer);
+    var var_separator = sse_decode_String(deserializer);
+    return FileRootView(
+      projectId: var_projectId,
+      worktreeId: var_worktreeId,
+      id: var_id,
+      name: var_name,
+      path: var_path,
+      separator: var_separator,
+    );
   }
 
   @protected
@@ -18225,6 +18651,27 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  LinkOutcome sse_decode_link_outcome(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        var var_location = sse_decode_box_autoadd_file_location_view(
+          deserializer,
+        );
+        return LinkOutcome_Located(location: var_location);
+      case 1:
+        return LinkOutcome_NotFound();
+      case 2:
+        var var_problem = sse_decode_file_problem(deserializer);
+        return LinkOutcome_Problem(problem: var_problem);
+      default:
+        throw UnimplementedError('');
+    }
+  }
+
+  @protected
   LinkPhase sse_decode_link_phase(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
@@ -18438,29 +18885,15 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  List<CoworkChatView> sse_decode_list_cowork_chat_view(
+  List<CoworkEntryView> sse_decode_list_cowork_entry_view(
     SseDeserializer deserializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
     var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <CoworkChatView>[];
+    var ans_ = <CoworkEntryView>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_cowork_chat_view(deserializer));
-    }
-    return ans_;
-  }
-
-  @protected
-  List<CoworkScopeView> sse_decode_list_cowork_scope_view(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <CoworkScopeView>[];
-    for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_cowork_scope_view(deserializer));
+      ans_.add(sse_decode_cowork_entry_view(deserializer));
     }
     return ans_;
   }
@@ -18489,6 +18922,20 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var ans_ = <DiffLineView>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_diff_line_view(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<DirectoryEntryView> sse_decode_list_directory_entry_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <DirectoryEntryView>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_directory_entry_view(deserializer));
     }
     return ans_;
   }
@@ -18569,6 +19016,20 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var ans_ = <FileGroupView>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_file_group_view(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<FileRootView> sse_decode_list_file_root_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <FileRootView>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_file_root_view(deserializer));
     }
     return ans_;
   }
@@ -18799,20 +19260,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var ans_ = <NewTaskView>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_new_task_view(deserializer));
-    }
-    return ans_;
-  }
-
-  @protected
-  List<NotificationSpaceView> sse_decode_list_notification_space_view(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <NotificationSpaceView>[];
-    for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_notification_space_view(deserializer));
     }
     return ans_;
   }
@@ -19986,16 +20433,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  NotificationSpaceView sse_decode_notification_space_view(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_chatId = sse_decode_String(deserializer);
-    var var_spaceId = sse_decode_String(deserializer);
-    return NotificationSpaceView(chatId: var_chatId, spaceId: var_spaceId);
-  }
-
-  @protected
   OAuthStart sse_decode_o_auth_start(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_authorizeUrl = sse_decode_String(deserializer);
@@ -21138,12 +21575,10 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_catalogWorkspaces = sse_decode_list_catalog_workspace_view(
       deserializer,
     );
-    var var_cowork = sse_decode_list_cowork_scope_view(deserializer);
+    var var_coworkEntries = sse_decode_list_cowork_entry_view(deserializer);
+    var var_failedEntryReads = sse_decode_u_32(deserializer);
     var var_hasRecents = sse_decode_bool(deserializer);
     var var_recents = sse_decode_list_recents_view(deserializer);
-    var var_notificationSpaces = sse_decode_list_notification_space_view(
-      deserializer,
-    );
     var var_skippedWorktrees = sse_decode_list_skipped_worktree_view(
       deserializer,
     );
@@ -21167,10 +21602,10 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       catalogRevision: var_catalogRevision,
       catalog: var_catalog,
       catalogWorkspaces: var_catalogWorkspaces,
-      cowork: var_cowork,
+      coworkEntries: var_coworkEntries,
+      failedEntryReads: var_failedEntryReads,
       hasRecents: var_hasRecents,
       recents: var_recents,
-      notificationSpaces: var_notificationSpaces,
       skippedWorktrees: var_skippedWorktrees,
     );
   }
@@ -22499,6 +22934,23 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_turn = sse_decode_CastedPrimitive_u_64(deserializer);
     var var_rev = sse_decode_CastedPrimitive_u_64(deserializer);
     return ResultsRef(turn: var_turn, rev: var_rev);
+  }
+
+  @protected
+  RootsOutcome sse_decode_roots_outcome(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var tag_ = sse_decode_i_32(deserializer);
+    switch (tag_) {
+      case 0:
+        var var_roots = sse_decode_list_file_root_view(deserializer);
+        return RootsOutcome_Roots(roots: var_roots);
+      case 1:
+        var var_problem = sse_decode_file_problem(deserializer);
+        return RootsOutcome_Problem(problem: var_problem);
+      default:
+        throw UnimplementedError('');
+    }
   }
 
   @protected
@@ -25400,6 +25852,15 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_file_root_view(
+    FileRootView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_file_root_view(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_file_tab_view(
     FileTabView self,
     SseSerializer serializer,
@@ -26181,6 +26642,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_list_feedback_seed_view(self.feedbackSeeds, serializer);
     sse_encode_list_question_view(self.questions, serializer);
     sse_encode_opt_box_autoadd_bot_identity_view(self.bot, serializer);
+    sse_encode_opt_String(self.promptSuggestion, serializer);
   }
 
   @protected
@@ -26656,24 +27118,17 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  void sse_encode_cowork_chat_view(
-    CoworkChatView self,
+  void sse_encode_cowork_entry_view(
+    CoworkEntryView self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.chatId, serializer);
+    sse_encode_String(self.projectId, serializer);
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.title, serializer);
     sse_encode_bool(self.unread, serializer);
     sse_encode_bool(self.working, serializer);
-  }
-
-  @protected
-  void sse_encode_cowork_scope_view(
-    CoworkScopeView self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.scopeKey, serializer);
-    sse_encode_list_cowork_chat_view(self.chats, serializer);
+    sse_encode_opt_String(self.notificationSpaceId, serializer);
   }
 
   @protected
@@ -26747,6 +27202,34 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_bool(self.committed, serializer);
     sse_encode_opt_CastedPrimitive_i_64(self.insertions, serializer);
     sse_encode_opt_CastedPrimitive_i_64(self.deletions, serializer);
+  }
+
+  @protected
+  void sse_encode_directory_entry_view(
+    DirectoryEntryView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.name, serializer);
+    sse_encode_String(self.relativePath, serializer);
+    sse_encode_bool(self.isDirectory, serializer);
+    sse_encode_bool(self.isIgnored, serializer);
+  }
+
+  @protected
+  void sse_encode_directory_outcome(
+    DirectoryOutcome self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case DirectoryOutcome_Entries(entries: final entries):
+        sse_encode_i_32(0, serializer);
+        sse_encode_list_directory_entry_view(entries, serializer);
+      case DirectoryOutcome_Problem(problem: final problem):
+        sse_encode_i_32(1, serializer);
+        sse_encode_file_problem(problem, serializer);
+    }
   }
 
   @protected
@@ -26912,6 +27395,33 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_file_chunk_outcome(
+    FileChunkOutcome self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case FileChunkOutcome_Chunk(
+        bytes: final bytes,
+        sizeBytes: final sizeBytes,
+        version: final version,
+      ):
+        sse_encode_i_32(0, serializer);
+        sse_encode_list_prim_u_8_strict(bytes, serializer);
+        sse_encode_CastedPrimitive_u_64(sizeBytes, serializer);
+        sse_encode_String(version, serializer);
+      case FileChunkOutcome_TooLarge(maxBytes: final maxBytes):
+        sse_encode_i_32(1, serializer);
+        sse_encode_CastedPrimitive_u_64(maxBytes, serializer);
+      case FileChunkOutcome_Changed():
+        sse_encode_i_32(2, serializer);
+      case FileChunkOutcome_Problem(problem: final problem):
+        sse_encode_i_32(3, serializer);
+        sse_encode_file_problem(problem, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_file_diff_view(FileDiffView self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_diff_phase(self.phase, serializer);
@@ -26960,6 +27470,17 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   void sse_encode_file_problem(FileProblem self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_file_root_view(FileRootView self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.projectId, serializer);
+    sse_encode_String(self.worktreeId, serializer);
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.name, serializer);
+    sse_encode_String(self.path, serializer);
+    sse_encode_String(self.separator, serializer);
   }
 
   @protected
@@ -27485,6 +28006,21 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
+  void sse_encode_link_outcome(LinkOutcome self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case LinkOutcome_Located(location: final location):
+        sse_encode_i_32(0, serializer);
+        sse_encode_box_autoadd_file_location_view(location, serializer);
+      case LinkOutcome_NotFound():
+        sse_encode_i_32(1, serializer);
+      case LinkOutcome_Problem(problem: final problem):
+        sse_encode_i_32(2, serializer);
+        sse_encode_file_problem(problem, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_link_phase(LinkPhase self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
@@ -27668,26 +28204,14 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   }
 
   @protected
-  void sse_encode_list_cowork_chat_view(
-    List<CoworkChatView> self,
+  void sse_encode_list_cowork_entry_view(
+    List<CoworkEntryView> self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
-      sse_encode_cowork_chat_view(item, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_list_cowork_scope_view(
-    List<CoworkScopeView> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    for (final item in self) {
-      sse_encode_cowork_scope_view(item, serializer);
+      sse_encode_cowork_entry_view(item, serializer);
     }
   }
 
@@ -27712,6 +28236,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_diff_line_view(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_directory_entry_view(
+    List<DirectoryEntryView> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_directory_entry_view(item, serializer);
     }
   }
 
@@ -27781,6 +28317,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_file_group_view(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_file_root_view(
+    List<FileRootView> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_file_root_view(item, serializer);
     }
   }
 
@@ -27985,18 +28533,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_new_task_view(item, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_list_notification_space_view(
-    List<NotificationSpaceView> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    for (final item in self) {
-      sse_encode_notification_space_view(item, serializer);
     }
   }
 
@@ -28974,16 +29510,6 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   void sse_encode_notice_code(NoticeCode self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
-  void sse_encode_notification_space_view(
-    NotificationSpaceView self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.chatId, serializer);
-    sse_encode_String(self.spaceId, serializer);
   }
 
   @protected
@@ -30101,13 +30627,10 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_CastedPrimitive_u_64(self.catalogRevision, serializer);
     sse_encode_list_chat_ref_view(self.catalog, serializer);
     sse_encode_list_catalog_workspace_view(self.catalogWorkspaces, serializer);
-    sse_encode_list_cowork_scope_view(self.cowork, serializer);
+    sse_encode_list_cowork_entry_view(self.coworkEntries, serializer);
+    sse_encode_u_32(self.failedEntryReads, serializer);
     sse_encode_bool(self.hasRecents, serializer);
     sse_encode_list_recents_view(self.recents, serializer);
-    sse_encode_list_notification_space_view(
-      self.notificationSpaces,
-      serializer,
-    );
     sse_encode_list_skipped_worktree_view(self.skippedWorktrees, serializer);
   }
 
@@ -31170,6 +31693,19 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_CastedPrimitive_u_64(self.turn, serializer);
     sse_encode_CastedPrimitive_u_64(self.rev, serializer);
+  }
+
+  @protected
+  void sse_encode_roots_outcome(RootsOutcome self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    switch (self) {
+      case RootsOutcome_Roots(roots: final roots):
+        sse_encode_i_32(0, serializer);
+        sse_encode_list_file_root_view(roots, serializer);
+      case RootsOutcome_Problem(problem: final problem):
+        sse_encode_i_32(1, serializer);
+        sse_encode_file_problem(problem, serializer);
+    }
   }
 
   @protected
@@ -32850,6 +33386,21 @@ class FileReaderImpl extends RustOpaque implements FileReader {
       .api
       .crateApiFilesFileReaderReadBytes(that: this, path: path);
 
+  /// Up to `length` bytes of `path` from `offset`, for a download.
+  /// `version` is the first chunk's, so a change mid-way is noticed.
+  Future<FileChunkOutcome> readChunk({
+    required String path,
+    required int offset,
+    required int length,
+    String? version,
+  }) => CoreBridge.instance.api.crateApiFilesFileReaderReadChunk(
+    that: this,
+    path: path,
+    offset: offset,
+    length: length,
+    version: version,
+  );
+
   /// `path` (under the root) as text; an image is unsupported.
   Future<FileTextOutcome> readText({required String path}) => CoreBridge
       .instance
@@ -32880,6 +33431,17 @@ class FilesServiceImpl extends RustOpaque implements FilesService {
   void clear() =>
       CoreBridge.instance.api.crateApiFilesFilesServiceClear(that: this);
 
+  /// The entries of `relative_dir` under `root` (empty for the root), in
+  /// the computer's order.
+  Future<DirectoryOutcome> directory({
+    required FileRootView root,
+    required String relativeDir,
+  }) => CoreBridge.instance.api.crateApiFilesFilesServiceDirectory(
+    that: this,
+    root: root,
+    relativeDir: relativeDir,
+  );
+
   /// Finds which of its worktree's roots holds `tab` (roots are read
   /// once per worktree until `clear`). Fails when the core shut down,
   /// and `account_changed` once the account it was built in was left,
@@ -32894,6 +33456,33 @@ class FilesServiceImpl extends RustOpaque implements FilesService {
       .instance
       .api
       .crateApiFilesFilesServiceReader(that: this, location: location);
+
+  /// Finds the file `href`, an agent's transcript link, names in a
+  /// worktree (a line suffix such as `:12` is dropped). Fails when the
+  /// core shut down, and `account_changed` once the account it was built
+  /// in was left.
+  Future<LinkOutcome> resolveLink({
+    required String projectId,
+    required String worktreeId,
+    required String href,
+  }) => CoreBridge.instance.api.crateApiFilesFilesServiceResolveLink(
+    that: this,
+    projectId: projectId,
+    worktreeId: worktreeId,
+    href: href,
+  );
+
+  /// A worktree's roots, read again each call. Fails when the core shut
+  /// down, and `account_changed` once the account it was built in was
+  /// left.
+  Future<RootsOutcome> roots({
+    required String projectId,
+    required String worktreeId,
+  }) => CoreBridge.instance.api.crateApiFilesFilesServiceRoots(
+    that: this,
+    projectId: projectId,
+    worktreeId: worktreeId,
+  );
 }
 
 @sealed
@@ -33127,6 +33716,19 @@ class OverviewServiceImpl extends RustOpaque implements OverviewService {
   /// starts finished (at once when offline).
   Future<OverviewView> watchOverview() => CoreBridge.instance.api
       .crateApiOverviewOverviewServiceWatchOverview(that: this);
+
+  /// The chat a Cowork Work Entry row opens: the entry's active chat,
+  /// else its first open one, or `None` when it holds no open chat.
+  ///
+  /// Resolves when settled, with the read.
+  Future<ChatRefView?> workEntryChat({
+    required String projectId,
+    required String entryId,
+  }) => CoreBridge.instance.api.crateApiOverviewOverviewServiceWorkEntryChat(
+    that: this,
+    projectId: projectId,
+    entryId: entryId,
+  );
 }
 
 @sealed

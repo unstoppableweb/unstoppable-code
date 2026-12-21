@@ -22,6 +22,7 @@ import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/activity/pipeline_run_display.dart';
 import 'package:mobile/ui/core/activity/pr_check_display.dart';
 import 'package:mobile/ui/core/activity/pr_merge_queue_display.dart';
+import 'package:mobile/ui/core/files/browse_files_row.dart';
 import 'package:mobile/ui/core/files/changed_files_grouping.dart';
 import 'package:mobile/ui/core/files/changed_files_tab.dart';
 import 'package:mobile/ui/core/files/changed_files_load_status.dart';
@@ -50,6 +51,7 @@ class WorktreeActivitySidebar extends StatefulWidget {
     this.changedFilesStatus = ChangedFilesLoadStatus.loaded,
     this.onRetryChangedFiles,
     required this.onOpenDiff,
+    this.onBrowseFiles,
     this.onOpenPipelinePicker,
     this.onOpenPipelineRun,
     this.pipelineRuns,
@@ -82,6 +84,9 @@ class WorktreeActivitySidebar extends StatefulWidget {
   final ChangedFilesLoadStatus changedFilesStatus;
   final VoidCallback? onRetryChangedFiles;
   final ValueChanged<RemoteChangedFile> onOpenDiff;
+
+  /// Opens the worktree's file browser; null hides its row.
+  final VoidCallback? onBrowseFiles;
   final VoidCallback? onOpenPipelinePicker;
   final ValueChanged<RemotePipelineRun>? onOpenPipelineRun;
   final List<RemotePipelineRun>? pipelineRuns;
@@ -147,11 +152,21 @@ class _WorktreeActivitySidebarState extends State<WorktreeActivitySidebar> {
                           onChecksExpandedChanged: (key, expanded) =>
                               setState(() => _checksExpanded[key] = expanded),
                         ),
-                        ChangedFilesTab(
-                          onOpenDiff: widget.onOpenDiff,
-                          status: widget.changedFilesStatus,
-                          onRetry: widget.onRetryChangedFiles,
-                          sections: widget.changedFileSections,
+                        Column(
+                          children: [
+                            if (widget.onBrowseFiles case final browse?) ...[
+                              BrowseFilesRow(onTap: browse),
+                              const Divider(height: 1),
+                            ],
+                            Expanded(
+                              child: ChangedFilesTab(
+                                onOpenDiff: widget.onOpenDiff,
+                                status: widget.changedFilesStatus,
+                                onRetry: widget.onRetryChangedFiles,
+                                sections: widget.changedFileSections,
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),

@@ -1,8 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:mobile/services/downloads_platform.dart';
+import 'package:mobile/ui/core/file_viewer/file_download_model.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_screen.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_view_model.dart';
+import 'package:path_provider/path_provider.dart';
 import '../chats_view_model.dart';
 import 'files_model.dart';
 
@@ -14,10 +17,14 @@ class DeviceFileScreen extends StatefulWidget {
     super.key,
     required this.model,
     required this.location,
+    this.downloads = const MethodChannelDownloadsPlatform(),
   });
 
   final DeviceChatsViewModel model;
   final ComputerFileLocation location;
+
+  /// Where downloads of files the viewer cannot preview go.
+  final DownloadsPlatform downloads;
 
   @override
   State<DeviceFileScreen> createState() => _DeviceFileScreenState();
@@ -28,6 +35,13 @@ class _DeviceFileScreenState extends State<DeviceFileScreen> {
     source: widget.location.source,
     path: widget.location.path,
     online: widget.model.online,
+  );
+  late final FileDownloadModel _download = FileDownloadModel(
+    source: widget.location.source,
+    path: _file.path,
+    fileName: _file.fileName,
+    platform: widget.downloads,
+    temporaryDirectory: getTemporaryDirectory,
   );
 
   @override
@@ -41,6 +55,7 @@ class _DeviceFileScreenState extends State<DeviceFileScreen> {
   void dispose() {
     widget.model.removeListener(_onModelChanged);
     widget.location.close();
+    _download.dispose();
     _file.dispose();
     super.dispose();
   }
@@ -48,5 +63,6 @@ class _DeviceFileScreenState extends State<DeviceFileScreen> {
   void _onModelChanged() => _file.setOnline(widget.model.online);
 
   @override
-  Widget build(BuildContext context) => FileViewerScreen(file: _file);
+  Widget build(BuildContext context) =>
+      FileViewerScreen(file: _file, download: _download);
 }

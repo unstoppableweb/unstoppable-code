@@ -260,6 +260,9 @@ pub struct Inventory {
     pub projects: Vec<Project>,
     pub worktrees: Vec<Worktree>,
     pub code_project_ids: Vec<String>,
+    /// Cowork projects whose sidebar sorts its Work Entries by recency
+    /// (`itemSortMode: 'last-updated'`); the others keep the manual order.
+    pub recency_sorted: Vec<String>,
     /// Worktree rows left out because they could not be read.
     pub skipped: Vec<SkippedRow>,
 }
@@ -395,8 +398,15 @@ pub fn inventory(
     }
     let pipelines = pipeline_statuses(&runs, &seen);
     let mut code_project_ids = Vec::new();
+    let mut recency_sorted = Vec::new();
     for project in &items {
-        if get(project, "type").as_str() != Some("cowork") {
+        if get(project, "type").as_str() == Some("cowork") {
+            if get(project, "itemSortMode").as_str() == Some("last-updated")
+                && let Some(id) = nonempty(get(project, "id"))
+            {
+                recency_sorted.push(id);
+            }
+        } else {
             let id = link_string(project, "id").map_err(&loaded)?;
             if !code_project_ids.contains(&id) {
                 code_project_ids.push(id);
@@ -405,6 +415,7 @@ pub fn inventory(
     }
     let mut inventory = Inventory {
         code_project_ids,
+        recency_sorted,
         ..Inventory::default()
     };
     for project in &items {
@@ -946,6 +957,104 @@ pub fn orchestrator_catalog(
         });
     }
     Ok((chats, rows))
+}
+
+// ---- Cowork Work Entries (the desktop sidebar's Chats rows) ----
+
+/// A Cowork project's Work Entry as the desktop sidebar lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoworkEntry {
+    pub id: String,
+    pub title: String,
+    pub unread: bool,
+    pub working: bool,
+}
+
+/// `work-entries:list`: the entries the desktop sidebar shows, in its order
+/// (`useCoworkChatList`, `orderWorkEntryRows`): one with a message, a pin or
+/// a user change; pinned ones first in list order; then the rest in list
+/// order, or with `by_recency` (`itemSortMode: 'last-updated'`) by
+/// `workEntryRecencyMs`, the latest of the entry's message, touch and
+/// creation times. Sidebar groups' placement is not applied.
+pub fn cowork_entries(
+    reply: &Value,
+    by_recency: bool,
+    fallbacks: &Fallbacks,
+) -> Read<Vec<CoworkEntry>> {
+    let reply = resolve(reply);
+    let reply = object(&reply)?;
+    let mut pinned = Vec::new();
+    let mut tail = Vec::new();
+    for row in list(get(reply, "entries"))? {
+        // A row this phone cannot read is left out; the rest still list.
+        let Ok(row) = object(row) else {
+            continue;
+        };
+        let is_pinned = get(row, "pinned") == &Value::Bool(true);
+        let last_message_at = nonempty(get(row, "lastMessageAt"));
+        if !is_pinned
+            && last_message_at.is_none()
+            && get(row, "hasUserChanges") != &Value::Bool(true)
+        {
+            continue;
+        }
+        let recency = [
+            last_message_at,
+            nonempty(get(row, "lastTouchedAt")),
+            nonempty(get(row, "createdAt")),
+        ]
+        .iter()
+        .flatten()
+        .filter_map(|at| cc_domain::dart::date::parse_millis(at))
+        .max();
+        let (Ok(id), Ok(unread_chats)) =
+            (link_string(row, "id"), cast_list(get(row, "unreadChats")))
+        else {
+            continue;
+        };
+        let entry = CoworkEntry {
+            id,
+            title: nonempty(get(row, "title")).unwrap_or_else(|| fallbacks.chat.clone()),
+            unread: !unread_chats.is_empty(),
+            working: get(row, "hasActiveChat") == &Value::Bool(true),
+        };
+        if is_pinned {
+            pinned.push(entry);
+        } else {
+            tail.push((recency, entry));
+        }
+    }
+    pinned.extend(if by_recency {
+        sort_by_recency(tail)
+    } else {
+        tail.into_iter().map(|(_, entry)| entry).collect()
+    });
+    Ok(pinned)
+}
+
+/// `sortTail`: the rows with a time, newest first (ties keep their order),
+/// in the slots those rows held; a row without one keeps its slot.
+fn sort_by_recency(rows: Vec<(Option<i64>, CoworkEntry)>) -> Vec<CoworkEntry> {
+    let mut timed: Vec<(i64, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (at, _))| at.map(|at| (at, i)))
+        .collect();
+    if timed.len() < 2 {
+        return rows.into_iter().map(|(_, entry)| entry).collect();
+    }
+    timed.sort_by_key(|&(at, i)| (std::cmp::Reverse(at), i));
+    let mut newest = timed.into_iter().map(|(_, i)| i);
+    let order: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (at, _))| match at {
+            Some(_) => newest.next().unwrap_or(i),
+            None => i,
+        })
+        .collect();
+    let mut rows: Vec<Option<CoworkEntry>> = rows.into_iter().map(|(_, e)| Some(e)).collect();
+    order.into_iter().filter_map(|i| rows[i].take()).collect()
 }
 
 /// `OrchestratorCatalog.activeChat`: a work entry's active tab (else its

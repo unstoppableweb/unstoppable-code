@@ -377,6 +377,9 @@ pub struct ChatHeaderView {
     /// The chat's Bot, display only; `None` outside a Bot or from a
     /// computer that predates it.
     pub bot: Option<BotIdentityView>,
+    /// The next prompt suggestion the empty composer offers as its
+    /// placeholder; `None` when there is none to offer.
+    pub prompt_suggestion: Option<String>,
 }
 
 /// A Bot glyph's identity color.
@@ -872,6 +875,7 @@ impl From<cc_core::ChatHeaderView> for ChatHeaderView {
                 .collect(),
             questions: v.questions.into_iter().map(Into::into).collect(),
             bot: v.bot.map(Into::into),
+            prompt_suggestion: v.prompt_suggestion,
         }
     }
 }

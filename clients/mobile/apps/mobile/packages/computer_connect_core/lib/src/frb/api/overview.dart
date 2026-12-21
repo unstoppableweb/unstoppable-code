@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'overview.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `overviewed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< OverviewService>>
 abstract class OverviewService implements RustOpaqueInterface {
@@ -85,6 +85,15 @@ abstract class OverviewService implements RustOpaqueInterface {
   /// Resolves when settled: after the claim's write and the refresh it
   /// starts finished (at once when offline).
   Future<OverviewView> watchOverview();
+
+  /// The chat a Cowork Work Entry row opens: the entry's active chat,
+  /// else its first open one, or `None` when it holds no open chat.
+  ///
+  /// Resolves when settled, with the read.
+  Future<ChatRefView?> workEntryChat({
+    required String projectId,
+    required String entryId,
+  });
 }
 
 class AttentionEntryView {
@@ -277,47 +286,46 @@ class ContextScopeView {
           attention == other.attention;
 }
 
-class CoworkChatView {
-  final String chatId;
+/// A Cowork project's Work Entry as the desktop sidebar lists it.
+class CoworkEntryView {
+  final String projectId;
+  final String id;
+  final String title;
   final bool unread;
   final bool working;
 
-  const CoworkChatView({
-    required this.chatId,
+  /// The entry's server notification space, from the session snapshot.
+  final String? notificationSpaceId;
+
+  const CoworkEntryView({
+    required this.projectId,
+    required this.id,
+    required this.title,
     required this.unread,
     required this.working,
+    this.notificationSpaceId,
   });
 
   @override
-  int get hashCode => chatId.hashCode ^ unread.hashCode ^ working.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is CoworkChatView &&
-          runtimeType == other.runtimeType &&
-          chatId == other.chatId &&
-          unread == other.unread &&
-          working == other.working;
-}
-
-class CoworkScopeView {
-  final String scopeKey;
-  final List<CoworkChatView> chats;
-
-  const CoworkScopeView({required this.scopeKey, required this.chats});
-
-  @override
   int get hashCode =>
-      scopeKey.hashCode ^ const DeepCollectionEquality().hash(chats);
+      projectId.hashCode ^
+      id.hashCode ^
+      title.hashCode ^
+      unread.hashCode ^
+      working.hashCode ^
+      notificationSpaceId.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is CoworkScopeView &&
+      other is CoworkEntryView &&
           runtimeType == other.runtimeType &&
-          scopeKey == other.scopeKey &&
-          const DeepCollectionEquality().equals(chats, other.chats);
+          projectId == other.projectId &&
+          id == other.id &&
+          title == other.title &&
+          unread == other.unread &&
+          working == other.working &&
+          notificationSpaceId == other.notificationSpaceId;
 }
 
 class MergeQueueView {
@@ -338,25 +346,6 @@ class MergeQueueView {
           inQueue == other.inQueue &&
           position == other.position &&
           phase == other.phase;
-}
-
-/// The notification space of a Cowork chat's Work Entry.
-class NotificationSpaceView {
-  final String chatId;
-  final String spaceId;
-
-  const NotificationSpaceView({required this.chatId, required this.spaceId});
-
-  @override
-  int get hashCode => chatId.hashCode ^ spaceId.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is NotificationSpaceView &&
-          runtimeType == other.runtimeType &&
-          chatId == other.chatId &&
-          spaceId == other.spaceId;
 }
 
 class OverviewView {
@@ -401,13 +390,16 @@ class OverviewView {
   final int catalogRevision;
   final List<ChatRefView> catalog;
   final List<CatalogWorkspaceView> catalogWorkspaces;
-  final List<CoworkScopeView> cowork;
+
+  /// Each Cowork project's Work Entries the desktop sidebar shows, in its
+  /// order, from the latest `work-entries:list` reads.
+  final List<CoworkEntryView> coworkEntries;
+
+  /// How many Cowork projects' latest `work-entries:list` read failed
+  /// (their earlier entries stay listed), for logs only.
+  final int failedEntryReads;
   final bool hasRecents;
   final List<RecentsView> recents;
-
-  /// Cowork chats' Work Entry notification spaces, from the session
-  /// snapshot (the search catalog does not carry them).
-  final List<NotificationSpaceView> notificationSpaces;
 
   /// The latest roster's `projects:load` worktree rows left out because
   /// they could not be read, for logs.
@@ -433,10 +425,10 @@ class OverviewView {
     required this.catalogRevision,
     required this.catalog,
     required this.catalogWorkspaces,
-    required this.cowork,
+    required this.coworkEntries,
+    required this.failedEntryReads,
     required this.hasRecents,
     required this.recents,
-    required this.notificationSpaces,
     required this.skippedWorktrees,
   });
 
@@ -461,10 +453,10 @@ class OverviewView {
       catalogRevision.hashCode ^
       const DeepCollectionEquality().hash(catalog) ^
       const DeepCollectionEquality().hash(catalogWorkspaces) ^
-      const DeepCollectionEquality().hash(cowork) ^
+      const DeepCollectionEquality().hash(coworkEntries) ^
+      failedEntryReads.hashCode ^
       hasRecents.hashCode ^
       const DeepCollectionEquality().hash(recents) ^
-      const DeepCollectionEquality().hash(notificationSpaces) ^
       const DeepCollectionEquality().hash(skippedWorktrees);
 
   @override
@@ -497,13 +489,13 @@ class OverviewView {
             catalogWorkspaces,
             other.catalogWorkspaces,
           ) &&
-          const DeepCollectionEquality().equals(cowork, other.cowork) &&
+          const DeepCollectionEquality().equals(
+            coworkEntries,
+            other.coworkEntries,
+          ) &&
+          failedEntryReads == other.failedEntryReads &&
           hasRecents == other.hasRecents &&
           const DeepCollectionEquality().equals(recents, other.recents) &&
-          const DeepCollectionEquality().equals(
-            notificationSpaces,
-            other.notificationSpaces,
-          ) &&
           const DeepCollectionEquality().equals(
             skippedWorktrees,
             other.skippedWorktrees,

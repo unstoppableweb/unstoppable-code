@@ -6,8 +6,11 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/file_viewer/file_download_model.dart';
 import 'package:mobile/ui/core/file_viewer/file_image_screen.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_page_view.dart';
 import 'package:mobile/ui/core/file_viewer/file_viewer_source.dart';
@@ -18,16 +21,24 @@ import 'package:mobile/ui/core/widgets/message_markdown.dart';
 /// Full-screen, read-only view of one file on a connected computer
 /// (CAN-5130). Markdown opens formatted, with images read from the same
 /// root; HTML opens rendered; an image file opens zoomable; other text opens
-/// as source.
+/// as source. A file it cannot preview (documents, video, binary files, an
+/// image too large to preview) offers [download] instead, which saves it to
+/// the phone and opens it in the phone's app for it; a spreadsheet's text
+/// offers it beside the preview.
 ///
 /// The caller owns [file] and its session: when the session ends it calls
 /// [FileViewerViewModel.endSession], and the screen then closes an open
 /// image. Closing the screen or ending the session also releases the decoded
 /// images it shows from Flutter's image cache.
 class FileViewerScreen extends StatefulWidget {
-  const FileViewerScreen({super.key, required this.file});
+  const FileViewerScreen({
+    super.key,
+    required this.file,
+    required this.download,
+  });
 
   final FileViewerViewModel file;
+  final FileDownloadModel download;
 
   @override
   State<FileViewerScreen> createState() => _FileViewerScreenState();
@@ -43,16 +54,19 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   final _shownImages = <WeakReference<Uint8List>>[];
 
   FileViewerViewModel get _file => widget.file;
+  FileDownloadModel get _download => widget.download;
 
   @override
   void initState() {
     super.initState();
     _file.addListener(_onFileChanged);
+    _download.addListener(_onDownloadChanged);
   }
 
   @override
   void dispose() {
     _file.removeListener(_onFileChanged);
+    _download.removeListener(_onDownloadChanged);
     _releaseImages();
     super.dispose();
   }
@@ -64,6 +78,31 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
     }
     _imageRoute = null;
     _releaseImages();
+  }
+
+  FileDownloadPhase? _shownPhase;
+  bool _shownNoApp = false;
+
+  /// The header's Download has no panel to report in, so a spreadsheet's
+  /// failed or unopenable download is told in a snackbar.
+  void _onDownloadChanged() {
+    final phase = _download.phase;
+    final noApp = _download.noApp;
+    final changed = phase != _shownPhase || noApp != _shownNoApp;
+    _shownPhase = phase;
+    _shownNoApp = noApp;
+    if (!changed || _file.offersDownloadOnly) return;
+    final message = switch (phase) {
+      FileDownloadPhase.failed => _downloadProblemMessage(_download.problem),
+      FileDownloadPhase.saved when noApp => _savedNoAppMessage(context),
+      FileDownloadPhase.saved when _download.problem != null =>
+        _savedOpenFailedMessage(context),
+      _ => null,
+    };
+    if (message == null) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<Uint8List> _readImage(String source) =>
@@ -105,13 +144,25 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     return ListenableBuilder(
-      listenable: _file,
+      listenable: Listenable.merge([_file, _download]),
       builder: (context, _) {
         final folders = _file.folders;
+        final downloading = _download.phase == FileDownloadPhase.downloading;
         return CanopyScaffold(
           appBar: CanopyAppBar(
             automaticallyImplyLeading: true,
             content: Text(_file.fileName),
+            trailing:
+                _file.offersDownloadBesidePreview && _file.contents != null
+                ? CanopyIconButton(
+                    key: const ValueKey('file-viewer-header-download'),
+                    glyph: CanopyGlyph.fileDown,
+                    tooltip: downloading ? 'Downloading…' : 'Download',
+                    onPressed: downloading
+                        ? null
+                        : () => unawaited(_download.start()),
+                  )
+                : null,
             subtitle: folders.isEmpty
                 ? null
                 : Text(
@@ -127,6 +178,9 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
             builder: (context) {
               final padding = CanopyScaffold.contentPaddingOf(context);
               final contents = _file.contents;
+              if (_file.offersDownloadOnly) {
+                return _DownloadBody(padding: padding, download: _download);
+              }
               if (_file.problem case final problem?) {
                 return _ProblemBody(
                   padding: padding,
@@ -174,7 +228,52 @@ String _problemMessage(FileViewerProblem problem) => switch (problem) {
     'The connection to your computer ended. Go back and reconnect.',
   FileViewerProblem.outdatedHost =>
     'Update the app on your computer to open this file.',
+  FileViewerProblem.tooLarge => _tooLargeMessage,
+  FileViewerProblem.changed => _changedMessage,
+  FileViewerProblem.hidden => _hiddenMessage,
+  FileViewerProblem.notSaved => _notSavedMessage,
 };
+
+const _tooLargeMessage =
+    "This file is over 100 MB, so it can't download to your phone.";
+const _hiddenMessage =
+    "This file holds secrets an agent was given, so it can't download to "
+    'your phone.';
+const _notSavedMessage =
+    "Couldn't save this file to your phone. Check that it has free space, "
+    'then try again.';
+const _changedMessage =
+    'This file changed on your computer while it downloaded. Try again.';
+
+String _downloadProblemMessage(FileViewerProblem? problem) => switch (problem) {
+  FileViewerProblem.tooLarge => _tooLargeMessage,
+  FileViewerProblem.changed => _changedMessage,
+  FileViewerProblem.hidden => _hiddenMessage,
+  FileViewerProblem.notSaved => _notSavedMessage,
+  FileViewerProblem.outdatedHost =>
+    'Update the app on your computer to download this file.',
+  FileViewerProblem.offline =>
+    'Your computer is offline. Reconnect to download this file.',
+  FileViewerProblem.notFound =>
+    "Couldn't find this file. It may have been moved or deleted.",
+  FileViewerProblem.permissionDenied =>
+    "You don't have permission to download this file.",
+  _ => "Couldn't download this file. Try again.",
+};
+
+bool _isIos(BuildContext context) =>
+    Theme.of(context).platform == TargetPlatform.iOS;
+
+/// Where the file went: Android's Downloads, or the app's folder in the
+/// iOS Files app, which has no shared Downloads folder.
+String _savedMessage(BuildContext context) =>
+    _isIos(context) ? 'Saved in the Files app.' : 'Saved to Downloads.';
+
+String _savedNoAppMessage(BuildContext context) =>
+    '${_savedMessage(context)} No app on this phone opens this type of file.';
+
+String _savedOpenFailedMessage(BuildContext context) =>
+    "${_savedMessage(context)} Couldn't open it here.";
 
 class _ProblemBody extends StatelessWidget {
   const _ProblemBody({
@@ -225,6 +324,100 @@ class _ProblemBody extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A file the viewer cannot preview: its size once known, and one button
+/// that downloads it, shows progress, then opens it again.
+class _DownloadBody extends StatelessWidget {
+  const _DownloadBody({required this.padding, required this.download});
+
+  final EdgeInsets padding;
+  final FileDownloadModel download;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final secondary = theme.textTheme.bodyMedium?.copyWith(
+      color: AppColors.of(context).foregroundSecondary,
+    );
+    final phase = download.phase;
+    final percent = download.percent;
+    final String message;
+    final String label;
+    switch (phase) {
+      case FileDownloadPhase.idle:
+        message =
+            "This file can't be previewed here. Download it to open it in "
+            'an app on your phone.';
+        label = 'Download';
+      case FileDownloadPhase.downloading:
+        message = 'Downloading from your computer. Keep this screen open.';
+        label = percent == null ? 'Downloading…' : 'Downloading… $percent%';
+      case FileDownloadPhase.saved:
+        message = download.noApp
+            ? _savedNoAppMessage(context)
+            : download.problem != null
+            ? _savedOpenFailedMessage(context)
+            : _savedMessage(context);
+        label = 'Open';
+      case FileDownloadPhase.failed:
+        message = _downloadProblemMessage(download.problem);
+        label = 'Try again';
+    }
+    final total = download.total;
+    return Padding(
+      padding: padding.add(const EdgeInsets.symmetric(horizontal: 24)),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (total != null) ...[
+              Text(
+                formatFileDownloadSize(total),
+                key: const ValueKey('file-viewer-download-size'),
+                style: secondary,
+              ),
+              const SizedBox(height: 8),
+            ],
+            Text(
+              message,
+              key: const ValueKey('file-viewer-download-message'),
+              textAlign: TextAlign.center,
+              style: secondary,
+            ),
+            const SizedBox(height: 16),
+            CanopyButton(
+              key: const ValueKey('file-viewer-download'),
+              label: label,
+              glyph: phase == FileDownloadPhase.idle
+                  ? CanopyGlyph.fileDown
+                  : null,
+              loading: phase == FileDownloadPhase.downloading,
+              onPressed:
+                  phase == FileDownloadPhase.downloading ||
+                      (phase == FileDownloadPhase.saved && download.noApp)
+                  ? null
+                  : () => unawaited(download.start()),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A byte count as the phone's file apps show it, in decimal units.
+String formatFileDownloadSize(int bytes) {
+  if (bytes < 1000) return '$bytes bytes';
+  const units = ['KB', 'MB', 'GB'];
+  var value = bytes / 1000;
+  var unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  final digits = value < 10 ? 1 : 0;
+  return '${value.toStringAsFixed(digits)} ${units[unit]}';
 }
 
 class _ContentBody extends StatelessWidget {

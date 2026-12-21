@@ -2,15 +2,20 @@
 ///
 /// A deliberate, conservative subset of what the shared web transcript
 /// renderer supports (`packages/ui-shared/src/components/Markdown.tsx`):
-/// fenced code blocks, inline code, ATX headings, bullet/numbered lists,
-/// blockquotes, GFM pipe tables, `**bold**`, `*italic*`, and `[text](href)`
-/// links. Images use caller-supplied bytes and never read sources directly.
+/// fenced code blocks, inline code, ATX headings, nested bullet/numbered
+/// lists, blockquotes, GFM pipe tables, TeX math, `**bold**`, `*italic*`, and
+/// `[text](href)` links, and GFM autolinks (bare `https://` and `www.` URLs,
+/// and `<https://…>`). Mermaid fences show their labeled diagram text, since
+/// the phone does not draw diagrams. Images use caller-supplied bytes and
+/// never read sources directly.
 /// Raw HTML is never parsed, underscore emphasis is ignored (agent output is full of
 /// `snake_case` identifiers), and the transcript link policy is a
 /// deliberately NARROWED port of web's `isNavigableTranscriptHref`: only
 /// fully-qualified http(s)/mailto targets are navigable (web also allows
-/// irc/xmpp and fragments, which are useless on mobile) — filesystem paths
-/// and other schemes render as inert styled text, never as tappable links.
+/// irc/xmpp and fragments, which are useless on mobile). Filesystem paths
+/// open the computer's file only under a `TranscriptFileLinks` scope, as do
+/// inline-code paths the scope confirms exist; without one, and for other
+/// schemes, they render as inert styled text.
 library;
 
 import 'dart:math' as math;
@@ -18,10 +23,14 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter_math_fork/tex.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/external_links.dart';
 import 'package:mobile/ui/core/widgets/message_markdown_image.dart';
+import 'package:mobile/ui/core/widgets/message_markdown_list.dart';
+import 'package:mobile/ui/core/widgets/message_markdown_math.dart';
+import 'package:mobile/ui/core/widgets/transcript_file_links.dart';
 
 export 'message_markdown_image.dart'
     show MessageImageResolver, MessageImageTap, MessageImageFailure;
@@ -67,6 +76,22 @@ final class MessageImage extends MessageSpan {
   final String? title;
 }
 
+/// An inline TeX expression; [text] is its delimited source and
+/// [linkHref] the link around it, if any.
+final class MessageMath extends MessageSpan {
+  const MessageMath(
+    super.text, {
+    required this.tex,
+    required this.display,
+    super.linkHref,
+  });
+
+  final String tex;
+
+  /// `$$…$$` renders in display style even inside a line.
+  final bool display;
+}
+
 /// Block-level structure of a message.
 sealed class MessageBlock {
   const MessageBlock();
@@ -89,11 +114,24 @@ final class MessageCodeBlock extends MessageBlock {
   final String? language;
 }
 
-final class MessageListItem extends MessageBlock {
-  const MessageListItem(this.spans, {required this.marker});
+/// A display equation from `$$`, `\[` or a `math`, `latex` or `tex` fence.
+final class MessageMathBlock extends MessageBlock {
+  const MessageMathBlock(this.tex, {required this.source});
+  final String tex;
 
-  /// The rendered bullet/number prefix (`•` or `3.`).
-  final String marker;
+  /// The block as written, delimiters included, shown if [tex] won't render.
+  final String source;
+}
+
+final class MessageListItem extends MessageBlock {
+  const MessageListItem(this.spans, {required this.marker, this.depth = 0});
+
+  /// The rendered bullet/number prefix (`•` or `3.`), or null for a later
+  /// paragraph of the item at [depth].
+  final String? marker;
+
+  /// Nesting level; 0 is a top-level list.
+  final int depth;
   final List<MessageSpan> spans;
 }
 
@@ -120,10 +158,12 @@ final class MessageTable extends MessageBlock {
 }
 
 final RegExp _headingPattern = RegExp(r'^(#{1,6})\s+(.*)$');
-final RegExp _bulletPattern = RegExp(r'^\s{0,3}[-*+]\s+(.*)$');
-final RegExp _numberedPattern = RegExp(r'^\s{0,3}(\d{1,3})[.)]\s+(.*)$');
 final RegExp _quotePattern = RegExp(r'^>\s?(.*)$');
-final RegExp _fencePattern = RegExp(r'^\s{0,3}(`{3,})\s*([A-Za-z0-9_+-]*)\s*$');
+// Fences may sit at any indentation so a code block inside a nested list item
+// still opens; the phone has no indented code blocks for it to clash with.
+final RegExp _fencePattern = RegExp(
+  r'^([ \t]*)(`{3,})\s*([A-Za-z0-9_+-]*)\s*$',
+);
 final RegExp _tableDelimiterCell = RegExp(r'^:?-+:?$');
 const int _maxTableColumns = 32;
 const int _maxTableCells = 512;
@@ -179,17 +219,71 @@ final RegExp _linkOrImageSpan = RegExp(
 final RegExp _boldSpan = RegExp(r'\*\*([^*\n]{1,400})\*\*');
 final RegExp _italicSpan = RegExp(r'\*([^*\s][^*\n]{0,400}?)\*');
 
+/// GFM autolinks: `<https://…>`, and bare `http(s)://` or `www.` URLs that
+/// do not continue a word or path.
+final RegExp _autolink = RegExp(
+  r'<(https?://[^\s<>]{1,2000})>|(?<![\w/@.])((?:https?://|www\.)[^\s<>]{1,2000})',
+  caseSensitive: false,
+);
+
+/// Characters GFM drops from the end of a bare URL, since they usually end
+/// the sentence around it rather than the URL.
+const _autolinkTrailing = '?!.,:;*_~\'"';
+
+/// Something left after the scheme or `www.` once punctuation is trimmed.
+final RegExp _autolinkTarget = RegExp(
+  r'^(?:https?://|www\.).',
+  caseSensitive: false,
+);
+
 /// Parses [text] into blocks. Never throws; unrecognized structure falls
 /// back to plain paragraphs, and an unclosed fence (a streaming message cut
 /// mid-block) treats the remainder as code.
 List<MessageBlock> parseMessageMarkdown(String text) {
   final blocks = <MessageBlock>[];
+  final mathBudget = MessageMathBudget();
+  List<MessageSpan> spans(String text) =>
+      parseMessageSpans(text, mathBudget: mathBudget);
   final paragraph = <String>[];
+  final lists = MessageListNesting();
+  // The list item being collected: its position, then its text lines.
+  ({int depth, String? marker})? item;
+  final itemLines = <String>[];
+  // Whether a blank line came since the last list content, so an indented
+  // line starts a later paragraph of the item rather than joining its text.
+  var afterBlank = false;
 
   void flushParagraph() {
+    if (item case final open?) {
+      blocks.add(
+        MessageListItem(
+          spans(itemLines.join('\n')),
+          marker: open.marker,
+          depth: open.depth,
+        ),
+      );
+      item = null;
+      itemLines.clear();
+    }
     if (paragraph.isEmpty) return;
-    blocks.add(MessageParagraph(parseMessageSpans(paragraph.join('\n'))));
+    blocks.add(MessageParagraph(spans(paragraph.join('\n'))));
     paragraph.clear();
+  }
+
+  // Headings, quotes, tables and unindented paragraphs end any open list.
+  void endLists() {
+    flushParagraph();
+    lists.reset();
+  }
+
+  // A code or math block indented into the open list belongs to its item
+  // and keeps the list going; one at the margin ends the lists.
+  void placeBlock(String opener) {
+    flushParagraph();
+    if (!lists.holds(opener)) lists.reset();
+    // An indented line right after a block inside an item continues that
+    // item, as if after a blank line; a margin block already ended the lists.
+    afterBlank = lists.isOpen;
   }
 
   final lines = text.split('\n');
@@ -198,67 +292,96 @@ List<MessageBlock> parseMessageMarkdown(String text) {
     final line = lines[index];
     final fence = _fencePattern.firstMatch(line);
     if (fence != null) {
-      flushParagraph();
-      final fenceLength = fence.group(1)!.length;
-      final language = fence.group(2);
+      final fenceStart = index;
+      placeBlock(line);
+      final indent = fence.group(1)!.length;
+      final fenceLength = fence.group(2)!.length;
+      final language = fence.group(3);
       final closingFence = RegExp(
-        r'^\s{0,3}`{'
+        r'^[ \t]*`{'
         '$fenceLength'
         r',}\s*$',
       );
       final code = <String>[];
       index++;
       while (index < lines.length && !closingFence.hasMatch(lines[index])) {
-        code.add(lines[index]);
+        final codeLine = lines[index];
+        // Drop the fence's own indentation from each line, as CommonMark does.
+        final strip = math.min(
+          indent,
+          codeLine.length - codeLine.trimLeft().length,
+        );
+        code.add(codeLine.substring(strip));
         index++;
       }
       index++; // Skip the closing fence (or run past the end when unclosed).
-      blocks.add(
-        MessageCodeBlock(
-          code.join('\n'),
-          language: language != null && language.isNotEmpty ? language : null,
-        ),
-      );
+      final body = code.join('\n');
+      final lowered = language?.toLowerCase();
+      if (messageMathFenceLanguages.contains(lowered) &&
+          body.trim().isNotEmpty &&
+          mathBudget.take()) {
+        blocks.add(
+          MessageMathBlock(
+            body.trim(),
+            source: lines
+                .sublist(fenceStart, math.min(index, lines.length))
+                .join('\n'),
+          ),
+        );
+      } else {
+        blocks.add(
+          MessageCodeBlock(
+            body,
+            language: language != null && language.isNotEmpty ? language : null,
+          ),
+        );
+      }
       continue;
     }
     if (line.trim().isEmpty) {
       flushParagraph();
+      afterBlank = true;
       index++;
       continue;
     }
+    // Past the message's math budget the block stays text.
+    if (parseMessageMathBlock(lines, index) case (final tex, final next)?
+        when mathBudget.take()) {
+      placeBlock(line);
+      blocks.add(
+        MessageMathBlock(tex, source: lines.sublist(index, next).join('\n')),
+      );
+      index = next;
+      continue;
+    }
     if (_headingPattern.firstMatch(line) case final match?) {
-      flushParagraph();
+      endLists();
       blocks.add(
         MessageHeading(
           match.group(1)?.length ?? 1,
-          parseMessageSpans(match.group(2) ?? ''),
+          spans(match.group(2) ?? ''),
         ),
       );
       index++;
       continue;
     }
     if (_quotePattern.firstMatch(line) case final match?) {
-      flushParagraph();
-      blocks.add(MessageQuote(parseMessageSpans(match.group(1) ?? '')));
+      endLists();
+      blocks.add(MessageQuote(spans(match.group(1) ?? '')));
       index++;
       continue;
     }
-    if (_bulletPattern.firstMatch(line) case final match?) {
+    // After text (a paragraph or an open item), a numbered line only starts
+    // a new list at 1; it can always continue an open list.
+    if (messageListLinePattern.firstMatch(line) case final match?
+        when (paragraph.isEmpty && item == null) ||
+            messageListLineCanInterrupt(match) ||
+            !lists.startsNewList(match)) {
       flushParagraph();
-      blocks.add(
-        MessageListItem(parseMessageSpans(match.group(1) ?? ''), marker: '•'),
-      );
-      index++;
-      continue;
-    }
-    if (_numberedPattern.firstMatch(line) case final match?) {
-      flushParagraph();
-      blocks.add(
-        MessageListItem(
-          parseMessageSpans(match.group(2) ?? ''),
-          marker: '${match.group(1)}.',
-        ),
-      );
+      final position = lists.add(match);
+      item = (depth: position.depth, marker: position.marker);
+      itemLines.add(match.group(4)!);
+      afterBlank = false;
       index++;
       continue;
     }
@@ -272,17 +395,16 @@ List<MessageBlock> parseMessageMarkdown(String text) {
           delimiter.length == headerCells.length &&
           delimiter.every(_tableDelimiterCell.hasMatch)) {
         if (headerCells.length > _maxTableColumns) {
+          if (lists.isOpen) endLists();
           paragraph.add(line);
           index++;
           continue;
         }
-        flushParagraph();
+        endLists();
         final width = headerCells.length;
         List<List<MessageSpan>> normalize(List<String> cells) => [
           for (var i = 0; i < width; i++)
-            i < cells.length
-                ? parseMessageSpans(cells[i])
-                : const <MessageSpan>[],
+            i < cells.length ? spans(cells[i]) : const <MessageSpan>[],
         ];
         final rows = <List<List<MessageSpan>>>[];
         var cellCount = width;
@@ -305,6 +427,24 @@ List<MessageBlock> parseMessageMarkdown(String text) {
         continue;
       }
     }
+    if (item != null) {
+      // A wrapped or lazy line continues the open item's text.
+      itemLines.add(line.trim());
+      index++;
+      continue;
+    }
+    if (afterBlank && lists.isOpen) {
+      if (lists.continuationDepth(line) case final depth?) {
+        flushParagraph();
+        item = (depth: depth, marker: null);
+        itemLines.add(line.trim());
+        afterBlank = false;
+        index++;
+        continue;
+      }
+    }
+    if (lists.isOpen) endLists();
+    afterBlank = false;
     paragraph.add(line);
     index++;
   }
@@ -312,47 +452,157 @@ List<MessageBlock> parseMessageMarkdown(String text) {
   return blocks;
 }
 
-/// Parses inline emphasis inside one block. Code wins over images and links,
-/// then bold, then italic. Nesting renders flat for the transcript subset.
-List<MessageSpan> parseMessageSpans(String text) {
+/// Parses inline emphasis inside one block. Code wins over math, then images
+/// and links, then bold, then italic. Nesting renders flat for the transcript
+/// subset, except that math keeps its place inside bold, italic and links.
+/// [mathBudget] is shared by a whole message; a lone call gets its own.
+List<MessageSpan> parseMessageSpans(
+  String text, {
+  MessageMathBudget? mathBudget,
+}) {
+  final budget = mathBudget ?? MessageMathBudget();
   return _splitBy(
     _codeSpan,
     text,
     (match) => [MessageSpan(match.group(1) ?? '', code: true)],
     (plain) {
+      // Math is masked first, so `$a*b*c$` never turns into italics and a
+      // bold run or link that contains math still parses as one.
+      final masked = maskMessageMath(plain, budget);
+      if (masked.isEmpty) return _parseTextSpans(plain);
+      return [
+        for (final span in _parseTextSpans(masked.text))
+          ..._restoreMath(span, masked),
+      ];
+    },
+  );
+}
+
+/// Puts masked math back into [span]: link targets and image sources get
+/// their source text, and each expression in the text becomes a
+/// [MessageMath] between runs that keep the span's emphasis and link.
+List<MessageSpan> _restoreMath(MessageSpan span, MaskedMessageMath masked) {
+  if (span is MessageImage) {
+    return [
+      MessageImage(
+        masked.restore(span.text),
+        source: masked.restore(span.source),
+        title: span.title == null ? null : masked.restore(span.title!),
+      ),
+    ];
+  }
+  final href = span.linkHref == null ? null : masked.restore(span.linkHref!);
+  return [
+    for (final piece in masked.split(span.text))
+      if (piece.math case final math?)
+        MessageMath(
+          math.source,
+          tex: math.tex,
+          display: math.display,
+          linkHref: href,
+        )
+      else
+        MessageSpan(
+          piece.text,
+          bold: span.bold,
+          italic: span.italic,
+          linkHref: href,
+        ),
+  ];
+}
+
+/// Links, images and emphasis in text outside code.
+List<MessageSpan> _parseTextSpans(String plain) {
+  return _splitBy(
+    _linkOrImageSpan,
+    plain,
+    (match) => [
+      if (match.group(1) == '!')
+        MessageImage(
+          match.group(2) ?? '',
+          source: match.group(3)!,
+          title: match.group(4),
+        )
+      else if (match.group(2)!.isNotEmpty)
+        MessageSpan(match.group(2)!, linkHref: match.group(3))
+      else
+        MessageSpan(match.group(0)!),
+    ],
+    (rest) {
       return _splitBy(
-        _linkOrImageSpan,
-        plain,
-        (match) => [
-          if (match.group(1) == '!')
-            MessageImage(
-              match.group(2) ?? '',
-              source: match.group(3)!,
-              title: match.group(4),
-            )
-          else if (match.group(2)!.isNotEmpty)
-            MessageSpan(match.group(2)!, linkHref: match.group(3))
-          else
-            MessageSpan(match.group(0)!),
-        ],
-        (rest) {
+        _boldSpan,
+        rest,
+        (match) => _autolinked(match.group(1) ?? '', bold: true),
+        (rest2) {
           return _splitBy(
-            _boldSpan,
-            rest,
-            (match) => [MessageSpan(match.group(1) ?? '', bold: true)],
-            (rest2) {
-              return _splitBy(
-                _italicSpan,
-                rest2,
-                (match) => [MessageSpan(match.group(1) ?? '', italic: true)],
-                (leaf) => leaf.isEmpty ? const [] : [MessageSpan(leaf)],
-              );
-            },
+            _italicSpan,
+            rest2,
+            (match) => _autolinked(match.group(1) ?? '', italic: true),
+            _autolinked,
           );
         },
       );
     },
   );
+}
+
+/// [text] with its bare URLs as links that keep the run's emphasis.
+List<MessageSpan> _autolinked(
+  String text, {
+  bool bold = false,
+  bool italic = false,
+}) {
+  if (text.isEmpty) return const [];
+  final spans = <MessageSpan>[];
+  var cursor = 0;
+  void plain(int end) {
+    if (end > cursor) {
+      spans.add(
+        MessageSpan(text.substring(cursor, end), bold: bold, italic: italic),
+      );
+    }
+  }
+
+  for (final match in _autolink.allMatches(text)) {
+    final bracketed = match.group(1);
+    final url = bracketed ?? _trimAutolink(match.group(2)!);
+    // Nothing after the scheme or `www.` once punctuation is trimmed.
+    if (!_autolinkTarget.hasMatch(url)) {
+      continue;
+    }
+    plain(match.start);
+    final href = url.toLowerCase().startsWith('www.') ? 'https://$url' : url;
+    spans.add(MessageSpan(url, bold: bold, italic: italic, linkHref: href));
+    // The bracket form hides its `<` and `>`, as the desktop renders it.
+    cursor = bracketed == null ? match.start + url.length : match.end;
+  }
+  plain(text.length);
+  return spans;
+}
+
+/// [url] without the sentence punctuation after it, or a closing bracket
+/// it never opened (`(see https://example.com)`).
+String _trimAutolink(String url) {
+  var end = url.length;
+  while (end > 0) {
+    final last = url[end - 1];
+    if (_autolinkTrailing.contains(last)) {
+      end--;
+      continue;
+    }
+    final open = switch (last) {
+      ')' => '(',
+      ']' => '[',
+      _ => null,
+    };
+    if (open == null) break;
+    final head = url.substring(0, end);
+    final opened = open.allMatches(head).length;
+    final closed = last.allMatches(head).length;
+    if (closed <= opened) break;
+    end--;
+  }
+  return url.substring(0, end);
 }
 
 List<MessageSpan> _splitBy(
@@ -382,6 +632,7 @@ bool messageIsPlainText(List<MessageBlock> blocks) =>
     blocks.single is MessageParagraph &&
     (blocks.single as MessageParagraph).spans.length == 1 &&
     (blocks.single as MessageParagraph).spans.single is! MessageImage &&
+    (blocks.single as MessageParagraph).spans.single is! MessageMath &&
     !(blocks.single as MessageParagraph).spans.single.bold &&
     !(blocks.single as MessageParagraph).spans.single.italic &&
     !(blocks.single as MessageParagraph).spans.single.code &&
@@ -418,6 +669,19 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
   /// Space above a heading after other blocks.
   static const double _sectionGap = 16;
 
+  /// A list item's marker column and the gap before its text. Markers sit
+  /// right-aligned in the column, like desktop's outside list markers, so
+  /// `9.` and `10.` share one text edge and a wider marker grows leftward.
+  static const double _listMarkerWidth = 22;
+  static const double _listMarkerGap = 6;
+
+  /// A nested item indents by one marker column and gap, so its marker sits
+  /// under the parent item's text, as in desktop's lists.
+  static const double _listIndent = _listMarkerWidth + _listMarkerGap;
+
+  /// Deeper items stop indenting, so a deep tree can't push text off a phone.
+  static const int _maxListIndentDepth = 6;
+
   /// Parse result and tap recognizers are memoized per [MessageMarkdown.text]
   /// and rebuilt ONLY when it changes:
   ///
@@ -434,10 +698,60 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
   /// the way a positional cursor could.
   final Map<MessageSpan, TapGestureRecognizer> _recognizers = Map.identity();
 
+  /// Parsed inline math, keyed by TeX, kept across reparses so a streaming
+  /// message parses each expression once. A null entry didn't parse.
+  Map<String, SyntaxTree?> _inlineMath = {};
+
+  /// Whether a [TranscriptFileLinks] scope makes path-like links open files.
+  bool _fileLinks = false;
+
+  /// The scope's checker for inline-code paths, when links open files.
+  TranscriptFileCheck? _codeFiles;
+  bool _parsed = false;
+
+  /// Bumped by every parse, so a check answered after the text changed
+  /// links nothing.
+  int _parse = 0;
+
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = TranscriptFileLinks.maybeOf(context);
+    final fileLinks = scope?.open != null;
+    final codeFiles = fileLinks ? scope?.files : null;
+    if (_parsed &&
+        fileLinks == _fileLinks &&
+        identical(codeFiles, _codeFiles)) {
+      return;
+    }
+    _fileLinks = fileLinks;
+    if (!identical(codeFiles, _codeFiles)) {
+      _codeFiles?.removeListener(_recheckCode);
+      codeFiles?.addListener(_recheckCode);
+      _codeFiles = codeFiles;
+    }
+    _parsed = true;
     _reparse();
+  }
+
+  /// The checker says unanswered paths are worth asking about again (the
+  /// computer came back, or its queue drained): asks about this message's
+  /// code that is not a link yet.
+  void _recheckCode() {
+    if (!mounted) return;
+    final linked = _recognizers.length;
+    for (final block in _blocks) {
+      for (final span in _spansOf(block)) {
+        if (span.code &&
+            !_recognizers.containsKey(span) &&
+            isInlineCodeFilePath(span.text)) {
+          _linkCodeOnceFound(span, _parse);
+        }
+      }
+    }
+    // A path already known to exist linked at once; checks still asking
+    // rebuild on their own when they answer.
+    if (_recognizers.length != linked) setState(() {});
   }
 
   @override
@@ -447,18 +761,57 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
   }
 
   void _reparse() {
+    final parse = ++_parse;
     _blocks = parseMessageMarkdown(widget.text);
     for (final recognizer in _recognizers.values) {
       recognizer.dispose();
     }
     _recognizers.clear();
+    final previousMath = _inlineMath;
+    _inlineMath = {};
     for (final block in _blocks) {
       for (final span in _spansOf(block)) {
+        if (span is MessageMath) {
+          _inlineMath[span.tex] = previousMath.containsKey(span.tex)
+              ? previousMath[span.tex]
+              : parseInlineMath(span.tex);
+        }
         if (span.linkHref case final href? when span.linkNavigable) {
           _recognizers[span] = TapGestureRecognizer()
             ..onTap = () => _openLink(href);
+        } else if (span.linkHref case final href?
+            when _fileLinks &&
+                span is! MessageMath &&
+                isFileLinkCandidate(href)) {
+          _recognizers[span] = TapGestureRecognizer()
+            ..onTap = () => _openFileLink(href);
+        } else if (span.code && isInlineCodeFilePath(span.text)) {
+          _linkCodeOnceFound(span, parse);
         }
       }
+    }
+  }
+
+  /// Makes inline code a file link once the computer confirms the file, so
+  /// code that only looks like a path never looks tappable.
+  void _linkCodeOnceFound(MessageSpan span, int parse) {
+    final files = _codeFiles;
+    if (files == null) return;
+    // A reparse and a recheck may both see the file; link it once.
+    void link() => _recognizers.putIfAbsent(
+      span,
+      () => TapGestureRecognizer()..onTap = () => _openFileLink(span.text),
+    );
+    switch (files.known(span.text)) {
+      case true:
+        link();
+      case false:
+        break;
+      case null:
+        files.check(span.text).then((found) {
+          if (!found || !mounted || parse != _parse) return;
+          setState(link);
+        }).ignore();
     }
   }
 
@@ -472,11 +825,12 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
       for (final row in rows)
         for (final cell in row) ...cell,
     ],
-    MessageCodeBlock() => const [],
+    MessageCodeBlock() || MessageMathBlock() => const [],
   };
 
   @override
   void dispose() {
+    _codeFiles?.removeListener(_recheckCode);
     for (final recognizer in _recognizers.values) {
       recognizer.dispose();
     }
@@ -549,7 +903,12 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
             spans,
           ),
         );
-      case MessageCodeBlock(:final code):
+      case MessageMathBlock(:final tex, :final source):
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: MessageMathBlockView(tex: tex, source: source, style: base),
+        );
+      case MessageCodeBlock(:final code, :final language):
         final style = base?.copyWith(
           fontFamily: AppTypography.monoFamily,
           fontSize: AppTypography.code.fontSize,
@@ -568,27 +927,34 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
             border: Border.all(color: colors.border),
             borderRadius: BorderRadius.circular(AppRadii.lg),
           ),
-          child: widget.selectable
-              ? SelectableText(
-                  code,
-                  style: style,
-                  scrollPhysics: const NeverScrollableScrollPhysics(),
-                )
-              : Text(code, style: style),
+          child: _codeBlockBody(colors, code, style, language),
         );
-      case MessageListItem(:final marker, :final spans):
+      case MessageListItem(:final marker, :final depth, :final spans):
         return Padding(
-          padding: const EdgeInsets.only(left: 4),
+          padding: EdgeInsets.only(
+            left: math.min(depth, _maxListIndentDepth) * _listIndent,
+          ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SizedBox(
-                width: 20,
-                child: Text(
-                  '$marker ',
-                  style: base?.copyWith(color: colors.foregroundSecondary),
-                ),
+                width: _listMarkerWidth,
+                child: marker == null
+                    ? null
+                    : OverflowBox(
+                        maxWidth: double.infinity,
+                        fit: OverflowBoxFit.deferToChild,
+                        alignment: Alignment.topRight,
+                        child: Text(
+                          marker,
+                          maxLines: 1,
+                          style: base?.copyWith(
+                            color: colors.foregroundSecondary,
+                          ),
+                        ),
+                      ),
               ),
+              const SizedBox(width: _listMarkerGap),
               Expanded(child: _richText(theme, colors, base, spans)),
             ],
           ),
@@ -614,6 +980,38 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
       case MessageTable():
         return _table(theme, colors, base, block);
     }
+  }
+
+  /// Code text; a Mermaid fence also gets a label, because the phone shows
+  /// the diagram's text where desktop and web draw it.
+  Widget _codeBlockBody(
+    AppColors colors,
+    String code,
+    TextStyle? style,
+    String? language,
+  ) {
+    final text = widget.selectable
+        ? SelectableText(
+            code,
+            style: style,
+            scrollPhysics: const NeverScrollableScrollPhysics(),
+          )
+        : Text(code, style: style);
+    if (language?.toLowerCase() != 'mermaid') return text;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'Mermaid diagram',
+          style: AppTypography.compactLabel.copyWith(
+            color: colors.foregroundSecondary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        text,
+      ],
+    );
   }
 
   /// Desktop `prose` table look: emphasised header, one hairline under the
@@ -691,8 +1089,13 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           _inline(theme, colors, base, span, imageWrapper: imageWrapper),
       ],
     );
-    if (widget.imageResolver != null &&
-        spans.any((span) => span is MessageImage)) {
+    // Images and math are widgets inside the text, which SelectableText
+    // can't hold, so those runs select through a SelectionArea instead.
+    if (spans.any(
+      (span) =>
+          span is MessageMath ||
+          (span is MessageImage && widget.imageResolver != null),
+    )) {
       final text = Text.rich(textSpan, style: base, textAlign: textAlign);
       return (selectable ?? widget.selectable)
           ? SelectionArea(child: text)
@@ -716,6 +1119,42 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     MessageSpan span, {
     Widget Function(Widget)? imageWrapper,
   }) {
+    if (span is MessageMath) {
+      final href = span.linkNavigable ? span.linkHref : null;
+      final accent = colors['fg-accent'];
+      // Desktop `prose-a:fg-accent`, like the link text around it.
+      final style = href == null ? base : base?.copyWith(color: accent);
+      final tree = _inlineMath[span.tex];
+      if (tree == null) {
+        // Shown as written; inside a link it is still the link.
+        final recognizer = _recognizers[span];
+        return TextSpan(
+          text: span.text,
+          recognizer: recognizer,
+          style: recognizer == null
+              ? style
+              : style?.copyWith(
+                  decoration: TextDecoration.underline,
+                  decorationColor: accent,
+                ),
+        );
+      }
+      return WidgetSpan(
+        alignment: PlaceholderAlignment.baseline,
+        baseline: TextBaseline.alphabetic,
+        child: _linkedMath(
+          href,
+          accent,
+          MessageInlineMath(
+            tree: tree,
+            tex: span.tex,
+            source: span.text,
+            display: span.display,
+            style: style,
+          ),
+        ),
+      );
+    }
     if (span is MessageImage) {
       if (widget.imageResolver == null) {
         return TextSpan(text: span.text.isEmpty ? 'Image' : span.text);
@@ -724,12 +1163,17 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     }
     if (span.code) {
       // Desktop `prose-code:fg-accent`: accent mono text, no tinted box.
+      final recognizer = _recognizers[span];
       return TextSpan(
         text: span.text,
+        recognizer: recognizer,
         style: base?.copyWith(
           fontFamily: AppTypography.monoFamily,
           fontSize: (base.fontSize ?? 14) - 1,
           color: colors['fg-accent'],
+          // A confirmed file path: underlined like a link.
+          decoration: recognizer == null ? null : TextDecoration.underline,
+          decorationColor: colors['fg-accent'],
         ),
       );
     }
@@ -767,6 +1211,25 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     );
   }
 
+  /// Math inside a navigable link: underlined like the link text, and
+  /// tapping it opens the link.
+  Widget _linkedMath(String? href, Color accent, Widget math) {
+    if (href == null) return math;
+    return Semantics(
+      link: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _openLink(href),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: accent)),
+          ),
+          child: math,
+        ),
+      ),
+    );
+  }
+
   Widget _imageWidget(
     MessageImage image,
     TextStyle? style,
@@ -781,6 +1244,12 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
     );
     return imageWrapper?.call(child) ?? child;
   }
+
+  /// The scope's current opener, read at tap time.
+  void _openFileLink(String href) => context
+      .getInheritedWidgetOfExactType<TranscriptFileLinks>()
+      ?.open
+      ?.call(href);
 
   void _openLink(String href) {
     // Fire-and-forget; a failed launch (no handler installed) is a no-op.

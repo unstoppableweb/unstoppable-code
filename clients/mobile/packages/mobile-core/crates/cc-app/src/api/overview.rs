@@ -179,26 +179,16 @@ pub struct CatalogWorkspaceView {
     pub name: String,
 }
 
-/// A Cowork chat's flags in its entry's state.
+/// A Cowork project's Work Entry as the desktop sidebar lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoworkChatView {
-    pub chat_id: String,
+pub struct CoworkEntryView {
+    pub project_id: String,
+    pub id: String,
+    pub title: String,
     pub unread: bool,
     pub working: bool,
-}
-
-/// One Cowork entry's read state (`projectId/entryId`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoworkScopeView {
-    pub scope_key: String,
-    pub chats: Vec<CoworkChatView>,
-}
-
-/// The notification space of a Cowork chat's Work Entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotificationSpaceView {
-    pub chat_id: String,
-    pub space_id: String,
+    /// The entry's server notification space, from the session snapshot.
+    pub notification_space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,12 +264,14 @@ pub struct OverviewView {
     pub catalog_revision: u64,
     pub catalog: Vec<ChatRefView>,
     pub catalog_workspaces: Vec<CatalogWorkspaceView>,
-    pub cowork: Vec<CoworkScopeView>,
+    /// Each Cowork project's Work Entries the desktop sidebar shows, in its
+    /// order, from the latest `work-entries:list` reads.
+    pub cowork_entries: Vec<CoworkEntryView>,
+    /// How many Cowork projects' latest `work-entries:list` read failed
+    /// (their earlier entries stay listed), for logs only.
+    pub failed_entry_reads: u32,
     pub has_recents: bool,
     pub recents: Vec<RecentsView>,
-    /// Cowork chats' Work Entry notification spaces, from the session
-    /// snapshot (the search catalog does not carry them).
-    pub notification_spaces: Vec<NotificationSpaceView>,
     /// The latest roster's `projects:load` worktree rows left out because
     /// they could not be read, for logs only: the roster that loaded shows
     /// without an error, whatever the desktop's protocol. Cleared with the
@@ -439,6 +431,20 @@ impl OverviewService {
         let handle = self.handle.clone();
         self.inner
             .run(async move { handle.read_catalog().await })
+            .await
+    }
+    /// The chat a Cowork Work Entry row opens: the entry's active chat,
+    /// else its first open one, or `None` when it holds no open chat.
+    ///
+    /// Resolves when settled, with the read.
+    pub async fn work_entry_chat(
+        &self,
+        project_id: String,
+        entry_id: String,
+    ) -> Result<Option<ChatRefView>, CoreFailure> {
+        let handle = self.handle.clone();
+        self.inner
+            .run(async move { handle.work_entry_chat(project_id, entry_id).await })
             .await
     }
     /// Stops this overview: no more reads, its claim released.

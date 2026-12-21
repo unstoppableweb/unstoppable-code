@@ -71,8 +71,9 @@ pub use computers::{
 pub use diagnostics::{CacheScope, Diagnostics, HttpHeader, HttpRequest, HttpResponse};
 pub use errors::{CoreFailure, FailureKind};
 pub use files::{
-    FileBytesOutcome, FileLocationView, FileProblem, FileReader, FileTabView, FileTextOutcome,
-    FilesService, LocateOutcome,
+    DirectoryEntryView, DirectoryOutcome, FileBytesOutcome, FileChunkOutcome, FileLocationView,
+    FileProblem, FileReader, FileRootView, FileTabView, FileTextOutcome, FilesService, LinkOutcome,
+    LocateOutcome, RootsOutcome,
 };
 pub use home::{
     HomeAttachmentView, HomeChoicesView, HomeDraftClearView, HomeDraftView, HomeIntent,
@@ -88,10 +89,10 @@ pub use orchestrator::{
 };
 pub use overview::{
     AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView, ChatRefView,
-    ContextScopeView, CoworkChatView, CoworkScopeView, MergeQueueView, NotificationSpaceView,
-    OverviewService, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-    RecentChatView, RecentKind, RecentOrderKey, RecentsView, SkippedWorktreeView,
-    WorktreeChatsView, WorktreeLoad, WorktreeRowView, WorktreeStatus, WorktreeView,
+    ContextScopeView, CoworkEntryView, MergeQueueView, OverviewService, OverviewView, OwnerView,
+    PrStatusView, ProjectView, RecentAttention, RecentChatView, RecentKind, RecentOrderKey,
+    RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeLoad, WorktreeRowView,
+    WorktreeStatus, WorktreeView,
 };
 pub use pipelines::{
     ChatActivityView, ChatActivityViews, DispatchFormView, FormRulesView, PipelineAction,

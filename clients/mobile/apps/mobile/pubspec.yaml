@@ -77,6 +77,9 @@ dependencies:
   # Voice calls with a computer: the phone's microphone and speaker on a
   # WebRTC peer connection (Opus over DTLS-SRTP). Pinned exactly; MIT.
   flutter_webrtc: 1.6.3
+  # TeX math in chat and file Markdown, drawn with the KaTeX fonts desktop
+  # and web use (CAN-10665). Pure Dart. Pinned exactly; Apache-2.0.
+  flutter_math_fork: 0.7.4
 
 dev_dependencies:
   flutter_test:

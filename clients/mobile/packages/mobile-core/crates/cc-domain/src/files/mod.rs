@@ -7,6 +7,7 @@
 //! they keep. Pure: no IO.
 mod diff;
 mod grouping;
+mod line_suffix;
 mod rooted;
 mod tabs;
 
@@ -17,7 +18,8 @@ pub use diff::{
 pub use grouping::{
     DirectoryGroup, Summary, compare_directories_like_desktop, group_by_directory, summarize,
 };
-pub use rooted::{RootedPath, locate_under_root};
+pub use line_suffix::strip_line_suffix;
+pub use rooted::{RootedPath, locate_under_root, path_separator, trim_root};
 pub use tabs::{FileTab, file_folder, file_tabs};
 
 /// One changed file (`RemoteChangedFile`).

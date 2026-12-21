@@ -410,6 +410,9 @@ pub struct ChatHeaderView {
     /// The chat's Bot, display only; `None` outside a Bot or from a
     /// computer that predates it.
     pub bot: Option<BotIdentityView>,
+    /// The next prompt suggestion the empty composer offers as its
+    /// placeholder; `None` when there is none to offer.
+    pub prompt_suggestion: Option<String>,
 }
 
 /// A Bot glyph's identity color.
@@ -1416,6 +1419,7 @@ impl ChatFrames {
             feedback_seeds: feedback_seeds(state.tab.get("turnFeedback")),
             questions: super::composer::pending_questions(state),
             bot: state.scope.bot.as_ref().map(BotIdentityView::from),
+            prompt_suggestion: s.prompt_suggestion.clone(),
         };
         let feed = self.feed_frame(&s.feed, state.transcript_revision);
         SelectionFrame {

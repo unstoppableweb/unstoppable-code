@@ -326,6 +326,10 @@ class ChatHeaderView {
   /// computer that predates it.
   final BotIdentityView? bot;
 
+  /// The next prompt suggestion the empty composer offers as its
+  /// placeholder; `None` when there is none to offer.
+  final String? promptSuggestion;
+
   const ChatHeaderView({
     required this.revision,
     required this.transcriptRevision,
@@ -352,6 +356,7 @@ class ChatHeaderView {
     required this.feedbackSeeds,
     required this.questions,
     this.bot,
+    this.promptSuggestion,
   });
 
   @override
@@ -380,7 +385,8 @@ class ChatHeaderView {
       const DeepCollectionEquality().hash(feedbackTurns) ^
       const DeepCollectionEquality().hash(feedbackSeeds) ^
       const DeepCollectionEquality().hash(questions) ^
-      bot.hashCode;
+      bot.hashCode ^
+      promptSuggestion.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -417,7 +423,8 @@ class ChatHeaderView {
             other.feedbackSeeds,
           ) &&
           const DeepCollectionEquality().equals(questions, other.questions) &&
-          bot == other.bot;
+          bot == other.bot &&
+          promptSuggestion == other.promptSuggestion;
 }
 
 @freezed

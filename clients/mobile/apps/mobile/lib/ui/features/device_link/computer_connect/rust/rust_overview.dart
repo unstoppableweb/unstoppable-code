@@ -48,9 +48,8 @@ final class RustComputerOverview extends ChangeNotifier
   var _rows = const <String, RemoteWorktree>{};
   var _building = const <String>{};
   var _scopes = const <String?, ContextScopeView>{};
-  var _cowork = const <String, Map<String, CoworkChatView>>{};
   var _recents = const <String?, List<DeviceRecentChat>>{};
-  var _notificationSpaces = const <String, String>{};
+  var _coworkEntries = const <DeviceCoworkEntry>[];
 
   void _apply(OverviewView view) {
     final previous = _view;
@@ -71,17 +70,21 @@ final class RustComputerOverview extends ChangeNotifier
         if (w.codeGraphBuilding) w.key,
     };
     _scopes = {for (final s in view.scopes) s.owner.organizationId: s};
-    _cowork = {
-      for (final s in view.cowork)
-        s.scopeKey: {for (final c in s.chats) c.chatId: c},
-    };
     _recents = {
       for (final r in view.recents)
         r.owner.organizationId: [for (final c in r.chats) _recent(c)],
     };
-    _notificationSpaces = {
-      for (final n in view.notificationSpaces) n.chatId: n.spaceId,
-    };
+    _coworkEntries = [
+      for (final e in view.coworkEntries)
+        DeviceCoworkEntry(
+          projectId: e.projectId,
+          id: e.id,
+          title: e.title,
+          unread: e.unread,
+          working: e.working,
+          notificationSpaceId: e.notificationSpaceId,
+        ),
+    ];
     if (previous == null || view.catalogRevision != previous.catalogRevision) {
       if (view.catalogRevision > 0) {
         _catalog = [for (final c in view.catalog) _chat(c)];
@@ -281,21 +284,29 @@ final class RustComputerOverview extends ChangeNotifier
   @override
   List<DeviceChatWorkspace> get catalogWorkspaces => chats.chats.workspaces;
   @override
-  bool chatUnread(DeviceChatRef chat) =>
-      _cowork['${chat.projectId}/${chat.worktreeId}']?[chat.id]?.unread ??
-      false;
+  List<DeviceCoworkEntry> get coworkEntries => _coworkEntries;
   @override
-  bool chatWorking(DeviceChatRef chat) =>
-      _cowork['${chat.projectId}/${chat.worktreeId}']?[chat.id]?.working ??
-      false;
+  Future<DeviceChatRef?> workEntryChat(DeviceCoworkEntry entry) async {
+    final service = this.service;
+    if (service == null) {
+      throw const DeviceLinkException(connectFirstMessage);
+    }
+    try {
+      final chat = await service.workEntryChat(
+        projectId: entry.projectId,
+        entryId: entry.id,
+      );
+      return chat == null ? null : _chat(chat);
+    } on CoreFailure catch (error) {
+      throw rustFailure(error);
+    }
+  }
+
   @override
   bool get hasRecents => _view?.hasRecents ?? false;
   @override
   List<DeviceRecentChat> recents(WorkspaceContext context) =>
       _recents[context.organizationId] ?? const [];
-  @override
-  String? workEntryNotificationSpaceId(String chatId) =>
-      _notificationSpaces[chatId];
 
   Future<void> _intent(
     Future<OverviewView> Function(OverviewService service) intent,

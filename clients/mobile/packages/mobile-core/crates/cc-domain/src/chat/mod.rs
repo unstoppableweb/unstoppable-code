@@ -11,6 +11,7 @@
 pub mod bot;
 mod scope;
 pub mod send;
+pub mod suggestion;
 
 pub use scope::ScopeState;
 

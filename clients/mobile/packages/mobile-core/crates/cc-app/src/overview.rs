@@ -15,10 +15,10 @@ use crate::{
     account::{Inbox, View},
     api::{
         AccountView, AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView,
-        ChatRefView, ContextScopeView, CoworkChatView, CoworkScopeView, LinkPhase, MergeQueueView,
-        NotificationSpaceView, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-        RecentChatView, RecentKind, RecentsView, SkippedWorktreeView, WorktreeChatsView,
-        WorktreeRowView, WorktreeStatus, WorktreeView,
+        ChatRefView, ContextScopeView, CoworkEntryView, LinkPhase, MergeQueueView, OverviewView,
+        OwnerView, PrStatusView, ProjectView, RecentAttention, RecentChatView, RecentKind,
+        RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeRowView, WorktreeStatus,
+        WorktreeView,
     },
     bridge::{Inner, Writer, shutdown_failure},
     chats::Peer,
@@ -36,10 +36,10 @@ use cc_domain::overview::{
 };
 use cc_protocol::{
     FailureKind,
-    desktop::{self, Fallbacks, SkippedRow, UnreadableReply},
+    desktop::{self, CoworkEntry, Fallbacks, SkippedRow, UnreadableReply},
     rpc::ReplyFailure,
 };
-use futures_util::future::join3;
+use futures_util::{StreamExt, future::join3, stream};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -250,6 +250,13 @@ pub(crate) enum Msg {
         flow: Option<u64>,
         result: Result<Value>,
     },
+    /// Each Cowork project's `work-entries:list` read for refresh `flow`;
+    /// `None` for a project whose read failed, which keeps its entries.
+    CoworkEntries {
+        generation: u64,
+        flow: u64,
+        read: Vec<(String, Option<Vec<CoworkEntry>>)>,
+    },
     Catalog {
         flow: u64,
         /// The generation of the session that answered.
@@ -377,6 +384,38 @@ impl Handle {
                 Err(ReadError::Rpc(e)) => Err(e),
                 Err(error @ ReadError::Unreadable(..)) => {
                     let shown = describe(&error);
+                    Err(Error::local(&shown.code, &shown.message))
+                }
+            }
+        };
+        self.computer.scope.within(read).await
+    }
+    /// The chat a Cowork Work Entry row opens: its active tab, else its
+    /// first open one (`OrchestratorCatalog.activeChat`). `None` when the
+    /// entry holds no open chat.
+    pub(crate) async fn work_entry_chat(
+        &self,
+        project_id: String,
+        entry_id: String,
+    ) -> Result<Option<ChatRefView>> {
+        let inner = self.inner.upgrade().ok_or_else(shutdown_failure)?;
+        let read = async {
+            let writer = inner.writer(&self.computer)?;
+            let scope = json!({"projectId": project_id, "worktreeId": entry_id});
+            let reply = call_on(&writer, "chat:get-state", vec![scope]).await?;
+            match desktop::active_tab(&reply, &copy::fallbacks()) {
+                Ok(tab) => Ok(tab.map(|(id, title)| ChatRefView {
+                    project_id,
+                    worktree_id: entry_id,
+                    id,
+                    title,
+                })),
+                Err(error) => {
+                    let reply = UnreadableReply {
+                        channel: "chat:get-state",
+                        error,
+                    };
+                    let shown = describe(&ReadError::Unreadable(reply, Some(writer.protocol)));
                     Err(Error::local(&shown.code, &shown.message))
                 }
             }
@@ -592,6 +631,10 @@ struct Full {
     waiters: Vec<Waiter>,
     /// Its Cowork reads skip scopes whose activity has not moved.
     skip_unchanged: bool,
+    /// Its Cowork scope reads finished.
+    cowork_done: bool,
+    /// Its Work Entry reads are still out; the refresh ends after them.
+    entries_pending: bool,
 }
 
 impl Full {
@@ -662,6 +705,14 @@ struct Actor {
     /// watching, so pushes it missed meanwhile may have changed any of them
     /// without moving their activity, or the person asked for it.
     cowork_full_next: bool,
+    /// Each Cowork project's Work Entries by project ID, and the generation
+    /// their reads carry.
+    cowork_entries: HashMap<String, Vec<CoworkEntry>>,
+    entries_generation: u64,
+    /// The roster's Cowork projects that sort their entries by recency.
+    recency_sorted: HashSet<String>,
+    /// How many Cowork projects' latest Work Entry read failed, for logs.
+    failed_entry_reads: u32,
     // The catalog (the chats repository's `catalog`).
     catalog: Catalog,
     catalog_revision: u64,
@@ -731,6 +782,10 @@ impl Actor {
             cowork_flows: HashMap::new(),
             cowork_read_at: HashMap::new(),
             cowork_full_next: true,
+            cowork_entries: HashMap::new(),
+            entries_generation: 0,
+            recency_sorted: HashSet::new(),
+            failed_entry_reads: 0,
             catalog: Catalog::default(),
             catalog_revision: 0,
             catalog_current: false,
@@ -816,19 +871,22 @@ impl Actor {
     }
 
     /// Runs `read` on the runtime and posts its message.
-    fn spawn<F>(&self, read: impl FnOnce(Arc<Inner>, Peer) -> F + Send + 'static)
+    /// Starts `read`; returns whether it started (not when the core is
+    /// shutting down), so a flow never waits for a read that never runs.
+    fn spawn<F>(&self, read: impl FnOnce(Arc<Inner>, Peer) -> F + Send + 'static) -> bool
     where
         F: std::future::Future<Output = Msg> + Send + 'static,
     {
         let (Some(inner), inbox, computer) =
             (self.inner(), self.inbox.clone(), self.computer.clone())
         else {
-            return;
+            return false;
         };
         tokio::spawn(async move {
             let msg = read(inner, computer).await;
             let _ = inbox.send(msg);
         });
+        true
     }
 
     /// Applies `msg`; returns the waiters to resolve with the next view.
@@ -932,6 +990,28 @@ impl Actor {
                 if let Some(reply) = reply {
                     let _ = reply.send(outcome);
                 }
+            }
+            Msg::CoworkEntries {
+                generation,
+                flow,
+                read,
+            } => {
+                if generation == self.entries_generation {
+                    let failed = read.iter().filter(|(_, entries)| entries.is_none()).count();
+                    self.failed_entry_reads = u32::try_from(failed).unwrap_or(u32::MAX);
+                    let mut previous = std::mem::take(&mut self.cowork_entries);
+                    self.cowork_entries = read
+                        .into_iter()
+                        .filter_map(|(project, entries)| {
+                            let entries = entries.or_else(|| previous.remove(&project))?;
+                            Some((project, entries))
+                        })
+                        .collect();
+                }
+                if let Some(full) = self.fulls.get_mut(&flow) {
+                    full.entries_pending = false;
+                }
+                self.full_settled(flow, &mut done);
             }
             Msg::CoworkLoaded {
                 generation,
@@ -1149,6 +1229,7 @@ impl Actor {
             // session that was ending.
             self.worktrees_generation += 1;
             self.cowork_generation += 1;
+            self.entries_generation += 1;
         }
         self.loading = false;
         self.scope_pending = true;
@@ -1171,6 +1252,7 @@ impl Actor {
         self.worktrees_generation += 1;
         self.code_graph.clear();
         self.cowork_generation += 1;
+        self.entries_generation += 1;
         self.pause_recents();
     }
 
@@ -1190,11 +1272,15 @@ impl Actor {
         self.worktrees.clear();
         self.worktree_reads.clear();
         self.code_project_ids.clear();
+        self.recency_sorted.clear();
         self.skipped.clear();
     }
 
     fn invalidate_cowork(&mut self) {
         self.cowork_generation += 1;
+        self.entries_generation += 1;
+        self.cowork_entries.clear();
+        self.failed_entry_reads = 0;
         self.targets.clear();
         self.cowork.clear();
         self.cowork_read_at.clear();
@@ -1412,6 +1498,8 @@ impl Actor {
                 error: None,
                 waiters: waiter.into_iter().collect(),
                 skip_unchanged,
+                cowork_done: false,
+                entries_pending: false,
             },
         );
         self.reload_worktrees(WorktreesFor::Full(flow));
@@ -1443,6 +1531,7 @@ impl Actor {
             self.finish(flow, done);
             return;
         }
+        self.read_cowork_entries(flow);
         let cowork: HashSet<&str> = self
             .projects
             .iter()
@@ -1459,7 +1548,63 @@ impl Actor {
         self.cowork_refresh(targets, flow, skip_unchanged, done);
     }
 
+    /// Reads each Cowork project's Work Entries, which the Chats rows list
+    /// as the desktop sidebar does (the search catalog holds only its newest
+    /// rows, one per chat, and no Work Entry titles). Refresh `flow` ends
+    /// after them, so its rows are current when it resolves.
+    fn read_cowork_entries(&mut self, flow: u64) {
+        self.entries_generation += 1;
+        let generation = self.entries_generation;
+        let projects: Vec<(String, bool)> = self
+            .projects
+            .iter()
+            .filter(|p| p.is_cowork())
+            .map(|p| (p.id.clone(), self.recency_sorted.contains(&p.id)))
+            .collect();
+        let started = self.spawn(move |inner, computer| async move {
+            let fallbacks = copy::fallbacks();
+            let reads = projects.into_iter().map(|(project, by_recency)| {
+                let (inner, computer, fallbacks) = (&inner, &computer, &fallbacks);
+                async move {
+                    let args = vec![json!({"projectId": project})];
+                    let entries = call(inner, computer, "work-entries:list", args)
+                        .await
+                        .ok()
+                        .and_then(|reply| {
+                            desktop::cowork_entries(&reply, by_recency, fallbacks).ok()
+                        });
+                    (project, entries)
+                }
+            });
+            // Below the session's request admission, as the scope reads are.
+            Msg::CoworkEntries {
+                generation,
+                flow,
+                read: stream::iter(reads).buffered(BATCH).collect().await,
+            }
+        });
+        if let Some(full) = self.fulls.get_mut(&flow) {
+            full.entries_pending = started;
+        }
+    }
+
     fn cowork_done(&mut self, flow: u64, done: &mut Vec<Waiter>) {
+        if let Some(full) = self.fulls.get_mut(&flow) {
+            full.cowork_done = true;
+        }
+        self.full_settled(flow, done);
+    }
+
+    /// Ends refresh `flow` once its Cowork scope reads and its Work Entry
+    /// reads have both finished.
+    fn full_settled(&mut self, flow: u64, done: &mut Vec<Waiter>) {
+        if self
+            .fulls
+            .get(&flow)
+            .is_some_and(|full| !full.cowork_done || full.entries_pending)
+        {
+            return;
+        }
         if flow == self.refresh_generation {
             self.scope_pending = false;
             self.schedule_save();
@@ -1629,6 +1774,7 @@ impl Actor {
             .map(|row| ((row.key(), row.instance), WorktreeReads::default()))
             .collect();
         self.code_project_ids = inventory.code_project_ids;
+        self.recency_sorted = inventory.recency_sorted.into_iter().collect();
         self.skipped = inventory.skipped;
         self.has_inventory = true;
         self.schedule_save();
@@ -2135,6 +2281,18 @@ impl Actor {
         let orchestrator =
             domain::orchestrator_recents(&self.catalog, crate::orchestrator::PROJECT);
         let shown = self.error.as_ref().filter(|_| !self.session_ended);
+        // Each Work Entry's notification space, from its first chat that has one
+        // in the shown Recents (the source the per-chat spaces had); an entry
+        // with no chat there has none until Recents lists one.
+        let mut entry_spaces: HashMap<&str, &String> = HashMap::new();
+        for chat in recents.iter().flat_map(|r| &r.standalone_chats) {
+            if let (Some(entry), Some(space)) = (
+                chat.work_entry_id.as_deref(),
+                chat.work_entry_notification_space_id.as_ref(),
+            ) {
+                entry_spaces.entry(entry).or_insert(space);
+            }
+        }
         OverviewView {
             revision: self.revision,
             loading: self.loading,
@@ -2187,26 +2345,37 @@ impl Actor {
                     name: w.name.clone(),
                 })
                 .collect(),
-            cowork: self
-                .targets
+            cowork_entries: projects
                 .iter()
-                .filter_map(|(key, _)| {
-                    let (_, state) = self.cowork.get(key)?;
-                    Some(CoworkScopeView {
-                        scope_key: key.clone(),
-                        chats: state
-                            .tabs
-                            .iter()
-                            .filter_map(|t| t.id.clone())
-                            .map(|id| {
-                                let (unread, working) = domain::chat_scope_status(state, &id);
-                                CoworkChatView {
-                                    chat_id: id,
-                                    unread,
-                                    working,
-                                }
-                            })
-                            .collect(),
+                .filter_map(|p| Some((p, self.cowork_entries.get(&p.id)?)))
+                .flat_map(|(p, entries)| {
+                    entries.iter().map(|e| {
+                        // The entry's scope state, when the core holds one, follows
+                        // its pushes between refreshes; the list's flags only change
+                        // with the next refresh. It can be older than the list when
+                        // a refresh skipped the unchanged scope. Unread also takes the
+                        // list's flag, which counts chats that are not open tabs, as
+                        // the desktop's badge does.
+                        let (unread, working) = match self.cowork.get(&format!("{}/{}", p.id, e.id))
+                        {
+                            Some((_, state)) => state
+                                .tabs
+                                .iter()
+                                .filter_map(|t| t.id.as_deref())
+                                .map(|id| domain::chat_scope_status(state, id))
+                                .fold((false, false), |(u, w), (tu, tw)| (u || tu, w || tw)),
+                            None => (e.unread, e.working),
+                        };
+                        CoworkEntryView {
+                            project_id: p.id.clone(),
+                            id: e.id.clone(),
+                            title: e.title.clone(),
+                            unread: unread || e.unread,
+                            working,
+                            notification_space_id: entry_spaces
+                                .get(e.id.as_str())
+                                .map(|space| (*space).clone()),
+                        }
                     })
                 })
                 .collect(),
@@ -2238,21 +2407,7 @@ impl Actor {
                         .collect(),
                 })
                 .collect(),
-            notification_spaces: recents.map_or_else(Vec::new, |recents| {
-                let mut seen = HashSet::new();
-                recents
-                    .standalone_chats
-                    .iter()
-                    .filter_map(|chat| {
-                        let space = chat.work_entry_notification_space_id.as_ref()?;
-                        seen.insert(chat.local_id.as_str())
-                            .then(|| NotificationSpaceView {
-                                chat_id: chat.local_id.clone(),
-                                space_id: space.clone(),
-                            })
-                    })
-                    .collect()
-            }),
+            failed_entry_reads: self.failed_entry_reads,
             skipped_worktrees: self
                 .skipped
                 .iter()

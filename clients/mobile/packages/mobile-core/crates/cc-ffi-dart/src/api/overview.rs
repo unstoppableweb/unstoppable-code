@@ -165,24 +165,16 @@ pub struct CatalogWorkspaceView {
     pub name: String,
 }
 
+/// A Cowork project's Work Entry as the desktop sidebar lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoworkChatView {
-    pub chat_id: String,
+pub struct CoworkEntryView {
+    pub project_id: String,
+    pub id: String,
+    pub title: String,
     pub unread: bool,
     pub working: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoworkScopeView {
-    pub scope_key: String,
-    pub chats: Vec<CoworkChatView>,
-}
-
-/// The notification space of a Cowork chat's Work Entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotificationSpaceView {
-    pub chat_id: String,
-    pub space_id: String,
+    /// The entry's server notification space, from the session snapshot.
+    pub notification_space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,12 +250,14 @@ pub struct OverviewView {
     pub catalog_revision: u64,
     pub catalog: Vec<ChatRefView>,
     pub catalog_workspaces: Vec<CatalogWorkspaceView>,
-    pub cowork: Vec<CoworkScopeView>,
+    /// Each Cowork project's Work Entries the desktop sidebar shows, in its
+    /// order, from the latest `work-entries:list` reads.
+    pub cowork_entries: Vec<CoworkEntryView>,
+    /// How many Cowork projects' latest `work-entries:list` read failed
+    /// (their earlier entries stay listed), for logs only.
+    pub failed_entry_reads: u32,
     pub has_recents: bool,
     pub recents: Vec<RecentsView>,
-    /// Cowork chats' Work Entry notification spaces, from the session
-    /// snapshot (the search catalog does not carry them).
-    pub notification_spaces: Vec<NotificationSpaceView>,
     /// The latest roster's `projects:load` worktree rows left out because
     /// they could not be read, for logs.
     pub skipped_worktrees: Vec<SkippedWorktreeView>,
@@ -483,25 +477,6 @@ impl From<cc_core::CatalogWorkspaceView> for CatalogWorkspaceView {
     }
 }
 
-impl From<cc_core::CoworkChatView> for CoworkChatView {
-    fn from(v: cc_core::CoworkChatView) -> Self {
-        Self {
-            chat_id: v.chat_id,
-            unread: v.unread,
-            working: v.working,
-        }
-    }
-}
-
-impl From<cc_core::CoworkScopeView> for CoworkScopeView {
-    fn from(v: cc_core::CoworkScopeView) -> Self {
-        Self {
-            scope_key: v.scope_key,
-            chats: v.chats.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
 impl From<cc_core::RecentAttention> for RecentAttention {
     fn from(v: cc_core::RecentAttention) -> Self {
         match v {
@@ -565,17 +540,21 @@ impl From<cc_core::OverviewView> for OverviewView {
             catalog_revision: v.catalog_revision,
             catalog: v.catalog.into_iter().map(Into::into).collect(),
             catalog_workspaces: v.catalog_workspaces.into_iter().map(Into::into).collect(),
-            cowork: v.cowork.into_iter().map(Into::into).collect(),
-            has_recents: v.has_recents,
-            recents: v.recents.into_iter().map(Into::into).collect(),
-            notification_spaces: v
-                .notification_spaces
+            cowork_entries: v
+                .cowork_entries
                 .into_iter()
-                .map(|n| NotificationSpaceView {
-                    chat_id: n.chat_id,
-                    space_id: n.space_id,
+                .map(|e| CoworkEntryView {
+                    project_id: e.project_id,
+                    id: e.id,
+                    title: e.title,
+                    unread: e.unread,
+                    working: e.working,
+                    notification_space_id: e.notification_space_id,
                 })
                 .collect(),
+            failed_entry_reads: v.failed_entry_reads,
+            has_recents: v.has_recents,
+            recents: v.recents.into_iter().map(Into::into).collect(),
             skipped_worktrees: v
                 .skipped_worktrees
                 .into_iter()
@@ -725,6 +704,21 @@ impl OverviewService {
             .read_catalog()
             .await
             .map(Into::into)
+            .map_err(Into::into)
+    }
+    /// The chat a Cowork Work Entry row opens: the entry's active chat,
+    /// else its first open one, or `None` when it holds no open chat.
+    ///
+    /// Resolves when settled, with the read.
+    pub async fn work_entry_chat(
+        &self,
+        project_id: String,
+        entry_id: String,
+    ) -> Result<Option<ChatRefView>, CoreFailure> {
+        self.inner
+            .work_entry_chat(project_id, entry_id)
+            .await
+            .map(|chat| chat.map(Into::into))
             .map_err(Into::into)
     }
     /// Stops this overview: no more reads, its claim released.

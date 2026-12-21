@@ -169,6 +169,9 @@ struct ReadJob {
     /// After round one: the registry and the projection.
     first: Option<(DvMap, Option<DvMap>, Vec<ModelOption>)>,
     requests: Vec<Request>,
+    /// The suggestions switch revision when `preferences:load` was sent; a
+    /// newer one makes its answer stale.
+    switch_rev: u64,
 }
 
 /// `_settingsInput`: what the catalog was read for.
@@ -642,6 +645,7 @@ impl Actor {
             projects: None,
             first: None,
             requests: vec![request],
+            switch_rev: 0,
         });
         self.composer_call("model-registry:get", vec![], move |result| Event::Read {
             generation,
@@ -675,6 +679,22 @@ impl Actor {
         else {
             return;
         };
+        // Each chat open reads the computer's preferences; their suggestions
+        // switch holds until the next read or `preferences:synced`. An answer
+        // a newer switch value, a reconnect or a newer read overtook is stale.
+        if let Part::Preferences = part
+            && self.composer.jobs[index].switch_rev == self.suggestions_rev
+            && self.composer.generation == generation
+        {
+            match &result {
+                Ok(value) => self.set_suggestions_enabled(!matches!(
+                    dto::desktop_value(value).get("promptSuggestionsEnabled"),
+                    cc_domain::dart::Dv::Bool(false)
+                )),
+                // Failed: read again, so suggestions aren't held for good.
+                Err(_) => self.retry_suggestions_switch(self.suggestions_rev),
+            }
+        }
         let job = &mut self.composer.jobs[index];
         match part {
             Part::Registry => job.registry = Some(result),
@@ -712,6 +732,7 @@ impl Actor {
                 Err(t) => return self.finish_read(index, Err(ReadError::Thrown(t)), done),
             };
             job.first = Some((registry, projection, rows));
+            job.switch_rev = self.suggestions_rev;
             let advisor = job.advisor;
             self.composer_call("preferences:load", vec![], move |result| Event::Read {
                 generation,

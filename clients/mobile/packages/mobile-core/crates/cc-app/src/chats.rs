@@ -37,7 +37,11 @@ use crate::{
     push::{self, Delivery, Filter},
 };
 use cc_domain::{
-    chat::{self, Applied, ChatRef, ChatState, Message, Thrown, Uids, object, send::PendingSend},
+    chat::{
+        self, Applied, ChatRef, ChatState, Message, Thrown, Uids, object,
+        send::PendingSend,
+        suggestion::{self, Suggestions},
+    },
     dart::{Dv, DvMap},
     feed::{self, FeedText, Presented, Row, ToolResult},
 };
@@ -67,7 +71,23 @@ const INVENTORY_CHANGED: &str = "invocable-inventory:changed";
 /// The computer's cue that a Bot's name or avatar may have changed
 /// (CAN-10020), such as a picture whose upload just finished.
 const BOTS_CHANGED: &str = "bots:changed";
-const OBSERVED: [&str; 3] = [STATE_CHANGED, INVENTORY_CHANGED, BOTS_CHANGED];
+/// A phone hears only the next prompt suggestions of the chat it has open
+/// on this channel; the computer withholds every other chat event.
+const CHAT_EVENT: &str = "chat:event";
+/// The computer's payloadless cue that its preferences changed, the next
+/// prompt suggestions switch among them.
+const PREFERENCES_CHANGED: &str = "preferences:changed";
+/// A saved preferences change; a phone hears only its
+/// `promptSuggestionsEnabled`.
+const PREFERENCES_SYNCED: &str = "preferences:synced";
+const OBSERVED: [&str; 6] = [
+    STATE_CHANGED,
+    INVENTORY_CHANGED,
+    BOTS_CHANGED,
+    CHAT_EVENT,
+    PREFERENCES_CHANGED,
+    PREFERENCES_SYNCED,
+];
 /// `_scheduleRecovery`'s delay.
 const RECOVERY: Duration = Duration::from_millis(150);
 /// Events buffered while a snapshot is read; past it, recover.
@@ -75,6 +95,8 @@ const BUFFER: usize = 128;
 /// `DeviceChatCache` bounds.
 const MAX_ENTRIES: usize = 20;
 const MAX_WEIGHT: usize = 8 * 1024 * 1024;
+/// Suggestions-switch reads retried after a failed one (1, 2, 4, 8 s).
+const SWITCH_RETRIES: u32 = 4;
 /// Read-receipt retries (1, 2, 4 s).
 const RECEIPT_RETRIES: u32 = 3;
 
@@ -372,6 +394,14 @@ enum Msg {
     /// The transcript tails' save timer fired.
     TailsFlush(u64),
     Composer(composer::Event),
+    /// The suggestions switch read after dropped pushes, for the switch
+    /// revision it was read at; `None` when the read failed.
+    SuggestionsSwitch {
+        rev: u64,
+        enabled: Option<bool>,
+    },
+    /// A failed switch read's retry is due, for the revision it failed at.
+    SwitchRetry(u64),
     /// The open Bot chat's identity, read again on `bots:changed`; `None`
     /// when the read failed.
     BotRead {
@@ -438,6 +468,8 @@ pub(crate) struct Selected {
     pub(crate) runtime_error: Option<String>,
     pub(crate) tabs: Vec<TabRow>,
     pub(crate) feed: Arc<FeedSnapshot>,
+    /// The next prompt suggestion the composer offers.
+    pub(crate) prompt_suggestion: Option<String>,
 }
 
 /// Everything the read path shows, once per applied message.
@@ -897,6 +929,19 @@ struct Actor {
     composer: composer::Composer,
     /// The transcript tails the phone saves (CAN-10068).
     tails: tails::Tails,
+    /// Each chat's latest next prompt suggestion, in memory only.
+    suggestions: Suggestions,
+    /// The computer's suggestions switch as last read on this connection;
+    /// `None` until read, and again after a disconnect or dropped pushes.
+    /// While off no suggestion is kept, a late one included; while unknown
+    /// one is held until the switch is read.
+    suggestions_enabled: Option<bool>,
+    /// Bumped by every switch update and connection change, so an older
+    /// `preferences:load` answer can't overwrite a newer value.
+    suggestions_rev: u64,
+    /// Retries of a failed switch read made at a revision: the revision and
+    /// how many, so a newer revision starts with none.
+    switch_retries: (u64, u32),
 }
 
 impl Actor {
@@ -949,6 +994,18 @@ impl Actor {
             writes: None,
             composer: composer::Composer::default(),
             tails: tails::Tails::default(),
+            suggestions: Suggestions::default(),
+            suggestions_enabled: None,
+            suggestions_rev: 0,
+            switch_retries: (0, 0),
+        }
+    }
+
+    /// Records the computer's suggestions switch; off drops what is held.
+    fn set_suggestions_enabled(&mut self, enabled: bool) {
+        self.suggestions_enabled = Some(enabled);
+        if !enabled {
+            self.suggestions.clear();
         }
     }
 
@@ -1078,6 +1135,11 @@ impl Actor {
             Msg::Intent(intent, waiter) => self.intent(intent, waiter, done),
             Msg::Push(push) => self.push(&push.message),
             Msg::Lagged => {
+                // A dropped push may have switched suggestions either way.
+                self.suggestions.clear();
+                self.suggestions_enabled = None;
+                self.suggestions_rev += 1;
+                self.read_suggestions_switch();
                 // Pushes were dropped: only a fresh snapshot repairs the
                 // selection.
                 if self.connected && self.selected.is_some() && !self.hydrating {
@@ -1214,6 +1276,18 @@ impl Actor {
             }
             Msg::Composer(event) => self.composer_event(event, done),
             Msg::BotRead { key, bot } => self.bot_read(&key, bot),
+            Msg::SuggestionsSwitch { rev, enabled } => match enabled {
+                Some(enabled) if rev == self.suggestions_rev => {
+                    self.set_suggestions_enabled(enabled);
+                }
+                Some(_) => {}
+                None => self.retry_suggestions_switch(rev),
+            },
+            Msg::SwitchRetry(rev) => {
+                if rev == self.suggestions_rev && self.suggestions_enabled.is_none() {
+                    self.read_suggestions_switch();
+                }
+            }
             Msg::DraftsWritten(written) => {
                 // Kept in memory; retried with the next change.
                 if !written {
@@ -1261,6 +1335,10 @@ impl Actor {
                 self.connected = connected;
                 self.shared.connected.store(connected, Ordering::SeqCst);
                 if !connected {
+                    // The setting may change while the phone is away.
+                    self.suggestions.clear();
+                    self.suggestions_enabled = None;
+                    self.suggestions_rev += 1;
                     self.restoration.read = None;
                     self.restoration.set_activity(false, None);
                     self.synchronized = false;
@@ -1423,6 +1501,9 @@ impl Actor {
         let key = chat.key();
         if self.selected.as_deref() != Some(key.as_str()) {
             self.store_tails();
+            // A suggestion holds only while its chat stays open, so every
+            // later user message reaches the page it is checked against.
+            self.suggestions.clear();
         }
         match host {
             Some(given) => self.bump(given),
@@ -1550,6 +1631,58 @@ impl Actor {
         });
     }
 
+    /// Reads the computer's suggestions switch again, after pushes that may
+    /// have changed it were dropped. A newer value wins over the answer.
+    fn read_suggestions_switch(&mut self) {
+        if !self.connected || self.disposed {
+            return;
+        }
+        let rev = self.suggestions_rev;
+        self.spawn(move |inner, peer| async move {
+            let reply = call(&inner, &peer, "preferences:load", vec![]).await;
+            Msg::SuggestionsSwitch {
+                rev,
+                enabled: reply.ok().map(|reply| {
+                    !matches!(
+                        dto::desktop_value(&reply).get("promptSuggestionsEnabled"),
+                        Dv::Bool(false)
+                    )
+                }),
+            }
+        });
+    }
+
+    /// After a switch read made at `rev` failed: while that is still the
+    /// switch's revision, it is unknown and a chat is open, the read is made
+    /// again after a backoff, up to [`SWITCH_RETRIES`] times. Unknown, every
+    /// suggestion is held; the next chat open, reconnect or dropped pushes
+    /// read it again anyway.
+    pub(super) fn retry_suggestions_switch(&mut self, rev: u64) {
+        if rev != self.suggestions_rev
+            || self.suggestions_enabled.is_some()
+            || self.selected.is_none()
+            || !self.connected
+            || self.disposed
+        {
+            return;
+        }
+        let tried = if self.switch_retries.0 == rev {
+            self.switch_retries.1
+        } else {
+            0
+        };
+        if tried >= SWITCH_RETRIES {
+            return;
+        }
+        self.switch_retries = (rev, tried + 1);
+        let delay = Duration::from_secs(1 << tried);
+        let inbox = self.inbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = inbox.send(Msg::SwitchRetry(rev));
+        });
+    }
+
     // ---- Bot identity (CAN-10020) ----
 
     /// Reads the open chat's Bot identity again, when it is a Bot's chat: a new
@@ -1619,10 +1752,51 @@ impl Actor {
             self.read_bot();
             return;
         }
+        // Switched off, the computer sends no more suggestions; the ones
+        // held go too, and a computer still offering them sends the next.
+        if message.get("payload").get("channel").as_str() == Some(PREFERENCES_CHANGED) {
+            self.suggestions.clear();
+            return;
+        }
+        if let Some(preferences) = push_event(&message, PREFERENCES_SYNCED) {
+            self.suggestions_rev += 1;
+            self.set_suggestions_enabled(!matches!(
+                preferences.get("promptSuggestionsEnabled"),
+                Dv::Bool(false)
+            ));
+            return;
+        }
         if !self.connected {
             return;
         }
-        let Some(event) = state_changed(&message) else {
+        if let Some(event) = push_event(&message, CHAT_EVENT) {
+            if let Some((key, next)) = suggestion::from_event(&event)
+                && self.suggestions_enabled != Some(false)
+                && self.selected.as_deref() == Some(key.as_str())
+            {
+                // Only a page in step judges it: there, one behind a newer
+                // user message is stale already, and one an idle page shows
+                // its turn for is current. A page still being read, a switch
+                // not read yet, or a page that doesn't confirm its turn (not
+                // yet idle, or without its user row, which a resync may have
+                // trimmed off a newer turn's) can't place it: it waits, as a
+                // held one does (`selected_view`).
+                match self.cache.peek(&key) {
+                    Some(state) if self.ready() && suggestion::superseded(&next, state) => {}
+                    Some(state)
+                        if self.ready()
+                            && self.suggestions_enabled == Some(true)
+                            && suggestion::confirmed(&next, state) =>
+                    {
+                        let next = suggestion::anchor(next, state);
+                        self.suggestions.set(key, next);
+                    }
+                    _ => self.suggestions.set_pending(key, next),
+                }
+            }
+            return;
+        }
+        let Some(event) = push_event(&message, STATE_CHANGED) else {
             return;
         };
         // Only events the host delivered apply; cached chats stay stale
@@ -1756,6 +1930,7 @@ impl Actor {
         self.synchronized = false;
         self.recovery = None;
         let previous = self.selected.take();
+        self.suggestions.clear();
         if previous.is_some() {
             self.cache.trim(None);
         }
@@ -1963,8 +2138,45 @@ impl Actor {
                 })
             })
             .collect();
+        let key = state.chat.key();
+        // Only a page in step with the computer places or judges a
+        // suggestion; a cached one being read again may predate its turn.
+        if self.ready() && self.suggestions_enabled == Some(true) {
+            // A held one goes once a newer user message shows, is placed
+            // once an idle page confirms its turn, and otherwise waits: a
+            // page without its user row (a long agent turn, a trimmed page)
+            // can neither confirm nor refute it.
+            let (stale, current) = self
+                .suggestions
+                .pending(&key)
+                .map_or((false, false), |held| {
+                    (
+                        suggestion::superseded(held, &state),
+                        suggestion::confirmed(held, &state),
+                    )
+                });
+            if (stale || current)
+                && let Some(pending) = self.suggestions.take_pending(&key)
+                && current
+            {
+                self.suggestions
+                    .set(key.clone(), suggestion::anchor(pending, &state));
+            }
+            // A newer user message makes the suggestion stale for good,
+            // whatever page is read later.
+            if self
+                .suggestions
+                .get(&key)
+                .is_some_and(|held| suggestion::superseded(held, &state))
+            {
+                self.suggestions.remove(&key);
+            }
+        }
+        let prompt_suggestion =
+            suggestion::offered(self.suggestions.get(&key), &state).map(str::to_owned);
         Some(Selected {
             chat: state.chat.clone(),
+            prompt_suggestion,
             title: state.title(),
             running: state.running(),
             awaiting_input: state.awaiting_input(),
@@ -2100,9 +2312,9 @@ fn reuse_unchanged(next: &mut ChatState, previous: &ChatState) {
     }
 }
 
-/// `_receive`'s checks: an `ipc.push` of `chat:state-changed` (on the
-/// actor's surface, [`Peer::sees`]) whose first argument is an object.
-fn state_changed(message: &Dv) -> Option<DvMap> {
+/// `_receive`'s checks: an `ipc.push` of `channel` (on the actor's
+/// surface, [`Peer::sees`]) whose first argument is an object.
+fn push_event(message: &Dv, channel: &str) -> Option<DvMap> {
     let Dv::Map(message) = message else {
         return None;
     };
@@ -2112,7 +2324,7 @@ fn state_changed(message: &Dv) -> Option<DvMap> {
     let Dv::Map(payload) = message.get("payload") else {
         return None;
     };
-    if !payload.get("channel").is_str(STATE_CHANGED) {
+    if !payload.get("channel").is_str(channel) {
         return None;
     }
     match payload.get("args") {

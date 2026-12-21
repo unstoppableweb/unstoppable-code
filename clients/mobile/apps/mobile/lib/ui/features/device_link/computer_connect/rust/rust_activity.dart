@@ -537,6 +537,35 @@ final class RustFileViewerSource implements FileViewerSource {
       sameName(FileViewerProblem.values, problem),
     ),
   };
+
+  @override
+  Future<FileViewerChunk> readChunk(
+    String path, {
+    required int offset,
+    required int length,
+    String? version,
+  }) async => switch (await reader.readChunk(
+    path: path,
+    offset: offset,
+    length: length,
+    version: version,
+  )) {
+    core.FileChunkOutcome_Chunk(
+      :final bytes,
+      :final sizeBytes,
+      :final version,
+    ) =>
+      FileViewerChunk(bytes: bytes, sizeBytes: sizeBytes, version: version),
+    core.FileChunkOutcome_TooLarge() => throw const FileViewerException(
+      FileViewerProblem.tooLarge,
+    ),
+    core.FileChunkOutcome_Changed() => throw const FileViewerException(
+      FileViewerProblem.changed,
+    ),
+    core.FileChunkOutcome_Problem(:final problem) => throw FileViewerException(
+      sameName(FileViewerProblem.values, problem),
+    ),
+  };
 }
 
 /// The worktree's file tabs (from the chat header) and viewer reads on the
@@ -569,6 +598,98 @@ final class RustComputerFiles implements ComputerFiles {
         // The chat screen words it; this text is not shown.
         throw const DeviceLinkException('file roots unreadable');
     }
+  }
+
+  @override
+  Future<List<ComputerFileRoot>> roots(DeviceWorktreeRef ref) async =>
+      switch (await service.roots(
+        projectId: ref.projectId,
+        worktreeId: ref.worktreeId,
+      )) {
+        core.RootsOutcome_Roots(:final roots) => [
+          for (final root in roots) ComputerFileRoot(root),
+        ],
+        core.RootsOutcome_Problem(:final problem) => throw FileViewerException(
+          sameName(FileViewerProblem.values, problem),
+        ),
+      };
+
+  @override
+  Future<List<ComputerFolderEntry>> folder(
+    ComputerFileRoot root,
+    String relativeDir,
+  ) async => switch (await service.directory(
+    root: root.root,
+    relativeDir: relativeDir,
+  )) {
+    core.DirectoryOutcome_Entries(:final entries) => [
+      for (final entry in entries)
+        ComputerFolderEntry(
+          name: entry.name,
+          path: entry.relativePath,
+          isDirectory: entry.isDirectory,
+          isIgnored: entry.isIgnored,
+        ),
+    ],
+    core.DirectoryOutcome_Problem(:final problem) => throw FileViewerException(
+      sameName(FileViewerProblem.values, problem),
+    ),
+  };
+
+  @override
+  Future<ComputerFileLocation?> openLink(
+    DeviceWorktreeRef ref,
+    String href,
+  ) async {
+    switch (await service.resolveLink(
+      projectId: ref.projectId,
+      worktreeId: ref.worktreeId,
+      href: href,
+    )) {
+      case core.LinkOutcome_Located(:final location):
+        final files = service.reader(location: location);
+        return ComputerFileLocation(
+          path: location.relativePath,
+          source: RustFileViewerSource(files),
+          close: files.close,
+        );
+      case core.LinkOutcome_NotFound():
+        return null;
+      case core.LinkOutcome_Problem(:final problem):
+        throw FileViewerException(sameName(FileViewerProblem.values, problem));
+    }
+  }
+
+  @override
+  Future<bool> hasLinkedFile(DeviceWorktreeRef ref, String href) async =>
+      switch (await service.resolveLink(
+        projectId: ref.projectId,
+        worktreeId: ref.worktreeId,
+        href: href,
+      )) {
+        core.LinkOutcome_Located() => true,
+        core.LinkOutcome_NotFound() => false,
+        core.LinkOutcome_Problem(:final problem) => throw FileViewerException(
+          sameName(FileViewerProblem.values, problem),
+        ),
+      };
+
+  @override
+  ComputerFileLocation openUnder(ComputerFileRoot root, String path) {
+    final files = service.reader(
+      location: core.FileLocationView(
+        projectId: root.root.projectId,
+        worktreeId: root.root.worktreeId,
+        root: root.root.path,
+        relativePath: path,
+        separator: root.root.separator,
+      ),
+    );
+    return ComputerFileLocation(
+      path: path,
+      source: RustFileViewerSource(files),
+      close: files.close,
+    );
   }
 
   @override

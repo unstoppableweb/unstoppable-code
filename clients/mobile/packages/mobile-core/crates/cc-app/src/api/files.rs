@@ -2,9 +2,12 @@
 //! [`FilesService::locate`] finds a file tab's worktree root (roots are
 //! read once per worktree and connection), and a [`FileReader`] reads it
 //! and the files it links to for the viewer, at most two at a time.
+//! [`FilesService::roots`] and [`FilesService::directory`] browse a
+//! worktree's roots one folder at a time, and [`FilesService::resolve_link`]
+//! opens a file an agent linked in the transcript.
 use super::{CoreFailure, CoreInner};
-use crate::files::{Content, LocateFailure, Locator, Problem, Reader};
-use cc_domain::files::RootedPath;
+use crate::files::{self, Chunk, Content, LocateFailure, Locator, Problem, Reader};
+use cc_domain::files::{RootedPath, path_separator, trim_root};
 use std::sync::Arc;
 
 /// A file tab the computer opened in a worktree, usually from an agent's
@@ -45,6 +48,20 @@ pub enum LocateOutcome {
     Failed,
 }
 
+/// Where a transcript link's file is, or why it cannot open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOutcome {
+    Located {
+        location: FileLocationView,
+    },
+    /// The link names no file in the worktree: it is outside it, deleted,
+    /// a folder, or not a file path at all.
+    NotFound,
+    Problem {
+        problem: FileProblem,
+    },
+}
+
 /// Why a file cannot be shown (`FileViewerProblem`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileProblem {
@@ -52,6 +69,8 @@ pub enum FileProblem {
     Unsupported,
     Unavailable,
     OutdatedHost,
+    /// The file holds secrets an agent was given, so the computer withholds it.
+    Hidden,
 }
 
 /// A read as text.
@@ -68,12 +87,74 @@ pub enum FileBytesOutcome {
     Problem { problem: FileProblem },
 }
 
+/// One piece of a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChunkOutcome {
+    /// Bytes from the asked-for offset; `size_bytes` is the whole file's
+    /// size and `version` pins it for the next chunk.
+    Chunk {
+        bytes: Vec<u8>,
+        size_bytes: u64,
+        version: String,
+    },
+    /// The file is bigger than the computer sends.
+    TooLarge {
+        max_bytes: u64,
+    },
+    /// The file changed since the download started.
+    Changed,
+    Problem {
+        problem: FileProblem,
+    },
+}
+
+/// One of a worktree's roots, to browse: a repository, its attachments or
+/// the workspace folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRootView {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub id: String,
+    pub name: String,
+    /// The computer's absolute path, for [`FileLocationView::root`].
+    pub path: String,
+    /// `\` for Windows paths, `/` otherwise.
+    pub separator: String,
+}
+
+/// A worktree's roots, or why they could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootsOutcome {
+    Roots { roots: Vec<FileRootView> },
+    Problem { problem: FileProblem },
+}
+
+/// One entry of a listed folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryEntryView {
+    pub name: String,
+    /// `/`-separated, under the root; a file's viewer path.
+    pub relative_path: String,
+    pub is_directory: bool,
+    /// Git ignores it; the browser dims it.
+    pub is_ignored: bool,
+}
+
+/// A folder's entries, in the computer's order, or why it could not be
+/// listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryOutcome {
+    Entries { entries: Vec<DirectoryEntryView> },
+    Problem { problem: FileProblem },
+}
+
 fn problem(p: Problem) -> FileProblem {
     match p {
         Problem::NotFound => FileProblem::NotFound,
         Problem::Unsupported => FileProblem::Unsupported,
         Problem::Unavailable => FileProblem::Unavailable,
         Problem::OutdatedHost => FileProblem::OutdatedHost,
+        Problem::Hidden => FileProblem::Hidden,
     }
 }
 
@@ -121,6 +202,132 @@ impl FilesService {
                         },
                         Err(LocateFailure::Outside) => LocateOutcome::Outside,
                         Err(LocateFailure::Failed) => LocateOutcome::Failed,
+                    },
+                )
+            }))
+            .await
+    }
+    /// The roots of a worktree, read again each call. Fails only when the
+    /// core shut down or the account it was built in was left.
+    pub async fn roots(
+        &self,
+        project_id: String,
+        worktree_id: String,
+    ) -> Result<RootsOutcome, CoreFailure> {
+        let (app, computer) = (self.inner.app.clone(), self.computer.clone());
+        let scope = computer.scope.clone();
+        self.inner
+            .run(scope.within(async move {
+                Ok(
+                    match files::roots(&app, &computer, &project_id, &worktree_id).await {
+                        Ok(roots) => RootsOutcome::Roots {
+                            roots: roots
+                                .into_iter()
+                                .map(|root| FileRootView {
+                                    project_id: project_id.clone(),
+                                    worktree_id: worktree_id.clone(),
+                                    separator: path_separator(&root.absolute_path).to_string(),
+                                    id: root.id,
+                                    name: root.name,
+                                    path: trim_root(&root.absolute_path).to_owned(),
+                                })
+                                .collect(),
+                        },
+                        Err(p) => RootsOutcome::Problem {
+                            problem: problem(p),
+                        },
+                    },
+                )
+            }))
+            .await
+    }
+    /// The entries of `relative_dir` under `root` (empty for the root).
+    pub async fn directory(
+        &self,
+        root: FileRootView,
+        relative_dir: String,
+    ) -> Result<DirectoryOutcome, CoreFailure> {
+        let (app, computer) = (self.inner.app.clone(), self.computer.clone());
+        let scope = computer.scope.clone();
+        self.inner
+            .run(scope.within(async move {
+                Ok(
+                    match files::directory(
+                        &app,
+                        &computer,
+                        &root.project_id,
+                        &root.worktree_id,
+                        &root.id,
+                        &relative_dir,
+                    )
+                    .await
+                    {
+                        Ok(entries) => DirectoryOutcome::Entries {
+                            entries: entries
+                                .into_iter()
+                                .map(|entry| DirectoryEntryView {
+                                    name: entry.name,
+                                    relative_path: entry.relative_path,
+                                    is_directory: entry.directory,
+                                    is_ignored: entry.ignored,
+                                })
+                                .collect(),
+                        },
+                        Err(p) => DirectoryOutcome::Problem {
+                            problem: problem(p),
+                        },
+                    },
+                )
+            }))
+            .await
+    }
+    /// Finds the file `href`, an agent's transcript link, names in a
+    /// worktree. Fails only when the core shut down or the account it was
+    /// built in was left.
+    pub async fn resolve_link(
+        &self,
+        project_id: String,
+        worktree_id: String,
+        href: String,
+    ) -> Result<LinkOutcome, CoreFailure> {
+        let (locator, app, computer) = (
+            self.locator.clone(),
+            self.inner.app.clone(),
+            self.computer.clone(),
+        );
+        let scope = computer.scope.clone();
+        self.inner
+            .run(scope.within(async move {
+                let path =
+                    match files::resolve_link(&app, &computer, &project_id, &worktree_id, &href)
+                        .await
+                    {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return Ok(LinkOutcome::NotFound),
+                        Err(p) => {
+                            return Ok(LinkOutcome::Problem {
+                                problem: problem(p),
+                            });
+                        }
+                    };
+                Ok(
+                    match locator
+                        .locate(app, computer, project_id.clone(), worktree_id.clone(), path)
+                        .await
+                    {
+                        Ok(located) => LinkOutcome::Located {
+                            location: FileLocationView {
+                                project_id,
+                                worktree_id,
+                                root: located.root,
+                                relative_path: located.relative_path,
+                                separator: located.separator.to_string(),
+                            },
+                        },
+                        Err(LocateFailure::Outside) => LinkOutcome::NotFound,
+                        Err(LocateFailure::Failed) => LinkOutcome::Problem {
+                            problem: FileProblem::Unavailable,
+                        },
                     },
                 )
             }))
@@ -198,6 +405,46 @@ impl FileReader {
                 bytes: text.into_bytes(),
             },
             Err(p) => FileBytesOutcome::Problem {
+                problem: problem(p),
+            },
+        })
+    }
+    /// Up to `length` bytes of `path` from `offset`, for a download.
+    /// `version` is the first chunk's, so a change mid-way is noticed.
+    pub async fn read_chunk(
+        &self,
+        path: String,
+        offset: u64,
+        length: u64,
+        version: Option<String>,
+    ) -> Result<FileChunkOutcome, CoreFailure> {
+        let (reader, app, computer) = (
+            self.reader.clone(),
+            self.inner.app.clone(),
+            self.computer.clone(),
+        );
+        let scope = computer.scope.clone();
+        let read = self
+            .inner
+            .run(scope.within(async move {
+                Ok(reader
+                    .read_range(&app, &computer, &path, offset, length, version)
+                    .await)
+            }))
+            .await?;
+        Ok(match read {
+            Ok(Chunk::Bytes {
+                bytes,
+                size_bytes,
+                version,
+            }) => FileChunkOutcome::Chunk {
+                bytes,
+                size_bytes,
+                version,
+            },
+            Ok(Chunk::TooLarge { max_bytes }) => FileChunkOutcome::TooLarge { max_bytes },
+            Ok(Chunk::Changed) => FileChunkOutcome::Changed,
+            Err(p) => FileChunkOutcome::Problem {
                 problem: problem(p),
             },
         })

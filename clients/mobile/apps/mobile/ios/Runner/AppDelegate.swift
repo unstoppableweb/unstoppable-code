@@ -24,6 +24,9 @@ import UIKit
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "VoiceCallSession") {
       VoiceCallSession.shared.register(messenger: registrar.messenger())
     }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "DownloadsChannel") {
+      DownloadsChannel.shared.register(messenger: registrar.messenger())
+    }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NoBackupDirectory") {
       FlutterMethodChannel(
         name: "com.unstoppabledomains.canopy/no_backup_directory",

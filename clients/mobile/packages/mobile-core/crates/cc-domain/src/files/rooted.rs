@@ -31,6 +31,25 @@ fn windows_path(path: &str) -> bool {
         || path.starts_with("\\\\")
 }
 
+/// The separator `path` uses on its computer: `\\` for Windows paths.
+pub fn path_separator(path: &str) -> char {
+    if windows_path(path) { '\\' } else { '/' }
+}
+
+/// `root` without trailing separators, as [`locate_under_root`] compares
+/// roots, so a path built under it never doubles its separator. A lone `/`
+/// stays.
+pub fn trim_root(root: &str) -> &str {
+    let windows = windows_path(root);
+    let mut trimmed = root;
+    while trimmed.encode_utf16().count() > 1
+        && (trimmed.ends_with('/') || (windows && trimmed.ends_with('\\')))
+    {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    trimmed
+}
+
 /// `locateUnderRoot`: the deepest root containing `absolute_path`. Windows
 /// paths compare case-insensitively (ASCII) and take either separator.
 pub fn locate_under_root(roots: &[String], absolute_path: &str) -> Option<RootedPath> {

@@ -495,6 +495,10 @@ flutter_lints
 Version: 6.0.0
 Source: https://pub.dev
 
+flutter_math_fork
+Version: 0.7.4
+Source: https://pub.dev
+
 flutter_native_splash
 Version: 2.4.8
 Source: https://pub.dev
@@ -873,6 +877,10 @@ Source: https://pub.dev
 
 toml
 Version: 0.18.0
+Source: https://pub.dev
+
+tuple
+Version: 2.0.2
 Source: https://pub.dev
 
 typed_data

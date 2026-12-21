@@ -36,12 +36,17 @@ import 'package:mobile/services/platform_attachment_picker.dart';
 import 'package:mobile/ui/core/chat/view_models/chat_attachment_controller.dart';
 import 'package:mobile/ui/core/chat/widgets/attachment_thumbnail_scope.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_attachment_input.dart';
+import 'package:mobile/ui/core/chat/view_models/prompt_suggestion.dart';
+import 'package:mobile/ui/core/widgets/transcript_file_links.dart';
 import 'chats_view_model.dart';
 import 'device_chat_satisfaction_host.dart';
 import 'computer_connect/chat_controls.dart';
 import 'computer_connect/chat_feed_view.dart';
+import 'computer_connect/file_browser_screen.dart';
 import 'computer_connect/file_screen.dart';
 import 'computer_connect/settings_notice.dart';
+import 'computer_connect/transcript_file_checks.dart';
+import 'computer_connect/transcript_file_opener.dart';
 import 'device_chat_attachment_uploader.dart';
 import 'turn_feedback/turn_feedback_footers.dart';
 
@@ -81,6 +86,13 @@ class DeviceChatScreen extends StatefulWidget {
 class _DeviceChatScreenState extends State<DeviceChatScreen>
     with WidgetsBindingObserver {
   late final _composer = TextEditingController(text: widget.model.draft);
+  late final _fileLinks = DeviceTranscriptFileOpener(widget.model);
+  late final _fileChecks = DeviceTranscriptFileChecks(
+    files: widget.model.files,
+    ref: () => widget.model.state?.ref,
+    connection: widget.model,
+    online: () => widget.model.online,
+  );
   late final _composerSources = widget.model.composer.createSources(
     widget.model,
   );
@@ -222,6 +234,7 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
   void _draftChanged() => widget.model.setDraft(_composer.text);
   @override
   void dispose() {
+    _fileChecks.dispose();
     _backHandlers?.remove(_consumeDrawerBack);
     WidgetsBinding.instance.removeObserver(this);
     widget.model.setTranscriptVisible(false);
@@ -325,8 +338,20 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
   }
 
   @override
-  Widget build(BuildContext context) =>
-      DeviceChatSatisfactionHost(model: widget.model, child: _chat(context));
+  Widget build(BuildContext context) => DeviceChatSatisfactionHost(
+    model: widget.model,
+    // Agent links to files in a worktree chat open them in the viewer.
+    child: TranscriptFileLinks(
+      open: widget.worktree == null ? null : _openFileLink,
+      files: _fileChecks,
+      child: _chat(context),
+    ),
+  );
+
+  void _openFileLink(String href) {
+    final ref = widget.model.state?.ref;
+    if (ref != null) unawaited(_fileLinks.open(context, ref, href));
+  }
 
   Widget _chat(BuildContext context) => ListenableBuilder(
     listenable: _changes,
@@ -451,6 +476,16 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                 ref: state.ref,
                 worktree: worktree,
                 online: model.online,
+                onBrowseFiles: () => unawaited(
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => DeviceFileBrowserScreen.worktree(
+                        model: model,
+                        ref: state.ref,
+                      ),
+                    ),
+                  ),
+                ),
               ),
         appBar: CanopyAppBar(
           leading: HomeMenuButton.maybeOf(context, designSystem: true),
@@ -708,6 +743,11 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                     hintText: model.chats.pendingSend != null
                         ? 'Check delivery before sending…'
                         : null,
+                    promptSuggestion: offeredPromptSuggestion(
+                      suggestion: state?.promptSuggestion,
+                      canSend: model.canSend,
+                      sendPending: model.chats.pendingSend != null,
+                    ),
                     voice: voice,
                     voiceEnabled: model.online && state?.closed != true,
                     onSend: () {

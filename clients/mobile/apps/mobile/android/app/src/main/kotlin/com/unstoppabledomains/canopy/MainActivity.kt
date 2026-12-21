@@ -21,6 +21,7 @@ private const val NO_BACKUP_DIRECTORY_CHANNEL =
 
 class MainActivity : FlutterActivity() {
     private var imeInsetsRecovery: ImeInsetsRecovery? = null
+    private var downloads: DownloadsBridge? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +67,8 @@ class MainActivity : FlutterActivity() {
     }
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         NetworkChangesBridge.unregister()
+        downloads?.dispose()
+        downloads = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -77,6 +80,9 @@ class MainActivity : FlutterActivity() {
         VoiceCallBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         VoiceCallBridge.screenOn = keepScreenOn
         NetworkChangesBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        downloads = DownloadsBridge(this).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

@@ -128,6 +128,19 @@
         <meta-data
             android:name="com.posthog.posthog.AUTO_INIT"
             android:value="false" />
+        <!-- Before Android 10, downloads from a computer stay in this app's
+             Downloads folder and open in other apps through this provider
+             (DownloadsBridge). Android 10+ saves to the shared Downloads
+             through MediaStore instead. -->
+        <provider
+            android:name=".DownloadsFileProvider"
+            android:authorities="${applicationId}.downloads"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/download_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

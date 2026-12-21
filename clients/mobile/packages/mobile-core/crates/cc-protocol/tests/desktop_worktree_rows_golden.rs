@@ -15,6 +15,13 @@
 //! reply was unreadable. The checked version follows the desktop's
 //! recorded remote-control contract, so a desktop protocol bump fails here
 //! until the mobile core is checked against it.
+//!
+//! A Cowork project's Chats rows are its `work-entries:list` Work Entries as
+//! the desktop sidebar lists them: one row per entry with its title, never a
+//! never-sent empty entry, pinned ones first, then the list's (manual) order,
+//! or newest first by parsed time when `projects:load` names the project's
+//! `itemSortMode` `last-updated`; an entry without a time keeps its slot,
+//! and a row the phone cannot read is left out.
 use cc_domain::{activity, worktrees};
 use cc_protocol::desktop::{self, Fallbacks, SkippedRow, Unreadable};
 use cc_protocol::dto::desktop_value;
@@ -253,4 +260,46 @@ fn the_core_is_checked_against_the_desktop_protocol() {
          chat-project:list) against the new shapes, extend this golden for any changed \
          row, then set rpc::TESTED_PROTOCOL to {desktop}."
     );
+}
+
+#[test]
+fn cowork_rows_are_the_desktop_sidebars_work_entries() {
+    let projects = json!({"items": [
+        {"id": "chats", "name": "Chats", "type": "cowork", "worktrees": [],
+            "itemSortMode": "last-updated"},
+        {"id": "planning", "name": "Planning", "type": "cowork", "worktrees": []},
+    ]});
+    let inventory = desktop::inventory(&projects, None, None, &HashMap::new(), 1, &fallbacks())
+        .expect("the roster reads");
+    assert_eq!(inventory.recency_sorted, ["chats"]);
+    let entries = json!({"entries": [
+        {"id": "empty", "title": "New Chat", "createdAt": "2026-12-18T21:39:10.000Z"},
+        // 15:00Z: older than the deck, though its text sorts after the deck's.
+        {"id": "site", "title": "Manage saved website",
+            "lastMessageAt": "2026-12-11T20:00:00+05:00", "hasActiveChat": true},
+        {"id": "kept", "title": "Customized", "hasUserChanges": true, "createdAt": "nope"},
+        {"id": "deck", "title": "How Our Team Uses AI for Development",
+            "lastMessageAt": "2026-12-11T16:21:42.000Z", "unreadChats": [{"chatId": "c"}]},
+        {"id": "pinned", "pinned": true},
+        // Unreadable rows are left out; the rest still list.
+        {"title": "No id", "lastMessageAt": "2026-12-20T00:00:00.000Z"},
+        {"id": "bad", "lastMessageAt": "2026-12-20T00:00:00.000Z", "unreadChats": "c"},
+    ]});
+    let rows = |by_recency| -> Vec<(String, String, bool, bool)> {
+        desktop::cowork_entries(&entries, by_recency, &fallbacks())
+            .expect("the entries read")
+            .into_iter()
+            .map(|e| (e.id, e.title, e.unread, e.working))
+            .collect()
+    };
+    let row = |id: &str, title: &str, unread, working| (id.into(), title.into(), unread, working);
+    let pinned = row("pinned", "Chat", false, false);
+    let deck = row("deck", "How Our Team Uses AI for Development", true, false);
+    let kept = row("kept", "Customized", false, false);
+    let site = row("site", "Manage saved website", false, true);
+    assert_eq!(
+        rows(false),
+        [pinned.clone(), site.clone(), kept.clone(), deck.clone()]
+    );
+    assert_eq!(rows(true), [pinned, deck, kept, site]);
 }

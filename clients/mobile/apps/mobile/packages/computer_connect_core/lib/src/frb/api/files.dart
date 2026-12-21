@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'files.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<FileReader>>
 abstract class FileReader implements RustOpaqueInterface {
@@ -19,6 +19,15 @@ abstract class FileReader implements RustOpaqueInterface {
 
   /// `path`'s bytes: an image's, or a whole text's UTF-8.
   Future<FileBytesOutcome> readBytes({required String path});
+
+  /// Up to `length` bytes of `path` from `offset`, for a download.
+  /// `version` is the first chunk's, so a change mid-way is noticed.
+  Future<FileChunkOutcome> readChunk({
+    required String path,
+    required int offset,
+    required int length,
+    String? version,
+  });
 
   /// `path` (under the root) as text; an image is unsupported.
   Future<FileTextOutcome> readText({required String path});
@@ -29,6 +38,13 @@ abstract class FilesService implements RustOpaqueInterface {
   /// Forgets the roots read so far (a reconnect).
   void clear();
 
+  /// The entries of `relative_dir` under `root` (empty for the root), in
+  /// the computer's order.
+  Future<DirectoryOutcome> directory({
+    required FileRootView root,
+    required String relativeDir,
+  });
+
   /// Finds which of its worktree's roots holds `tab` (roots are read
   /// once per worktree until `clear`). Fails when the core shut down,
   /// and `account_changed` once the account it was built in was left,
@@ -37,6 +53,71 @@ abstract class FilesService implements RustOpaqueInterface {
 
   /// A reader of `location`'s root for one viewer.
   FileReader reader({required FileLocationView location});
+
+  /// Finds the file `href`, an agent's transcript link, names in a
+  /// worktree (a line suffix such as `:12` is dropped). Fails when the
+  /// core shut down, and `account_changed` once the account it was built
+  /// in was left.
+  Future<LinkOutcome> resolveLink({
+    required String projectId,
+    required String worktreeId,
+    required String href,
+  });
+
+  /// A worktree's roots, read again each call. Fails when the core shut
+  /// down, and `account_changed` once the account it was built in was
+  /// left.
+  Future<RootsOutcome> roots({
+    required String projectId,
+    required String worktreeId,
+  });
+}
+
+/// One entry of a listed folder.
+class DirectoryEntryView {
+  final String name;
+
+  /// `/`-separated, under the root; a file's viewer path.
+  final String relativePath;
+  final bool isDirectory;
+
+  /// Git ignores it; the browser dims it.
+  final bool isIgnored;
+
+  const DirectoryEntryView({
+    required this.name,
+    required this.relativePath,
+    required this.isDirectory,
+    required this.isIgnored,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^
+      relativePath.hashCode ^
+      isDirectory.hashCode ^
+      isIgnored.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DirectoryEntryView &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          relativePath == other.relativePath &&
+          isDirectory == other.isDirectory &&
+          isIgnored == other.isIgnored;
+}
+
+@freezed
+sealed class DirectoryOutcome with _$DirectoryOutcome {
+  const DirectoryOutcome._();
+
+  const factory DirectoryOutcome.entries({
+    required List<DirectoryEntryView> entries,
+  }) = DirectoryOutcome_Entries;
+  const factory DirectoryOutcome.problem({required FileProblem problem}) =
+      DirectoryOutcome_Problem;
 }
 
 @freezed
@@ -47,6 +128,28 @@ sealed class FileBytesOutcome with _$FileBytesOutcome {
       FileBytesOutcome_Bytes;
   const factory FileBytesOutcome.problem({required FileProblem problem}) =
       FileBytesOutcome_Problem;
+}
+
+@freezed
+sealed class FileChunkOutcome with _$FileChunkOutcome {
+  const FileChunkOutcome._();
+
+  /// Bytes from the asked-for offset; `size_bytes` is the whole file's
+  /// size and `version` pins it for the next chunk.
+  const factory FileChunkOutcome.chunk({
+    required Uint8List bytes,
+    required int sizeBytes,
+    required String version,
+  }) = FileChunkOutcome_Chunk;
+
+  /// The file is bigger than the computer sends.
+  const factory FileChunkOutcome.tooLarge({required int maxBytes}) =
+      FileChunkOutcome_TooLarge;
+
+  /// The file changed since the download started.
+  const factory FileChunkOutcome.changed() = FileChunkOutcome_Changed;
+  const factory FileChunkOutcome.problem({required FileProblem problem}) =
+      FileChunkOutcome_Problem;
 }
 
 /// A file under one of its worktree's roots.
@@ -90,7 +193,60 @@ class FileLocationView {
 }
 
 /// Why a file cannot be shown (`FileViewerProblem`).
-enum FileProblem { notFound, unsupported, unavailable, outdatedHost }
+enum FileProblem {
+  notFound,
+  unsupported,
+  unavailable,
+  outdatedHost,
+
+  /// The file holds secrets an agent was given, so the computer withholds it.
+  hidden,
+}
+
+/// One of a worktree's roots, to browse: a repository, its attachments or
+/// the workspace folder.
+class FileRootView {
+  final String projectId;
+  final String worktreeId;
+  final String id;
+  final String name;
+
+  /// The computer's absolute path, for `FileLocationView.root`.
+  final String path;
+
+  /// `\` for Windows paths, `/` otherwise.
+  final String separator;
+
+  const FileRootView({
+    required this.projectId,
+    required this.worktreeId,
+    required this.id,
+    required this.name,
+    required this.path,
+    required this.separator,
+  });
+
+  @override
+  int get hashCode =>
+      projectId.hashCode ^
+      worktreeId.hashCode ^
+      id.hashCode ^
+      name.hashCode ^
+      path.hashCode ^
+      separator.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FileRootView &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          worktreeId == other.worktreeId &&
+          id == other.id &&
+          name == other.name &&
+          path == other.path &&
+          separator == other.separator;
+}
 
 /// A file tab the computer opened in a worktree, usually from an agent's
 /// ShowFiles call.
@@ -150,6 +306,20 @@ sealed class FileTextOutcome with _$FileTextOutcome {
 }
 
 @freezed
+sealed class LinkOutcome with _$LinkOutcome {
+  const LinkOutcome._();
+
+  const factory LinkOutcome.located({required FileLocationView location}) =
+      LinkOutcome_Located;
+
+  /// The link names no file in the worktree: it is outside it, deleted,
+  /// a folder, or not a file path at all.
+  const factory LinkOutcome.notFound() = LinkOutcome_NotFound;
+  const factory LinkOutcome.problem({required FileProblem problem}) =
+      LinkOutcome_Problem;
+}
+
+@freezed
 sealed class LocateOutcome with _$LocateOutcome {
   const LocateOutcome._();
 
@@ -161,4 +331,14 @@ sealed class LocateOutcome with _$LocateOutcome {
 
   /// The worktree's roots could not be read.
   const factory LocateOutcome.failed() = LocateOutcome_Failed;
+}
+
+@freezed
+sealed class RootsOutcome with _$RootsOutcome {
+  const RootsOutcome._();
+
+  const factory RootsOutcome.roots({required List<FileRootView> roots}) =
+      RootsOutcome_Roots;
+  const factory RootsOutcome.problem({required FileProblem problem}) =
+      RootsOutcome_Problem;
 }

@@ -14,12 +14,14 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/view_models/composer_command_menu.dart';
 import 'package:mobile/ui/core/chat/view_models/composer_menu_controller.dart';
 import 'package:mobile/ui/core/chat/view_models/composer_plugins_controller.dart';
+import 'package:mobile/ui/core/chat/view_models/prompt_suggestion.dart';
 import 'package:mobile/ui/core/chat/view_models/voice_dictation_controller.dart';
 
 import 'package:mobile/ui/core/chat/widgets/composer_command_list.dart';
 import 'package:mobile/ui/core/chat/widgets/composer_controls.dart';
 import 'package:mobile/ui/core/chat/widgets/composer_plugins_sheet.dart';
 import 'package:mobile/ui/core/chat/widgets/composer_plan_chip.dart';
+import 'package:mobile/ui/core/chat/widgets/prompt_suggestion_hint.dart';
 import 'package:mobile/ui/core/chat/widgets/voice_dictation_button.dart';
 
 /// Why the attachment source rows are disabled once a message holds the most
@@ -79,6 +81,7 @@ class ChatInput extends StatelessWidget {
     this.planMode,
     this.commands,
     this.hintText,
+    this.promptSuggestion,
     this.autofocus = false,
     this.header,
     this.attachedHeader,
@@ -157,6 +160,10 @@ class ChatInput extends StatelessWidget {
   /// Optional route-specific composer prompt. Sending can remain disabled
   /// while a target resolves without making the draft field look unavailable.
   final String? hintText;
+
+  /// The next prompt suggestion the empty draft offers in place of its
+  /// prompt; a space typed into the empty draft fills it in.
+  final String? promptSuggestion;
 
   /// Focuses the draft when the composer first appears, for routes that
   /// open ready to type.
@@ -395,34 +402,68 @@ class ChatInput extends StatelessWidget {
                             );
                           },
                         ),
-                        TextField(
-                          key: const ValueKey('composer-draft'),
-                          controller: controller,
-                          autofocus: autofocus,
-                          style: AppTypography.bodyLarge.copyWith(
-                            color: colors.foreground,
-                          ),
-                          minLines: 1,
-                          maxLines: 7,
-                          textInputAction: TextInputAction.newline,
-                          decoration: InputDecoration(
-                            hintStyle: AppTypography.bodyLarge.copyWith(
-                              color: colors.foregroundMuted,
-                            ),
-                            hintText:
-                                hintText ??
-                                (enabled
-                                    ? 'Message the agent…'
-                                    : 'Loading chat…'),
-                            border: InputBorder.none,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            filled: false,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                              vertical: 8,
-                            ),
-                          ),
+                        // A staged attachment makes the draft no longer
+                        // empty, and dictation under way fills it, so
+                        // either offers no suggestion.
+                        ListenableBuilder(
+                          listenable: Listenable.merge([
+                            ?attachments?.listenable,
+                            ?voice,
+                          ]),
+                          builder: (context, _) {
+                            final dictating = switch (voice?.state) {
+                              VoiceDictationState.listening ||
+                              VoiceDictationState.connecting => true,
+                              _ => false,
+                            };
+                            final suggestion =
+                                (attachments?.hasAttachments() ?? false) ||
+                                    dictating
+                                ? null
+                                : promptSuggestion;
+                            return TextField(
+                              key: const ValueKey('composer-draft'),
+                              controller: controller,
+                              autofocus: autofocus,
+                              inputFormatters: [
+                                if (suggestion != null)
+                                  PromptSuggestionFormatter(suggestion),
+                              ],
+                              style: AppTypography.bodyLarge.copyWith(
+                                color: colors.foreground,
+                              ),
+                              minLines: 1,
+                              maxLines: 7,
+                              textInputAction: TextInputAction.newline,
+                              decoration: InputDecoration(
+                                hintStyle: AppTypography.bodyLarge.copyWith(
+                                  color: colors.foregroundMuted,
+                                ),
+                                hint: suggestion == null
+                                    ? null
+                                    : PromptSuggestionHint(
+                                        suggestion: suggestion,
+                                      ),
+                                // A long suggestion's hint must not keep the
+                                // field tall once typing hides it.
+                                maintainHintSize: suggestion == null,
+                                hintText: suggestion != null
+                                    ? null
+                                    : hintText ??
+                                          (enabled
+                                              ? 'Message the agent…'
+                                              : 'Loading chat…'),
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                filled: false,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 8,
+                                ),
+                              ),
+                            );
+                          },
                         ),
                       ],
                     ),

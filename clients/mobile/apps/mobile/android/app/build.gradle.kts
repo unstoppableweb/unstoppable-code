@@ -148,6 +148,10 @@ dependencies {
     // transitively through flutter_web_auth_2 too, but the app compiles against
     // it directly, so it is declared directly.
     implementation("androidx.browser:browser:1.9.0")
+    // DownloadsBridge shares pre-Android 10 downloads through FileProvider.
+    // It already arrives through androidx.browser; declared because the app
+    // compiles against it, and Gradle keeps the newest version in the graph.
+    implementation("androidx.core:core:1.16.0")
 }
 
 kotlin {

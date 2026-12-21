@@ -10,11 +10,62 @@ const _markdownExtensions = {'md', 'markdown', 'mdx'};
 const _htmlExtensions = {'html', 'htm'};
 const _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'};
 
+/// Files the viewer cannot preview, so it offers them as downloads without
+/// reading them first: documents, video, audio, archives and photo formats
+/// the viewer does not draw. Unknown files are read as text and offered as
+/// downloads only when they turn out to be binary.
+const _downloadExtensions = {
+  'pdf',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'rtf',
+  'pages',
+  'numbers',
+  'epub',
+  'mp4',
+  'mov',
+  'm4v',
+  'avi',
+  'mkv',
+  'webm',
+  '3gp',
+  'mp3',
+  'm4a',
+  'wav',
+  'aac',
+  'flac',
+  'ogg',
+  'opus',
+  'zip',
+  'gz',
+  'tgz',
+  'tar',
+  '7z',
+  'rar',
+  'heic',
+  'heif',
+  'tif',
+  'tiff',
+  'ico',
+  'psd',
+};
+
+/// Text the viewer shows as source and also offers to download, to open
+/// in a spreadsheet app.
+const _sheetExtensions = {'csv', 'tsv'};
+
 /// Default budget for the encoded image bytes one viewer keeps in memory.
 const fileViewerImageCacheBytes = 20 * 1024 * 1024;
 
-/// How the file is shown.
-enum FileViewerKind { text, markdown, html, image }
+/// How the file is shown. A [download] is offered to download instead.
+enum FileViewerKind { text, markdown, html, image, download }
 
 /// Reads one root-scoped file and the files it links to: the images in its
 /// Markdown, or the assets of a rendered page (CAN-5130). Images are kept in memory only, under an encoded-byte budget,
@@ -76,15 +127,30 @@ class FileViewerViewModel extends ChangeNotifier {
         : segments.sublist(0, segments.length - 1);
   }
 
-  FileViewerKind get kind {
+  String get _extension {
     final name = fileName;
     final dot = name.lastIndexOf('.');
-    final extension = dot > 0 ? name.substring(dot + 1).toLowerCase() : '';
+    return dot > 0 ? name.substring(dot + 1).toLowerCase() : '';
+  }
+
+  FileViewerKind get kind {
+    final extension = _extension;
     if (_markdownExtensions.contains(extension)) return FileViewerKind.markdown;
     if (_htmlExtensions.contains(extension)) return FileViewerKind.html;
     if (_imageExtensions.contains(extension)) return FileViewerKind.image;
+    if (_downloadExtensions.contains(extension)) return FileViewerKind.download;
     return FileViewerKind.text;
   }
+
+  /// Whether the viewer offers to download this file instead of showing
+  /// it: a kind it never previews, or a file it could not show, such as a
+  /// binary file or an image larger than the computer sends for preview.
+  bool get offersDownloadOnly =>
+      kind == FileViewerKind.download ||
+      _problem == FileViewerProblem.unsupported;
+
+  /// A spreadsheet's text, which shows as source with a Download action.
+  bool get offersDownloadBesidePreview => _sheetExtensions.contains(_extension);
 
   bool get isMarkdown => kind == FileViewerKind.markdown;
 
@@ -123,6 +189,11 @@ class FileViewerViewModel extends ChangeNotifier {
     final seq = ++_loadSeq;
     final epoch = _epoch;
     final path = _path;
+    // Nothing to preview; the screen offers the download.
+    if (kind == FileViewerKind.download && path != null) {
+      _settle();
+      return;
+    }
     if (path == null || !_online) {
       _settle(
         problem: path == null

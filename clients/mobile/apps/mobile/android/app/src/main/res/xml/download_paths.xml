@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DownloadsBridge's folders before Android 10: the app's external
+     Downloads folder, or its internal fallback. -->
+<paths>
+    <external-files-path name="downloads" path="Download/" />
+    <files-path name="downloads_internal" path="downloads/" />
+</paths>

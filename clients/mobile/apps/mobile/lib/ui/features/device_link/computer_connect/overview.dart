@@ -38,7 +38,7 @@ class DeviceProjectsOverview extends StatefulWidget {
     required this.onOpenWorktree,
     this.opening = false,
     this.openError,
-    required this.onOpenChat,
+    required this.onOpenWorkEntry,
     this.onCreateTask,
     this.header,
   });
@@ -50,7 +50,7 @@ class DeviceProjectsOverview extends StatefulWidget {
   final bool opening;
   final String? openError;
   final ValueChanged<DeviceWorktree> onOpenWorktree;
-  final ValueChanged<DeviceChatRef> onOpenChat;
+  final ValueChanged<DeviceCoworkEntry> onOpenWorkEntry;
   @override
   State<DeviceProjectsOverview> createState() => _DeviceProjectsOverviewState();
 }
@@ -73,13 +73,13 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
     final worktrees = scope.worktrees;
     final projects = scope.projects;
     final colors = AppColors.of(context);
-    final allChats = scope.chats(controller.overview.catalog);
     final coworkProjectIds = {
       for (final project in projects)
         if (project.type == 'cowork') project.id,
     };
-    final standalone = allChats
-        .where((chat) => coworkProjectIds.contains(chat.projectId))
+    // Cowork projects list their Work Entries as the desktop sidebar does.
+    final entries = controller.overview.coworkEntries
+        .where((entry) => coworkProjectIds.contains(entry.projectId))
         .toList();
     final chatTitles = latestWorktreeChatTitles(
       controller.overview.recents(
@@ -204,7 +204,7 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       final branches = worktrees
           .where((w) => w.projectId == project.id)
           .toList();
-      final chats = standalone.where((c) => c.projectId == project.id).toList();
+      final chats = entries.where((e) => e.projectId == project.id).toList();
       final empty = project.type == 'cowork' ? chats.isEmpty : branches.isEmpty;
       if (empty) {
         if (project.alwaysShow) emptyProjects.add(project);
@@ -220,7 +220,7 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
               ? [
                   for (final worktree in branches)
                     _worktree(worktree, chatTitles[worktree.key]),
-                  for (final chat in chats) _chat(chat),
+                  for (final entry in chats) _entry(entry),
                 ]
               : null,
         ),
@@ -268,7 +268,7 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
     final unread = pending && !controller.overview.hasInventory;
     if (!explained && clones.isEmpty) {
       if (!unread) {
-        if (worktrees.isEmpty && standalone.isEmpty) {
+        if (worktrees.isEmpty && entries.isEmpty) {
           rows.add(
             const Padding(
               padding: EdgeInsets.all(24),
@@ -348,15 +348,15 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
       controller.active &&
       (context.read<WorkspaceContext?>()?.isPersonal ?? true);
 
-  /// A Cowork chat row. A long press (or the "Notifications" accessibility
-  /// action) opens its Work Entry's notification choices once the computer
+  /// A Cowork Work Entry row. A long press (or the "Notifications"
+  /// accessibility action) opens its notification choices once the computer
   /// has registered the entry's notification space.
-  Widget _chat(DeviceChatRef chat) {
-    final key = ValueKey('device-overview-chat-${chat.id}');
-    final notifications = context.read<SpaceNotificationsViewModel?>();
-    final spaceId = widget.controller.overview.workEntryNotificationSpaceId(
-      chat.id,
+  Widget _entry(DeviceCoworkEntry entry) {
+    final key = ValueKey(
+      'device-overview-entry-${entry.projectId}/${entry.id}',
     );
+    final notifications = context.read<SpaceNotificationsViewModel?>();
+    final spaceId = entry.notificationSpaceId;
     final openNotifications = notifications == null || spaceId == null
         ? null
         : () => unawaited(
@@ -364,15 +364,15 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
               context,
               viewModel: notifications,
               spaceId: spaceId,
-              title: chat.title,
+              title: entry.title,
             ),
           );
     final tile = ChatOverviewRow(
       key: openNotifications == null ? key : null,
-      title: chat.title,
-      unread: widget.controller.overview.chatUnread(chat),
-      working: widget.controller.overview.chatWorking(chat),
-      onTap: () => widget.onOpenChat(chat),
+      title: entry.title,
+      unread: entry.unread,
+      working: entry.working,
+      onTap: () => widget.onOpenWorkEntry(entry),
       onLongPress: openNotifications,
     );
     if (openNotifications == null) return tile;

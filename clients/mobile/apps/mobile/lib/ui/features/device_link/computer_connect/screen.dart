@@ -304,6 +304,15 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
     if (_queueWhileRefreshing(controller, ProjectOpenKind.chat, ref.key)) {
       return;
     }
+    await _openResolvedChat(ref);
+  }
+
+  /// Opens [ref] now. A Work Entry's chat comes here directly: the refresh
+  /// queue replays opens through the search catalog, which may not hold an
+  /// older entry's chat.
+  Future<void> _openResolvedChat(DeviceChatRef ref) async {
+    final controller = widget.controller!;
+    if (_opening != null || _openQueue.openingChat || !_canOpenFromHere) return;
     if (!controller.chats.online || !_includesChat(ref)) return;
     setState(() {
       _opening = _Opening.chat;
@@ -322,6 +331,39 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
       if (mounted) setState(() => _opening = null);
       await controller.restoreOverview(generation);
     }
+  }
+
+  /// Opens a Cowork Work Entry row's chat: the entry's active chat, which
+  /// the desktop resolves as it does for its own sidebar row.
+  Future<void> _openWorkEntry(DeviceCoworkEntry entry) async {
+    final controller = widget.controller!;
+    if (_busy || !_canOpenFromHere) return;
+    if (!controller.chats.online || controller.scopePending) {
+      _explainPendingScope();
+      return;
+    }
+    setState(() {
+      _opening = _Opening.chat;
+      _openError = null;
+    });
+    DeviceChatRef? ref;
+    String? error;
+    try {
+      ref = await controller.overview.workEntryChat(entry);
+      // The entry holds no open chat tab: its chats were closed or archived
+      // on the computer since the list was read.
+      if (ref == null) error = 'This chat is no longer open on your computer.';
+    } catch (cause) {
+      error = cause is DeviceLinkException
+          ? cause.message
+          : 'Could not open this chat. Refresh and try again.';
+    } finally {
+      if (mounted) setState(() => _opening = null);
+    }
+    // A computer selected while the read ran gets no chat of the last one.
+    if (!mounted || !identical(widget.controller, controller)) return;
+    if (ref != null) return _openResolvedChat(ref);
+    setState(() => _openError = error);
   }
 
   /// Home's Recent for the selected computer, or nothing without one.
@@ -583,7 +625,8 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                               unawaited(_openWorktree(worktree.key)),
                           onCreateTask: (project) =>
                               unawaited(_newTask(project)),
-                          onOpenChat: _openChat,
+                          onOpenWorkEntry: (entry) =>
+                              unawaited(_openWorkEntry(entry)),
                         ),
                       ),
                       dock: Padding(

@@ -44,20 +44,19 @@ abstract interface class ComputerOverviewModel implements Listenable {
   List<DeviceChatRef>? get currentCatalog;
   List<DeviceChatWorkspace> get catalogWorkspaces;
 
-  /// A Cowork chat's states, from its scope's desktop state.
-  bool chatUnread(DeviceChatRef chat);
-  bool chatWorking(DeviceChatRef chat);
+  /// Each Cowork project's Work Entries, in the desktop sidebar's order,
+  /// with each entry's unread and working state.
+  List<DeviceCoworkEntry> get coworkEntries;
+
+  /// The chat [entry]'s row opens: its active chat, else its first open
+  /// one; null when it holds no open chat.
+  Future<DeviceChatRef?> workEntryChat(DeviceCoworkEntry entry);
 
   /// The computer's chat inventory for Recents was read.
   bool get hasRecents;
 
   /// This computer's Recents in [context], unordered.
   List<DeviceRecentChat> recents(WorkspaceContext context);
-
-  /// The server notification space of Cowork chat [chatId]'s Work Entry,
-  /// when the computer has registered one. The search catalog behind the
-  /// Cowork rows does not carry it; the session snapshot does.
-  String? workEntryNotificationSpaceId(String chatId);
 
   /// Re-reads inventory, ownership, the catalog and Recents. Resolves when
   /// the read finished; does nothing while one is running.

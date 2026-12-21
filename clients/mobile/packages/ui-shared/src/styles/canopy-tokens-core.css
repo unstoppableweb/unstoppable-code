@@ -1640,24 +1640,25 @@ body {
 /*
  * A plain DataTable's hairlines under its header and between rows. Its rows
  * bleed 8px into the surface inset for their hover fill, so a row border
- * would overshoot the text; the line is drawn on the cells instead and stops
+ * would overshoot the text; the line is drawn on the cells (a row header
+ * cell included, so the line spans the whole row) instead and stops
  * where the text does, like the surface's own section dividers. The
  * header's line rides on the pinned header, so it stays while rows scroll.
  * A row's lines give way beside an activatable row's rounded hover fill.
  */
-.data-table-plain-row + .data-table-plain-row > td {
+.data-table-plain-row + .data-table-plain-row > :is(td, th) {
   background-image: linear-gradient(var(--line-base), var(--line-base));
   background-repeat: no-repeat;
   background-position: top;
   background-size: 100% var(--border-hairline);
 }
 
-.data-table-plain-row + .data-table-plain-row > td:first-child {
+.data-table-plain-row + .data-table-plain-row > :is(td, th):first-child {
   background-position: right top;
   background-size: calc(100% - 0.5rem) var(--border-hairline);
 }
 
-.data-table-plain-row + .data-table-plain-row > td:last-child {
+.data-table-plain-row + .data-table-plain-row > :is(td, th):last-child {
   background-position: left top;
   background-size: calc(100% - 0.5rem) var(--border-hairline);
 }
@@ -1684,10 +1685,12 @@ body {
   background-size: calc(100% - 0.5rem) 100%;
 }
 
-.data-table-plain-row-activatable:hover > td,
-.data-table-plain-row-activatable:hover + .data-table-plain-row > td,
-.data-table-plain-row[aria-current='true'] > td,
-.data-table-plain-row[aria-current='true'] + .data-table-plain-row > td {
+.data-table-plain-row-activatable:hover > :is(td, th),
+.data-table-plain-row-activatable:hover + .data-table-plain-row > :is(td, th),
+.data-table-plain-row[aria-current='true'] > :is(td, th),
+.data-table-plain-row[aria-current='true']
+  + .data-table-plain-row
+  > :is(td, th) {
   background-image: none;
 }
 

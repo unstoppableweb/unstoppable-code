@@ -96,5 +96,12 @@
 	</array>
 	<key>FirebaseCrashlyticsCollectionEnabled</key>
 	<false/>
+	<!-- Files the phone downloads from a computer go to Documents/Downloads,
+	     which these keys show in the Files app (DownloadsChannel.swift). They
+	     show all of Documents, so the app keeps nothing else there. -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 </dict>
 </plist>

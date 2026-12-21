@@ -746,6 +746,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   FileLocationView dco_decode_box_autoadd_file_location_view(dynamic raw);
 
   @protected
+  FileRootView dco_decode_box_autoadd_file_root_view(dynamic raw);
+
+  @protected
   FileTabView dco_decode_box_autoadd_file_tab_view(dynamic raw);
 
   @protected
@@ -1052,10 +1055,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CoreFailure dco_decode_core_failure(dynamic raw);
 
   @protected
-  CoworkChatView dco_decode_cowork_chat_view(dynamic raw);
-
-  @protected
-  CoworkScopeView dco_decode_cowork_scope_view(dynamic raw);
+  CoworkEntryView dco_decode_cowork_entry_view(dynamic raw);
 
   @protected
   CreatedWorktreeView dco_decode_created_worktree_view(dynamic raw);
@@ -1077,6 +1077,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   DiffTargetView dco_decode_diff_target_view(dynamic raw);
+
+  @protected
+  DirectoryEntryView dco_decode_directory_entry_view(dynamic raw);
+
+  @protected
+  DirectoryOutcome dco_decode_directory_outcome(dynamic raw);
 
   @protected
   DispatchFormView dco_decode_dispatch_form_view(dynamic raw);
@@ -1112,6 +1118,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   FileBytesOutcome dco_decode_file_bytes_outcome(dynamic raw);
 
   @protected
+  FileChunkOutcome dco_decode_file_chunk_outcome(dynamic raw);
+
+  @protected
   FileDiffView dco_decode_file_diff_view(dynamic raw);
 
   @protected
@@ -1125,6 +1134,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   FileProblem dco_decode_file_problem(dynamic raw);
+
+  @protected
+  FileRootView dco_decode_file_root_view(dynamic raw);
 
   @protected
   FileSectionView dco_decode_file_section_view(dynamic raw);
@@ -1229,6 +1241,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   LegacyCleanup dco_decode_legacy_cleanup(dynamic raw);
 
   @protected
+  LinkOutcome dco_decode_link_outcome(dynamic raw);
+
+  @protected
   LinkPhase dco_decode_link_phase(dynamic raw);
 
   @protected
@@ -1279,16 +1294,16 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   List<ContextScopeView> dco_decode_list_context_scope_view(dynamic raw);
 
   @protected
-  List<CoworkChatView> dco_decode_list_cowork_chat_view(dynamic raw);
-
-  @protected
-  List<CoworkScopeView> dco_decode_list_cowork_scope_view(dynamic raw);
+  List<CoworkEntryView> dco_decode_list_cowork_entry_view(dynamic raw);
 
   @protected
   List<CustomBotView> dco_decode_list_custom_bot_view(dynamic raw);
 
   @protected
   List<DiffLineView> dco_decode_list_diff_line_view(dynamic raw);
+
+  @protected
+  List<DirectoryEntryView> dco_decode_list_directory_entry_view(dynamic raw);
 
   @protected
   List<DraftView> dco_decode_list_draft_view(dynamic raw);
@@ -1307,6 +1322,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<FileGroupView> dco_decode_list_file_group_view(dynamic raw);
+
+  @protected
+  List<FileRootView> dco_decode_list_file_root_view(dynamic raw);
 
   @protected
   List<FileSectionView> dco_decode_list_file_section_view(dynamic raw);
@@ -1358,11 +1376,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<NewTaskView> dco_decode_list_new_task_view(dynamic raw);
-
-  @protected
-  List<NotificationSpaceView> dco_decode_list_notification_space_view(
-    dynamic raw,
-  );
 
   @protected
   List<OpenCodeAccount> dco_decode_list_open_code_account(dynamic raw);
@@ -1620,9 +1633,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   NoticeCode dco_decode_notice_code(dynamic raw);
-
-  @protected
-  NotificationSpaceView dco_decode_notification_space_view(dynamic raw);
 
   @protected
   OAuthStart dco_decode_o_auth_start(dynamic raw);
@@ -2139,6 +2149,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef dco_decode_results_ref(dynamic raw);
+
+  @protected
+  RootsOutcome dco_decode_roots_outcome(dynamic raw);
 
   @protected
   RunView dco_decode_run_view(dynamic raw);
@@ -3050,6 +3063,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  FileRootView sse_decode_box_autoadd_file_root_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FileTabView sse_decode_box_autoadd_file_tab_view(
     SseDeserializer deserializer,
   );
@@ -3446,10 +3464,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CoreFailure sse_decode_core_failure(SseDeserializer deserializer);
 
   @protected
-  CoworkChatView sse_decode_cowork_chat_view(SseDeserializer deserializer);
-
-  @protected
-  CoworkScopeView sse_decode_cowork_scope_view(SseDeserializer deserializer);
+  CoworkEntryView sse_decode_cowork_entry_view(SseDeserializer deserializer);
 
   @protected
   CreatedWorktreeView sse_decode_created_worktree_view(
@@ -3473,6 +3488,14 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   DiffTargetView sse_decode_diff_target_view(SseDeserializer deserializer);
+
+  @protected
+  DirectoryEntryView sse_decode_directory_entry_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DirectoryOutcome sse_decode_directory_outcome(SseDeserializer deserializer);
 
   @protected
   DispatchFormView sse_decode_dispatch_form_view(SseDeserializer deserializer);
@@ -3508,6 +3531,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   FileBytesOutcome sse_decode_file_bytes_outcome(SseDeserializer deserializer);
 
   @protected
+  FileChunkOutcome sse_decode_file_chunk_outcome(SseDeserializer deserializer);
+
+  @protected
   FileDiffView sse_decode_file_diff_view(SseDeserializer deserializer);
 
   @protected
@@ -3521,6 +3547,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   FileProblem sse_decode_file_problem(SseDeserializer deserializer);
+
+  @protected
+  FileRootView sse_decode_file_root_view(SseDeserializer deserializer);
 
   @protected
   FileSectionView sse_decode_file_section_view(SseDeserializer deserializer);
@@ -3633,6 +3662,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   LegacyCleanup sse_decode_legacy_cleanup(SseDeserializer deserializer);
 
   @protected
+  LinkOutcome sse_decode_link_outcome(SseDeserializer deserializer);
+
+  @protected
   LinkPhase sse_decode_link_phase(SseDeserializer deserializer);
 
   @protected
@@ -3703,12 +3735,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  List<CoworkChatView> sse_decode_list_cowork_chat_view(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<CoworkScopeView> sse_decode_list_cowork_scope_view(
+  List<CoworkEntryView> sse_decode_list_cowork_entry_view(
     SseDeserializer deserializer,
   );
 
@@ -3719,6 +3746,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<DiffLineView> sse_decode_list_diff_line_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DirectoryEntryView> sse_decode_list_directory_entry_view(
     SseDeserializer deserializer,
   );
 
@@ -3745,6 +3777,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<FileGroupView> sse_decode_list_file_group_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FileRootView> sse_decode_list_file_root_view(
     SseDeserializer deserializer,
   );
 
@@ -3820,11 +3857,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<NewTaskView> sse_decode_list_new_task_view(SseDeserializer deserializer);
-
-  @protected
-  List<NotificationSpaceView> sse_decode_list_notification_space_view(
-    SseDeserializer deserializer,
-  );
 
   @protected
   List<OpenCodeAccount> sse_decode_list_open_code_account(
@@ -4178,11 +4210,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   NoticeCode sse_decode_notice_code(SseDeserializer deserializer);
-
-  @protected
-  NotificationSpaceView sse_decode_notification_space_view(
-    SseDeserializer deserializer,
-  );
 
   @protected
   OAuthStart sse_decode_o_auth_start(SseDeserializer deserializer);
@@ -4859,6 +4886,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef sse_decode_results_ref(SseDeserializer deserializer);
+
+  @protected
+  RootsOutcome sse_decode_roots_outcome(SseDeserializer deserializer);
 
   @protected
   RunView sse_decode_run_view(SseDeserializer deserializer);
@@ -5962,6 +5992,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_file_root_view(
+    FileRootView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_file_tab_view(
     FileTabView self,
     SseSerializer serializer,
@@ -6484,14 +6520,8 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_core_failure(CoreFailure self, SseSerializer serializer);
 
   @protected
-  void sse_encode_cowork_chat_view(
-    CoworkChatView self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_cowork_scope_view(
-    CoworkScopeView self,
+  void sse_encode_cowork_entry_view(
+    CoworkEntryView self,
     SseSerializer serializer,
   );
 
@@ -6519,6 +6549,18 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_diff_target_view(
     DiffTargetView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_directory_entry_view(
+    DirectoryEntryView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_directory_outcome(
+    DirectoryOutcome self,
     SseSerializer serializer,
   );
 
@@ -6568,6 +6610,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_file_chunk_outcome(
+    FileChunkOutcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_file_diff_view(FileDiffView self, SseSerializer serializer);
 
   @protected
@@ -6584,6 +6632,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_file_problem(FileProblem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_file_root_view(FileRootView self, SseSerializer serializer);
 
   @protected
   void sse_encode_file_section_view(
@@ -6730,6 +6781,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_legacy_cleanup(LegacyCleanup self, SseSerializer serializer);
 
   @protected
+  void sse_encode_link_outcome(LinkOutcome self, SseSerializer serializer);
+
+  @protected
   void sse_encode_link_phase(LinkPhase self, SseSerializer serializer);
 
   @protected
@@ -6820,14 +6874,8 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  void sse_encode_list_cowork_chat_view(
-    List<CoworkChatView> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_cowork_scope_view(
-    List<CoworkScopeView> self,
+  void sse_encode_list_cowork_entry_view(
+    List<CoworkEntryView> self,
     SseSerializer serializer,
   );
 
@@ -6840,6 +6888,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_diff_line_view(
     List<DiffLineView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_directory_entry_view(
+    List<DirectoryEntryView> self,
     SseSerializer serializer,
   );
 
@@ -6873,6 +6927,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_file_group_view(
     List<FileGroupView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_file_root_view(
+    List<FileRootView> self,
     SseSerializer serializer,
   );
 
@@ -6972,12 +7032,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_new_task_view(
     List<NewTaskView> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_notification_space_view(
-    List<NotificationSpaceView> self,
     SseSerializer serializer,
   );
 
@@ -7424,12 +7478,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_notice_code(NoticeCode self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_notification_space_view(
-    NotificationSpaceView self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_o_auth_start(OAuthStart self, SseSerializer serializer);
@@ -8303,6 +8351,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_results_ref(ResultsRef self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_roots_outcome(RootsOutcome self, SseSerializer serializer);
 
   @protected
   void sse_encode_run_view(RunView self, SseSerializer serializer);

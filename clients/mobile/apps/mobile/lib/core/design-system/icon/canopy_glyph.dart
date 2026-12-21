@@ -246,6 +246,7 @@ enum CanopyGlyph {
   record('assets/icons/canopy/record.svg'),
   reddit('assets/icons/canopy/reddit.svg', isBrandMark: true),
   redo('assets/icons/canopy/redo.svg'),
+  repeat('assets/icons/canopy/repeat.svg'),
   replay('assets/icons/canopy/replay.svg'),
   requestClosed('assets/icons/canopy/request-closed.svg'),
   requesty('assets/icons/canopy/requesty.svg', isBrandMark: true),
