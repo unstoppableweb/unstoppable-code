@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotsClient, BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 
@@ -71,6 +71,25 @@ export function sameBotsSnapshot(a: BotsSnapshot, b: BotsSnapshot): boolean {
  * revision. Mount it once per window through `BotsSnapshotProvider`.
  */
 export function useBotsSnapshot(bots: BotsClient | undefined): BotsSnapshot {
+  return useBotsSnapshotReader(bots).snapshot;
+}
+
+/** No registry is being read: a refresh has nothing to do. */
+function noRead(): void {}
+
+/**
+ * {@link useBotsSnapshot}, with `refresh` to read the registry again now,
+ * for a caller that waits on it without a subscribe notice (a failed read
+ * the person asks to try again).
+ */
+export function useBotsSnapshotReader(bots: BotsClient | undefined): {
+  readonly snapshot: BotsSnapshot;
+  readonly refresh: () => void;
+} {
+  const reread = useRef<() => void>(noRead);
+  const refresh = useCallback((): void => {
+    reread.current();
+  }, []);
   const [loaded, setLoaded] = useState<{
     readonly bots: BotsClient;
     readonly snapshot: BotsSnapshot;
@@ -113,14 +132,20 @@ export function useBotsSnapshot(bots: BotsClient | undefined): BotsSnapshot {
       );
     };
     const unsubscribe = bots.subscribe(read);
+    reread.current = read;
     read();
     return (): void => {
       live = false;
+      reread.current = noRead;
       unsubscribe();
     };
   }, [bots]);
 
-  return bots !== undefined && loaded?.bots === bots
-    ? loaded.snapshot
-    : UNAVAILABLE_BOTS_SNAPSHOT;
+  return {
+    snapshot:
+      bots !== undefined && loaded?.bots === bots
+        ? loaded.snapshot
+        : UNAVAILABLE_BOTS_SNAPSHOT,
+    refresh,
+  };
 }

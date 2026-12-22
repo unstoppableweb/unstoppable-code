@@ -18,10 +18,12 @@ import {
 import { inherentOperationErrorSchema } from '../shared';
 import { SHARED_PIPELINE_MAX_YAML_BYTES } from '../pipeline/shared';
 import { InstalledItemRefSchema } from '../../../installed-items';
+import { InvocableInventoryPluginRefSchema } from './invocable-inventory';
 import {
   PIPELINE_PACKAGE_MAX_FILE_BYTES,
   PIPELINE_PACKAGE_MAX_FILES,
   PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS,
+  isDismissibleInvocationToken,
 } from '../../../pipelines/package';
 
 // ---------------------------------------------------------------------------
@@ -445,6 +447,96 @@ export const CatalogPackageAnalysisRegisterParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.optional(),
 });
 
+/** Upper bound on the inventory skills a subject analysis may resolve against. */
+const MAX_SUBJECT_ALLOWED_SKILLS = 8_192;
+const MAX_SUBJECT_EXTRA_DISABLED_PLUGINS = 4_096;
+
+/**
+ * The subject a `core.catalog.packageAnalysis.analyzeSubject` call analyzes
+ * (CAN-9911). Its dismissals are kept under the same `<kind>:<id>` subject
+ * scope Electron main used, so saved choices carry over.
+ */
+export const CatalogPackageAnalysisSubjectSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({ kind: z.literal('blueprint'), id: shortText }),
+    z.strictObject({ kind: z.literal('collection'), id: shortText }),
+    z.strictObject({ kind: z.literal('plugin-reference'), id: shortText }),
+  ],
+);
+
+/**
+ * Package analysis of a Blueprint, Collection or shared plugin reference on
+ * core-daemon (CAN-9911). The daemon loads its own invocable inventory,
+ * resolves member source folders from its own data root, keeps the subject's
+ * dismissals in its own store, scans the files and registers the result.
+ *
+ * The caller (Electron main's proven peer only) supplies, as data, what only
+ * it holds today: the selections left after its installed-item policy and
+ * account connector resolution, the connector requirements, and its skill
+ * resource-context decision as the closed set of inventory skills the subject
+ * may resolve against. An inventory skill outside `allowedSkillKeys` is never
+ * read, so a skill the decision did not cover fails closed.
+ */
+export const CatalogPackageAnalysisAnalyzeSubjectParamsSchema = z.strictObject({
+  subject: CatalogPackageAnalysisSubjectSchema,
+  /**
+   * The caller's order of this request among its requests for the subject,
+   * fixed before it does any work: `epoch` names one caller process and
+   * `sequence` grows with each request. Within an epoch only the highest
+   * sequence the host has seen may save dismissals, whatever order the
+   * requests arrive in; a request from a new epoch starts a new order.
+   */
+  order: z.strictObject({
+    epoch: shortText,
+    sequence: z.number().int().min(0),
+  }),
+  /** The subject's own bytes; the manifest is keyed to their hash. */
+  rawContent: z.string().max(SHARED_PIPELINE_MAX_YAML_BYTES),
+  /** `reference` returns requirements only, never packaged files. */
+  mode: z.enum(['package', 'reference']),
+  selections: z.strictObject({
+    skillRefs: z
+      .array(z.strictObject({ sourceId: shortText, skillName: shortText }))
+      .max(MAX_PACKAGE_ITEMS),
+    pluginRefs: z
+      .array(InvocableInventoryPluginRefSchema)
+      .max(MAX_PACKAGE_ITEMS),
+  }),
+  environmentRequirements: z
+    .array(CatalogPackageEnvironmentRequirementSchema)
+    .max(MAX_PACKAGE_ITEMS),
+  unpackageableSelectionLabels: z.array(longText).max(MAX_PACKAGE_ITEMS),
+  inventory: z.strictObject({
+    includeDisabled: z.boolean(),
+    extraDisabledPluginRefs: z
+      .array(InvocableInventoryPluginRefSchema)
+      .max(MAX_SUBJECT_EXTRA_DISABLED_PLUGINS),
+    /** `<sourceId>/<skillName>` of every inventory skill the caller allows. */
+    allowedSkillKeys: z.array(shortText).max(MAX_SUBJECT_ALLOWED_SKILLS),
+  }),
+  /** Saved as the subject's dismissals; tokens as the dismissal store takes them. */
+  dismissedInvocations: z
+    .array(
+      z.strictObject({
+        provider: z.enum(['claude', 'codex']),
+        token: z
+          .string()
+          .max(128)
+          .refine(
+            isDismissibleInvocationToken,
+            'Not a dismissible invocation token',
+          ),
+      }),
+    )
+    .max(PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS)
+    .optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+
+export const CatalogPackageAnalysisAnalyzeSubjectResultSchema =
+  CatalogPackageAnalysisSummarySchema;
+
 export const CatalogPackageAnalysisRegisterResultSchema = z.strictObject({
   analysisId: analysisIdSchema,
   expiresAt: isoTimestamp,
@@ -681,6 +773,18 @@ export const CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS =
       result: CatalogPackageAnalysisPrepareCommitResultSchema,
       error: CatalogPackageAnalysisErrorSchema,
     }),
+    'core.catalog.packageAnalysis.analyzeSubject': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 2,
+      placement: 'core-only',
+      // Saves dismissals: a replay could undo a later request's choice.
+      idempotency: 'none',
+      requiredGrants: [CORE_CATALOG_PACKAGE_ANALYSIS_GRANT],
+      params: CatalogPackageAnalysisAnalyzeSubjectParamsSchema,
+      result: CatalogPackageAnalysisAnalyzeSubjectResultSchema,
+      error: CatalogPackageAnalysisErrorSchema,
+    }),
     'core.catalog.packageAnalysis.commit': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
@@ -702,6 +806,7 @@ export const CORE_CATALOG_PACKAGE_ANALYSIS_OPERATIONS = [
   'core.catalog.packageAnalysis.prepareCommit',
   'core.catalog.packageAnalysis.readBlob',
   'core.catalog.packageAnalysis.commit',
+  'core.catalog.packageAnalysis.analyzeSubject',
 ] as const;
 
 export type CatalogPackageManifestV1 = z.output<
@@ -766,4 +871,13 @@ export type CatalogPackageAnalysisConsentFacts = z.output<
 >;
 export type CatalogPackageAnalysisSkillSubject = z.output<
   typeof CatalogPackageAnalysisSkillSubjectSchema
+>;
+export type CatalogPackageAnalysisSubject = z.output<
+  typeof CatalogPackageAnalysisSubjectSchema
+>;
+export type CatalogPackageAnalysisAnalyzeSubjectParams = z.output<
+  typeof CatalogPackageAnalysisAnalyzeSubjectParamsSchema
+>;
+export type CatalogPackageAnalysisAnalyzeSubjectResult = z.output<
+  typeof CatalogPackageAnalysisAnalyzeSubjectResultSchema
 >;

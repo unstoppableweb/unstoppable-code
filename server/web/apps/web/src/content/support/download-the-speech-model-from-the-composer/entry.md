@@ -1,9 +1,14 @@
 ---
 title: 'Download the speech model for dictation'
-description: 'Get the one-time speech model that Unstoppable Code dictation needs on macOS and Linux, and check that speech becomes text.'
+description: 'Get the one-time speech model that Unstoppable Code dictation needs on macOS and Linux, check that speech becomes text, and allow microphone access.'
 date: '2026-12-01'
-updated: 2026-12-17
+updated: 2026-12-22
 author: 'drew-steadman'
+keywords:
+  - dictation not working
+  - microphone denied
+  - speech model download
+  - voice typing on mac
 category: 'troubleshooting'
 heroImage: '/support/troubleshooting/download-the-speech-model-from-the-composer/hero.png'
 draft: false
@@ -28,7 +33,11 @@ Dictation runs on your computer with a speech model. Unstoppable Code downloads 
 
 To stop the download, select **Discard** (the X) or press Esc. Select the microphone again when you're ready, and the download picks up where it stopped.
 
-If the download fails, check **Settings** › **Dictation** for the error. Select the microphone again to retry, or download the model from **Settings** › **Dictation**, then return to the message box and select the microphone.
+If the download fails, check the **Dictation** section of **Settings** › **Voice** for the error. Select the microphone again to retry. You can also download the model from the **Dictation** section of **Settings** › **Voice**, then return to the message box and select the microphone.
+
+## If macOS blocks the microphone
+
+On macOS, dictation also needs access to the microphone. Without it, the **Dictation** setting on **Settings** › **Voice** says "Can't work until you allow microphone access." Select **Fix** to open the microphone settings in macOS, and allow Unstoppable Code. If it says "Can't work: microphone access is restricted by system policy.", ask whoever manages your Mac.
 
 ## Next steps
 

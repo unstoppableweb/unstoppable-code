@@ -59,6 +59,10 @@ export function cloudRunStatusReasons(
     code: reason.code,
     ...(reason.provider === undefined ? {} : { provider: reason.provider }),
     ...(reason.resetsAt === undefined ? {} : { resets_at: reason.resetsAt }),
+    // Whose credits a `credits_depleted` pause ran out of (CAN-5727).
+    ...(reason.accountScope === undefined
+      ? {}
+      : { account_scope: reason.accountScope }),
   }));
 }
 

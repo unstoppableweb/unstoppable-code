@@ -19,6 +19,7 @@ import {
 import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
 import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
 import { RemoteBotSchedulesReadReplySchema } from '@canopy/protocol/remote-control/bot-schedules-read';
+import { RemoteBotWorkReadReplySchema } from '@canopy/protocol/remote-control/bot-work-read';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcChannelUnauthorizedError,
@@ -52,6 +53,11 @@ export interface ChannelBotsClientDeps {
    * schedules, read only. Absent: `botSchedules` stays unset.
    */
   readonly botSchedulesSupported?: () => boolean;
+  /**
+   * `features.botWork`: the computer serves a Bot's work record, read only.
+   * Absent: `botWork` stays unset.
+   */
+  readonly botWorkSupported?: () => boolean;
   readonly subscribeConnectionStatus?: (
     handler: (event: ConnectionStatusEvent) => void,
   ) => Unsubscribe;
@@ -246,10 +252,39 @@ export function createChannelBotsClient(
           },
         };
 
+  const botWorkSupported = deps.botWorkSupported;
+  // Read only: no applyBotWork or setBotCheckIns, so the shared panel shows
+  // no actions.
+  const work: Pick<BotsClient, 'botWork'> =
+    botWorkSupported === undefined
+      ? {}
+      : {
+          botWork: async (botId) => {
+            const status = currentStatus();
+            if (status !== null && status !== 'active') return null;
+            if (!botWorkSupported()) return { status: 'unsupported' };
+            try {
+              const parsed = RemoteBotWorkReadReplySchema.safeParse(
+                await channels.invoke(C.botWorkRead, anyReply(), { botId }),
+              );
+              return parsed.success && parsed.data.status === 'ok'
+                ? {
+                    status: 'ok',
+                    items: parsed.data.items,
+                    checkIns: parsed.data.checkIns,
+                  }
+                : null;
+            } catch {
+              return null;
+            }
+          },
+        };
+
   return {
     ...suggestions,
     ...triggers,
     ...schedules,
+    ...work,
     list: async (): Promise<BotsSnapshot> => {
       const status = currentStatus();
       if (status !== null && status !== 'active') return readOnly();

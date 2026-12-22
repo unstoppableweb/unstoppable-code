@@ -78,6 +78,8 @@ export const CORE_AUTOMATION_SHARED_OPERATIONS = [
   'core.automation.curated.botTemplates.list',
   // CAN-9910: shared, curated, and public automation capability package readiness.
   'core.automation.shared.packageReadiness.get',
+  // CAN-9910 W623: the schedules a shared workflow save would affect.
+  'core.automation.shared.saveImpact',
 ] as const;
 
 // One URL path segment: never a separator, `.` or `..`.
@@ -120,6 +122,39 @@ export const AutomationSharedGetParamsSchema = z.strictObject({
   ...RemoteIdActionFields,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
+
+/**
+ * CAN-9910 W623: the schedules a save of shared workflow `remoteId` would
+ * affect, read from the daemon's committed automations and each linked
+ * share under the daemon's cloud account (`pipelines:shared-update-impact`).
+ */
+export const AutomationSharedSaveImpactParamsSchema = z.strictObject({
+  ...RemoteIdActionFields,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type AutomationSharedSaveImpactParams = z.output<
+  typeof AutomationSharedSaveImpactParamsSchema
+>;
+/**
+ * `installed`: a schedule pinned to the shared workflow; `shared`: a schedule
+ * shared from this device whose share runs it (or whose share could not be
+ * read, which can't prove it unaffected). A schedule the selected workspace
+ * context can't see is one `hidden-<kind>` row named `Another workflow`.
+ */
+export const AutomationSharedSaveImpactResultSchema = z.strictObject({
+  automations: z
+    .array(
+      z.strictObject({
+        id: z.string().min(1).max(512),
+        name: z.string().max(4_096),
+        kind: z.enum(['shared', 'installed']),
+      }),
+    )
+    .max(10_000),
+});
+export type AutomationSharedSaveImpactResult = z.output<
+  typeof AutomationSharedSaveImpactResultSchema
+>;
 
 // The portable document already has a versioned validator and byte budget.
 // Validate the exact JSON main reviewed, including any pinned plugin revisions.
@@ -518,6 +553,11 @@ export const CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS =
       ...query,
       params: AutomationSharedPackageReadinessGetParamsSchema,
       result: AutomationSharedPackageReadinessGetResultSchema,
+    }),
+    'core.automation.shared.saveImpact': defineCanopyQuery({
+      ...query,
+      params: AutomationSharedSaveImpactParamsSchema,
+      result: AutomationSharedSaveImpactResultSchema,
     }),
   });
 

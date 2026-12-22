@@ -2,7 +2,7 @@
 title: 'Connect an MCP server'
 description: 'Add an MCP server from Customize or your own URL or command, sign in with the right account, keep it on this device or your account, and check it.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -20,17 +20,17 @@ An MCP server connects your agents to an outside tool or service, such as an iss
 
 ## Add a server from Customize
 
-1. Select **Customize** in the sidebar and go to **MCP servers**.
-2. Under **Browse MCP servers**, select the server you want.
-3. Select **Install**. If the server needs you to sign in, select **Connect** and finish in your browser. First check which account your browser uses, as described below.
+1. Select **Customize** in the sidebar, then select **Available**.
+2. To list only servers, open **Filter**, select **Type**, and choose **MCP servers**. Then select a server to open its details.
+3. Select **Add**. If the server needs you to sign in, your browser opens its sign-in page, so finish there. First check which account your browser uses, as described below. To sign in later, select **Connect** followed by the service's name, such as **Connect Linear**, on the server's details.
 
 Once it's ready, select **Try it** on the server's details. The app puts an example prompt that uses the server in a chat's message box, ready to edit and send.
 
-Many plugins bring their own MCP servers. Search **MCP servers** for the server or plugin name to find them. A result labeled **From acme-tools** opens that plugin, where an installed server can offer **Connect**. A listed server that one of your plugins already provides shows **Installed via** and the plugin's name under its title. Select **Open plugin** to manage it instead of installing another copy. See [Add skills and plugins](/support/agents-and-models/add-skills-and-plugins).
+Many plugins bring their own MCP servers. A listed server that one of your plugins already provides reads **Installed** on its row. Open the menu beside it and choose **Open the acme-tools plugin**, for example, to manage it there instead of adding another copy. See [Add skills and plugins](/support/agents-and-models/add-skills-and-plugins).
 
 ## Add your own server
 
-1. In **Customize**, select **Add custom**, then **Add custom MCP server…**.
+1. In **Customize**, select **Add**, then **Add custom MCP server**.
 2. In **Add custom MCP server**, enter a **Name** and a **Server URL**.
 3. Open **Advanced** if you need anything else:
    - **Server type** switches to **Command**, which starts a server on your computer, such as a local tool. Enter the **Command** and its **Arguments** in place of the URL.
@@ -41,7 +41,7 @@ Command servers always run on this device.
 
 ## Sign in with the right account
 
-When you select **Connect**, the app opens the service's sign-in page in your default browser. Unless the service lets you pick an account there, it connects whichever account that browser is already signed in to. The app doesn't show which account or workspace a connection uses, so check before you approve:
+When you add or connect a server, the app opens the service's sign-in page in your default browser. Unless the service lets you pick an account there, it connects whichever account that browser is already signed in to. The app doesn't show which account or workspace a connection uses, so check before you approve:
 
 - Before you connect, sign in to the account you want in your default browser. If the browser is signed in to another account with that service, sign out of it first.
 - On the service's approval page, check the account or workspace name before you allow access.
@@ -93,7 +93,7 @@ While a sign-in is still waiting, **Disconnect** reads **Cancel connection**.
 
 None of these signs you out at the service or takes back the access you approved there. To do that, remove the app's access in the service's own settings, such as its list of connected apps.
 
-Like other installed items, each server has a status of **Active**, **Available**, or **Disabled** that decides whether new chats load it. A chat can still turn a server off from **Plugins** in the composer's **+** menu. If you ask Orchestrator which servers are installed, it may name some by ID. **Customize** always lists them by name.
+Like other installed items, each server has a status of **Always on**, **On demand**, or **Disabled** that decides whether new chats load it. A chat can still turn a server off from **Plugins** in the composer's **+** menu. If you ask Orchestrator which servers are installed, it may name some by ID. **Customize** always lists them by name.
 
 ## Next steps
 

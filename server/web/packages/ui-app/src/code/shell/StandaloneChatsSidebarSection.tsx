@@ -6,6 +6,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type JSX,
@@ -24,6 +25,7 @@ import {
   RailSectionHeader,
   MenuItem,
   MenuItemIcon,
+  SidebarItemGroupEditor,
   SidebarMoreRow,
   StandaloneChatRow,
   WorkEntryRow,
@@ -42,12 +44,16 @@ import {
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
 import { ListChecks } from '@canopy/ui-shared/icons/AppIcons';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   CHATS_HEADER_SELECTOR,
   CHATS_HEADER_STUCK_ATTR,
   CHATS_ROW_ATTR,
   ChatsSelectedPinSeat,
   groupStandaloneChatsIntoWorkEntries,
+  hoistedPinnedChatKey,
+  HoistedPinnedChatsList,
+  orderHoistedPinnedChats,
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   revealOccludedChats,
   SidebarList,
@@ -68,11 +74,13 @@ import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import { WorktreeSortableStateContext } from './sortable-state-context';
 import {
   CodeSidebarItemGroups,
+  codeSidebarItemGroupRowMenu,
   type CodeSidebarItemGroupCommands,
 } from './sidebar/CodeSidebarItemGroups';
 import {
   buildSidebarItemGroupBlocks,
   capSidebarItemGroupBlocks,
+  type SidebarItemGroupBlock,
 } from './sidebar/sidebar-item-groups-model';
 import { workEntryRecencyMs } from './sidebar/sidebar-ordering';
 import { SidebarListMemoryContext } from './sidebar/useProjectListPagination';
@@ -247,6 +255,26 @@ function isWorkEntrySpaceMuted(
 
 export interface StandaloneChatsSidebarSectionProps {
   readonly itemGroupCommands?: CodeSidebarItemGroupCommands;
+  readonly itemGroupCommandsFor?: (
+    workspaceLocalId: string,
+  ) => CodeSidebarItemGroupCommands | undefined;
+  readonly onWorkspaceGroupError?: (
+    workspaceLocalId: string,
+    error: unknown,
+  ) => void;
+  /**
+   * Hoist pinned Work Entries across every flat Cowork workspace in `snapshot`
+   * to the top of the Chats section, outside folders and item groups and
+   * exempt from {@link maxEntries}.
+   */
+  readonly hoistPinnedChats?: boolean;
+  /**
+   * Exclude pinned Work Entries from a Cowork folder row while the Chats
+   * section above hoists them.
+   */
+  readonly excludePinnedChats?: boolean;
+  readonly pinnedChatOrder?: readonly string[];
+  readonly onReorderPinnedChats?: (order: readonly string[]) => void;
   /**
    * The bulk selection for Work Entry rows (CAN-3975). The section reports
    * the rows it renders and forwards this to host rows through `renderRows`.
@@ -441,6 +469,132 @@ export function standaloneChatsForWorkspace(
   });
 }
 
+/**
+ * Excludes every flat chat belonging to a pinned Work Entry so a Cowork folder
+ * does not duplicate rows hoisted into the top Chats section.
+ */
+export function excludePinnedStandaloneChats<
+  T extends StandaloneChatsSidebarChat,
+>(chats: readonly T[]): T[] {
+  const pinnedEntryIds = new Set<string>();
+  const pinnedChatIds = new Set<string>();
+  for (const chat of chats) {
+    if (chat.workEntryPinned !== true) continue;
+    if (chat.workEntryId) pinnedEntryIds.add(chat.workEntryId);
+    else pinnedChatIds.add(chat.localId);
+  }
+  if (pinnedEntryIds.size === 0 && pinnedChatIds.size === 0) {
+    return [...chats];
+  }
+  return chats.filter((chat) =>
+    chat.workEntryId
+      ? !pinnedEntryIds.has(chat.workEntryId)
+      : !pinnedChatIds.has(chat.localId),
+  );
+}
+
+export interface HoistedPinnedStandaloneRow {
+  readonly hoistedKey: string;
+  readonly row: StandaloneWorkEntryRow<
+    StandaloneChatsSidebarChat & { projectLocalId: string }
+  >;
+  readonly workspace: StandaloneChatsSidebarWorkspace;
+  readonly originFolderName: string | undefined;
+}
+
+/**
+ * Collects every pinned Work Entry across all flat Cowork workspaces in
+ * `snapshot`, ordered by `pinnedChatOrder` (`'manual'`) or recency
+ * (`'last-updated'`). Named Cowork folders attach `originFolderName`; the
+ * catch-all Chats workspace leaves it `undefined`.
+ */
+export function collectHoistedPinnedStandaloneRows(
+  snapshot: StandaloneChatsSidebarSnapshot,
+  chatsWorkspace: StandaloneChatsSidebarWorkspace | undefined,
+  options: {
+    readonly mode: SidebarSortMode;
+    readonly pinnedChatOrder?: readonly string[];
+    readonly openChatId?: string | null;
+  },
+): HoistedPinnedStandaloneRow[] {
+  const flatWorkspaces: StandaloneChatsSidebarWorkspace[] = [];
+  const seenIds = new Set<string>();
+  if (chatsWorkspace && workspaceLayout(chatsWorkspace) === 'flat') {
+    flatWorkspaces.push(chatsWorkspace);
+    if (chatsWorkspace.localId) seenIds.add(chatsWorkspace.localId);
+  }
+  for (const candidate of snapshot.workspaces) {
+    if (workspaceLayout(candidate) !== 'flat') continue;
+    if (candidate.localId && seenIds.has(candidate.localId)) continue;
+    if (candidate.localId) seenIds.add(candidate.localId);
+    flatWorkspaces.push(candidate);
+  }
+
+  const primaryCoworkId = primaryFlatWorkspace(snapshot)?.localId;
+  const chatsByWorkspaceId = new Map<string, StandaloneChatsSidebarChat[]>();
+  const workspacesWithPins = new Set<string>();
+  for (const chat of snapshot.standaloneChats) {
+    if (chat.archived === true) continue;
+    const ownerId = chat.projectLocalId ?? primaryCoworkId;
+    if (!ownerId) continue;
+    const list = chatsByWorkspaceId.get(ownerId);
+    if (list) list.push(chat);
+    else chatsByWorkspaceId.set(ownerId, [chat]);
+    if (chat.workEntryPinned === true) workspacesWithPins.add(ownerId);
+  }
+
+  const collected: HoistedPinnedStandaloneRow[] = [];
+  for (const flatWs of flatWorkspaces) {
+    if (!flatWs.localId || !workspacesWithPins.has(flatWs.localId)) continue;
+    const wsChats = chatsByWorkspaceId.get(flatWs.localId);
+    if (!wsChats || wsChats.length === 0) continue;
+    const rows = chatsSectionWorkEntryRows(
+      wsChats,
+      flatWs,
+      options.openChatId ?? null,
+      true,
+    );
+    const originFolderName =
+      flatWs.localId !== chatsWorkspace?.localId ? flatWs.name : undefined;
+    for (const row of rows) {
+      if (!row.pinned) continue;
+      collected.push({
+        hoistedKey: hoistedPinnedChatKey(row.projectLocalId, row.workEntryId),
+        row,
+        workspace: flatWs,
+        originFolderName,
+      });
+    }
+  }
+
+  return orderHoistedPinnedChats(collected, {
+    mode: options.mode,
+    pinnedChatOrder: options.pinnedChatOrder,
+    getKey: (item) => item.hoistedKey,
+    getRecencyMs: (item) => workEntryRecencyMs(item.row),
+  });
+}
+
+/** True when any flat workspace in `snapshot` owns an unarchived pinned chat. */
+export function hasHoistedPinnedStandaloneChats(
+  snapshot: StandaloneChatsSidebarSnapshot,
+): boolean {
+  const flatIds = new Set<string>();
+  let hasFlatWorkspace = false;
+  for (const ws of snapshot.workspaces) {
+    if (workspaceLayout(ws) !== 'flat') continue;
+    hasFlatWorkspace = true;
+    if (ws.localId) flatIds.add(ws.localId);
+  }
+  if (!hasFlatWorkspace) return false;
+  return snapshot.standaloneChats.some(
+    (chat) =>
+      chat.archived !== true &&
+      chat.workEntryPinned === true &&
+      (chat.projectLocalId === undefined || flatIds.has(chat.projectLocalId)),
+  );
+}
+
 /** A Chats row's label: its Work Entry title when projected, as desktop's. */
 function standaloneChatRowLabel(chat: StandaloneChatsSidebarChat): string {
   return chat.workEntryTitle?.trim() ? chat.workEntryTitle : chat.title;
@@ -542,6 +696,12 @@ export function StandaloneChatsSidebarSection({
   onCollapsedChange,
   headerPresentation = 'folder',
   itemGroupCommands,
+  itemGroupCommandsFor,
+  onWorkspaceGroupError,
+  hoistPinnedChats = false,
+  excludePinnedChats = false,
+  pinnedChatOrder,
+  onReorderPinnedChats,
   onCreateInGroup,
   onGroupError,
   workEntryNotifications,
@@ -558,6 +718,35 @@ export function StandaloneChatsSidebarSection({
     setLocalExpanded(next);
     onCollapsedChange?.(!next);
   };
+  const [hoistedGroupEditor, setHoistedGroupEditor] = useState<{
+    readonly workspaceLocalId: string;
+    readonly groupId: string;
+    readonly itemId: string;
+  } | null>(null);
+  const hoistedEditorAnchorRef = useRef<HTMLElement | null>(null);
+  const hoistedEditorReturnFocusRef = useRef<HTMLElement | null>(null);
+  const hoistedRowElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const collapsedHoistedElementRef = useRef<{
+    key: string;
+    element: HTMLElement;
+  } | null>(null);
+  const registerHoistedElement = useCallback(
+    (
+      key: string,
+      element: HTMLElement | null,
+      previous: HTMLElement | null,
+    ): void => {
+      if (element !== null) {
+        hoistedRowElementsRef.current.set(key, element);
+      } else if (
+        previous !== null &&
+        hoistedRowElementsRef.current.get(key) === previous
+      ) {
+        hoistedRowElementsRef.current.delete(key);
+      }
+    },
+    [],
+  );
   // Mirrors the mark the rail's scroll sync publishes on this header. The sync
   // owns the measurement — this only reflects it, so the label assistive
   // technology announces and the chevron the eye reads come from one source
@@ -603,11 +792,226 @@ export function StandaloneChatsSidebarSection({
     stuckObserverRef.current = observer;
   }, []);
   const primaryCoworkWorkspace = primaryFlatWorkspace(snapshot);
-  const activeChats = standaloneChatsForWorkspace(snapshot, workspace);
+  const rawActiveChats = useMemo(
+    () => standaloneChatsForWorkspace(snapshot, workspace),
+    [snapshot, workspace],
+  );
+  const isChatsSection = headerPresentation === 'section';
+  const groupMode =
+    workspace?.itemSortMode ??
+    (workspace?.backend === 'cloud' ? 'last-updated' : 'manual');
+  const hoistsAcrossFolders = isChatsSection && hoistPinnedChats && !renderRows;
+  const hoistedPinnedRows = useMemo(
+    () =>
+      hoistsAcrossFolders
+        ? collectHoistedPinnedStandaloneRows(snapshot, workspace, {
+            mode: groupMode,
+            pinnedChatOrder,
+            openChatId: selectedStandaloneChatId,
+          })
+        : [],
+    [
+      hoistsAcrossFolders,
+      snapshot,
+      workspace,
+      groupMode,
+      pinnedChatOrder,
+      selectedStandaloneChatId,
+    ],
+  );
+  const groupPresentation =
+    itemGroupCommands !== undefined || (workspace?.itemGroups?.length ?? 0) > 0;
+  const allWorkEntryRows = useMemo(
+    () =>
+      (isChatsSection || groupPresentation) && !renderRows
+        ? chatsSectionWorkEntryRows(
+            rawActiveChats,
+            workspace,
+            selectedStandaloneChatId,
+            isChatsSection,
+          )
+        : [],
+    [
+      isChatsSection,
+      groupPresentation,
+      renderRows,
+      rawActiveChats,
+      workspace,
+      selectedStandaloneChatId,
+    ],
+  );
+  const workEntryRows = useMemo(
+    () =>
+      hoistsAcrossFolders ||
+      (!isChatsSection && excludePinnedChats && !renderRows)
+        ? allWorkEntryRows.filter((row) => !row.pinned)
+        : allWorkEntryRows,
+    [
+      hoistsAcrossFolders,
+      isChatsSection,
+      excludePinnedChats,
+      renderRows,
+      allWorkEntryRows,
+    ],
+  );
+  const allWorkEntryRowById = useMemo(
+    () => new Map(allWorkEntryRows.map((row) => [row.workEntryId, row])),
+    [allWorkEntryRows],
+  );
+  const selectedEntryId = useMemo(
+    () =>
+      workEntryRows.find((row) =>
+        row.chats.some((chat) => chat.localId === selectedStandaloneChatId),
+      )?.workEntryId,
+    [workEntryRows, selectedStandaloneChatId],
+  );
+  const rawBlocks = useMemo(
+    () =>
+      buildSidebarItemGroupBlocks(
+        allWorkEntryRows.map((row) => ({
+          rootId: row.workEntryId,
+          itemIds: [row.workEntryId],
+          pinned: row.pinned,
+          recencyMs: workEntryRecencyMs(row),
+        })),
+        workspace?.itemGroups ?? [],
+        groupMode,
+        selectedEntryId,
+      ),
+    [allWorkEntryRows, workspace?.itemGroups, groupMode, selectedEntryId],
+  );
+  const workspaceById = useMemo(
+    () =>
+      new Map(
+        snapshot.workspaces.flatMap((ws) =>
+          ws.localId ? [[ws.localId, ws] as const] : [],
+        ),
+      ),
+    [snapshot.workspaces],
+  );
+  const hoistedOwnerMenuDataById = useMemo(() => {
+    const byOwner = new Map<
+      string,
+      {
+        readonly ownerGroups: readonly NonNullable<
+          StandaloneChatsSidebarWorkspace['itemGroups']
+        >[number][];
+        readonly ownerMode: SidebarSortMode;
+        readonly ownerRowById: ReadonlyMap<
+          string,
+          StandaloneWorkEntryRow<
+            StandaloneChatsSidebarChat & { projectLocalId: string }
+          >
+        >;
+        readonly ownerBlocks: readonly SidebarItemGroupBlock[];
+        readonly itemBlockById: ReadonlyMap<string, SidebarItemGroupBlock>;
+      }
+    >();
+    if (hoistedPinnedRows.length === 0) return byOwner;
+
+    const neededExternalOwners = new Set<string>();
+    const fallbackWorkspaceByOwner = new Map<
+      string,
+      StandaloneChatsSidebarWorkspace
+    >();
+    for (const hoisted of hoistedPinnedRows) {
+      const ownerId = hoisted.row.projectLocalId;
+      if (!fallbackWorkspaceByOwner.has(ownerId)) {
+        fallbackWorkspaceByOwner.set(
+          ownerId,
+          workspaceById.get(ownerId) ?? hoisted.workspace,
+        );
+      }
+      if (ownerId !== workspace?.localId) {
+        neededExternalOwners.add(ownerId);
+      }
+    }
+
+    const primaryCoworkId = primaryCoworkWorkspace?.localId;
+    const chatsByExternalOwner = new Map<
+      string,
+      StandaloneChatsSidebarChat[]
+    >();
+    if (neededExternalOwners.size > 0) {
+      for (const chat of snapshot.standaloneChats) {
+        if (chat.archived === true) continue;
+        const ownerId = chat.projectLocalId ?? primaryCoworkId;
+        if (!ownerId || !neededExternalOwners.has(ownerId)) continue;
+        const list = chatsByExternalOwner.get(ownerId);
+        if (list) list.push(chat);
+        else chatsByExternalOwner.set(ownerId, [chat]);
+      }
+    }
+
+    for (const [ownerId, ownerWs] of fallbackWorkspaceByOwner) {
+      const ownerGroups = ownerWs.itemGroups ?? [];
+      if (ownerId === workspace?.localId) {
+        const itemBlockById = new Map<string, SidebarItemGroupBlock>();
+        for (const candidate of rawBlocks) {
+          if (candidate.kind === 'item')
+            itemBlockById.set(candidate.id, candidate);
+        }
+        byOwner.set(ownerId, {
+          ownerGroups,
+          ownerMode: groupMode,
+          ownerRowById: allWorkEntryRowById,
+          ownerBlocks: rawBlocks,
+          itemBlockById,
+        });
+        continue;
+      }
+      const ownerMode =
+        ownerWs.itemSortMode ??
+        (ownerWs.backend === 'cloud' ? 'last-updated' : 'manual');
+      const ownerChats = chatsByExternalOwner.get(ownerId) ?? [];
+      const ownerRows = chatsSectionWorkEntryRows(
+        ownerChats,
+        ownerWs,
+        selectedStandaloneChatId,
+        true,
+      );
+      const ownerRowById = new Map(
+        ownerRows.map((row) => [row.workEntryId, row]),
+      );
+      const ownerBlocks = buildSidebarItemGroupBlocks(
+        ownerRows.map((row) => ({
+          rootId: row.workEntryId,
+          itemIds: [row.workEntryId],
+          pinned: row.pinned,
+          recencyMs: workEntryRecencyMs(row),
+        })),
+        ownerGroups,
+        ownerMode,
+      );
+      const itemBlockById = new Map<string, SidebarItemGroupBlock>();
+      for (const candidate of ownerBlocks) {
+        if (candidate.kind === 'item')
+          itemBlockById.set(candidate.id, candidate);
+      }
+      byOwner.set(ownerId, {
+        ownerGroups,
+        ownerMode,
+        ownerRowById,
+        ownerBlocks,
+        itemBlockById,
+      });
+    }
+    return byOwner;
+  }, [
+    hoistedPinnedRows,
+    workspaceById,
+    workspace?.localId,
+    primaryCoworkWorkspace?.localId,
+    snapshot.standaloneChats,
+    rawBlocks,
+    groupMode,
+    allWorkEntryRowById,
+    selectedStandaloneChatId,
+  ]);
   // A per-workspace section renders its header even with zero chats so a
   // fresh cowork workspace stays visible in the sidebar (CAN-1986); only the
   // flat legacy section (no owning workspace) collapses to nothing when empty.
-  if (activeChats.length === 0 && workspace === undefined && !renderRows) {
+  if (rawActiveChats.length === 0 && workspace === undefined && !renderRows) {
     return null;
   }
 
@@ -623,60 +1027,42 @@ export function StandaloneChatsSidebarSection({
       ? folderName.trim() === CLOUD_FIRST_WORKSPACE_NAME
       : isDefaultCoworkWorkspaceName(folderName);
   const sectionLabel = defaultName ? CHAT_UNIT_LABEL_PLURAL : folderName;
-  // Only the section presentation is the rail's unique Chats block; the
-  // default `folder` presentation renders ordinary cowork workspaces, which
-  // must not claim the marks that identify it.
-  const isChatsSection = headerPresentation === 'section';
-  // The Chats section lists Work Entries, as desktop's rail does (CAN-3053);
-  // a cowork folder still lists its chats flat.
-  const groupPresentation =
-    itemGroupCommands !== undefined || (workspace?.itemGroups?.length ?? 0) > 0;
-  const workEntryRows =
-    (isChatsSection || groupPresentation) && !renderRows
-      ? chatsSectionWorkEntryRows(
-          activeChats,
-          workspace,
-          selectedStandaloneChatId,
-          isChatsSection,
-        )
-      : [];
-  // Each grouped row finds its Work Entry by id once, not by a list scan.
+  const excludesPinnedInFolder =
+    !isChatsSection && excludePinnedChats && !renderRows;
+  const activeChats = excludesPinnedInFolder
+    ? excludePinnedStandaloneChats(rawActiveChats)
+    : rawActiveChats;
+  const hoistedPinnedByKey = new Map(
+    hoistedPinnedRows.map((entry) => [entry.hoistedKey, entry]),
+  );
   const workEntryRowById = new Map(
     workEntryRows.map((row) => [row.workEntryId, row]),
   );
   const listedCount =
     isChatsSection || groupPresentation
-      ? workEntryRows.length
+      ? hoistedPinnedRows.length + workEntryRows.length
       : activeChats.length;
-  // Capped unless the reader asked for the rest. The cap only applies to the
-  // section's own rows; a host supplying `renderRows` caps them itself.
+  // Capped unless the reader asked for the rest. Hoisted pinned rows sit
+  // outside the cap so pinning never hides unpinned chats earlier.
   const capped = maxEntries !== undefined && !showAllChats;
   const cappedChats = capped ? activeChats.slice(0, maxEntries) : activeChats;
   const cappedWorkEntryRows = capped
     ? workEntryRows.slice(0, maxEntries)
     : workEntryRows;
   const flatHiddenChatCount =
-    listedCount -
+    (isChatsSection || groupPresentation
+      ? workEntryRows.length
+      : activeChats.length) -
     (isChatsSection || groupPresentation
       ? cappedWorkEntryRows.length
       : cappedChats.length);
-  const groupMode =
-    workspace?.itemSortMode ??
-    (workspace?.backend === 'cloud' ? 'last-updated' : 'manual');
-  const selectedEntryId = workEntryRows.find((row) =>
-    row.chats.some((chat) => chat.localId === selectedStandaloneChatId),
-  )?.workEntryId;
-  const blocks = buildSidebarItemGroupBlocks(
-    workEntryRows.map((row) => ({
-      rootId: row.workEntryId,
-      itemIds: [row.workEntryId],
-      pinned: row.pinned,
-      recencyMs: workEntryRecencyMs(row),
-    })),
-    workspace?.itemGroups ?? [],
-    groupMode,
-    selectedEntryId,
-  );
+  const blocks =
+    hoistsAcrossFolders || excludesPinnedInFolder
+      ? rawBlocks.filter(
+          (block) =>
+            !(block.kind === 'item' && block.units[0]?.pinned === true),
+        )
+      : rawBlocks;
   const cappedBlocks = capped
     ? capSidebarItemGroupBlocks(
         blocks,
@@ -711,6 +1097,97 @@ export function StandaloneChatsSidebarSection({
       controller: archiveController,
     };
   };
+  const hoistedRowMenuFor = (
+    hoisted: HoistedPinnedStandaloneRow,
+  ): WorktreeMenuItem[] => {
+    const ownerId = hoisted.row.projectLocalId;
+    const commands =
+      itemGroupCommandsFor?.(ownerId) ??
+      (ownerId === workspace?.localId ? itemGroupCommands : undefined);
+    if (!commands) return [];
+    const ownerData = hoistedOwnerMenuDataById.get(ownerId);
+    if (!ownerData) return [];
+    const { ownerGroups, ownerMode, ownerRowById, ownerBlocks, itemBlockById } =
+      ownerData;
+    const block: SidebarItemGroupBlock = itemBlockById.get(
+      hoisted.row.workEntryId,
+    ) ?? {
+      kind: 'item',
+      id: hoisted.row.workEntryId,
+      memberGroupId: ownerGroups.find((group) =>
+        group.memberIds.includes(hoisted.row.workEntryId),
+      )?.id,
+      units: [
+        {
+          rootId: hoisted.row.workEntryId,
+          itemIds: [hoisted.row.workEntryId],
+          pinned: true,
+          recencyMs: workEntryRecencyMs(hoisted.row),
+        },
+      ],
+      visibleItemIds: [hoisted.row.workEntryId],
+    };
+    return codeSidebarItemGroupRowMenu(
+      {
+        blocks: ownerBlocks,
+        groups: ownerGroups,
+        mode: ownerMode,
+        commands,
+        unitLabel: { singular: 'work entry', plural: 'work entries' },
+        canDragRow: (id): boolean => {
+          const row = ownerRowById.get(id);
+          return row !== undefined && row.hasWorkEntry && !row.pinned;
+        },
+        selectionCount: workEntryMultiSelect?.selection.count,
+        isItemSelected:
+          workEntryMultiSelect?.selection.active === true
+            ? (id): boolean =>
+                workEntryMultiSelect.selection.isSelected(
+                  workEntryRowKey(ownerId, id),
+                )
+            : undefined,
+        onError: (error): void => {
+          if (onWorkspaceGroupError) onWorkspaceGroupError(ownerId, error);
+          else onGroupError?.(error);
+        },
+        onEdit: (groupId, itemId): void => {
+          const targetKey = hoistedPinnedChatKey(ownerId, itemId);
+          const element = hoistedRowElementsRef.current.get(targetKey) ?? null;
+          hoistedEditorAnchorRef.current = element;
+          hoistedEditorReturnFocusRef.current =
+            element?.querySelector<HTMLElement>(
+              'button[aria-haspopup="menu"]',
+            ) ?? element;
+          setHoistedGroupEditor({
+            workspaceLocalId: ownerId,
+            groupId,
+            itemId,
+          });
+        },
+      },
+      block,
+      hoisted.row.workEntryId,
+    );
+  };
+  const renderHoistedRow = (hoisted: HoistedPinnedStandaloneRow): ReactNode => (
+    <ChatsSectionWorkEntryRow
+      key={hoisted.hoistedKey}
+      row={hoisted.row}
+      originFolderName={hoisted.originFolderName}
+      menu={hoistedRowMenuFor(hoisted)}
+      multiSelect={workEntryMultiSelect}
+      selectionListId={selectionListId}
+      notifications={workEntryNotifications}
+      selectedStandaloneChatId={selectedStandaloneChatId}
+      onSelectChat={onSelectChat}
+      touchTargets={touchTargets}
+      testIds={testIds}
+      showActivityAge={showActivityAge}
+      statusPlacement={rowStatusPlacement}
+      archive={archiveBindingFor(hoisted.row.targetChat)}
+      archiveError={archiveErrorFor?.(hoisted.row.targetChat)}
+    />
+  );
   const renderGroupRow = (
     id: string,
     menu: WorktreeMenuItem[] = [],
@@ -735,12 +1212,21 @@ export function StandaloneChatsSidebarSection({
     ) : null;
   };
   // A collapsed Chats section keeps exactly its selected row, wherever the
-  // cap put it, as a collapsed project keeps its selected row; with nothing
-  // selected it hides every row. A cowork folder still collapses to its
-  // header. Host rows (`renderRows`) draw their own collapsed form, so the
-  // host says whether they hold the selection.
-  const collapsedSelectedRow =
+  // cap or hoisting put it, as a collapsed project keeps its selected row;
+  // with nothing selected it hides every row.
+  const collapsedSelectedHoisted =
     isChatsSection && !expanded && !renderRows
+      ? hoistedPinnedRows.find((entry) =>
+          entry.row.chats.some(
+            (chat) => chat.localId === selectedStandaloneChatId,
+          ),
+        )
+      : undefined;
+  const collapsedSelectedRow =
+    isChatsSection &&
+    !expanded &&
+    !renderRows &&
+    collapsedSelectedHoisted === undefined
       ? workEntryRows.find((row) =>
           row.chats.some((chat) => chat.localId === selectedStandaloneChatId),
         )
@@ -753,7 +1239,10 @@ export function StandaloneChatsSidebarSection({
   const showsCollapsedSelection =
     isChatsSection &&
     !expanded &&
-    (renderRows ? hasSelectedRow : collapsedSelectedRow !== undefined);
+    (renderRows
+      ? hasSelectedRow
+      : collapsedSelectedHoisted !== undefined ||
+        collapsedSelectedRow !== undefined);
   // Nothing to list: the "+" is then the only way into the section.
   const sectionEmpty = renderRows ? rowsEmpty : listedCount === 0;
   const listsNoneFound =
@@ -767,62 +1256,72 @@ export function StandaloneChatsSidebarSection({
   // The Work Entry rows this section renders, in order, for the bulk
   // selection: rows hidden by the cap or inside a collapsed group are not
   // rendered, so ranges and select-all never reach them.
+  const renderedUnpinnedRows = groupPresentation
+    ? expanded
+      ? cappedBlocks.visible.flatMap((block) =>
+          block.visibleItemIds.flatMap((id) => {
+            const row = workEntryRowById.get(id);
+            return row ? [row] : [];
+          }),
+        )
+      : listedWorkEntryRows
+    : isChatsSection
+      ? listedWorkEntryRows
+      : [];
   const renderedWorkEntryRows =
     workEntryMultiSelect === undefined ||
     selectionListId === undefined ||
     renderRows
       ? []
-      : groupPresentation
-        ? expanded
-          ? cappedBlocks.visible.flatMap((block) =>
-              block.visibleItemIds.flatMap((id) => {
-                const row = workEntryRowById.get(id);
-                return row ? [row] : [];
-              }),
-            )
-          : // Collapsed, the section still renders its selected row.
-            listedWorkEntryRows
-        : isChatsSection
-          ? listedWorkEntryRows
-          : [];
+      : [
+          ...(expanded
+            ? hoistedPinnedRows.map((entry) => entry.row)
+            : collapsedSelectedHoisted
+              ? [collapsedSelectedHoisted.row]
+              : []),
+          ...renderedUnpinnedRows,
+        ];
   const selectionRows: SidebarSelectionRow[] =
     selectionListId === undefined || workEntryMultiSelect === undefined
       ? []
-      : renderedWorkEntryRows.map((row) => ({
-          key: workEntryRowKey(selectionListId, row.workEntryId),
-          kind: 'work-entry',
-          selectable:
-            row.hasWorkEntry &&
-            workEntryMultiSelect.isSelectable(selectionListId),
-          label: row.title.trim() ? row.title : row.targetChat.title,
-          projectName: workspace?.name ?? folderName,
-          open: row.chats.some(
-            (chat) => chat.localId === selectedStandaloneChatId,
-          ),
-        }));
+      : renderedWorkEntryRows.map((row) => {
+          const ownerId = row.projectLocalId || selectionListId;
+          const ownerName =
+            workspaceById.get(ownerId)?.name ?? workspace?.name ?? folderName;
+          return {
+            key: workEntryRowKey(ownerId, row.workEntryId),
+            kind: 'work-entry',
+            selectable:
+              row.hasWorkEntry && workEntryMultiSelect.isSelectable(ownerId),
+            label: row.title.trim() ? row.title : row.targetChat.title,
+            projectName: ownerName,
+            open: row.chats.some(
+              (chat) => chat.localId === selectedStandaloneChatId,
+            ),
+          };
+        });
+
+  const activeHoistedEditorWorkspace = hoistedGroupEditor
+    ? workspaceById.get(hoistedGroupEditor.workspaceLocalId)
+    : undefined;
+  const activeHoistedEditorCommands = hoistedGroupEditor
+    ? (itemGroupCommandsFor?.(hoistedGroupEditor.workspaceLocalId) ??
+      (hoistedGroupEditor.workspaceLocalId === workspace?.localId
+        ? itemGroupCommands
+        : undefined))
+    : undefined;
+  const activeHoistedEditorGroups =
+    activeHoistedEditorWorkspace?.itemGroups ?? [];
+  const activeHoistedEditorGroup = hoistedGroupEditor
+    ? activeHoistedEditorGroups.find(
+        (group) => group.id === hoistedGroupEditor.groupId,
+      )
+    : undefined;
 
   return (
     <div
-      // `contents` for the Chats section: the sticky header inside must not
-      // be trapped in a containing block that ends with its own rows, or it
-      // leaves the viewport exactly when it is needed. See the matching note
-      // on `portal-chats-section`. Spacing moves onto the rows themselves,
-      // since a boxless wrapper cannot carry `space-y`.
-      // `contents` only where the header is sticky: a wrapper that ends with
-      // the section would otherwise drag that header off screen with its own
-      // rows. A non-sticky header needs no such escape, so the ordinary box
-      // stays.
-      // Boxless for the Chats section on BOTH platforms. Its header is sticky
-      // either way, and a wrapper that ends with the section bounds that
-      // header inside it — so it scrolls away the moment the section does,
-      // while the Projects header below stays seated one header-height down
-      // and leaves a hole with rows showing through. The 1px gap this wrapper
-      // used to carry moves onto the row list (`mt-px`).
       className={isChatsSection ? 'contents' : 'flex flex-col gap-1'}
       data-testid={testIds?.root}
-      // A folder is a workspace root for the rail's sticky-seat sync (the
-      // desktop cowork row marks its own root the same way); the Chats
-      // section is boxless and is found by its own header mark instead.
       {...(!isChatsSection && workspace
         ? { 'data-sidebar-workspace-id': workspace.localId }
         : {})}
@@ -899,15 +1398,10 @@ export function StandaloneChatsSidebarSection({
           settingsTestId={testIds?.sectionSettings}
         />
       ) : (
-        // The rail's sticky-seat sync collects `.sidebar-workspace-sticky-header`
-        // boxes (the desktop cowork row marks its header the same way) and
-        // pairs each with the content block that follows it.
         <div className="sidebar-workspace-sticky-header flex min-w-0 flex-1">
           <WorkspaceSectionHeader
             name={folderName}
             workspaceType="cowork"
-            // Same scale as tree workspace headers (WorkspacesSidebarSections),
-            // so a cowork folder does not render larger than its neighbours.
             textScale="sidebar"
             worktreeCount={0}
             collapsed={!expanded}
@@ -928,7 +1422,6 @@ export function StandaloneChatsSidebarSection({
       )}
       {workEntryMultiSelect !== undefined &&
         selectionListId !== undefined &&
-        // Host rows report themselves under the same list.
         !renderRows && (
           <SidebarSelectionRowsReporter
             listId={selectionListId}
@@ -936,12 +1429,7 @@ export function StandaloneChatsSidebarSection({
             onRowsChange={workEntryMultiSelect.onRowsChange}
           />
         )}
-      {isChatsSection && stickyHeader && (
-        // The selected chat's pinned copy seats here, as the header's next
-        // sibling, while the rail scrolls it away. Only a host rail pins, so
-        // only a host rail gets one.
-        <ChatsSelectedPinSeat />
-      )}
+      {isChatsSection && stickyHeader && <ChatsSelectedPinSeat />}
       <ErrorBanner
         errorSource="standalone-chats-sidebar-section-archive-controller"
         error={archiveController.error}
@@ -949,28 +1437,10 @@ export function StandaloneChatsSidebarSection({
         blockMessageFromReplay
       />
       {(expanded || showsCollapsedSelection) && (
-        // Marked as the occludable block the header is measured against —
-        // but ONLY in the section presentation, which is the unique Chats
-        // block. The mark must be paired with the header mark above: the
-        // rail's sync takes the FIRST `[data-sidebar-chats-mask]` it finds
-        // and pairs it with the first header, so an ordinary cowork folder
-        // carrying this mark without a header would be mistaken for the
-        // Chats section and fed into its sticky-threshold and clip
-        // synchronization. `sidebar-chats-scroll-mask` is likewise scoped:
-        // it is not inert, it has an active mask rule in the desktop
-        // renderer's globals.css.
         <SidebarList
           rowGap="hairline"
-          // The hairline desktop leaves between the Chats header and its
-          // first row. Carried here because the section wrapper is boxless,
-          // and inside the list's box so the rail's threshold (this block's
-          // offsetHeight) includes it; a margin left the clip a pixel short.
           leadingHairline={isChatsSection}
           className={isChatsSection ? 'sidebar-chats-scroll-mask' : ''}
-          // The host's rows bring their own semantics (desktop's are
-          // multi-chat containers, not list items), so the shared wrapper
-          // stops claiming to be the list when it is only holding them. The
-          // `None found` row is not a list item either.
           role={
             renderRows || listsNoneFound || archivedNav
               ? 'presentation'
@@ -998,138 +1468,198 @@ export function StandaloneChatsSidebarSection({
               workEntryMultiSelect,
               ...(emptyLabel === undefined ? {} : { emptyLabel }),
             })
-          ) : groupPresentation && expanded ? (
-            <div className="-ml-2 pl-2">
-              <CodeSidebarItemGroups
-                blocks={cappedBlocks.visible}
-                selectedItemId={selectedEntryId}
-                groups={workspace?.itemGroups ?? []}
-                mode={groupMode}
-                commands={itemGroupCommands}
-                unitLabel={{ singular: 'work entry', plural: 'work entries' }}
-                rowGap="hairline"
-                itemGap="hairline"
-                selectionCount={workEntryMultiSelect?.selection.count}
-                isItemSelected={
-                  workEntryMultiSelect?.selection.active === true &&
-                  selectionListId !== undefined
-                    ? (id): boolean =>
-                        workEntryMultiSelect.selection.isSelected(
-                          workEntryRowKey(selectionListId, id),
-                        )
-                    : undefined
-                }
-                renderRow={renderGroupRow}
-                renderPreview={(id) => renderGroupRow(id)}
-                onCreate={(groupId) => onCreateInGroup?.(groupId)}
-                onError={(error) => onGroupError?.(error)}
-                labelFor={(id): string | undefined => {
-                  const row = workEntryRowById.get(id);
-                  if (!row) return undefined;
-                  return row.title.trim() ? row.title : row.targetChat.title;
-                }}
-                canDragRow={(id): boolean => {
-                  const row = workEntryRowById.get(id);
-                  return row !== undefined && row.hasWorkEntry && !row.pinned;
-                }}
-                renderStatus={(block) =>
-                  block.units.some(
-                    (unit) => workEntryRowById.get(unit.rootId)?.hasActiveChat,
-                  ) ? (
-                    <ThinkingSpinner tone="accent" />
-                  ) : block.units.some((unit) => {
-                      const row = workEntryRowById.get(unit.rootId);
-                      return (
-                        row?.hasUnread === true &&
-                        !isWorkEntrySpaceMuted(workEntryNotifications, row)
-                      );
-                    }) ? (
-                    <Dot tone="unread" label="Unread work in group" />
-                  ) : null
-                }
-              />
-            </div>
-          ) : isChatsSection ? (
-            listedWorkEntryRows.map((row) => (
-              <ChatsSectionWorkEntryRow
-                key={row.key}
-                row={row}
-                multiSelect={workEntryMultiSelect}
-                selectionListId={selectionListId}
-                selectedStandaloneChatId={selectedStandaloneChatId}
-                onSelectChat={onSelectChat}
-                touchTargets={touchTargets}
-                testIds={testIds}
-                notifications={workEntryNotifications}
-                showActivityAge={showActivityAge}
-                statusPlacement={rowStatusPlacement}
-                archive={archiveBindingFor(row.targetChat)}
-                archiveError={archiveErrorFor?.(row.targetChat)}
-              />
-            ))
           ) : (
-            cappedChats.map((chat) => {
-              const selected = selectedStandaloneChatId === chat.localId;
-              const archive = archiveBindingFor(chat);
-              const projectLocalId = chat.projectLocalId || workspace?.localId;
-              return (
-                <SidebarRowFrame
-                  key={chat.localId}
-                  data-testid={testIds?.chatRow?.(chat.localId)}
-                  // Marks this as a chat row for the header's reveal, which
-                  // must not key off a host's test id (desktop's Work Entry
-                  // rows carry a different one).
-                  {...{ [CHATS_ROW_ATTR]: '' }}
-                  variant="bare"
-                  selected={selected}
-                  density={touchTargets ? 'touch' : 'default'}
-                >
-                  <StandaloneChatRow
-                    title={standaloneChatRowLabel(chat)}
-                    providerType={chat.providerType}
-                    selected={selected}
-                    onSelect={() => onSelectChat(chat.localId)}
-                    dataChatId={chat.localId}
-                    touchTarget={touchTargets}
-                    {...(archive === undefined
-                      ? {}
-                      : {
-                          archivingInFlight: archive.controller.isPending(
-                            archive.key,
-                          ),
-                          onArchive: (): void =>
-                            archive.controller.archive(
-                              archive.key,
-                              archive.chat,
-                            ),
-                        })}
-                  />
-                  <ErrorBanner
-                    errorSource="standalone-chats-sidebar-section"
-                    error={
-                      projectLocalId
-                        ? archiveErrorFor?.({ ...chat, projectLocalId })
-                        : undefined
+            <>
+              {expanded && hoistedPinnedRows.length > 0 && (
+                <HoistedPinnedChatsList
+                  itemIds={hoistedPinnedRows.map((entry) => entry.hoistedKey)}
+                  sortable={
+                    groupMode === 'manual' &&
+                    onReorderPinnedChats !== undefined &&
+                    workEntryMultiSelect?.selectMode !== true &&
+                    workEntryMultiSelect?.selection.active !== true
+                  }
+                  onReorder={onReorderPinnedChats}
+                  onItemElement={registerHoistedElement}
+                  renderItem={(id): ReactNode => {
+                    const hoisted = hoistedPinnedByKey.get(id);
+                    return hoisted ? renderHoistedRow(hoisted) : null;
+                  }}
+                />
+              )}
+              {!expanded && collapsedSelectedHoisted !== undefined && (
+                <div
+                  className="relative min-w-0"
+                  ref={(element): void => {
+                    const previous = collapsedHoistedElementRef.current;
+                    if (previous) {
+                      registerHoistedElement(
+                        previous.key,
+                        null,
+                        previous.element,
+                      );
                     }
-                    className=""
-                    blockMessageFromReplay
+                    if (element) {
+                      collapsedHoistedElementRef.current = {
+                        key: collapsedSelectedHoisted.hoistedKey,
+                        element,
+                      };
+                      registerHoistedElement(
+                        collapsedSelectedHoisted.hoistedKey,
+                        element,
+                        null,
+                      );
+                    } else {
+                      collapsedHoistedElementRef.current = null;
+                    }
+                  }}
+                >
+                  {renderHoistedRow(collapsedSelectedHoisted)}
+                </div>
+              )}
+              {groupPresentation && expanded ? (
+                cappedBlocks.visible.length > 0 ? (
+                  <div className="-ml-2 pl-2">
+                    <CodeSidebarItemGroups
+                      blocks={cappedBlocks.visible}
+                      menuBlocks={rawBlocks}
+                      dragEnabled={workEntryMultiSelect?.selectMode !== true}
+                      selectedItemId={selectedEntryId}
+                      groups={workspace?.itemGroups ?? []}
+                      mode={groupMode}
+                      commands={itemGroupCommands}
+                      unitLabel={{
+                        singular: 'work entry',
+                        plural: 'work entries',
+                      }}
+                      rowGap="hairline"
+                      itemGap="hairline"
+                      selectionCount={workEntryMultiSelect?.selection.count}
+                      isItemSelected={
+                        workEntryMultiSelect?.selection.active === true &&
+                        selectionListId !== undefined
+                          ? (id): boolean =>
+                              workEntryMultiSelect.selection.isSelected(
+                                workEntryRowKey(selectionListId, id),
+                              )
+                          : undefined
+                      }
+                      renderRow={renderGroupRow}
+                      renderPreview={(id) => renderGroupRow(id)}
+                      onCreate={(groupId) => onCreateInGroup?.(groupId)}
+                      onError={(error) => onGroupError?.(error)}
+                      labelFor={(id): string | undefined => {
+                        const row = workEntryRowById.get(id);
+                        if (!row) return undefined;
+                        return row.title.trim()
+                          ? row.title
+                          : row.targetChat.title;
+                      }}
+                      canDragRow={(id): boolean => {
+                        const row = allWorkEntryRowById.get(id);
+                        return (
+                          row !== undefined && row.hasWorkEntry && !row.pinned
+                        );
+                      }}
+                      renderStatus={(block) =>
+                        block.units.some(
+                          (unit) =>
+                            workEntryRowById.get(unit.rootId)?.hasActiveChat,
+                        ) ? (
+                          <ThinkingSpinner tone="accent" />
+                        ) : block.units.some((unit) => {
+                            const row = workEntryRowById.get(unit.rootId);
+                            return (
+                              row?.hasUnread === true &&
+                              !isWorkEntrySpaceMuted(
+                                workEntryNotifications,
+                                row,
+                              )
+                            );
+                          }) ? (
+                          <Dot tone="unread" label="Unread work in group" />
+                        ) : null
+                      }
+                    />
+                  </div>
+                ) : null
+              ) : isChatsSection ? (
+                listedWorkEntryRows.map((row) => (
+                  <ChatsSectionWorkEntryRow
+                    key={row.key}
+                    row={row}
+                    multiSelect={workEntryMultiSelect}
+                    selectionListId={selectionListId}
+                    selectedStandaloneChatId={selectedStandaloneChatId}
+                    onSelectChat={onSelectChat}
+                    touchTargets={touchTargets}
+                    testIds={testIds}
+                    notifications={workEntryNotifications}
+                    showActivityAge={showActivityAge}
+                    statusPlacement={rowStatusPlacement}
+                    archive={archiveBindingFor(row.targetChat)}
+                    archiveError={archiveErrorFor?.(row.targetChat)}
                   />
-                </SidebarRowFrame>
-              );
-            })
+                ))
+              ) : (
+                cappedChats.map((chat) => {
+                  const selected = selectedStandaloneChatId === chat.localId;
+                  const archive = archiveBindingFor(chat);
+                  const projectLocalId =
+                    chat.projectLocalId || workspace?.localId;
+                  return (
+                    <SidebarRowFrame
+                      key={chat.localId}
+                      data-testid={testIds?.chatRow?.(chat.localId)}
+                      {...{ [CHATS_ROW_ATTR]: '' }}
+                      variant="bare"
+                      selected={selected}
+                      density={touchTargets ? 'touch' : 'default'}
+                    >
+                      <StandaloneChatRow
+                        title={standaloneChatRowLabel(chat)}
+                        providerType={chat.providerType}
+                        selected={selected}
+                        onSelect={() => onSelectChat(chat.localId)}
+                        dataChatId={chat.localId}
+                        touchTarget={touchTargets}
+                        {...(archive === undefined
+                          ? {}
+                          : {
+                              archivingInFlight: archive.controller.isPending(
+                                archive.key,
+                              ),
+                              onArchive: (): void =>
+                                archive.controller.archive(
+                                  archive.key,
+                                  archive.chat,
+                                ),
+                            })}
+                      />
+                      <ErrorBanner
+                        errorSource="standalone-chats-sidebar-section"
+                        error={
+                          projectLocalId
+                            ? archiveErrorFor?.({ ...chat, projectLocalId })
+                            : undefined
+                        }
+                        className=""
+                        blockMessageFromReplay
+                      />
+                    </SidebarRowFrame>
+                  );
+                })
+              )}
+            </>
           )}
           {expanded &&
             !renderRows &&
             (showAllChats ||
               hiddenChatCount > 0 ||
               cappedBlocks.hidden.length > 0) && (
-              // One more list row, 1px under the last like the rows' gap.
               <div className="mt-px">
                 <SidebarMoreRow
                   expanded={showAllChats}
-                  // With the project's More row right below, a second
-                  // plain "More" would read as the same row twice; this
-                  // one names what it opens.
                   {...(archivedNav
                     ? {
                         label: `Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`,
@@ -1139,8 +1669,6 @@ export function StandaloneChatsSidebarSection({
                     listMemory?.set(showAllMemoryKey, showAllChats ? 0 : 1);
                     setShowAllChats(!showAllChats);
                   }}
-                  // The name starts with the visible label (Label in
-                  // Name), so saying what the row shows reaches it.
                   ariaLabel={`${
                     archivedNav
                       ? `Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
@@ -1166,6 +1694,22 @@ export function StandaloneChatsSidebarSection({
           {expanded && archivedNav}
         </SidebarList>
       )}
+      {activeHoistedEditorCommands?.update && activeHoistedEditorGroup && (
+        <SidebarItemGroupEditor
+          key={activeHoistedEditorGroup.id}
+          group={activeHoistedEditorGroup}
+          groups={activeHoistedEditorGroups}
+          anchorRef={hoistedEditorAnchorRef}
+          returnFocusRef={hoistedEditorReturnFocusRef}
+          onClose={(): void => setHoistedGroupEditor(null)}
+          onSave={(patch) =>
+            activeHoistedEditorCommands.update?.(
+              activeHoistedEditorGroup.id,
+              patch,
+            )
+          }
+        />
+      )}
     </div>
   );
 }
@@ -1185,6 +1729,7 @@ interface ChatsSectionWorkEntryRowProps {
   readonly row: StandaloneWorkEntryRow<
     StandaloneChatsSidebarChat & { projectLocalId: string }
   >;
+  readonly originFolderName?: string;
   readonly selectedStandaloneChatId: string | null;
   readonly onSelectChat: (localId: string) => void;
   readonly touchTargets: boolean;
@@ -1250,6 +1795,7 @@ function WorkEntryNotificationMenuItems({
  */
 function ChatsSectionWorkEntryRow({
   row,
+  originFolderName,
   selectedStandaloneChatId,
   onSelectChat,
   touchTargets,
@@ -1275,7 +1821,7 @@ function ChatsSectionWorkEntryRow({
     !isWorkEntrySpaceMuted(notifications, row) &&
     row.unreadChats.some((chat) => chat.localId !== selectedStandaloneChatId);
   const title = row.title.trim() ? row.title : row.targetChat.title;
-  const workspaceLocalId = row.targetChat.projectLocalId;
+  const workspaceLocalId = row.projectLocalId || row.targetChat.projectLocalId;
   const notificationState = notifications?.getState(
     workspaceLocalId,
     row.workEntryId,
@@ -1290,14 +1836,14 @@ function ChatsSectionWorkEntryRow({
   const multiSelect =
     selectionListId === undefined ? undefined : multiSelectProp;
   const selectionKey = workEntryRowKey(
-    selectionListId ?? workspaceLocalId,
+    workspaceLocalId || selectionListId || '',
     row.workEntryId,
   );
   const selectable =
     multiSelect !== undefined &&
     selectionListId !== undefined &&
     row.hasWorkEntry &&
-    multiSelect.isSelectable(selectionListId);
+    multiSelect.isSelectable(workspaceLocalId || selectionListId);
   const selectionMenu =
     multiSelect === undefined
       ? undefined
@@ -1381,11 +1927,18 @@ function ChatsSectionWorkEntryRow({
       : undefined;
   const hasMenu =
     hasOtherRows || showsNotifications || unavailableStatus !== undefined;
+  const creatorSlot =
+    originFolderName !== undefined && originFolderName.trim().length > 0 ? (
+      <span
+        className={`${REPLAY_MASK_CLASS} max-w-24 truncate text-2xs fg-quaternary`}
+        data-testid={`${rowTestId}-origin-folder`}
+      >
+        {originFolderName}
+      </span>
+    ) : undefined;
   return (
     <SidebarRowFrame
       data-testid={testIds?.chatRow?.(row.targetChat.localId)}
-      // Marks this as a chat row for the header's reveal, which must not key
-      // off a host's test id.
       {...{ [CHATS_ROW_ATTR]: '' }}
       variant="bare"
       selected={selected}
@@ -1395,12 +1948,19 @@ function ChatsSectionWorkEntryRow({
         {...autoDelete}
         drag={
           drag
-            ? { attributes: drag.attributes, isDragging: drag.isDragging }
+            ? {
+                attributes: drag.attributes,
+                onPointerDown: (event): void => {
+                  drag.listeners?.onPointerDown?.(event);
+                },
+                isDragging: drag.isDragging,
+              }
             : undefined
         }
         title={title}
         testId={rowTestId}
         entryId={row.workEntryId}
+        creatorSlot={creatorSlot}
         multiSelect={
           multiSelect === undefined
             ? undefined
@@ -1426,18 +1986,13 @@ function ChatsSectionWorkEntryRow({
         backgroundTasks={row.backgroundTasks}
         hasUnread={hasUnread}
         pinnedToTop={row.pinned}
-        // Desktop's Chats rows opt out of the selected-item pin: the header
-        // above them is not a workspace header (CAN-2363).
         disableSelectedPin
         touchTarget={touchTargets}
-        // The entry's newest chat is its latest activity.
         lastActivityAt={
           showActivityAge
             ? (row.targetChat.lastMessageAt ?? row.targetChat.createdAt)
             : undefined
         }
-        // Reopening the entry keeps the chat already open in it; otherwise
-        // it opens the chat with the newest activity.
         onOpen={(): void => {
           if (removing) return;
           onSelectChat((selectedChat ?? row.targetChat).localId);
@@ -1468,8 +2023,6 @@ function ChatsSectionWorkEntryRow({
                       status={unavailableStatus}
                     />
                   )}
-                  {/* The notification renderer already includes Select multiple.
-                      Without notifications, reuse those same standard rows. */}
                   {offersSelectItem && !mountsNotifications && (
                     <WorkEntryRowMenuItems menu={menuContext} />
                   )}

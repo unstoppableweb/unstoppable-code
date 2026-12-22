@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { defineCanopyInstruction, defineCanopyQuery } from '../../definitions';
+import {
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+} from '../../definitions';
 import {
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
@@ -164,3 +168,19 @@ export const CORE_SHARED_MULTI_REPO_INSTRUCTIONS = {
     error,
   }),
 };
+
+/** Only the proven desktop peer signals that interrupted setup recovery finished. */
+export const CORE_SHARED_MULTI_REPO_RECOVERY_INSTRUCTIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.workspace.sharedMultiRepo.resumePending': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'workspace',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.orgProject.catalog.write', 'core.workspace.write'],
+      params: z.strictObject({}),
+      result: z.strictObject({ scheduled: z.boolean() }),
+      error,
+    }),
+  });

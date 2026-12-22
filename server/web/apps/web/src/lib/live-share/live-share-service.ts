@@ -2,6 +2,7 @@ import 'server-only';
 import {
   LIVE_SHARE_LIST_DEFAULT_LIMIT,
   LIVE_SHARE_MAX_VIEWERS,
+  LIVE_SHARE_TOUCH_MIN_INTERVAL_MS,
   type LiveShare,
   type LiveShareCreateParams,
   type LiveShareKind,
@@ -32,6 +33,7 @@ import { LIVE_SHARE_CONTAINER_TYPES } from './container-types';
 import { processLiveShareBindingRechecks } from './live-share-binding-rechecks';
 import { sendLiveShareInviteEmail } from './live-share-email';
 import { lockLiveShareOwner } from './live-share-owner-lock';
+import { nudgeLiveShareSharedWithMe } from './live-share-realtime';
 import {
   liveShareWorkspaceStands,
   resolveLiveShareWorkspaceOwner,
@@ -361,6 +363,39 @@ async function pruneLiveShareRevocations(): Promise<void> {
   }
 }
 
+/**
+ * The owner's computer saw activity in a shared entry (CAN-10740): record
+ * the web's own time, so the share's viewers can mark it unread. At most one
+ * write per share every LIVE_SHARE_TOUCH_MIN_INTERVAL_MS whatever the owner
+ * sends, with a raw update that leaves updated_at alone. Only the owner's own
+ * live share; anything else reads as not_found.
+ */
+export async function touchLiveShare(
+  owner: { id: number },
+  shareId: string,
+): Promise<{ touched: boolean }> {
+  const container = await prisma.sharedContainer.findFirst({
+    where: {
+      externalId: shareId,
+      ownerUserId: owner.id,
+      containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] },
+    },
+    select: { id: true },
+  });
+  if (!container) throw notFound();
+  const seconds = LIVE_SHARE_TOUCH_MIN_INTERVAL_MS / 1_000;
+  const updated = await prisma.$executeRaw`
+    UPDATE "shared_containers"
+    SET "activity_at" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+    WHERE "id" = ${container.id}
+      AND (
+        "activity_at" IS NULL
+        OR "activity_at" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+          - make_interval(secs => ${seconds}::float8)
+      )`;
+  return { touched: updated > 0 };
+}
+
 /** Ends a share: its grants and invites go with it, each grant revoked. */
 export async function deleteLiveShare(
   owner: { id: number },
@@ -375,10 +410,21 @@ export async function deleteLiveShare(
     select: { id: true },
   });
   if (!container) return { deleted: false };
+  // Read before the cascade takes them: these people's lists drop it. A
+  // grant added meanwhile misses its nudge; the viewer's poll covers it.
+  const holders = await prisma.sharedContainerGrant.findMany({
+    where: { containerId: container.id },
+    select: { recipientUserId: true },
+  });
   const { count } = await prisma.sharedContainer.deleteMany({
     where: { id: container.id },
   });
   await pruneLiveShareRevocations();
+  if (count > 0)
+    await nudgeLiveShareSharedWithMe(
+      holders.map((grant) => grant.recipientUserId),
+      shareId,
+    );
   return { deleted: count > 0 };
 }
 
@@ -649,7 +695,12 @@ export async function addLiveShareViewer(
   const existing = viewersOf(await viewerRows(container.id, prisma)).find(
     (viewer) => viewer.email === email,
   );
-  if (existing) return existing;
+  if (existing) {
+    // Adding someone already on the share again brings it back to a list
+    // they removed it from (CAN-10738); the owner's answer is the same.
+    await restoreDismissedGrant(container.id, existing.viewerId, shareId);
+    return existing;
+  }
 
   const recipient = await grantableRecipient(email);
   const memberAudience =
@@ -769,6 +820,7 @@ export async function addLiveShareViewer(
         },
         created: true,
         emailedRecently,
+        grantedUserId: grantFor.id,
       };
     }
     const invite = await tx.sharedContainerPendingInvite.create({
@@ -792,6 +844,9 @@ export async function addLiveShareViewer(
     };
   });
 
+  // The person's desktops show the new share within seconds (CAN-10738).
+  if (added.grantedUserId !== undefined)
+    await nudgeLiveShareSharedWithMe([added.grantedUserId], shareId);
   if (added.created && !added.emailedRecently) {
     // The share stands even when the email can't go out.
     await sendLiveShareInviteEmail({
@@ -812,6 +867,32 @@ export async function addLiveShareViewer(
   return added.viewer;
 }
 
+/**
+ * Clears a grant's dismissal (CAN-10738), with a raw update that leaves
+ * updated_at alone, and tells its holder's desktops. A grant not dismissed,
+ * or an invite, changes nothing. Outside the add's lock on purpose: it only
+ * clears a list-only flag on a row the owner already saw on their share, and
+ * a removal racing it deletes the row, so the update matches nothing.
+ */
+async function restoreDismissedGrant(
+  containerId: number,
+  viewerId: string,
+  shareId: string,
+): Promise<void> {
+  const restored = await prisma.$queryRaw<{ recipient_user_id: number }[]>`
+    UPDATE "shared_container_grants"
+    SET "dismissed_at" = NULL
+    WHERE "container_id" = ${containerId}
+      AND "external_id" = ${viewerId}
+      AND "dismissed_at" IS NOT NULL
+    RETURNING "recipient_user_id"`;
+  if (restored.length > 0)
+    await nudgeLiveShareSharedWithMe(
+      restored.map((row) => row.recipient_user_id),
+      shareId,
+    );
+}
+
 async function organizationName(
   organizationId: number | null,
 ): Promise<string | null> {
@@ -830,6 +911,12 @@ export async function removeLiveShareViewer(
   viewerId: string,
 ): Promise<{ removed: boolean }> {
   const container = await ownedContainer(owner.id, shareId);
+  // Whose list drops it. A concurrent removal can make this stale; the
+  // nudge only asks for a read, and the viewer's poll covers a missed one.
+  const holder = await prisma.sharedContainerGrant.findFirst({
+    where: { containerId: container.id, externalId: viewerId },
+    select: { recipientUserId: true },
+  });
   const grants = await prisma.sharedContainerGrant.deleteMany({
     where: { containerId: container.id, externalId: viewerId },
   });
@@ -837,6 +924,8 @@ export async function removeLiveShareViewer(
     where: { containerId: container.id, externalId: viewerId },
   });
   await pruneLiveShareRevocations();
+  if (grants.count > 0 && holder !== null)
+    await nudgeLiveShareSharedWithMe([holder.recipientUserId], shareId);
   return { removed: grants.count + invites.count > 0 };
 }
 
@@ -1037,6 +1126,43 @@ export async function openLiveShareSharedWithMe(
   return { accepted: updated > 0 };
 }
 
+/**
+ * The caller removes a share from their own "Shared with you" list
+ * (CAN-10738). Only the grant's own holder can, on a live-share grant;
+ * anything else reads as not_found. Whether the grant still stands doesn't
+ * matter here: this only narrows the caller's own list, which leaves out a
+ * grant that no longer stands anyway. The grant itself stands, so the
+ * owner's view is unchanged and tells them nothing; the owner adding this
+ * person again clears it. Written with a raw update that leaves updated_at
+ * alone. The caller's other desktops drop the row too.
+ */
+export async function dismissLiveShareSharedWithMe(
+  user: { id: number },
+  grantId: string,
+): Promise<{ dismissed: boolean }> {
+  const grant = await prisma.sharedContainerGrant.findFirst({
+    where: {
+      externalId: grantId,
+      recipientUserId: user.id,
+      container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+    },
+    select: {
+      id: true,
+      dismissedAt: true,
+      container: { select: { externalId: true, ownerUserId: true } },
+    },
+  });
+  if (!grant || grant.container.ownerUserId === user.id) throw notFound();
+  if (grant.dismissedAt !== null) return { dismissed: false };
+  const updated = await prisma.$executeRaw`
+    UPDATE "shared_container_grants"
+    SET "dismissed_at" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+    WHERE "id" = ${grant.id} AND "dismissed_at" IS NULL`;
+  if (updated > 0)
+    await nudgeLiveShareSharedWithMe([user.id], grant.container.externalId);
+  return { dismissed: updated > 0 };
+}
+
 export interface LiveGrantRow {
   id: number;
   externalId: string;
@@ -1102,6 +1228,8 @@ export async function listLiveSharesSharedWithMe(
   const page = await prisma.sharedContainerGrant.findMany({
     where: {
       recipientUserId: user.id,
+      // Removed from this list by its holder (CAN-10738).
+      dismissedAt: null,
       container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
       ...(before === null ? {} : { id: { lt: before } }),
     },
@@ -1113,11 +1241,19 @@ export async function listLiveSharesSharedWithMe(
       audience: true,
       recipientUserId: true,
       createdAt: true,
-      container: { select: CONTAINER_SELECT },
+      acceptedAt: true,
+      container: { select: { ...CONTAINER_SELECT, activityAt: true } },
     },
   });
   const rows = page.slice(0, limit);
-  const shares = await sharedWithMeRows(user.id, rows);
+  const withActivity = liveShareReadAsks(
+    params,
+    LIVE_SHARE_READ_FEATURES.activity,
+  );
+  const readAt = withActivity
+    ? new Date(await readDatabaseTimeMs()).toISOString()
+    : null;
+  const shares = await sharedWithMeRows(user.id, rows, withActivity);
   const last = rows.at(-1);
   const avatarPrefix = liveShareReadAsks(
     params,
@@ -1132,6 +1268,7 @@ export async function listLiveSharesSharedWithMe(
         ? Buffer.from(String(last.id), 'utf8').toString('base64url')
         : null,
     ...(avatarPrefix !== null && { accountAvatarUrlPrefix: avatarPrefix }),
+    ...(readAt !== null && { readAt }),
   };
 }
 
@@ -1141,9 +1278,15 @@ export async function listLiveSharesSharedWithMe(
  * memberships in them. A grant that no longer stands (as `liveGrantStands`
  * decides) is left out, not reported.
  */
+interface SharedWithMeGrantRow extends LiveGrantRow {
+  acceptedAt: Date | null;
+  container: LiveContainer & { activityAt: Date | null };
+}
+
 async function sharedWithMeRows(
   viewerUserId: number,
-  rows: readonly LiveGrantRow[],
+  rows: readonly SharedWithMeGrantRow[],
+  withActivity: boolean,
 ): Promise<LiveShareSharedWithMe[]> {
   if (rows.length === 0) return [];
   const ownerIds = [...new Set(rows.map((row) => row.container.ownerUserId))];
@@ -1239,6 +1382,12 @@ async function sharedWithMeRows(
             : { id: organization.externalId, name: organization.name },
         hostDeviceId: container.hostDeviceId,
         sharedAt: row.createdAt.toISOString(),
+        // Only to a read that asked (CAN-10740): an earlier desktop's
+        // strict schema would refuse the whole list.
+        ...(withActivity && {
+          activityAt: container.activityAt?.toISOString() ?? null,
+          opened: row.acceptedAt !== null,
+        }),
       },
     ];
   });

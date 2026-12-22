@@ -556,6 +556,10 @@ export interface RemoteControlSharedChatPanelProps {
   readonly onStop?: () => void;
   /** Remove a host-buffered queued entry before it has a canonical chat id. */
   readonly onCancelQueuedMessage?: (messageId: string) => boolean;
+  /** Buffered local queued ids not yet admitted by the host. */
+  readonly pendingQueuedMessageIds?: ReadonlySet<string>;
+  /** Refreshes the worktree chat projection after a queue reorder commits. */
+  readonly onQueueReordered?: () => void;
   /**
    * Whether the host is still fetching this chat's snapshot history. While true
    * and the transcript is still empty, the shared panel shows a loading
@@ -787,6 +791,8 @@ export function RemoteControlSharedChatPanel({
   onSend,
   onStop,
   onCancelQueuedMessage,
+  pendingQueuedMessageIds,
+  onQueueReordered,
   historyLoading = false,
   emptyState: hostEmptyState,
   historyLoadingLabel = 'Loading conversation…',
@@ -2237,6 +2243,12 @@ export function RemoteControlSharedChatPanel({
                       onCancelQueuedMessage={
                         ownerControlsEnabled && promptingEnabled
                           ? onCancelQueuedMessage
+                          : undefined
+                      }
+                      pendingQueuedMessageIds={pendingQueuedMessageIds}
+                      onQueueReordered={
+                        ownerControlsEnabled && promptingEnabled
+                          ? onQueueReordered
                           : undefined
                       }
                       queuedHeldOn={queuedHeldOn}

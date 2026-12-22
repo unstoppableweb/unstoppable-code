@@ -3,7 +3,7 @@ title: 'Glossary'
 seoTitle: 'Unstoppable Code glossary: terms and definitions'
 description: 'Plain definitions of the words Unstoppable Code uses, from project, worktree, and chat to Workflows, Plan mode, and AI credits.'
 date: 2026-10-19
-updated: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: getting-started
 keywords:
@@ -30,7 +30,7 @@ This glossary defines the words Unstoppable Code uses in the app and in these he
 - **[Helper agents](/support/agents-and-models/helper-agents-and-subagents)**: Separate agents that the agent in a Code chat can hand part of a task to, each on a model it picks from the ones you allow. Turn them on with **Use helper agents** in **Settings** under **Labs**. They're off by default. Claude Code and Codex have their own subagents, which work differently.
 - **[Hook](/support/workflows/react-to-code-events-with-hooks)**: An action that runs when a commit or pull request event happens, such as a failed check or a new review. Set hooks up in project settings under **Hooks**.
 - **[Labs](/support/agents-and-models/whats-in-labs)**: A page in **Settings** with experimental features. You turn each one on or off there, and any of them may change or be removed in a later release.
-- **[Model preset](/support/agents-and-models/create-custom-agents)**: A model saved with your own instructions and plugins. Pick one from the **Model presets** group in a model picker, or use it in a workflow. To create one, open **Customize**, select **Add custom**, then **New model preset…**. **Customize** used to list them as Agents.
+- **[Model preset](/support/agents-and-models/create-custom-agents)**: A model saved with your own instructions and plugins. Pick one from the **Model presets** group in a model picker, or use it in a workflow. To create one, open **Customize**, select **Add**, then **New model preset**. **Customize** used to list them as Agents.
 - **[Multi-account proxy](/support/accounts-and-billing/use-several-subscription-accounts)**: Runs your Claude and Codex chats on several subscription accounts, so work continues on another account when one reaches its limit. It runs on your computer or on a server you run. Set it up in **Settings** under **Providers**.
 - **Orchestrator**: A built-in assistant that operates the app for you. Ask in plain language, and it changes settings, sets up workflows, opens projects, and more. Formerly called App Advisor.
 - **Plan mode**: A chat setting that has the agent draft a plan for your review before it changes code. Turn it on from the composer's **+** menu in a Code chat.

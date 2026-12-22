@@ -2,6 +2,7 @@
 title: 'How local memory works'
 description: 'Local memory is on by default. Agents save what is worth keeping, see a short memory excerpt with each message, and the app tidies it up in the background.'
 date: 2026-12-17
+updated: 2026-12-21
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -10,6 +11,7 @@ keywords:
   - codex memories
   - memory consolidation failed
   - prompt is too long
+  - context window
   - organization memory
 heroImage: /support/agents-and-models/how-local-memory-works/hero.png
 draft: false
@@ -45,6 +47,7 @@ New notes and imports wait as **Recent notes** until the app consolidates them. 
 - **When it runs.** After a chat finishes, the app waits until the project has been quiet for 5 minutes. It then consolidates that project's memory and your personal memory, at most once an hour each, and only when something new is waiting.
 - **Which model runs it.** The **Memory** row in **Settings** > **Models** > **Per-task models** picks the model. **Automatic** uses a Codex model when the app's model list includes one, and a Claude model otherwise. You can also choose **Same as default** or a specific model, including a local Ollama model. If the chosen model can't run, the app skips the run instead of switching to another provider. Consolidation runs on your subscription or AI gateway for that model, or on AI credits when your credits settings send that provider's work there. Unlike other background jobs, it doesn't move to AI credits because you aren't signed in to the model's provider.
 - **Size limits.** The index is kept to 200 lines and 25 KB. Topic files that agents haven't used or changed in 90 days are removed.
+- **Fitting the model.** Each consolidation request is sized to the context window of the model on the **Memory** row, with room left for the instructions and the model's answer. When more is waiting than one request can hold, a run splits it across up to 4 requests and saves the result of each before the next starts. Anything still waiting stays in **Recent notes** for the next run, so no note is dropped. If a request to the model fails, later runs send smaller requests, down to a quarter of the model's window, as long as the instructions and the index still fit. A run that catches up goes back to the full window.
 
 To start over from your saved notes and imports, choose **Rebuild memories…** from the menu in your memory list. The app saves a snapshot of the current index and topics first. A rebuild can take several minutes.
 
@@ -66,14 +69,23 @@ Organization memory is a separate, hosted feature. It's built from sessions shar
 
 For chats in projects that an organization owns, the app sends your message and some context from the chat, such as recent messages and the branch name, to Unstoppable Code. It searches the organization's memory and adds what's relevant to the turn. Chats in your personal projects send no such request. If the switch reads "Not available for your account.", organization memory isn't available to you. See [Where your data goes](/support/privacy-and-security/where-your-data-goes).
 
-## If consolidation fails because the input is too long
+## Models that can consolidate
 
-In version 1.31.0, what the app sends for consolidation isn't limited to the memory model's context window. Each run can send up to 192 KB each of recent notes, topic files, and imports, plus the index. With many notes, topics, or imports and a model with a small context window, a run can fail with an error that the prompt or input is too long. If this happens:
+Any model the **Memory** row offers can consolidate memory, including Claude, Codex, and local Ollama models. The app reads the model's context window from its model list. When the list doesn't give one, as with many Ollama models, it assumes 128K tokens. A local Ollama model set to a smaller context than that can cut a request short without an error, so give the model you use for memory at least 128K tokens of context. A model with a larger context window consolidates more per request, so a large memory finishes in fewer runs.
 
-- **Choose a model with a larger context window** for the **Memory** row in **Settings** > **Models** > **Per-task models**, or set it back to **Automatic**.
-- **Delete what you don't need.** In **Settings** > **Memory**, select **Your memories**, filter the list to **Topics** or **Recent notes**, and choose **Delete** from a memory's **More actions** menu.
-- **Keep the index short.** Filter the list to **Index** and choose **Edit** from its **More actions** menu. The index is already capped at 25 KB, so this helps least.
+A model with a very small context window, such as 8K tokens, can't hold even the instructions and the index. The run then stops before it sends anything, and your notes stay saved.
+
+## If consolidation can't run
+
+When a run can't fit the selected model, **Settings** > **Memory** shows why, after "Couldn't consolidate memories:". Nothing is sent to the model, nothing is deleted, and the next run doesn't send the same oversized request again. Your recent notes and imports stay saved until a run can consolidate them.
+
+- **The context window is too small.** Choose a model with a larger context window for the **Memory** row in **Settings** > **Models** > **Per-task models**, or set it back to **Automatic**.
+- **The memory index is too large.** The index normally stays under 25 KB, but an index edited outside the app can grow past what a model can read. In **Settings** > **Memory**, select **Your memories**, filter the list to **Index**, and choose **Edit** from its **More actions** menu to shorten it. A model with a larger context window also helps.
+- **A Codex model is another option** when runs on a Claude model keep failing because the model's answer can't be used. Choose one for the **Memory** row. Claude models consolidate memory too. A Codex model doesn't help when a run is too large, because Codex models usually have a smaller context window than the largest Claude models.
+- **Delete what you don't need.** Filter the list to **Topics** or **Recent notes**, and choose **Delete** from a memory's **More actions** menu.
 - **Turn off local memory** as a last resort. Consolidation stops, and the memories already saved stay on your computer.
+
+Earlier versions didn't size consolidation requests to the model, so with many notes, topics, or imports a run could fail with an error that the prompt or input is too long. The steps above help there too.
 
 ## Related articles
 

@@ -146,3 +146,17 @@ export function useOptionalSidebarSectionCollapsed(
     true;
   return useSyncExternalStore(store?.subscribe ?? noSubscription, read, read);
 }
+
+const NO_BOT_ORDER: readonly string[] = [];
+
+/**
+ * The order the person dragged the Bots into (CAN-10632), for a host that may
+ * render without a sections store: the usual order then.
+ */
+export function useOptionalSidebarBotOrder(
+  store: SidebarSectionsStore | undefined,
+): readonly string[] {
+  const read = (): readonly string[] =>
+    store?.getState().rendered.botOrder ?? NO_BOT_ORDER;
+  return useSyncExternalStore(store?.subscribe ?? noSubscription, read, read);
+}

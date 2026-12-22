@@ -40,7 +40,16 @@ export type CoreRuntimeDescriptor = z.output<
   typeof CoreRuntimeDescriptorSchema
 >;
 
-const CANOPY_ALLOWLIST_MAX_NAMES = 1024;
+/**
+ * The most names one handshake allowlist may carry. Every client enforces the
+ * cap of its own build, so raising it never lets an older client read a longer
+ * list: keep each runtime's advertised count well below the cap of the oldest
+ * client it serves. Desktop builds through v1.35 and internal 660 enforce
+ * 1024, which the hosted web core must stay under; the desktop daemon, which
+ * serves the desktop it ships with, passed 1024 in December 2026 (CAN-10673).
+ * With names of at most 256 characters, a list stays under 2 MiB.
+ */
+export const CANOPY_ALLOWLIST_MAX_NAMES = 8192;
 
 /**
  * The catalog freezes the name pattern; the runtime also rejects a doubled

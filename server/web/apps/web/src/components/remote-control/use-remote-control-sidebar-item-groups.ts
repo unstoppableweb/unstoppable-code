@@ -138,6 +138,11 @@ function remoteControlPlacementSnapshot(
           .filter((row) => row.pinned !== true && row.hidden !== true)
           .map((row) => row.localId),
       ),
+      pinnedItemIds: new Set(
+        rows
+          .filter((row) => row.pinned === true && row.hidden !== true)
+          .map((row) => row.localId),
+      ),
     };
   }
   const chats = shell.standaloneChats.filter(
@@ -155,6 +160,9 @@ function remoteControlPlacementSnapshot(
     groups: projected(shell, scope),
     movableItemIds: new Set(
       order.filter((id) => !entries.get(id)?.workEntryPinned),
+    ),
+    pinnedItemIds: new Set(
+      order.filter((id) => entries.get(id)?.workEntryPinned === true),
     ),
   };
 }

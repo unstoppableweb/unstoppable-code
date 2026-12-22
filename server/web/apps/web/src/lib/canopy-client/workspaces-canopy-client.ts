@@ -1827,6 +1827,13 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
         args,
         'remote',
       ),
+    'chat.queue.move': (args) =>
+      this.routeCommand(
+        'chat.queue.move',
+        firstId(args.projectId, args.worktreeId, args.chatId),
+        args,
+        'remote',
+      ),
     'chat.queue.steer': (args) =>
       this.routeCommand(
         'chat.queue.steer',

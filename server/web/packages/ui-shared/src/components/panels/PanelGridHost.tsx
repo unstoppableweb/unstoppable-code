@@ -147,6 +147,7 @@ export interface PanelGridHostProps {
     panelId: string,
     clientX: number,
     clientY: number,
+    selectedPanelIds?: readonly string[],
   ) => void;
 }
 

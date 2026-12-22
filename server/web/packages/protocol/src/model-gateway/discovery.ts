@@ -8,6 +8,21 @@ import {
 } from '../canopy-server';
 import { resolveAiGatewayPreset, type AiGatewayKind } from './presets';
 
+/** First credential.validate revision serving a gateway on the daemon. */
+export const GATEWAY_VALIDATE_REVISION = 3;
+
+/** Gateway validation carries no account snapshot, model list or server text. */
+export const gatewayValidationVerdictSchema = z.discriminatedUnion('valid', [
+  z.strictObject({ valid: z.literal(true) }),
+  z.strictObject({
+    valid: z.literal(false),
+    errorKind: z.enum(['invalid', 'unauthorized', 'unreachable']),
+  }),
+]);
+export type GatewayValidationVerdict = z.output<
+  typeof gatewayValidationVerdictSchema
+>;
+
 /** Largest `/v1/models` body either probe reads; large catalogs exceed 1 MiB. */
 export const MODEL_GATEWAY_DISCOVERY_MAX_BYTES = 4 * 1024 * 1024;
 

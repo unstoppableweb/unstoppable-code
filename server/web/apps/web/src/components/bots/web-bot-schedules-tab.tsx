@@ -90,7 +90,6 @@ export function WebBotSchedulesTab({
     );
   return (
     <BotSchedulesPanel
-      mode="read-only"
       schedules={webBotSchedulesState(reply)}
       // Only an answer names the computer's zone; the panel names times only
       // then.

@@ -189,6 +189,11 @@ function claudeWorkerErrors(
 }
 
 export const WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT = 262_144;
+/**
+ * Bound on a settled result's `transcriptJsonl`: the session's own transcript
+ * rows, the most recent whole lines that fit (helper task records).
+ */
+export const WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TRANSCRIPT = 262_144;
 export const WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_WAIT_MS = 60_000;
 
 const id = z.string().min(1).max(512);
@@ -226,6 +231,11 @@ const settled = {
   workerId: id,
   usage: WorkerAgentHelperUsageSchema,
   finalText: z.string().max(WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT),
+  /** This session's transcript rows (JSONL), size-bounded; omitted if none. */
+  transcriptJsonl: z
+    .string()
+    .max(WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TRANSCRIPT)
+    .optional(),
 };
 export const WorkerAgentClaudeWorkerResultSchema = z.discriminatedUnion(
   'status',

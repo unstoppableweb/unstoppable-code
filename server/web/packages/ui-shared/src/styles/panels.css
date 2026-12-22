@@ -2070,6 +2070,41 @@
 }
 
 /* Fill rows show ⌄ only once the tabs no longer fit (the bar measures). */
+/* A tab in the strip's ⌘/⇧ selection: the muted surface of a checked sidebar
+   row, with a quiet inset outline so adjacent selected tabs stay distinct.
+   No width change. */
+.canopy-panel-tab[data-bulk-selected='true'],
+.canopy-panel-tab[data-bulk-selected='true']:hover {
+  background: var(--bg-muted);
+  color: var(--fg-primary);
+  outline: 1px solid var(--line-secondary);
+  outline-offset: -1px;
+}
+
+/* The keyboard focus ring still shows on a selected tab. */
+.canopy-panel-tab[data-bulk-selected='true']:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+/* Select mode shows each full title, wrapped, so similar tabs can be told
+   apart before they are checked. */
+.canopy-panel-tab-list[data-select-mode] .canopy-picker-menu-option-label {
+  white-space: normal;
+  text-overflow: clip;
+}
+.canopy-panel-tab-list[data-select-mode] .canopy-panel-tab-list-title {
+  overflow-wrap: anywhere;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+/* A checked row in the ⌄ list's select mode: the muted surface of a checked
+   sidebar row. */
+.canopy-panel-tab-list-row[data-bulk-row-checked='true'] {
+  background: var(--bg-muted);
+}
+
 .canopy-panel-tab-list-root[data-hidden] {
   display: none;
 }

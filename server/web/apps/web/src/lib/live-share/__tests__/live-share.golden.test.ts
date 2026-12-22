@@ -12,8 +12,10 @@ import { randomUUID } from 'node:crypto';
 import {
   LIVE_SHARE_MAX_VIEWERS,
   LiveShareSchema,
+  LiveShareSharedWithMeDismissResultSchema,
   LiveShareSharedWithMeOpenResultSchema,
   LiveShareSharedWithMeResultSchema,
+  LiveShareTouchResultSchema,
   LiveShareViewerListResultSchema,
   LiveShareViewerRemoveResultSchema,
   LiveShareViewerSchema,
@@ -65,6 +67,8 @@ const mockDb = {
   ownerLocks: 0,
   /** Warnings logged, by scope. */
   warnings: [] as { scope: string; message: unknown; context: unknown }[],
+  /** Realtime signals published, by the account they reach (CAN-10738). */
+  signals: [] as { userId: unknown; type: unknown; payload: unknown }[],
 };
 
 function rows(name: string): Row[] {
@@ -375,7 +379,11 @@ jest.mock('@/lib/prisma', () => {
         createdAt: new Date(mockDb.now),
         updatedAt: new Date(mockDb.now),
         // Nullable columns read as null, as Prisma returns them.
-        ...(name === 'sharedContainerGrant' && { acceptedAt: null }),
+        ...(name === 'sharedContainerGrant' && {
+          acceptedAt: null,
+          dismissedAt: null,
+        }),
+        ...(name === 'sharedContainer' && { activityAt: null }),
         ...data,
         id: mockDb.nextId,
       };
@@ -452,15 +460,73 @@ jest.mock('@/lib/prisma', () => {
       if (!grant || grant.acceptedAt != null) return 0;
       grant.acceptedAt = new Date(mockDb.now);
     }
+    // The owner's activity report (CAN-10740): at most one write per share
+    // every few seconds, in the database's own time.
+    if (sql.includes('SET "activity_at" =')) {
+      const container = all('sharedContainer').find(
+        (row) => row.id === values[0],
+      );
+      const last = container?.activityAt;
+      if (
+        !container ||
+        (last instanceof Date &&
+          last.getTime() > mockDb.now - Number(values[1]) * 1_000)
+      )
+        return 0;
+      container.activityAt = new Date(mockDb.now);
+    }
+    // A viewer removes a share from their own list (CAN-10738), once.
+    if (sql.includes('SET "dismissed_at" = (')) {
+      const grant = all('sharedContainerGrant').find(
+        (row) => row.id === values[0],
+      );
+      if (!grant || grant.dismissedAt != null) return 0;
+      grant.dismissedAt = new Date(mockDb.now);
+    }
     return 1;
   };
-  // The mint's FOR SHARE read of one grant row.
-  prisma.$queryRaw = async (_strings: TemplateStringsArray, id: unknown) =>
-    all('sharedContainerGrant').some((grant) => grant.id === id)
+  prisma.$queryRaw = async (
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => {
+    // The owner adding someone again brings a removed share back (CAN-10738).
+    if (strings.join('?').includes('SET "dismissed_at" = NULL')) {
+      const [containerId, externalId] = values;
+      return all('sharedContainerGrant')
+        .filter(
+          (grant) =>
+            grant.containerId === containerId &&
+            grant.externalId === externalId &&
+            grant.dismissedAt != null,
+        )
+        .map((grant) => {
+          grant.dismissedAt = null;
+          return { recipient_user_id: grant.recipientUserId };
+        });
+    }
+    // The mint's FOR SHARE read of one grant row.
+    const [id] = values;
+    return all('sharedContainerGrant').some((grant) => grant.id === id)
       ? [{ id }]
       : [];
+  };
   return { prisma };
 });
+
+// The shared-with-me stream's publisher (CAN-10738).
+jest.mock('@/lib/realtime/publish', () => ({
+  publishRealtimeEvent: async (
+    scope: { ownerUserId: unknown },
+    input: { type: unknown; payload: unknown },
+  ) => {
+    mockDb.signals.push({
+      userId: scope.ownerUserId,
+      type: input.type,
+      payload: input.payload,
+    });
+    return { id: mockDb.signals.length, published: true };
+  },
+}));
 
 // The public avatar store, as the hosted GCS bucket serves it.
 jest.mock('@/lib/object-storage', () => {
@@ -715,6 +781,7 @@ beforeEach(() => {
   mockDb.installs = [];
   mockDb.ownerLocks = 0;
   mockDb.warnings = [];
+  mockDb.signals = [];
   addUser(OWNER, 'owner@example.com');
   addUser(MEMBER, 'member@example.com');
   addUser(OUTSIDER, 'outsider@example.com');
@@ -2467,6 +2534,94 @@ describe('live share on the web core', () => {
     );
   });
 
+  it('records activity only from a share’s owner, at most every 10 seconds, and tells only a viewer’s read that asks which shares are new or active (CAN-10740)', async () => {
+    const shareId = await share();
+    const member = await add(shareId, 'member@example.com');
+    const grantId = member.ok ? member.result.viewerId : '';
+    const touch = (userId: number) =>
+      call(
+        userId,
+        'core.liveShare.share.touch',
+        { shareId },
+        LiveShareTouchResultSchema,
+      );
+    const news = async () => {
+      const listed = await call(
+        MEMBER,
+        'core.liveShare.sharedWithMe.list',
+        { features: ['activity', 'later-feature'] },
+        LiveShareSharedWithMeResultSchema,
+      );
+      if (!listed.ok) throw new Error(listed.error.message);
+      // In the web's own time, to compare activity with.
+      expect(listed.result.readAt).toBe(new Date(mockDb.now).toISOString());
+      return listed.result.shares.map(({ activityAt, opened }) => ({
+        activityAt,
+        opened,
+      }));
+    };
+
+    // A new invite: never opened, nothing happened yet.
+    expect(await news()).toEqual([{ activityAt: null, opened: false }]);
+
+    // Only the owner reports activity; a viewer or anyone else reads
+    // not_found, and nothing is recorded.
+    for (const userId of [MEMBER, OUTSIDER])
+      expect(await touch(userId)).toMatchObject({
+        ok: false,
+        error: { kind: 'not_found' },
+      });
+    expect(await news()).toEqual([{ activityAt: null, opened: false }]);
+
+    expect(await touch(OWNER)).toEqual({ ok: true, result: { touched: true } });
+    const first = new Date(mockDb.now).toISOString();
+    expect(await news()).toEqual([{ activityAt: first, opened: false }]);
+
+    // A burst writes once: the next report within 10 seconds is dropped.
+    mockDb.now += 5_000;
+    expect(await touch(OWNER)).toEqual({
+      ok: true,
+      result: { touched: false },
+    });
+    expect(await news()).toEqual([{ activityAt: first, opened: false }]);
+    mockDb.now += 5_000;
+    expect(await touch(OWNER)).toEqual({ ok: true, result: { touched: true } });
+    const second = new Date(mockDb.now).toISOString();
+
+    // Opening the share makes it no longer a new invite.
+    expect(
+      (
+        await call(
+          MEMBER,
+          'core.liveShare.sharedWithMe.open',
+          { grantId },
+          LiveShareSharedWithMeOpenResultSchema,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(await news()).toEqual([{ activityAt: second, opened: true }]);
+
+    // A desktop on an earlier version never asks, and its strict schema
+    // reads the list as before.
+    const earlier = await sharedWithMe(MEMBER);
+    expect(
+      earlier.ok &&
+        !('readAt' in earlier.result) &&
+        earlier.result.shares.every(
+          (row) => !('activityAt' in row) && !('opened' in row),
+        ),
+    ).toBe(true);
+
+    // The owner's flag gates the report, as it gates creating shares.
+    mockDb.flags.set(externalIdOf(OWNER), false);
+    mockDb.now += 60_000;
+    expect(await touch(OWNER)).toMatchObject({
+      ok: false,
+      error: { kind: 'capability_unavailable' },
+    });
+    expect(await news()).toEqual([{ activityAt: second, opened: true }]);
+  });
+
   it('mints a live-share token only for the caller’s own standing grant, and lists each removed grant for the relay', async () => {
     const shareId = await share();
     const viewer = await add(shareId, 'outsider@example.com');
@@ -2517,5 +2672,106 @@ describe('live share on the web core', () => {
       ),
     );
     expect(refused.status).toBe(401);
+  });
+
+  it('tells a person’s desktops to read their list when a share reaches them, when they lose it and when it ends, and never tells the owner (CAN-10738)', async () => {
+    const shareId = await share();
+    const signalsTo = (userId: number) =>
+      mockDb.signals.filter((signal) => signal.userId === userId);
+    // An invite to an account reaches its desktops at once.
+    await add(shareId, 'outsider@example.com');
+    expect(signalsTo(OUTSIDER)).toEqual([
+      {
+        userId: OUTSIDER,
+        type: 'sharedcontainer.detail',
+        payload: { containerId: shareId, revision: expect.any(Number) },
+      },
+    ]);
+    // An address with no account has no desktop to tell.
+    await add(shareId, 'nobody@example.com');
+    const member = await add(shareId, 'member@example.com');
+    expect(mockDb.signals).toHaveLength(2);
+
+    // Removing a person tells only them.
+    await call(
+      OWNER,
+      'core.liveShare.viewer.remove',
+      { shareId, viewerId: member.ok ? member.result.viewerId : '' },
+      LiveShareViewerRemoveResultSchema,
+    );
+    expect(signalsTo(MEMBER)).toHaveLength(2);
+    expect(signalsTo(OUTSIDER)).toHaveLength(1);
+
+    // Ending the share, as archiving or deleting its entry does, tells
+    // everyone still on it.
+    await call(
+      OWNER,
+      'core.liveShare.share.delete',
+      { shareId },
+      LiveShareDeleteResultSchema,
+    );
+    expect(signalsTo(OUTSIDER)).toHaveLength(2);
+    expect(signalsTo(OWNER)).toEqual([]);
+    const listed = await sharedWithMe(OUTSIDER);
+    expect(listed.ok && listed.result.shares).toEqual([]);
+  });
+
+  it('lets a viewer remove a share from their own list only, leaving the owner’s grant, and the owner adding them again brings it back (CAN-10738)', async () => {
+    const shareId = await share();
+    const viewer = await add(shareId, 'outsider@example.com');
+    const grantId = viewer.ok ? viewer.result.viewerId : '';
+    const dismiss = (userId: number, id = grantId) =>
+      call(
+        userId,
+        'core.liveShare.sharedWithMe.dismiss',
+        { grantId: id },
+        LiveShareSharedWithMeDismissResultSchema,
+      );
+    // Nobody else's grant, not even the owner's own share's.
+    for (const userId of [OWNER, MEMBER])
+      expect(await dismiss(userId)).toMatchObject({
+        ok: false,
+        error: { kind: 'not_found' },
+      });
+    expect(await dismiss(OUTSIDER, randomUUID())).toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
+    });
+
+    mockDb.signals = [];
+    expect(await dismiss(OUTSIDER)).toEqual({
+      ok: true,
+      result: { dismissed: true },
+    });
+    expect(await dismiss(OUTSIDER)).toEqual({
+      ok: true,
+      result: { dismissed: false },
+    });
+    // Their other desktops drop it too.
+    expect(mockDb.signals.map((signal) => signal.userId)).toEqual([OUTSIDER]);
+    const listed = await sharedWithMe(OUTSIDER);
+    expect(listed.ok && listed.result.shares).toEqual([]);
+    // The owner's grant and view are unchanged, and tell them nothing.
+    const people = await call(
+      OWNER,
+      'core.liveShare.viewer.list',
+      { shareId },
+      LiveShareViewerListResultSchema,
+    );
+    expect(
+      people.ok && people.result.viewers.map((person) => person.viewerId),
+    ).toEqual([grantId]);
+    expect((await mint(OUTSIDER, grantId)).status).toBe(200);
+
+    // The owner adds them again: same answer, and the share is back.
+    expect(await add(shareId, 'outsider@example.com')).toEqual(viewer);
+    const back = await sharedWithMe(OUTSIDER);
+    expect(
+      back.ok && back.result.shares.map((listedShare) => listedShare.grantId),
+    ).toEqual([grantId]);
+    expect(mockDb.signals.map((signal) => signal.userId)).toEqual([
+      OUTSIDER,
+      OUTSIDER,
+    ]);
   });
 });

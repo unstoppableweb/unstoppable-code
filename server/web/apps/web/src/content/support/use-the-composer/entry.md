@@ -2,7 +2,7 @@
 title: 'Use the composer'
 description: 'Write to an agent, attach files, choose plugins, schedule a message, run a terminal command, dictate, and queue or steer messages while the agent works.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -53,13 +53,13 @@ Dictation works on macOS and Linux. Select the microphone button (**Dictate**) a
 
 A sound plays as the microphone turns on, and your words appear at the cursor in light italics as you speak. Select **Keep** (the check) to put them in your draft, or **Discard** (the X, or Esc) to throw them away. Another sound plays when dictation turns off.
 
-Dictation settings are in the **Dictation** section of **Settings**, on the **Voice** page. If your **Settings** has no **Voice** page, the section is on **Shortcuts**.
+Dictation settings are in the **Dictation** section of **Settings**, on the **Voice** page.
 
 The first time you select the microphone, the app downloads a one-time speech model. The composer shows **Getting voice ready** with the download's progress, then starts listening.
 
 ## Send messages while the agent works
 
-You don't have to wait for the agent to finish. While it works, the composer reads "Type to queue a follow-up message…", and whatever you send waits in a list above the composer. From there you can **Steer** it into the current turn, **Interrupt** the turn, or edit, reorder, and delete it. For what each button does and which chats can steer, see [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
+You don't have to wait for the agent to finish. In most Claude and Codex chats on this computer, a message you send while the agent works steers the current turn by default, and the composer reads "Type to steer this reply…". In other chats it reads "Type to queue a follow-up message…", and what you send waits in a list above the composer. From there you can edit, reorder, or delete it, interrupt the turn, or, in a chat that can steer, steer it. To make Enter queue instead, change **When a turn is running** in **Settings** under **Models**. For Remote control in a browser, your account's **Appearance** page has its own **When a turn is running** row. For the details and which chats can steer, see [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
 
 To stop the agent, select **Stop generation**, or press Esc twice.
 

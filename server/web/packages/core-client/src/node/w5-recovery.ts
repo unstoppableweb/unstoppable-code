@@ -12,17 +12,19 @@ import { Deadline, fixed } from './launch-deadline';
 import { canopyConnectError, type CanopyClientEndpoint } from './endpoint';
 import type { CanopyOwnedDaemonChildren } from './daemon-host';
 
-export interface W5RecoveryLaunchOptions {
+export interface W5RecoveryHostOptions {
   readonly dataRoot: string;
   readonly runtimeMode: 'prod' | 'rc' | 'dev';
   readonly executable: string;
   readonly environment: Readonly<Record<string, string>>;
   readonly children: CanopyOwnedDaemonChildren;
   readonly endpointFor: (name: string) => string;
-  readonly request: CoreW5MaintenanceRequest;
   readonly signal?: AbortSignal;
   /** The host's platform: win32 selects a named pipe and the longer startup deadline. */
   readonly platform: NodeJS.Platform;
+}
+export interface W5RecoveryLaunchOptions extends W5RecoveryHostOptions {
+  readonly request: CoreW5MaintenanceRequest;
 }
 const STARTUP_MS = 10_000;
 // Before binding, the Windows daemon runs sequential ACL reads, each capped at
@@ -35,10 +37,47 @@ const definitions = {
   instructions: CORE_W5_RECOVERY_INSTRUCTIONS,
   streams: {},
 };
-/** Owns the cold child until its observed exit; it never creates an ordinary lease. */
-export async function executeW5Recovery(
+type RecoveryClient = Awaited<
+  ReturnType<
+    typeof connectCanopyClient<
+      typeof definitions.queries,
+      typeof definitions.instructions,
+      typeof definitions.streams
+    >
+  >
+>;
+
+export async function prepareW5Recovery(
+  options: W5RecoveryHostOptions,
+): Promise<void> {
+  const reply = await withRecoveryClient(options, (client) =>
+    client.instruction(
+      'core.workspaceRecovery.prepare',
+      {},
+      { signal: options.signal },
+    ),
+  );
+  if (reply.state === 'refused')
+    throw Object.assign(new Error('Recovery request refused.'), {
+      reason: reply.reason,
+    });
+}
+
+export function executeW5Recovery(
   options: W5RecoveryLaunchOptions,
 ): Promise<CoreW5MaintenanceReply> {
+  return withRecoveryClient(options, (client) =>
+    client.instruction('core.workspaceRecovery.execute', options.request, {
+      signal: options.signal,
+    }),
+  );
+}
+
+/** Owns the cold child until its observed exit; it never creates an ordinary lease. */
+async function withRecoveryClient<T>(
+  options: W5RecoveryHostOptions,
+  send: (client: RecoveryClient) => Promise<T>,
+): Promise<T> {
   options.signal?.throwIfAborted();
   const nonce = randomBytes(12).toString('hex');
   const auth = {
@@ -66,17 +105,7 @@ export async function executeW5Recovery(
     windows ? WINDOWS_STARTUP_MS : STARTUP_MS,
     options.signal,
   );
-  let client:
-    | Awaited<
-        ReturnType<
-          typeof connectCanopyClient<
-            typeof definitions.queries,
-            typeof definitions.instructions,
-            typeof definitions.streams
-          >
-        >
-      >
-    | undefined;
+  let client: RecoveryClient | undefined;
   try {
     const path = options.endpointFor(`w5-recovery-${nonce}`);
     const endpoint: CanopyClientEndpoint = windows
@@ -119,11 +148,7 @@ export async function executeW5Recovery(
     }
     // Startup is bounded separately; maintenance retains the worker's own bounds.
     deadline.dispose();
-    const reply = await client.instruction(
-      'core.workspaceRecovery.execute',
-      options.request,
-      { signal: options.signal },
-    );
+    const reply = await send(client);
     await client.close();
     client = undefined;
     const stopping = new Deadline(10000, options.signal);

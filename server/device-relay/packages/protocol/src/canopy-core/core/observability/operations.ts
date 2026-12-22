@@ -12,7 +12,10 @@ import {
   defineCanopyStreamRegistry,
 } from '../../definitions';
 import { boundedRecord } from '../../bounded-record';
-import { CanopyErrorPayloadSchema } from '../../errors';
+import {
+  CanopyErrorPayloadSchema,
+  canopyJsonObjectSchemaWithin,
+} from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 import {
   ObservabilityAuditEntrySchema,
@@ -34,6 +37,8 @@ export const CORE_OBSERVABILITY_GRANTS = {
   read: 'core.observability.read',
   /** The diagnostics log's records and worktree purge (CAN-9905). */
   diagnosticsWrite: 'core.observability.diagnostics.write',
+  /** The audit changes the ingest host publishes to its core (CAN-9905). */
+  auditPublish: 'core.observability.audit.publish',
 } as const;
 
 /** The most top-level fields one diagnostic record carries. */
@@ -319,6 +324,112 @@ export const CORE_OBSERVABILITY_INSTRUCTIONS = defineCanopyInstructionRegistry(
     }),
   },
 );
+
+/** The most audit changes one publish carries. */
+export const OBSERVABILITY_AUDIT_PUBLISH_MAX_EVENTS = 500;
+/** The most entries one published overview or change carries. */
+export const OBSERVABILITY_AUDIT_PUBLISH_MAX_ENTRIES = 200;
+
+/** The most bytes one published audit entry takes as JSON. */
+export const OBSERVABILITY_AUDIT_PUBLISH_ENTRY_MAX_BYTES = 1024 * 1024;
+
+/**
+ * One audit entry as the ingest host holds it: a bounded JSON object the core
+ * checks against the audit entry schema before it applies a batch (the entry
+ * schema's own lists are open, so its size is bounded here in bytes).
+ */
+const publishedEntries = z
+  .array(
+    canopyJsonObjectSchemaWithin<
+      z.output<typeof ObservabilityAuditEntrySchema>
+    >(OBSERVABILITY_AUDIT_PUBLISH_ENTRY_MAX_BYTES),
+  )
+  .max(OBSERVABILITY_AUDIT_PUBLISH_MAX_ENTRIES);
+
+/**
+ * One audit change as the ingest host applied it: a full overview (on start,
+ * a purge, a retention change or a resync), changed entries in their latest
+ * state, or a retention change.
+ */
+export const ObservabilityAuditPublishEventSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({
+      kind: z.literal('overview'),
+      overview: z.strictObject({
+        version: z.literal(1),
+        historicalMode: z.literal('forward-only'),
+        retentionDays,
+        recentEntries: publishedEntries,
+      }),
+    }),
+    z.strictObject({
+      kind: z.literal('entries'),
+      entries: publishedEntries.min(1),
+    }),
+    z.strictObject({ kind: z.literal('retention'), retentionDays }),
+  ],
+);
+
+/**
+ * Batches from one publisher are applied in `sequence` order, starting at 1.
+ * A batch that opens with an overview starts the publisher over, whatever its
+ * sequence; any other batch must follow the last one the core applied.
+ */
+export const ObservabilityAuditPublishParamsSchema = z.strictObject({
+  publisher: z.string().min(1).max(128),
+  sequence: z.number().int().positive(),
+  events: z
+    .array(ObservabilityAuditPublishEventSchema)
+    .min(1)
+    .max(OBSERVABILITY_AUDIT_PUBLISH_MAX_EVENTS),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export const ObservabilityAuditPublishResultSchema = z.strictObject({
+  applied: z.number().int().nonnegative(),
+});
+
+/** Code of the refusal that asks the publisher to send an overview first. */
+export const OBSERVABILITY_AUDIT_RESYNC_REQUIRED =
+  'core.observability.auditResyncRequired';
+
+// Never replayed: a publisher that lost the reply starts over with an overview.
+const ObservabilityAuditPublishErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: z
+    .enum([
+      'core.observability.unavailable',
+      OBSERVABILITY_AUDIT_RESYNC_REQUIRED,
+    ])
+    .optional(),
+  retry: z.strictObject({ kind: z.literal('never') }),
+});
+
+export type ObservabilityAuditPublishEvent = z.output<
+  typeof ObservabilityAuditPublishEventSchema
+>;
+export type ObservabilityAuditPublishParams = z.input<
+  typeof ObservabilityAuditPublishParamsSchema
+>;
+
+/**
+ * Served by core-daemon only, to the launching desktop's proven peer: the
+ * ingest host (Electron main) writes the audit store and publishes each
+ * change here, and the core journals them and serves the audit events stream.
+ */
+export const CORE_OBSERVABILITY_AUDIT_FEED_INSTRUCTIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.observability.audit.publish': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'observability',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [CORE_OBSERVABILITY_GRANTS.auditPublish],
+      error: ObservabilityAuditPublishErrorSchema,
+      params: ObservabilityAuditPublishParamsSchema,
+      result: ObservabilityAuditPublishResultSchema,
+    }),
+  });
 
 export const CORE_OBSERVABILITY_STREAMS = defineCanopyStreamRegistry('core', {
   'core.observability.audit.events': defineCanopyStream({

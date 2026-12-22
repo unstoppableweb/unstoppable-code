@@ -103,6 +103,9 @@ import {
   CANOPY_INSTRUCTION_DEFINITIONS,
   CANOPY_STREAM_DEFINITIONS,
   chatInitiatedIsLive,
+  CANOPY_CALLER_MAX_GRANTS,
+  CANOPY_ALLOWLIST_MAX_NAMES,
+  CoreRuntimeInitializeResultSchema,
   CanopyCallerDescriptorSchema,
   CanopyErrorPayloadSchema,
   CANOPY_JSON_VALUE_SCHEMA_MARKER,
@@ -313,6 +316,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.bots.list'
     | 'core.bots.get'
     | 'core.bots.settings.get'
+    | 'core.bots.triggers.get'
     | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
@@ -432,6 +436,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.bots.list'
     | 'core.bots.get'
     | 'core.bots.settings.get'
+    | 'core.bots.triggers.get'
     | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
@@ -1562,6 +1567,11 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
       mode: 'discard',
       ...key,
     },
+    // CAN-6995: the workflow assistant Library archive's plan.
+    'core.chat.scope.workflowArchive': {
+      sourceScopeId: 'wf-0a1b2c3d-1111-4111-8111-000000000001',
+      ...key,
+    },
   };
 
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
@@ -2237,6 +2247,8 @@ describe('universal Canopy query registry', () => {
       'core.bots.sharedUpdates.review',
       // CAN-9910.
       'core.bots.settings.get',
+      // CAN-10646.
+      'core.bots.triggers.get',
       'core.bots.proposals.get',
       'core.bots.share.inspectImport',
       // CAN-5899.
@@ -3417,9 +3429,12 @@ describe('common request and error contracts', () => {
       'dispatchId',
       'hookExecutionContext',
       'repositorySelectionPath',
+      'temporaryRepositorySelection',
       'pluginDefaultsPreimage',
       'expectedCloudAccountId',
       'ledgerCallerBinding',
+      'sourceChangeSelection',
+      'archivePublication',
     ]);
     expect(
       CanopyRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
@@ -3464,6 +3479,34 @@ describe('common request and error contracts', () => {
         repositorySelectionPath: '/repos/demo',
       }).success,
     ).toBe(false);
+    const temporaryRepositorySelection = {
+      grantId: '4a058c41-6e62-4887-96f6-c9ba897139f3',
+      proposedId: 'temp',
+      repos: [{ name: 'Repo', path: '/repos/demo' }],
+    };
+    expect(
+      CanopyRequestMetadataSchema.safeParse({ temporaryRepositorySelection })
+        .success,
+    ).toBe(true);
+    expect(
+      CanopyQueryRequestMetadataSchema.safeParse({
+        temporaryRepositorySelection,
+      }).success,
+    ).toBe(false);
+    for (const repos of [
+      [],
+      Array(201).fill(temporaryRepositorySelection.repos[0]),
+      [{ name: 'Repo', path: 'x'.repeat(4097) }],
+    ])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({
+          temporaryRepositorySelection: {
+            ...temporaryRepositorySelection,
+            repos,
+          },
+        }).success,
+      ).toBe(false);
+
     // CAN-9912: only host-prepared instructions may carry a manifest preimage.
     const pluginDefaultsPreimage = 'abcdef0123456789'.repeat(4);
     expect(
@@ -3506,6 +3549,46 @@ describe('common request and error contracts', () => {
           schema.safeParse({ expectedCloudAccountId: invalid }).success,
         ).toBe(false);
     }
+  });
+
+  it('bounds an initialize allowlist by CANOPY_ALLOWLIST_MAX_NAMES, past the old 1024 (CAN-6995)', () => {
+    expect(CANOPY_ALLOWLIST_MAX_NAMES).toBe(8192);
+    const operations =
+      CoreRuntimeInitializeResultSchema.shape.capabilities.shape.operations;
+    const names = (count: number): string[] =>
+      Array.from({ length: count }, (_, i) => `core.capCheck.op${i}`);
+    for (const count of [1035, CANOPY_ALLOWLIST_MAX_NAMES]) {
+      const parsed = operations.safeParse(names(count));
+      expect(parsed.success).toBe(true);
+      expect(parsed.data).toHaveLength(count);
+    }
+    expect(
+      operations.safeParse(names(CANOPY_ALLOWLIST_MAX_NAMES + 1)).success,
+    ).toBe(false);
+  });
+
+  it('bounds caller grants by CANOPY_CALLER_MAX_GRANTS, past the old 256 (CAN-9907)', () => {
+    expect(CANOPY_CALLER_MAX_GRANTS).toBe(1024);
+    const caller = (count: number): Record<string, unknown> => ({
+      principalId: 'local-user',
+      clientInstanceId: 'desktop:1',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: Array.from(
+        { length: count },
+        (_, i) => `core.capCheck.grant${i}`,
+      ),
+    });
+    for (const count of [257, CANOPY_CALLER_MAX_GRANTS]) {
+      const parsed = CanopyCallerDescriptorSchema.safeParse(caller(count));
+      expect(parsed.success).toBe(true);
+      expect(new Set(parsed.data?.grants).size).toBe(count);
+    }
+    expect(
+      CanopyCallerDescriptorSchema.safeParse(
+        caller(CANOPY_CALLER_MAX_GRANTS + 1),
+      ).success,
+    ).toBe(false);
   });
 
   it('carries a host-set dispatch tag principal only as a bounded optional field (CAN-7201)', () => {
@@ -3592,6 +3675,7 @@ describe('common request and error contracts', () => {
       'core.bots.share.inspectImport',
       'core.bots.sharedUpdates.check',
       'core.bots.sharedUpdates.review',
+      'core.bots.triggers.get',
       'core.chat.archive.get',
       'core.chat.archives.list',
       'core.chat.attachmentPreview.bytes',
@@ -3753,6 +3837,9 @@ describe('common request and error contracts', () => {
       'core.script.definition.upsert',
       // CAN-4114.
       'core.summary.regenerate',
+      // CAN-9905: Claude Code terminal launch & settlement.
+      'core.terminal.claude.launch',
+      'core.terminal.claude.launch.settle',
       'core.terminal.settings.update',
       // CAN-5899.
       'core.update.apply',
@@ -4179,6 +4266,50 @@ describe('integration credential write-only wire contract (CAN-5815)', () => {
           }).success,
         ).toBe(true);
     }
+  });
+});
+
+describe('MCP account connections (CAN-9911)', () => {
+  it('keeps the MCP account endpoint pin on the proven daemon hop and typed secrets out of results', () => {
+    const method = 'core.integration.mcpAccount.connect';
+    const daemon =
+      canopyCore.CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[method];
+    const desktop =
+      canopyCore.CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[method];
+    expect(daemon.requiredGrants).toEqual(['core.catalog.mcpAccount.write']);
+    const params = {
+      _meta: { idempotencyKey: 'one', expectedCloudAccountId: 'acct-1' },
+      configId: 'default',
+      serverKey: 'curated',
+      endpointUrl: 'https://mcp.example.com/',
+      oauthClient: { clientId: 'client', clientSecret: 'typed-secret' },
+    };
+    const pinned = {
+      ...params,
+      oauthClient: {
+        ...params.oauthClient,
+        tokenEndpoint: 'https://auth.example.com/token',
+      },
+    };
+    expect(desktop.params.safeParse(params).success).toBe(true);
+    expect(desktop.params.safeParse(pinned).success).toBe(false);
+    expect(daemon.params.safeParse(params).success).toBe(false);
+    expect(daemon.params.safeParse(pinned).success).toBe(true);
+    expect(
+      daemon.params.safeParse({ ...pinned, bearerToken: 'token' }).success,
+    ).toBe(false);
+    expect(
+      daemon.params.safeParse({ ...pinned, headers: { key: 'value' } }).success,
+    ).toBe(false);
+    expect(
+      daemon.result.safeParse({
+        authorizationUrl: 'https://auth.example.com/',
+        ...params.oauthClient,
+      }).success,
+    ).toBe(false);
+    expect(
+      JSON.stringify(canopyCore.mcpAccountConnectFingerprint(params)),
+    ).not.toContain('typed-secret');
   });
 });
 
@@ -4979,7 +5110,7 @@ describe('repository shadow single writer contract (CAN-9912)', () => {
   });
 });
 
-describe('desktop-only repository creation contract (CAN-4096)', () => {
+describe('same-host repository creation contract (CAN-4096)', () => {
   const definitions = WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS;
   const bindingId = '00000000-0000-4000-8000-000000000001';
   it('defines exactly initialize and clone, outside the composed registry', () => {
@@ -4989,7 +5120,7 @@ describe('desktop-only repository creation contract (CAN-4096)', () => {
     ]);
     for (const name of Object.keys(definitions)) {
       expect(Object.hasOwn(CANOPY_INSTRUCTION_DEFINITIONS, name)).toBe(false);
-      expect(canopyOperationAcceptsHostExecution(name)).toBe(false);
+      expect(canopyOperationAcceptsHostExecution(name)).toBe(true);
     }
   });
   it.each(Object.entries(definitions))(
@@ -5102,8 +5233,9 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
     branch: 'topic',
   };
 
-  it('advertises revision 3 and keeps revision 2 requests valid', () => {
-    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(3);
+  it('keeps revision 2 and 3 requests valid under the current revision', () => {
+    // CAN-10536: revision 4 is current (see the revision 4 block below).
+    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(4);
     for (const params of [
       { ...base, revision: 2, startPoint: 'main' },
       { ...base, revision: 3, startPoint: 'main' },
@@ -5128,9 +5260,50 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
       },
       { ...base, revision: 3, expectedCheckoutName: 'Reserved' },
       { ...base, revision: 3, expectedCheckoutName: `a${'-'.repeat(256)}` },
-      { ...base, revision: 4 },
+      { ...base, revision: 5 },
     ])
       expect(add.params.safeParse(params).success).toBe(false);
+  });
+});
+
+/**
+ * CAN-10536: revision 4's answer says whether the add made its branch. The
+ * result stays closed: `created` is its only new field, and optional, since a
+ * host answers it only to a revision 4 request.
+ */
+describe('worker.git.worktree.add revision 4 (CAN-10536)', () => {
+  const add =
+    WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS[
+      'worker.git.worktree.add'
+    ];
+  const base = {
+    scope: { workspaceId: 'workspace', worktreeId: 'reserved' },
+    branch: 'topic',
+  };
+
+  it('accepts revision 4 with or without a mode or an expected checkout name', () => {
+    for (const params of [
+      { ...base, revision: 4 },
+      { ...base, revision: 4, startPoint: 'main' },
+      { ...base, revision: 4, existingBranch: { namespace: 'local' } },
+      { ...base, revision: 4, expectedCheckoutName: 'reserved' },
+    ])
+      expect(add.params.safeParse(params).success).toBe(true);
+  });
+
+  it('answers an optional boolean `created` beside the branch, and nothing else', () => {
+    for (const result of [
+      { branch: 'topic' },
+      { branch: 'topic', created: true },
+      { branch: 'topic', created: false },
+    ])
+      expect(add.result.safeParse(result).success).toBe(true);
+    for (const result of [
+      { branch: 'topic', created: 'yes' },
+      { branch: 'topic', created: true, reused: false },
+      { created: true },
+    ])
+      expect(add.result.safeParse(result).success).toBe(false);
   });
 });
 
@@ -5339,6 +5512,15 @@ describe('read-only chat scopes (CAN-6995 S6c-1)', () => {
     [
       'core.chat.botDecision.override',
       CANOPY_INSTRUCTION_DEFINITIONS['core.chat.botDecision.override'].error,
+    ],
+    [
+      'core.terminal.claude.launch',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch'].error,
+    ],
+    [
+      'core.terminal.claude.launch.settle',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch.settle']
+        .error,
     ],
     [
       'core.chat.visual.stage',
@@ -5681,6 +5863,7 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'core.config.legacyClientLocal.get',
     ]);
     expect(Object.keys(instructions).sort()).toEqual([
+      'core.config.document.migrateNotificationOffer',
       'core.config.document.ownerUpdate',
       'core.config.document.update',
       'core.config.loadError.acknowledge',
@@ -5888,7 +6071,10 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
         expect(definition).toMatchObject({
           kind: 'instruction',
           plane: 'core',
-          version: 1,
+          version:
+            name === 'core.workEntry.create' || name === 'core.workEntry.delete'
+              ? 2
+              : 1,
           placement: 'core-only',
           idempotency: 'keyed',
           requiredGrants: [grant],
@@ -5939,6 +6125,11 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
 
     const update = workEntry['core.workEntry.update'].params;
     const target = { workspaceId: 'cowork-1', entryId: 'entry-1' };
+    const edit = { ...target, title: 'T', status: 'done', pinned: false };
+    expect(update.parse(edit)).toEqual(edit);
+    expect(update.safeParse({ ...edit, hasUserChanges: true }).success).toBe(
+      false,
+    );
     expect(update.safeParse({ ...target, title: null }).success).toBe(true);
     expect(update.safeParse(target).success).toBe(true);
     expect(update.safeParse({ ...target, status: 'archived' }).success).toBe(
@@ -7995,6 +8186,8 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       'core.agentSharing.package.commit',
       'core.approval.pending.open',
       'core.archive.container.restore',
+      'core.catalog.collection.package.install',
+      'core.catalog.collection.sharedUpdate.apply',
       'core.catalog.entry.import',
       'core.catalog.entry.publish',
       'core.catalog.entry.upsert',
@@ -8008,6 +8201,7 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       'core.catalog.pluginMarketplace.update',
       'core.catalog.recommendedPlugins.apply',
       'core.catalog.skill.install',
+      'core.catalog.skill.package.install',
       'core.chat.transfer.export',
       'core.chat.transfer.import',
       'core.initiatedWork.hookRun.start',
@@ -8022,6 +8216,7 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       'core.workspaceRecovery.execute',
       'core.worktree.create',
       'worker.agent.helper.run',
+      'worker.agent.provider.antigravityRuntime.discoverModels',
       'worker.agent.provider.antigravityRuntime.install',
       'worker.agent.signIn.run',
       'worker.agent.subagent.run',
@@ -8040,7 +8235,15 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       'worker.git.worktree.add',
       'worker.script.execute',
     ]);
-    expect(names).toHaveLength(99);
+    // 104 = the exemptions above plus the bounded entries, among them
+    // signIn.step (CAN-9905): each Cloud request runs under a deadline,
+    // unlike signIn.start, which waits for the person. CAN-9911 L5 adds the
+    // Collection and skill package install and Collection shared-update exemptions.
+    expect(names).toHaveLength(104);
+    expect(
+      CANOPY_EXECUTION_BUDGET.get('core.integration.cloudAccount.signIn.step')
+        ?.budget,
+    ).toBe('bounded');
     for (const name of [
       'core.vault.executionSecret.read',
       'core.vault.executionSecret.reject',

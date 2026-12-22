@@ -111,6 +111,7 @@ export const WEB_DIRECT_REMOTE_OPERATIONS: {
     'chat.queue.cancel',
     'chat.queue.edit',
     'chat.queue.force',
+    'chat.queue.move',
     'chat.queue.set_edit_lock',
     'chat.queue.steer',
     'chat.resolvePlanExit',
@@ -381,6 +382,7 @@ export const DIRECT_REMOTE_BASE_CAPABILITIES: CanopyCapabilities = {
   onboardingTips: true,
   suggestions: true,
   chatCreateTabSettings: true,
+  chatQueueSteerAndMove: true,
   deferredPluginPolicy: true,
   planProposalReview: true,
   chatWorkflows: { ...WEB_CAPABILITIES.chatWorkflows, planReview: true },
@@ -474,6 +476,11 @@ export interface DirectRemoteChildInput {
    */
   readonly botSchedulesSupported?: () => boolean;
   /**
+   * Whether the computer's open session reads a Bot's work record
+   * (`features.botWork`), read at call time.
+   */
+  readonly botWorkSupported?: () => boolean;
+  /**
    * Whether the computer's open session reads the schedules a chat archive
    * would break (`features.archiveScheduleImpact`), read at call time.
    */
@@ -550,6 +557,9 @@ export function createDirectRemoteChild(
     ...(input.botSchedulesSupported === undefined
       ? {}
       : { botSchedulesSupported: input.botSchedulesSupported }),
+    ...(input.botWorkSupported === undefined
+      ? {}
+      : { botWorkSupported: input.botWorkSupported }),
     openExternalUrl:
       input.openExternalUrl ??
       ((url) => {

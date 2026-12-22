@@ -520,6 +520,20 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Bot modes shell enforcement: below Autopilot a Bot's shell commands and unknown tools are refused, and its file writes stay in its folder and the temp folder.",
   },
+  // Bot work: a Bot's durable record of its work, its check-ins and the
+  // limit on its unprompted suggestions. On in every state: a kill switch.
+  // The Bots gate must also be on.
+  canopyDesktopBotWork: {
+    key: 'canopy-desktop-bot-work',
+    launchDarklyDisabledDefaultValue: true,
+    launchDarklyEnabledUnavailableValue: true,
+    localOnlyDefaultValue: true,
+    // Main gives Bots the work tools and the daemon delivers check-ins; the
+    // renderer shows the Work panel, the chat line and the settings rows.
+    ownership: 'both',
+    description:
+      "Bot work: each Bot keeps a record of its work in a Work panel, can check in on due work, and needs the host's grant for an unprompted suggestion.",
+  },
   // Bot triggers (CAN-9823): the one release switch for every Bot triggers
   // slice (the Triggers tab and settings CAN-10216, delivery, each source).
   // Off in every state until the release.
@@ -641,6 +655,7 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]: boolean;
 };
@@ -786,6 +801,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork
+        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
         .launchDarklyDisabledDefaultValue,
@@ -919,6 +937,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork
+        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
         .launchDarklyEnabledUnavailableValue,
@@ -1027,6 +1048,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:

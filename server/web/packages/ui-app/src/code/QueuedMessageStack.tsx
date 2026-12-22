@@ -99,17 +99,24 @@ function SortableQueuedRow({
   id,
   renderRow,
   overlay,
+  disabled,
   unavailableReason,
+  onMoveUp,
+  onMoveDown,
 }: {
   readonly id: string;
   readonly renderRow: QueuedMessageStackProps['renderRow'];
   /** A `DragOverlay` draws the lifted row; this one keeps its slot open. */
   readonly overlay: boolean;
+  /** Disables drag gestures while a prior move is still committing. */
+  readonly disabled: boolean;
   readonly unavailableReason: string | undefined;
+  readonly onMoveUp: (() => void) | undefined;
+  readonly onMoveDown: (() => void) | undefined;
 }): JSX.Element {
   const sortable = useSortable({
     id,
-    disabled: unavailableReason !== undefined,
+    disabled: disabled || unavailableReason !== undefined,
     // Siblings slide while dragging; the released row lands without a second
     // animation when the committed order arrives.
     animateLayoutChanges: (args): boolean =>
@@ -140,6 +147,9 @@ function SortableQueuedRow({
           onKeyDown: isKeyboardListener(onKeyDown) ? onKeyDown : undefined,
         },
         dragging: sortable.isDragging,
+        menuActions: true,
+        ...(onMoveUp ? { onMoveUp } : {}),
+        ...(onMoveDown ? { onMoveDown } : {}),
         ...(unavailableReason === undefined ? {} : { unavailableReason }),
       })}
     </div>
@@ -188,20 +198,33 @@ export function QueuedMessageStack({
     if (pending !== null && !projected) setPending(null);
   }, [pending, projected]);
   const reorderable = onMove !== undefined && ids.length > 1;
+  const movableIndices = reorderable
+    ? order.flatMap((candidate, index) =>
+        moveUnavailableReason?.(candidate) === undefined ? [index] : [],
+      )
+    : [];
   // One move at a time, from the order on screen.
   const move = (from: number, to: number): void => {
     if (!onMove || saving.current || from === to || to < 0) return;
     const id = order[from];
-    if (id === undefined || to >= order.length) return;
+    if (
+      id === undefined ||
+      to >= order.length ||
+      moveUnavailableReason?.(id) !== undefined
+    )
+      return;
     const next = arrayMove([...order], from, to);
+    const isMovable = (candidate: string): boolean =>
+      moveUnavailableReason?.(candidate) === undefined;
+    // Dropping past an unavailable row without changing the movable order
+    // would be a no-op on the host and leave the optimistic projection stuck.
+    const prevMovable = order.filter(isMovable);
+    const nextMovable = next.filter(isMovable);
+    if (prevMovable.every((candidate, idx) => nextMovable[idx] === candidate))
+      return;
     // Anchor on the next row that can move: one that can't (not queued yet)
     // isn't in the host's queue to move before.
-    const before =
-      next
-        .slice(to + 1)
-        .find(
-          (candidate) => moveUnavailableReason?.(candidate) === undefined,
-        ) ?? null;
+    const before = next.slice(to + 1).find(isMovable) ?? null;
     setError(false);
     setPending({ source: ids, next });
     saving.current = true;
@@ -242,7 +265,7 @@ export function QueuedMessageStack({
           ) : null}
           {reorderable ? (
             <DndContext
-              sensors={projected ? [] : sensors}
+              sensors={sensors}
               collisionDetection={closestCenter}
               onDragStart={({ active }): void => {
                 setError(false);
@@ -270,15 +293,43 @@ export function QueuedMessageStack({
                 items={[...order]}
                 strategy={verticalListSortingStrategy}
               >
-                {order.map((id) => (
-                  <SortableQueuedRow
-                    key={id}
-                    id={id}
-                    renderRow={renderRow}
-                    overlay={drawer}
-                    unavailableReason={moveUnavailableReason?.(id)}
-                  />
-                ))}
+                {order.map((id, index) => {
+                  const unavailableReason = moveUnavailableReason?.(id);
+                  const movablePos =
+                    unavailableReason === undefined
+                      ? movableIndices.indexOf(index)
+                      : -1;
+                  const prevIndex =
+                    !projected && movablePos > 0
+                      ? movableIndices[movablePos - 1]
+                      : undefined;
+                  const nextIndex =
+                    !projected &&
+                    movablePos !== -1 &&
+                    movablePos < movableIndices.length - 1
+                      ? movableIndices[movablePos + 1]
+                      : undefined;
+                  return (
+                    <SortableQueuedRow
+                      key={id}
+                      id={id}
+                      renderRow={renderRow}
+                      overlay={drawer}
+                      disabled={projected}
+                      unavailableReason={unavailableReason}
+                      onMoveUp={
+                        prevIndex !== undefined
+                          ? (): void => move(index, prevIndex)
+                          : undefined
+                      }
+                      onMoveDown={
+                        nextIndex !== undefined
+                          ? (): void => move(index, nextIndex)
+                          : undefined
+                      }
+                    />
+                  );
+                })}
               </SortableContext>
               {drawer && (
                 // The lifted row follows the pointer with the same actions

@@ -21,10 +21,10 @@ import { inherentOperationErrorSchema } from './shared';
 //
 // The core daemon is the one writer of the Claude and Codex native auth state:
 // the confirmed and pending account fingerprints, the session-baseline flags,
-// the status cache and the last confirmed sign-in. Electron main runs the
-// probes (the bundled Claude CLI and the Codex app-server stay in main) and
-// sends each result with `core.providerAuth.observe`. The daemon applies it
-// and answers the new revision and what changed. Main itself interrupts its
+// the status cache and the last confirmed sign-in. The daemon probes both providers
+// for Settings. Electron main still sends its routine session, Usage and
+// sign-in observations with `core.providerAuth.observe`. The daemon returns the updated revision.
+// Main itself interrupts its
 // own agent sessions, suspends its Codex workers and drops its Codex speed
 // catalog in reaction, and keeps a read-only mirror of the revision for its
 // synchronous peeks. Nothing here calls back into main.
@@ -217,6 +217,37 @@ export type CoreProviderAuthEventsItem = z.output<
   typeof CoreProviderAuthEventsItemSchema
 >;
 
+export const CoreProviderAuthClaudeStatusParamsSchema = z.strictObject({
+  forceRefresh: z.boolean().optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CoreProviderAuthClaudeStatusParams = z.input<
+  typeof CoreProviderAuthClaudeStatusParamsSchema
+>;
+
+export const CoreProviderAuthClaudeStatusResultSchema = z.strictObject({
+  status: CoreProviderAuthStatusSchema,
+  snapshot: CoreProviderAuthSnapshotSchema,
+  /** The state transition when a fresh probe was recorded; null on cache hit or supersession. */
+  transition: CoreProviderAuthTransitionSchema.nullable(),
+});
+export type CoreProviderAuthClaudeStatusResult = z.output<
+  typeof CoreProviderAuthClaudeStatusResultSchema
+>;
+
+// Both Settings probes accept only cache control and return the same closed
+// status projection. Account responses and credentials never cross this wire.
+export const CoreProviderAuthCodexStatusParamsSchema =
+  CoreProviderAuthClaudeStatusParamsSchema;
+export type CoreProviderAuthCodexStatusParams = z.input<
+  typeof CoreProviderAuthCodexStatusParamsSchema
+>;
+export const CoreProviderAuthCodexStatusResultSchema =
+  CoreProviderAuthClaudeStatusResultSchema;
+export type CoreProviderAuthCodexStatusResult = z.output<
+  typeof CoreProviderAuthCodexStatusResultSchema
+>;
+
 const providerAuthError = CanopyErrorPayloadSchema.extend({
   code: z.enum(CORE_PROVIDER_AUTH_ERROR_CODES).optional(),
   retry: z.strictObject({ kind: z.literal('never') }),
@@ -255,6 +286,28 @@ export const CORE_PROVIDER_AUTH_INSTRUCTION_DEFINITIONS =
       idempotency: 'none',
       params: CoreProviderAuthObserveParamsSchema,
       result: CoreProviderAuthObserveResultSchema,
+      error: providerAuthError,
+    }),
+    'core.providerAuth.claude.status': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'providerAuth',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_PROVIDER_AUTH_GRANT],
+      idempotency: 'none',
+      params: CoreProviderAuthClaudeStatusParamsSchema,
+      result: CoreProviderAuthClaudeStatusResultSchema,
+      error: providerAuthError,
+    }),
+    'core.providerAuth.codex.status': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'providerAuth',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_PROVIDER_AUTH_GRANT],
+      idempotency: 'none',
+      params: CoreProviderAuthCodexStatusParamsSchema,
+      result: CoreProviderAuthCodexStatusResultSchema,
       error: providerAuthError,
     }),
   });

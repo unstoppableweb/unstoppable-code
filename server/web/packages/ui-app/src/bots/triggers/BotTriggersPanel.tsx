@@ -1,15 +1,19 @@
 'use client';
 
 /**
- * A custom Bot's Triggers tab (CAN-10216): what starts the Bot from Linear,
- * GitHub or a webhook, after the Bot's Slack settings when the host shows
- * them (CAN-10305). Presentational: the host reads and saves the Bot's
- * triggers and passes each change on.
+ * A custom Bot's trigger sources (CAN-10216): what starts the Bot from
+ * Linear, GitHub or a webhook, after the Bot's Slack settings when the host
+ * shows them (CAN-10305). Presentational: the host reads and saves the
+ * Bot's triggers and passes each change on. The web shows every source in
+ * tabs, read only; desktop's Triggers table opens one source at a time in a
+ * dialog (`only`): New trigger (`BotTriggerAddPanel`) or a row's Edit
+ * (`BotTriggerEditPanel`), CAN-10654.
  *
  * Patterns it reuses:
  * - One tab per source, navigation only: `SegmentedControl` with
  *   `semantics="tabs"`, as Settings → Memory's mode switch.
- * - A source not set up is a small `EmptyState`: one line, one button.
+ * - A source not set up is a `BotSourceIntro`: a heading that says what
+ *   happens, one line, one primary button.
  * - Each event is a settings toggle row with one muted line, as Bot
  *   settings' "Always allow Bot changes" (`SettingsRowsRow` + `ToggleSwitch`).
  * - Text to type or apply elsewhere is a shared `Chip`: click to copy.
@@ -53,6 +57,7 @@ import {
   botTriggerSlug,
   defaultBotTriggerLabel,
   type BotTriggerChange,
+  type BotGmailTriggerShown,
   type BotTriggerEventKind,
   type BotTriggersShown,
 } from '@canopy/protocol/bots/bot-triggers';
@@ -63,13 +68,13 @@ import {
 import {
   ActionMenuRowStyle,
   Button,
+  ChoiceField,
   Chip,
   CodeBlock,
   ConfirmDialog,
   CopyButton,
   CopyStatusRegion,
   DelayedLoadingPlaceholder,
-  EmptyState,
   ErrorState,
   Menu,
   MenuDivider,
@@ -97,6 +102,7 @@ import {
   SlackIcon,
   TelegramIcon,
   TrashIcon,
+  type AppIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   REPLAY_BLOCK_CLASS,
@@ -219,6 +225,17 @@ export interface BotTriggersPanelProps {
    */
   readonly createdFromTemplate?: BotTemplateProvenance | null;
   readonly testIdPrefix: string;
+  /**
+   * Just this source, without the source tabs: the Triggers tab's dialog
+   * for one kind of trigger (New trigger, or a row's Edit).
+   */
+  readonly only?: TriggersSubTab;
+  /**
+   * With `only` on a saved source: what the dialog shows in place of the
+   * source's switches (the events to add, or one trigger's options), under
+   * the source's own status (connection, this computer).
+   */
+  readonly setUpContent?: ReactNode;
 }
 
 /** What a read-only host knows beyond the triggers themselves. */
@@ -262,14 +279,19 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   const { botId, triggers, loadFailed, failure, onRetry, testIdPrefix } = props;
   const prefix = `${testIdPrefix}-triggers`;
   const slack = props.slack ?? null;
-  const [chosen, setTab] = useState<TriggersSubTab>(() =>
+  const [remembered, setRemembered] = useState<TriggersSubTab>(() =>
     readLastTriggersTab(botId),
   );
   const [shownBot, setShownBot] = useState(botId);
   if (shownBot !== botId) {
     setShownBot(botId);
-    setTab(readLastTriggersTab(botId));
+    setRemembered(readLastTriggersTab(botId));
   }
+  const chosen = props.only ?? remembered;
+  const setTab = (next: TriggersSubTab): void => {
+    setRemembered(next);
+    rememberTriggersTab(botId, next);
+  };
   // Telegram shows once its read says it is offered here, or while that
   // read runs when it was the tab left open, so it neither flashes nor
   // jumps.
@@ -284,9 +306,10 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
       (option !== 'telegram' || telegramShown) &&
       (option !== 'gmail' || props.gmail !== undefined),
   );
-  // A tab chosen but not shown (Slack, Telegram or Gmail off here): Linear, without
-  // forgetting the choice.
-  const tab: TriggersSubTab = tabs.includes(chosen) ? chosen : 'linear';
+  // A tab chosen but not shown (Slack, Telegram or Gmail off here): Linear,
+  // without forgetting the choice. A dialog's one source is always shown.
+  const tab: TriggersSubTab =
+    props.only ?? (tabs.includes(chosen) ? chosen : 'linear');
   const [removing, setRemoving] = useState<TriggersTabSource | null>(null);
   // Once this computer is set up, Linear reads its computers again (both
   // tabs use that read), and the webhook does what was asked: Create URL, or
@@ -354,6 +377,17 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
         </Skeleton>
       </DelayedLoadingPlaceholder>
     );
+  } else if (props.setUpContent !== undefined) {
+    body = (
+      <SourceStatus
+        {...props}
+        source={tab}
+        prefix={prefix}
+        computerSetup={computerSetup}
+      >
+        {props.setUpContent}
+      </SourceStatus>
+    );
   } else if (tab === 'gmail') {
     body = <GmailTab {...props} settings={triggers.gmail} prefix={prefix} />;
   } else if (triggers[tab] === null) {
@@ -390,42 +424,41 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   return (
     <div data-testid={`${prefix}-panel`}>
       <Stack gap="section">
-        <div className="flex items-center justify-between gap-4">
-          <SegmentedControl
-            label={COPY.tabsLabel}
-            semantics="tabs"
-            width="content"
-            value={tab}
-            onChange={(next): void => {
-              setTab(next);
-              rememberTriggersTab(botId, next);
-            }}
-            options={tabs.map((option) => ({
-              value: option,
-              label:
-                option === 'slack'
-                  ? SLACK_INTEREST_COPY.tab
-                  : option === 'telegram'
-                    ? COPY.telegram.tab
-                    : COPY.sources[option],
-              leading: sourceGlyph(option),
-              dataTestId: `${prefix}-tab-${option}`,
-            }))}
-          />
-          {setUp ? (
-            <SourceMoreMenu
-              key={tab}
-              name={COPY.sources[tab]}
-              id={`${prefix}-${tab}`}
-              onRemove={(): void => setRemoving(tab)}
-              labels={
-                tab === 'linear' && triggers?.linear
-                  ? linearLabelChoice(props, triggers.linear.label)
-                  : undefined
-              }
+        {props.only !== undefined ? null : (
+          <div className="flex items-center justify-between gap-4">
+            <SegmentedControl
+              label={COPY.tabsLabel}
+              semantics="tabs"
+              width="content"
+              value={tab}
+              onChange={setTab}
+              options={tabs.map((option) => ({
+                value: option,
+                label:
+                  option === 'slack'
+                    ? SLACK_INTEREST_COPY.tab
+                    : option === 'telegram'
+                      ? COPY.telegram.tab
+                      : COPY.sources[option],
+                leading: sourceGlyph(option),
+                dataTestId: `${prefix}-tab-${option}`,
+              }))}
             />
-          ) : null}
-        </div>
+            {setUp ? (
+              <SourceMoreMenu
+                key={tab}
+                name={COPY.sources[tab]}
+                id={`${prefix}-${tab}`}
+                onRemove={(): void => setRemoving(tab)}
+                labels={
+                  tab === 'linear' && triggers?.linear
+                    ? linearLabelChoice(props, triggers.linear.label)
+                    : undefined
+                }
+              />
+            ) : null}
+          </div>
+        )}
         {!readOnly || tab === 'slack' ? null : (
           <Notice
             intent="neutral"
@@ -435,16 +468,8 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
             {COPY.readOnly.body}
           </Notice>
         )}
-        {failure === null || tab === 'slack' ? null : (
-          <Notice
-            intent="attention"
-            announcement="assertive"
-            data-testid={`${prefix}-failure`}
-          >
-            {failure === 'settings_unreadable'
-              ? COPY.unreadable
-              : COPY.saveFailed}
-          </Notice>
+        {tab === 'slack' ? null : (
+          <BotTriggersFailure failure={failure} testId={`${prefix}-failure`} />
         )}
         {body}
       </Stack>
@@ -484,6 +509,37 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
           cancelTestId={`${prefix}-computer-setup-cancel`}
         />
       )}
+    </div>
+  );
+}
+
+/**
+ * A source's intro, left-aligned with the panel: a small muted icon, a
+ * heading that says what happens, one muted line, then its one action.
+ */
+export function BotSourceIntro({
+  icon: Icon,
+  testId,
+  title,
+  line,
+  action,
+}: {
+  readonly icon: AppIcon;
+  readonly testId: string;
+  readonly title: ReactNode;
+  readonly line: ReactNode;
+  readonly action?: ReactNode;
+}): JSX.Element {
+  return (
+    <div className="flex flex-col items-start gap-3" data-testid={testId}>
+      <div className="flex min-w-0 items-start gap-2.5">
+        <Icon size="sm" className="mt-0.5 shrink-0 fg-tertiary" aria-hidden />
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-s font-medium fg-primary">{title}</span>
+          <span className="text-s fg-secondary">{line}</span>
+        </div>
+      </div>
+      {action === undefined ? null : <div className="pl-6">{action}</div>}
     </div>
   );
 }
@@ -573,13 +629,12 @@ function ComputerSetupState({
     ? thisComputerSetupFailedText(phase.reason, appName)
     : sourceFailure;
   return (
-    <div className="flex min-h-64 flex-col items-center justify-center gap-4">
-      <EmptyState
+    <div className="flex flex-col gap-4">
+      <BotSourceIntro
+        icon={SOURCE_GLYPHS[source]}
         testId={`${prefix}-${source}-computer-setup`}
-        art={SOURCE_GLYPHS[source]}
         title={COPY.notSetUp[source]}
-        subtitle={withSuggestion(suggestion, COPY.thisComputer.line)}
-        inset="none"
+        line={withSuggestion(suggestion, COPY.thisComputer.line)}
         action={
           <Button
             variant="primary"
@@ -730,29 +785,25 @@ function SetUpSource(
     props;
   if (rest.readOnly !== undefined)
     return (
-      <div className="flex min-h-64 flex-col items-center justify-center">
-        <EmptyState
-          testId={`${prefix}-${source}-empty`}
-          art={SOURCE_GLYPHS[source]}
-          title={COPY.notSetUp[source]}
-          subtitle={COPY.readOnly.setUpLine}
-          inset="none"
-        />
-      </div>
+      <BotSourceIntro
+        icon={SOURCE_GLYPHS[source]}
+        testId={`${prefix}-${source}-empty`}
+        title={COPY.notSetUp[source]}
+        line={COPY.readOnly.setUpLine}
+      />
     );
   const linear = source === 'linear' ? rest.linear : undefined;
   if (linear !== undefined && linear.state.kind !== 'ready')
     return (
-      <div className="flex min-h-64 flex-col items-center justify-center gap-4">
-        <EmptyState
+      <div className="flex flex-col gap-4">
+        <BotSourceIntro
+          icon={SOURCE_GLYPHS[source]}
           testId={`${prefix}-${source}-empty`}
-          art={SOURCE_GLYPHS[source]}
           title={COPY.notSetUp[source]}
-          subtitle={withSuggestion(
+          line={withSuggestion(
             suggestionLine(props, source, prefix),
             linearStateLine(linear.state, false),
           )}
-          inset="none"
           action={
             <LinearConnectAction
               linear={linear}
@@ -778,7 +829,8 @@ function SetUpSource(
       <PickProjectThenSetUp
         {...props}
         pinProject={rest.pinProject}
-        change={setUpChange(props, source)}
+        // New trigger's dialog pins only, then shows the events to pick.
+        change={props.only === undefined ? setUpChange(props, source) : null}
       />
     );
   const setUpLine = noPins
@@ -799,16 +851,15 @@ function SetUpSource(
   // Create URL asks the host for the URL; the host saves the webhook with it.
   const createUrl = source === 'webhook' ? webhook : undefined;
   return (
-    <div className="flex min-h-64 flex-col items-center justify-center gap-2">
-      <EmptyState
+    <div className="flex flex-col gap-2">
+      <BotSourceIntro
+        icon={SOURCE_GLYPHS[source]}
         testId={`${prefix}-${source}-empty`}
-        art={SOURCE_GLYPHS[source]}
         title={COPY.notSetUp[source]}
-        subtitle={line}
-        inset="none"
+        line={line}
         action={
           <Button
-            variant="secondary"
+            variant="primary"
             size="compact"
             disabled={noPins}
             onClick={(): void => {
@@ -847,7 +898,8 @@ function PickProjectThenSetUp(
     readonly source: TriggersTabSource;
     readonly prefix: string;
     readonly pinProject: BotTriggersPinProject;
-    readonly change: BotTriggerChange;
+    /** Saved once the pin is; `null` pins only (Continue). */
+    readonly change: BotTriggerChange | null;
   },
 ): JSX.Element {
   const { source, prefix, pinProject, change, onChange } = props;
@@ -875,17 +927,17 @@ function PickProjectThenSetUp(
         running.current = false;
         if (!alive.current) return;
         setBusy(false);
-        if (pinned) onChange(change);
-        else setFailed(true);
+        if (!pinned) setFailed(true);
+        else if (change !== null) onChange(change);
       });
   };
   return (
-    <div className="flex min-h-64 flex-col items-center justify-center gap-2">
-      <EmptyState
+    <div className="flex flex-col gap-2">
+      <BotSourceIntro
+        icon={SOURCE_GLYPHS[source]}
         testId={`${prefix}-${source}-pick-project`}
-        art={SOURCE_GLYPHS[source]}
         title={COPY.notSetUp[source]}
-        subtitle={
+        line={
           <>
             {suggestion === null ? null : (
               <span className="block fg-tertiary">{suggestion}</span>
@@ -893,7 +945,6 @@ function PickProjectThenSetUp(
             <span className="block">{COPY.setUpLine.githubPickProject}</span>
           </>
         }
-        inset="none"
         action={
           <div className="flex items-center gap-2">
             {pinProject.renderPicker(picked, (projectId): void => {
@@ -908,7 +959,7 @@ function PickProjectThenSetUp(
               onClick={turnOn}
               data-testid={`${prefix}-${source}-setup`}
             >
-              {COPY.setUpAction[source]}
+              {change === null ? COPY.continue : COPY.setUpAction[source]}
             </Button>
           </div>
         }
@@ -940,15 +991,12 @@ function GmailTab(
   if (gmail === undefined) return null;
   if (settings === undefined)
     return (
-      <div className="flex min-h-64 flex-col items-center justify-center">
-        <EmptyState
-          testId={`${prefix}-gmail-unknown`}
-          art={MailIcon}
-          title={COPY.sources.gmail}
-          subtitle={COPY.readOnly.gmailUnknown}
-          inset="none"
-        />
-      </div>
+      <BotSourceIntro
+        icon={MailIcon}
+        testId={`${prefix}-gmail-unknown`}
+        title={COPY.sources.gmail}
+        line={COPY.readOnly.gmailUnknown}
+      />
     );
   if (settings === null)
     return <SetUpSource {...props} source="gmail" prefix={prefix} />;
@@ -1090,7 +1138,27 @@ function eventLine(
   }
 }
 
-/** One set-up source: a toggle row per event. */
+/**
+ * Why the last save of the Bot's triggers failed, as a notice; nothing
+ * when it didn't. The one wording, for the tabs, the dialogs and the
+ * Triggers table.
+ */
+export function BotTriggersFailure({
+  failure,
+  testId,
+}: {
+  readonly failure: BotsWriteFailureReason | null;
+  readonly testId: string;
+}): JSX.Element | null {
+  if (failure === null) return null;
+  return (
+    <Notice intent="attention" announcement="assertive" data-testid={testId}>
+      {failure === 'settings_unreadable' ? COPY.unreadable : COPY.saveFailed}
+    </Notice>
+  );
+}
+
+/** One set-up source: a toggle row per event, under its status. */
 function SourceSection(
   props: BotTriggersPanelProps & {
     readonly source: EventsTabSource;
@@ -1106,7 +1174,6 @@ function SourceSection(
     triggers[source]?.events ?? {};
   const kinds: readonly BotTriggerEventKind<EventsTabSource>[] =
     BOT_TRIGGER_EVENT_KINDS[source];
-  const linear = source === 'linear' ? props.linear : undefined;
   const section = (
     <SettingsRowsSection dataTestId={`${id}-section`}>
       {kinds.map((kind) => (
@@ -1145,6 +1212,26 @@ function SourceSection(
       ))}
     </SettingsRowsSection>
   );
+  return <SourceStatus {...props}>{section}</SourceStatus>;
+}
+
+/**
+ * A source's status above what it shows (its switches, or a dialog's
+ * events or options): this computer not set up for it, Linear connected
+ * (Disconnect), or Linear set up but not connected here (Connect). Gmail
+ * and GitHub have none here (Gmail's sits in its own section).
+ */
+function SourceStatus(
+  props: BotTriggersPanelProps & {
+    readonly source: TriggersTabSource;
+    readonly prefix: string;
+    readonly computerSetup: ThisComputerSetup;
+    readonly children: ReactNode;
+  },
+): JSX.Element {
+  const { source, prefix, children: section } = props;
+  const id = `${prefix}-${source}`;
+  const linear = source === 'linear' ? props.linear : undefined;
   // Set up, but this computer isn't: Linear can't reach it, or the
   // webhook's Regenerate was refused for it.
   const waitsForComputer =
@@ -1153,7 +1240,7 @@ function SourceSection(
       : source === 'webhook' && props.webhook?.needsComputerSetup === true;
   if (
     props.thisComputer !== undefined &&
-    source !== 'github' &&
+    (source === 'linear' || source === 'webhook') &&
     waitsForComputer
   )
     return (
@@ -1178,7 +1265,8 @@ function SourceSection(
         {section}
       </Stack>
     );
-  if (linear === undefined || linear.state.kind === 'loading') return section;
+  if (linear === undefined || linear.state.kind === 'loading')
+    return <>{section}</>;
   // Set up but not connected here: the toggles stay, with why they don't
   // start the Bot yet and the way to fix it.
   return (
@@ -1298,7 +1386,7 @@ function hasNoHandleOfItsOwn(botName: string): boolean {
 }
 
 /** The Linear tab's line for a connection that isn't ready. */
-function linearStateLine(
+export function linearStateLine(
   state: LinearConnectionState,
   setUp: boolean,
 ): ReactNode {
@@ -1335,7 +1423,7 @@ function linearStateLine(
  * which continues to the app install for an admin), connect again, move
  * Linear to this computer after a confirm, or read again.
  */
-function LinearConnectAction({
+export function LinearConnectAction({
   linear,
   id,
   inNotice,
@@ -1368,6 +1456,14 @@ function LinearConnectAction({
       label = COPY.linear.cancel;
       onClick = linear.cancel;
       break;
+    case 'signed_out':
+      // The line says to log in first: the host's log-in when it has one
+      // (CAN-10689), else Connect waits for a log-in made elsewhere.
+      if (linear.signIn !== undefined) {
+        label = COPY.linear.logIn;
+        onClick = linear.signIn;
+      } else label = COPY.setUpAction.linear;
+      break;
     case 'loading':
       label = COPY.setUpAction.linear;
       break;
@@ -1375,13 +1471,20 @@ function LinearConnectAction({
       break;
   }
   if (label === null) return null;
-  const busy = linear.starting || state.kind === 'loading';
-  const testId = state.kind === 'connecting' ? `${id}-cancel` : `${id}-connect`;
+  const waits =
+    state.kind === 'loading' ||
+    (state.kind === 'signed_out' && linear.signIn === undefined);
+  const testId =
+    state.kind === 'connecting'
+      ? `${id}-cancel`
+      : onClick === linear.signIn
+        ? `${id}-log-in`
+        : `${id}-connect`;
   const button = inNotice ? (
     <NoticeButton
       busy={linear.starting}
       busyLabel={COPY.linear.connecting}
-      disabled={state.kind === 'loading'}
+      disabled={waits}
       onClick={onClick}
       data-testid={testId}
     >
@@ -1389,11 +1492,11 @@ function LinearConnectAction({
     </NoticeButton>
   ) : (
     <Button
-      variant="secondary"
+      variant="primary"
       size="compact"
       loading={linear.starting}
       loadingLabel={COPY.linear.connecting}
-      disabled={busy}
+      disabled={linear.starting || waits}
       onClick={onClick}
       data-testid={testId}
     >
@@ -1737,13 +1840,12 @@ function TelegramSection({
       ? link.computerName
       : null;
   return (
-    <div className="flex min-h-64 flex-col items-center justify-center gap-4">
-      <EmptyState
+    <div className="flex flex-col gap-4">
+      <BotSourceIntro
+        icon={SOURCE_GLYPHS.telegram}
         testId={`${id}-step-${link.kind}`}
-        art={SOURCE_GLYPHS.telegram}
         title={step.title}
-        subtitle={step.line}
-        inset="none"
+        line={step.line}
         {...(readOnly || step.action === null
           ? {}
           : {
@@ -1807,7 +1909,7 @@ function TelegramSection({
   );
 }
 
-interface TelegramStepView {
+export interface TelegramStepView {
   readonly title: ReactNode;
   readonly line: ReactNode;
   readonly action: {
@@ -1819,8 +1921,11 @@ interface TelegramStepView {
   readonly failure: string | null;
 }
 
-/** The setup step a not-ready Telegram tab shows (T6). */
-function telegramStep(
+/**
+ * The setup step a not-ready Telegram tab shows (T6); the New Bot setup's
+ * step 4 shows the same step for Telegram (CAN-10623).
+ */
+export function telegramStep(
   telegram: BotTelegramTrigger,
   botName: string,
   computerSetup: ThisComputerSetup | null,
@@ -2122,5 +2227,377 @@ function TelegramAccount({ name }: { readonly name: string }): JSX.Element {
     <span className={REPLAY_BLOCK_CLASS}>
       {name === '' ? TELEGRAM_UNNAMED_ACCOUNT_PHRASE : name}
     </span>
+  );
+}
+
+/**
+ * Keeps the Bot's default Linear label made sure of while the Triggers tab
+ * is open (CAN-10221 C4), wherever its switches are: the table's, or a
+ * dialog's. Renders nothing.
+ */
+export function BotLinearLabelKeeper({
+  linear,
+  triggers,
+  botName,
+}: {
+  readonly linear: LinearTriggerConnection | undefined;
+  readonly triggers: BotTriggersShown | null;
+  readonly botName: string;
+}): null {
+  useEnsureDefaultLinearLabel(linear, triggers?.linear ?? null, botName);
+  return null;
+}
+
+/** A dialog's footer: its actions, right-aligned. */
+function DialogActions({
+  children,
+}: {
+  readonly children: ReactNode;
+}): JSX.Element {
+  return <div className="flex justify-end gap-2 pt-2">{children}</div>;
+}
+
+const LINE_EVENT_KINDS: readonly BotTriggerEventKind<EventsTabSource>[] = [
+  ...BOT_TRIGGER_EVENT_KINDS.linear,
+  ...BOT_TRIGGER_EVENT_KINDS.github,
+  ...BOT_TRIGGER_EVENT_KINDS.webhook,
+];
+
+function eventName(kind: string): string {
+  const names: Readonly<Record<string, string>> = COPY.events;
+  return names[kind] ?? kind;
+}
+
+/** An event's muted line in New trigger, as the source's switch shows it. */
+function addEventLine(
+  props: BotTriggersPanelProps,
+  source: TriggersTabSource,
+  kind: string,
+  label: string,
+  id: string,
+): ReactNode {
+  if (source === 'gmail') return COPY.gmail.addLine;
+  const known = LINE_EVENT_KINDS.find((k) => k === kind);
+  return known === undefined ? null : eventLine(known, props, label, id);
+}
+
+/**
+ * Whether New trigger for `source` shows its step first: Gmail and the
+ * webhook not set up (Turn on, Create URL), Linear not connected here (or
+ * this computer not set up for it), GitHub with no pinned project, or a
+ * source this computer can't say anything about.
+ */
+function addNeedsStep(
+  props: BotTriggersPanelProps,
+  triggers: BotTriggersShown,
+  source: TriggersTabSource,
+): boolean {
+  const settings = triggers[source];
+  if (settings === undefined) return true;
+  if (settings !== null) return false;
+  switch (source) {
+    case 'gmail':
+    case 'webhook':
+      return true;
+    case 'linear':
+      return props.linear !== undefined && props.linear.state.kind !== 'ready';
+    case 'github':
+      return !props.hasPinnedProjects;
+  }
+}
+
+/**
+ * New trigger for one source (CAN-10654): checkboxes for the events not on
+ * yet, then Add. A source that needs a step first shows that step instead;
+ * once it is done the events show. Add hands the picked events to the
+ * host, which plans the writes from the saved settings
+ * (`planBotTriggerAdd`). Everything already on: says so, with Close.
+ */
+export function BotTriggerAddPanel(
+  props: BotTriggersPanelProps & {
+    readonly source: TriggersTabSource;
+    readonly onAdd: (picked: readonly string[]) => void;
+    readonly onDone: () => void;
+  },
+): JSX.Element {
+  const { source, triggers, onAdd, onDone, botName } = props;
+  const prefix = `${props.testIdPrefix}-trigger-add-${source}`;
+  const [picked, setPicked] = useState<readonly string[]>([]);
+  // Whether the source wasn't set up when this dialog first read it: its
+  // step (Turn on, Create URL) then sets it up here, and that's done.
+  const [setUpHere, setSetUpHere] = useState<boolean | null>(null);
+  if (setUpHere === null && triggers !== null && !props.loadFailed)
+    setSetUpHere(triggers[source] === null);
+  const settings = triggers?.[source];
+  const events: Readonly<Record<string, boolean>> = settings?.events ?? {};
+  const kinds: readonly string[] = BOT_TRIGGER_EVENT_KINDS[source];
+  const options = kinds.filter((kind) => events[kind] !== true);
+  const doneHere =
+    setUpHere === true &&
+    settings !== null &&
+    settings !== undefined &&
+    options.length === 0;
+  // Set up here with nothing left to pick: its row is in the table. The
+  // webhook stays open on its new URL.
+  useEffect(() => {
+    if (doneHere && source !== 'webhook') onDone();
+  }, [doneHere, onDone, source]);
+  if (
+    props.loadFailed ||
+    triggers === null ||
+    addNeedsStep(props, triggers, source)
+  )
+    return <BotTriggersPanel {...props} only={source} />;
+  const label = triggers.linear?.label ?? defaultBotTriggerLabel(botName);
+  const content =
+    options.length === 0 ? (
+      <Stack gap="section">
+        {source === 'webhook' && props.webhook !== undefined ? (
+          <div className="flex flex-col gap-1">
+            {doneHere ? (
+              <p className="text-s fg-secondary">
+                {eventLine('call', props, label, prefix)}
+              </p>
+            ) : null}
+            <WebhookUrl webhook={props.webhook} id={prefix} />
+          </div>
+        ) : null}
+        {doneHere ? null : (
+          <p className="text-s fg-tertiary" data-testid={`${prefix}-all-added`}>
+            {COPY.allAdded(COPY.sources[source])}
+          </p>
+        )}
+        <DialogActions>
+          <Button
+            variant="secondary"
+            size="compact"
+            onClick={onDone}
+            data-testid={`${prefix}-close`}
+          >
+            {COPY.close}
+          </Button>
+        </DialogActions>
+      </Stack>
+    ) : (
+      <Stack gap="section">
+        <div className="flex flex-col gap-1" data-testid={`${prefix}-options`}>
+          {options.map((kind) => (
+            <ChoiceField
+              key={kind}
+              layout="row"
+              checked={picked.includes(kind)}
+              onChange={(event): void => {
+                const on = event.currentTarget.checked;
+                setPicked((before) =>
+                  on ? [...before, kind] : before.filter((k) => k !== kind),
+                );
+              }}
+              label={eventName(kind)}
+              description={addEventLine(
+                props,
+                source,
+                kind,
+                label,
+                `${prefix}-${kind}`,
+              )}
+              data-testid={`${prefix}-${kind}`}
+            />
+          ))}
+        </div>
+        <DialogActions>
+          <Button
+            variant="secondary"
+            size="compact"
+            onClick={onDone}
+            data-testid={`${prefix}-cancel`}
+          >
+            {COPY.cancel}
+          </Button>
+          <Button
+            variant="primary"
+            size="compact"
+            disabled={picked.length === 0}
+            onClick={(): void => {
+              onAdd(picked);
+              onDone();
+            }}
+            data-testid={`${prefix}-add`}
+          >
+            {COPY.add(picked.length)}
+          </Button>
+        </DialogActions>
+      </Stack>
+    );
+  return <BotTriggersPanel {...props} only={source} setUpContent={content} />;
+}
+
+/** A trigger whose Edit has options of its own (GitHub has none). */
+export type BotTriggerEditSource = 'linear' | 'gmail' | 'webhook';
+
+/** One trigger's options as saved now: what its Edit shows. */
+export type BotTriggerEditTarget =
+  | { readonly source: 'linear'; readonly label: string | null }
+  | {
+      readonly source: 'gmail';
+      readonly settings: BotGmailTriggerShown;
+      readonly gmail: BotGmailTrigger;
+    }
+  | { readonly source: 'webhook' };
+
+/**
+ * What a row's Edit shows, from what is read now; `null` once the source
+ * is gone (removed here or in another window), so the host closes it.
+ */
+export function botTriggerEditTarget(
+  input: {
+    readonly triggers: BotTriggersShown | null;
+    readonly gmail?: BotGmailTrigger;
+  },
+  source: BotTriggerEditSource,
+): BotTriggerEditTarget | null {
+  const { triggers } = input;
+  if (triggers === null) return null;
+  switch (source) {
+    case 'linear':
+      return triggers.linear === null
+        ? null
+        : { source, label: triggers.linear.label };
+    case 'gmail':
+      return triggers.gmail === null ||
+        triggers.gmail === undefined ||
+        input.gmail === undefined
+        ? null
+        : { source, settings: triggers.gmail, gmail: input.gmail };
+    case 'webhook':
+      return triggers.webhook === null ? null : { source };
+  }
+}
+
+/**
+ * Edit one trigger (CAN-10654): only its own options, under its source's
+ * status. Linear: the label that hands an issue over (Save / Cancel).
+ * Gmail: its filters, each saved as it changes. Webhook: its URL, to copy
+ * or regenerate.
+ */
+export function BotTriggerEditPanel(
+  props: BotTriggersPanelProps & {
+    readonly target: BotTriggerEditTarget;
+    readonly onDone: () => void;
+  },
+): JSX.Element {
+  const { target, onDone } = props;
+  const prefix = `${props.testIdPrefix}-trigger-edit-${target.source}`;
+  const close = (
+    <DialogActions>
+      <Button
+        variant="secondary"
+        size="compact"
+        onClick={onDone}
+        data-testid={`${prefix}-close`}
+      >
+        {COPY.close}
+      </Button>
+    </DialogActions>
+  );
+  let content: ReactNode;
+  switch (target.source) {
+    case 'linear':
+      content = (
+        <LinearLabelEdit
+          choice={linearLabelChoice(props, target.label)}
+          onDone={onDone}
+          prefix={prefix}
+        />
+      );
+      break;
+    case 'gmail':
+      content = (
+        <Stack gap="section">
+          <GmailTriggerSection
+            settings={target.settings}
+            gmail={target.gmail}
+            readOnly={props.readOnly !== undefined}
+            onChange={props.onChange}
+            id={prefix}
+            filtersOnly
+          />
+          {close}
+        </Stack>
+      );
+      break;
+    case 'webhook':
+      content = (
+        <Stack gap="section">
+          {props.webhook === undefined ? (
+            <p
+              className="text-s fg-tertiary"
+              data-testid={`${prefix}-available-soon`}
+            >
+              {COPY.webhookAvailableSoon}
+            </p>
+          ) : (
+            <WebhookUrl webhook={props.webhook} id={prefix} />
+          )}
+          {close}
+        </Stack>
+      );
+      break;
+  }
+  return (
+    <BotTriggersPanel {...props} only={target.source} setUpContent={content} />
+  );
+}
+
+/** Linear's Edit: the label choices, saved only on Save. */
+function LinearLabelEdit({
+  choice,
+  onDone,
+  prefix,
+}: {
+  readonly choice: LabelChoice;
+  readonly onDone: () => void;
+  readonly prefix: string;
+}): JSX.Element {
+  const [label, setLabel] = useState(choice.current);
+  return (
+    <Stack gap="section">
+      <div className="flex flex-col gap-1" data-testid={`${prefix}-labels`}>
+        <span className="text-s fg-secondary">{COPY.labelPicker}</span>
+        {choice.options.map((option, index) => (
+          <ChoiceField
+            key={option}
+            kind="radio"
+            layout="row"
+            name={`${prefix}-label`}
+            checked={label === option}
+            onChange={(): void => setLabel(option)}
+            label={<span className={REPLAY_MASK_CLASS}>{option}</span>}
+            data-testid={`${prefix}-label-option-${index}`}
+          />
+        ))}
+      </div>
+      <DialogActions>
+        <Button
+          variant="secondary"
+          size="compact"
+          onClick={onDone}
+          data-testid={`${prefix}-cancel`}
+        >
+          {COPY.cancel}
+        </Button>
+        <Button
+          variant="primary"
+          size="compact"
+          disabled={label === choice.current}
+          onClick={(): void => {
+            choice.onPick(label);
+            onDone();
+          }}
+          data-testid={`${prefix}-save`}
+        >
+          {COPY.save}
+        </Button>
+      </DialogActions>
+    </Stack>
   );
 }

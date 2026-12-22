@@ -1,21 +1,22 @@
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react';
+import { useCallback, useMemo, useRef, useState, type JSX } from 'react';
 import type { BotsSnapshot } from '@canopy/app-core';
 import {
-  canArchiveBot,
+  deriveBotsArchived,
   deriveBotsList,
   type BotArchiveControls,
   type BotArchiveNote,
+  type BotsScopeFilter,
 } from '@canopy/app-state/bots';
-import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import type {
+  BotTemplate,
+  BotTemplateId,
+} from '@canopy/protocol/bots/bot-templates';
 import {
-  Badge,
-  BotGlyph,
   Button,
-  EmptyState,
-  Heading,
-  ListRowStatic,
+  Menu,
+  MenuItem,
   Notice,
   PageHeader,
   PageSearchControls,
@@ -27,14 +28,22 @@ import {
   pageFilter,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { SplitButton } from '@canopy/ui-shared/primitives/SplitButton';
 import {
   BotArchiveDialog,
   type BotArchiveStopSharing,
 } from './BotArchiveDialog';
 import { botsWriteFailureCopy } from './bot-sidebar-menus';
+import {
+  BOT_TEMPLATE_GALLERY_COPY,
+  BotTemplatesView,
+  BotsSubviewHeader,
+} from './BotTemplateGallery';
+import { NOTHING_STARTS_BOT } from './bot-starts-when';
+import { BotsTable, type BotFactsSlot } from './BotsTable';
 import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
-/** A project the Bots list can show as a pin chip and filter by. */
+/** A project the Bots list can name where a Bot works and filter by. */
 export interface BotsListProject {
   readonly id: string;
   readonly name: string;
@@ -44,18 +53,25 @@ export interface BotsListPageProps {
   readonly snapshot: BotsSnapshot;
   /**
    * The projects in the current context (decision D7): the project filter
-   * offers them, and a Bot's pin chips name only these.
+   * offers them, and without the host's facts a row names only these.
    */
   readonly projects: readonly BotsListProject[];
   /** Opens a Bot. Omitted for a Bot `canOpenBot` refuses. */
   readonly onOpenBot: (botId: string) => void;
-  /** Whether a Bot opens from this list yet; the row's Open is absent if not. */
+  /** Whether a Bot opens from this list yet; its row isn't a target if not. */
   readonly canOpenBot: (botId: string) => boolean;
   /** A Bot to scroll to and mark, as when its sidebar row opened the list. */
   readonly focusBotId?: string | null;
   /**
-   * Archive and Unarchive (BOTS-56). Omitted, or not `available`, the list
-   * offers neither; archived Bots still show in their own section.
+   * Changes with every request to show `focusBotId` (a sidebar row's focus
+   * or Archive), a repeat for the same Bot included. Each one brings the
+   * list back; without it, only a new `focusBotId` does.
+   */
+  readonly focusRequest?: number;
+  /**
+   * Unarchive in the Archived Bots view, and the confirm for an Archive a
+   * sidebar row asked for (BOTS-56). Omitted, or not `available`, neither
+   * shows; archived Bots still list in their view.
    */
   readonly archive?: BotArchiveControls;
   /** CAN-9525: the archive's "stop sharing too" choice for a shared Bot. */
@@ -71,237 +87,107 @@ export interface BotsListPageProps {
    */
   readonly onOpenBotWorkflows?: (botId: string) => void;
   /**
-   * New Bot (BOTS-26): the header's primary action, and in the first-run
-   * state "Choose a template" (CAN-10494). Both open the dialog's template
-   * gallery. Omitted where the host offers no New Bot.
+   * New Bot (BOTS-26): the header's primary action, which opens the host's
+   * New Bot setup. Omitted where the host offers no New Bot.
    */
   readonly onNewBot?: () => void;
+  /**
+   * The templates this host offers and what picking one does (opens New
+   * Bot with it chosen). Omitted, the page shows no templates.
+   */
+  readonly templates?: readonly BotTemplate[];
+  readonly onPickTemplate?: (templateId: BotTemplateId) => void;
+  /**
+   * A Bot's setup facts from the host's reads of that Bot (how it starts,
+   * where it works), handed to its table row. Omitted, a row shows what the
+   * registry alone says, and the table has no Starts when column.
+   */
+  readonly withFacts?: BotFactsSlot;
+  /**
+   * False while the host keeps the page mounted but hidden (under another
+   * page): the in-page views' Escape is off.
+   */
+  readonly active?: boolean;
+  /**
+   * CAN-10683: only the Bots listed in the selected Personal/organization
+   * context, archived ones included, with an organization the person left
+   * marked Unavailable. Omitted, every Bot is listed.
+   */
+  readonly scope?: BotsScopeFilter;
 }
 
-/** Pin chips shown before "+N". */
-const PIN_CHIP_CAP = 3;
-
-function BotsListRow({
-  bot,
-  isDefault,
-  projects,
-  focused,
-  canOpen,
-  onOpenBot,
-  archive,
-  workflowCount,
-  onOpenWorkflows,
+/** The New Bot split button: blank setup, plus its menu's other ways in. */
+function NewBotButton({
+  onNewBot,
+  items,
 }: {
-  readonly bot: BotRecord;
-  readonly isDefault: boolean;
-  readonly projects: ReadonlyMap<string, BotsListProject>;
-  readonly focused: boolean;
-  readonly canOpen: boolean;
-  readonly onOpenBot: (botId: string) => void;
-  readonly archive: BotArchiveControls | undefined;
-  readonly workflowCount: number;
-  readonly onOpenWorkflows: ((botId: string) => void) | undefined;
+  readonly onNewBot: () => void;
+  readonly items: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly onSelect: () => void;
+  }[];
 }): JSX.Element {
-  const ref = useRef<HTMLLIElement>(null);
-  // Open's accessible name is "Open <name>", read from the masked name and
-  // the button's own text, so no attribute carries the Bot name (replay and
-  // click autocapture record attributes as is).
-  const nameId = useId();
-  const openId = useId();
-  const archiveId = useId();
-  const workflowsId = useId();
-  const archived = bot.archive?.state === 'archived';
-  const archiving = bot.archive?.state === 'archiving';
-  const offerArchive = archive?.available === true && canArchiveBot(bot);
-  const offerUnarchive = archive?.available === true && archived;
-  useEffect(() => {
-    if (focused) ref.current?.scrollIntoView?.({ block: 'nearest' });
-  }, [focused]);
-  const pinned = bot.pins.flatMap((pin) => {
-    const project = projects.get(pin.projectId);
-    return project === undefined ? [] : [project];
-  });
-  const extra = pinned.length - PIN_CHIP_CAP;
-  // An archiving or archived Bot runs no workflows (BOTS-56).
-  const workflows =
-    workflowCount > 0 && bot.archive === undefined
-      ? BOTS_COPY.workflowCount(workflowCount)
-      : null;
-  const workflowsLink = workflows !== null && onOpenWorkflows !== undefined;
-  return (
-    <li ref={ref} className="min-w-0">
-      <ListRowStatic
-        size="lg"
-        selected={focused}
-        aria-current={focused ? 'true' : undefined}
-        data-testid={`bots-list-row-${bot.botId}`}
-        data-focused={focused ? 'true' : undefined}
-        icon={<BotGlyph value={bot.glyph} size="md" />}
-        description={
-          bot.description !== null ? (
-            <span className={REPLAY_MASK_CLASS}>{bot.description}</span>
-          ) : undefined
-        }
-        trailing={
-          pinned.length > 0 ||
-          isDefault ||
-          archiving ||
-          (workflows !== null && !workflowsLink) ? (
-            <span
-              className="flex min-w-0 items-center gap-1"
-              data-testid={`bots-list-row-${bot.botId}-pins`}
-            >
-              {isDefault && (
-                <Badge size="compact" data-testid="bots-list-default-badge">
-                  {BOTS_COPY.defaultBadge}
-                </Badge>
-              )}
-              {archiving && (
-                <Badge
-                  size="compact"
-                  data-testid={`bots-list-row-${bot.botId}-archiving`}
-                >
-                  {BOTS_COPY.archivingBadge}
-                </Badge>
-              )}
-              {pinned.slice(0, PIN_CHIP_CAP).map((project) => (
-                <Badge key={project.id} size="compact">
-                  <span className={REPLAY_MASK_CLASS}>{project.name}</span>
-                </Badge>
-              ))}
-              {extra > 0 && (
-                <Badge size="compact">{BOTS_COPY.morePins(extra)}</Badge>
-              )}
-              {workflows !== null && !workflowsLink && (
-                <span
-                  className="text-s fg-secondary"
-                  data-testid={`bots-list-row-${bot.botId}-workflows`}
-                >
-                  {workflows}
-                </span>
-              )}
-            </span>
-          ) : undefined
-        }
-        actionsReveal={false}
-        actions={
-          canOpen || offerArchive || offerUnarchive || workflowsLink ? (
-            <span className="flex items-center gap-1">
-              {workflowsLink && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="compact"
-                  id={workflowsId}
-                  aria-labelledby={`${workflowsId} ${nameId}`}
-                  onClick={(): void => onOpenWorkflows(bot.botId)}
-                  data-testid={`bots-list-row-${bot.botId}-workflows`}
-                >
-                  {workflows}
-                </Button>
-              )}
-              {offerArchive && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="compact"
-                  id={archiveId}
-                  aria-labelledby={`${archiveId} ${nameId}`}
-                  disabled={archive.view?.phase === 'running'}
-                  onClick={(): void => archive.request(bot)}
-                  data-testid={`bots-list-row-${bot.botId}-archive`}
-                >
-                  {BOTS_COPY.archive}
-                </Button>
-              )}
-              {offerUnarchive && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="compact"
-                  id={archiveId}
-                  aria-labelledby={`${archiveId} ${nameId}`}
-                  disabled={archive.unarchivingBotIds.has(bot.botId)}
-                  onClick={(): void => archive.unarchive(bot)}
-                  data-testid={`bots-list-row-${bot.botId}-unarchive`}
-                >
-                  {BOTS_COPY.unarchive}
-                </Button>
-              )}
-              {canOpen && !archived && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="compact"
-                  id={openId}
-                  aria-labelledby={`${openId} ${nameId}`}
-                  onClick={(): void => onOpenBot(bot.botId)}
-                  data-testid={`bots-list-row-${bot.botId}-open`}
-                >
-                  {BOTS_COPY.open}
-                </Button>
-              )}
-            </span>
-          ) : undefined
-        }
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLButtonElement>(null);
+  if (items.length === 0)
+    return (
+      <Button
+        variant="primary"
+        size="compact"
+        onClick={(): void => onNewBot()}
+        data-testid="bots-list-new"
       >
-        <span id={nameId} className={REPLAY_MASK_CLASS}>
-          {bot.name}
-        </span>
-      </ListRowStatic>
-    </li>
-  );
-}
-
-function BotsListSection({
-  title,
-  testId,
-  bots,
-  ...row
-}: {
-  readonly title: string;
-  readonly testId: string;
-  readonly bots: readonly BotRecord[];
-  readonly isDefault: boolean;
-  readonly projects: ReadonlyMap<string, BotsListProject>;
-  readonly focusBotId: string | null;
-  readonly canOpenBot: (botId: string) => boolean;
-  readonly onOpenBot: (botId: string) => void;
-  readonly archive: BotArchiveControls | undefined;
-  readonly workflowCounts: ReadonlyMap<string, number> | null;
-  readonly onOpenBotWorkflows: ((botId: string) => void) | undefined;
-}): JSX.Element | null {
-  if (bots.length === 0) return null;
+        {NEW_BOT_COPY.newBot}
+      </Button>
+    );
   return (
-    <section className="flex flex-col gap-1" data-testid={testId}>
-      <Heading level={2} variant="label">
-        {title}
-      </Heading>
-      <ul className="flex flex-col gap-px">
-        {bots.map((bot) => (
-          <BotsListRow
-            key={bot.botId}
-            bot={bot}
-            isDefault={row.isDefault}
-            projects={row.projects}
-            focused={row.focusBotId === bot.botId}
-            canOpen={row.canOpenBot(bot.botId)}
-            onOpenBot={row.onOpenBot}
-            archive={row.archive}
-            workflowCount={row.workflowCounts?.get(bot.botId) ?? 0}
-            onOpenWorkflows={row.onOpenBotWorkflows}
-          />
+    <>
+      <SplitButton
+        ref={menuRef}
+        variant="primary"
+        size="sm"
+        onClick={(): void => onNewBot()}
+        menuLabel={BOTS_COPY.newBotMore}
+        menuOpen={open}
+        onMenuToggle={(): void => setOpen((value) => !value)}
+        data-testid="bots-list-new"
+      >
+        {NEW_BOT_COPY.newBot}
+      </SplitButton>
+      <Menu
+        id="bots-list-new-menu"
+        open={open}
+        onOpenChange={setOpen}
+        anchorRef={menuRef}
+        placement="bottom-right"
+        aria-label={BOTS_COPY.newBotMore}
+        data-testid="bots-list-new-menu"
+        className="min-w-44"
+      >
+        {items.map((item) => (
+          <MenuItem
+            key={item.id}
+            data-testid={`bots-list-new-${item.id}`}
+            onClick={(): void => {
+              setOpen(false);
+              item.onSelect();
+            }}
+          >
+            {item.label}
+          </MenuItem>
         ))}
-      </ul>
-    </section>
+      </Menu>
+    </>
   );
 }
 
 /**
- * The Bots list page (BOTS-08): Default, Global and Pinned to projects, a
- * search on name and description, a project filter, and a first-run state
- * while only the default Bot exists. New Bot opens the host's New Bot
- * dialog (BOTS-26); changing and deleting Bots come with Bot settings.
+ * The Bots list page (BOTS-08): every active Bot in one table, a search on
+ * name and description and a project filter. New Bot opens the host's New
+ * Bot setup (BOTS-26); its menu opens the Templates and Archived Bots views
+ * inside the page, each with "← Bots" and Escape back to the list.
+ * Changing and deleting Bots come with Bot settings.
  */
 export function BotsListPage({
   snapshot,
@@ -309,13 +195,24 @@ export function BotsListPage({
   onOpenBot,
   canOpenBot,
   focusBotId = null,
+  focusRequest,
   archive,
   archiveStopSharing,
   workflowCounts = null,
   onOpenBotWorkflows,
   onNewBot,
+  templates,
+  onPickTemplate,
+  withFacts,
+  active = true,
+  scope,
 }: BotsListPageProps): JSX.Element {
   const [query, setQuery] = useState('');
+  // A view inside the page. The host keeps the page mounted under the New
+  // Bot setup, so after a template pick the setup's Back returns to the
+  // Templates view.
+  const [view, setView] = useState<'list' | 'templates' | 'archived'>('list');
+  const backToList = useCallback((): void => setView('list'), []);
   const [projectId, setProjectId] = useState<string | null>(null);
   const projectById = useMemo(
     () => new Map(projects.map((project) => [project.id, project])),
@@ -326,26 +223,96 @@ export function BotsListPage({
   const model = deriveBotsList(snapshot, {
     query,
     projectId: filterProjectId,
+    ...(scope === undefined ? {} : { inScope: scope.shows }),
   });
+  // Each request to show a Bot (a sidebar row's focus or Archive) brings the
+  // list back, without a filter that hides it.
+  const request = `${String(focusRequest ?? 0)}:${focusBotId ?? ''}`;
+  const [seenRequest, setSeenRequest] = useState(request);
+  if (request !== seenRequest) {
+    setSeenRequest(request);
+    if (focusBotId !== null) {
+      setView('list');
+      const shown =
+        model === null ||
+        model.defaultBot?.botId === focusBotId ||
+        model.global.some((bot) => bot.botId === focusBotId) ||
+        model.pinned.some((bot) => bot.botId === focusBotId);
+      if (!shown) {
+        setQuery('');
+        setProjectId(null);
+      }
+    }
+  }
+  // Every archived Bot, whatever the search: the Archived view has no
+  // search of its own.
+  const archived =
+    scope === undefined
+      ? deriveBotsArchived(snapshot)
+      : deriveBotsArchived(snapshot).filter(scope.shows);
+  const offerTemplates =
+    templates !== undefined &&
+    templates.length > 0 &&
+    onPickTemplate !== undefined;
+  const openArchived = (): void => setView('archived');
   const header = (
     <PageHeader
       title={BOTS_COPY.pageTitle}
       description={BOTS_COPY.pageDescription}
       inset="none"
       actions={
-        onNewBot !== undefined && model !== null ? (
+        model === null ? undefined : onNewBot !== undefined ? (
+          <NewBotButton
+            onNewBot={onNewBot}
+            items={[
+              ...(offerTemplates
+                ? [
+                    {
+                      id: 'from-template',
+                      label: BOTS_COPY.newFromTemplate,
+                      onSelect: (): void => setView('templates'),
+                    },
+                  ]
+                : []),
+              ...(archived.length > 0
+                ? [
+                    {
+                      id: 'archived',
+                      label: BOTS_COPY.archivedBots,
+                      onSelect: openArchived,
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        ) : archived.length > 0 ? (
+          // A host without New Bot (the web) still reaches archived Bots.
           <Button
-            variant="primary"
+            variant="secondary"
             size="compact"
-            onClick={(): void => onNewBot()}
-            data-testid="bots-list-new"
+            onClick={openArchived}
+            data-testid="bots-list-archived-open"
           >
-            {NEW_BOT_COPY.newBot}
+            {BOTS_COPY.archivedBots}
           </Button>
         ) : undefined
       }
     />
   );
+  // A sidebar row's Archive asks here whatever the view shows.
+  const archiveDialog =
+    archive === undefined ? null : (
+      <BotArchiveDialog
+        archive={archive}
+        {...(archiveStopSharing === undefined
+          ? {}
+          : { stopSharing: archiveStopSharing })}
+      />
+    );
+  const archiveNote =
+    archive?.note == null ? null : (
+      <BotArchiveNoteNotice note={archive.note} archive={archive} />
+    );
   if (model === null) {
     return (
       <Stack gap="item" data-testid="bots-list-page">
@@ -356,12 +323,81 @@ export function BotsListPage({
       </Stack>
     );
   }
+  if (view === 'templates' && offerTemplates)
+    return (
+      <Stack gap="item" data-testid="bots-list-page">
+        <BotTemplatesView
+          templates={templates}
+          onPick={onPickTemplate}
+          onBack={backToList}
+          backLabel={BOT_TEMPLATE_GALLERY_COPY.backToBots}
+          active={active}
+        />
+        {archiveDialog}
+      </Stack>
+    );
+  // What the registry alone says: where a Bot works, from its pins.
+  const registryFacts: BotFactsSlot = (bot, isDefault, render) => {
+    const names = bot.pins.flatMap((pin) => {
+      const name = projectById.get(pin.projectId)?.name;
+      return name === undefined ? [] : [name];
+    });
+    return render({
+      isDefault,
+      pinCount: bot.pins.length,
+      pinNames: names.length === bot.pins.length ? names : null,
+      startsWhen: NOTHING_STARTS_BOT,
+      triggersTab: false,
+    });
+  };
+  const table = {
+    workflowCounts,
+    onOpenBotWorkflows,
+    canOpenBot,
+    onOpenBot,
+    focusBotId,
+    focusRequest,
+    archive,
+    ...(scope === undefined ? {} : { unavailable: scope.unavailable }),
+  };
+  if (view === 'archived')
+    return (
+      <Stack gap="section" data-testid="bots-list-page">
+        <BotsSubviewHeader
+          title={BOTS_COPY.archivedBots}
+          backLabel={BOT_TEMPLATE_GALLERY_COPY.backToBots}
+          onBack={backToList}
+          testId="bots-list-archived-back"
+          active={active}
+        />
+        {archiveNote}
+        {archived.length === 0 ? (
+          <p
+            className="text-s fg-tertiary"
+            data-testid="bots-list-archived-none"
+          >
+            {BOTS_COPY.noArchivedBots}
+          </p>
+        ) : (
+          // An archived Bot starts on nothing, so no Starts when.
+          <BotsTable
+            {...table}
+            testId="bots-list-archived"
+            bots={archived}
+            defaultBotId={null}
+            withFacts={registryFacts}
+            showStartsWhen={false}
+            archivedView
+          />
+        )}
+        {archiveDialog}
+      </Stack>
+    );
   const narrowed = query.trim() !== '' || filterProjectId !== null;
   const count =
     (model.defaultBot === null ? 0 : 1) +
     model.global.length +
-    model.pinned.length +
-    model.archived.length;
+    model.pinned.length;
   const projectFilter = pageFilter<string>({
     key: 'project',
     title: BOTS_COPY.projectFilterTitle,
@@ -383,110 +419,57 @@ export function BotsListPage({
     setQuery('');
     setProjectId(null);
   };
-  const shared = {
-    projects: projectById,
-    focusBotId,
-    canOpenBot,
-    onOpenBot,
-    archive,
-    workflowCounts,
-    onOpenBotWorkflows,
-  };
   return (
     <Stack gap="item" data-testid="bots-list-page">
       {header}
-      {archive?.note != null && (
-        <BotArchiveNoteNotice note={archive.note} archive={archive} />
-      )}
-      {model.firstRun && (
-        <EmptyState
-          testId="bots-list-first-run"
-          title={BOTS_COPY.firstRunTitle}
-          subtitle={BOTS_COPY.firstRunBody}
-          action={
-            onNewBot === undefined ? undefined : (
-              <Button
-                variant="secondary"
-                size="compact"
-                onClick={(): void => onNewBot()}
-                data-testid="bots-list-first-run-choose-template"
-              >
-                {BOTS_COPY.firstRunChooseTemplate}
-              </Button>
-            )
-          }
-        />
-      )}
-      {!model.firstRun && (
-        <PageSearchRow>
-          <PageSearchField
-            value={query}
-            onValueChange={setQuery}
-            placeholder={BOTS_COPY.searchPlaceholder}
-            aria-label={BOTS_COPY.searchPlaceholder}
-            data-testid="bots-list-search"
-            count={
-              query.trim() === '' ? undefined : BOTS_COPY.resultCount(count)
-            }
+      {archiveNote}
+      <Stack gap="section">
+        {!model.firstRun && (
+          <PageSearchRow>
+            <PageSearchField
+              value={query}
+              onValueChange={setQuery}
+              placeholder={BOTS_COPY.searchPlaceholder}
+              aria-label={BOTS_COPY.searchPlaceholder}
+              data-testid="bots-list-search"
+              count={
+                query.trim() === '' ? undefined : BOTS_COPY.resultCount(count)
+              }
+            />
+            {projects.length > 0 && (
+              <PageSearchControls>
+                <PageSearchFilters
+                  filters={[projectFilter]}
+                  onClearAll={(): void => setProjectId(null)}
+                  testId="bots-list-filter"
+                />
+              </PageSearchControls>
+            )}
+          </PageSearchRow>
+        )}
+        {narrowed && count === 0 ? (
+          <SearchEmptyState
+            testId="bots-list-no-matches"
+            title={BOTS_COPY.noMatches}
+            actionLabel={BOTS_COPY.clearFilters}
+            onAction={clearFilters}
           />
-          {projects.length > 0 && (
-            <PageSearchControls>
-              <PageSearchFilters
-                filters={[projectFilter]}
-                onClearAll={(): void => setProjectId(null)}
-                testId="bots-list-filter"
-              />
-            </PageSearchControls>
-          )}
-        </PageSearchRow>
-      )}
-      {narrowed && count === 0 ? (
-        <SearchEmptyState
-          testId="bots-list-no-matches"
-          title={BOTS_COPY.noMatches}
-          actionLabel={BOTS_COPY.clearFilters}
-          onAction={clearFilters}
-        />
-      ) : (
-        <Stack gap="item">
-          <BotsListSection
-            title={BOTS_COPY.defaultSection}
-            testId="bots-list-default"
-            bots={model.defaultBot === null ? [] : [model.defaultBot]}
-            isDefault
-            {...shared}
+        ) : (
+          <BotsTable
+            {...table}
+            testId="bots-list-bots"
+            bots={[
+              ...(model.defaultBot === null ? [] : [model.defaultBot]),
+              ...model.global,
+              ...model.pinned,
+            ]}
+            defaultBotId={model.defaultBot?.botId ?? null}
+            withFacts={withFacts ?? registryFacts}
+            showStartsWhen={withFacts !== undefined}
           />
-          <BotsListSection
-            title={BOTS_COPY.globalSection}
-            testId="bots-list-global"
-            bots={model.global}
-            isDefault={false}
-            {...shared}
-          />
-          <BotsListSection
-            title={BOTS_COPY.pinnedSection}
-            testId="bots-list-pinned"
-            bots={model.pinned}
-            isDefault={false}
-            {...shared}
-          />
-          <BotsListSection
-            title={BOTS_COPY.archivedSection}
-            testId="bots-list-archived"
-            bots={model.archived}
-            isDefault={false}
-            {...shared}
-          />
-        </Stack>
-      )}
-      {archive !== undefined && (
-        <BotArchiveDialog
-          archive={archive}
-          {...(archiveStopSharing === undefined
-            ? {}
-            : { stopSharing: archiveStopSharing })}
-        />
-      )}
+        )}
+      </Stack>
+      {archiveDialog}
     </Stack>
   );
 }
@@ -513,11 +496,16 @@ function BotArchiveNoteNotice({
       dismissLabel={BOTS_COPY.dismissNote}
       data-testid="bots-list-archive-note"
     >
-      {note.kind === 'archived'
-        ? BOTS_COPY.archivedNote
-        : note.kind === 'unarchived'
-          ? BOTS_COPY.unarchivedNote
-          : (note.message ?? botsWriteFailureCopy(note.reason))}
+      {note.kind === 'archived' ? (
+        BOTS_COPY.archivedNote
+      ) : note.kind === 'unarchived' ? (
+        BOTS_COPY.unarchivedNote
+      ) : note.message !== null ? (
+        // Main's sentence may name the Bot.
+        <span className={REPLAY_MASK_CLASS}>{note.message}</span>
+      ) : (
+        botsWriteFailureCopy(note.reason)
+      )}
     </Notice>
   );
 }

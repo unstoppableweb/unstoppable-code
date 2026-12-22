@@ -32,10 +32,17 @@ import {
   BotGlyphWriteSchema,
   BotIdSchema,
   BotNameSchema,
+  BotOwnerScopeSchema,
   BotRecordSchema,
 } from './record';
+import {
+  BotActiveHoursSchema,
+  BotCheckInsSettingSchema,
+  BotSuggestionsPerDaySchema,
+} from './work';
 
-const projectId = z.string().min(1).max(512);
+export const BOT_PROJECT_ID_MAX_LENGTH = 512;
+const projectId = z.string().min(1).max(BOT_PROJECT_ID_MAX_LENGTH);
 const expectedRevision = z.number().int().nonnegative();
 
 /** Maximum project IDs supplied in one Bot pin write. */
@@ -51,6 +58,12 @@ export const BotListParamsSchema = z.strictObject({});
 
 export const BotGetParamsSchema = z.strictObject({ botId: BotIdSchema });
 
+/** New Bot setup checks only the proposed project IDs, never the job or chat. */
+export const BotSetupPinsParamsSchema = z.strictObject({ projectIds });
+export const BotSetupPinsResultSchema = z.strictObject({ pins: projectIds });
+export type BotSetupPinsParams = z.output<typeof BotSetupPinsParamsSchema>;
+export type BotSetupPinsResult = z.output<typeof BotSetupPinsResultSchema>;
+
 export const BotCreateParamsSchema = z.strictObject({
   name: BotNameSchema,
   description: BotDescriptionSchema.nullable().optional(),
@@ -58,6 +71,8 @@ export const BotCreateParamsSchema = z.strictObject({
   pins: projectIds.optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
+  /** CAN-10681: Electron main stamps the selected context; a caller's is replaced. */
+  ownerScope: BotOwnerScopeSchema.optional(),
   _meta: BotKeyedRequestMetadataSchema,
 });
 
@@ -67,10 +82,18 @@ const BotUpdatePatchBaseSchema = z.strictObject({
   glyph: BotGlyphSchema.optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
+  /** CAN-10681: a custom Bot's scope; refused for the default Bot. */
+  ownerScope: BotOwnerScopeSchema.optional(),
+  /**
+   * CAN-10684: stored pins a move unpins, in the same write as its
+   * `ownerScope`. Drop only: each must be a stored pin, and it is refused
+   * without `ownerScope`. Adding pins stays `core.bots.pins.set`.
+   */
+  unpin: projectIds.min(1).optional(),
 });
 
 /**
- * A patch names at least one field; pins have their own instruction. One
+ * A patch names at least one field; pins are added by their own instruction. One
  * object with every field optional, so a patch with several fields matches
  * exactly one schema; `minProperties` carries the rule into the catalog.
  */
@@ -547,6 +570,8 @@ export const BotProposalViewSchema = z.strictObject({
   glyph: BotAgentGlyphSchema.optional(),
   pinsAdded: z.array(z.string().max(512)).max(BOT_PLACEMENT_MAX_PINS),
   pinsRemoved: z.array(z.string().max(512)).max(BOT_PLACEMENT_MAX_PINS),
+  /** CAN-10626: a create's project ids, which the New Bot setup prefills. */
+  pinIds: z.array(z.string().max(512)).max(BOT_PLACEMENT_MAX_PINS).optional(),
   showInSidebar: z.boolean().optional(),
   pinnedToTop: z.boolean().optional(),
   instructions: z.string().max(BOT_INSTRUCTIONS_MAX_LENGTH).optional(),
@@ -562,11 +587,31 @@ export const BotProposalViewSchema = z.strictObject({
   undo: z.enum(['available', 'undone']).optional(),
   /** CAN-9953: main offers "Always allow" on this card. */
   offersAlwaysAllow: z.boolean().optional(),
-  /** CAN-9953: the Bot a create made without a card. */
+  /**
+   * The Bot an accepted create made, while it exists: without a card
+   * (CAN-9953), on Apply, or in the New Bot setup (CAN-10626).
+   */
   createdBotId: BotIdSchema.optional(),
   /** CAN-9969: what a change that was only partly applied did. */
   savedPart: BotProposalSavedPartSchema.optional(),
 });
+
+/**
+ * CAN-10626: the idempotency key the New Bot setup creates a chat proposal's
+ * Bot under. Every setup of one proposal uses it, so the registry keeps at
+ * most one Bot for it; core reads that Bot back by the same key.
+ */
+export function botProposalSetUpCreateKey(proposalId: string): string {
+  return `proposal-${proposalId}`;
+}
+
+/**
+ * The registry key that create is saved under: main's New Bot route prefixes
+ * its keys with `bots.new:` (`createBotAsPerson`).
+ */
+export function botProposalSetUpRegistryKey(proposalId: string): string {
+  return `bots.new:${botProposalSetUpCreateKey(proposalId)}`;
+}
 
 /** Records an agent's Bot proposal (`core.bots.proposals.create`). */
 export const BotProposalCreateParamsSchema = z.strictObject({
@@ -639,7 +684,7 @@ export const BotProposalGetResultSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-/** Records the person's accept, decline or undo answer, undoes a routine change, or sets the Always allow switch (`core.bots.proposals.answer`). */
+/** Records the person's accept, decline, set-up or undo answer, undoes a routine change, or sets the Always allow switch (`core.bots.proposals.answer`). */
 export const BotProposalAnswerParamsSchema = z.discriminatedUnion('answer', [
   z.strictObject({
     answer: z.literal('accept'),
@@ -656,6 +701,17 @@ export const BotProposalAnswerParamsSchema = z.discriminatedUnion('answer', [
   /** CAN-9953: only on a change that applied without a card. */
   z.strictObject({
     answer: z.literal('undo'),
+    chatId: botChatId,
+    proposalId: BotProposalIdSchema,
+  }),
+  /**
+   * CAN-10626: the person set this create proposal up in the New Bot setup.
+   * Core closes it with the Bot saved under the proposal's own create key
+   * (`botProposalSetUpRegistryKey`), never a Bot the caller names; nothing
+   * else is written.
+   */
+  z.strictObject({
+    answer: z.literal('set_up'),
     chatId: botChatId,
     proposalId: BotProposalIdSchema,
   }),
@@ -920,6 +976,30 @@ export const BotSettingsGetResultSchema = z.strictObject({
   answersTelegram: z.boolean(),
   /** CAN-10491: the template the Bot was created from, or `null`. */
   createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
+  /** Whether the Bot checks in on due work, and when Not now was chosen. */
+  checkIns: BotCheckInsSettingSchema,
+  /** When the Bot may check in or suggest; `null` is any time. */
+  activeHours: BotActiveHoursSchema.nullable(),
+  /** Unprompted suggestions a check-in may offer per rolling 24 hours. */
+  suggestionsPerDay: BotSuggestionsPerDaySchema,
+});
+
+/**
+ * CAN-10646: read any live Bot's triggers (`core.bots.triggers.get`), the
+ * default Bot's included. Only the fields every Bot owns in its Bot
+ * settings file: `answersTelegram` is absent for the default Bot, which
+ * answers every Telegram message no other Bot takes rather than opting in.
+ * `triggers.webhook.webhookId` is the webhook's capability, so the read is
+ * owner-only; Remote Control's projection strips it.
+ */
+export const BotTriggersGetParamsSchema = z.strictObject({
+  botId: BotIdSchema,
+});
+
+export const BotTriggersGetResultSchema = z.strictObject({
+  triggers: BotTriggerSettingsSchema,
+  answersTelegram: z.boolean().optional(),
+  createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
 });
 
 /** Save one section of a custom Bot's settings or instructions (`core.bots.settings.save`). */
@@ -962,6 +1042,27 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     kind: z.literal('answersTelegram'),
     answersTelegram: z.boolean(),
+  }),
+  /**
+   * Turns check-ins on or off, or records Not now on the chat's offer (the
+   * writer stamps the time; the first time stays). Neither changes nothing.
+   */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('checkIns'),
+    enabled: z.boolean().optional(),
+    dismissOffer: z.literal(true).optional(),
+  }),
+  /** When the Bot may check in or suggest; `null` is any time. */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('activeHours'),
+    activeHours: BotActiveHoursSchema.nullable(),
+  }),
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('suggestionsPerDay'),
+    suggestionsPerDay: BotSuggestionsPerDaySchema,
   }),
   /**
    * CAN-10161: records that the one-time Autopilot card showed. The writer
@@ -1031,6 +1132,18 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('answersTelegram'),
     answersTelegram: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('checkIns'),
+    checkIns: BotCheckInsSettingSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('activeHours'),
+    activeHours: BotActiveHoursSchema.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('suggestionsPerDay'),
+    suggestionsPerDay: BotSuggestionsPerDaySchema,
   }),
   z.strictObject({
     kind: z.literal('botModeIntroSeen'),
@@ -1207,6 +1320,8 @@ export type BotSharedUpdateDismissResult = z.output<
 >;
 export type BotSettingsGetParams = z.output<typeof BotSettingsGetParamsSchema>;
 export type BotSettingsGetResult = z.output<typeof BotSettingsGetResultSchema>;
+export type BotTriggersGetParams = z.output<typeof BotTriggersGetParamsSchema>;
+export type BotTriggersGetResult = z.output<typeof BotTriggersGetResultSchema>;
 export type BotSettingsSaveParams = z.output<
   typeof BotSettingsSaveParamsSchema
 >;
@@ -1812,6 +1927,7 @@ export const BotShareStateResultSchema = z.union([
     currentContentHash: z.string(),
     changedSinceShared: z.boolean(),
     document: sharedBotShape<SharedBotDocument>(),
+    published: sharedBotShape<SharedBotDocument>().optional(),
     excluded: z.array(BotShareExclusionSchema).readonly(),
     screening: sharedBotShape<SharedBotScreeningResult>(),
     notice: z.literal('earlier_share_cancelled').optional(),

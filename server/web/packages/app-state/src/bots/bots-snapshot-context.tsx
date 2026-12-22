@@ -11,18 +11,23 @@ import type { BotsClient, BotsSnapshot } from '@canopy/app-core';
 import { useOptionalCanopyClient } from '../CanopyClientProvider';
 import {
   UNAVAILABLE_BOTS_SNAPSHOT,
-  useBotsSnapshot,
+  useBotsSnapshotReader,
 } from './use-bots-snapshot';
 
 interface BotsSnapshotContextValue {
   readonly snapshot: BotsSnapshot;
   /** The registry this snapshot was read from; undefined when none. */
   readonly bots: BotsClient | undefined;
+  /** Reads the registry again now. */
+  readonly refresh: () => void;
 }
+
+function noRefresh(): void {}
 
 const BotsSnapshotContext = createContext<BotsSnapshotContextValue>({
   snapshot: UNAVAILABLE_BOTS_SNAPSHOT,
   bots: undefined,
+  refresh: noRefresh,
 });
 
 /**
@@ -51,10 +56,15 @@ export function BotsSnapshotProvider({
     client?.capabilities.bots === true ? client.bots : undefined;
   const bots = suppliedBots ?? clientBots;
   const sharesOuter = bots !== undefined && bots === outer.bots;
-  const own = useBotsSnapshot(sharesOuter ? undefined : bots);
+  const own = useBotsSnapshotReader(sharesOuter ? undefined : bots);
+  const { snapshot: ownSnapshot, refresh: ownRefresh } = own;
   const ownValue = useMemo(
-    (): BotsSnapshotContextValue => ({ snapshot: own, bots }),
-    [own, bots],
+    (): BotsSnapshotContextValue => ({
+      snapshot: ownSnapshot,
+      bots,
+      refresh: ownRefresh,
+    }),
+    [ownSnapshot, bots, ownRefresh],
   );
   const value = sharesOuter ? outer : ownValue;
   return (
@@ -67,4 +77,13 @@ export function BotsSnapshotProvider({
 /** The window's Bot registry snapshot; `unavailable` with no provider. */
 export function useSharedBotsSnapshot(): BotsSnapshot {
   return useContext(BotsSnapshotContext).snapshot;
+}
+
+/**
+ * Reads the window's Bot registry again now, for a surface that waits on it
+ * (first run's account step) and can't count on a subscribe notice, such as
+ * after a failed read. Does nothing with no provider.
+ */
+export function useSharedBotsRefresh(): () => void {
+  return useContext(BotsSnapshotContext).refresh;
 }

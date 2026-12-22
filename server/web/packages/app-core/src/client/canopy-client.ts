@@ -84,6 +84,7 @@ import type {
   RemoteControlWorktreeBranchesListPayload,
   RemoteControlWorktreeBranchesListResult,
   RemoteControlChatInputDeliveryPayload,
+  RemoteControlChatQueueMovePayload,
   RemoteControlProviderUsageProjection,
   RemoteControlProviderUsageRefreshPayload,
 } from '@canopy/protocol/remote-control/shell';
@@ -940,6 +941,10 @@ export interface CommandMap
   'chat.queue.edit': { args: RemoteControlChatQueueEditPayload; result: void };
   'chat.queue.force': {
     args: RemoteControlChatQueueEntryPayload;
+    result: void;
+  };
+  'chat.queue.move': {
+    args: RemoteControlChatQueueMovePayload;
     result: void;
   };
   'chat.queue.steer': {

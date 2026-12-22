@@ -2,7 +2,7 @@
 title: 'Connect your tools to Work'
 description: 'Install plugins and MCP servers from Customize, set them as defaults for a Work project, and turn them on or off for a single chat.'
 date: 2026-10-22
-updated: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -27,8 +27,8 @@ Connect the apps you use to Work in Unstoppable Code, and the agent can use thei
 ## Add a tool from Customize
 
 1. In the sidebar, select **Customize**.
-2. Choose the **Plugins** tab or the **MCP servers** tab, then select the tool you want.
-3. Select **Install**. For an MCP server you added earlier but never signed in to, the button reads **Connect** instead.
+2. Select **Available**. To list only plugins or only MCP servers, open **Filter**, select **Type**, and choose one.
+3. Select **Add** on the tool's row. An MCP server you added earlier but never signed in to is on **Installed** instead, and its details show **Connect** followed by the service's name.
 4. If the service asks you to sign in, your default browser opens its sign-in page. Finish signing in there.
 
 When the tool is ready, the button changes to **Try it**, which puts an example prompt that uses the tool in a chat's message box. If the tool still needs you to sign in, the chat asks you to authorize it first. Select **Authorize** to sign in beside the chat, then send your prompt.

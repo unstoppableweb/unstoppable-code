@@ -64,7 +64,7 @@ const HarnessCompatibilityResultSchema = z.discriminatedUnion('level', [
   }),
 ]);
 
-const HarnessCompatibilitySchema = z.strictObject({
+export const HarnessCompatibilitySchema = z.strictObject({
   version: z.number().int(),
   rulesVersion: z.number().int(),
   harnesses: z.strictObject({
@@ -75,6 +75,33 @@ const HarnessCompatibilitySchema = z.strictObject({
     opencode: HarnessCompatibilityResultSchema.optional(),
   }),
 });
+
+// Worker request parameters require bounded lists. Preserve the existing
+// result schema for catalog reads.
+const [native, full, partial, unsupported] =
+  HarnessCompatibilityResultSchema.options;
+const compatibilityInput = z
+  .discriminatedUnion('level', [
+    native,
+    full,
+    partial.extend({
+      missing: partial.shape.missing.max(
+        HarnessCompatibilityPartSchema.options.length,
+      ),
+    }),
+    unsupported,
+  ])
+  .optional();
+export const HarnessCompatibilityInputSchema =
+  HarnessCompatibilitySchema.extend({
+    harnesses: z.strictObject({
+      claude: compatibilityInput,
+      codex: compatibilityInput,
+      cursor: compatibilityInput,
+      copilot: compatibilityInput,
+      opencode: compatibilityInput,
+    }),
+  });
 
 const CuratedMcpOAuthHintsSchema = z.strictObject({
   authorizationUrl: z.string().optional(),

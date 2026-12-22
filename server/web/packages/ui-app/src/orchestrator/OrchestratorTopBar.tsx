@@ -31,6 +31,11 @@ export interface OrchestratorTopBarProps {
   readonly identity?: OrchestratorTopBarIdentity;
   /** After the title: the Bot's mode badge in the window bar (CAN-10158). */
   readonly titleAccessory?: ReactNode;
+  /**
+   * Content chrome only: wraps the glyph and name, as the button that opens
+   * the Bot's Work panel.
+   */
+  readonly wrapIdentity?: (identity: ReactNode) => ReactNode;
 }
 
 /** One title bar for the Orchestrator; native actions are injected by its host. */
@@ -44,6 +49,7 @@ export function OrchestratorTopBar({
   testIdPrefix: prefix,
   identity,
   titleAccessory,
+  wrapIdentity,
 }: OrchestratorTopBarProps): JSX.Element {
   const icon = identity?.glyph ?? (
     <OrchestratorGlyph
@@ -104,12 +110,29 @@ export function OrchestratorTopBar({
         className="min-w-0 flex-1 items-center"
       >
         {!mobile && controls}
-        {icon}
-        <span
-          className={`min-w-0 flex-1 truncate text-s font-medium fg-primary/80${titleMask}`}
-        >
-          {title}
-        </span>
+        {wrapIdentity === undefined ? (
+          <>
+            {icon}
+            <span
+              className={`min-w-0 flex-1 truncate text-s font-medium fg-primary/80${titleMask}`}
+            >
+              {title}
+            </span>
+          </>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center">
+            {wrapIdentity(
+              <>
+                {icon}
+                <span
+                  className={`min-w-0 truncate text-s font-medium fg-primary/80${titleMask}`}
+                >
+                  {title}
+                </span>
+              </>,
+            )}
+          </div>
+        )}
         {mobile && (
           // The button shows only a mark; the mask hides its accessible name,
           // which holds a Bot's name.

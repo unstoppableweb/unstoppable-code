@@ -96,6 +96,23 @@ const ANNOTATION_PRESENTATIONS: Readonly<
   },
 });
 
+// An account MCP probe or tools discovery the daemon refused for D1
+// (CAN-10372): no usable Cloud custody, another account's, or an unbound
+// caller. Nothing was sent; signing in is the recovery.
+const MCP_ACCOUNT_PROBE_PRESENTATIONS: Readonly<
+  Record<
+    'core.catalog.mcpServer.accountSignInRequired',
+    OperationCodePresentation
+  >
+> = Object.freeze({
+  'core.catalog.mcpServer.accountSignInRequired': {
+    status: 'failed_precondition',
+    effects: 'unknown',
+    retry: 'never',
+    appErrorCode: 'external.sign_in_required',
+  },
+});
+
 const daemonOutage = (
   retry: OperationCodePresentation['retry'],
   effects: OperationCodePresentation['effects'] = 'none',
@@ -117,6 +134,8 @@ const daemonOutage = (
 const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   Record<
     | 'core.worktree.branchRename.daemonUnavailable'
+    | 'core.worktree.create.daemonUnavailable'
+    | 'core.worktree.repair.daemonUnavailable'
     | 'core.workspace.metadata.daemonUnavailable'
     | 'core.panelLayout.daemonUnavailable'
     | 'core.scriptActions.unavailable'
@@ -138,6 +157,12 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   'core.worktree.branchRename.daemonUnavailable': daemonOutage(
     'same_idempotency_key',
   ),
+  'core.worktree.create.daemonUnavailable': daemonOutage(
+    'same_idempotency_key',
+  ),
+  // A window's worktree repair that never reached the daemon (CAN-10428):
+  // nothing ran, so the same repair can simply be tried again.
+  'core.worktree.repair.daemonUnavailable': daemonOutage('same_request'),
   'core.workspace.metadata.daemonUnavailable': daemonOutage(
     'same_idempotency_key',
   ),
@@ -183,6 +208,7 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
 > = new Map([
   ...Object.entries(MCP_REF_REWRITE_PRESENTATIONS),
   ...Object.entries(ANNOTATION_PRESENTATIONS),
+  ...Object.entries(MCP_ACCOUNT_PROBE_PRESENTATIONS),
   ...Object.entries(DAEMON_OUTAGE_PRESENTATIONS),
   // A window's or bridge's project metadata save main sent without a definite
   // answer, or a save whose later part failed after an earlier one committed
@@ -218,6 +244,30 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       effects: 'unknown',
       retry: 'same_idempotency_key',
       appErrorCode: 'external.worktree_branch_rename_maybe_done',
+    },
+  ],
+  // A worktree create main sent to the daemon without a definite answer
+  // (CAN-9912): check worktrees first; retrying the same submission replays
+  // its held daemon key rather than creating a second worktree.
+  [
+    'core.worktree.create.outcomeUnknown',
+    {
+      status: 'unavailable',
+      effects: 'unknown',
+      retry: 'same_idempotency_key',
+      appErrorCode: 'external.project_change_maybe_saved',
+    },
+  ],
+  // A window's worktree repair main sent to the daemon without a definite
+  // answer (CAN-10428): it may have landed, and main keeps no key, so the
+  // person checks the worktree before repairing again.
+  [
+    'core.worktree.repair.outcomeUnknown',
+    {
+      status: 'unavailable',
+      effects: 'unknown',
+      retry: 'after_refresh',
+      appErrorCode: 'external.project_change_maybe_saved',
     },
   ],
   // The same save refused before the send because the attached daemon

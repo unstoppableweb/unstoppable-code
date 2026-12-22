@@ -2,7 +2,7 @@
 title: 'Fix common error messages'
 description: 'What common messages in chats, workflows, connectors, and the command-line tool mean, and what to do about each one.'
 date: 2026-12-17
-updated: 2026-12-20
+updated: 2026-12-22
 author: drew-steadman
 category: troubleshooting
 keywords:
@@ -90,6 +90,20 @@ If messages still wait in the queue after a turn ends, select **Try again** on t
 
 Also shown as "claude.ai connectors may be unavailable in this chat". The connectors you added on claude.ai only load when Claude runs on your own Claude sign-in. Chats that run through the Multi-account proxy, on AI credits, on an AI gateway, or with an API key can't use them. For one Claude chat on the Multi-account proxy, choose **Claude login** in its usage control (see [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses)). To use the same tools in every chat, select **Manage connections** and add them to the app. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
 
+### The multi-account proxy can't run this chat
+
+The chat runs through the Multi-account proxy, and none of the proxy's Claude or Codex accounts can take it. The line under the title says why:
+
+- The proxy has no accounts for that agent.
+- Its accounts need a new sign-in.
+- None of them can be used, because they're turned off or signed out.
+
+Select **Open proxy settings**, then sign in again, turn an account on, or add one. To stop using the proxy for that agent, turn off **Use for Claude** or **Use for Codex** there. See [Use several subscription accounts](/support/accounts-and-billing/use-several-subscription-accounts).
+
+### Account proxy routing changed before this request was sent
+
+The full message is "Account proxy routing changed before this request was sent. Retry to use the updated routing settings." The Multi-account proxy's settings changed while the chat was sending. For example, you turned the proxy off, changed **Use for Claude** or **Use for Codex**, or reconnected to the proxy. Nothing went to the old route. Send your message again, and it goes by the new settings. See [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses).
+
 ### Agent send acceptance could not be confirmed
 
 The full message is "Agent send acceptance could not be confirmed; do not resend this input." An agent or a workflow step sent a message to another chat, and the app couldn't confirm that the chat took it. It may have arrived anyway, so don't resend it right away. Open the other chat and check its transcript and its queue. If the message is there, don't send it again. If the chat is busy, wait for its turn to end and check again. Send the message again only if it still hasn't arrived. See [Continue a chat when something finishes](/support/workflows/get-notified-with-watchers#when-a-message-cant-be-confirmed).
@@ -100,9 +114,15 @@ The full message is "Agent send acceptance could not be confirmed; do not resend
 
 The app could not check what the command would do, so it can't be approved from a prompt. A common cause is a script passed inline with `<<` (a heredoc), whose lines look like separate shell commands. Ask the agent to save the script to a file and run the file instead. See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats).
 
-### Ambiguous MCP server/tool identity; denied by default
+### Couldn't tell which MCP server runs a tool
 
-A tool from an MCP server has two underscores in a row in its name, so the app can't tell the server from the tool, and it denies the call instead of asking. See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats) for what you can do.
+The message starts "Couldn't tell which MCP server runs" and names the tool. The tool's name has two underscores in a row (`__`) in a place that could split it between more than one server and tool, and the app couldn't match it to exactly one connected server, so it blocks the call instead of asking. The message says which servers the name could belong to:
+
+- If it says both servers are connected, two servers fit the name. Rename one of them so neither name starts with the other's name followed by `__`.
+- If it says no connected server has that name, check that the server is connected in the chat, then try again.
+- If it says the chat couldn't list its connected servers, rename the server or tool so its name has no `__`.
+
+See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats#why-some-commands-always-ask-or-are-blocked).
 
 ### A chat can't send a message to another chat
 

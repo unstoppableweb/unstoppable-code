@@ -4,6 +4,8 @@ import {
   LINEAR_ISSUE_SEARCH_QUERY_MAX_LENGTH,
 } from '../../../reference-previews';
 import {
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
@@ -11,11 +13,14 @@ import {
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
-import { inherentOperationErrorSchema } from '../shared';
+import {
+  keyedOperationErrorSchema,
+  inherentOperationErrorSchema,
+} from '../shared';
 
 /*
  * CAN-9905: Linear issue search (`settings:search-linear-issues`) served by
- * core-daemon over its mirrored Linear token family (`linear-token`).
+ * core-daemon over its owned Linear token family.
  * Only the launching desktop's proven peer receives the grant; ordinary
  * leased clients, unleased clients, and renderer windows never call this
  * operation directly.
@@ -197,5 +202,34 @@ export const CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS =
       }),
       idempotency: 'inherent',
       requiredGrants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
+    }),
+  });
+
+/** Only the proven, windowless desktop peer can replace or clear the key. */
+export const LINEAR_CREDENTIAL_WRITE_GRANT =
+  'core.integration.linear.credential.write' as const;
+export const CoreIntegrationLinearCredentialSaveParamsSchema = z.strictObject({
+  // Empty after trimming means clear. A missing or malformed field never does.
+  secret: z.string().max(16384).meta({ writeOnly: true }),
+});
+export const CoreIntegrationLinearCredentialSaveResultSchema = z.strictObject({
+  configured: z.boolean(),
+});
+export const CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.integration.linear.credential.save': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreIntegrationLinearCredentialSaveParamsSchema,
+      result: CoreIntegrationLinearCredentialSaveResultSchema,
+      error: keyedOperationErrorSchema([
+        'core.integration.credential.storageUnavailable',
+        'core.integration.credential.writeFailed',
+        'core.integration.credential.removeFailed',
+      ] as const),
+      idempotency: 'keyed',
+      requiredGrants: [LINEAR_CREDENTIAL_WRITE_GRANT],
     }),
   });

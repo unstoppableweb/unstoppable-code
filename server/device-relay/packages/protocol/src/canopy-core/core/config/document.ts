@@ -364,6 +364,21 @@ const DOCUMENT_ERROR_CODES = [
   'core.config.enablementChainBroken',
 ] as const;
 
+export const ConfigNotificationOfferMigrateParamsSchema = z.strictObject({
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type ConfigNotificationOfferMigrateParams = z.output<
+  typeof ConfigNotificationOfferMigrateParamsSchema
+>;
+
+export const ConfigNotificationOfferMigrateResultSchema = z.strictObject({
+  migrated: z.boolean(),
+  document: ConfigDocumentGetResultSchema,
+});
+export type ConfigNotificationOfferMigrateResult = z.output<
+  typeof ConfigNotificationOfferMigrateResultSchema
+>;
+
 /**
  * The `details.reason` of the daemon write latch's refusal (CAN-8139): it
  * came before the handler ran, so nothing was written. The dispatcher sends
@@ -447,6 +462,18 @@ export const CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS =
       params: ConfigLoadErrorAcknowledgeParamsSchema,
       result: ConfigLoadErrorAcknowledgeResultSchema,
       error: inherentOperationErrorSchema(['core.config.invalidState']),
+    }),
+    // Cold-load OS notification offer suppression migration (CAN-9912):
+    // decides and commits `osNotificationOfferAnsweredAt` inside the daemon's
+    // single write queue using the daemon's own clock when notifications are
+    // already enabled and no durable answer has been recorded yet.
+    'core.config.document.migrateNotificationOffer': defineCanopyInstruction({
+      ...document,
+      idempotency: 'inherent',
+      requiredGrants: [CONFIG_GRANTS.documentWrite],
+      params: ConfigNotificationOfferMigrateParamsSchema,
+      result: ConfigNotificationOfferMigrateResultSchema,
+      error: inherentOperationErrorSchema(DOCUMENT_ERROR_CODES),
     }),
   });
 

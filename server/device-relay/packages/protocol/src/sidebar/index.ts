@@ -374,3 +374,84 @@ export function sameSidebarSectionLayout(
     a.hidden.every((section) => b.hidden.includes(section))
   );
 }
+
+/**
+ * Manual cross-folder order for hoisted pinned chats in the top Chats section,
+ * keyed by scoping context (`'personal'` or `'org:<organizationId>'`). Each
+ * entry is a `"${workspaceId}/${entryId}"` key.
+ */
+export type SidebarPinnedChatOrder = Readonly<
+  Record<string, readonly string[]>
+>;
+
+export function normalizeSidebarPinnedChatOrderList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry === 'string' && entry.length > 0) seen.add(entry);
+  }
+  return [...seen];
+}
+
+export function normalizeSidebarPinnedChatOrder(
+  value: unknown,
+): SidebarPinnedChatOrder | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const out: Record<string, readonly string[]> = {};
+  for (const [contextKey, entries] of Object.entries(value)) {
+    if (contextKey.length === 0) continue;
+    const normalized = normalizeSidebarPinnedChatOrderList(entries);
+    if (normalized.length > 0) out[contextKey] = normalized;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function sameSidebarPinnedChatOrderList(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => right[index] === entry)
+  );
+}
+
+/** The most Bot ids a stored Bots section order keeps (CAN-10632). */
+export const SIDEBAR_BOT_ORDER_MAX = 500;
+const SIDEBAR_BOT_ID_MAX_LENGTH = 256;
+
+/**
+ * Reads a stored Bots section order (CAN-10632): the Bot ids the person
+ * dragged into place, in order. Keeps non-empty strings up to 256 characters,
+ * each once, at most `SIDEBAR_BOT_ORDER_MAX`; anything else reads as no order.
+ * Whether an id still names a listed Bot is decided where the rows are read.
+ */
+export function normalizeSidebarBotOrder(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (ids.length === SIDEBAR_BOT_ORDER_MAX) break;
+    if (
+      typeof entry !== 'string' ||
+      entry.length === 0 ||
+      entry.length > SIDEBAR_BOT_ID_MAX_LENGTH ||
+      seen.has(entry)
+    )
+      continue;
+    seen.add(entry);
+    ids.push(entry);
+  }
+  return ids;
+}
+
+export function sameSidebarBotOrder(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  return a.length === b.length && a.every((id, index) => b[index] === id);
+}

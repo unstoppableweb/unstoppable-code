@@ -1,8 +1,9 @@
 ---
-title: 'Claude Code vs GitHub Copilot (2026): Which One Should You Use?'
-seoTitle: 'Claude Code vs GitHub Copilot 2026: Which Should You Use?'
-description: 'Claude Code vs GitHub Copilot in 2026: where each one is stronger, what they cost after the June billing change, and how developers use both together.'
+title: 'Claude Code vs GitHub Copilot in 2026: Which Fits Your PR?'
+seoTitle: 'Claude Code vs GitHub Copilot in 2026: Which Fits Your PR?'
+description: 'Claude Code vs GitHub Copilot for a pull request. Compare terminal edits, inline suggestions and review comments with one CSV export example.'
 date: 2026-11-20
+updated: 2026-12-21
 author: aaron-quirk
 tags: [tool-comparisons, developer-tools, ai-agents]
 keywords:
@@ -16,114 +17,59 @@ heroImage: /blog/claude-code-vs-github-copilot/cover.webp
 draft: false
 ---
 
-**Claude Code is Anthropic's coding agent that you hand a whole task to, while GitHub Copilot is GitHub's assistant that lives in your editor and on your pull requests.** Pick Claude Code for long multi-file work you want done hands off, pick Copilot for inline suggestions and GitHub-native review, and plenty of developers run both.
+**Claude Code vs GitHub Copilot depends on where you want help. I'd use Claude Code to work through a change from the terminal and GitHub Copilot for suggestions as I type or a second look at a pull request.**
 
 ## The Short Answer
 
-|                        | Claude Code                                      | GitHub Copilot                                                               |
-| ---------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------- |
-| Made by                | Anthropic                                        | GitHub (Microsoft)                                                           |
-| Where it runs          | Terminal, IDE extensions, desktop app, web       | VS Code, Visual Studio, JetBrains, Xcode and more, plus GitHub.com and a CLI |
-| Best at                | Taking a task and iterating until it's done      | Inline completions and pull request review                                   |
-| Models                 | Anthropic's Claude models                        | Several providers, including Claude                                          |
-| Paying for it          | Claude subscription or Anthropic Console account | Free, Pro $10, Pro+ $39, Max $100 a month (individual plans)                 |
-| Agent on GitHub issues | The Claude agent inside Copilot                  | Copilot cloud agent                                                          |
+| Task                                                           | Where I'd start     | Why                                                                                          |
+| -------------------------------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------- |
+| Finish a function I've already sketched out                    | GitHub Copilot      | I can accept an inline suggestion without leaving the editor                                 |
+| Trace a CSV export from the download button to the file writer | Claude Code         | I can ask the agent to follow the code and run the export tests in the same terminal session |
+| Check the finished pull request                                | Copilot code review | The comments sit next to the relevant changes on GitHub                                      |
 
-Stack Overflow's May 2026 pulse survey had 61% of respondents naming GitHub Copilot among their most used code assistants over the past six months and 51% naming Claude Code. A lot of people are clearly in both camps.
+## GitHub Copilot vs Claude Code when both have agents
 
-## What each one actually is
+Copilot can take an issue and prepare a pull request. Claude Code also works in an editor. So the choice gets more interesting when you give them the same job and decide where you want to step in.
 
-Anthropic describes Claude Code as "an agentic coding tool that reads your codebase, edits files, runs commands, and integrates with your development tools." You give it a job and it works through it.
+Take a CSV download. A customer filters an order list to show only open orders, clicks Export and gets every order in the account. The ticket says the download should match the screen.
 
-GitHub Copilot started as autocomplete and grew. GitHub's docs now split it into assistive features like inline suggestions and agentic ones where "Copilot can work through multiple steps," including agent mode in the editor and a cloud agent that works on issues and opens pull requests.
+Does that mean the 25 rows on the current page or all 400 open orders? I'd settle that question before asking either agent to change a file.
 
-So both have an agent now. The difference I notice is how much they need me.
+## How I'd tackle the export with Claude Code
 
-## Where Claude Code pulls ahead
+Say the customer wants all 400. I'd ask Claude Code to trace the filter from the list view to the export request and show me where the two paths diverge.
 
-Copilot's agent mode lives in the editor, like the Cursor agents I was using before, so my comparison here is with editor agents in general. When I moved to Claude Code the gap was obvious.
+Look at the request first. If it already carries the filter all the way to the server, there's no reason to rewrite the button. Ask for a test with one closed order and enough open orders to fill two pages. The export should contain the open orders from both pages.
 
-This is definitely a big improvement from my experience in Cursor agents. While good, I've found they require a lot more babysitting and personal interaction to keep the agent moving in the right direction. Key difference for me here is that Claude Code was very hands off and it iterated by itself until finding a solution.
+Once the test fails for the right reason, ask the agent to change the export query and run it again. Read the diff. Did the agent also change how the list loads? That deserves a closer look.
 
-Sometimes it didn't even need a second try.
+## Where I'd use Copilot
 
-The API key management UX is one-shot from Claude Code. First attempt at anything UI related, did a nice job and also created the authenticated backend CRUD + DB entity.
+When I already know the export query needs a filter, I can write the condition myself and let Copilot suggest the rest as I type. For a small edit like that I'd stay in the editor.
 
-Hooking it up to other tools has gotten easy too, which matters once an agent needs your accounts and not just your code.
+The review is a separate decision. I use Copilot to review pull requests and ask Claude Code to address the comments I agree with. For this export I'd pay attention to any suggestion to reuse the entire list query. That could bring the page limit along with the filter.
 
-OAuth is a game changer, my account connection to Unstoppable Domains got picked up by my Claude Code terminal as well. One OAuth persisted across every device / session.
+The [AI code review tools](/blog/categories/tool-comparisons/article/ai-code-review-tools) guide compares Copilot with other reviewers.
 
-Once it can reach the repo and the CI results, you can hand it the boring end of the job.
+![Claude Code writes the change, Copilot reviews the pull request and the developer checks the final diff](/blog/claude-code-vs-github-copilot/review-loop.webp)
 
-OK it fixed merge conflicts, ran CI till green, gained approvals and merged 9 PRs. These were all patch-level PRs, as a proof of concept.
+## Is it worth paying for both?
 
-![Where Claude Code is stronger and where GitHub Copilot is stronger](/blog/claude-code-vs-github-copilot/where-each-is-stronger.webp)
+GitHub lists Copilot Free and individual paid plans starting at $10 a month for Pro. Check the usage included in your plan before you count on running an agent for every ticket.
 
-## Where GitHub Copilot pulls ahead
+Try one change with the tools you have. Keep track of how long you spend explaining the ticket and reviewing the result. If you still spend most of that time deciding what the CSV should contain, a second subscription won't answer the customer's question.
 
-Copilot wins on reach. It plugs into a long list of editors, and code completions stay included on every plan without eating into your monthly AI Credits. If most of your day is typing in an editor and you want the next few lines suggested, that's Copilot's home turf. It's good at it.
-
-It also knows GitHub. Copilot code review can be set to review every pull request automatically, on open or on every push, and repo or org owners can turn that on for everyone. My own setup uses that. Copilot reviews each pull request automatically and then I tell Claude to go address Copilot's requests.
-
-## You can run Claude inside Copilot now
-
-The line between them got blurry in February 2026, when GitHub put Anthropic's Claude and OpenAI's Codex into public preview as agents on GitHub and in VS Code. You can assign an issue to Copilot, Claude, Codex or all three and compare the draft pull requests they send back. GitHub's docs say the Claude agent uses the Claude Agent SDK and can be powered by your existing Copilot subscription.
-
-That's handy if your company already pays for Copilot. One catch. The agent runs on GitHub's side, opening pull requests, rather than in your terminal where you can steer it as it goes.
-
-## What they cost in 2026
-
-GitHub moved every Copilot plan to usage-based billing on June 1, 2026. Premium requests became GitHub AI Credits (1 credit is $0.01) and usage is counted by tokens. GitHub kept base prices where they were: Free at $0, Pro at $10, Pro+ at $39 and Max at $100 a month, with Business at $19 and Enterprise at $39 per user. Agent mode, code review and the cloud agent spend credits, and code review also uses GitHub Actions minutes.
-
-Claude Code comes with a Claude subscription or an Anthropic Console account, so the cost depends on which plan or API usage you already have. Check both pricing pages before you commit a team.
-
-![GitHub Copilot plans after the June 2026 move to AI Credits](/blog/claude-code-vs-github-copilot/copilot-plans-2026.webp)
-
-## Using both without making a mess
-
-Whichever one writes the code, keep its instructions short and its checks real. Both tools read standing instructions, and Claude Code has skills on top. I don't lean on those too hard. A skill is at the end of the day a pile of prose that you hope the agent follows.
-
-The checks are what actually hold the agent to the job. Keep a few golden tests, typecheck, lint, that's it.
-
-Then let the second tool review the first. Copilot is good at catching things on the pull request, and Claude is good at going back and fixing them. Developers aren't handing either one the keys yet, either. Stack Overflow's survey found 63% still rarely or never let agents run entirely on autopilot.
-
-![Claude Code writes the change, Copilot reviews the pull request, Claude addresses the comments, you merge](/blog/claude-code-vs-github-copilot/review-loop.webp)
-
-## How I run both in Unstoppable Code
-
-In Unstoppable Code I [connect my GitHub Copilot account](/blog/categories/ai-agents/article/use-github-copilot-in-unstoppable) next to Claude and Codex, so Copilot models show up in the same model picker and my Copilot plan's limits apply. Then I chain them in an On demand workflow.
-
-The pipeline is good at mixing models for different steps, and adding structured code steps mixed with agent steps. To me a pipeline is more deterministic, it's a structured YAML file that defines the process.
-
-It may not be for everyone, but I like having a structure to how my skill steps will work with each other and which models they will use defined.
-
-You keep the plans you already have. Matt Gould, our CEO, puts it in one line.
-
-> Our app enhances what you already pay for.
-
-For the Claude-plus-Codex version of this, see [when to use Codex vs Claude Code](/blog/categories/education/article/codex-vs-claude-when-to-use-both), or [review a branch with two models before you merge](/blog/categories/ai-agents/article/review-a-branch-with-claude-and-codex-before-you-merge).
-
-I'm automation crazy, Unstoppable Code is legit saving me so much time.
+For a worked example of how to count review time, see [Is Devin AI worth it?](/blog/categories/tool-comparisons/article/is-devin-ai-worth-it).
 
 ## Frequently Asked Questions
 
-**Is Claude Code better than GitHub Copilot?** For long, multi-file tasks you want done with little steering, many developers prefer Claude Code. For inline suggestions and pull request review inside GitHub, Copilot is hard to beat.
+**Claude Code vs Copilot for autocomplete?** I'd pick Copilot for inline completions. You can keep typing and accept just the suggestion you want.
 
-**Can GitHub Copilot use Claude?** Yes. Copilot offers Claude models in its model picker, and since February 2026 GitHub has offered Anthropic's Claude as a coding agent on GitHub and in VS Code on supported Copilot plans.
-
-**How much does GitHub Copilot cost in 2026?** Individual plans are Free, Pro at $10, Pro+ at $39 and Max at $100 a month. Business is $19 and Enterprise is $39 per user. Since June 1, 2026, agent and review usage is billed in GitHub AI Credits.
-
-**Can I use Claude Code and GitHub Copilot together?** Yes. A common setup has Claude Code write the change and Copilot review the pull request, then Claude addresses the review comments before a person merges.
-
-**Does Claude Code work in VS Code?** Yes. Claude Code runs in the terminal and also has IDE extensions, a desktop app and a web version.
+**Can Copilot review a pull request written with Claude Code?** Yes. Request the review on GitHub after you push the branch.
 
 ## Sources
 
-- [Claude Code overview, Anthropic](https://code.claude.com/docs/en/overview), checked November 20, 2026.
-- [What is GitHub Copilot?, GitHub Docs](https://docs.github.com/en/copilot/get-started/what-is-github-copilot), checked November 20, 2026.
-- [Pick your agent: Use Claude and Codex on Agent HQ, GitHub Blog](https://github.blog/news-insights/product-news/pick-your-agent-use-claude-and-codex-on-agent-hq/), February 4, 2026, checked November 20, 2026.
-- [Anthropic Claude coding agent, GitHub Docs](https://docs.github.com/en/copilot/concepts/agents/anthropic-claude), checked November 20, 2026.
-- [GitHub Copilot is moving to usage-based billing, GitHub Blog](https://github.blog/news-insights/company-news/github-copilot-is-moving-to-usage-based-billing/), April 27, 2026, checked November 20, 2026.
-- [GitHub Copilot plans](https://github.com/features/copilot/plans), checked November 20, 2026.
-- [Copilot code review, GitHub Docs](https://docs.github.com/en/copilot/concepts/agents/code-review), checked November 20, 2026.
-- [Agents on a leash: agentic AI remains mostly monitored at work, Stack Overflow Blog](https://stackoverflow.blog/2026/05/27/agents-on-a-leash-agentic-ai-remains-mostly-monitored-at-work/), May 27, 2026, checked November 20, 2026.
+- [Claude Code overview](https://code.claude.com/docs/en/overview), December 21, 2026.
+- [About GitHub Copilot](https://docs.github.com/en/copilot/get-started/about-github-copilot), December 21, 2026.
+- [Copilot code review](https://docs.github.com/en/copilot/concepts/agents/code-review), December 21, 2026.
+- [GitHub Copilot plans](https://github.com/features/copilot/plans), December 21, 2026.

@@ -2,6 +2,7 @@
 title: 'Where your data goes'
 description: 'Which services get your prompts and files for each way you run agents, what the desktop app stores on your computer, and what stays after you delete it.'
 date: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -53,7 +54,7 @@ Even when your chats go straight to the provider, these features send some conte
 - **Account connections.** Tool calls to an MCP server saved to your Unstoppable Code account go through Unstoppable servers.
 - **Phone notifications.** They are sent only while you share **Usage metadata**. They go through Unstoppable servers and your phone's notification service, and can name the project and the branch, or the title of the worktree's summary while you share **Session summaries**. While you also share **Transcripts**, they can include a short excerpt, such as the agent's question or the command waiting for approval.
 - **Memory sync.** If your account has **Sync across computers** on the **Local memory** page and you turn it on, your memories upload to your account. While **Consolidate in the cloud** is on, Unstoppable servers can tidy them with an AI model. See [How local memory works](/support/agents-and-models/how-local-memory-works).
-- **Things you choose to share.** [Share a session](/support/remote-and-teams/share-a-session) uploads a chat, including the file contents and command output its agent read, and its code changes. **Share** on a worktree or task uploads a copy of its files, including changes you haven't committed, and its chats, attachments, and notes to Unstoppable servers for the people you share it with. Files that look like credentials, such as `.env` files and keys, are left out. Sharing a plan, a file, a skill, or a workflow, and sending feedback with diagnostics, each upload what they share.
+- **Things you choose to share.** [Share a session](/support/remote-and-teams/share-a-session) uploads a chat, including the file contents and command output its agent read, and its code changes. Sharing a plan, a file, a skill, or a workflow, and sending feedback with diagnostics, each upload what they share.
 
 ## Remote control
 

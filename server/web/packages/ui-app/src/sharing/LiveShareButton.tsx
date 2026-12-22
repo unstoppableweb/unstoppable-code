@@ -1,16 +1,21 @@
 'use client';
 
 import {
+  AvatarStack,
   Button,
-  DisplayAvatar,
+  HoverCard,
+  MenuLabel,
   TitlebarIconButton,
-  Tooltip,
 } from '@canopy/ui-shared/components';
 import { ShareIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import type { JSX } from 'react';
 import {
-  LiveSharePersonName,
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
+import { useState, type JSX } from 'react';
+import {
+  LiveSharePersonRow,
+  liveSharePersonDetail,
   type LiveSharePersonIdentity,
 } from './live-share-people';
 
@@ -20,13 +25,12 @@ export interface LiveShareButtonViewer {
   readonly identity: LiveSharePersonIdentity;
   /** Following the owner's view (CAN-10565). */
   readonly following?: boolean;
+  /** The chat they have open, when known (CAN-10560). */
+  readonly chatTitle?: string | null;
 }
 
-/** Avatars the control shows before "+N". */
-const MAX_AVATARS = 3;
-
 /**
- * Who is here, for the control's tooltip (CAN-10561): "Sergii is here",
+ * Who is here, for the control's accessible name (CAN-10561, CAN-10560): "Sergii is here",
  * "Sergii and Priya are here", "Sergii, Priya and Sam are here", then
  * "Sergii, Priya and 2 others are here". Presence, never watching.
  */
@@ -59,9 +63,10 @@ export function liveShareFollowingLabel(
 
 /**
  * The top bar's Share control for a worktree or Cowork entry (CAN-10120,
- * CAN-10561): the share icon, with the people here now as up to three
- * avatars and "+N" in the same button. Anywhere on it opens the Share
- * dialog. Host-neutral; the host decides when to show it.
+ * CAN-10561, CAN-10560): the share icon, with the people here now as one
+ * avatar stack in the same button. Anywhere on it opens the Share dialog.
+ * Hover or focus opens a card listing each person here, where they are and
+ * whether they follow. Host-neutral; the host decides when to show it.
  *
  * It sits in the top bar's window-drag strip, so it carries
  * `electron-no-drag` itself: without it macOS takes the click as a window
@@ -84,6 +89,10 @@ export function LiveShareButton({
   );
   const presence =
     here === null ? null : following === null ? here : `${here}. ${following}`;
+  // Pressing the control opens the dialog: its card closes and stays closed
+  // until the pointer leaves or focus moves, so it never sits over the
+  // dialog and takes the Escape that should close it.
+  const [pressed, setPressed] = useState(false);
   if (presence === null)
     return (
       <TitlebarIconButton
@@ -93,75 +102,66 @@ export function LiveShareButton({
         onClick={onClick}
       />
     );
-  const shown = viewing.slice(0, MAX_AVATARS);
-  const more = viewing.length - shown.length;
   return (
-    // Names are personal: the tooltip stays out of session replay.
-    <Tooltip
-      label={
-        // The presence list: who is here, each with their name, and an
-        // outside person's email and External too.
-        <span
-          className="flex flex-col items-start gap-1.5"
-          data-testid="live-share-presence-list"
-        >
-          <span>{presence}</span>
+    <HoverCard
+      suppressed={pressed}
+      elevation="menu"
+      surfacePadding="frame"
+      surfaceWidth="preview-card"
+      content={
+        <div className="flex flex-col" data-testid="live-share-presence-list">
+          <MenuLabel>Here now</MenuLabel>
           {viewing.map((viewer) => (
-            <span key={viewer.id} className="flex items-center gap-2">
-              <DisplayAvatar
-                name={viewer.identity.displayName}
-                image={viewer.identity.image}
-                size="xs"
+            <div key={viewer.id} className="flex min-w-0 px-2 py-1.5">
+              <LiveSharePersonRow
+                identity={viewer.identity}
+                presence="here"
+                detail={liveSharePersonDetail(viewer.identity, [
+                  viewer.chatTitle ? (
+                    <span key="chat" className={REPLAY_MASK_CLASS}>
+                      In “{viewer.chatTitle}”
+                    </span>
+                  ) : null,
+                  viewer.following === true ? 'Following you' : null,
+                ])}
               />
-              <LiveSharePersonName identity={viewer.identity} />
-            </span>
+            </div>
           ))}
-        </span>
+        </div>
       }
-      replayBlock
     >
       <Button
         variant="ghost"
         size="compact"
         className="electron-no-drag"
         data-testid="live-share-header-button"
-        onClick={onClick}
+        onClick={(): void => {
+          setPressed(true);
+          onClick();
+        }}
+        onMouseLeave={(): void => setPressed(false)}
+        onBlur={(): void => setPressed(false)}
       >
         {/* The name reads "Share, Sergii is here": the names stay inside
             the replay-blocked span, out of the button's own attributes. */}
         <span className="sr-only">Share, </span>
         <span
-          // Side by side: overlapped initials ran together into one word.
-          className={`flex gap-0.5 ${REPLAY_BLOCK_CLASS}`}
+          className={`flex ${REPLAY_BLOCK_CLASS}`}
           data-testid="live-share-header-viewing"
           data-count={viewing.length}
         >
           <span className="sr-only">{presence}</span>
-          {shown.map((viewer) => (
-            <span
-              key={viewer.id}
-              data-testid="live-share-header-person"
-              data-following={viewer.following === true ? 'true' : 'false'}
-            >
-              <DisplayAvatar
-                name={viewer.identity.displayName}
-                image={viewer.identity.image}
-                size="sm"
-              />
-            </span>
-          ))}
+          <AvatarStack
+            size="sm"
+            people={viewing.map((viewer) => ({
+              id: viewer.id,
+              name: viewer.identity.displayName,
+              image: viewer.identity.image,
+            }))}
+          />
         </span>
-        {more > 0 && (
-          <span
-            className="tabular-nums"
-            aria-hidden="true"
-            data-testid="live-share-header-viewing-more"
-          >
-            +{more}
-          </span>
-        )}
         <ShareIcon size="sm" aria-hidden="true" />
       </Button>
-    </Tooltip>
+    </HoverCard>
   );
 }

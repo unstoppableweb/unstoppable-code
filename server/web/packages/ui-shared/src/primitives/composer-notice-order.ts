@@ -150,6 +150,8 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('status', 'secrets-restart'),
   // Web cloud chat: capabilities a save or turn removed for good.
   waits('status', 'capabilities-pruned'),
+  // Live share: someone joined while a prompt to the agent was drafted.
+  waits('status', 'live-share-joined'),
   // A stack notice that declares no rank.
   waits('status', 'unranked'),
   // suggestion

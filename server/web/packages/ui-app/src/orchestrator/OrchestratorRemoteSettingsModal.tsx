@@ -1,5 +1,5 @@
 'use client';
-import { useRef, type JSX } from 'react';
+import { useRef, type JSX, type ReactNode } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   useOptionalCanopyClient,
@@ -28,6 +28,7 @@ import {
   orchestratorPluginsCountText,
   orchestratorStartModelRowCopy,
 } from '@canopy/ui-shared/lib';
+import { BOT_SETTINGS_COPY } from '../bots/bots-copy';
 import { InsertOrchestrationGuidance } from './InsertOrchestrationGuidance';
 import { OrchestratorSettingsModal } from './OrchestratorSettingsModal';
 import { ORCHESTRATOR_SLACK_AGENT } from './SlackInterestTermsPanel';
@@ -35,10 +36,20 @@ import { ORCHESTRATOR_SLACK_AGENT } from './SlackInterestTermsPanel';
 export interface OrchestratorRemoteSettingsModalProps extends OrchestratorRemoteSettingsSource {
   readonly onClose: () => void;
   readonly brandDisplayName: string;
+  /**
+   * CAN-10646: the default Bot's triggers, read only, as a custom Bot's
+   * settings show them. Given either this or `schedules`, its Slack settings
+   * move into Triggers, as for a custom Bot.
+   */
+  readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  /** CAN-10646: the default Bot's schedules, read only, in Triggers. */
+  readonly schedules?: () => ReactNode;
 }
 export function OrchestratorRemoteSettingsModal({
   onClose,
   brandDisplayName,
+  triggers,
+  schedules,
   ...source
 }: OrchestratorRemoteSettingsModalProps): JSX.Element {
   const draft = useOrchestratorRemoteSettings(source, (error, action) =>
@@ -80,6 +91,13 @@ export function OrchestratorRemoteSettingsModal({
       onClose={onClose}
       testIdPrefix="remote-control-app-advisor"
       slackAgent={ORCHESTRATOR_SLACK_AGENT}
+      // With Bots on, its first tab is a custom Bot's "General", as on desktop.
+      {...(botsEnabled ? { defaultsLabel: BOT_SETTINGS_COPY.generalTab } : {})}
+      {...(triggers === undefined ? {} : { triggers })}
+      {...(schedules === undefined ? {} : { schedules })}
+      {...(triggers === undefined && schedules === undefined
+        ? {}
+        : { slackPlacement: 'triggers' as const })}
       formLayout="flow"
       contentReady={settings !== null}
       loading={

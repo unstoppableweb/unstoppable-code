@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boundedRecord } from '../bounded-record';
 
 import {
   CanopyQueryRequestMetadataSchema,
@@ -83,6 +84,14 @@ export const WORKER_TERMINAL_RECORD_SCHEMA_REVISION = 2;
  */
 export const WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION = 2;
 
+/**
+ * The minor schema revision of `record.apply` that also takes
+ * `presentation.replace` (CAN-9905): the drawer layout is the record's, so
+ * the daemon is its only writer. A client sends `revision: 3` only when the
+ * runtime advertises it; a runtime that predates it keeps no layout.
+ */
+export const WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION = 3;
+
 /** Revision metadata for a binding that integrates records, not an advertisement. */
 export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
@@ -91,7 +100,8 @@ export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
   'worker.terminal.restore': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
   'worker.terminal.kill': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
   'worker.terminal.release': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
-  'worker.terminal.record.apply': WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION,
+  'worker.terminal.record.apply':
+    WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION,
 };
 
 /** Whether an ID fits the bound new terminal IDs and live operations take. */
@@ -976,8 +986,92 @@ const WorkerTerminalRecordStoredIdOpSchema = z.discriminatedUnion('op', [
   ...EXISTING_TERMINAL_OPS,
 ]);
 
+/**
+ * A worktree's drawer presentation (CAN-9905): group order, panes, focus,
+ * split sizes, ordinals and group names, keyed to the record's lineage. It
+ * was main's `terminal-presentation.json`; the record now holds it. Read
+ * back as stored: legacy layouts hold any lengths.
+ */
+export const WorkerTerminalRecordPresentationSchema = z.object({
+  version: z.literal(1),
+  lineage: z.string().min(1).max(512),
+  drawerCollapsed: z.boolean(),
+  groups: z.array(
+    z.object({
+      bindingKey: z.string(),
+      paneOrder: z.array(STORED_TERMINAL_ID),
+      focusedTerminalId: STORED_TERMINAL_ID,
+      splitSizes: z.array(z.number()),
+    }),
+  ),
+  activeGroupId: z.string().nullable(),
+  groupOrdinals: z.record(z.string(), z.number()),
+  nextGroupOrdinal: z.number(),
+  groupCustomNames: z.record(z.string(), z.string()),
+});
+
+/** A layout as `presentation.replace` writes it: every list and map bounded. */
+const WorkerTerminalRecordPresentationWriteSchema = z.object({
+  version: z.literal(1),
+  lineage: z.string().min(1).max(512),
+  drawerCollapsed: z.boolean(),
+  groups: z
+    .array(
+      z.object({
+        bindingKey: z.string(),
+        paneOrder: z
+          .array(STORED_TERMINAL_ID)
+          .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
+        focusedTerminalId: STORED_TERMINAL_ID,
+        splitSizes: z
+          .array(z.number())
+          .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
+      }),
+    )
+    .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
+  activeGroupId: z.string().nullable(),
+  groupOrdinals: boundedRecord(
+    z.record(z.string(), z.number()),
+    WORKER_TERMINAL_RECORD_MAX_TERMINALS,
+  ),
+  nextGroupOrdinal: z.number(),
+  groupCustomNames: boundedRecord(
+    z.record(z.string(), z.string()),
+    WORKER_TERMINAL_RECORD_MAX_TERMINALS,
+  ),
+});
+
+export type WorkerTerminalRecordPresentation = z.output<
+  typeof WorkerTerminalRecordPresentationSchema
+>;
+
+/**
+ * Revision 3 of `record.apply` (CAN-9905): revision 2's ops, and the drawer
+ * layout's: `presentation.replace` replaces the record's whole layout;
+ * `presentation.collapse` sets only whether the drawer is collapsed on the
+ * layout the record holds (none: nothing changes), for a client that has
+ * not read the record's layout yet, as while the daemon was unreachable.
+ */
+const WorkerTerminalRecordPresentationOpSchema = z.discriminatedUnion('op', [
+  z.strictObject({
+    op: z.literal('session.upsert'),
+    session: WorkerTerminalRecordSessionSchema.extend({
+      id: z.string().min(1),
+    }),
+  }),
+  ...EXISTING_TERMINAL_OPS,
+  z.strictObject({
+    op: z.literal('presentation.replace'),
+    presentation: WorkerTerminalRecordPresentationWriteSchema,
+  }),
+  z.strictObject({
+    op: z.literal('presentation.collapse'),
+    drawerCollapsed: z.boolean(),
+  }),
+]);
+
 export type WorkerTerminalRecordOp = z.output<
-  typeof WorkerTerminalRecordOpSchema
+  typeof WorkerTerminalRecordPresentationOpSchema
 >;
 
 export const WorkerTerminalRecordOpenParamsSchema = z.strictObject({
@@ -1029,6 +1123,8 @@ export const WorkerTerminalRecordOpenResultSchema = z
     ),
     terminalCustomNames: terminalNames(z.string()),
     terminals: z.array(WorkerTerminalRecordEntrySchema),
+    /** The record's drawer layout, when one was saved (CAN-9905). */
+    presentation: WorkerTerminalRecordPresentationSchema.optional(),
     import: z
       .object({
         from: z.enum(WORKER_TERMINAL_RECORD_IMPORT_SOURCES),
@@ -1138,7 +1234,10 @@ const RecordApplyFields = {
   sealed: z.strictObject({ reason: WorkerTerminalExitSignalSchema }).optional(),
 };
 
-/** Revision 1 exactly, or revision 2 with its stored-ID session upserts. */
+/**
+ * Revision 1 exactly, revision 2 with its stored-ID session upserts, or
+ * revision 3 with its layout replacements.
+ */
 export const WorkerTerminalRecordApplyParamsSchema = z.union([
   z.strictObject({
     ...RecordApplyFields,
@@ -1151,6 +1250,13 @@ export const WorkerTerminalRecordApplyParamsSchema = z.union([
     revision: z.literal(WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION),
     ops: z
       .array(WorkerTerminalRecordStoredIdOpSchema)
+      .max(WORKER_TERMINAL_RECORD_MAX_OPS),
+  }),
+  z.strictObject({
+    ...RecordApplyFields,
+    revision: z.literal(WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION),
+    ops: z
+      .array(WorkerTerminalRecordPresentationOpSchema)
       .max(WORKER_TERMINAL_RECORD_MAX_OPS),
   }),
 ]);

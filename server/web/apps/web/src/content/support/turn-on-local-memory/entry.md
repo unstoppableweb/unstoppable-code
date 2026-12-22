@@ -2,7 +2,7 @@
 title: 'Turn local memory on or off'
 description: 'Local memory is on by default. Turn Use local memory off or on in Settings > Memory, and see, edit, or delete what agents remember.'
 date: 2026-12-10
-updated: 2026-12-17
+updated: 2026-12-21
 author: mike-standing
 category: agents-and-models
 keywords:
@@ -54,7 +54,7 @@ For how model choices work across the app, see [Choose a model and effort level]
 ## Troubleshooting
 
 - **Nothing is being saved.** Check that **Use local memory** is on. Agents save a note only when something is worth keeping, so ask the agent to "remember this" when you want something saved.
-- **Consolidation fails with an error that the input is too long.** Choose a model with a larger context window for the **Memory** row, or set it back to **Automatic**. Then delete topics and recent notes you don't need. See [How local memory works](/support/agents-and-models/how-local-memory-works).
+- **Consolidation stops because the model's context window is too small, or the input is too long.** Choose a model with a larger context window for the **Memory** row, or set it back to **Automatic**. Your notes stay saved until a run can consolidate them. See [How local memory works](/support/agents-and-models/how-local-memory-works#if-consolidation-cant-run).
 
 ## Next steps
 

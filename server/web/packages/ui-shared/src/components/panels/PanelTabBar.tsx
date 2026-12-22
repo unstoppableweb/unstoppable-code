@@ -1,4 +1,4 @@
-import { ControlButton } from '../../primitives/Button';
+import { Button, ControlButton } from '../../primitives/Button';
 import {
   createContext,
   memo,
@@ -32,6 +32,7 @@ import { HoverCard } from '../../primitives/HoverCard';
 import { ThinkingSpinner } from '../../primitives/ThinkingSpinner';
 import { Tooltip } from '../../primitives/Tooltip';
 import { PanelAddTabButton } from './PanelAddTabButton';
+import { TitlebarIconButton } from '../TitlebarIconButton';
 import {
   edgeHintClearance,
   PanelTabEdgeHints,
@@ -99,6 +100,49 @@ export interface PanelTabBarAddTab {
  */
 export type PanelTabStyle = 'classic' | 'fill';
 
+/** A fill strip's width hold after a pointer close (see `PanelTabBar`). */
+interface PanelTabWidthHold {
+  /** Each unpinned tab's width when the latest pointer close measured it. */
+  readonly widths: ReadonlyMap<string, number>;
+  /** The strip's gap between tabs. */
+  readonly gap: number;
+  /**
+   * Whether the strip was crowded (⌄ shown) when the hold began. ⌄ keeps
+   * that state while held: hiding it would widen the strip's viewport and
+   * move the tabs under the pointer.
+   */
+  readonly crowdedAtStart: boolean;
+  /**
+   * The unpinned strip's outer width when the hold began: its cap while
+   * held, so a control beside the strip going (quick add follows the
+   * selected tab's kind) never widens the viewport under the pointer. It can
+   * still shrink for a control that appears.
+   */
+  readonly stripWrapWidth: number | null;
+  /**
+   * Whether quick add was shown when the hold began. One that would appear
+   * while held (a close selects a terminal) waits for the hold to end, so it
+   * never takes the place of the next close button under the pointer.
+   */
+  readonly quickAddAtStart: boolean;
+  /**
+   * Each pointer-closed tab, the room its close frees (its width plus one
+   * gap), and where that room is kept: after the tabs when a tab to its
+   * right slides into its place, before them when it was the last tab, so
+   * the tabs to its left slide right instead. Either way the strip's content
+   * width, and so its scroll offset, stays put.
+   */
+  readonly freedByClosedTab: ReadonlyMap<
+    string,
+    {
+      readonly px: number;
+      readonly side: 'leading' | 'trailing';
+      /** The tabs when the close was asked for (see the release effect). */
+      readonly tabsAtClose: readonly PanelTabModel[];
+    }
+  >;
+}
+
 export interface PanelTabBarProps {
   groupId: string;
   /** Tabs in display order. */
@@ -111,6 +155,10 @@ export interface PanelTabBarProps {
   onSelectTab: (groupId: string, panelId: string) => void;
   /** Matches {@link PanelIntentCallbacks.onCloseTab}. */
   onCloseTab: (groupId: string, panelId: string) => void;
+  /** Matches {@link PanelIntentCallbacks.onCloseTabs}. */
+  onCloseTabs?: (groupId: string, panelIds: readonly string[]) => void;
+  /** Matches {@link PanelIntentCallbacks.canBatchCloseTab}. */
+  canBatchCloseTab?: ((tab: PanelTabModel) => boolean) | undefined;
   /** Host-neutral intent to open a tab; never selects or moves focus. */
   onTabIntent?: (
     groupId: string,
@@ -237,6 +285,11 @@ export interface PanelTabBarProps {
     panelId: string,
     clientX: number,
     clientY: number,
+    /**
+     * The strip's selection, when the tab right-clicked is in a selection of
+     * two or more; the menu then acts on the selection.
+     */
+    selectedPanelIds?: readonly string[],
   ) => void;
 }
 
@@ -573,9 +626,17 @@ function PanelTabWithHoverCard({
  * tab keeps its content width and the others share the rest, Chrome-style
  * (panels.css), down to a square tile that shows only the tab's number or
  * status glyph. Past that the strip scrolls.
- * Closing a tab with the pointer holds the remaining unpinned tabs at their
- * widths until the pointer leaves the strip, so the next tab's close button
- * lands under the pointer, as in Chrome.
+ * Closing a tab with the pointer (its close button, or a middle-click) holds
+ * every remaining unpinned tab, the selected one included, at its width
+ * until the pointer leaves the strip, so the next tab's close button lands
+ * under the pointer, as in Chrome. While held, the room closed tabs freed
+ * stays in the strip (after the tabs, or before them for the last tab, so
+ * the tabs to its left slide right into place), so the scroll offset never
+ * shifts; the selected tab is revealed once the hold ends.
+ *
+ * Closing gestures: the close button, a middle-click, and `Delete` or
+ * `Backspace` on a focused tab, each offered only where the close button
+ * is (never on pinned or busy tabs, or tabs the host refuses).
  *
  * Each tab is a `role="tab"` element (a div, not a `<button>`, because the
  * per-tab close affordance is a real button and buttons must not nest).
@@ -603,6 +664,8 @@ function PanelTabBarComponent({
   draggable = true,
   onSelectTab,
   onCloseTab,
+  onCloseTabs,
+  canBatchCloseTab,
   onTabIntent,
   canCloseTab,
   canDragTab,
@@ -643,6 +706,13 @@ function PanelTabBarComponent({
     ) : null;
   const fill = tabStyle === 'fill';
   const [focusedPanelId, setFocusedPanelId] = useState<string | null>(null);
+  // ⌘/Ctrl+Click and ⇧+Click selection. Local to the strip: it never selects
+  // a pinned tab or one the host refuses to close, and it goes when its
+  // anchor tab does.
+  const [selection, setSelection] = useState<{
+    readonly ids: readonly string[];
+    readonly anchor: string;
+  } | null>(null);
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   // Two scroll strips, each with its own wheel/overflow/thumb hook: pinned
   // tabs render in a left-anchored, bounded strip; unpinned tabs own the
@@ -747,6 +817,159 @@ function PanelTabBarComponent({
   const unpinnedTabs = tabs.filter((tab) => tab.pinned !== true);
   const hasPinnedStrip = pinnedTabs.length > 0;
   const pinnedCount = pinnedTabs.length;
+
+  // Fill tabs only. The width hold after a pointer close (see the component
+  // doc): applies while every remaining unpinned tab is one it measured.
+  const [widthHold, setWidthHold] = useState<PanelTabWidthHold | null>(null);
+  const activeWidthHold =
+    fill &&
+    widthHold !== null &&
+    unpinnedTabs.every((tab) => widthHold.widths.has(tab.panelId))
+      ? widthHold
+      : null;
+  // A tab it did not measure (one just added) ends the hold for good, so a
+  // later close (with the pointer still on the strip) never brings the old
+  // widths back.
+  const hasUnmeasuredTab =
+    widthHold !== null &&
+    unpinnedTabs.some((tab) => !widthHold.widths.has(tab.panelId));
+  // One update for both rules, so a new tab's release always wins. A close
+  // the host refused (the tabs updated with that tab still there) gives up
+  // its room, so a later close of the same tab by other means never brings
+  // back a spacer for it.
+  useEffect(() => {
+    if (widthHold === null) return;
+    if (hasUnmeasuredTab) {
+      setWidthHold(null);
+      return;
+    }
+    const refused = [...widthHold.freedByClosedTab].filter(
+      ([panelId, freed]) =>
+        tabs !== freed.tabsAtClose &&
+        tabs.some((tab) => tab.panelId === panelId),
+    );
+    if (refused.length === 0) return;
+    const freedByClosedTab = new Map(widthHold.freedByClosedTab);
+    for (const [panelId] of refused) freedByClosedTab.delete(panelId);
+    setWidthHold({ ...widthHold, freedByClosedTab });
+  }, [tabs, widthHold, hasUnmeasuredTab]);
+  const widthHoldActiveRef = useRef(false);
+  widthHoldActiveRef.current = activeWidthHold !== null;
+  // The room the held closes freed, counted once each closed tab is gone
+  // (a host can refuse a close). Each spacer's own gap supplies one gap.
+  let heldLeadingPx = 0;
+  let heldTrailingPx = 0;
+  if (activeWidthHold !== null) {
+    for (const [panelId, freed] of activeWidthHold.freedByClosedTab) {
+      if (unpinnedTabs.some((tab) => tab.panelId === panelId)) continue;
+      if (freed.side === 'leading') heldLeadingPx += freed.px;
+      else heldTrailingPx += freed.px;
+    }
+  }
+  const heldSpacerWidth = (freedPx: number): number =>
+    activeWidthHold !== null && freedPx > 0
+      ? Math.max(0, freedPx - activeWidthHold.gap)
+      : 0;
+  const heldLeadingSpacerPx = heldSpacerWidth(heldLeadingPx);
+  const heldTrailingSpacerPx = heldSpacerWidth(heldTrailingPx);
+  // The selected tab when the hold began: if a close selects another, it is
+  // revealed once the hold ends (the hold skips reveals).
+  const activeAtHoldStartRef = useRef<string | null>(null);
+  // The pointer type of the press that led to the latest close gesture.
+  const closePointerTypeRef = useRef<string | null>(null);
+
+  /**
+   * Starts or extends the hold for a pointer close of `panelId`: measures
+   * every unpinned tab, the selected one included (left free, it would grow
+   * into the room and push the next close button away), and records the room
+   * the close frees and the side it is kept on (see `PanelTabWidthHold`).
+   */
+  const holdWidthsForPointerClose = (panelId: string): void => {
+    if (!fill) return;
+    // Only a pointer that rests on the strip (a mouse): touch and pen leave
+    // the strip before their click, so nothing would end the hold.
+    if (closePointerTypeRef.current !== 'mouse') return;
+    const index = unpinnedTabs.findIndex((tab) => tab.panelId === panelId);
+    if (index === -1) return;
+    const strip = unpinnedScroll.ref.current;
+    const view = strip?.ownerDocument.defaultView;
+    const gap =
+      strip && view
+        ? Number.parseFloat(view.getComputedStyle(strip).columnGap) || 0
+        : 0;
+    const widths = new Map<string, number>();
+    for (const tab of unpinnedTabs) {
+      const element = tabElementsRef.current.get(tab.panelId);
+      if (element) {
+        widths.set(tab.panelId, element.getBoundingClientRect().width);
+      }
+    }
+    if (activeWidthHold === null) activeAtHoldStartRef.current = activePanelId;
+    const freedByClosedTab = new Map(activeWidthHold?.freedByClosedTab ?? []);
+    freedByClosedTab.set(panelId, {
+      px: (widths.get(panelId) ?? 0) + gap,
+      side: index < unpinnedTabs.length - 1 ? 'trailing' : 'leading',
+      tabsAtClose: tabs,
+    });
+    setWidthHold({
+      widths,
+      gap,
+      freedByClosedTab,
+      crowdedAtStart: activeWidthHold?.crowdedAtStart ?? stripState.crowded,
+      stripWrapWidth:
+        activeWidthHold?.stripWrapWidth ??
+        strip?.parentElement?.getBoundingClientRect().width ??
+        null,
+      quickAddAtStart:
+        activeWidthHold?.quickAddAtStart ?? addTab?.quickAdd !== undefined,
+    });
+  };
+
+  /**
+   * Whether a single-tab close gesture (middle-click, `Delete`) may close
+   * `tab`: the same tabs the close button is offered on. Pinned tabs have
+   * no close button, and a busy tab withholds it while its work runs.
+   */
+  // Render-safe: pinned and host-refused tabs (and ones a batch would leave
+  // open) never count as selected. Busy tabs are skipped when the gesture
+  // runs, as they are for the close button.
+  const tabSelectable = (tab: PanelTabModel): boolean =>
+    tab.pinned !== true &&
+    (canCloseTab ? canCloseTab(tab) : true) &&
+    (canBatchCloseTab ? canBatchCloseTab(tab) : true);
+  // Closed tabs leave the selection; it goes with its anchor or its last tab.
+  if (selection !== null) {
+    const present = selection.ids.filter((id) =>
+      tabs.some((tab) => tab.panelId === id),
+    );
+    if (
+      present.length === 0 ||
+      !tabs.some((tab) => tab.panelId === selection.anchor)
+    ) {
+      setSelection(null);
+    } else if (present.length !== selection.ids.length) {
+      setSelection({ anchor: selection.anchor, ids: present });
+    }
+  }
+  const selectedIds =
+    selection === null
+      ? []
+      : tabs
+          .filter(
+            (tab) => selection.ids.includes(tab.panelId) && tabSelectable(tab),
+          )
+          .map((tab) => tab.panelId);
+  const bulkSelected = selectedIds.length >= 2 ? selectedIds : [];
+
+  const tabClosableByGesture = (tab: PanelTabModel): boolean => {
+    if (tab.pinned === true) return false;
+    if (canCloseTab && !canCloseTab(tab)) return false;
+    const element = tabElementsRef.current.get(tab.panelId);
+    return (
+      element?.querySelector(`[${PANEL_TAB_BUSY_ATTRIBUTE}]`) == null &&
+      element?.hasAttribute(PANEL_TAB_BUSY_ATTRIBUTE) !== true
+    );
+  };
 
   // The bar itself: live reorder measures the title row from it.
   const barRef = useRef<HTMLDivElement>(null);
@@ -931,6 +1154,13 @@ function PanelTabBarComponent({
     const isActivePinned = pinnedTabs.some(
       (tab) => tab.panelId === activePanelId,
     );
+
+    // While widths are held the unpinned strip stays put, so the next close
+    // button stays under the pointer; the hold ends when the pointer leaves.
+    // The pinned strip is not held and reveals as usual.
+    if (widthHoldActiveRef.current && !isActivePinned) {
+      return true;
+    }
     const activeStripTabs = isActivePinned ? pinnedTabs : unpinnedTabs;
 
     // A one-tab strip cannot overflow horizontally, so revealing it cannot
@@ -1015,6 +1245,46 @@ function PanelTabBarComponent({
     // Only on a width change; selection and insertion are handled above.
   }, [unpinnedWidth, pinnedWidth]);
 
+  // When the tab count changes, the selected tab's reveal (above) can
+  // scroll away a different tab that has focus (a keyboard close moves focus
+  // to the next tab while the selection stays). Bring the focused strip tab
+  // back into view. Runs after the reveals; scrolls only, never moves focus.
+  const revealFocusedStripTab = (): void => {
+    const focused = barRef.current?.ownerDocument.activeElement;
+    if (!focused) return;
+    // Found among this bar's own tabs (no instanceof: a pulled-out window's
+    // elements belong to its own document's constructors).
+    const tab = [...tabElementsRef.current.values()].find(
+      (element) => element === focused,
+    );
+    const strip = tab?.closest<HTMLDivElement>('.canopy-panel-tab-strip');
+    if (!tab || !strip) return;
+    // The hold keeps the unpinned strip still; its end reveals instead.
+    if (widthHoldActiveRef.current && strip === unpinnedStripRef.current) {
+      return;
+    }
+    scrollTabIntoView(strip, tab);
+  };
+  useLayoutEffect(() => {
+    revealFocusedStripTab();
+  }, [tabs.length]);
+
+  // The hold skips reveals. When it ends, a tab its closes selected is
+  // revealed then, as a selection would have been, and a focused strip tab
+  // is brought back into view after it, so focus stays visible. A keyboard
+  // close that ends the hold drops this (see `handleTabKeyDown`).
+  const widthHoldActive = activeWidthHold !== null;
+  useLayoutEffect(() => {
+    if (widthHoldActive) return;
+    const startedOn = activeAtHoldStartRef.current;
+    activeAtHoldStartRef.current = null;
+    if (startedOn !== null && startedOn !== activePanelId) revealActiveTab();
+    // Always, after the hold's spacers are gone (they can shift the tabs),
+    // including when a keyboard close ended the hold.
+    revealFocusedStripTab();
+    // Only when a hold ends; selection is handled above.
+  }, [widthHoldActive]);
+
   // Post-paint fallback for worktree navigation: the grid host sizes each
   // group's leaf (and thus its tab strip) in its OWN layout effect, which React
   // runs AFTER this portaled child's layout effect. So on navigation the
@@ -1084,10 +1354,159 @@ function PanelTabBarComponent({
     tabElementsRef.current.get(tab.panelId)?.focus();
   };
 
+  // A ⌘/Ctrl or ⇧ click changes the selection instead of selecting the tab;
+  // answers whether it did.
+  const selectFromClick = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    tab: PanelTabModel,
+  ): boolean => {
+    const toggle = event.metaKey || event.ctrlKey;
+    if (!toggle && !event.shiftKey) return false;
+    event.preventDefault();
+    const usable = (candidate: PanelTabModel): boolean =>
+      tabSelectable(candidate) && tabClosableByGesture(candidate);
+    if (event.shiftKey) {
+      const anchor =
+        selection?.anchor ?? activePanelId ?? tabs[0]?.panelId ?? tab.panelId;
+      const from = tabs.findIndex((candidate) => candidate.panelId === anchor);
+      const to = tabs.findIndex(
+        (candidate) => candidate.panelId === tab.panelId,
+      );
+      if (from === -1 || to === -1) return true;
+      const [start, end] = from <= to ? [from, to] : [to, from];
+      setSelection({
+        anchor,
+        ids: tabs
+          .slice(start, end + 1)
+          .filter(usable)
+          .map((candidate) => candidate.panelId),
+      });
+      return true;
+    }
+    // The first toggle starts from the tab already selected.
+    const base =
+      selection?.ids ??
+      tabs
+        .filter(
+          (candidate) =>
+            candidate.panelId === activePanelId && usable(candidate),
+        )
+        .map((candidate) => candidate.panelId);
+    const ids = base.includes(tab.panelId)
+      ? base.filter((id) => id !== tab.panelId)
+      : usable(tab)
+        ? [...base, tab.panelId]
+        : base;
+    setSelection({ anchor: tab.panelId, ids });
+    return true;
+  };
+
+  // Closes the selection in one batch, as the host closes Close others.
+  // The selection stays until its tabs go (render-time pruning), so a close
+  // the person cancels (a schedule warning) keeps it.
+  const closeSelection = (): void => {
+    const ids = bulkSelected;
+    if (ids.length === 0) return;
+    if (onCloseTabs) {
+      onCloseTabs(groupId, ids);
+      return;
+    }
+    for (const panelId of ids) onCloseTab(groupId, panelId);
+  };
+
+  // The bar unmounts with the selection: its focus moves to the selected
+  // tab, or the first tab that stays, before then.
+  // Set when a close takes every tab the focus could go to: the strip
+  // focuses the tab that replaces them once it mounts.
+  const refocusAfterCloseRef = useRef(false);
+  const focusStripTab = (exclude: readonly string[]): void => {
+    const target =
+      tabs.find(
+        (tab) =>
+          tab.panelId === activePanelId && !exclude.includes(tab.panelId),
+      ) ?? tabs.find((tab) => !exclude.includes(tab.panelId));
+    const element =
+      target === undefined
+        ? undefined
+        : tabElementsRef.current.get(target.panelId);
+    if (!target || !element) {
+      refocusAfterCloseRef.current = true;
+      return;
+    }
+    setFocusedPanelId(target.panelId);
+    element.focus({ preventScroll: true });
+  };
+
+  useEffect(() => {
+    if (!refocusAfterCloseRef.current || activePanelId === null) return;
+    const element = tabElementsRef.current.get(activePanelId);
+    if (!element) return;
+    refocusAfterCloseRef.current = false;
+    // Only while focus is nowhere; the person may have moved on.
+    const focused = element.ownerDocument.activeElement;
+    if (focused !== null && focused !== element.ownerDocument.body) return;
+    setFocusedPanelId(activePanelId);
+    element.focus({ preventScroll: true });
+  }, [activePanelId, tabs]);
+
+  // Esc clears the selection from a tab or the selection bar. An open menu
+  // (the tab's own context menu keeps focus on the tab) takes it first.
+  const clearSelectionOnEscape = (
+    event: ReactKeyboardEvent<HTMLElement>,
+  ): boolean => {
+    if (
+      event.key !== 'Escape' ||
+      selection === null ||
+      event.currentTarget.ownerDocument.querySelector(
+        '.canopy-floating-menu',
+      ) !== null
+    ) {
+      return false;
+    }
+    event.preventDefault();
+    setSelection(null);
+    return true;
+  };
+
   const handleTabKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
     index: number,
   ): void => {
+    if (clearSelectionOnEscape(event)) return;
+    if (
+      (event.key === 'Delete' || event.key === 'Backspace') &&
+      !event.repeat &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      bulkSelected.includes(tabs[index].panelId) &&
+      // As for a group's only tab, a selection of every tab is not closed
+      // from the keyboard: the group can go with it, leaving focus nowhere.
+      // Close N and the menu still close it.
+      tabs.some((candidate) => !bulkSelected.includes(candidate.panelId))
+    ) {
+      event.preventDefault();
+      // Focus goes to the nearest tab that stays, before the batch closes.
+      const stays = (candidate: PanelTabModel | undefined): boolean =>
+        candidate !== undefined && !bulkSelected.includes(candidate.panelId);
+      let next: PanelTabModel | undefined;
+      for (let step = 1; step < tabs.length && next === undefined; step += 1) {
+        const right = tabs[index + step];
+        const left = tabs[index - step];
+        if (stays(right)) next = right;
+        else if (stays(left)) next = left;
+      }
+      const nextElement =
+        next === undefined
+          ? undefined
+          : tabElementsRef.current.get(next.panelId);
+      if (next && nextElement) {
+        setFocusedPanelId(next.panelId);
+        nextElement.focus();
+      }
+      closeSelection();
+      return;
+    }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
       const delta = event.key === 'ArrowLeft' ? -1 : 1;
@@ -1098,6 +1517,43 @@ function PanelTabBarComponent({
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       onSelectTab(groupId, tabs[index].panelId);
+    } else if (
+      (event.key === 'Delete' || event.key === 'Backspace') &&
+      // One press closes one tab: a held key's repeats land on the tab that
+      // focus just moved to and would close it too.
+      !event.repeat &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      // Closes the focused tab, as its close button would; never starts the
+      // width hold, which is for a pointer resting on the strip.
+      const target = tabs[index];
+      // A group's only tab is not closed from the keyboard: its group can go
+      // with it, leaving focus nowhere. Its close button and menu still do.
+      const successor = tabs[index + 1] ?? tabs[index - 1];
+      if (successor === undefined || !tabClosableByGesture(target)) return;
+      event.preventDefault();
+      // Switching to the keyboard ends any pointer hold: widths re-share and
+      // the strip reveals the focused tab as usual. The hold's deferred
+      // selected-tab reveal is dropped, so it cannot scroll focus away.
+      if (widthHold !== null) {
+        activeAtHoldStartRef.current = null;
+        setWidthHold(null);
+      }
+      // Focus moves first, to the tab that will take its place (its right
+      // neighbor, else its left one). It never waits on the close, so a
+      // refused, canceled or late close cannot move focus later.
+      const successorElement = tabElementsRef.current.get(successor.panelId);
+      if (successorElement) {
+        setFocusedPanelId(successor.panelId);
+        successorElement.focus();
+        const strip = successorElement.closest<HTMLDivElement>(
+          '.canopy-panel-tab-strip',
+        );
+        if (strip) scrollTabIntoView(strip, successorElement);
+      }
+      onCloseTab(groupId, target.panelId);
     }
   };
 
@@ -1180,11 +1636,15 @@ function PanelTabBarComponent({
               data-testid={`panel-tab-close-${tab.panelId}`}
               {...closeLabelProps(tab, title)}
               tabIndex={-1}
+              onPointerDown={(event): void => {
+                closePointerTypeRef.current = event.pointerType;
+              }}
               onClick={(event: ReactMouseEvent<HTMLButtonElement>): void => {
-                // Closing must not also select the tab. The remaining tabs
-                // re-share the row at once; while it is crowded the last tab
-                // stays at the end of the row, under the pointer.
+                // Closing must not also select the tab.
                 event.stopPropagation();
+                // `detail` counts pointer clicks; keyboard activation reports
+                // 0 and has no pointer to keep a target under.
+                if (event.detail > 0) holdWidthsForPointerClose(tab.panelId);
                 onCloseTab(groupId, tab.panelId);
               }}
             >
@@ -1270,6 +1730,11 @@ function PanelTabBarComponent({
     const hoverCard =
       isActive || tabIsPinned ? null : (renderTabHoverCard?.(tab) ?? null);
 
+    // Held at its measured width after a pointer close (fill tabs only).
+    const heldWidth = tabIsPinned
+      ? undefined
+      : activeWidthHold?.widths.get(tab.panelId);
+
     const classNames = ['canopy-panel-tab'];
     // Click autocapture reads a tab's text past a mask on its children.
     if (privateTitle) classNames.push(AUTOCAPTURE_IGNORE_CLASS);
@@ -1334,9 +1799,40 @@ function PanelTabBarComponent({
             tabElementsRef.current.delete(tab.panelId);
           }
         }}
-        onClick={(): void => {
+        style={
+          heldWidth === undefined
+            ? undefined
+            : {
+                flexGrow: 0,
+                flexShrink: 0,
+                flexBasis: heldWidth,
+                width: heldWidth,
+                minWidth: heldWidth,
+                maxWidth: heldWidth,
+              }
+        }
+        data-bulk-selected={
+          selectedIds.includes(tab.panelId) ? 'true' : undefined
+        }
+        onClick={(event): void => {
           setFocusedPanelId(tab.panelId);
+          if (selectFromClick(event, tab)) return;
+          // A plain click ends any selection and selects the tab, as before.
+          setSelection(null);
           onSelectTab(groupId, tab.panelId);
+        }}
+        // A middle-press would start the browser's autoscroll.
+        onMouseDown={(event): void => {
+          if (event.button === 1) event.preventDefault();
+        }}
+        // Middle-click closes the tab, as its close button does.
+        onAuxClick={(event): void => {
+          if (event.button !== 1 || !tabClosableByGesture(tab)) return;
+          event.preventDefault();
+          // A middle button is always a mouse.
+          closePointerTypeRef.current = 'mouse';
+          holdWidthsForPointerClose(tab.panelId);
+          onCloseTab(groupId, tab.panelId);
         }}
         onKeyDown={(event): void => {
           handleTabKeyDown(event, fullIndex);
@@ -1350,6 +1846,7 @@ function PanelTabBarComponent({
                   tab.panelId,
                   event.clientX,
                   event.clientY,
+                  ...(bulkSelected.includes(tab.panelId) ? [bulkSelected] : []),
                 );
               }
             : undefined
@@ -1616,7 +2113,27 @@ function PanelTabBarComponent({
         {hasPinnedStrip && unpinnedTabs.length > 0 ? (
           <div className="canopy-panel-tab-pinned-divider" aria-hidden="true" />
         ) : null}
-        <div className="canopy-panel-tab-strip-wrap canopy-panel-tab-strip-wrap-unpinned">
+        <div
+          className="canopy-panel-tab-strip-wrap canopy-panel-tab-strip-wrap-unpinned"
+          style={
+            activeWidthHold?.stripWrapWidth == null
+              ? undefined
+              : {
+                  // Never wider than when the hold began, so a control that
+                  // goes cannot widen the viewport; it may still narrow from
+                  // the right for one that appears, which leaves the scroll
+                  // offset, and so the tabs, where they are.
+                  flexGrow: 0,
+                  flexBasis: activeWidthHold.stripWrapWidth,
+                  maxWidth: activeWidthHold.stripWrapWidth,
+                }
+          }
+          onPointerLeave={
+            fill && widthHold !== null
+              ? (): void => setWidthHold(null)
+              : undefined
+          }
+        >
           {
             <>
               <div
@@ -1657,20 +2174,95 @@ function PanelTabBarComponent({
             aria-orientation="horizontal"
             data-testid={`panel-tab-strip-${groupId}`}
           >
+            {/* While widths are held, the room closed tabs freed stays in
+                the strip (see `PanelTabWidthHold`), so its scroll offset
+                never shifts the tabs under the pointer. */}
+            {heldLeadingSpacerPx > 0 ? (
+              <div
+                aria-hidden="true"
+                className="shrink-0"
+                data-testid={`panel-tab-hold-spacer-leading-${groupId}`}
+                style={{
+                  flexBasis: heldLeadingSpacerPx,
+                  width: heldLeadingSpacerPx,
+                }}
+              />
+            ) : null}
             {unpinnedTabs.map((tab) => renderTab(tab))}
+            {heldTrailingSpacerPx > 0 ? (
+              <div
+                aria-hidden="true"
+                className="shrink-0"
+                data-testid={`panel-tab-hold-spacer-${groupId}`}
+                style={{
+                  flexBasis: heldTrailingSpacerPx,
+                  width: heldTrailingSpacerPx,
+                }}
+              />
+            ) : null}
           </div>
           {/* The selected tab keeps a 96px floor; the hints leave it room. */}
           {fill ? null : (
             <PanelTabEdgeHints hidden={hiddenRunning} minTabWidth={96} />
           )}
         </div>
-        {addTab ? (
-          <PanelAddTabButton groupId={groupId} addTab={addTab} />
+        {bulkSelected.length > 0 ? (
+          <div
+            role="group"
+            aria-label="Selected tab actions"
+            onKeyDown={(event): void => {
+              if (clearSelectionOnEscape(event)) focusStripTab([]);
+            }}
+            className="flex shrink-0 items-center gap-1 pr-1"
+            data-testid={`panel-tab-selection-bar-${groupId}`}
+          >
+            <span
+              className="px-1.5 text-xs tabular-nums fg-secondary"
+              data-testid={`panel-tab-selection-count-${groupId}`}
+            >
+              {bulkSelected.length} selected
+            </span>
+            <Button
+              variant="secondary"
+              size="compact"
+              data-testid={`panel-tab-selection-close-${groupId}`}
+              onClick={(): void => {
+                focusStripTab(bulkSelected);
+                closeSelection();
+              }}
+            >
+              Close {bulkSelected.length}
+            </Button>
+            <TitlebarIconButton
+              surface="panelTabStrip"
+              icon={CloseMediumIcon}
+              aria-label="Cancel selection"
+              title="Cancel selection"
+              data-testid={`panel-tab-selection-clear-${groupId}`}
+              onClick={(): void => {
+                focusStripTab([]);
+                setSelection(null);
+              }}
+            />
+          </div>
+        ) : addTab ? (
+          <PanelAddTabButton
+            groupId={groupId}
+            addTab={
+              activeWidthHold !== null &&
+              !activeWidthHold.quickAddAtStart &&
+              addTab.quickAdd !== undefined
+                ? { ...addTab, quickAdd: undefined }
+                : addTab
+            }
+          />
         ) : null}
         {tabs.length > 0 ? (
           <PanelTabListButton
             rootRef={listRootRef}
-            hidden={fill && !stripState.crowded}
+            hidden={
+              fill && !(activeWidthHold?.crowdedAtStart ?? stripState.crowded)
+            }
             unreadOutOfView={fill && stripState.unreadOutOfView}
             groupId={groupId}
             tabs={tabs}
@@ -1692,6 +2284,8 @@ function PanelTabBarComponent({
               }
             }}
             onCloseTab={onCloseTab}
+            {...(onCloseTabs ? { onCloseTabs } : {})}
+            {...(canBatchCloseTab ? { canBatchCloseTab } : {})}
             {...(canCloseTab ? { canCloseTab } : {})}
             renderIcon={(tab, position): ReactNode => (
               // Drawn as the strip draws it: the same style and number.

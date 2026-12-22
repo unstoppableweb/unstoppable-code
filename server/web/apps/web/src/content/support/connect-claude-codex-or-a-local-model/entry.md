@@ -2,7 +2,7 @@
 title: 'Connect your AI models'
 description: 'Sign in to Claude, Codex, or Cursor in Settings under Providers, run hosted models on AI credits, connect an AI gateway, or set up Ollama.'
 date: 2026-10-05
-updated: 2026-12-17
+updated: 2026-12-22
 author: aaron-quirk
 category: agents-and-models
 keywords:
@@ -59,7 +59,7 @@ To get credits and see what happens when a provider limit runs out, see [AI cred
 
 ## Connect an AI gateway
 
-Select **AI gateway** ("Use models through your own gateway.") on the **Providers** page, then choose your gateway and enter its API key. For the full steps, see [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
+Select **AI gateway** ("Use models through your own gateway.") on the **Providers** page. Select **Add gateway** if you see it, then choose your gateway and enter its API key. You can add up to 10 while signed in. For the full steps, see [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
 
 ## Set up Ollama for local models
 

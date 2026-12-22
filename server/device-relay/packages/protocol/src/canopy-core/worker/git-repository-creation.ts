@@ -25,7 +25,7 @@ export const WorkerGitRepositoryCreationErrorSchema =
       .optional(),
   });
 
-/** Desktop in-process only (CAN-4096); not a daemon registration or route. */
+/** Desktop stages one binding. The same-host daemon consumes it (CAN-9912). */
 export const WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.repository.initialize': defineCanopyInstruction({

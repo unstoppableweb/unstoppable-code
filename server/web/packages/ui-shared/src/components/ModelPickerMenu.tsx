@@ -1,6 +1,9 @@
 'use client';
 
-import { ModelPickerTriggerControl } from './ModelPickerTriggerControl';
+import {
+  ModelPickerTriggerControl,
+  TRIGGER_ICON_SLOT_PX,
+} from './ModelPickerTriggerControl';
 
 import {
   Fragment,
@@ -973,9 +976,6 @@ function sectionIconProvider(option: ModelCatalogOption): string {
   if (vendor) return vendor;
   return 'other';
 }
-
-/** The capsule trigger's icon plus its inset: 16px glyph and 6px gap. */
-const TRIGGER_ICON_SLOT_PX = 22;
 
 /** Room left in a flex row after its items and gaps (never negative). */
 function fitContainerSpareWidth(container: HTMLElement): number {

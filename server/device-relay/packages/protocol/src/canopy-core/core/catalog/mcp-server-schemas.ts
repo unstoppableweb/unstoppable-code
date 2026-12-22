@@ -5,6 +5,7 @@ import { boundedRecord } from '../../bounded-record';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import { CanopyJsonValueSchema } from '../../errors';
 import { CoreWorkspaceContextSelectionSchema } from '../workspace/context';
+import { CoreWorkspaceRecordsWorkspaceIdSchema } from '../workspaceRecords/registry';
 
 /** Device MCP server and config identifier pattern (mirrors SAFE_ID_RE). */
 export const SAFE_MCP_SERVER_ID_PATTERN = /^[a-f0-9-]+$/;
@@ -123,11 +124,12 @@ export type CatalogMcpServerFileView = z.output<typeof McpServerFileViewSchema>;
 
 /**
  * The `get` and `index.list` replies carry every value a saved server holds
- * (CAN-10371). Neither main's writer (`saveMcpServer`, which validates no
- * length) nor the stored-file check (`normalizePersistedMcpServerFile`,
- * types only) nor the stored index bounds a value, so a string is bounded
- * only by the transport's message cap (`CANOPY_MAX_MESSAGE_BYTES`), and
- * lists, records and config ids by that same message size. Saves keep the
+ * (CAN-10371). Neither main's former writer (deleted in CAN-10242 W2b; it
+ * validated no length, so older files may hold any) nor the stored-file
+ * check (`normalizePersistedMcpServerFile`, types only) nor the stored index
+ * bounds a value, so a string is bounded only by the transport's message
+ * cap (`CANOPY_MAX_MESSAGE_BYTES`), and lists, records and config ids by that
+ * same message size. Saves keep the
  * narrower bounds above. Exceptions: a server id keeps 256, the most a
  * server file name holds; names and descriptions are truncated by the
  * daemon to the save bounds, so a view saves back.
@@ -531,11 +533,19 @@ export const CatalogMcpServerSaveResultSchema = McpServerFileViewSchema;
 /**
  * Minor schema revision 2 of `core.catalog.mcpServer.delete` (protocol rule
  * 5, CAN-10242): a caller that sends `revision: 2` may send a
- * `precondition` and a `scopeFence`. The result is `{}` in both revisions. Main sends it only
+ * `precondition` and a `scopeFence`. The result is `{}` in every revision. Main sends it only
  * to a daemon that advertises the revision; an older daemon's strict params
  * refuse it.
  */
 export const CORE_CATALOG_MCP_SERVER_DELETE_REVISION = 2;
+
+/**
+ * Minor schema revision 3 of `core.catalog.mcpServer.delete` (CAN-10242):
+ * revision 2 plus the scope fence's optional `project`. Main sends it only to
+ * a daemon that advertises it; to one that advertises only revision 2 it
+ * sends that revision's fence, without `project`.
+ */
+export const CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION = 3;
 
 /** The `lstat` identity of a live `server-<id>.json` (single-link regular file). */
 export const CatalogMcpServerLeafIdentitySchema =
@@ -565,7 +575,7 @@ export type CatalogMcpServerDeletePrecondition = z.output<
  * the requested scope (null when scoping is off). Any difference refuses,
  * changing nothing.
  */
-export const CatalogMcpServerDeleteScopeFenceSchema = z.strictObject({
+const deleteScopeFenceFields = {
   accountId: z.string().min(1).max(512).nullable(),
   // A restarted core repeats an earlier epoch and revision, never this.
   instanceId: z.string().min(1).max(512),
@@ -573,13 +583,38 @@ export const CatalogMcpServerDeleteScopeFenceSchema = z.strictObject({
   accountEpoch: z.number().int().nonnegative(),
   revision: z.number().int().nonnegative(),
   context: CoreWorkspaceContextSelectionSchema.nullable(),
+};
+export const CatalogMcpServerDeleteScopeFenceSchema = z.strictObject(
+  deleteScopeFenceFields,
+);
+
+/**
+ * The calling project's saved owner as the caller last checked it (revision
+ * 3): the workspace whose `workspace.json` records it, and that owner. The
+ * core reads that manifest when the delete commits and refuses unless it
+ * reads and records the same Personal or organization owner.
+ */
+export const CatalogMcpServerDeleteProjectOwnerSchema = z.strictObject({
+  projectId: CoreWorkspaceRecordsWorkspaceIdSchema,
+  owner: CoreWorkspaceContextSelectionSchema,
 });
+export type CatalogMcpServerDeleteProjectOwner = z.output<
+  typeof CatalogMcpServerDeleteProjectOwnerSchema
+>;
+
+/** Revision 3's fence: revision 2's, with the optional `project`. */
+export const CatalogMcpServerDeleteOwnerScopeFenceSchema = z.strictObject({
+  ...deleteScopeFenceFields,
+  project: CatalogMcpServerDeleteProjectOwnerSchema.optional(),
+});
+/** Either revision's fence; only revision 3's may carry `project`. */
 export type CatalogMcpServerDeleteScopeFence = z.output<
-  typeof CatalogMcpServerDeleteScopeFenceSchema
+  typeof CatalogMcpServerDeleteOwnerScopeFenceSchema
 >;
 
 const deleteServerId = z.string().min(1).regex(SAFE_MCP_SERVER_ID_PATTERN);
-// Only a request marked `revision: 2` may carry its fields.
+// Only a request marked `revision: 2` or `3` may carry their fields, and only
+// `revision: 3` a fence's `project`.
 export const CatalogMcpServerDeleteParamsSchema = z.union([
   z.strictObject({
     serverId: deleteServerId,
@@ -590,6 +625,13 @@ export const CatalogMcpServerDeleteParamsSchema = z.union([
     revision: z.literal(CORE_CATALOG_MCP_SERVER_DELETE_REVISION),
     precondition: CatalogMcpServerDeletePreconditionSchema.optional(),
     scopeFence: CatalogMcpServerDeleteScopeFenceSchema.optional(),
+    _meta: CanopyQueryRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    serverId: deleteServerId,
+    revision: z.literal(CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION),
+    precondition: CatalogMcpServerDeletePreconditionSchema.optional(),
+    scopeFence: CatalogMcpServerDeleteOwnerScopeFenceSchema.optional(),
     _meta: CanopyQueryRequestMetadataSchema.optional(),
   }),
 ]);
@@ -657,6 +699,27 @@ export type CatalogMcpServerToolsGetResult = z.output<
   typeof CatalogMcpServerToolsGetResultSchema
 >;
 
+/**
+ * One account connection's live `tools/list` through the Cloud MCP proxy
+ * (CAN-10372): the connection's own tool selection applies. `connectionId`
+ * is the Cloud's account connection id.
+ */
+export const CatalogMcpServerAccountToolsDiscoverParamsSchema = z.strictObject({
+  connectionId: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[A-Za-z0-9_-]+$/),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export const CatalogMcpServerAccountToolsDiscoverResultSchema = z.strictObject({
+  tools: z.array(z.string().max(1024)).max(10_000),
+  discoveredAt: ShortTextSchema,
+});
+export type CatalogMcpServerAccountToolsDiscoverResult = z.output<
+  typeof CatalogMcpServerAccountToolsDiscoverResultSchema
+>;
+
 export const CatalogMcpServerDetectedListParamsSchema = z.strictObject({
   selections: McpServerDetectedSelectionsSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -670,3 +733,40 @@ export const CatalogMcpServerDetectedListResultSchema = z
 export type CatalogMcpServerDetectedListResult = z.output<
   typeof CatalogMcpServerDetectedListResultSchema
 >;
+
+// Selection ids include curated keys, cloud custom servers and legacy accounts.
+// A retirement fingerprint belongs to the desktop lease and never crosses here.
+const selectionServerId = z
+  .string()
+  .max(256)
+  .regex(/^(?:custom:|account:)?[a-z0-9][a-z0-9-]*$/);
+const selectionConfigId = z
+  .string()
+  .max(128)
+  .regex(/^[a-z0-9][a-z0-9-]*$/);
+export const CatalogMcpServerRefsRewriteParamsSchema = z.strictObject({
+  scope: z.strictObject({
+    workspaceId: z.string().min(1).max(255),
+    worktreeId: z.string().min(1).max(255),
+  }),
+  from: z
+    .array(
+      z.strictObject({
+        serverId: selectionServerId,
+        configId: selectionConfigId.optional(),
+      }),
+    )
+    .min(1)
+    .max(8),
+  to: z.strictObject({
+    serverId: selectionServerId,
+    configId: selectionConfigId,
+  }),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CatalogMcpServerRefsRewriteParams = z.output<
+  typeof CatalogMcpServerRefsRewriteParamsSchema
+>;
+export const CatalogMcpServerRefsRewriteResultSchema = z.strictObject({
+  chats: z.number().int().nonnegative(),
+});

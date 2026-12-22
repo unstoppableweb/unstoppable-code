@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
 import { CanopyRequestMetadataSchema } from '../../common';
 import {
   CanopyJsonValueSchema,
@@ -575,6 +576,8 @@ export const CatalogRecommendedPluginsApplyItemResultSchema = z
   .object({
     key: z.string(),
     status: z.enum(['installed-and-selected', 'selected', 'skipped', 'error']),
+    /** Main refreshes harness copies of this install only. Omitted from IPC. */
+    installedItem: PluginWriteHarnessItemRefSchema.optional(),
     message: z.string().optional(),
   })
   .catchall(CanopyJsonValueSchema);
@@ -584,12 +587,14 @@ export const CatalogRecommendedPluginsSelectionResultSchema = z
     collectionIds: z.array(z.string()),
     skillRefs: z.array(
       z.strictObject({
+        owner: SelectionRefOwnerSchema.optional(),
         sourceId: z.string(),
         skillName: z.string(),
       }),
     ),
     pluginRefs: z.array(
       z.strictObject({
+        owner: SelectionRefOwnerSchema.optional(),
         marketplaceId: z.string(),
         pluginName: z.string(),
       }),
@@ -597,6 +602,7 @@ export const CatalogRecommendedPluginsSelectionResultSchema = z
     mcpServerRefs: z
       .array(
         z.strictObject({
+          owner: SelectionRefOwnerSchema.optional(),
           serverId: z.string(),
           configId: z.string(),
         }),

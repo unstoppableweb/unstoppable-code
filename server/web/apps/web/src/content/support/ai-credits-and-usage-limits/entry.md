@@ -2,7 +2,7 @@
 title: 'AI credits and usage limits'
 description: 'Buy AI credits, bill a chat to credits, and choose what happens when you reach a Claude or Codex usage limit.'
 date: 2026-10-05
-updated: 2026-12-20
+updated: 2026-12-22
 author: aaron-quirk
 category: accounts-and-billing
 keywords:
@@ -62,7 +62,13 @@ The chat shows **Claude usage limit reached** or **Codex usage limit reached** a
 - When exactly one other provider can run the chat right now, select **Continue**, then **Continue with** that provider, such as **Continue with Codex**. Select **Choose provider** in the same menu to see the full list instead.
 - Otherwise, select **Switch provider** to see every provider in a list: Claude, Codex, credits on your Unstoppable Code account, and any AI gateway you can use. Each row shows whether it's ready. Select **Continue** to move the chat, or **Connect** to sign in to a provider first. If a provider can't run the chat's model, its row names the model the chat continues on, and the app asks whether to switch this chat or start a new one.
 
-Resume works in your project chats. Orchestrator and Bot chats don't resume on their own: send a message after your limit resets to continue.
+Orchestrator chats resume on their own after a usage limit, so you don't need to select anything. The app checks your usage and continues the chat once your limit clears. The notice says when it checks again, with **Cancel resume**. It stops checking after 7 days.
+
+When Bots are available, a custom Bot's chats do the same. That needs **Resume after usage limits** on in the Bot's settings, in the desktop app. It starts on.
+
+Two kinds of Orchestrator and Bot chats don't resume on their own. One is a chat whose limit was reached more than 7 days ago. The other is a Bot with the setting off. For those, select **Resume at** or **Resume when** as in a project chat. If the app can't check your usage, no chat resumes by itself, and the notice says so.
+
+If an Orchestrator or Bot chat doesn't take its scheduled resume, it shows "This chat didn't take its scheduled resume, so it won't resume by itself. Send a message to keep going."
 
 When the chat moves to credits you already have, your interrupted message is sent again on credits right away. If you have no credits, the credits row offers **Buy credits**. When your credits arrive, the chat switches to them if its model can use them, and a card confirms it, such as "500 AI Credits added." Select **Continue** on that card to send your interrupted message again.
 

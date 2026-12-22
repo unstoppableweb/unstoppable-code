@@ -9,13 +9,18 @@ import {
 } from '../../definitions';
 import { type CanopyErrorPayload } from '../../errors';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
-import { inherentOperationErrorSchema } from '../shared';
+import {
+  inherentOperationErrorSchema,
+  keyedOperationErrorSchema,
+} from '../shared';
 import { CATALOG_GRANTS } from './operations';
 import { CANOPY_JSON_ID_PATTERN } from '../../../canopy-json';
 import { McpScopeAccountsListSchema } from '../integration/mcp-scope-accounts';
 import {
   MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS,
   McpAccountCopyDeviceServerParamsSchema,
+  McpAccountConnectParamsSchema,
+  McpAccountConnectionSummarySchema,
 } from '../integration/mcp-account';
 import { isAccountMcpSignInPath } from '../../../mcp-servers';
 
@@ -127,10 +132,13 @@ const McpAccountIdParamsSchema = z.strictObject({
  * sign-in await sends it only to a daemon that advertises it (CAN-9913).
  */
 export const CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION = 2;
+// Only callers requesting revision 2 receive the reduced copy receipt.
+export const MCP_ACCOUNT_COPY_SUMMARY_REVISION = 2;
 export const CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
   'core.catalog.mcpAccount.get': CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+  'core.catalog.mcpAccount.copyDeviceServer': MCP_ACCOUNT_COPY_SUMMARY_REVISION,
 };
 
 const McpAccountGetParamsSchema = McpAccountIdParamsSchema.extend({
@@ -217,25 +225,30 @@ export const CORE_CATALOG_MCP_ACCOUNT_COPY_CODES = [
  * The started connection, or the cloud's sign-in for an OAuth server, which
  * the desktop opens (`signInPath` through an auth link for the account).
  */
+const McpAccountLoginSchema = z.strictObject({
+  authorizationUrl: z
+    .string()
+    .max(MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS)
+    .refine((value) => {
+      try {
+        return new URL(value).protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }, 'Use an https URL.'),
+  signInPath: z
+    .string()
+    .max(1024)
+    .refine(isAccountMcpSignInPath, 'Use the cloud sign-in path.')
+    .optional(),
+});
+const DaemonMcpAccountConnectResultSchema = z.union([
+  z.strictObject({ connection: McpAccountConnectionSummarySchema }),
+  McpAccountLoginSchema,
+]);
 const McpAccountCopyDeviceServerResultSchema = z.union([
   z.strictObject({ connection: AccountMcpConnectionSchema }),
-  z.strictObject({
-    authorizationUrl: z
-      .string()
-      .max(MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS)
-      .refine((value) => {
-        try {
-          return new URL(value).protocol === 'https:';
-        } catch {
-          return false;
-        }
-      }, 'Use an https URL.'),
-    signInPath: z
-      .string()
-      .max(1024)
-      .refine(isAccountMcpSignInPath, 'Use the cloud sign-in path.')
-      .optional(),
-  }),
+  ...DaemonMcpAccountConnectResultSchema.options,
 ]);
 export type McpAccountCopyDeviceServerResult = z.output<
   typeof McpAccountCopyDeviceServerResultSchema
@@ -270,6 +283,7 @@ function accountInstruction<Params extends z.ZodType, Result extends z.ZodType>(
   params: Params,
   result: Result,
   error: z.ZodType<CanopyErrorPayload> = ACCOUNT_ERROR,
+  version = 1,
 ): CanopyInstructionDefinition<
   'core',
   'catalog',
@@ -280,7 +294,7 @@ function accountInstruction<Params extends z.ZodType, Result extends z.ZodType>(
   return defineCanopyInstruction({
     plane: 'core',
     domain: 'catalog',
-    version: 1,
+    version,
     placement: 'core-only',
     idempotency: 'none',
     requiredGrants: [CATALOG_GRANTS.mcpAccountWrite],
@@ -318,23 +332,75 @@ export const CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS =
   });
 
 /**
- * The daemon-served writes. Credential-bearing `start` and `update` with
- * secrets a person typed and MCP reference rewriting are not core
- * operations: they stay Electron main IPC paths over its cloud credential
- * context and config writers (CAN-9911 S12). A sign-in `await` polls `get`
- * here, whose PENDING row carries its sign-in code (CAN-9913). `copyDeviceServer`
- * (CAN-10237) is the one credential-bearing start here: the daemon reads the
- * secrets from its own MCP server store, so none crosses the socket.
+ * The trusted desktop sends typed credentials once, after native consent.
+ * Only this hop carries the curated catalog's token endpoint pin and returns
+ * the cloud login path. A saved server uses copyDeviceServer instead.
  */
+const DaemonMcpAccountConnectParamsSchema =
+  McpAccountConnectParamsSchema.safeExtend({
+    oauthClient: McpAccountConnectParamsSchema.shape.oauthClient
+      .unwrap()
+      .extend({
+        tokenEndpoint: McpAccountConnectParamsSchema.shape.endpointUrl,
+      })
+      .optional(),
+  }).refine(
+    ({
+      fromDeviceServer,
+      expectedAccountId,
+      serverKey,
+      endpointUrl,
+      bearerToken,
+      oauthClient,
+    }) =>
+      fromDeviceServer === undefined &&
+      expectedAccountId === undefined &&
+      (serverKey === undefined ||
+        bearerToken === undefined ||
+        endpointUrl !== undefined) &&
+      (oauthClient?.clientSecret === undefined
+        ? oauthClient?.tokenEndpoint === undefined
+        : serverKey !== undefined &&
+          endpointUrl !== undefined &&
+          oauthClient.tokenEndpoint !== undefined),
+  );
+export type DaemonMcpAccountConnectParams = z.output<
+  typeof DaemonMcpAccountConnectParamsSchema
+>;
+
+export type DaemonMcpAccountConnectResult = z.output<
+  typeof DaemonMcpAccountConnectResultSchema
+>;
+
+/** The daemon account session is lease-bound and restricted to the proven desktop peer. */
 export const CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    'core.integration.mcpAccount.connect': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CATALOG_GRANTS.mcpAccountWrite],
+      params: DaemonMcpAccountConnectParamsSchema,
+      result: DaemonMcpAccountConnectResultSchema,
+      error: keyedOperationErrorSchema([
+        ...ACCOUNT_ERROR_CODES,
+        ...CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
+        'core.catalog.mcpAccount.invalidUrl',
+        'core.catalog.mcpAccount.keyReused',
+      ]),
+    }),
     'core.catalog.mcpAccount.copyDeviceServer': accountInstruction(
-      McpAccountCopyDeviceServerParamsSchema,
+      McpAccountCopyDeviceServerParamsSchema.extend({
+        revision: z.literal(MCP_ACCOUNT_COPY_SUMMARY_REVISION).optional(),
+      }),
       McpAccountCopyDeviceServerResultSchema,
       inherentOperationErrorSchema([
         ...ACCOUNT_ERROR_CODES,
         ...CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
       ]),
+      2,
     ),
     'core.catalog.mcpAccount.remove': accountInstruction(
       McpAccountRemoveParamsSchema,
@@ -343,6 +409,14 @@ export const CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
     'core.catalog.mcpAccount.disconnect': accountInstruction(
       McpAccountIdParamsSchema,
       z.strictObject({}),
+    ),
+    'core.catalog.mcpAccount.setEnabled': accountInstruction(
+      McpAccountIdParamsSchema.extend({ enabled: z.boolean() }),
+      AccountMcpConnectionSchema,
+      inherentOperationErrorSchema([
+        ...ACCOUNT_ERROR_CODES,
+        'core.catalog.mcpAccount.notFound',
+      ]),
     ),
     'core.catalog.mcpAccount.tools.set': accountInstruction(
       McpAccountToolsSetParamsSchema,

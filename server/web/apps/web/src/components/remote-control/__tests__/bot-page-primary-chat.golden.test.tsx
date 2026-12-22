@@ -6,7 +6,7 @@
 // transcript, and the settled-read history keeps only recent reads. An
 // empty Primary chat shows the Bot's setup as read (CAN-10615).
 
-import { act, type JSX } from 'react';
+import { act, type JSX, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
   BotSchedulesRead,
@@ -14,8 +14,12 @@ import type {
   BotTriggersRead,
   CanopyClient,
 } from '@canopy/app-core';
-import { CanopyClientProvider } from '@canopy/app-state';
+import {
+  CanopyClientProvider,
+  type OrchestratorRemoteSettingsSource,
+} from '@canopy/app-state';
 import { BotRecordSchema } from '@canopy/protocol/canopy-core/core';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   useBotsSidebarActions,
   type BotsSidebarActions,
@@ -870,9 +874,10 @@ it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)
 });
 
 // CAN-10513: a custom Bot's settings on the web show its schedules read
-// only, after Triggers, from the paired computer's read, with times in the
-// computer's zone and no way to change them.
-it("shows a custom Bot's schedules read-only after Triggers (CAN-10513)", async () => {
+// only, in Triggers (CAN-10653: no Schedules tab), from the paired
+// computer's read, with times in the computer's zone and no way to change
+// them.
+it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () => {
   const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
   const asked: string[] = [];
   const read = (botId: string): Promise<BotSchedulesRead | null> => {
@@ -901,20 +906,32 @@ it("shows a custom Bot's schedules read-only after Triggers (CAN-10513)", async 
       onClose={() => undefined}
     />
   );
-  // A host that doesn't read schedules shows no tab.
+  // Schedules never get a tab of their own.
   act(() => root.render(dialog(false)));
   expect(tabs()).toEqual([
     'bot-settings-settings-tab-defaults',
     'bot-settings-settings-tab-triggers',
   ]);
+  // A host that reads schedules but not triggers still has Triggers.
+  act(() =>
+    root.render(
+      <ReadOnlyBotSettingsDialog
+        snapshot={{ status: 'ready', bots: [bot], writable: false }}
+        botId={BOT_ID}
+        projects={[]}
+        schedules={() => null}
+        onClose={() => undefined}
+      />,
+    ),
+  );
+  expect(tabs()).toContain('bot-settings-settings-tab-triggers');
   act(() => root.render(dialog(true)));
   expect(tabs()).toEqual([
     'bot-settings-settings-tab-defaults',
     'bot-settings-settings-tab-triggers',
-    'bot-settings-settings-tab-schedules',
   ]);
   expect(asked).toEqual([]);
-  act(() => find('bot-settings-settings-tab-schedules')?.click());
+  act(() => find('bot-settings-settings-tab-triggers')?.click());
   expect(asked).toEqual([BOT_ID]);
   await act(async () =>
     replies.get(BOT_ID)?.({
@@ -1124,6 +1141,134 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
   ).toBe('Update the app on your computer to see this here.');
 });
 
+// CAN-10646: the default Bot's web settings show its triggers and schedules
+// read only, in Triggers with its Slack settings, as a custom Bot's do; it
+// has no Telegram switch, so no Telegram tab and no Telegram link read.
+it("shows the default Bot's triggers and schedules read-only in its web settings, with no Telegram (CAN-10646)", async () => {
+  const settingsReads: string[] = [];
+  const host = {
+    client: {
+      read: (operation: string) => {
+        settingsReads.push(operation);
+        return Promise.reject(new Error('not asked'));
+      },
+    },
+  } as unknown as SettingsUiHost;
+  const asked: string[] = [];
+  const read = (botId: string): Promise<BotTriggersRead | null> => {
+    asked.push(botId);
+    return Promise.resolve({
+      status: 'ok',
+      triggers: {
+        linear: null,
+        github: null,
+        webhook: { events: { call: true }, urlSet: true },
+      },
+    });
+  };
+  const abort = new AbortController();
+  const find = (id: string): HTMLElement | null =>
+    document.body.querySelector(`[data-testid="${id}"]`);
+  const render = async (withTriggers: boolean): Promise<void> => {
+    await act(async () =>
+      root.render(
+        <SettingsHostProvider host={host}>
+          <OrchestratorRemoteSettingsModal
+            key={String(withTriggers)}
+            onClose={jest.fn()}
+            brandDisplayName="Canopy"
+            onLoad={() => loadedRemoteSettings(abort.signal, jest.fn())}
+            {...(withTriggers
+              ? {
+                  triggers: (slack: ReactNode | null): ReactNode => (
+                    <WebBotTriggersTab
+                      read={read}
+                      botId={APP_ADVISOR_BOT_ID}
+                      botName="Orchestrator"
+                      hasPinnedProjects={false}
+                      repositories={[]}
+                      slack={slack}
+                      deviceId="device-studio"
+                      onOpenPath={(): void => undefined}
+                    />
+                  ),
+                  schedules: (): ReactNode => (
+                    <p data-testid="default-bot-schedules">Schedules</p>
+                  ),
+                }
+              : {})}
+          />
+        </SettingsHostProvider>,
+      ),
+    );
+  };
+  // Bots off on the web or the computer: no Triggers tab, as before.
+  await render(false);
+  expect(find('remote-control-app-advisor-settings-tab-triggers')).toBeNull();
+  expect(asked).toEqual([]);
+  await render(true);
+  const triggersTab = find('remote-control-app-advisor-settings-tab-triggers');
+  expect(triggersTab).not.toBeNull();
+  await act(async () => triggersTab?.click());
+  expect(find('default-bot-schedules')).not.toBeNull();
+  expect(asked).toEqual([APP_ADVISOR_BOT_ID]);
+  expect(
+    [
+      ...document.body.querySelectorAll(
+        '[data-testid^="bot-settings-triggers-tab-"]',
+      ),
+    ].map((option) => option.getAttribute('data-testid')),
+  ).not.toContain('bot-settings-triggers-tab-telegram');
+  expect(find('bot-settings-triggers-tab-webhook')).not.toBeNull();
+  expect(settingsReads).not.toContain('account.telegram.link.read');
+});
+
+type LoadedRemoteSettings = NonNullable<
+  Awaited<ReturnType<OrchestratorRemoteSettingsSource['onLoad']>>
+>;
+
+/** The Orchestrator's settings as a paired computer answers them. */
+function loadedRemoteSettings(
+  signal: AbortSignal,
+  save: LoadedRemoteSettings['save'],
+): Promise<LoadedRemoteSettings> {
+  return Promise.resolve({
+    signal,
+    save,
+    settings: {
+      model: 'claude-sonnet',
+      thinkingLevel: 'medium',
+      pluginSelections: {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+        mcpServerRefs: [],
+      },
+      instructions: '# Initial',
+      instructionsRevision: 'rev-1',
+      archiveRetentionDays: 7,
+      autoArchiveDays: null,
+      availableModels: [
+        {
+          id: 'claude-sonnet',
+          label: 'Claude Sonnet',
+          provider: 'claude',
+          available: true,
+          kind: 'model',
+          supportedThinkingLevels: ['off', 'medium', 'high'],
+        },
+      ],
+      providerAvailability: { claude: true },
+      pluginCatalog: {
+        collections: [],
+        skills: [],
+        plugins: [],
+        mcpServers: [],
+      },
+    },
+  });
+}
+
 test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry after an unconfirmed daemon save (CAN-9910)', async () => {
   // Host-relayed `core.runtime.outcomeUnknown` arrives as a DirectControlError
   // carrying curated `operationFailure: { status: 'unavailable', retry: { kind: 'never' } }`.
@@ -1268,43 +1413,7 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
       <OrchestratorRemoteSettingsModal
         onClose={jest.fn()}
         brandDisplayName="Canopy"
-        onLoad={() =>
-          Promise.resolve({
-            signal: abort.signal,
-            save,
-            settings: {
-              model: 'claude-sonnet',
-              thinkingLevel: 'medium',
-              pluginSelections: {
-                collectionIds: [],
-                skillRefs: [],
-                pluginRefs: [],
-                mcpServerRefs: [],
-              },
-              instructions: '# Initial',
-              instructionsRevision: 'rev-1',
-              archiveRetentionDays: 7,
-              autoArchiveDays: null,
-              availableModels: [
-                {
-                  id: 'claude-sonnet',
-                  label: 'Claude Sonnet',
-                  provider: 'claude',
-                  available: true,
-                  kind: 'model',
-                  supportedThinkingLevels: ['off', 'medium', 'high'],
-                },
-              ],
-              providerAvailability: { claude: true },
-              pluginCatalog: {
-                collections: [],
-                skills: [],
-                plugins: [],
-                mcpServers: [],
-              },
-            },
-          })
-        }
+        onLoad={() => loadedRemoteSettings(abort.signal, save)}
       />,
     );
   });
@@ -1407,14 +1516,27 @@ it("shows a custom Bot's setup in its empty Primary chat, as read and without pe
     container.querySelector(`[data-testid="bot-empty-tile-${id}"]`)
       ?.textContent ?? '';
   expect(tile('job')).toContain('Fixes red CI.');
-  // Only what is on: the held routine and PR merged don't start the Bot.
-  expect(tile('starts')).toContain('You message me');
-  expect(tile('starts')).toContain('GitHub: CI failed');
+  // Only what is on, one line each, named as the Triggers tab names it:
+  // the held routine and PR merged don't start the Bot (CAN-10650).
+  const startsLines = [
+    ...container.querySelectorAll(
+      '[data-testid="bot-empty-tile-starts"] [data-testid="bot-starts-when-list"] li',
+    ),
+  ].map((line) => line.textContent);
+  expect(startsLines).toHaveLength(4);
+  expect(startsLines[0]).toBe('You message me');
+  expect(startsLines[1]).not.toBe('0 9 * * 1-5');
+  expect(startsLines.slice(2)).toEqual([
+    'CI failed',
+    'Answer Telegram messages',
+  ]);
   expect(tile('starts')).not.toContain('PR merged');
-  expect(tile('starts')).toContain('Telegram messages');
   expect(tile('starts')).not.toContain('18:00');
   expect(tile('works-in')).toContain('canopy');
-  expect(tile('answers-on')).toContain('Telegram');
+  // Telegram is a Starts when line, not a tile of its own.
+  expect(
+    container.querySelector('[data-testid="bot-empty-tile-answers-on"]'),
+  ).toBeNull();
   // The Portal can't change a Bot: no pencils, no Mode.
   expect(container.querySelector('[data-testid$="-change"]')).toBeNull();
   expect(

@@ -33,5 +33,10 @@
     "source": "/blog/categories/education/article/hidden-costs-of-ai-tools",
     "destination": "/blog/categories/education/article/ai-subscription-vs-api-subsidy",
     "sheetRow": null
+  },
+  {
+    "source": "/support/troubleshooting/restore-dictation-access-on-macos",
+    "destination": "/support/troubleshooting/download-the-speech-model-from-the-composer",
+    "sheetRow": null
   }
 ]

@@ -185,10 +185,19 @@ export const ArchivePullRequestStatusSchema = z.strictObject({
     .partial().shape,
 });
 
+// Only the desktop archive coordinator supplies this preimage. A host's
+// numeric revision (zero on desktop delete) cannot identify a reused ID.
+const ArchivePreparationSchema = z.strictObject({
+  appManaged: z.boolean(),
+  expectedCreatedAt: TIMESTAMP,
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+});
+
 export const ArchiveContainerUpdateParamsSchema = z.strictObject({
   workspaceId: ID,
   archiveId: ID,
   locked: z.boolean(),
+  prepared: ArchivePreparationSchema.optional(),
   /** The container's listed `revision`; a host that keeps none refuses it. */
   expectedRevision: REVISION.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
@@ -205,6 +214,9 @@ export const ArchiveContainerDeleteParamsSchema = z.strictObject({
   workspaceId: ID,
   archiveId: ID,
   expectedRevision: REVISION,
+  prepared: ArchivePreparationSchema.extend({
+    onlyIfDeleted: z.boolean(),
+  }).optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 export type ArchiveContainerDeleteParams = z.output<
@@ -561,8 +573,7 @@ export const CORE_ARCHIVE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// Served by the web core only (CAN-6109): the desktop deletes its archives
-// through its own IPC until a follow-up moves that delete here.
+// Web retention and the desktop peer’s prepared archive deletion.
 export const CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.archive.container.delete': defineCanopyInstruction({
@@ -579,5 +590,48 @@ export const CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS =
         'core.archive.restoreInProgress',
         FOREIGN_AUTHORITY,
       ]),
+    }),
+  });
+
+// Storage commits under the launching desktop's archive operation lock. These
+// are deliberately separate from the public update/delete policy and grants.
+export const ARCHIVE_STORAGE_GRANT = 'core.archive.storage';
+const ArchiveStorageTargetSchema = z.strictObject({
+  workspaceId: ID,
+  archiveId: ID,
+  ...ArchivePreparationSchema.shape,
+});
+export type ArchiveStorageTarget = z.output<typeof ArchiveStorageTargetSchema>;
+const storageInstruction = {
+  ...BASE,
+  idempotency: 'keyed',
+  requiredGrants: [ARCHIVE_STORAGE_GRANT],
+  error: keyedOperationErrorSchema([
+    'core.archive.container.notFound',
+    'core.archive.revisionConflict',
+    'core.archive.locked',
+    FOREIGN_AUTHORITY,
+  ]),
+} as const;
+const storageMetadata = CanopyRequestMetadataSchema.extend({
+  idempotencyKey: ID,
+});
+export const CORE_ARCHIVE_STORAGE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.archive.container.setLocked': defineCanopyInstruction({
+      ...storageInstruction,
+      params: ArchiveStorageTargetSchema.extend({
+        locked: z.boolean(),
+        _meta: storageMetadata,
+      }),
+      result: z.strictObject({ changed: z.boolean() }),
+    }),
+    'core.archive.container.purge': defineCanopyInstruction({
+      ...storageInstruction,
+      params: ArchiveStorageTargetSchema.extend({
+        onlyIfDeleted: z.boolean(),
+        _meta: storageMetadata,
+      }),
+      result: z.strictObject({ deleted: z.literal(true) }),
     }),
   });

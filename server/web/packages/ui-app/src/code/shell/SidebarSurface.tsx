@@ -159,6 +159,7 @@ import {
 } from './SidebarProjectsSkeleton';
 import { newWorktreeIdsAfterSnapshot } from './workspace-sections-model';
 import {
+  hasHoistedPinnedStandaloneChats,
   StandaloneChatsSidebarSection,
   standaloneChatsForWorkspace,
 } from './StandaloneChatsSidebarSection';
@@ -174,6 +175,7 @@ import {
   PROJECTS_HEADER_SELECTOR,
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   shouldShowProjectsPin,
+  sidebarPinnedChatsContextKey,
   sidebarNavigationMaskStops,
   SIDEBAR_FOOTER_CALLOUT_HOST_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
@@ -3140,6 +3142,8 @@ function SidebarSurfaceContent(
   const cloudChatsWorkspace =
     cloudChatsCandidates.length === 1 ? cloudChatsCandidates[0] : undefined;
   const chatsOwner = defaultChatsWorkspace ?? cloudChatsWorkspace;
+  const chatsSectionHoistsPinned =
+    defaultChatsWorkspace !== undefined && shownSections.includes('chats');
   const selectionRows = useSidebarSelectionRows();
   const worktreeBulk = useSidebarWorktreeBulk({
     enabled: props.onRemoveWorktreeInBatch !== undefined,
@@ -3166,13 +3170,14 @@ function SidebarSurfaceContent(
     dialogTestId: testIds?.worktreeBatchRemovalDialog,
     // The same commands the rows' own Pin to top, Hide, and notification
     // choices run, with the same gates (see the row's callbacks below).
-    setWorktreePinned:
-      props.capabilities.worktreePinning === true && props.onUpdateWorktree
-        ? (workspaceLocalId, worktreeLocalId, pinned): void =>
-            props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
-              pinned,
-            })
-        : undefined,
+    setWorktreePinned: props.onUpdateWorktree
+      ? (workspaceLocalId, worktreeLocalId, pinned): void => {
+          if (capabilitiesOf(worktreeLocalId).worktreePinning !== true) return;
+          props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
+            pinned,
+          });
+        }
+      : undefined,
     hideWorktree: props.onUpdateWorktree
       ? (workspaceLocalId, worktreeLocalId): void =>
           props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
@@ -3890,7 +3895,7 @@ function SidebarSurfaceContent(
         // it, so the portal — whose snapshot never carries `pinned` — shows no
         // dead item.
         onTogglePinnedRequested:
-          props.capabilities.worktreePinning === true &&
+          capabilitiesOf(worktree.localId).worktreePinning === true &&
           gate(props.onUpdateWorktree)
             ? (): void =>
                 props.onUpdateWorktree?.(workspace.localId, worktree.localId, {
@@ -4714,6 +4719,7 @@ function SidebarSurfaceContent(
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 workspace={workspace}
+                excludePinnedChats={chatsSectionHoistsPinned}
                 archivedNav={props.renderCoworkArchivedSection?.(
                   workspace.localId,
                 )}
@@ -4952,12 +4958,16 @@ function SidebarSurfaceContent(
   const chatsSectionLoading =
     (railLoading && (props.loadingChatsSection ?? hostKeepsChatsSection)) ||
     (contentState === 'ready' && props.chatsSectionRowsLoading === true);
+  const hasHoistedPinnedChats =
+    chatsSectionHoistsPinned && hasHoistedPinnedStandaloneChats(scopedSnapshot);
+  const pinnedChatsContextKey = sidebarPinnedChatsContextKey(props.context);
   const chatsSectionVisible =
     cloudChatsWorkspace !== undefined ||
     (defaultChatsWorkspace !== undefined &&
       (props.renderChatsSectionRows !== undefined ||
         props.onCreateChatsSectionChat !== undefined ||
         defaultChatsCount > 0 ||
+        hasHoistedPinnedChats ||
         Boolean(
           props.renderCoworkArchivedSection?.(defaultChatsWorkspace.localId),
         )));
@@ -5084,6 +5094,33 @@ function SidebarSurfaceContent(
           onCreateInGroup={(groupId) =>
             props.onCreateStandaloneGroupItem?.(chatsOwner.localId, groupId)
           }
+          hoistPinnedChats={chatsSectionHoistsPinned}
+          pinnedChatOrder={sectionPrefs.pinnedChatOrder[pinnedChatsContextKey]}
+          onReorderPinnedChats={
+            cloudChatsWorkspace === undefined
+              ? (order): void => {
+                  void sectionsStore.setPinnedChatOrder(
+                    pinnedChatsContextKey,
+                    order,
+                  );
+                }
+              : undefined
+          }
+          itemGroupCommandsFor={
+            cloudChatsWorkspace === undefined
+              ? (
+                  workspaceLocalId,
+                ): ReturnType<
+                  NonNullable<SidebarSurfaceProps['itemGroupCommandsFor']>
+                > =>
+                  !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
+                  (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
+                    .itemGrouping === true
+                    ? props.itemGroupCommandsFor?.(workspaceLocalId)
+                    : undefined
+              : undefined
+          }
+          onWorkspaceGroupError={props.onGroupError}
           onGroupError={(error) =>
             props.onGroupError?.(chatsOwner.localId, error)
           }

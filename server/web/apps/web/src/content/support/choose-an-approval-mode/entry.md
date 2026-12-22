@@ -2,7 +2,7 @@
 title: 'Choose an approval mode'
 description: 'Pick how often an agent asks before it acts: Ask, Accept edits, or Full access. Set your default in Permissions, change one chat, and add rules.'
 date: 2026-10-05
-updated: 2026-12-17
+updated: 2026-12-22
 author: aaron-quirk
 category: privacy-and-security
 keywords:
@@ -20,7 +20,7 @@ An approval mode decides how often an agent stops to ask before it acts. Pick th
 
 ## Before you start
 
-- **Desktop app only.** You choose modes and answer approval requests in the desktop app, not in [Remote control](/products/remote-control) or the [mobile app](/products/mobile-app).
+- **Desktop app only.** You choose modes and answer approval requests in the desktop app.
 
 ## The three modes
 
@@ -30,7 +30,11 @@ An approval mode decides how often an agent stops to ask before it acts. Pick th
 
 In **Ask** and **Accept edits**, safety rules block some risky commands, such as a force-push to `main` or `master`, a destructive delete, or a command whose effect the app can't check. You can't approve a blocked call, so no request appears. The chat shows a note such as "Command blocked by a safety rule." and the agent is told to choose a safe alternative.
 
-In **Full access**, Claude and Codex chats skip the app's checks for the agent's own tool calls, including your deny rules. Uploads from the in-app browser still ask unless a saved rule allows them.
+In **Full access**, Claude and Codex chats skip the app's checks for the agent's own tool calls, including your deny rules. A few requests still ask in every mode unless a saved rule answers them:
+
+- Uploads from the in-app browser.
+- An agent's request to uninstall something you installed, such as a plugin or an MCP server. In Codex chats and in **Orchestrator**, this follows the chat's mode instead.
+- An agent's request to force an MCP server's removal from this computer.
 
 Codex runs commands that only read files inside its own sandbox, so in **Ask**, a Codex chat doesn't ask about every command.
 
@@ -60,6 +64,8 @@ When a mode calls for approval, the agent pauses until you answer. The request a
 - The menu beside **Allow once** can offer **Allow for this chat**, **Always in this project**, and **Always everywhere**.
 - The menu beside **Deny** can offer **Never in this project** and **Never everywhere**, and offers **Deny and stop**, which also stops the agent's turn.
 - **Add a reason** lets you tell the agent why you denied the request.
+
+A browser or the [mobile app](/products/mobile-app) in [Remote control](/products/remote-control) can't answer approval requests. From another computer you control with Remote control, you can answer with **Allow once**, **Deny**, or **Deny and stop**. Saving a rule for a project or for everywhere, entering a secret, and choosing a file need the computer the chat runs on.
 
 ## Always allow or block something
 

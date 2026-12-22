@@ -13,6 +13,7 @@ import {
   SettingsMultiSelect,
   TextInput,
 } from '@canopy/ui-shared/components';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { NEW_BOT_COPY, NEW_BOT_FIELD_ERRORS } from './bots-copy';
 
 /** A project a Bot can be pinned to. */
@@ -38,6 +39,11 @@ export interface BotIdentityFieldsProps {
   readonly onPinsChange: (pins: readonly string[]) => void;
   /** Projects the person can pin the Bot to; none hides the field. */
   readonly projects: readonly BotIdentityProject[];
+  /**
+   * CAN-10683: names the pins outside the Bot's scope that changing its
+   * pins drops (`NEW_BOT_COPY.pinsOutOfScope`). Absent, nothing.
+   */
+  readonly pinsNote?: string;
   /** `new-bot` or `bot-settings`: the fields' test ids start with it. */
   readonly testIdPrefix: string;
   readonly nameRef?: Ref<HTMLInputElement>;
@@ -94,6 +100,7 @@ export function BotIdentityFields({
   onGlyphChange,
   onPinsChange,
   projects,
+  pinsNote,
   testIdPrefix: prefix,
   nameRef,
   afterName,
@@ -152,6 +159,7 @@ export function BotIdentityFields({
           descriptionText={descriptionText}
           pins={pins}
           projects={projects}
+          {...(pinsNote === undefined ? {} : { pinsNote })}
           disabled={disabled}
           onDescriptionChange={onDescriptionChange}
           onPinsChange={onPinsChange}
@@ -173,6 +181,7 @@ function BotIdentityDetails({
   descriptionText,
   pins,
   projects,
+  pinsNote,
   disabled,
   onDescriptionChange,
   onPinsChange,
@@ -183,6 +192,7 @@ function BotIdentityDetails({
   readonly descriptionText: string | null;
   readonly pins: readonly string[];
   readonly projects: readonly BotIdentityProject[];
+  readonly pinsNote?: string;
   readonly disabled: boolean;
   readonly onDescriptionChange: (description: string) => void;
   readonly onPinsChange: (pins: readonly string[]) => void;
@@ -218,27 +228,83 @@ function BotIdentityDetails({
           autoComplete="off"
         />
       </FormField>
-      {projects.length > 0 && (
-        <FormField
-          label={NEW_BOT_COPY.pins}
-          id={`${id}-pins`}
-          description={NEW_BOT_COPY.pinsHelp}
-        >
-          <SettingsMultiSelect
-            aria-label={NEW_BOT_COPY.pins}
-            options={projects.map((project, index) => ({
-              value: project.id,
-              label: project.name,
-              testId: `${prefix}-pin-${index}`,
-            }))}
-            values={pins}
-            onValuesChange={onPinsChange}
-            summary={NEW_BOT_COPY.pinsSummary}
-            disabled={disabled}
-            data-testid={`${prefix}-pins`}
-          />
-        </FormField>
-      )}
+      <BotPinsField
+        pins={pins}
+        projects={projects}
+        {...(pinsNote === undefined ? {} : { note: pinsNote })}
+        disabled={disabled}
+        onPinsChange={onPinsChange}
+        testIdPrefix={prefix}
+      />
     </>
+  );
+}
+
+interface BotPinsSelectProps {
+  readonly pins: readonly string[];
+  /** Projects the person can pin the Bot to. */
+  readonly projects: readonly BotIdentityProject[];
+  readonly disabled: boolean;
+  readonly onPinsChange: (pins: readonly string[]) => void;
+  /** The picker's test id is `${testIdPrefix}-pins`. */
+  readonly testIdPrefix: string;
+}
+
+/**
+ * The pinned projects picker, the same for a custom Bot and the default Bot
+ * (CAN-10646 S-C). Its trigger names the pinned projects, so one project
+ * pinned of one never reads like "All projects" (CAN-10695). Project names
+ * are the person's own words, so they are masked in session replay.
+ */
+export function BotPinsSelect({
+  pins,
+  projects,
+  disabled,
+  onPinsChange,
+  testIdPrefix: prefix,
+}: BotPinsSelectProps): JSX.Element {
+  return (
+    <SettingsMultiSelect
+      aria-label={NEW_BOT_COPY.pins}
+      options={projects.map((project, index) => ({
+        value: project.id,
+        label: project.name,
+        testId: `${prefix}-pin-${index}`,
+      }))}
+      values={pins}
+      onValuesChange={onPinsChange}
+      summary={(): string => NEW_BOT_COPY.pinsNone}
+      disabled={disabled}
+      maskLabels
+      summarizeByLabel
+      data-testid={`${prefix}-pins`}
+    />
+  );
+}
+
+/** A Bot's pinned projects as a form field; none to offer hides it. */
+function BotPinsField({
+  note,
+  ...props
+}: BotPinsSelectProps & { readonly note?: string }): JSX.Element | null {
+  const id = useId();
+  if (props.projects.length === 0) return null;
+  return (
+    <FormField
+      label={NEW_BOT_COPY.pins}
+      id={`${id}-pins`}
+      description={NEW_BOT_COPY.pinsHelp}
+    >
+      <BotPinsSelect {...props} />
+      {note === undefined ? null : (
+        // Names the person's projects: masked in session replay.
+        <p
+          className={`text-xs fg-tertiary ${REPLAY_MASK_CLASS}`}
+          data-testid={`${props.testIdPrefix}-pins-out-of-scope`}
+        >
+          {note}
+        </p>
+      )}
+    </FormField>
   );
 }

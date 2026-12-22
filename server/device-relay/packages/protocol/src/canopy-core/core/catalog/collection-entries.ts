@@ -46,6 +46,13 @@ export const CatalogCollectionEntryIdSchema = z
   .string()
   .regex(/^collection:[a-f0-9-]{1,128}$/);
 
+/**
+ * Connection-local notification (`{ requestId }`) that aborts one in-flight
+ * `core.catalog.entry.import` on that connection (`CAN-9911`).
+ */
+export const CORE_CATALOG_ENTRY_IMPORT_CANCEL =
+  'core.catalog.entry.import.cancel';
+
 /** The opaque store revision a read returned; compare it for equality only. */
 export const CatalogCollectionRevisionSchema = z.string().min(1).max(256);
 

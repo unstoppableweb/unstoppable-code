@@ -33,6 +33,7 @@ export * from './agent-selection';
 import type { AgentCatalogSelection } from './agent-selection';
 export * from './cloud-model-catalog';
 export * from './guest-model-access';
+export * from './default-model-lane';
 export * from './model-library-access';
 export * from './model-id';
 export * from './read-model-catalog';
@@ -497,3 +498,4 @@ export function getModelCatalogProviderLabel(
       return 'Model';
   }
 }
+export * from './provider-setup';

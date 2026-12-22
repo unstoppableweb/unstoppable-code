@@ -370,6 +370,9 @@ export interface CloudCanopyClientOptions {
   readonly queueEdit?: (
     args: CommandMap['chat.queue.edit']['args'],
   ) => Promise<void>;
+  readonly queueMove?: (
+    args: CommandMap['chat.queue.move']['args'],
+  ) => Promise<void>;
   readonly queueSteer?: (
     args: CommandMap['chat.queue.steer']['args'],
   ) => Promise<void>;
@@ -2322,6 +2325,8 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.options.queueEdit?.(args) ?? reject('chat.queue.edit')(),
     'chat.queue.force': (args) =>
       this.options.queueForce?.(args) ?? reject('chat.queue.force')(),
+    'chat.queue.move': (args) =>
+      this.options.queueMove?.(args) ?? reject('chat.queue.move')(),
     'chat.queue.steer': (args) =>
       this.options.queueSteer?.(args) ?? reject('chat.queue.steer')(),
     'chat.inputDelivery': (args) =>

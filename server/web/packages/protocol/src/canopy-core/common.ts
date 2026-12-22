@@ -53,6 +53,23 @@ export const CanopyRequestMetadataSchema = z.strictObject({
    * fingerprint and never returned on the wire.
    */
   repositorySelectionPath: z.string().min(1).max(4096).optional(),
+  // A single selection grant for temporary core.workspace.create. The proven
+  // desktop peer holds the proposed id until W5 takes its own identity claim.
+  temporaryRepositorySelection: z
+    .strictObject({
+      grantId: z.uuid(),
+      proposedId: z.string().min(1).max(128),
+      repos: z
+        .array(
+          z.strictObject({
+            name: z.string().min(1).max(512),
+            path: z.string().min(1).max(4096),
+          }),
+        )
+        .min(1)
+        .max(200),
+    })
+    .optional(),
   /**
    * CAN-9912: the manifest whose inherited defaults main normalized before
    * a daemon plugins save. Host-reserved, accepted only from the desktop
@@ -81,6 +98,24 @@ export const CanopyRequestMetadataSchema = z.strictObject({
    * it only for that one call.
    */
   ledgerCallerBinding: z.string().min(2).max(32_768).optional(),
+  // The launching desktop's synced, single-use manifest under its archive
+  // lock. Only opaque identities and directory-bound digests cross the wire.
+  archivePublication: z
+    .strictObject({
+      archiveId: z.string().min(1).max(512),
+      appManaged: z.boolean(),
+      stageId: z.uuid(),
+      createdAt: z.string().min(1).max(512),
+      revision: z.string().regex(/^[a-f0-9]{64}$/),
+      previousRevision: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .nullable(),
+    })
+    .optional(),
+  // CAN-9912: the peer's staged checkout and local selections, encoded for
+  // sourceChanges.apply only. The handler fingerprints paths before W5.
+  sourceChangeSelection: z.string().min(2).max(2_097_152).optional(),
 });
 
 /** `_meta` members every instruction admits that catalog pages leave out (CAN-4733). */
@@ -88,9 +123,12 @@ export const CANOPY_HOST_RESERVED_METADATA = [
   'dispatchId',
   'hookExecutionContext',
   'repositorySelectionPath',
+  'temporaryRepositorySelection',
   'pluginDefaultsPreimage',
   'expectedCloudAccountId',
   'ledgerCallerBinding',
+  'sourceChangeSelection',
+  'archivePublication',
 ] as const;
 
 /**
@@ -112,11 +150,14 @@ export const CANOPY_HOST_RESERVED_METADATA_GRANTS: Readonly<
   dispatchId: null,
   hookExecutionContext: null,
   repositorySelectionPath: null,
+  temporaryRepositorySelection: 'core.workspace.repository.write',
   pluginDefaultsPreimage: null,
   expectedCloudAccountId: null,
   // Only Electron main's Ledger connection (`LEDGER_HOST_GRANT`) says which
   // caller a forwarded Ledger call runs as.
   ledgerCallerBinding: 'core.ledger.host',
+  sourceChangeSelection: 'core.workspace.sourceRepo.write',
+  archivePublication: 'core.archive.storage',
 });
 
 // Read queries do not negotiate keyed replay or carry a dispatch tag; the
@@ -127,7 +168,10 @@ export const CanopyQueryRequestMetadataSchema =
     dispatchId: true,
     hookExecutionContext: true,
     repositorySelectionPath: true,
+    temporaryRepositorySelection: true,
     pluginDefaultsPreimage: true,
+    sourceChangeSelection: true,
+    archivePublication: true,
   });
 
 /** An unkeyed instruction's metadata: no idempotency key, but a dispatch tag. */
@@ -169,12 +213,19 @@ export const CANOPY_DAEMON_LEASED_PRINCIPAL_ID = 'local-user';
  */
 export const CANOPY_DAEMON_OWNER_PRINCIPAL_ID = 'desktop-owner';
 
+/**
+ * The most grants one caller descriptor may carry. A size (DoS) bound, not an
+ * authority boundary: a caller holds only the grants its host composes, and the
+ * fully composed desktop peer names one grant per operation family (CAN-9907).
+ */
+export const CANOPY_CALLER_MAX_GRANTS = 1024;
+
 export const CanopyCallerDescriptorSchema = z.strictObject({
   principalId: BOUNDED_IDENTIFIER_SCHEMA,
   clientInstanceId: BOUNDED_IDENTIFIER_SCHEMA,
   authorityId: BOUNDED_IDENTIFIER_SCHEMA,
   interfaceKind: z.enum(CANOPY_INTERFACE_KINDS),
-  grants: z.array(CanopyGrantNameSchema).max(256),
+  grants: z.array(CanopyGrantNameSchema).max(CANOPY_CALLER_MAX_GRANTS),
   dispatchTagPrincipal: BOUNDED_IDENTIFIER_SCHEMA.optional(),
 });
 

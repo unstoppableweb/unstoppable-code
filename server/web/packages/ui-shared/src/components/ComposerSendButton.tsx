@@ -79,9 +79,10 @@ export type ComposerSendButtonProps =
        */
       onSendOtherWay?: () => void;
       /**
-       * `neutral` (grey) when the message starts no turn: a live share room
-       * message, which everyone in the chat sees and the agent never
-       * receives (CAN-10563). Defaults to the accent.
+       * `neutral` (the inverse fill, never the accent) when the message
+       * starts no turn: a live share room message, which everyone in the
+       * chat sees and the agent never receives (CAN-10563). Defaults to the
+       * accent.
        */
       tone?: 'accent' | 'neutral';
       dataTestId?: string;

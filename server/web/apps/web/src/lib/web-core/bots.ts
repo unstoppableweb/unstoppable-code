@@ -6,6 +6,8 @@ import {
   BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
   BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
+  BOT_WORK_INSTRUCTION_DEFINITIONS,
+  BOT_WORK_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { defineWebCoreOperation, refuse } from '@/lib/web-core/operations';
 
@@ -129,6 +131,12 @@ export const WEB_CORE_BOT_OPERATIONS = {
     async () => unavailable(),
     permanentlyUnavailable,
   ),
+  'core.bots.triggers.get': defineWebCoreOperation(
+    'core.bots.triggers.get',
+    BOT_QUERY_DEFINITIONS['core.bots.triggers.get'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
   'core.bots.settings.save': defineWebCoreOperation(
     'core.bots.settings.save',
     BOT_INSTRUCTION_DEFINITIONS['core.bots.settings.save'],
@@ -198,6 +206,12 @@ export const WEB_CORE_BOT_OPERATIONS = {
     async () => unavailable(),
     permanentlyUnavailable,
   ),
+  'core.bots.approvals.checkTool': defineWebCoreOperation(
+    'core.bots.approvals.checkTool',
+    BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.checkTool'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
   'core.bots.approvals.resolve': defineWebCoreOperation(
     'core.bots.approvals.resolve',
     BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.resolve'],
@@ -213,6 +227,25 @@ export const WEB_CORE_BOT_OPERATIONS = {
   'core.bots.approvals.answer': defineWebCoreOperation(
     'core.bots.approvals.answer',
     BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.answer'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  // A Bot's work record lives with the desktop Bot that keeps it.
+  'core.bots.work.list': defineWebCoreOperation(
+    'core.bots.work.list',
+    BOT_WORK_QUERY_DEFINITIONS['core.bots.work.list'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.work.apply': defineWebCoreOperation(
+    'core.bots.work.apply',
+    BOT_WORK_INSTRUCTION_DEFINITIONS['core.bots.work.apply'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.suggestions.claim': defineWebCoreOperation(
+    'core.bots.suggestions.claim',
+    BOT_WORK_INSTRUCTION_DEFINITIONS['core.bots.suggestions.claim'],
     async () => unavailable(),
     permanentlyUnavailable,
   ),

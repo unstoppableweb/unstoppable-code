@@ -10,15 +10,20 @@
 import type { JSX, ReactNode } from 'react';
 import {
   BOT_TRIGGER_EVENT_KINDS,
-  BOT_TRIGGER_SOURCES,
   type BotTriggerSource,
 } from '@canopy/protocol/bots/bot-triggers';
 import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
 import { describeSchedule } from '@canopy/ui-shared/lib/schedule-presets';
 import { BOT_TRIGGERS_COPY } from './bots-copy';
+import { BOTS_ICON_BOX_CLASS } from './bots-table-rhythm';
 import { SOURCE_GLYPHS } from './triggers/BotTriggersPanel';
 
 /** The order sources show in, as in the New Bot setup's step 4. */
+export const BOT_STARTS_WHEN_COPY = {
+  message: 'You message me',
+  more: (count: number): string => `+${String(count)} more`,
+} as const;
+
 const SHOWN_SOURCES: readonly BotTriggerSource[] = [
   'github',
   'linear',
@@ -28,6 +33,23 @@ const SHOWN_SOURCES: readonly BotTriggerSource[] = [
 
 /** A trigger source, or Telegram, which the Bot answers. */
 export type BotStartSource = BotTriggerSource | 'telegram';
+
+/**
+ * How a new Bot should start, as the setup's step 4 chose it (CAN-10619).
+ * Only Turn on writes it; what shows afterwards comes from the reads.
+ */
+export interface BotStartChoice {
+  /** A cron expression while On a schedule is ticked; null otherwise. */
+  readonly schedule: string | null;
+  readonly scheduleOn: boolean;
+  readonly triggersOn: boolean;
+  /** Ticked events by trigger source. */
+  readonly triggers: Readonly<
+    Partial<Record<BotTriggerSource, readonly string[]>>
+  >;
+  /** Answer Telegram messages, chosen only while `triggersOn` (CAN-10623). */
+  readonly answersTelegram?: boolean;
+}
 
 /** What starts a Bot, besides a message from you. */
 export interface BotStartsWhen {
@@ -39,10 +61,6 @@ export interface BotStartsWhen {
   readonly answersTelegram: boolean;
   /** Each cron schedule that is on, in words where they fit. */
   readonly schedules: readonly string[];
-  /** A source is set up (even with every event off), or Telegram is on. */
-  readonly hasTriggers: boolean;
-  /** The Bot has a schedule, on or not. */
-  readonly hasSchedules: boolean;
 }
 
 /** A Bot's stored triggers, as desktop reads them or the Portal shows them. */
@@ -57,8 +75,6 @@ export const NOTHING_STARTS_BOT: BotStartsWhen = {
   triggers: [],
   answersTelegram: false,
   schedules: [],
-  hasTriggers: false,
-  hasSchedules: false,
 };
 
 function scheduleWords(expression: string): string {
@@ -98,28 +114,7 @@ export function botStartsWhen(read: {
         ? [scheduleWords(row.schedule.expression)]
         : [],
     ),
-    hasTriggers:
-      answersTelegram ||
-      (triggers !== null &&
-        BOT_TRIGGER_SOURCES.some(
-          (source) => (triggers[source] ?? null) !== null,
-        )),
-    hasSchedules: rows.length > 0,
   };
-}
-
-/**
- * The settings tab that changes how the Bot starts: Triggers, or Schedules
- * when it has schedules and no triggers, or when it has no Triggers tab.
- */
-export function botStartsWhenTab(
-  startsWhen: BotStartsWhen,
-  triggersTab: boolean,
-): 'triggers' | 'schedules' {
-  if (!triggersTab) return 'schedules';
-  return !startsWhen.hasTriggers && startsWhen.hasSchedules
-    ? 'schedules'
-    : 'triggers';
 }
 
 /** A source's small brand logo: the Triggers tab's own, muted. */
@@ -145,6 +140,81 @@ function eventLabel(kind: string): string {
   return labels[kind] ?? kind;
 }
 
+/** How a template's trigger event reads as "when it runs" (Templates). */
+export const BOT_EVENT_RUNS_WHEN: Readonly<Record<string, string>> = {
+  ci_failed: 'When CI fails',
+  review_requested: 'When a review is requested',
+  pr_merged: 'When a PR merges',
+  assigned: 'When an issue is assigned',
+  labelled: 'When an issue is labelled',
+  mentioned: 'When it’s mentioned',
+  call: 'When a webhook is called',
+  new_mail: 'When an email arrives',
+};
+
+/**
+ * Every way the Bot starts, one per line, each with its own small icon or
+ * brand logo: "You message me", each schedule, each trigger event.
+ */
+export function BotStartsWhenList({
+  startsWhen,
+  messageIcon,
+  scheduleIcon,
+  max,
+}: {
+  readonly startsWhen: BotStartsWhen;
+  readonly messageIcon: ReactNode;
+  readonly scheduleIcon: ReactNode;
+  /** Shows at most this many lines, then "+N more". */
+  readonly max?: number;
+}): JSX.Element {
+  const items: { key: string; icon: ReactNode; text: string }[] = [
+    { key: 'message', icon: messageIcon, text: BOT_STARTS_WHEN_COPY.message },
+  ];
+  startsWhen.schedules.forEach((words, index) =>
+    items.push({
+      key: `schedule-${String(index)}`,
+      icon: scheduleIcon,
+      text: words,
+    }),
+  );
+  for (const { source, events } of startsWhen.triggers)
+    for (const kind of events)
+      items.push({
+        key: `${source}-${kind}`,
+        icon: <BotSourceLogo source={source} />,
+        // The Triggers tab's own name for the event.
+        text: eventLabel(kind),
+      });
+  if (startsWhen.answersTelegram)
+    items.push({
+      key: 'telegram',
+      icon: <BotSourceLogo source="telegram" />,
+      text: BOT_TRIGGERS_COPY.telegram.answer,
+    });
+  const shown =
+    max !== undefined && items.length > max ? items.slice(0, max) : items;
+  const more = items.length - shown.length;
+  return (
+    <ul
+      className="flex min-w-0 flex-col gap-1"
+      data-testid="bot-starts-when-list"
+    >
+      {shown.map((item) => (
+        <li key={item.key} className="flex h-5 min-w-0 items-center gap-1.5">
+          <span className={BOTS_ICON_BOX_CLASS}>{item.icon}</span>
+          <span className="min-w-0 truncate">{item.text}</span>
+        </li>
+      ))}
+      {more > 0 ? (
+        <li className="flex h-5 items-center pl-5 fg-tertiary">
+          {BOT_STARTS_WHEN_COPY.more(more)}
+        </li>
+      ) : null}
+    </ul>
+  );
+}
+
 /**
  * "You message me · [logo] GitHub: CI failed · [logo] Telegram messages ·
  * Every weekday at 09:00".
@@ -154,7 +224,9 @@ export function BotStartsWhenLine({
 }: {
   readonly startsWhen: BotStartsWhen;
 }): JSX.Element {
-  const parts: ReactNode[] = [<span key="message">You message me</span>];
+  const parts: ReactNode[] = [
+    <span key="message">{BOT_STARTS_WHEN_COPY.message}</span>,
+  ];
   for (const { source, events } of startsWhen.triggers)
     parts.push(
       <span key={source} className="inline-flex items-center gap-1">

@@ -1169,14 +1169,29 @@ export function SharePanel({
     />
   );
 
+  // CAN-10655: once shared, Stop sharing is a quiet destructive action on
+  // the left (same confirmation); Share stays the one primary button.
   const footer = staging ? (
     <div className="flex flex-col gap-3" data-testid={`${p}-footer`}>
       <Divider />
       <div className="relative flex items-center gap-2">
-        {copyLinkButton}
+        {primary?.kind === 'stop' && (
+          <Button
+            type="button"
+            variant="ghost-destructive"
+            size="compact"
+            disabled={!primary.enabled}
+            data-testid={`${p}-primary`}
+            data-action="stop"
+            onClick={pressPrimary}
+          >
+            {SHARE_PANEL_COPY.stopSharing}
+          </Button>
+        )}
         {copyStatus}
         <span className="flex-1" />
-        {primary !== null && (
+        {shared && copyLinkButton}
+        {primary?.kind === 'share' && (
           <Button
             type="button"
             variant="primary"
@@ -1188,12 +1203,10 @@ export function SharePanel({
             loading={applying !== null}
             loadingLabel={SHARE_PANEL_COPY.sharing}
             data-testid={`${p}-primary`}
-            data-action={primary.kind}
+            data-action="share"
             onClick={pressPrimary}
           >
-            {primary.kind === 'stop'
-              ? SHARE_PANEL_COPY.stopSharing
-              : SHARE_PANEL_COPY.shareLabel}
+            {SHARE_PANEL_COPY.shareLabel}
           </Button>
         )}
       </div>

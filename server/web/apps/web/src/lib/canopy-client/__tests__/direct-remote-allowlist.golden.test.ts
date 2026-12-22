@@ -481,6 +481,8 @@ function directComposite(
     botTriggersSupported: () => true,
     // CAN-10512: ...and its schedules, read only, too.
     botSchedulesSupported: () => true,
+    // Bot work: ...and a Bot's work record, for its read-only Work panel.
+    botWorkSupported: () => true,
     // ...and the schedule impact read a chat close checks first.
     archiveScheduleImpactSupported: () => true,
     // ...and a chat's workflow run, for its workflow card (CAN-9286).
@@ -768,6 +770,10 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'chat.queue.cancel': [args({ ...WORKTREE, chatId: 'chat-1' })],
   'chat.queue.edit': [args({ ...WORKTREE, chatId: 'chat-1' })],
   'chat.queue.force': [args({ ...WORKTREE, chatId: 'chat-1' })],
+  'chat.queue.move': [
+    args({ ...WORKTREE, chatId: 'c', entryId: 'e1', beforeEntryId: 'e2' }),
+    args({ ...WORKTREE, chatId: 'c', entryId: 'e1', beforeEntryId: null }),
+  ],
   'chat.queue.steer': [args({ ...WORKTREE, chatId: 'c', entryId: 'e' })],
   'chat.inputDelivery': [
     args({
@@ -1355,6 +1361,8 @@ async function runEverything(): Promise<Recorder> {
   await bots.botTriggers?.(CUSTOM_BOT_ID);
   // CAN-10512: its schedules, as its read-only settings will read them.
   await bots.botSchedules?.(CUSTOM_BOT_ID);
+  // Bot work: its work record, as its read-only Work panel reads it.
+  await bots.botWork?.(CUSTOM_BOT_ID);
   // The schedules a chat close would break, read through the composite as
   // the panel grid does before it closes a chat.
   recorder.current = 'archiveScheduleImpact';

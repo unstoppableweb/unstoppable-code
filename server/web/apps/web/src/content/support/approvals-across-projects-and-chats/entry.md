@@ -2,6 +2,7 @@
 title: 'How approval rules apply across projects and chats'
 description: 'Where approval rules live, which one wins, what a repository file can set, and why a message to another chat or some commands get blocked.'
 date: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -35,6 +36,8 @@ Rules have three scopes:
 
 Project rules work the same way in Code projects and in Work in Unstoppable Code. In **Project rules**, the **Project** menu lists both kinds.
 
+When an agent starts a chat, for example a new task in another project, the new chat begins in the stricter of two modes: the starting chat's mode, or the mode a new chat there would get.
+
 Rules are saved on this computer. The app has no way to export or import them, so on another computer, add them again under **Permissions**. Rules can't be edited either: remove a rule and add it again.
 
 ## Which rule wins
@@ -44,8 +47,13 @@ A deny rule always beats an allow rule, whatever their scope. When no rule match
 Some checks ignore the mode:
 
 - Uploads from the in-app browser ask unless a saved rule answers them, in every mode.
+- An agent's request to uninstall something you installed, or to force an MCP server's removal from this computer, asks in the chat that made it unless a saved rule answers it, in every mode. In Codex chats and in **Orchestrator**, an uninstall follows the chat's mode instead.
 - In **Ask** and **Accept edits**, safety rules block risky commands, such as a force-push to `main` or `master`. A blocked call can't be approved from a request.
-- In **Full access**, Claude and Codex chats skip the app's checks for the agent's own tool calls, so your deny rules don't stop those calls. Deny rules still apply to browser uploads, and to Cursor and OpenCode chats.
+- In **Full access**, Claude and Codex chats skip the app's checks for the agent's own tool calls, so your deny rules don't stop those calls. Deny rules still apply to browser uploads, to an agent's uninstall and forced-removal requests, and to Cursor and OpenCode chats.
+
+## Find a chat that's waiting for you
+
+A request waits in its own chat, even when you're looking at another project. The task's row in the sidebar shows a dot labeled **Approval needed**. Hover over the dot to see which chats are waiting, and open the task to answer. In the task, the waiting chat's tab shows the same marker.
 
 ## Rules in a repository file
 
@@ -93,7 +101,7 @@ The send is refused when the receiving chat:
 
 Every message is checked this way, including a short report sent back to the chat that started the work. Approving the send request in the sending chat doesn't get past the check.
 
-The failed action appears in the sending chat, and the agent usually explains it. The text ends with "so this chat cannot message it", for example "holds tool approvals this chat doesn't, or lacks a deny rule this chat has, so this chat cannot message it."
+The failed action appears in the sending chat, and the agent usually explains it. The text ends with "so this chat cannot message it", for example "holds tool approvals this chat doesn't, or lacks a deny rule this chat has, so this chat cannot message it." When the mode is the reason, the text names the modes "Ask", "Auto", or "Full Access". "Auto" there means **Accept edits**.
 
 To fix it without giving any chat more access, make the receiving chat no broader than the sender:
 
@@ -127,7 +135,13 @@ The app blocks commands it can't fully check on purpose. A heredoc that isn't bl
 - Use **Allow once** for a heredoc that asks.
 - Switch only that chat to **Full access**, which skips safety rules.
 
-**MCP tools with a double underscore.** In Claude chats and some other harnesses, an MCP tool or server whose name contains a double underscore (`__`) can't be approved in **Ask** or **Accept edits**. No request appears, and the call fails with "Ambiguous MCP server/tool identity; denied by default." The app can't tell which part of the name is the server, so it won't guess. To use the tool, run that chat in **Full access**, or use the server from a Codex chat, which asks about it normally. If you maintain the server, use tool names without `__`.
+**MCP tools with a double underscore.** Claude names an MCP tool by joining the server and tool names with a double underscore (`__`). When a server or tool name contains `__` itself, as in `aws___run_script`, the name alone doesn't say which part is the server. In Claude chats, the app checks the name against the servers the chat has connected: its MCP servers in the app, and the servers Claude reports, such as claude.ai connectors and a project's `.mcp.json`. When exactly one connected server fits, the tool asks for approval as usual, and your rules apply to that server and tool only. The app never asks under a guessed name. The call is still blocked, starting "Couldn't tell which MCP server runs", when:
+
+- Two connected servers fit the name, for example servers named `docs` and `docs__api`. Rename one of them.
+- No connected server fits. Check that the server is connected and try again.
+- The chat can't list its connected servers, as when Claude runs in a terminal. Rename the server or tool so its name has no `__`.
+
+Codex chats, and agents that name the server separately, such as Cursor and Copilot, ask about these tools as usual.
 
 ## Related articles
 

@@ -161,6 +161,16 @@ const hookMap =
   CoreWorkspaceHooksUpdateParamsSchema.shape.change.options[0].shape.hooks.unwrap();
 const startPage = CoreWorkspaceSourceStartPageSchema;
 
+// CAN-9912: only a proven peer may supply the staged checkout and local
+// repository selections in host metadata. Paths follow repoAdds order.
+export const WorkspaceSourceChangeSelectionSchema = z.strictObject({
+  variant: z.enum(['workspace', 'project']),
+  createdWorktreeId: slug.optional(),
+  paths: z
+    .array(z.string().min(1).max(4096).nullable())
+    .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
+});
+
 // A5: the host derives the variant (a multi-repo root or a single-repo
 // checkout) from the workspace, so the wire has no kind. `clientRequestId`
 // only tags the renderer's applied event, and a repository add's `repoPath`

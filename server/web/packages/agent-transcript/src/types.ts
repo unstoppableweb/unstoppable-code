@@ -235,7 +235,46 @@ export interface AiCreditsNoBillingSourceState {
   provider: 'claude' | 'codex';
   /** Event timestamp (ms since epoch) when the hosted 402 was detected. */
   detectedAt: number;
+  /**
+   * CAN-5727: the user message whose turn was refused: the chat's latest
+   * user message when the refusal arrived. Absent on marks from before it.
+   */
+  userMessageId?: string;
+  /**
+   * CAN-5727: the refused model also runs on the provider's own sign-in, so
+   * signing in fixes it as well as adding credits.
+   */
+  signInResolves?: true;
+  /**
+   * The wallet the refused turn billed (`personal` / `org:<id>`), as the
+   * session that refused it read it; absent on a refusal from before that.
+   */
+  billingOwner?: string;
+  /**
+   * CAN-5727: main's own billing verdict marked the failure (a settled empty
+   * balance or the AI Credits proxy's refusal), not text in the provider's
+   * error alone. Only such a refusal holds a schedule.
+   */
+  stamped?: true;
 }
+
+/**
+ * CAN-5727: one input a hosted AI Credits refusal named, kept after the
+ * chat's refusal mark moves on (a later turn clears or replaces it), so a
+ * workflow waiting on that input later still tells its refusal apart.
+ */
+export interface AiCreditsRefusedInput {
+  userMessageId: string;
+  provider: 'claude' | 'codex';
+  /** When the refusal was detected; an attempt that started later replaces it. */
+  detectedAt: number;
+  signInResolves?: true;
+  /** The wallet the refused attempt billed (`personal` / `org:<id>`). */
+  billingOwner?: string;
+}
+
+/** How many refused inputs a chat keeps, newest last. */
+export const AI_CREDITS_REFUSED_INPUTS_MAX = 16;
 
 // ---------------------------------------------------------------------------
 // Codex-native collab blocks

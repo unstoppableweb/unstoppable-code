@@ -143,7 +143,7 @@ export const CoreActivityOutputPollingEventsEndSchema =
 
 /**
  * Stops a live background process owned by the daemon's agent session host
- * (`activity:stop-bg-process`, CAN-9912; desktop wiring follows #12932).
+ * (`activity:stop-bg-process`, CAN-9912).
  */
 export const CoreActivityBgProcessStopParamsSchema = z.strictObject({
   projectId: id,
@@ -209,7 +209,7 @@ export type CoreActivityLiveBgTasksChatState = z.output<
 
 /**
  * Lists live background tasks per chat for a worktree
- * (`activity:list-live-bg-tasks`, CAN-9912; desktop wiring follows #12932).
+ * (`activity:list-live-bg-tasks`, CAN-9912).
  */
 export const CoreActivityLiveBgTasksListParamsSchema = z.strictObject({
   projectId: id,
@@ -236,8 +236,7 @@ export type CoreActivityLiveBgTasksListResult = z.output<
 
 /**
  * Reads a background task's recorded output by ids alone
- * (`activity:read-task-output`, CAN-8752 / CAN-9912; desktop wiring follows
- * #12932).
+ * (`activity:read-task-output`, CAN-8752 / CAN-9912).
  */
 export const CoreActivityTaskOutputReadParamsSchema = z.strictObject({
   projectId: id,
@@ -278,6 +277,151 @@ export const CoreActivityTaskOutputReadResultSchema = z.discriminatedUnion(
 );
 export type CoreActivityTaskOutputReadResult = z.output<
   typeof CoreActivityTaskOutputReadResultSchema
+>;
+
+/**
+ * Peer-bound reverse host-request bridge for the daemon's live background-task
+ * host (`core.activity.bgTasks.hostRequests` /
+ * `core.activity.bgTasks.hostRequest.respond`, CAN-9912). The daemon serves
+ * `core.activity.{liveBgTasks.list,taskOutput.read,bgProcess.stop}` itself
+ * (admission, ids, confined paging, stop outcomes, in-flight stop coalescing)
+ * and asks the agent session host that runs the provider processes (Electron
+ * main until #12932 moves agent sessions into core-daemon) for the live-task
+ * snapshot, a task's recorded output file, and the stop effect.
+ */
+export const CoreActivityBgTasksHostRequestPayloadSchema = z.discriminatedUnion(
+  'action',
+  [
+    z.strictObject({
+      action: z.literal('liveTasks.snapshot'),
+      projectId: id,
+      worktreeId: id,
+    }),
+    z.strictObject({
+      action: z.literal('taskOutput.resolve'),
+      projectId: id,
+      worktreeId: id,
+      chatId: id,
+      taskId,
+    }),
+    z.strictObject({
+      action: z.literal('task.stop'),
+      projectId: id,
+      worktreeId: id,
+      chatId: id,
+      taskId,
+    }),
+  ],
+);
+export type CoreActivityBgTasksHostRequestPayload = z.output<
+  typeof CoreActivityBgTasksHostRequestPayloadSchema
+>;
+
+export const CoreActivityBgTasksHostRequestsItemSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({
+      kind: z.literal('request'),
+      requestId: id,
+      payload: CoreActivityBgTasksHostRequestPayloadSchema,
+    }),
+    z.strictObject({
+      kind: z.literal('withdrawal'),
+      requestId: id,
+      reason: z.enum(['cancelled', 'timed_out', 'closed']),
+    }),
+  ],
+);
+export type CoreActivityBgTasksHostRequestsItem = z.output<
+  typeof CoreActivityBgTasksHostRequestsItemSchema
+>;
+
+export const CoreActivityRecordedTaskOutputSchema = z.strictObject({
+  outputFile: z.string().min(1).max(4096),
+  live: z.boolean(),
+});
+export type CoreActivityRecordedTaskOutput = z.output<
+  typeof CoreActivityRecordedTaskOutputSchema
+>;
+
+export const CoreActivityBgTasksHostResponsePayloadSchema =
+  z.discriminatedUnion('action', [
+    z.strictObject({
+      action: z.literal('liveTasks.snapshot'),
+      chats: CoreActivityLiveBgTasksListResultSchema.shape.chats,
+    }),
+    z.strictObject({
+      action: z.literal('taskOutput.resolve'),
+      recorded: CoreActivityRecordedTaskOutputSchema.nullable(),
+    }),
+    z.strictObject({
+      action: z.literal('task.stop'),
+      outcome: CoreActivityBgProcessStopOutcomeSchema,
+    }),
+  ]);
+export type CoreActivityBgTasksHostResponsePayload = z.output<
+  typeof CoreActivityBgTasksHostResponsePayloadSchema
+>;
+
+export const CoreActivityBgTasksHostErrorSchema = z.strictObject({
+  kind: z.enum([
+    'invalid_argument',
+    'failed_precondition',
+    'unavailable',
+    'permission_denied',
+    'internal',
+  ]),
+  message: z.string().min(1).max(4096),
+});
+export type CoreActivityBgTasksHostError = z.output<
+  typeof CoreActivityBgTasksHostErrorSchema
+>;
+
+export const CoreActivityBgTasksHostRequestsParamsSchema = z.strictObject({
+  cursor: z.null().optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CoreActivityBgTasksHostRequestsParams = z.output<
+  typeof CoreActivityBgTasksHostRequestsParamsSchema
+>;
+
+export const CoreActivityBgTasksHostRequestsOpenResultSchema = z.strictObject({
+  subscriptionId: id,
+  acceptedCursor: z.null(),
+});
+
+export const CoreActivityBgTasksHostRequestsEndSchema =
+  CanopyStreamEndSchema.extend({
+    error: CoreActivityInstructionErrorSchema.nullable(),
+  });
+
+export const CoreActivityBgTasksHostRequestRespondParamsSchema = z.strictObject(
+  {
+    requestId: id,
+    outcome: z.discriminatedUnion('ok', [
+      z.strictObject({
+        ok: z.literal(true),
+        value: CoreActivityBgTasksHostResponsePayloadSchema,
+      }),
+      z.strictObject({
+        ok: z.literal(false),
+        error: CoreActivityBgTasksHostErrorSchema,
+      }),
+    ]),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  },
+);
+export type CoreActivityBgTasksHostRequestRespondParams = z.output<
+  typeof CoreActivityBgTasksHostRequestRespondParamsSchema
+>;
+
+export const CoreActivityBgTasksHostRequestRespondResultSchema = z.strictObject(
+  {
+    settled: z.boolean(),
+  },
+);
+export type CoreActivityBgTasksHostRequestRespondResult = z.output<
+  typeof CoreActivityBgTasksHostRequestRespondResultSchema
 >;
 
 const common = {
@@ -333,9 +477,19 @@ export const CORE_ACTIVITY_INSTRUCTION_DEFINITIONS =
       result: CoreActivityBgProcessStopResultSchema,
       error: CoreActivityInstructionErrorSchema,
     }),
+    'core.activity.bgTasks.hostRequest.respond': defineCanopyInstruction({
+      ...common,
+      requiredGrants: [CORE_ACTIVITY_GRANTS.write],
+      params: CoreActivityBgTasksHostRequestRespondParamsSchema,
+      result: CoreActivityBgTasksHostRequestRespondResultSchema,
+      error: CoreActivityInstructionErrorSchema,
+    }),
   });
 
-/** Daemon-only stream pushing polled background output batches to desktop main. */
+/**
+ * Daemon-only streams: polled background output batches to desktop main, and
+ * the live background-task host-request bridge (CAN-9912).
+ */
 export const CORE_ACTIVITY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'core',
   {
@@ -347,6 +501,15 @@ export const CORE_ACTIVITY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       item: CoreActivityOutputPollingEventsItemSchema,
       end: CoreActivityOutputPollingEventsEndSchema,
       error: CoreActivityQueryErrorSchema,
+    }),
+    'core.activity.bgTasks.hostRequests': defineCanopyStream({
+      ...common,
+      requiredGrants: [CORE_ACTIVITY_GRANTS.write],
+      params: CoreActivityBgTasksHostRequestsParamsSchema,
+      openResult: CoreActivityBgTasksHostRequestsOpenResultSchema,
+      item: CoreActivityBgTasksHostRequestsItemSchema,
+      end: CoreActivityBgTasksHostRequestsEndSchema,
+      error: CoreActivityInstructionErrorSchema,
     }),
   },
 );

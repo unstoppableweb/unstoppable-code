@@ -157,6 +157,39 @@ export const BotArchiveStateSchema = z.strictObject({
 });
 
 /**
+ * How a custom Bot's owner scope was decided (CAN-10681): at creation, by a
+ * move (CAN-10680 rule H), or inferred from decisive evidence for a Bot saved
+ * before scopes were recorded (rule E). Closed: an unknown basis is refused.
+ */
+export const BotOwnerScopeBasisSchema = z.enum([
+  'created',
+  'moved',
+  'org-pins',
+  'org-audience',
+  'org-work',
+  'org-plugins',
+  'single-org',
+]);
+
+/**
+ * The one scope a custom Bot belongs to (CAN-10680 rule A): Personal or one
+ * organization, by its lower-case UUID. Structurally a `WorkspaceContext`.
+ */
+export const BotOwnerScopeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('personal'),
+    basis: BotOwnerScopeBasisSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('organization'),
+    organizationId: z
+      .string()
+      .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
+    basis: BotOwnerScopeBasisSchema,
+  }),
+]);
+
+/**
  * One registry row. The internal project ID is derived from `botId`
  * (`projectIdForBotId`), never stored. Instructions, model, plugins and
  * retention are not part of the record.
@@ -200,12 +233,20 @@ export const BotRecordSchema = z.strictObject({
    * has stopped. Optional so records saved before BOTS-56 stay valid.
    */
   archive: BotArchiveStateSchema.optional(),
+  /**
+   * CAN-10681: the custom Bot's owner scope. Absent for the default Bot and
+   * for a Bot saved before scopes, whose scope is inferred at read time
+   * (`resolveBotScope`). Optional so older records stay valid.
+   */
+  ownerScope: BotOwnerScopeSchema.optional(),
 });
 
 export type BotPin = z.output<typeof BotPinSchema>;
 export type BotRecord = z.output<typeof BotRecordSchema>;
 export type BotKind = BotRecord['kind'];
 export type BotArchiveState = z.output<typeof BotArchiveStateSchema>;
+export type BotOwnerScope = z.output<typeof BotOwnerScopeSchema>;
+export type BotOwnerScopeBasis = z.output<typeof BotOwnerScopeBasisSchema>;
 
 /** Compile-time agreement with the portable glyph types, in both directions. */
 type Agrees<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;

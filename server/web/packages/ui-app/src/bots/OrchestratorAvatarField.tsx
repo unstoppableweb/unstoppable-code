@@ -14,7 +14,8 @@ import {
   type BotAvatarGenerator,
 } from '@canopy/ui-shared/components';
 import { botSettingsFailureCopy } from './BotSettingsDialog';
-import { NEW_BOT_FIELD_ERRORS } from './bots-copy';
+import { BotPinsSelect, type BotIdentityProject } from './BotIdentityFields';
+import { NEW_BOT_COPY, NEW_BOT_FIELD_ERRORS } from './bots-copy';
 
 export interface OrchestratorAvatarFieldProps {
   readonly avatar: DefaultBotIdentityControls;
@@ -126,7 +127,49 @@ export function OrchestratorNameField({
 }
 
 /**
- * Why the Orchestrator's avatar or name wasn't saved, above the settings'
+ * The default Bot's pinned projects (CAN-10646 S-C), saved with its
+ * settings' Save: the picker a custom Bot's General has. Pins are its focus,
+ * not a fence: it still works in every project. Nothing shows where the
+ * host can't save them or there is no project to offer.
+ */
+export function OrchestratorPinsField({
+  identity,
+  projects,
+  disabled = false,
+  testIdPrefix: prefix,
+}: {
+  readonly identity: DefaultBotIdentityControls;
+  /** Projects the person can pin it to. */
+  readonly projects: readonly BotIdentityProject[];
+  readonly disabled?: boolean;
+  readonly testIdPrefix: string;
+}): JSX.Element | null {
+  if (!identity.editable || projects.length === 0) return null;
+  return (
+    <SettingsRowsRow
+      label={NEW_BOT_COPY.pins}
+      description="Also shows it under these projects. It still works in every project."
+      dataTestId={`${prefix}-settings-pins-row`}
+      control={
+        <BotPinsSelect
+          pins={identity.pins}
+          projects={projects}
+          disabled={disabled || identity.saving}
+          onPinsChange={(picked): void =>
+            identity.setPins(
+              picked,
+              projects.map((project) => project.id),
+            )
+          }
+          testIdPrefix={`${prefix}-settings`}
+        />
+      }
+    />
+  );
+}
+
+/**
+ * Why the Orchestrator's avatar, name or pins weren't saved, above the settings'
  * footer so it shows on every tab: a refused save leaves the rest unsaved
  * too.
  */

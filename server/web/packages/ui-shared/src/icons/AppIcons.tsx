@@ -215,6 +215,7 @@ import {
   IconPullRequestSimple,
   IconPuzzle,
   IconRecord,
+  IconRepeat,
   IconReplay,
   IconRequestClosed,
   IconReviewFilled,
@@ -530,6 +531,7 @@ export const ChevronDownMediumIcon = /* @__PURE__ */ createAppIcon(
 );
 export const ChevronDownIcon =
   /* @__PURE__ */ createAppIcon(IconChevronDownSmall);
+export const ChevronUpIcon = /* @__PURE__ */ createAppIcon(IconChevronTopSmall);
 export const ChevronLeftMediumIcon = /* @__PURE__ */ createAppIcon(
   IconChevronLeftMedium,
 );
@@ -731,6 +733,8 @@ export const QuestionMarkIcon = /* @__PURE__ */ createAppIcon(
   IconCircleQuestionmark,
 );
 export const RepoIcon = /* @__PURE__ */ createAppIcon(IconFolderData);
+/** Work that repeats: a Bot's recurring work item, after its title. */
+export const RepeatIcon = /* @__PURE__ */ createAppIcon(IconRepeat);
 export const RerunIcon = /* @__PURE__ */ createAppIcon(IconReplay);
 export const RestartIcon = /* @__PURE__ */ createAppIcon(
   IconArrowRotateRightLeft,

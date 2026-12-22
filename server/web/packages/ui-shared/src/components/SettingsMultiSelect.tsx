@@ -2,6 +2,7 @@
 
 import { useId, useRef, useState, type JSX } from 'react';
 import { ChevronDownIcon } from '../icons/AppIcons';
+import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Button } from '../primitives/Button';
 import { Picker } from '../primitives/Picker';
 import {
@@ -40,6 +41,19 @@ export interface SettingsMultiSelectProps<Value extends string = string> {
    * row's switch (Daniil, 2026-11-26).
    */
   readonly appearance?: 'field' | 'quiet';
+  /**
+   * The options' labels are the person's own words (project names): each
+   * takes the replay mask, and so do the names `summarizeByLabel` puts on
+   * the trigger. A count summary is never masked.
+   */
+  readonly maskLabels?: boolean;
+  /**
+   * The trigger names the options that are on, in the options' order,
+   * instead of counting them, so a set that happens to be every option never
+   * reads like the summary's "All" (CAN-10695). `summary` still says what
+   * none on reads. The names stay out of the trigger's attributes.
+   */
+  readonly summarizeByLabel?: boolean;
   readonly 'data-testid'?: string;
 }
 
@@ -65,6 +79,8 @@ export function SettingsMultiSelect<Value extends string>({
   summary = settingsMultiSelectSummary,
   disabled = false,
   appearance = 'field',
+  maskLabels = false,
+  summarizeByLabel = false,
   'data-testid': dataTestId,
 }: SettingsMultiSelectProps<Value>): JSX.Element {
   const quiet = appearance === 'quiet';
@@ -73,7 +89,12 @@ export function SettingsMultiSelect<Value extends string>({
   const anchorRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const on = new Set(values);
-  const onCount = options.filter((option) => on.has(option.value)).length;
+  const onOptions = options.filter((option) => on.has(option.value));
+  const onCount = onOptions.length;
+  const onNames =
+    summarizeByLabel && onCount > 0
+      ? onOptions.map((option) => option.label).join(', ')
+      : null;
   const menuOpen = open && !disabled;
 
   const toggle = (value: Value): void => {
@@ -102,7 +123,13 @@ export function SettingsMultiSelect<Value extends string>({
         onClick={() => setOpen((current) => !current)}
       >
         <span className="min-w-0 flex-1 truncate text-left">
-          {summary(onCount, options.length)}
+          {onNames === null ? (
+            summary(onCount, options.length)
+          ) : maskLabels ? (
+            <span className={REPLAY_MASK_CLASS}>{onNames}</span>
+          ) : (
+            onNames
+          )}
         </span>
         <ChevronDownIcon size={14} aria-hidden="true" className="fg-tertiary" />
       </Button>
@@ -132,7 +159,13 @@ export function SettingsMultiSelect<Value extends string>({
               onClick={() => toggle(option.value)}
             >
               <PickerOptionContent>
-                <PickerOptionLabel>{option.label}</PickerOptionLabel>
+                <PickerOptionLabel>
+                  {maskLabels ? (
+                    <span className={REPLAY_MASK_CLASS}>{option.label}</span>
+                  ) : (
+                    option.label
+                  )}
+                </PickerOptionLabel>
               </PickerOptionContent>
               <PickerOptionCheck selected={selected} />
             </PickerOption>

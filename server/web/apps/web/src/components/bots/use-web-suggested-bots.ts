@@ -8,7 +8,9 @@
  * Rows show only for the account, organization and computer (its Bots
  * client) whose answer produced them, compared on every render. Hide is this
  * browser's own `core.catalog.suggestedBots.hide`; Turn on opens the Bot's
- * Portal page, which offers Add to the desktop.
+ * Portal page, which offers Add to the desktop. Clicking the row opens that
+ * same page as the preview (CAN-10751); it is a page of its own with no
+ * suggestion to hide, so Hide stays on the row.
  */
 import {
   useCallback,
@@ -187,6 +189,7 @@ export function useWebSuggestedBots({
       bots: view.bots,
       hideStateFor: (botId) => view.hides.get(botId),
       onTurnOn,
+      onPreview: onTurnOn,
       ...(servesHide ? { onHide } : {}),
     };
   }, [onHide, onTurnOn, organizationName, scope, servesHide, view]);

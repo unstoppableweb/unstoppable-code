@@ -1280,6 +1280,14 @@ export async function sendWebCoreChatMessage(
       'An agent-sent message is accepted only from the desktop app that checks its sender.',
       { details: { reason: 'agent_sender_unverifiable' } },
     );
+  // CAN-9908: main's own send's facts (a desktop Resume, watcher delivery or
+  // delegate request) are the desktop daemon's only; refused, never dropped.
+  if (params.hostSend !== undefined)
+    throw refuse(
+      'capability_unavailable',
+      'Only the desktop app can send this message on its own behalf.',
+      { details: { reason: 'host_send_untrusted' } },
+    );
   // A send pressed under another account never reaches this session's chat,
   // even one both accounts can reach (CAN-6828).
   if (
@@ -1295,6 +1303,7 @@ export async function sendWebCoreChatMessage(
   const unsupported = [
     ...(params.expectedRevision === undefined ? [] : ['expectedRevision']),
     ...(params.origin === undefined ? [] : ['origin']),
+    ...(params.initiationSource === undefined ? [] : ['initiationSource']),
     ...(params.trackedPlanImplementation === undefined
       ? []
       : ['trackedPlanImplementation']),

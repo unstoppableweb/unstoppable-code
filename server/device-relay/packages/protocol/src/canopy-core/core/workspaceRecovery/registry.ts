@@ -147,6 +147,29 @@ export type CoreW5MaintenanceReply = z.infer<
 export const CORE_W5_RECOVERY_INSTRUCTIONS = defineCanopyInstructionRegistry(
   'core',
   {
+    'core.workspaceRecovery.prepare': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'workspaceRecovery',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: ['core.workspaceRecovery.maintain'],
+      params: z.strictObject({}),
+      result: z.discriminatedUnion('state', [
+        z.strictObject({ state: z.literal('prepared') }),
+        z.strictObject({
+          state: z.literal('refused'),
+          reason: z.enum([
+            'runtime-unavailable',
+            'claim-lost',
+            'request-unavailable',
+          ]),
+        }),
+      ]),
+      error: CanopyErrorPayloadSchema.extend({
+        code: z.literal('core.workspaceRecovery.refused').optional(),
+      }),
+    }),
     'core.workspaceRecovery.execute': defineCanopyInstruction({
       plane: 'core',
       domain: 'workspaceRecovery',

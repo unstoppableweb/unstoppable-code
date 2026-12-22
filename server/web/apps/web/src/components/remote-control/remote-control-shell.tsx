@@ -191,6 +191,7 @@ import {
 import {
   deriveBotsSection,
   findActiveCustomBot,
+  scopeBots,
   useBotArchive,
   useBotArchiveRequest,
   useBotsSidebarActions,
@@ -208,6 +209,7 @@ import {
   RemoteControlBotChat,
   type BotContextProject,
 } from './remote-control-bot-chat';
+import { WebBotHoverPreview } from './sidebar/web-bot-hover-preview';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
 import { useWebSuggestedBots } from '@/components/bots/use-web-suggested-bots';
 import {
@@ -307,7 +309,10 @@ import {
   type ChatRouteHost,
   type ChatRouteTarget,
 } from './use-chat-route-sync';
-import { useOptionalSidebarSectionCollapsed } from './sidebar/web-sidebar-sections';
+import {
+  useOptionalSidebarBotOrder,
+  useOptionalSidebarSectionCollapsed,
+} from './sidebar/web-sidebar-sections';
 import { useSidebarSectionsStore } from './sidebar/sidebar-context';
 import { useRemoteControlModPanePanelSync } from './panels/remote-control-mod-pane-panels';
 import {
@@ -1110,7 +1115,7 @@ function writePendingCreate(
 
 /**
  * The web shows settings for a custom Bot that is not archiving, from its
- * page (CAN-10099). The default Bot's settings have no web view.
+ * page (CAN-10099). The default Bot's open from its own overlay instead.
  */
 function canOpenWebBotSettings(bot: BotRecord): boolean {
   return bot.kind === 'custom' && bot.archive === undefined;
@@ -1602,6 +1607,10 @@ function RemoteControlShellContent({
     sidebarSections,
     'bots',
   );
+  const botsSectionOrder = useOptionalSidebarBotOrder(sidebarSections);
+  const reorderBotsSection = (order: readonly string[]): void => {
+    void sidebarSections?.setBotOrder(order);
+  };
   const setBotsSectionCollapsed = (collapsed: boolean): void => {
     void sidebarSections?.setSectionCollapsed('bots', collapsed);
   };
@@ -5469,7 +5478,52 @@ function RemoteControlShellContent({
   // (CAN-8318), as on desktop. A desktop that does not announce Bots answers
   // `unavailable`, so the rail keeps its Orchestrator row.
   const botsLabsEnabled = useBotsLabsEnabled();
-  const botsSnapshot = useSharedBotsSnapshot();
+  const rawBotsSnapshot = useSharedBotsSnapshot();
+  // CAN-10683: each Bot listed only in its own Personal/organization scope,
+  // its pins read there, as on desktop (`scopeBots`). A project's scope is
+  // its owner on the paired computer; until the organizations load, every
+  // Bot is listed as before.
+  const botsScopeContext =
+    workspaceContextOrganizations.enabled &&
+    workspaceContextOrganizations.loaded
+      ? workspaceContextOrganizations.workspaceContext
+      : undefined;
+  const botsWorkspaceOwners = useMemo(
+    () =>
+      new Map(
+        state.workspaces.map((workspace) => [
+          workspace.localId,
+          workspace.owner,
+        ]),
+      ),
+    [state.workspaces],
+  );
+  const botsScope = useMemo(
+    () =>
+      scopeBots(rawBotsSnapshot, {
+        context: botsScopeContext,
+        projectOwner: (projectId) => {
+          if (!botsWorkspaceOwners.has(projectId)) return null;
+          const owner = botsWorkspaceOwners.get(projectId);
+          // Absent means Personal; a pin never names a cloud workspace.
+          if (owner === undefined || owner.type === 'personal')
+            return { kind: 'personal' };
+          return owner.type === 'organization'
+            ? { kind: 'organization', organizationId: owner.organizationId }
+            : null;
+        },
+        memberships: workspaceContextOrganizations.organizations.map(
+          (organization) => organization.id,
+        ),
+      }),
+    [
+      botsScopeContext,
+      botsWorkspaceOwners,
+      rawBotsSnapshot,
+      workspaceContextOrganizations.organizations,
+    ],
+  );
+  const botsSnapshot = botsScope.snapshot;
   const botsSectionVisible =
     botsLabsEnabled && deriveBotsSection(botsSnapshot) !== null;
   // The organization's suggested Bots this person hasn't added on the paired
@@ -5585,6 +5639,13 @@ function RemoteControlShellContent({
       : null;
   if (centerOverlay === 'bot' && shownBot === null) setCenterOverlay(null);
   const shownBotVisible = !archivedOpen && shownBot !== null;
+  // CAN-10646: with the Bots section shown, the default Bot's settings show
+  // its triggers and schedules read only, as a custom Bot's do.
+  const defaultBot =
+    botsSectionVisible && botsSnapshot.status === 'ready'
+      ? (botsSnapshot.bots.find((bot) => bot.botId === APP_ADVISOR_BOT_ID) ??
+        null)
+      : null;
   // Its settings close with the Bot's page. Keyed on the page's Bot, not its
   // visibility: a row's Settings opened from the Archived view lands before
   // the Archived view's URL closes it.
@@ -6372,6 +6433,23 @@ function RemoteControlShellContent({
     }
     setBotSettingsBotId(botId);
   };
+  // A Bot row's hover card (CAN-10656), from a computer that serves its Bot
+  // chats; the card reads them only while it is open.
+  const hoverClient = botChatsServed ? remoteControlClient : undefined;
+  const renderBotHoverPreview = useMemo(():
+    | ((bot: BotRecord) => ReactNode)
+    | undefined => {
+    if (hoverClient === undefined || remoteAuthorityId === null)
+      return undefined;
+    return (bot) => (
+      <WebBotHoverPreview
+        bot={bot}
+        client={hoverClient}
+        authorityId={remoteAuthorityId}
+        readSchedules={botSchedulesRead}
+      />
+    );
+  }, [botSchedulesRead, hoverClient, remoteAuthorityId]);
   const botsSidebarSection = botsSectionVisible ? (
     <BotsSidebarSection
       snapshot={botsSnapshot}
@@ -6391,6 +6469,14 @@ function RemoteControlShellContent({
       canOpenBotSettings={canOpenWebBotSettings}
       touch={isMobile}
       {...(suggestedBots === undefined ? {} : { suggestions: suggestedBots })}
+      {...(renderBotHoverPreview === undefined
+        ? {}
+        : { renderHoverPreview: renderBotHoverPreview })}
+      botOrder={botsSectionOrder}
+      {...(sidebarSections === undefined
+        ? {}
+        : { onReorderBots: reorderBotsSection })}
+      {...(botsScope.filter === undefined ? {} : { scope: botsScope.filter })}
     />
   ) : null;
 
@@ -6932,6 +7018,9 @@ function RemoteControlShellContent({
           <BotsListPage
             snapshot={botsSnapshot}
             projects={botsListProjects}
+            {...(botsScope.filter === undefined
+              ? {}
+              : { scope: botsScope.filter })}
             onOpenBot={handleOpenBot}
             canOpenBot={(botId): boolean =>
               botId === APP_ADVISOR_BOT_ID || botChatsServed
@@ -7080,6 +7169,36 @@ function RemoteControlShellContent({
           <RemoteControlAppAdvisorSettingsModal
             onClose={(): void => setAppAdvisorSettingsOpen(false)}
             onLoad={handleLoadAppAdvisorSettings}
+            // Keyed by the computer as well: the default Bot has the same id
+            // on every computer, so another computer's reply never shows.
+            {...(defaultBot === null || botTriggersRead === undefined
+              ? {}
+              : {
+                  triggers: (slack: ReactNode | null): ReactNode => (
+                    <WebBotTriggersTab
+                      key={`${remoteAuthorityId ?? ''}:${defaultBot.botId}`}
+                      read={botTriggersRead}
+                      botId={defaultBot.botId}
+                      botName={defaultBot.name}
+                      hasPinnedProjects={defaultBot.pins.length > 0}
+                      repositories={botPinNames(defaultBot, botsListProjects)}
+                      slack={slack}
+                      deviceId={syncedInventoryRelayDeviceId ?? null}
+                      onOpenPath={openPath}
+                    />
+                  ),
+                })}
+            {...(defaultBot === null || botSchedulesRead === undefined
+              ? {}
+              : {
+                  schedules: (): ReactNode => (
+                    <WebBotSchedulesTab
+                      key={`${remoteAuthorityId ?? ''}:${defaultBot.botId}`}
+                      read={botSchedulesRead}
+                      botId={defaultBot.botId}
+                    />
+                  ),
+                })}
           />
         </WebSlackConnectionSlotProvider>
       ) : null}

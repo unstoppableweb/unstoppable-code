@@ -1847,6 +1847,9 @@ model SharedContainer {
   /// local workspace id. The share's organization is derived from the
   /// owner's project binding for it. Null only on rows created before it.
   hostWorkspaceId String? @map("host_workspace_id") @db.VarChar(128)
+  /// Live share only (CAN-10740): when the owner's computer last reported
+  /// activity in the entry, in the web's own time. Viewers mark it unread.
+  activityAt      DateTime? @map("activity_at")
 
   organizationId  Int?              @map("organization_id")
   ownerUserId     Int               @map("owner_user_id")
@@ -1920,6 +1923,10 @@ model SharedContainerGrant {
   /// (core.liveShare.sharedWithMe.open). Only then does their profile reach
   /// the owner and other viewers.
   acceptedAt          DateTime?         @map("accepted_at")
+  /// Live share (CAN-10738): when the person removed the share from their own
+  /// "Shared with you" list (core.liveShare.sharedWithMe.dismiss). The grant
+  /// stands; the owner adding them again clears it.
+  dismissedAt         DateTime?         @map("dismissed_at")
 
   viaLinkId Int?                 @map("via_link_id")
   viaLink   SharedContainerLink? @relation(fields: [viaLinkId], references: [id], onDelete: Cascade)

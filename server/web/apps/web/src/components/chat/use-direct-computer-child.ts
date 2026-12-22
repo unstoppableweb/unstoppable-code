@@ -233,6 +233,11 @@ export function useOwnDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.botSchedules === true,
+      botWorkSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.botWork === true,
       archiveScheduleImpactSupported: () =>
         client
           .getState()

@@ -2,6 +2,7 @@
 title: 'Choose which account a chat uses'
 description: 'Pin one Multi-account proxy account to a chat, or run a Claude chat on your own Claude sign-in, and see what the chat does at a limit.'
 date: 2026-12-20
+updated: 2026-12-22
 author: drew-steadman
 category: accounts-and-billing
 keywords:
@@ -58,7 +59,14 @@ Sometimes the choice is off, and the app says why:
 
 A pinned chat doesn't move to another account. When its account reaches its limit, the card shows **Limit reached**, and the chat waits for that account. To continue sooner, choose another account or **Automatic**.
 
-When the pinned account has another problem, the card names it, such as **Account removed**, **Account turned off**, or **Login needed**. The chat sends nothing to another account until you choose again.
+When the pinned account has another problem, the card names it, and the chat sends nothing to another account until you choose again:
+
+- **Account removed** or **Account turned off**: the account was removed from the proxy, or turned off there.
+- **Login needed**: the account needs a new sign-in.
+- **Account replaced**: the account pinned under that name was replaced on the proxy.
+- **No route to this account**: the proxy no longer has a route to that account alone.
+- **On another proxy**: the account is on a proxy this computer is no longer connected to.
+- **Couldn't check the account**: the app couldn't reach the proxy to check the account. For some pins, it also means the app couldn't confirm for over 10 minutes that only this account has its route on the proxy. Then the chat's requests pause until the app confirms it or you choose another account or **Automatic**.
 
 If the proxy can't be reached, rejects the key, or is stopped, a pinned chat stops and says "the account proxy can't take its work now". It doesn't fall back to your own sign-in or to AI credits. Check the proxy, or choose **Automatic**.
 

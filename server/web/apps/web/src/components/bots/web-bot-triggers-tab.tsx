@@ -1,9 +1,10 @@
 'use client';
 
 /**
- * A custom Bot's Triggers tab in web Remote Control's read-only Bot settings
- * (CAN-10466): the shared `BotTriggersPanel`, read-only, over the paired
- * computer's stored triggers. It reads when it opens, when the window gets
+ * A Bot's Triggers tab in web Remote Control's read-only Bot settings
+ * (CAN-10466; the default Bot's too since CAN-10646): the shared
+ * `BotTriggersPanel`, read-only, over the paired computer's stored
+ * triggers. It reads when it opens, when the window gets
  * focus again and on Retry; nothing is kept between openings. The webhook
  * says only whether its URL is set. Telegram (CAN-10499) shows where the
  * person's Telegram link sends messages, compared with the controlled
@@ -15,6 +16,7 @@
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { BotTriggersRead } from '@canopy/app-core';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { botTriggerSettingsFromRemote } from '@canopy/protocol/remote-control/bot-triggers-read';
 import { settingsRouteToPath } from '@canopy/protocol/settings';
 import {
@@ -162,7 +164,9 @@ export function WebBotTriggersTab({
       testIdPrefix="bot-settings"
     />
   );
-  if (settings === null) return panel();
+  // CAN-10646: the default Bot answers every Telegram message no other Bot
+  // takes, so it has no switch and no Telegram tab; its read has none.
+  if (settings === null || botId === APP_ADVISOR_BOT_ID) return panel();
   return (
     <WebTelegramTrigger
       client={settings.client}

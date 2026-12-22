@@ -15,12 +15,26 @@ export {
   type BotsSectionModel,
 } from './bots-model';
 export {
+  botPinsOutsideScope,
+  botScopePinProjects,
+  needsBotScopeChoice,
+  scopeBots,
+  suggestBotScope,
+  viewBotScope,
+  type BotScopeChoice,
+  type BotScopeFacts,
+  type BotScopeView,
+  type BotsScope,
+  type BotsScopeFilter,
+} from './bot-scope-view';
+export {
   UNAVAILABLE_BOTS_SNAPSHOT,
   sameBotsSnapshot,
   useBotsSnapshot,
 } from './use-bots-snapshot';
 export {
   BotsSnapshotProvider,
+  useSharedBotsRefresh,
   useSharedBotsSnapshot,
 } from './bots-snapshot-context';
 export {
@@ -59,6 +73,7 @@ export {
   applyNewBotTemplate,
   freeNewBotName,
   isNewBotDraftValid,
+  newBotAvailable,
   newBotDraft,
   newBotInstructions,
   newBotRequest,
@@ -67,14 +82,6 @@ export {
   type NewBotDraft,
   type NewBotValidation,
 } from './new-bot-form';
-export {
-  useNewBotDialog,
-  type NewBotDialogControls,
-  type NewBotDialogOptions,
-  type NewBotDialogPhase,
-  type NewBotDialogStep,
-  type NewBotDialogView,
-} from './use-new-bot-dialog';
 export {
   botEditRequest,
   botIdentityDraft,

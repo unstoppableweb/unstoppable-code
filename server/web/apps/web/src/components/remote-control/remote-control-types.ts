@@ -1010,6 +1010,8 @@ export interface RemoteControlChatSummaryEntity {
   planMode?: boolean;
   /** Formal app-owned review; omission preserves a partial delta, null clears it. */
   planReview?: RemoteControlChatPlanReview | null;
+  /** A plan exit awaits a decision, so the computer refuses to close it. */
+  planExitPending?: boolean;
   forkContext?: 'fresh' | 'visible-transcript' | null;
   /** Current thinking level. */
   thinkingLevel?: RemoteControlChatThinkingLevel;
@@ -3552,6 +3554,7 @@ export function applyRemoteControlEntity(
         usage: pickReportedUsage(payload),
         planMode: pickBoolean(payload, 'planMode'),
         ...(planReview !== undefined ? { planReview } : {}),
+        planExitPending: pickBoolean(payload, 'planExitPending'),
         ...(forkContext !== undefined ? { forkContext } : {}),
         thinkingLevel: pickThinkingLevel(payload, 'thinkingLevel'),
         fastMode: pickBoolean(payload, 'fastMode'),
@@ -5474,6 +5477,7 @@ function projectChatSummaryField(
     usage: pickReportedUsage(raw),
     planMode: pickBoolean(raw, 'planMode'),
     planReview: pickPlanReview(raw),
+    planExitPending: pickBoolean(raw, 'planExitPending'),
     forkContext: pickForkContext(raw),
     queuedMessages: pickQueuedMessages(raw),
     inputDelivery: parseInputDeliveryViews(raw.inputDelivery),

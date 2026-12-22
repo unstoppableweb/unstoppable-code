@@ -98,6 +98,72 @@ const Action = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('markScan'), at: ISO.optional() }),
   z.strictObject({ kind: z.literal('acknowledgeInvite'), at: ISO.optional() }),
 ]);
+// The scan and transcript bytes stay on the desktop. Each step carries only
+// the facts needed to decide the next host effect, or to commit its receipt.
+const ImportAction = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('select'),
+    candidateId: KEY,
+    status: z.enum([
+      'available',
+      'already-tracked',
+      'already-imported',
+      'unavailable',
+    ]),
+    directory: z.boolean(),
+    source: z.enum(['git', 'folder']),
+    trackedWorkspaceId: VAL.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('recordImport'),
+    candidateId: KEY,
+    workspaceId: VAL,
+    missingWorkspaceId: VAL.optional(),
+    workspaceType: z.enum(['single-repo', 'multi-repo', 'cowork']),
+    providers: z.array(Prov).max(16),
+    alreadyPresent: z.boolean(),
+    importChats: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('recordSessionImports'),
+    candidateId: KEY,
+    workspaceId: VAL,
+    sessions: z.array(SesIn).min(1).max(200),
+    retryableSkips: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('finish'),
+    candidateId: KEY,
+    workspaceId: VAL,
+    provisional: z.boolean(),
+    alreadyPresent: z.boolean(),
+    keptDestination: z.boolean(),
+    unresolved: z.boolean(),
+    failed: z.boolean(),
+    retryableSkips: z.boolean(),
+  }),
+]);
+
+const ImportResult = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('unavailable') }),
+  z.strictObject({ kind: z.literal('missing') }),
+  z.strictObject({
+    kind: z.literal('register'),
+    reuseWorkspaceId: VAL.optional(),
+    trackedWorkspaceId: VAL.optional(),
+    registration: z.enum(['repository-without-manifest', 'external-cowork']),
+    alreadyPresent: z.boolean(),
+  }),
+  z.strictObject({ kind: z.literal('chats'), provisional: z.boolean() }),
+  z.strictObject({
+    kind: z.literal('done'),
+    status: z.enum(['imported', 'skipped', 'failed']),
+    retryable: z.boolean(),
+  }),
+]);
+export type CoreExternalProjectImportAction = z.output<typeof ImportAction>;
+export type CoreExternalProjectImportResult = z.output<typeof ImportResult>;
+
 const ReadRes = z.strictObject({
   ledger: Ledger,
   nextCursor: Cursor.nullable(),
@@ -154,6 +220,18 @@ export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_QUERY_DEFINITIONS =
 
 export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    'core.workspace.externalProjectLedger.import': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'none',
+      params: z.strictObject({
+        action: ImportAction,
+        _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
+      }),
+      result: ImportResult,
+      error: CanopyErrorPayloadSchema.extend({
+        code: z.enum([C1, C2, C3, C5]).optional(),
+      }),
+    }),
     'core.workspace.externalProjectLedger.mutate': defineCanopyInstruction({
       ...BASE,
       idempotency: 'none',

@@ -299,8 +299,8 @@ export function computeChatsSelectedPinState(params: {
 
 /**
  * Projects-band geometry for a Chats pin: none at the top, because the copy
- * seats above the band and the rail folds its height into the band's own seat
- * instead; the row's height at the bottom, where it shares the rail-foot group
+ * seats under the Chats header, and the rail folds its height into the band's
+ * own seat when that header is above the band; the row's height at the bottom, where it shares the rail-foot group
  * with project selections.
  */
 export function computeChatsSelectedPinBand(

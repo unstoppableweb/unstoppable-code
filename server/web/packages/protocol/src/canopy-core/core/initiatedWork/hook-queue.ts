@@ -56,14 +56,22 @@ export const CORE_HOOK_QUEUE_TERMINAL_REVISION = 3;
  * owner that opens with `revision: 4` gets the field.
  */
 export const CORE_HOOK_QUEUE_PLAN_REVISION = 4;
+/**
+ * Minor schema revision 5 (CAN-9910): core-daemon owns the queued hook chat
+ * control instructions (`chat.cancel`, `chat.force`, `chat.setInterfaceMode`)
+ * and drives immediate starts (`forceStart`) and projection syncs
+ * (`syncChatEdit`) over `hostRequests`.
+ */
+export const CORE_HOOK_QUEUE_CHAT_CONTROLS_REVISION = 5;
 /** One `terminalOutput` answer: at most this many lines and characters. */
 export const CORE_HOOK_QUEUE_TERMINAL_BATCH = { lines: 500, chars: 524_288 };
 const BATCH = CORE_HOOK_QUEUE_TERMINAL_BATCH;
 export const CORE_HOOK_QUEUE_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
-  'core.initiatedWork.queue.hostRequests': CORE_HOOK_QUEUE_PLAN_REVISION,
-  'core.initiatedWork.queue.resume': CORE_HOOK_QUEUE_TERMINAL_REVISION,
+  'core.initiatedWork.queue.hostRequests':
+    CORE_HOOK_QUEUE_CHAT_CONTROLS_REVISION,
+  'core.initiatedWork.queue.resume': CORE_HOOK_QUEUE_CHAT_CONTROLS_REVISION,
 };
 
 export const CORE_HOOK_QUEUE_GRANTS = {
@@ -352,6 +360,42 @@ export const CoreHookQueueFinishResultSchema = z.strictObject({
   status: z.literal('finished'),
 });
 
+export const CoreHookQueueChatInterfaceModeSchema = z.enum([
+  'canopy',
+  'claude-code',
+  'auto',
+]);
+export type CoreHookQueueChatInterfaceMode = z.output<
+  typeof CoreHookQueueChatInterfaceModeSchema
+>;
+
+export const CoreHookQueueChatCancelParamsSchema = z.strictObject({
+  queueId: ID,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export const CoreHookQueueChatCancelResultSchema = z.strictObject({
+  cancelled: z.boolean(),
+});
+
+export const CoreHookQueueChatForceParamsSchema = z.strictObject({
+  queueId: ID,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export const CoreHookQueueChatForceResultSchema = z.strictObject({
+  forced: z.boolean(),
+});
+
+export const CoreHookQueueChatSetInterfaceModeParamsSchema = z.strictObject({
+  workspaceId: ID,
+  worktreeId: ID,
+  chatId: ID,
+  interfaceMode: CoreHookQueueChatInterfaceModeSchema,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export const CoreHookQueueChatSetInterfaceModeResultSchema = z.strictObject({
+  updated: z.boolean(),
+});
+
 const HostEntrySchema = EntryRefSchema.extend({
   operation: OperationRecordSchema,
 });
@@ -380,6 +424,15 @@ export const CoreHookQueueHostRequestSchema = z.discriminatedUnion('step', [
     saved: SavedSchema,
   }),
   HostEntrySchema.extend({ step: z.literal('cancel'), ...Correlated }),
+  /** Revision 5: launch a waiting queued hook chat entry immediately. */
+  HostEntrySchema.extend({ step: z.literal('forceStart'), ...Correlated }),
+  /** Revision 5: apply a daemon-committed queued hook chat edit to the host projection. */
+  HostEntrySchema.extend({
+    step: z.literal('syncChatEdit'),
+    ...Correlated,
+    revision: z.number().int().min(1),
+    interfaceMode: CoreHookQueueChatInterfaceModeSchema.optional(),
+  }),
   /** Revision 2: launch action `actionIndex` of the owner's run `runOperationId`. */
   z.strictObject({
     step: z.literal('hookAction'),
@@ -412,8 +465,10 @@ export const CoreHookQueueHostRequestsParamsSchema = z.strictObject({
   /** This desktop process's run; a new run takes over every entry. */
   ownerRun: ID,
   cursor: z.null().optional(),
-  /** 2: this owner launches `hookAction` steps; 3: terminals too; 4: planned actions. Sent only when advertised. */
-  revision: z.number().int().min(2).max(4).optional(),
+  /** 2: this owner launches `hookAction` steps; 3: terminals too; 4: planned actions; 5: queued chat controls. Sent only when advertised. */
+  revision: z.number().int().min(2).max(5).optional(),
+  /** Opt in to revision-5 queued chat control host steps without requiring `hookAction`/`terminal` support. */
+  chatControls: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 export const CoreHookQueueHostRequestsOpenResultSchema = z.strictObject({
@@ -433,6 +488,11 @@ export const CoreHookQueueHostAnswerSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('lost') }),
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('cancel_refused'), message: SHORT }),
+  /** Revision 5: outcome of a `forceStart` step. */
+  z.strictObject({ status: z.literal('forced'), forced: z.boolean() }),
+  z.strictObject({ status: z.literal('force_failed'), message: SHORT }),
+  /** Revision 5: acknowledgement of a `syncChatEdit` step. */
+  z.strictObject({ status: z.literal('synced'), applied: z.boolean() }),
   /** Revision 2: how a `hookAction` ended, and the lines for the run log. */
   z.strictObject({
     status: z.literal('finished'),
@@ -567,11 +627,45 @@ export const CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS =
       params: CoreHookQueueFinishParamsSchema,
       result: CoreHookQueueFinishResultSchema,
     }),
+    'core.initiatedWork.queue.chat.cancel': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'initiatedWork',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.initiatedWork.hookQueue.own'],
+      error: ErrorSchema,
+      params: CoreHookQueueChatCancelParamsSchema,
+      result: CoreHookQueueChatCancelResultSchema,
+    }),
+    'core.initiatedWork.queue.chat.force': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'initiatedWork',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.initiatedWork.hookQueue.own'],
+      error: ErrorSchema,
+      params: CoreHookQueueChatForceParamsSchema,
+      result: CoreHookQueueChatForceResultSchema,
+    }),
+    'core.initiatedWork.queue.chat.setInterfaceMode': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'initiatedWork',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.initiatedWork.hookQueue.own'],
+      error: ErrorSchema,
+      params: CoreHookQueueChatSetInterfaceModeParamsSchema,
+      result: CoreHookQueueChatSetInterfaceModeResultSchema,
+    }),
     'core.initiatedWork.queue.resume': defineCanopyInstruction({
       plane: 'core',
       domain: 'initiatedWork',
       // 2: `terminalOutput` answers and `finished.result.output` (CAN-9913 H2b).
-      version: 2,
+      // 3: `forced`, `force_failed`, and `synced` answers (CAN-9910).
+      version: 3,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.initiatedWork.hookQueue.own'],
@@ -590,7 +684,8 @@ export const CORE_HOOK_QUEUE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 2: `hookAction` step on chat and pipeline items (CAN-9913 H1).
       // 3: terminal `hookAction` and its `cancel` (CAN-9913 H2a).
       // 4: the planned `action` on `hookAction` (CAN-9913 H3a).
-      version: 4,
+      // 5: `forceStart` and `syncChatEdit` steps (CAN-9910).
+      version: 5,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.initiatedWork.hookQueue.own'],

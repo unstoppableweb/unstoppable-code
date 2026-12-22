@@ -15,10 +15,13 @@ import {
 } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
 import { inherentOperationErrorSchema } from '../shared';
+import { PipelineSharedInstallPinSchema } from '../pipeline/shared';
 
 /**
  * CAN-9910 (W611): the Automations page's list, create, delete, Run now and
- * Run in (move a schedule to the cloud or back), served by core-daemon to
+ * Run in (move a schedule to the cloud or back), and (W622) the install
+ * dialog's shared install, a capability package's install stages and a
+ * shared workflow review's approval, served by core-daemon to
  * the launching desktop's proven peer only. The daemon checks each request
  * against its own automation store (the schedule exists, at the revision it
  * read) and answers an unknown schedule itself; Electron main applies the
@@ -85,6 +88,51 @@ export const AutomationManageMoveScheduleParamsSchema = z.strictObject({
   models: canopyJsonValueSchemaWithin(256 * 1024).optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
+/** The largest shared workflow install request (the reviewed share). */
+export const AUTOMATION_MANAGE_INSTALL_REQUEST_MAX_BYTES = 8 * 1024 * 1024;
+/**
+ * CAN-9910 (W622): the install dialog's one step (CAN-8147). The daemon
+ * admits an update of an installed copy only when its store holds that
+ * copy; main checks the request as it always has.
+ */
+export const AutomationManageInstallSharedParamsSchema = z.strictObject({
+  request: boundedRecord(
+    z.record(
+      z.string(),
+      canopyJsonValueSchemaWithin(AUTOMATION_MANAGE_INSTALL_REQUEST_MAX_BYTES),
+    ),
+    AUTOMATION_MANAGE_MAX_FIELDS,
+  ),
+  /** The installed copy this update applies to, as the request names it. */
+  existingAutomationId: id.optional(),
+  callerTicket,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+/**
+ * CAN-9910 (W622): a capability package's Stage A (its pipelines, or their
+ * preview), Stage B (the automation-owner install) or its removal. Main
+ * checks the request and the account as it always has.
+ */
+export const AutomationManageInstallCapabilityPackageParamsSchema =
+  z.strictObject({
+    request: boundedRecord(
+      z.record(z.string(), canopyJsonValueSchemaWithin(1024 * 1024)),
+      AUTOMATION_MANAGE_MAX_FIELDS,
+    ),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  });
+/**
+ * CAN-9910 (W622): approving a shared workflow's review for a schedule the
+ * store holds, at the reviewed install pin, and optionally running it.
+ */
+export const AutomationManageApproveSharedPipelineReviewParamsSchema =
+  z.strictObject({
+    id,
+    installPin: PipelineSharedInstallPinSchema,
+    runNow: z.boolean().optional(),
+    callerTicket,
+    _meta: CanopyRequestMetadataSchema.optional(),
+  });
 export const AutomationManageResultSchema = z.strictObject({
   revision: AutomationManageRevisionSchema,
   response: AutomationManageAnswerSchema,
@@ -103,6 +151,15 @@ export type AutomationManageRunNowParams = z.output<
 >;
 export type AutomationManageMoveScheduleParams = z.output<
   typeof AutomationManageMoveScheduleParamsSchema
+>;
+export type AutomationManageInstallSharedParams = z.output<
+  typeof AutomationManageInstallSharedParamsSchema
+>;
+export type AutomationManageInstallCapabilityPackageParams = z.output<
+  typeof AutomationManageInstallCapabilityPackageParamsSchema
+>;
+export type AutomationManageApproveSharedPipelineReviewParams = z.output<
+  typeof AutomationManageApproveSharedPipelineReviewParamsSchema
 >;
 export type AutomationManageResult = z.output<
   typeof AutomationManageResultSchema
@@ -158,4 +215,20 @@ export const CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS =
       params: AutomationManageMoveScheduleParamsSchema,
       result: AutomationManageResultSchema,
     }),
+    'core.automation.manage.installShared': defineCanopyInstruction({
+      ...instruction,
+      params: AutomationManageInstallSharedParamsSchema,
+      result: AutomationManageResultSchema,
+    }),
+    'core.automation.manage.installCapabilityPackage': defineCanopyInstruction({
+      ...instruction,
+      params: AutomationManageInstallCapabilityPackageParamsSchema,
+      result: AutomationManageResultSchema,
+    }),
+    'core.automation.manage.approveSharedPipelineReview':
+      defineCanopyInstruction({
+        ...instruction,
+        params: AutomationManageApproveSharedPipelineReviewParamsSchema,
+        result: AutomationManageResultSchema,
+      }),
   });

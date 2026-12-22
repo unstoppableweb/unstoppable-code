@@ -1,22 +1,39 @@
 'use client';
 
-import { memo, useCallback, type JSX, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import type { BotsSnapshot, BotsWriteFailureReason } from '@canopy/app-core';
 import {
   deriveBotsHidden,
   deriveBotsSection,
+  type BotsScopeFilter,
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import {
+  orderBotsSectionRows,
+  reorderBotsSection,
+} from '@canopy/protocol/bots-section';
 import { BotDraftGlyph } from './BotDraftGlyph';
 import {
   ActionMenuItems,
   BotGlyph,
   CometSpinner,
+  HoverCard,
+  ITEM_PREVIEW_OPEN_DELAY_MS,
   Notice,
+  PREVIEW_CARD_SURFACE,
   RailIconButton,
   RailSectionHeader,
+  Tooltip,
   WorkEntryRow,
+  type WorkEntryRowDragBinding,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
 import { BulletListIcon, PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -28,14 +45,22 @@ import {
 } from './bot-sidebar-menus';
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
 import { SidebarOfflineRow } from '../code/shell/sidebar/SidebarOfflineRow';
-import { BOT_SHARE_COPY, BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
+import {
+  BOT_PAUSE_COPY,
+  BOT_SHARE_COPY,
+  BOTS_COPY,
+  NEW_BOT_COPY,
+} from './bots-copy';
 import {
   SuggestedBotRow,
   type SuggestedBotHideState,
   type SuggestedBotRowItem,
 } from './SuggestedBotRow';
+import { SortableBotRow, SortableBotRows } from './SortableBotRows';
 
 const NO_PROJECTS: readonly BotsMenuProject[] = [];
+const NO_ROWS: readonly BotRecord[] = [];
+const NO_ORDER: readonly string[] = [];
 
 /**
  * The selected organization's suggested Bots the member has not added
@@ -48,6 +73,11 @@ export interface BotsSidebarSuggestions {
   readonly hideStateFor?: (botId: string) => SuggestedBotHideState | undefined;
   /** Opens the normal Add dialog for the suggested Bot. */
   readonly onTurnOn: (botId: string) => void;
+  /**
+   * Opens the suggested Bot's preview (CAN-10751); omitted, the name is
+   * plain text.
+   */
+  readonly onPreview?: (botId: string) => void;
   /** Hides the suggestion for this member; omitted, rows offer no Hide. */
   readonly onHide?: (botId: string) => void;
 }
@@ -64,6 +94,8 @@ export interface BotRowStatus {
   readonly opening?: boolean;
   /** A newer version of the share this Bot was added from (CAN-9529). */
   readonly updateAvailable?: boolean;
+  /** CAN-10682: its routines and triggers are paused (Hide and pause). */
+  readonly paused?: boolean;
 }
 
 /**
@@ -139,12 +171,42 @@ export interface BotsSidebarSectionProps {
   readonly actions?: BotsSidebarActions;
   /** Projects a Bot can be pinned to, for Pin to project. */
   readonly projects?: readonly BotsMenuProject[];
+  /**
+   * CAN-10683: the projects one Bot can be pinned to, those in its own
+   * scope (rule D). Omitted, every row offers `projects`.
+   */
+  readonly projectsFor?: (bot: BotRecord) => readonly BotsMenuProject[];
+  /**
+   * CAN-10683: the rows and Hidden Bots listed in the selected
+   * Personal/organization context, and which Bots belong to an organization
+   * the person left (marked Unavailable). Omitted, every Bot is listed.
+   */
+  readonly scope?: BotsScopeFilter;
   /** The last placement write's failure, until dismissed. */
   readonly writeFailure?: BotsWriteFailureReason | null;
   readonly onDismissWriteFailure?: () => void;
   readonly touch?: boolean;
   /** CAN-9818: the organization's suggestions, after the member's Bots. */
   readonly suggestions?: BotsSidebarSuggestions;
+  /**
+   * The Bot ids in the order the person dragged them into (CAN-10632), from
+   * the sidebar sections store. Omitted or empty, the usual order.
+   */
+  readonly botOrder?: readonly string[];
+  /**
+   * Saves the order after the person drags a Bot. Omitted, rows stay put
+   * (still shown in `botOrder`).
+   */
+  readonly onReorderBots?: (order: readonly string[]) => void;
+  /**
+   * CAN-10633: a Bot row's hover card content. The card mounts it only while
+   * open, so a component element defers its reads to hover; omitted, rows
+   * show no card.
+   */
+  readonly renderHoverPreview?: (
+    bot: BotRecord,
+    status: BotRowStatus | undefined,
+  ) => ReactNode;
 }
 
 export interface BotSidebarRowProps {
@@ -156,6 +218,11 @@ export interface BotSidebarRowProps {
   readonly touch: boolean;
   readonly actions?: BotsSidebarActions;
   readonly projects?: readonly BotsMenuProject[];
+  /**
+   * Its organization is one the person left: the row reads Unavailable, so
+   * the Bot can still be found and deleted (CAN-10683).
+   */
+  readonly unavailable?: boolean;
   /** Set on a row pinned under this project (its menu unpins it there). */
   readonly pinnedProjectId?: string;
   /** Opens this Bot's settings (`BotsSidebarSectionProps.onOpenBotSettings`). */
@@ -164,6 +231,10 @@ export interface BotSidebarRowProps {
   readonly canOpenBotSettings?: (bot: BotRecord) => boolean;
   /** Opens Share for this Bot (`BotsSidebarSectionProps.onShareBot`). */
   readonly onShareBot?: (botId: string) => void;
+  /** Makes the row a drag source in the Bots section (CAN-10632). */
+  readonly drag?: WorkEntryRowDragBinding;
+  /** `BotsSidebarSectionProps.renderHoverPreview`. */
+  readonly renderHoverPreview?: BotsSidebarSectionProps['renderHoverPreview'];
 }
 
 /**
@@ -180,11 +251,18 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   touch,
   actions,
   projects = NO_PROJECTS,
+  unavailable = false,
   pinnedProjectId,
   onOpenBotSettings,
   canOpenBotSettings,
   onShareBot,
+  drag,
+  renderHoverPreview,
 }: BotSidebarRowProps): JSX.Element {
+  // As on a worktree row: pressing the row (a click, a drag, its menu) hides
+  // the card until the pointer leaves, so it never sits over a menu or rides
+  // along with a drag.
+  const [pressed, setPressed] = useState(false);
   const open = useCallback(
     (): void =>
       pinnedProjectId === undefined
@@ -240,12 +318,15 @@ export const BotSidebarRow = memo(function BotSidebarRow({
         />
       )
     : undefined;
-  return (
+  const card = renderHoverPreview !== undefined && !touch;
+  const row = (
     <WorkEntryRow
       title={bot.name}
+      titleTooltip={!card}
       testId={`${testIdPrefix}${bot.botId}`}
       entryId={bot.botId}
       stickySelection={false}
+      {...(drag === undefined ? {} : { drag })}
       leadingGlyph={
         status?.opening === true ? (
           <CometSpinner
@@ -257,17 +338,42 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           <BotGlyph value={bot.glyph} size="xs" emojiTile={false} />
         )
       }
-      {...(status?.updateAvailable === true
+      // Unavailable wins over paused and an update: the Bot can't be used here.
+      {...(unavailable
         ? {
             creatorSlot: (
-              <Dot
-                tone="unread"
-                label={BOT_SHARE_COPY.updateAvailable}
-                data-testid={`${testIdPrefix}${bot.botId}-update`}
-              />
+              <Tooltip label={BOTS_COPY.rowUnavailableTooltip}>
+                <span
+                  className="text-xs fg-tertiary"
+                  data-testid={`${testIdPrefix}${bot.botId}-unavailable`}
+                >
+                  {BOTS_COPY.rowUnavailable}
+                </span>
+              </Tooltip>
             ),
           }
-        : {})}
+        : status?.paused === true
+          ? {
+              creatorSlot: (
+                <span
+                  className="text-xs fg-secondary"
+                  data-testid={`${testIdPrefix}${bot.botId}-paused`}
+                >
+                  {BOT_PAUSE_COPY.rowPaused}
+                </span>
+              ),
+            }
+          : status?.updateAvailable === true
+            ? {
+                creatorSlot: (
+                  <Dot
+                    tone="unread"
+                    label={BOT_SHARE_COPY.updateAvailable}
+                    data-testid={`${testIdPrefix}${bot.botId}-update`}
+                  />
+                ),
+              }
+            : {})}
       selected={selected}
       working={status?.working === true}
       hasUnread={!selected && status?.hasUnread === true}
@@ -297,6 +403,33 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           })}
     />
   );
+  if (!card) return row;
+  return (
+    <HoverCard
+      content={<>{renderHoverPreview(bot, status)}</>}
+      dataTestId={`${testIdPrefix}${bot.botId}-hover-card`}
+      openDelay={ITEM_PREVIEW_OPEN_DELAY_MS}
+      dismissOnEscape
+      suppressed={pressed}
+      preferRightPlacement
+      rightPlacementAlign="start"
+      interactive
+      containEvents
+      openOnTriggerKey={false}
+      {...PREVIEW_CARD_SURFACE}
+      surfaceClassName="max-h-[calc(100vh-2rem)] overflow-y-auto"
+      triggerWrapperClassName="w-full min-w-0 align-top"
+    >
+      <div
+        className="w-full min-w-0"
+        onMouseLeave={(): void => setPressed(false)}
+        onPointerDownCapture={(): void => setPressed(true)}
+        onContextMenuCapture={(): void => setPressed(true)}
+      >
+        {row}
+      </div>
+    </HoverCard>
+  );
 });
 
 /**
@@ -322,12 +455,54 @@ export function BotsSidebarSection({
   renderBotNotices,
   actions,
   projects = NO_PROJECTS,
+  projectsFor,
+  scope,
   writeFailure = null,
   onDismissWriteFailure,
   touch = false,
   suggestions,
+  botOrder = NO_ORDER,
+  onReorderBots,
+  renderHoverPreview,
 }: BotsSidebarSectionProps): JSX.Element | null {
   const model = deriveBotsSection(snapshot);
+  // The person's dragged order (CAN-10632), then a Bot still on its New Bot
+  // setup first: the one order shown.
+  const orderedRows = useMemo(
+    () =>
+      model === null
+        ? NO_ROWS
+        : orderBotsSectionRows(
+            scope === undefined ? model.rows : model.rows.filter(scope.shows),
+            botOrder,
+          ),
+    [model, botOrder, scope],
+  );
+  const shownRows =
+    firstBotId === undefined
+      ? orderedRows
+      : [
+          ...orderedRows.filter((bot) => bot.botId === firstBotId),
+          ...orderedRows.filter((bot) => bot.botId !== firstBotId),
+        ];
+  // The Bot on its setup stays where it is shown, so it is not sortable.
+  const sortableIds = shownRows
+    .filter((bot) => bot.botId !== firstBotId)
+    .map((bot) => bot.botId);
+  const groupOf = useMemo(
+    () =>
+      new Map(
+        orderedRows.map((bot) => [bot.botId, bot.pinnedToTop ? 'top' : 'rest']),
+      ),
+    [orderedRows],
+  );
+  const moveBot = useCallback(
+    (activeId: string, overId: string): void => {
+      const next = reorderBotsSection(orderedRows, botOrder, activeId, overId);
+      if (next !== null) onReorderBots?.(next);
+    },
+    [orderedRows, botOrder, onReorderBots],
+  );
   // Hidden Bots shows a Bot again: a placement write.
   const placementWritable = actions?.placementWritable === true;
   const toggle = useCallback(
@@ -335,6 +510,30 @@ export function BotsSidebarSection({
     [collapsed, onCollapsedChange],
   );
   if (model === null) return null;
+  const renderBotRow = (
+    bot: BotRecord,
+    drag?: WorkEntryRowDragBinding,
+  ): ReactNode => (
+    <>
+      <BotSidebarRow
+        bot={bot}
+        selected={selectedBotId === bot.botId}
+        status={statusFor?.(bot.botId)}
+        onOpenBot={onOpenBot}
+        testIdPrefix="sidebar-bot-"
+        touch={touch}
+        actions={actions}
+        projects={projectsFor === undefined ? projects : projectsFor(bot)}
+        unavailable={scope?.unavailable(bot) === true}
+        onOpenBotSettings={onOpenBotSettings}
+        {...(canOpenBotSettings === undefined ? {} : { canOpenBotSettings })}
+        {...(onShareBot === undefined ? {} : { onShareBot })}
+        {...(drag === undefined ? {} : { drag })}
+        {...(renderHoverPreview === undefined ? {} : { renderHoverPreview })}
+      />
+      {renderBotNotices?.(bot.botId)}
+    </>
+  );
   return (
     // Boxless, as the Chats section is (CAN-10098): a sticky header only
     // sticks inside its parent box, so a wrapper ending with the Bots rows
@@ -364,7 +563,11 @@ export function BotsSidebarSection({
             <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
               {placementWritable && actions !== undefined && (
                 <BotsSectionMenu
-                  hidden={deriveBotsHidden(snapshot)}
+                  hidden={
+                    scope === undefined
+                      ? deriveBotsHidden(snapshot)
+                      : deriveBotsHidden(snapshot).filter(scope.shows)
+                  }
                   actions={actions}
                   touch={touch}
                 />
@@ -453,32 +656,32 @@ export function BotsSidebarSection({
                   touchTarget={touch}
                 />
               )}
-              {(firstBotId === undefined
-                ? model.rows
-                : [
-                    ...model.rows.filter((bot) => bot.botId === firstBotId),
-                    ...model.rows.filter((bot) => bot.botId !== firstBotId),
-                  ]
-              ).map((bot) => (
-                <div key={bot.botId} className="flex flex-col gap-px">
-                  <BotSidebarRow
-                    bot={bot}
-                    selected={selectedBotId === bot.botId}
-                    status={statusFor?.(bot.botId)}
-                    onOpenBot={onOpenBot}
-                    testIdPrefix="sidebar-bot-"
-                    touch={touch}
-                    actions={actions}
-                    projects={projects}
-                    onOpenBotSettings={onOpenBotSettings}
-                    {...(canOpenBotSettings === undefined
-                      ? {}
-                      : { canOpenBotSettings })}
-                    {...(onShareBot === undefined ? {} : { onShareBot })}
-                  />
-                  {renderBotNotices?.(bot.botId)}
-                </div>
-              ))}
+              {onReorderBots === undefined ? (
+                shownRows.map((bot) => (
+                  <div key={bot.botId} className="flex flex-col gap-px">
+                    {renderBotRow(bot)}
+                  </div>
+                ))
+              ) : (
+                <SortableBotRows
+                  rows={shownRows}
+                  sortableIds={sortableIds}
+                  groupOf={groupOf}
+                  onMove={moveBot}
+                >
+                  {shownRows.map((bot) =>
+                    bot.botId === firstBotId ? (
+                      <div key={bot.botId} className="flex flex-col gap-px">
+                        {renderBotRow(bot)}
+                      </div>
+                    ) : (
+                      <SortableBotRow key={bot.botId} botId={bot.botId}>
+                        {(drag) => renderBotRow(bot, drag)}
+                      </SortableBotRow>
+                    ),
+                  )}
+                </SortableBotRows>
+              )}
               {suggestions?.bots.map((bot) => {
                 const hideState = suggestions.hideStateFor?.(bot.botId);
                 return (
@@ -488,6 +691,9 @@ export function BotsSidebarSection({
                     organizationName={suggestions.organizationName}
                     onTurnOn={suggestions.onTurnOn}
                     touch={touch}
+                    {...(suggestions.onPreview === undefined
+                      ? {}
+                      : { onPreview: suggestions.onPreview })}
                     {...(suggestions.onHide === undefined
                       ? {}
                       : { onHide: suggestions.onHide })}

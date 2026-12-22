@@ -365,10 +365,104 @@ function makeChatReadStateServices(
  * (their close control is hidden there), and a disconnected session cannot
  * close at all.
  */
+/**
+ * Whether the desktop refuses to close `chatId` (its `closeTab` guards a
+ * streaming, queued, delegate-busy or pending-plan chat). One helper, so the
+ * strip never offers a close the host refuses.
+ */
+function chatCloseRefused(
+  context: RemoteControlPanelRegistryContext,
+  chatId: string,
+): boolean {
+  return (
+    worktreeChatStreaming(context, chatId) ||
+    summaryCloseRefused(
+      context.state.chatSummaries.find((c) => c.chatId === chatId),
+    )
+  );
+}
+
+function worktreeChatStreaming(
+  context: RemoteControlPanelRegistryContext,
+  chatId: string,
+): boolean {
+  return context.state.chatMessages.some(
+    (m) =>
+      m.scope === 'worktree' &&
+      m.worktreeLocalId === context.target.worktreeLocalId &&
+      m.localChatId === chatId &&
+      (m.status === 'streaming' || m.status === 'pending'),
+  );
+}
+
+/**
+ * A chat the summary says is busy: running (even before its messages load),
+ * queued, with live or queued delegates, or with a pending plan exit
+ * (`planReview` covers hosts that predate `planExitPending`).
+ */
+function summaryCloseRefused(
+  summary: RemoteControlChatSummaryEntity | undefined,
+): boolean {
+  return (
+    summary?.turnActive === true ||
+    (summary?.queuedMessages?.length ?? 0) > 0 ||
+    (summary?.backgroundDelegations ?? 0) > 0 ||
+    summary?.planExitPending === true ||
+    (summary?.planReview ?? null) !== null
+  );
+}
+
+const CLOSE_STATE_DISABLED = '\u0000disabled';
+
+/**
+ * A render-time snapshot of what the desktop refuses to close, as a string,
+ * so a memo keyed on it rebuilds the close services only when it changes.
+ */
+function closeStateKey(context: RemoteControlPanelRegistryContext): string {
+  if (context.commandsDisabled) return CLOSE_STATE_DISABLED;
+  // One pass over the messages, not one per chat: this runs every render.
+  const streaming = new Set<string>();
+  for (const m of context.state.chatMessages) {
+    if (
+      m.scope === 'worktree' &&
+      m.worktreeLocalId === context.target.worktreeLocalId &&
+      (m.status === 'streaming' || m.status === 'pending')
+    ) {
+      streaming.add(m.localChatId);
+    }
+  }
+  return context.state.chatSummaries
+    .filter(
+      (summary) =>
+        streaming.has(summary.chatId) || summaryCloseRefused(summary),
+    )
+    .map((summary) => summary.chatId)
+    .sort()
+    .join('\n');
+}
+
+function parseCloseState(key: string): {
+  readonly disabled: boolean;
+  readonly chatIds: ReadonlySet<string>;
+} {
+  if (key === CLOSE_STATE_DISABLED)
+    return { disabled: true, chatIds: new Set() };
+  return {
+    disabled: false,
+    chatIds: new Set(key === '' ? [] : key.split('\n')),
+  };
+}
+
 function makeCloseServices(
   readContext: () => RemoteControlPanelRegistryContext,
   noteChatClosing: (chatId: string) => () => void,
   checkArchive: (chatIds: string[], archive: () => void) => void,
+  /**
+   * Closability as of the last render: `canCloseTab` and the `⌄` list's
+   * Close N read this, so a summary change re-renders them. The handlers
+   * still check the live context when they run.
+   */
+  renderedCloseState: string,
 ): {
   canCloseTab: (tab: PanelTabModel) => boolean;
   closeGroup: (layoutKey: string, groupId: string) => void;
@@ -382,21 +476,9 @@ function makeCloseServices(
   // a chat matching any of them will REJECT the close. Both the predicate and
   // the handler read this one helper, otherwise the strip offers a control the
   // host refuses (a queued chat looked closable and silently no-opped).
-  const closeRefused = (chatId: string): boolean => {
-    const context = readContext();
-    const streaming = context.state.chatMessages.some(
-      (m) =>
-        m.scope === 'worktree' &&
-        m.worktreeLocalId === context.target.worktreeLocalId &&
-        m.localChatId === chatId &&
-        (m.status === 'streaming' || m.status === 'pending'),
-    );
-    if (streaming) return true;
-    const summary = context.state.chatSummaries.find(
-      (c) => c.chatId === chatId,
-    );
-    return (summary?.queuedMessages?.length ?? 0) > 0;
-  };
+  const closeRefused = (chatId: string): boolean =>
+    chatCloseRefused(readContext(), chatId);
+  const renderedRefusals = parseCloseState(renderedCloseState);
 
   const boundChatId = (
     layoutKey: string,
@@ -492,7 +574,9 @@ function makeCloseServices(
     canCloseTab: (tab: PanelTabModel): boolean => {
       const chatId = remoteControlChatIdFromInstance(tab.instance);
       if (chatId === undefined) return true;
-      return !readContext().commandsDisabled && !closeRefused(chatId);
+      return (
+        !renderedRefusals.disabled && !renderedRefusals.chatIds.has(chatId)
+      );
     },
     // Closing a GROUP removed its panes while the chats stayed live, so
     // reconciliation promptly recreated them in another group. Closing the
@@ -973,11 +1057,17 @@ export function RemoteControlPanelGrid({
     ]),
   );
   const checkArchive = archiveCheck.checkArchive;
+  const renderedCloseState = closeStateKey(context);
   const closeServices = useMemo(
     () =>
-      // eslint-disable-next-line react-hooks/refs -- the ref read happens inside the service callbacks, after commit
-      makeCloseServices(contextRefCurrent, noteChatClosing, checkArchive),
-    [checkArchive, contextRefCurrent, noteChatClosing],
+      makeCloseServices(
+        // eslint-disable-next-line react-hooks/refs -- the ref read happens inside the service callbacks, after commit
+        contextRefCurrent,
+        noteChatClosing,
+        checkArchive,
+        renderedCloseState,
+      ),
+    [checkArchive, contextRefCurrent, noteChatClosing, renderedCloseState],
   );
   const chatReadStateServices = useMemo(
     () =>

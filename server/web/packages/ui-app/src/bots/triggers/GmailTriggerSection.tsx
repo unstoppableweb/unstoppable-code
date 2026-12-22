@@ -47,12 +47,15 @@ export function GmailTriggerSection({
   readOnly,
   onChange,
   id,
+  filtersOnly = false,
 }: {
   readonly settings: BotGmailTriggerShown;
   readonly gmail: BotGmailTrigger;
   readonly readOnly: boolean;
   readonly onChange: (change: BotTriggerChange) => void;
   readonly id: string;
+  /** Editing the one Gmail trigger: its filters, without its switch. */
+  readonly filtersOnly?: boolean;
 }): JSX.Element {
   const listening = settings.events.new_mail;
   const save = (filter: {
@@ -68,23 +71,25 @@ export function GmailTriggerSection({
   return (
     <Stack gap="section">
       {listening ? <GmailStatus gmail={gmail} id={id} /> : null}
-      <SettingsRowsSection dataTestId={`${id}-section`}>
-        <EventToggleRow
-          name={BOT_TRIGGERS_COPY.events.new_mail}
-          line={COPY.eventLine}
-          checked={listening}
-          disabled={readOnly}
-          onChange={(on): void =>
-            onChange({
-              op: 'setEvent',
-              source: 'gmail',
-              kind: 'new_mail',
-              on,
-            })
-          }
-          testId={`${id}-event-new_mail`}
-        />
-      </SettingsRowsSection>
+      {filtersOnly ? null : (
+        <SettingsRowsSection dataTestId={`${id}-section`}>
+          <EventToggleRow
+            name={BOT_TRIGGERS_COPY.events.new_mail}
+            line={COPY.eventLine}
+            checked={listening}
+            disabled={readOnly}
+            onChange={(on): void =>
+              onChange({
+                op: 'setEvent',
+                source: 'gmail',
+                kind: 'new_mail',
+                on,
+              })
+            }
+            testId={`${id}-event-new_mail`}
+          />
+        </SettingsRowsSection>
+      )}
       <SettingsRowsSection title={COPY.filterTitle} dataTestId={`${id}-filter`}>
         <FilterRow
           label={COPY.from}

@@ -264,6 +264,15 @@ export type CoreIntegrationLinearCredential = z.output<
 export const CORE_INTEGRATION_GITHUB_CLI_STATUS_GRANT =
   'core.integration.githubCli.status.read' as const;
 
+/*
+ * CAN-9907 L0: desktop-only grant for core-daemon's four `core.integration.*`
+ * reads (`get`, `list`, `resource.list`, `resource.get`). Every daemon token
+ * holder keeps `core.integration.read`, so core-daemon requires this grant and
+ * issues it only to the launching desktop's proven peer (`peer && window === null`).
+ */
+export const CORE_INTEGRATION_CONNECTIONS_PEER_GRANT =
+  'core.integration.connections.read' as const;
+
 /** The token variables the CLI reads for github.com, in its own precedence. */
 export const GITHUB_CLI_GITHUB_COM_TOKEN_VARIABLES = [
   'GH_TOKEN',
@@ -332,7 +341,7 @@ export type CoreIntegrationGitHubCliStatusReadResult = z.output<
 
 /**
  * GitHub connection status and the repositories Canopy's credential reaches,
- * served by the desktop dispatcher (CAN-4109).
+ * served by core-daemon (CAN-4109, CAN-9907 L0).
  */
 export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
   'core.integration.get': defineCanopyQuery({
@@ -370,7 +379,7 @@ export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
     idempotency: 'inherent',
     requiredGrants: ['core.integration.read'],
   }),
-  // Defined, not served: the desktop serves it from CAN-4178 L3.
+  // Linear issues only (CAN-4178), served by core-daemon (CAN-9907 L0).
   'core.integration.resource.get': defineCanopyQuery({
     plane: 'core',
     domain: 'integration',
@@ -480,6 +489,12 @@ export const CoreIntegrationCredentialValidateParamsSchema =
       organizationId: OpaqueIdSchema,
       baseUrl: z.string().max(2048),
       secret: GatewaySecretSchema,
+      provisionalDeviceOrganizationId: z
+        .uuid()
+        .optional()
+        .describe(
+          'Desktop peer device id before the first local gateway write. A saved device id takes precedence.',
+        ),
       gatewayId: OpaqueIdSchema.optional().describe(
         "The gateway in the owner's list; omitted means the default. Two gateways can share a URL.",
       ),

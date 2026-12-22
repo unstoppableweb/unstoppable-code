@@ -2,7 +2,7 @@
 title: 'What the app adds to each request'
 description: 'The tools, memory, suggestions, and background jobs Unstoppable Code adds around your chats, what each one uses, and the settings that keep requests lean.'
 date: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-22
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -38,9 +38,9 @@ No setting removes the app's tools as a group. Two settings change which ones a 
 
 ## Plugins, MCP servers, and connectors
 
-Every plugin, skill, and MCP server a chat loads adds its own tools and descriptions. In **Customize**, **Active** items load in every chat, and open chats pick up a change on their next turn. Set the ones you rarely use to **Available**, so they load only when you or an agent need them, or to **Disabled**. See [Add skills and plugins](/support/agents-and-models/add-skills-and-plugins).
+Every plugin, skill, and MCP server a chat loads adds its own tools and descriptions. In **Customize**, **Always on** items load in every chat, and open chats pick up a change on their next turn. Set the ones you rarely use to **On demand**, so they load only when you or an agent need them, or to **Disabled**. See [Add skills and plugins](/support/agents-and-models/add-skills-and-plugins).
 
-**Deferred plugin loading**, in **Settings** under **Advanced**, lets agents find and turn on **Available** items when a task needs them. You choose where it applies, and each chat can change it in its plugin picker.
+**Deferred plugin loading**, in **Settings** under **Advanced**, lets agents find and turn on **On demand** items when a task needs them. You choose where it applies, and each chat can change it in its plugin picker.
 
 When you sign in to Claude with your Claude subscription, Claude Code itself loads the connectors you added to your account on claude.ai. The app doesn't add them, and they don't load when a chat runs on AI credits, an API key, or an AI gateway. The app has no per-chat switch for them. To stop them loading, remove the ones you don't use from your claude.ai account.
 
@@ -56,6 +56,10 @@ After a Claude or Codex turn, the empty composer can show a likely next message.
 - **Codex** chats get one extra request from the app after each turn you start with a message. It runs on the chat's model at low effort, with the whole conversation as context, reusing the turn's cached context.
 
 Both bill the same way as the chat. To turn them off, open **Settings**, select **Personalization**, and turn off **Next prompt suggestions** under **Suggestions**. See [Turn off in-app suggestions](/support/getting-started/turn-off-in-app-suggestions).
+
+## Skill suggestions
+
+While **Show suggestions** is on, the app looks for tasks you repeat across chats so it can suggest turning one into a skill. Once all your chats have been idle for a few minutes, it may send a model short excerpts of your earlier requests in groups, with the names and descriptions of your installed skills. It uses the **Memory** model while **Use local memory** is on, and otherwise your default chat model. To stop these scans, turn off **Show suggestions** in **Settings** under **Personalization**. See [Turn off in-app suggestions](/support/getting-started/turn-off-in-app-suggestions).
 
 ## Workflow run monitor
 
@@ -73,7 +77,7 @@ Condensed output can leave out lines the agent would otherwise see, such as part
 
 The app runs short jobs of its own: chat titles, summaries, schedules, branch names, commit messages, pull request text, code review notes, and memory upkeep. You choose their models in **Settings** under **Models**:
 
-- **Small tasks model** covers chat titles, summaries, schedules, and other short jobs.
+- **Small tasks model** covers chat titles, summaries, schedules, and other short jobs. That includes the summary a new chat starts from when you switch a chat between Claude and Codex with **Start new chat**. On **Automatic**, that summary runs on Claude Haiku.
 - **Per-task models** has **Code review**, **Git writing**, **Memory**, **Orchestrator**, and **Workflow monitor**.
 
 **Automatic** uses the job's built-in model and thinking level. Older per-job choices from earlier releases don't apply under it. When you updated, a model you had picked for code review, Orchestrator, or memory carried over. The **Small tasks model** and **Git writing** rows started on **Automatic**, unless you'd picked a local Ollama model for one of their jobs. **Workflow monitor** has no **Automatic**: it always uses the model shown.
@@ -84,12 +88,13 @@ Each job runs on your sign-in for its model's provider when you have one, not on
 
 ## How to keep requests lean
 
-- Set plugins and MCP servers you rarely use to **Available** or **Disabled**.
+- Set plugins and MCP servers you rarely use to **On demand** or **Disabled**.
 - Remove claude.ai connectors you don't use.
 - Set **Code Graph** to **Selected projects** or **Off** if you don't use it.
 - Leave **Use helper agents** and Codex **Subagents** off unless you want them.
 - Set **Monitor workflow runs** to **Failed runs only** or **Off**, or choose a lighter **Workflow monitor** model, and cancel runs that wait a long time.
 - Turn off **Next prompt suggestions**, which saves the most in Codex chats.
+- Turn off **Show suggestions** if you don't want skill suggestions.
 - Keep **Shorter command output** on unless a task needs full output.
 - Choose lighter models for **Small tasks model** and **Per-task models**.
 - Keep memory notes short, and turn off **Worktree summary** if you don't read it.

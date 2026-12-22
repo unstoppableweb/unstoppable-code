@@ -14,7 +14,13 @@ import type {
   SettingsHeldChange,
 } from '@canopy/protocol/remote-control/shell';
 import { PlayCircleIcon, RetryIcon, SteerIcon } from '../../icons';
-import { ArrowUpIcon, StopIcon, TrashIcon } from '../../icons/AppIcons';
+import {
+  ArrowUpIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  StopIcon,
+  TrashIcon,
+} from '../../icons/AppIcons';
 import { Tooltip } from '../../primitives/Tooltip';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Button } from '../../primitives/Button';
@@ -258,6 +264,10 @@ export interface QueuedMessageActionsProps {
   readonly variant?: QueuedMessageActionsVariant;
   readonly onEdit?: MessageEditHandler;
   readonly onCancel?: () => void;
+  /** Moves this queued message one slot earlier in the queue (corner). */
+  readonly onMoveUp?: () => void;
+  /** Moves this queued message one slot later in the queue (corner). */
+  readonly onMoveDown?: () => void;
   /**
    * The chat's turn phase, reported by the host on each queued row. Steer and
    * Interrupt act on a running foreground turn, so they render only in
@@ -346,6 +356,8 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   variant = 'popover',
   onEdit,
   onCancel,
+  onMoveUp,
+  onMoveDown,
   turnPhase,
   onSteer,
   canSteer = true,
@@ -368,7 +380,17 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
 }: QueuedMessageActionsProps): JSX.Element | null {
   const runNowReasonId = useId();
   if (placement === 'corner') {
-    if (cornerLeading == null && !onEdit && !onCancel) return null;
+    const canReorderCorner = !editLocked && !pending && !anyEditing;
+    const showMoveUp = Boolean(onMoveUp) && canReorderCorner;
+    const showMoveDown = Boolean(onMoveDown) && canReorderCorner;
+    if (
+      cornerLeading == null &&
+      !showMoveUp &&
+      !showMoveDown &&
+      !onEdit &&
+      !onCancel
+    )
+      return null;
     const showEdit = Boolean(onEdit) && !editLocked && !pending && !anyEditing;
     const isBadge = variant === 'badge';
     return (
@@ -377,6 +399,34 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
       // without overlapping; a fine pointer keeps the 4px gap.
       <div className="absolute -right-2 -top-2 z-10 flex gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:gap-4 pointer-coarse:opacity-100">
         {cornerLeading}
+        {showMoveUp && onMoveUp ? (
+          <Tooltip label="Move up" delay="long">
+            <Button
+              variant="secondary"
+              size="compact"
+              iconOnly
+              data-testid="queued-message-move-up"
+              onClick={onMoveUp}
+              aria-label="Move queued message up"
+            >
+              <ChevronUpIcon size="sm" aria-hidden="true" />
+            </Button>
+          </Tooltip>
+        ) : null}
+        {showMoveDown && onMoveDown ? (
+          <Tooltip label="Move down" delay="long">
+            <Button
+              variant="secondary"
+              size="compact"
+              iconOnly
+              data-testid="queued-message-move-down"
+              onClick={onMoveDown}
+              aria-label="Move queued message down"
+            >
+              <ChevronDownIcon size="sm" aria-hidden="true" />
+            </Button>
+          </Tooltip>
+        ) : null}
         {showEdit && onEdit && isBadge ? (
           <MessageEditBadge
             testId="queued-message-edit"

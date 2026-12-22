@@ -219,6 +219,23 @@ export const AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG =
   'canopy_ai_credits_no_billing_source';
 
 /**
+ * CAN-5727: set beside {@link AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG} when
+ * the refused turn's model also runs on the provider's own sign-in, so
+ * signing in to that provider, not only adding credits, fixes it.
+ */
+export const AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG =
+  'canopy_ai_credits_sign_in_resolves';
+
+/**
+ * CAN-5727: set beside {@link AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG} with
+ * the wallet the refused turn billed (`personal` / `org:<id>`), as the
+ * session that refused it read it, so a reader never takes the wallet from
+ * a session bound since.
+ */
+export const AI_CREDITS_BILLING_OWNER_EVENT_FIELD =
+  'canopy_ai_credits_billing_owner';
+
+/**
  * The `message` on the hosted `no_billing_source` 402 body.
  *
  * Shared rather than written twice because two places must agree on it: the
@@ -494,6 +511,22 @@ export type WorkOwner =
       /** Organization external id (UUID, lower case). */
       readonly organizationId: string;
     };
+
+/**
+ * CAN-5727: the refusal event's billed-wallet field for `owner`, or nothing
+ * when the session had no owner.
+ */
+export function refusedBillingOwner(owner: WorkOwner | undefined): {
+  readonly [AI_CREDITS_BILLING_OWNER_EVENT_FIELD]?: string;
+} {
+  if (owner === undefined) return {};
+  return {
+    [AI_CREDITS_BILLING_OWNER_EVENT_FIELD]:
+      owner.kind === 'personal'
+        ? 'personal'
+        : `org:${owner.organizationId.toLowerCase()}`,
+  };
+}
 
 /**
  * HTTP headers a routed desktop session attaches so the LLM proxy can attribute

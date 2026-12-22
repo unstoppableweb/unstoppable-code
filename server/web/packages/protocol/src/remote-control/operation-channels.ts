@@ -449,6 +449,10 @@ export const REMOTE_COMMAND_CHANNELS = {
   'chat.queue.cancel': { invoke: [C.chatQueueCancel] },
   'chat.queue.edit': { invoke: [C.chatQueueEdit] },
   'chat.queue.force': { invoke: [C.chatQueueForce] },
+  'chat.queue.move': {
+    requires: ['chatQueueSteerAndMove'],
+    invoke: [C.chatCommand],
+  },
   'chat.queue.steer': { invoke: [C.chatCommand] },
   'chat.inputDelivery': { invoke: [C.chatCommand] },
   'chat.queue.set_edit_lock': { invoke: [C.chatQueueSetEditLock] },
@@ -1095,6 +1099,10 @@ export const REMOTE_MEMBER_CHANNELS = {
       {
         when: "a host that announces Bot schedules: a custom Bot's schedules, read only (CAN-10512)",
         invoke: [C.botsSchedulesRead],
+      },
+      {
+        when: "a host that announces Bot work: a Bot's work record, read only",
+        invoke: [C.botWorkRead],
       },
     ],
   },

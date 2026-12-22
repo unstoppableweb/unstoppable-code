@@ -2,7 +2,7 @@
 title: 'Choose a model and effort level'
 description: 'Pick the model for a chat, star favorites, let Auto choose for you, and set how hard the model thinks with the effort level and Fast mode.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-22
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -32,7 +32,7 @@ A few things in the list help you choose:
 - Select the star on a row to add that model to **Favorites**.
 - Hover over a row to see the model's details: **Provider**, **Reasoning** (whether it can think before it answers), **Context** (how much it can read at once), and, when they apply, **Harness** and **Billing**.
 - **AI Credits** on a row means the model runs on AI credits from your Unstoppable Code account. Besides Claude and Codex models, **All models** includes hosted models from other providers that run on credits. Which ones are offered changes over time. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).
-- If you've connected an AI gateway, its models have their own tab, named for your gateway. They're billed by your gateway, not AI credits. See [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
+- If you've connected an AI gateway, each gateway's models have their own tab, named for that gateway. They're billed by your gateway, not AI credits. See [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
 - **Legacy models** collects older versions. Open it to use one.
 - **Bring your subscription**, at the end of **All models**, has a row for each provider you haven't connected yet. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
 - **Model presets** lists the presets you've saved: a base model with your own instructions and plugins. See [Create and share model presets](/support/agents-and-models/create-custom-agents).

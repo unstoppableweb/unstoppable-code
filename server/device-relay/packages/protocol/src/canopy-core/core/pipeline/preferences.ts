@@ -211,7 +211,23 @@ export const PipelinePluginCollectionPreferenceSchema =
 export const PipelineStoredPluginCollectionPreferenceSchema =
   pluginCollectionShapes(false);
 
-const CollectionIdSchema = z.string().min(1).max(512).regex(/\S/);
+const RESERVED_PLUGIN_COLLECTION_IDS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+/** Prototype keys that cannot name a plugin collection after trimming. */
+export const isReservedPipelinePluginCollectionId = (id: string): boolean =>
+  RESERVED_PLUGIN_COLLECTION_IDS.has(id.trim());
+const CollectionIdSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/\S/)
+  .refine(
+    (id) => !isReservedPipelinePluginCollectionId(id),
+    'Reserved plugin collection ID is not allowed.',
+  );
 const PluginCollectionMapSchema = boundedRecord(
   z.record(CollectionIdSchema, PipelinePluginCollectionPreferenceSchema),
   PIPELINE_PLUGIN_COLLECTION_MAX,

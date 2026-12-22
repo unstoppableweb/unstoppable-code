@@ -3,10 +3,14 @@ import { z } from 'zod';
 import { boundedRecord } from '../../bounded-record';
 import { CanopyUnkeyedInstructionRequestMetadataSchema } from '../../common';
 import {
+  CanopyStreamCursorSchema,
+  CanopyStreamEndSchema,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
 } from '../../definitions';
 import { utf8ByteLength } from '../ledger/text';
 import {
@@ -50,6 +54,7 @@ export const CORE_AGENT_CLAUDE_WORKER_MAX_ALLOWANCES = 128;
 export const CORE_AGENT_CLAUDE_WORKER_MAX_TIMEOUT_MS = 30 * 60 * 1000;
 export const CORE_AGENT_CLAUDE_WORKER_MAX_STARTUP_TIMEOUT_MS = 5 * 60 * 1000;
 export const CORE_AGENT_CLAUDE_WORKER_MAX_ENV_ENTRIES = 32;
+export const CORE_AGENT_CLAUDE_WORKER_MAX_LIST_ITEMS = 512;
 
 const id = z.string().min(1).max(512);
 const boundedPrompt = z
@@ -266,11 +271,124 @@ export type CoreAgentClaudeWorkerGetResult = z.output<
   typeof CoreAgentClaudeWorkerGetResultSchema
 >;
 
+export const CoreAgentClaudeWorkerListParamsSchema = z.strictObject({
+  /**
+   * When true, includes retained settled workers alongside unsettled
+   * (`queued` | `starting` | `running`) workers. Defaults to false, matching
+   * `workers:list`'s active-card contract.
+   */
+  includeSettled: z.boolean().optional(),
+});
+export type CoreAgentClaudeWorkerListParams = z.output<
+  typeof CoreAgentClaudeWorkerListParamsSchema
+>;
+
+export const CoreAgentClaudeWorkerListResultSchema = z.strictObject({
+  workers: z
+    .array(CoreAgentClaudeWorkerSnapshotSchema)
+    .max(CORE_AGENT_CLAUDE_WORKER_MAX_LIST_ITEMS),
+});
+export type CoreAgentClaudeWorkerListResult = z.output<
+  typeof CoreAgentClaudeWorkerListResultSchema
+>;
+
+export const CoreAgentClaudeWorkerRetryParamsSchema = z
+  .strictObject({
+    workerId: id.optional(),
+    workerRunId: id.optional(),
+    /**
+     * CAN-9909: restart a queued or running worker in place (same workerId
+     * and workerRunId, its awaiting result callers kept). Refuses a settled
+     * worker with `core.agent.claudeWorker.notRetryable`; without it only a
+     * settled failed, interrupted or cancelled worker is retried as a new one.
+     */
+    inPlace: z.literal(true).optional(),
+  })
+  .refine(
+    (value) => value.workerId !== undefined || value.workerRunId !== undefined,
+    'Either workerId or workerRunId is required',
+  );
+export type CoreAgentClaudeWorkerRetryParams = z.output<
+  typeof CoreAgentClaudeWorkerRetryParamsSchema
+>;
+
+export const CoreAgentClaudeWorkerRetryResultSchema = z.strictObject({
+  workerId: id,
+  workerRunId: id,
+  previousWorkerId: id,
+  previousWorkerRunId: id,
+  worker: CoreAgentClaudeWorkerSnapshotSchema,
+});
+export type CoreAgentClaudeWorkerRetryResult = z.output<
+  typeof CoreAgentClaudeWorkerRetryResultSchema
+>;
+
+export const CoreAgentClaudeWorkerPatchSchema = z.strictObject({
+  status: CoreAgentClaudeWorkerStatusSchema.optional(),
+  terminalId: id.optional(),
+  startedAt: z.int().min(0).optional(),
+  finishedAt: z.int().min(0).optional(),
+  model: z.string().min(1).max(WORKER_AGENT_HELPER_MODEL_MAX).optional(),
+  reason: z.enum(WORKER_AGENT_CLAUDE_WORKER_FAILURE_REASONS).optional(),
+  error: z.string().max(512).optional(),
+  canRetry: z.boolean().optional(),
+});
+export type CoreAgentClaudeWorkerPatch = z.output<
+  typeof CoreAgentClaudeWorkerPatchSchema
+>;
+
+export const CoreAgentClaudeWorkerEventsParamsSchema = z.strictObject({
+  cursor: CanopyStreamCursorSchema.nullable().optional(),
+});
+export type CoreAgentClaudeWorkerEventsParams = z.output<
+  typeof CoreAgentClaudeWorkerEventsParamsSchema
+>;
+
+export const CoreAgentClaudeWorkerEventsOpenResultSchema = z.strictObject({
+  subscriptionId: id,
+  acceptedCursor: CanopyStreamCursorSchema.nullable(),
+});
+export type CoreAgentClaudeWorkerEventsOpenResult = z.output<
+  typeof CoreAgentClaudeWorkerEventsOpenResultSchema
+>;
+
+export const CoreAgentClaudeWorkerEventsItemSchema = z.discriminatedUnion(
+  'type',
+  [
+    z.strictObject({
+      type: z.literal('started'),
+      worker: CoreAgentClaudeWorkerSnapshotSchema,
+    }),
+    z.strictObject({
+      type: z.literal('updated'),
+      workerId: id,
+      workerRunId: id,
+      patch: CoreAgentClaudeWorkerPatchSchema,
+    }),
+    z.strictObject({
+      type: z.literal('exited'),
+      workerId: id,
+      workerRunId: id,
+      status: CoreAgentClaudeWorkerStatusSchema,
+      finishedAt: z.int().min(0).optional(),
+      reason: z.enum(WORKER_AGENT_CLAUDE_WORKER_FAILURE_REASONS).optional(),
+      error: z.string().max(512).optional(),
+      canRetry: z.boolean(),
+    }),
+  ],
+);
+export type CoreAgentClaudeWorkerEventsItem = z.output<
+  typeof CoreAgentClaudeWorkerEventsItemSchema
+>;
+
 export const CORE_AGENT_CLAUDE_WORKER_ERROR_CODES = [
   'core.agent.claudeWorker.pluginsUnsupported',
   'core.agent.claudeWorker.settingSourcesUnsupported',
   'core.agent.claudeWorker.idempotencyKeyReused',
   'core.agent.claudeWorker.notFound',
+  'core.agent.claudeWorker.notRetryable',
+  'core.agent.claudeWorker.disabled',
+  'core.agent.claudeWorker.signInRequired',
   'core.agent.claudeWorker.scopeUnavailable',
   'core.agent.claudeWorker.unavailable',
 ] as const;
@@ -278,6 +396,19 @@ export const CORE_AGENT_CLAUDE_WORKER_ERROR_CODES = [
 const coreError = inherentOperationErrorSchema(
   CORE_AGENT_CLAUDE_WORKER_ERROR_CODES,
 );
+// Keyed instructions replay with `same_idempotency_key`; the dispatcher emits
+// that directive (e.g. on deadline), so their error schema must accept it.
+const keyedCoreError = keyedOperationErrorSchema(
+  CORE_AGENT_CLAUDE_WORKER_ERROR_CODES,
+);
+
+export const CoreAgentClaudeWorkerEventsEndSchema =
+  CanopyStreamEndSchema.extend({
+    error: coreError.nullable(),
+  });
+export type CoreAgentClaudeWorkerEventsEnd = z.output<
+  typeof CoreAgentClaudeWorkerEventsEndSchema
+>;
 
 const coreBase = {
   plane: 'core',
@@ -294,8 +425,7 @@ export const CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS =
       idempotency: 'keyed',
       params: CoreAgentClaudeWorkerStageParamsSchema,
       result: CoreAgentClaudeWorkerStageResultSchema,
-      // Keyed: a replay keeps its idempotency key (`same_idempotency_key`).
-      error: keyedOperationErrorSchema(CORE_AGENT_CLAUDE_WORKER_ERROR_CODES),
+      error: keyedCoreError,
     }),
     'core.agent.claudeWorker.cancel': defineCanopyInstruction({
       ...coreBase,
@@ -303,6 +433,13 @@ export const CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS =
       params: CoreAgentClaudeWorkerCancelParamsSchema,
       result: CoreAgentClaudeWorkerCancelResultSchema,
       error: coreError,
+    }),
+    'core.agent.claudeWorker.retry': defineCanopyInstruction({
+      ...coreBase,
+      idempotency: 'keyed',
+      params: CoreAgentClaudeWorkerRetryParamsSchema,
+      result: CoreAgentClaudeWorkerRetryResultSchema,
+      error: keyedCoreError,
     }),
   });
 
@@ -313,6 +450,26 @@ export const CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS =
       idempotency: 'inherent',
       params: CoreAgentClaudeWorkerGetParamsSchema,
       result: CoreAgentClaudeWorkerGetResultSchema,
+      error: coreError,
+    }),
+    'core.agent.claudeWorker.list': defineCanopyQuery({
+      ...coreBase,
+      idempotency: 'inherent',
+      params: CoreAgentClaudeWorkerListParamsSchema,
+      result: CoreAgentClaudeWorkerListResultSchema,
+      error: coreError,
+    }),
+  });
+
+export const CORE_AGENT_CLAUDE_WORKER_STREAM_DEFINITIONS =
+  defineCanopyStreamRegistry('core', {
+    'core.agent.claudeWorker.events': defineCanopyStream({
+      ...coreBase,
+      idempotency: 'inherent',
+      params: CoreAgentClaudeWorkerEventsParamsSchema,
+      openResult: CoreAgentClaudeWorkerEventsOpenResultSchema,
+      item: CoreAgentClaudeWorkerEventsItemSchema,
+      end: CoreAgentClaudeWorkerEventsEndSchema,
       error: coreError,
     }),
   });

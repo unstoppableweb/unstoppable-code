@@ -40,6 +40,7 @@ import {
   MessageEditNotice,
   runningTurnPlaceholder,
   QueuedMessageBubble,
+  queuedEntryMoves,
   queuedMessageForceKind,
   queuedMessageHeldElsewhereReason,
   type QueuedMessageHeldOn,
@@ -54,6 +55,8 @@ import {
   ComposerTray,
   ComposerTrayProvider,
   MessageEditSurface,
+  QUEUED_MESSAGE_EDITING_TOOLTIP,
+  QUEUED_MESSAGE_SENDING_TOOLTIP,
   QueuedMessageRow,
   QueuedMessageReason,
   UnsavedMessageEdits,
@@ -191,6 +194,17 @@ export interface ChatPanelProps {
    * false lets the panel fall back to the ordinary `chat.queue.cancel` command.
    */
   readonly onCancelQueuedMessage?: (messageId: string) => boolean;
+  /**
+   * Queued entry ids still buffered in the browser and not yet admitted by the
+   * host. They stay visible while waiting to join the queue, but cannot be
+   * moved or used as reorder anchors until the host admits them.
+   */
+  readonly pendingQueuedMessageIds?: ReadonlySet<string>;
+  /**
+   * Called after a host-committed queue reorder succeeds so hosts projecting
+   * queues through scoped snapshots can refresh the committed order right away.
+   */
+  readonly onQueueReordered?: () => void;
   /** Whether queue mutation controls are available for this viewer. */
   readonly queueActionsEnabled?: boolean;
   /**
@@ -363,6 +377,8 @@ export function ChatPanel({
   onSend,
   onStop,
   onCancelQueuedMessage,
+  pendingQueuedMessageIds,
+  onQueueReordered,
   queueActionsEnabled = true,
   requireLocalEdit = false,
   queuedHeldOn,
@@ -955,6 +971,22 @@ export function ChatPanel({
     };
   };
 
+  const canReorderQueue =
+    queueActionsEnabled &&
+    queueTarget !== undefined &&
+    targetCapabilities.chatQueueSteerAndMove === true;
+  const queueEditing =
+    editingQueueEntry !== null ||
+    waitingQueuedMessages.some((message) => message.editLocked === true);
+  const visibleBubbleIds = !compactQueue
+    ? waitingQueuedMessages
+        .filter(
+          (message) =>
+            !(queueActionsEnabled && editingQueueEntry?.id === message.id),
+        )
+        .map((message) => message.id)
+    : [];
+
   const renderQueuedEntry = (
     message: RemoteControlQueuedMessage,
   ): JSX.Element | null => {
@@ -964,6 +996,17 @@ export function ChatPanel({
       return null;
     }
     const actions = queuedEntryActions(message);
+    const bubbleIndex = visibleBubbleIds.indexOf(message.id);
+    const bubbleMoves =
+      canReorderQueue && !queueEditing && bubbleIndex !== -1
+        ? queuedEntryMoves(
+            visibleBubbleIds,
+            bubbleIndex,
+            pendingQueuedMessageIds
+              ? (candidate): boolean => pendingQueuedMessageIds.has(candidate)
+              : undefined,
+          )
+        : { moveUpBeforeId: undefined, moveDownBeforeId: undefined };
     const subagentReference = splitSubagentReference(message.text);
     const displayMessage = subagentReference.reference
       ? { ...message, text: subagentReference.body }
@@ -971,12 +1014,29 @@ export function ChatPanel({
     const attachment = subagentReference.reference ? (
       <SubagentReferenceChip title={subagentReference.reference.title} />
     ) : undefined;
+    const moveBubbleEntry = (
+      beforeEntryId: string | null | undefined,
+    ): (() => void) | undefined => {
+      if (beforeEntryId === undefined || !queueTarget) return undefined;
+      return (): void => {
+        runQueueAction(async () => {
+          await client.command('chat.queue.move', {
+            ...queueTarget,
+            entryId: message.id,
+            beforeEntryId,
+          });
+          onQueueReordered?.();
+        });
+      };
+    };
     return (
       <QueuedMessageBubble
         key={message.id}
         message={displayMessage}
         attachment={attachment}
         steeringSupported={thread?.steeringCapabilities?.steer === true}
+        onMoveUp={moveBubbleEntry(bubbleMoves.moveUpBeforeId)}
+        onMoveDown={moveBubbleEntry(bubbleMoves.moveDownBeforeId)}
         onSteer={actions.onSteer}
         onCancel={actions.onCancel}
         onEdit={actions.onEdit}
@@ -997,6 +1057,11 @@ export function ChatPanel({
         (message) => editingQueueEntry?.id !== message.id,
       )
     : [];
+  const compactMoveUnavailableReason = (id: string): string | undefined => {
+    if (pendingQueuedMessageIds?.has(id)) return QUEUED_MESSAGE_SENDING_TOOLTIP;
+    if (queueEditing) return QUEUED_MESSAGE_EDITING_TOOLTIP;
+    return undefined;
+  };
   const compactQueueList =
     compactRows.length > 0 ? (
       <div
@@ -1013,7 +1078,22 @@ export function ChatPanel({
         <QueuedMessageStack
           surface={composerWorkDrawer ? 'drawer' : 'tray'}
           ids={compactRows.map((message) => message.id)}
-          renderRow={(id) => {
+          moveUnavailableReason={
+            canReorderQueue ? compactMoveUnavailableReason : undefined
+          }
+          onMove={
+            canReorderQueue && queueTarget
+              ? async (id, beforeId): Promise<void> => {
+                  await client.command('chat.queue.move', {
+                    ...queueTarget,
+                    entryId: id,
+                    beforeEntryId: beforeId,
+                  });
+                  onQueueReordered?.();
+                }
+              : undefined
+          }
+          renderRow={(id, reorder) => {
             const message = compactRows.find((row) => row.id === id);
             if (!message) return null;
             const actions = queuedEntryActions(message);
@@ -1027,6 +1107,7 @@ export function ChatPanel({
               <QueuedMessageRow
                 surface={composerWorkDrawer ? 'drawer' : 'tray'}
                 data-testid="queued-message-bubble"
+                reorder={reorder}
                 text={
                   subagentReference.reference
                     ? subagentReference.body

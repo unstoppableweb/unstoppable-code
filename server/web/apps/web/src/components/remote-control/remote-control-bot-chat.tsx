@@ -15,7 +15,14 @@
 // yet, or a read that failed) shows the shared "not available here" note.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useState, type JSX, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import { useChatStore } from '@canopy/app-state';
 import type { CanopyClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
@@ -28,6 +35,7 @@ import {
 import { BotContextProjectChip } from '@canopy/ui-shared/components';
 import type { AgentSentReceivingContext } from '@canopy/ui-shared';
 import { useDirectOrchestrator } from '@/components/chat/use-direct-orchestrator';
+import { useWebBotWork } from '@/components/bots/web-bot-work';
 import { selectAppAdvisorChatMessages } from './remote-control-app-advisor-chat';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import {
@@ -79,6 +87,12 @@ export function RemoteControlBotChat({
   emptyState,
 }: RemoteControlBotChatProps): JSX.Element {
   const botId = bot.botId;
+  // The Bot's Work panel, read only, from its glyph and name.
+  const work = useWebBotWork(
+    client.capabilities.bots === true ? client.bots : undefined,
+    botId,
+    useId(),
+  );
   const reader = useDirectOrchestrator({
     child: client,
     open: true,
@@ -238,6 +252,10 @@ export function RemoteControlBotChat({
       onClose={onClose}
       onOpenSettings={onOpenSettings}
       testIdPrefix={TEST_ID_PREFIX}
+      {...(work.wrapIdentity === undefined
+        ? {}
+        : { wrapIdentity: work.wrapIdentity })}
+      aside={work.aside}
     >
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col"

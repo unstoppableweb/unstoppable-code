@@ -37,6 +37,9 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'chat-search:updated',
   'chat:cancel',
   'chat:command',
+  // Pushes of next prompt suggestions only: the host withholds every other
+  // chat event from a phone (`controllerKindPushWithheld`).
+  'chat:event',
   'chat:get-state',
   'chat:get-transcript-page',
   'chat:queue-get-snapshot',
@@ -58,9 +61,19 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'desktop:session-snapshot',
   'desktop:session-snapshot-invalidate',
   'desktop:session-snapshot-stale',
-  // The mobile file viewer resolves roots, then reads reports and linked images.
+  // The mobile file viewer resolves roots, lists a worktree root's folders
+  // to browse them, resolves the files agents link in the transcript, then
+  // reads files, reports and linked images. All are read-only and scoped to
+  // one worktree; writes and mutations stay off.
+  'file-reference:resolve',
+  'file-tree:directory',
   'file-tree:roots',
   'file:read-content',
+  // Downloads of the files it cannot show: one byte range at a time of any
+  // regular file in the same worktree's roots, from
+  // `worker.filesystem.documentBytes.read`, screened for agent secrets as
+  // `file:read-content` is. Read-only.
+  'file:read-range',
   'github:create-pr',
   'github:merge-pr',
   'github:merge-pr-progress',
@@ -102,6 +115,9 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'plugins:loadCacheOnly',
   'preferences:changed',
   'preferences:load',
+  // Only its `promptSuggestionsEnabled`: the host projects the rest away
+  // (`controllerKindPushArgs`).
+  'preferences:synced',
   'projects:load',
   'repo:default-clone-dir',
   'script:complete',
@@ -443,6 +459,10 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   and by the Bot's id, from a host that announces `features.botSchedules`:
  *   each schedule's name, when it runs, its status and last result, and the
  *   computer's time zone. Prompts, run messages and inputs stay there.
+ * - A Bot's work record (Bot work): `bots:work:read`, read only and by the
+ *   Bot's id, from a host that announces `features.botWork`: the items its
+ *   Work panel shows, with their updates and links, and whether check-ins
+ *   are on. Every change to the record stays on the computer.
  * - Suggested Bots (CAN-9877): `organization-suggested-bots:list`, read only
  *   from a host that announces `features.suggestedBots`: the ids and names of
  *   the Bots the browser's organization suggests that this person hasn't
@@ -501,6 +521,7 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'bots:schedules:read',
   'bots:triggers:read',
   'bots:unarchive',
+  'bots:work:read',
   'chat:cancel',
   'chat:command',
   'chat:event',

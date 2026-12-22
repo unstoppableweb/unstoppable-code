@@ -497,9 +497,8 @@ export function NoticeShapeProvider({
  * The banners above a composer: one stack owns their spacing (DESIGN.md: one
  * spacing owner per group), every notice takes the composer's corners, and
  * it collapses entirely (`empty:hidden`) when none render, so nothing reserves
- * space above the box. Hosts place it inside their composer gutter; the
- * stack owns the transcript's 12px text inset within the host's composer
- * shell gutter.
+ * space above the box. The host's composer gutter aligns the stack with
+ * the box and the work pills.
  */
 export function ComposerNoticeStack({
   children,
@@ -513,7 +512,7 @@ export function ComposerNoticeStack({
       <div
         data-testid={testId}
         data-composer-notice-stack
-        className="flex flex-col gap-2 px-3 pb-2 empty:hidden"
+        className="flex flex-col gap-2 pb-2 empty:hidden"
       >
         <ComposerNoticeStackMembers>{children}</ComposerNoticeStackMembers>
       </div>

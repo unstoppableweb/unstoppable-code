@@ -7,6 +7,8 @@ import {
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 import {
+  CatalogMcpServerAccountToolsDiscoverParamsSchema,
+  CatalogMcpServerAccountToolsDiscoverResultSchema,
   CatalogMcpServerConfigSetEnabledParamsSchema,
   CatalogMcpServerConfigSetEnabledResultSchema,
   CatalogMcpServerConnectionTestParamsSchema,
@@ -23,13 +25,15 @@ import {
   CatalogMcpServerHealthCheckResultSchema,
   CatalogMcpServerIndexListParamsSchema,
   CatalogMcpServerIndexListResultSchema,
+  CatalogMcpServerRefsRewriteParamsSchema,
+  CatalogMcpServerRefsRewriteResultSchema,
   CatalogMcpServerSaveParamsSchema,
   CatalogMcpServerSaveResultSchema,
   CatalogMcpServerStatusListParamsSchema,
   CatalogMcpServerStatusListResultSchema,
   CatalogMcpServerToolsGetParamsSchema,
   CatalogMcpServerToolsGetResultSchema,
-  CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+  CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION,
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
 } from './mcp-server-schemas';
 
@@ -62,11 +66,37 @@ export const CORE_CATALOG_MCP_SERVER_CODES = {
     'core.catalog.mcpServer.configNotFound',
     'core.catalog.mcpServer.invalidConfig',
   ],
+  /**
+   * `health.check` and `connection.test` also refuse an account-handler
+   * server the daemon can't reach through the Cloud MCP proxy (CAN-10372):
+   * `failed_precondition`, with main's own message, nothing sent upstream.
+   * `accountSignInRequired` is the D1 refusal (no usable custody, another
+   * account's, or an unbound caller), which stable IPC presents as sign-in.
+   */
+  accountProbe: [
+    'core.catalog.mcpServer.notFound',
+    'core.catalog.mcpServer.configNotFound',
+    'core.catalog.mcpServer.invalidConfig',
+    'core.catalog.mcpServer.accountUnavailable',
+    'core.catalog.mcpServer.accountSignInRequired',
+  ],
+  /**
+   * `accountTools.discover`: refused before the proxy (`accountUnavailable`,
+   * or `accountSignInRequired` for D1, also when custody changed while the
+   * discovery ran), or a discovery the proxy or its upstream failed
+   * (`toolsDiscoveryFailed`).
+   */
+  accountTools: [
+    'core.catalog.mcpServer.accountUnavailable',
+    'core.catalog.mcpServer.accountSignInRequired',
+    'core.catalog.mcpServer.toolsDiscoveryFailed',
+  ],
 } as const;
 
 /**
  * Minor schema revisions the daemon's MCP server module advertises for these
- * operations (rule 5): `index.list` and `get` (CAN-10371), `delete` (CAN-10242).
+ * operations (rule 5): `index.list` and `get` (CAN-10371), `delete` (CAN-10242:
+ * revision 2's precondition and fence, revision 3's fence `project`).
  */
 export const CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
@@ -74,7 +104,8 @@ export const CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS: Readonly<
   'core.catalog.mcpServer.index.list':
     CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   'core.catalog.mcpServer.get': CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
-  'core.catalog.mcpServer.delete': CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+  'core.catalog.mcpServer.delete':
+    CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION,
 };
 
 /**
@@ -127,6 +158,24 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
       params: CatalogMcpServerToolsGetParamsSchema,
       result: CatalogMcpServerToolsGetResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.probe),
+    }),
+    // CAN-10372: an account connection's live tools through the Cloud MCP
+    // proxy, on the daemon's own Cloud credential. Also the marker that this
+    // daemon probes account-handler servers through the proxy: main routes
+    // them only to a daemon that advertises it. It spends the credential, so
+    // it takes the mcpAccount reads' grant, never core.catalog.read.
+    'core.catalog.mcpServer.accountTools.discover': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.mcpAccountRead],
+      params: CatalogMcpServerAccountToolsDiscoverParamsSchema,
+      result: CatalogMcpServerAccountToolsDiscoverResultSchema,
+      error: inherentOperationErrorSchema(
+        CORE_CATALOG_MCP_SERVER_CODES.accountTools,
+      ),
     }),
     'core.catalog.mcpServer.detected.list': defineCanopyQuery({
       plane: 'core',
@@ -209,7 +258,9 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogMcpServerHealthCheckParamsSchema,
       result: CatalogMcpServerHealthCheckResultSchema,
-      error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.probe),
+      error: inherentOperationErrorSchema(
+        CORE_CATALOG_MCP_SERVER_CODES.accountProbe,
+      ),
     }),
     'core.catalog.mcpServer.connection.test': defineCanopyInstruction({
       plane: 'core',
@@ -220,6 +271,26 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CATALOG_GRANTS.write],
       params: CatalogMcpServerConnectionTestParamsSchema,
       result: CatalogMcpServerConnectionTestResultSchema,
-      error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.probe),
+      error: inherentOperationErrorSchema(
+        CORE_CATALOG_MCP_SERVER_CODES.accountProbe,
+      ),
+    }),
+  });
+
+// Composed with the chat writer, separately from the device server repository.
+export const CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.catalog.mcpServer.refs.rewriteScope': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.write],
+      params: CatalogMcpServerRefsRewriteParamsSchema,
+      result: CatalogMcpServerRefsRewriteResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.catalog.mcpServer.rewriteFailed',
+      ]),
     }),
   });

@@ -9,7 +9,10 @@ import {
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { BotsSidebarSection } from '@canopy/ui-app/bots';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
-import { useOptionalSidebarSectionCollapsed } from './web-sidebar-sections';
+import {
+  useOptionalSidebarBotOrder,
+  useOptionalSidebarSectionCollapsed,
+} from './web-sidebar-sections';
 
 /**
  * How a route without the Bots surfaces hands a Bots row to `/chat`: the
@@ -37,6 +40,7 @@ export function useBaselineBotsSection(
   const botsLabsEnabled = useBotsLabsEnabled();
   const snapshot = useSharedBotsSnapshot();
   const collapsed = useOptionalSidebarSectionCollapsed(sections, 'bots');
+  const botOrder = useOptionalSidebarBotOrder(sections);
   if (
     handOff === undefined ||
     !botsLabsEnabled ||
@@ -57,6 +61,14 @@ export function useBaselineBotsSection(
       }}
       onOpenBotsList={handOff.openBotsList}
       touch={touch}
+      botOrder={botOrder}
+      {...(sections === undefined
+        ? {}
+        : {
+            onReorderBots: (order: readonly string[]): void => {
+              void sections.setBotOrder(order);
+            },
+          })}
     />
   );
 }

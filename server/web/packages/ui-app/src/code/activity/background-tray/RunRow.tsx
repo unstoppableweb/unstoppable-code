@@ -52,6 +52,7 @@ import {
 import { DrawerRowPresentationContext } from './drawer-presentation';
 
 export type BackgroundTrayRunStatus =
+  | 'unavailable'
   | 'running'
   | 'needs-input'
   | 'paused'
@@ -101,6 +102,7 @@ export interface BackgroundTrayRun {
 }
 
 export const RUN_STATUS_LABELS: Record<BackgroundTrayRunStatus, string> = {
+  unavailable: 'Status unavailable',
   running: 'Running',
   'needs-input': 'Needs input',
   paused: 'Paused',
@@ -112,6 +114,7 @@ export const RUN_STATUS_LABELS: Record<BackgroundTrayRunStatus, string> = {
 
 /** Where the run stands, on the shared glyph map. */
 const RUN_GLYPH_STATES: Record<BackgroundTrayRunStatus, StatusGlyphState> = {
+  unavailable: 'needs-you',
   running: 'running',
   'needs-input': 'needs-you',
   paused: 'paused',
@@ -853,6 +856,37 @@ function LegacyRunRow({
 
 export function RunRow(props: RunRowProps): JSX.Element {
   const presentation = useContext(DrawerRowPresentationContext);
+  const { run, onOpen, listRef, topInset } = props;
+  // A failed status read says nothing about the execution. Only Open is safe.
+  if (run.status === 'unavailable') {
+    return (
+      <DrawerRow
+        rowKey={`run:${run.id}`}
+        testId={`background-tray-run-${run.id}`}
+        listRef={listRef}
+        topInset={topInset}
+        glyph={<PipelineIcon size="sm" aria-hidden="true" />}
+        name={<span className={REPLAY_MASK_CLASS}>{runDisplayName(run)}</span>}
+        detail={RUN_STATUS_LABELS.unavailable}
+        action={
+          onOpen && (
+            <Button
+              variant="ghost"
+              size="compact"
+              data-testid="background-tray-row-open"
+              onClick={() => onOpen(run.id)}
+            >
+              Open run
+              <span className={`sr-only ${REPLAY_MASK_CLASS}`}>
+                {' '}
+                {runDisplayName(run)}
+              </span>
+            </Button>
+          )
+        }
+      />
+    );
+  }
   return presentation === 'legacy' ? (
     <LegacyRunRow {...props} />
   ) : (

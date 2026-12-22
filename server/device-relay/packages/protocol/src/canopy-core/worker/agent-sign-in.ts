@@ -79,7 +79,7 @@ export const PROVIDER_SIGN_IN_CREDENTIAL_EFFECTS: readonly ProviderCredentialEff
       os: 'darwin',
       store: 'os-keychain',
       location:
-        'login Keychain generic password, service "Claude Code-credentials", account = OS user',
+        'login Keychain generic password, service "Claude Code-credentials", or with $CLAUDE_CONFIG_DIR set "Claude Code-credentials-<first 8 hex of sha256(NFC $CLAUDE_CONFIG_DIR)>", account = OS user',
       writer: 'provider-binary',
       evidence: 'source',
     },

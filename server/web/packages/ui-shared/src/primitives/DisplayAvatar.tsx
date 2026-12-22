@@ -87,6 +87,11 @@ export interface DisplayAvatarProps {
    */
   readonly glyph?: ReactNode;
   /**
+   * `one` shows a single initial at any size, for an avatar another one
+   * overlaps (`AvatarStack`). Default `auto`: two, or one at 16px.
+   */
+  readonly initials?: 'auto' | 'one';
+  /**
    * The host's image component (`next/image` on web); a plain `<img>`
    * otherwise. The URL may come from any provider host, so it is rendered
    * unoptimized.
@@ -121,10 +126,17 @@ function shapeClassName(
   return size === 'xs' || size === 'sm' ? 'rounded' : 'rounded-md';
 }
 
-/** Two initials, or one in the 16px avatar where two overflow the circle. */
-function avatarInitials(name: string, size: DisplayAvatarSize): string {
-  const initials = displayInitials(name);
-  return size === 'xs' ? initials.slice(0, 1) : initials;
+/**
+ * Two initials, or one in the 16px avatar where two overflow the circle, or
+ * one on request where another avatar overlaps this one.
+ */
+function avatarInitials(
+  name: string,
+  size: DisplayAvatarSize,
+  initials: 'auto' | 'one',
+): string {
+  const letters = displayInitials(name);
+  return size === 'xs' || initials === 'one' ? letters.slice(0, 1) : letters;
 }
 
 /** Renders the host's image component (a capitalized name for JSX). */
@@ -153,6 +165,7 @@ export function DisplayAvatar({
   subject = 'person',
   replayBlocked = subject === 'person',
   glyph,
+  initials = 'auto',
   imageComponent,
   onImageError,
   ...data
@@ -221,7 +234,7 @@ export function DisplayAvatar({
       data-testid={testId}
       className={`${replay}${box} bg-muted font-medium fg-secondary ${className}`}
     >
-      {avatarInitials(name, size)}
+      {avatarInitials(name, size, initials)}
     </span>
   );
 }

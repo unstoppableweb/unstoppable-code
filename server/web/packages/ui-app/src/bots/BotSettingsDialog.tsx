@@ -95,16 +95,23 @@ export interface BotSettingsDialogProps {
   readonly settingsClient?: OrchestratorSettingsDraftClient;
   /** Projects the person can pin the Bot to. */
   readonly projects: readonly BotIdentityProject[];
+  /**
+   * CAN-10683: names the Bot's pins outside its scope, which changing its
+   * pins drops. Absent, nothing.
+   */
+  readonly pinsNote?: string;
   /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
+  /** CAN-10682: a notice above the identity fields (a paused Bot's Resume). */
+  readonly notice?: ReactNode;
   /**
    * CAN-10216: the Bot's Triggers tab, given its Slack settings as the first
    * tab (CAN-10305). Absent, Triggers holds only Slack, while Slack shows.
    */
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
   /**
-   * CAN-10513: the Bot's Schedules tab, after Triggers. Absent, no
-   * Schedules tab.
+   * CAN-10513: the Bot's schedules, shown first in Triggers (CAN-10653: no
+   * Schedules tab). Absent, none.
    */
   readonly schedules?: () => ReactNode;
   /**
@@ -152,11 +159,13 @@ function botSlackAgent(
 function IdentityFields({
   dialog,
   projects,
+  pinsNote,
   disabled,
   generateAvatar,
 }: {
   readonly dialog: BotSettingsDialogControls;
   readonly projects: readonly BotIdentityProject[];
+  readonly pinsNote?: string;
   readonly disabled: boolean;
   readonly generateAvatar?: BotAvatarGenerator;
 }): JSX.Element | null {
@@ -182,6 +191,7 @@ function IdentityFields({
         )
       }
       projects={projects}
+      {...(pinsNote === undefined ? {} : { pinsNote })}
       testIdPrefix={PREFIX}
       generateAvatar={generateAvatar}
     />
@@ -303,7 +313,9 @@ function EditableBotSettings({
   dialog,
   settingsClient,
   projects,
+  pinsNote,
   plugins,
+  notice,
   triggers,
   schedules,
   deleteStopSharing,
@@ -341,9 +353,11 @@ function EditableBotSettings({
       formLayout="stack"
       defaults={
         <Stack gap="item">
+          {notice}
           <IdentityFields
             dialog={dialog}
             projects={projects}
+            {...(pinsNote === undefined ? {} : { pinsNote })}
             disabled={busy}
             generateAvatar={generateAvatar}
           />
@@ -432,12 +446,13 @@ export function BotSettingsDialog(
       // terms, a removal the computer serves to this controller (CAN-9847).
       // With the Bot's read-only triggers (CAN-10466), Slack sits in
       // Triggers, as on desktop (CAN-10305).
-      // Its read-only schedules (CAN-10513) follow Triggers.
+      // Its read-only schedules (CAN-10513) open Triggers (CAN-10653).
       sections={[
         'defaults',
         'slack',
-        ...(triggers === undefined ? [] : ['triggers' as const]),
-        ...(schedules === undefined ? [] : ['schedules' as const]),
+        ...(triggers === undefined && schedules === undefined
+          ? []
+          : ['triggers' as const]),
       ]}
       slackPlacement={triggers === undefined ? 'tab' : 'triggers'}
       {...(triggers === undefined ? {} : { triggers })}

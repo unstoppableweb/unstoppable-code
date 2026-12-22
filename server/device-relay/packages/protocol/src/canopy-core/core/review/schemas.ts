@@ -213,6 +213,7 @@ export const ReviewGetResultSchema = z.strictObject({
 export const ReviewArmParamsSchema = z.strictObject({
   scope: ReviewScopeSchema,
 });
+export type ReviewArmParams = z.output<typeof ReviewArmParamsSchema>;
 export const ReviewCreateParamsSchema = z.strictObject({
   scope: ReviewScopeSchema,
 });
@@ -232,6 +233,26 @@ export const ReviewGenerationResultSchema = z.strictObject({
   error: z.string().optional(),
 });
 
+// --- View visibility ----------------------------------------------------------
+
+export const ReviewViewSetOpenParamsSchema = z.strictObject({
+  scope: ReviewScopeSchema,
+  open: z.boolean(),
+  /** Caller-scoped consumer identity; omitted means `'legacy'`. */
+  consumerId: scopeId.optional(),
+});
+export type ReviewViewSetOpenParams = z.output<
+  typeof ReviewViewSetOpenParamsSchema
+>;
+
+export const ReviewViewSetOpenResultSchema = z.strictObject({
+  /** Open view consumers currently tracked for this scope. */
+  openConsumers: z.number().int().min(0),
+});
+export type ReviewViewSetOpenResult = z.output<
+  typeof ReviewViewSetOpenResultSchema
+>;
+
 // --- Comment threads ----------------------------------------------------------
 
 /** The most comment threads or thread ids one request may carry (CAN-9223). */
@@ -243,7 +264,7 @@ export const REVIEW_REQUEST_MAX_THREAD_COMMENTS = 500;
  * A comment thread as a request carries it. The stored review and results
  * keep the uncapped thread, so a review already on disk still reads.
  */
-const ReviewCommentThreadInputSchema = ReviewCommentThreadSchema.extend({
+export const ReviewCommentThreadInputSchema = ReviewCommentThreadSchema.extend({
   comments: z
     .array(ReviewCommentSchema)
     .max(REVIEW_REQUEST_MAX_THREAD_COMMENTS),
@@ -266,6 +287,9 @@ export const ReviewCommentUpsertParamsSchema = z.strictObject({
     .max(REVIEW_REQUEST_MAX_THREADS)
     .optional(),
 });
+export type ReviewCommentUpsertParams = z.output<
+  typeof ReviewCommentUpsertParamsSchema
+>;
 
 export const ReviewCommentReplyParamsSchema = z.strictObject({
   scope: ReviewScopeSchema,
@@ -274,6 +298,9 @@ export const ReviewCommentReplyParamsSchema = z.strictObject({
   /** With true, the thread is also resolved. */
   resolve: z.boolean().optional(),
 });
+export type ReviewCommentReplyParams = z.output<
+  typeof ReviewCommentReplyParamsSchema
+>;
 
 export const ReviewCommentResolveParamsSchema = z.strictObject({
   scope: ReviewScopeSchema,

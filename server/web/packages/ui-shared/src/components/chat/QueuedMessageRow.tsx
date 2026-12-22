@@ -20,6 +20,8 @@ import type {
 import type { QueuedMessageForceKind } from '../../lib/queued-message-force';
 import {
   AppAdvisorWatcherIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   DragHandleIcon,
   ArrowUpIcon,
   CopyIcon,
@@ -123,6 +125,12 @@ export interface QueuedMessageReorderProps {
   readonly dragging?: boolean;
   /** Why this row can't move now; its handle stays, disabled, saying so. */
   readonly unavailableReason?: string;
+  /** Moves this row one slot earlier; omitted when already first or busy. */
+  readonly onMoveUp?: () => void;
+  /** Moves this row one slot later; omitted when already last or busy. */
+  readonly onMoveDown?: () => void;
+  /** Include Move up / Move down items in the row's More actions menu. */
+  readonly menuActions?: boolean;
 }
 
 /**
@@ -332,6 +340,8 @@ function QueuedMessageMoreMenu({
      * editor the pick opens keeps the focus it takes. Other picks act at once.
      */
     readonly afterClose?: boolean;
+    /** Starts a new menu section with a divider above it when not first. */
+    readonly sectionStart?: boolean;
     /** A removal row: last, below a divider, in the destructive ink. */
     readonly destructive?: boolean;
     readonly disabled?: boolean;
@@ -388,7 +398,9 @@ function QueuedMessageMoreMenu({
             const ItemIcon = item.icon;
             return (
               <Fragment key={item.id}>
-                {item.destructive && index > 0 ? <MenuDivider /> : null}
+                {(item.destructive || item.sectionStart) && index > 0 ? (
+                  <MenuDivider />
+                ) : null}
                 <MenuItem
                   data-testid={`queued-message-${item.id}`}
                   tone={item.destructive ? 'destructive' : 'default'}
@@ -533,6 +545,11 @@ export const QueuedMessageRow = forwardRef<
       : forceKind === 'run-now'
         ? 'Run now'
         : 'Interrupt';
+  const showReorderMenu =
+    reorder !== undefined &&
+    (reorder.menuActions === true ||
+      reorder.onMoveUp !== undefined ||
+      reorder.onMoveDown !== undefined);
   const menuItems = [
     ...(surface === 'drawer' &&
     (sendBlock || onInterrupt || interruptUnavailableReason)
@@ -549,6 +566,31 @@ export const QueuedMessageRow = forwardRef<
           },
         ]
       : []),
+    ...(showReorderMenu
+      ? [
+          {
+            id: 'move-up',
+            label: 'Move up',
+            icon: ChevronUpIcon,
+            onSelect: (): void => reorder.onMoveUp?.(),
+            sectionStart: true,
+            disabled:
+              reorder.unavailableReason !== undefined ||
+              reorder.onMoveUp === undefined,
+            reason: reorder.unavailableReason,
+          },
+          {
+            id: 'move-down',
+            label: 'Move down',
+            icon: ChevronDownIcon,
+            onSelect: (): void => reorder.onMoveDown?.(),
+            disabled:
+              reorder.unavailableReason !== undefined ||
+              reorder.onMoveDown === undefined,
+            reason: reorder.unavailableReason,
+          },
+        ]
+      : []),
     ...(editHandler
       ? [
           {
@@ -557,6 +599,7 @@ export const QueuedMessageRow = forwardRef<
             icon: PencilIcon,
             onSelect: (): void => void editHandler(),
             afterClose: true,
+            sectionStart: showReorderMenu,
           },
         ]
       : []),
@@ -569,6 +612,7 @@ export const QueuedMessageRow = forwardRef<
             onSelect: (): void => {
               void copyTextToClipboard(text);
             },
+            sectionStart: showReorderMenu && !editHandler,
           },
         ]
       : []),

@@ -3654,6 +3654,29 @@ const LucideRefreshCw = /* @__PURE__ */ React.memo(function LucideRefreshCw(
   );
 });
 
+const LucideRepeat = /* @__PURE__ */ React.memo(function LucideRepeat(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="repeat"
+    >
+      <path d="m17 2 4 4-4 4" />
+      <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+      <path d="m7 22-4-4 4-4" />
+      <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+    </AppIconBase>
+  );
+});
+
 const LucideRocket = /* @__PURE__ */ React.memo(function LucideRocket(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -5121,6 +5144,7 @@ export const IconRaisedHand: AppGlyph = LucideHand;
 export const IconRecord: AppGlyph = LucideCircleDot;
 export const IconReddit: AppGlyph = SimpleIconsRedditInset2;
 export const IconRedo: AppGlyph = LucideRedo2;
+export const IconRepeat: AppGlyph = LucideRepeat;
 export const IconReplay: AppGlyph = LucideRotateCcw;
 export const IconRequestClosed: AppGlyph = LucideGitPullRequestClosed;
 export const IconReviewFilled: AppGlyph = LucideStarFill1;

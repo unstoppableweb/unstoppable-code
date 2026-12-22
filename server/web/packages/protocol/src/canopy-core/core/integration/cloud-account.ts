@@ -18,6 +18,11 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
+import {
+  CORE_CLOUD_ACCOUNT_SIGN_IN_STEP_ERROR_CODES,
+  CoreCloudAccountSignInStepParamsSchema,
+  CoreCloudAccountSignInStepResultSchema,
+} from './cloud-account-sign-in-step';
 
 /** Fixed id of the cloud account connection on `core.integration.get`. */
 export const CLOUD_ACCOUNT_INTEGRATION_ID = 'cloud-account';
@@ -153,10 +158,11 @@ export type CoreCloudAccountResetUnreadableResult = z.output<
 /**
  * The desktop cloud account (CAN-4168). The daemon serves `connectWithKey`,
  * `disconnect` and `resetUnreadable` over its own account record where
- * account authority is selected (CAN-6997); browser sign-in stays with the
- * client, which provisions the daemon from it. The desktop's own sign-in
- * keeps its Electron path. On the web the account is the hosted session, so
- * the web core does not serve them.
+ * account authority is selected (CAN-6997), and `signIn.step` (CAN-9905):
+ * every Cloud request of the desktop's sign-in, which the desktop commits to
+ * its own record and then provisions the daemon from. `signIn.start` and
+ * `signIn.cancel` stay defined, not served. On the web the account is the
+ * hosted session, so the web core does not serve them.
  */
 export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
@@ -231,6 +237,25 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
         CORE_CLOUD_ACCOUNT_RESET_UNREADABLE_ERROR_CODES,
       ),
       idempotency: 'inherent',
+      requiredGrants: [
+        'core.integration.write',
+        CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+      ],
+    }),
+    // CAN-9905: the Cloud side of the desktop's sign-in, served by core-daemon
+    // (cloud-account-sign-in-step.ts). Each step is a single-use exchange with
+    // the Cloud (a code, a challenge), so none is ever replayed.
+    'core.integration.cloudAccount.signIn.step': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreCloudAccountSignInStepParamsSchema,
+      result: CoreCloudAccountSignInStepResultSchema,
+      error: inherentOperationErrorSchema(
+        CORE_CLOUD_ACCOUNT_SIGN_IN_STEP_ERROR_CODES,
+      ),
+      idempotency: 'none',
       requiredGrants: [
         'core.integration.write',
         CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,

@@ -23,6 +23,10 @@
  *
  * Only literal `:` and `#` delimit a suffix: percent-encoded `%3A`/`%23`
  * remain filename characters, and nothing is decoded here.
+ *
+ * The mobile core ports `parseFileLinkLineSuffix` to Rust in
+ * `packages/mobile-core/crates/cc-domain/src/files/line_suffix.rs`. Change
+ * the grammar in both places together.
  */
 
 export interface FileLinkLineLocation {

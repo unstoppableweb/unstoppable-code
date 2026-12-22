@@ -89,4 +89,9 @@ export {
   type CanopyRetainedStartupClaimPort,
 } from './recoverable-startup-claim';
 
-export { executeW5Recovery, type W5RecoveryLaunchOptions } from './w5-recovery';
+export {
+  executeW5Recovery,
+  prepareW5Recovery,
+  type W5RecoveryHostOptions,
+  type W5RecoveryLaunchOptions,
+} from './w5-recovery';

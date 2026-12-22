@@ -2,9 +2,9 @@
 
 /**
  * A Bot's empty chat (CAN-10615): instead of the generic placeholder, the
- * Bot's setup. Its avatar, name and job, then a grid of tiles (its job, when
- * it starts, where it works, its mode, where it answers), each with a pencil
- * that opens the settings that change it, then a hint. Presentational, for
+ * Bot's setup. Its avatar, name and job, then a grid of tiles (its job, every
+ * way it starts, where it works, its mode), each with a pencil where it
+ * can be changed, then a hint. Presentational, for
  * desktop and the web Portal alike: hosts pass what they read and, where the
  * Bot can be changed there, what each pencil opens.
  */
@@ -17,15 +17,11 @@ import {
   FolderIcon,
   ScheduleIcon,
   ShieldIcon,
+  TimeFliesIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BotSetupEditButton } from './BotSetupEditButton';
-import {
-  BotSourceLogo,
-  BotStartsWhenLine,
-  botStartsWhenTab,
-  type BotStartsWhen,
-} from './bot-starts-when';
+import { BotStartsWhenList, type BotStartsWhen } from './bot-starts-when';
 
 export const BOT_EMPTY_STATE_COPY = {
   edit: 'Edit in settings',
@@ -39,14 +35,17 @@ export const BOT_EMPTY_STATE_COPY = {
   projects: (count: number): string =>
     count === 1 ? '1 project' : `${String(count)} projects`,
   mode: 'Mode',
-  answersOn: 'Answers on',
   hint: 'Ask me anything, or type / for skills and commands.',
   /** Where the composer has no skills or commands. */
   hintPlain: 'Ask me anything.',
 } as const;
 
 /** The settings tab a pencil opens. */
-export type BotEmptyStateTab = 'defaults' | 'triggers' | 'schedules';
+export type BotEmptyStateTab =
+  | 'defaults'
+  | 'instructions'
+  | 'triggers'
+  | 'schedules';
 
 interface Tile {
   readonly id: string;
@@ -57,12 +56,17 @@ interface Tile {
   readonly masked?: boolean;
   /** Absent, the tile has no pencil. */
   readonly onEdit?: () => void;
+  /** Clamp the value to two lines (a list shows every line). */
+  readonly clamp?: boolean;
 }
 
 export interface BotEmptyStateProps {
   readonly avatar: ReactNode;
   readonly name: ReactNode;
-  /** The Orchestrator: no pins, triggers or schedules to change. */
+  /**
+   * The Orchestrator: it works in every project, so with no pins its Works
+   * in says so; its pins are its focus (CAN-10646 S-C).
+   */
   readonly isDefault: boolean;
   readonly description: string | null;
   readonly pinCount: number;
@@ -102,7 +106,7 @@ function TileView({ tile }: { readonly tile: Tile }): JSX.Element {
         )}
       </div>
       <div
-        className={`line-clamp-2 min-w-0 text-s fg-primary ${tile.masked === true ? REPLAY_MASK_CLASS : ''}`}
+        className={`${tile.clamp === false ? '' : 'line-clamp-2'} min-w-0 text-s fg-primary ${tile.masked === true ? REPLAY_MASK_CLASS : ''}`}
       >
         {tile.value}
       </div>
@@ -110,34 +114,42 @@ function TileView({ tile }: { readonly tile: Tile }): JSX.Element {
   );
 }
 
-function worksIn(props: BotEmptyStateProps): string {
-  if (props.isDefault) return BOT_EMPTY_STATE_COPY.allProjects;
-  if (props.pinCount === 0) return BOT_EMPTY_STATE_COPY.noProject;
+/** A Bot's setup as read: what its empty chat and the Bots table show. */
+export type BotSetupFacts = Pick<
+  BotEmptyStateProps,
+  | 'isDefault'
+  | 'pinCount'
+  | 'pinNames'
+  | 'startsWhen'
+  | 'triggersTab'
+  | 'mode'
+  | 'onEdit'
+>;
+
+/**
+ * Where the Bot works, as its Works in tile and row say it: its pinned
+ * projects' names, else how many. With no pins, the Orchestrator works in
+ * all of them and a custom Bot in none yet.
+ */
+export function botSetupWorksIn(props: BotSetupFacts): string {
+  if (props.pinCount === 0)
+    return props.isDefault
+      ? BOT_EMPTY_STATE_COPY.allProjects
+      : BOT_EMPTY_STATE_COPY.noProject;
   return props.pinNames === null
     ? BOT_EMPTY_STATE_COPY.projects(props.pinCount)
     : props.pinNames.join(', ');
 }
 
-function tiles(props: BotEmptyStateProps, job: string | null): Tile[] {
-  const { onEdit, isDefault } = props;
+/** The Works in text names the person's projects, so it is masked. */
+export function botSetupNamesProjects(props: BotSetupFacts): boolean {
+  return props.pinCount > 0 && props.pinNames !== null;
+}
+
+function tiles(props: BotSetupFacts, job: string | null): Tile[] {
+  const { onEdit } = props;
   const edit = (tab: BotEmptyStateTab): { onEdit?: () => void } =>
     onEdit === undefined ? {} : { onEdit: (): void => onEdit(tab) };
-  const answersOn: Tile[] = props.startsWhen.answersTelegram
-    ? [
-        {
-          id: 'answers-on',
-          icon: ChatIcon,
-          label: BOT_EMPTY_STATE_COPY.answersOn,
-          value: (
-            <span className="inline-flex items-center gap-1">
-              <BotSourceLogo source="telegram" />
-              Telegram
-            </span>
-          ),
-          ...edit('triggers'),
-        },
-      ]
-    : [];
   return [
     {
       id: 'job',
@@ -145,26 +157,34 @@ function tiles(props: BotEmptyStateProps, job: string | null): Tile[] {
       label: BOT_EMPTY_STATE_COPY.job,
       value: job ?? BOT_EMPTY_STATE_COPY.noJob,
       masked: job !== null,
-      ...edit('defaults'),
+      ...edit('instructions'),
     },
     {
       id: 'starts',
       icon: ScheduleIcon,
       label: BOT_EMPTY_STATE_COPY.startsWhen,
-      value: <BotStartsWhenLine startsWhen={props.startsWhen} />,
-      // The Orchestrator has neither Triggers nor Schedules.
-      ...(isDefault
-        ? {}
-        : edit(botStartsWhenTab(props.startsWhen, props.triggersTab))),
+      // Every start option, one per line, as the Triggers tab names it.
+      value: (
+        <BotStartsWhenList
+          startsWhen={props.startsWhen}
+          messageIcon={<ChatIcon size="sm" aria-hidden />}
+          scheduleIcon={<TimeFliesIcon size="sm" aria-hidden />}
+        />
+      ),
+      clamp: false,
+      // A pencil only where a settings tab edits it: Triggers, or
+      // Schedules where there is no Triggers tab. The default Bot has the
+      // same tab as any Bot (CAN-10646).
+      ...edit(props.triggersTab ? 'triggers' : 'schedules'),
     },
     {
       id: 'works-in',
       icon: FolderIcon,
       label: BOT_EMPTY_STATE_COPY.worksIn,
-      value: worksIn(props),
-      masked: !isDefault && props.pinNames !== null && props.pinCount > 0,
-      // The Orchestrator works across every project: nothing to pin.
-      ...(isDefault ? {} : edit('defaults')),
+      value: botSetupWorksIn(props),
+      masked: botSetupNamesProjects(props),
+      // Pinned projects live on the General tab, the Orchestrator's too.
+      ...edit('defaults'),
     },
     ...(props.mode === undefined
       ? []
@@ -179,7 +199,6 @@ function tiles(props: BotEmptyStateProps, job: string | null): Tile[] {
               : { onEdit: props.mode.onEdit }),
           },
         ]),
-    ...answersOn,
   ];
 }
 

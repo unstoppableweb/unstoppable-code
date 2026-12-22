@@ -9,11 +9,13 @@ import {
   addLiveShareViewer,
   createLiveShare,
   deleteLiveShare,
+  dismissLiveShareSharedWithMe,
   listLiveSharesSharedWithMe,
   listLiveShareViewers,
   LiveShareError,
   openLiveShareSharedWithMe,
   removeLiveShareViewer,
+  touchLiveShare,
 } from '@/lib/live-share/live-share-service';
 import { loggerFor } from '@/lib/logger';
 import { classifyDatabaseRequestError } from '@/lib/prisma-resilience';
@@ -128,6 +130,13 @@ export const WEB_CORE_LIVE_SHARE_OPERATIONS = {
       guarded(() => deleteLiveShare(session.user, params.shareId)),
     desktopAvailable,
   ),
+  'core.liveShare.share.touch': defineWebCoreOperation(
+    'core.liveShare.share.touch',
+    I['core.liveShare.share.touch'],
+    ({ session, params }) =>
+      guarded(() => touchLiveShare(session.user, params.shareId)),
+    ownerAvailable,
+  ),
   'core.liveShare.viewer.add': defineWebCoreOperation(
     'core.liveShare.viewer.add',
     I['core.liveShare.viewer.add'],
@@ -158,6 +167,13 @@ export const WEB_CORE_LIVE_SHARE_OPERATIONS = {
     I['core.liveShare.sharedWithMe.open'],
     ({ session, params }) =>
       guarded(() => openLiveShareSharedWithMe(session.user, params.grantId)),
+    desktopAvailable,
+  ),
+  'core.liveShare.sharedWithMe.dismiss': defineWebCoreOperation(
+    'core.liveShare.sharedWithMe.dismiss',
+    I['core.liveShare.sharedWithMe.dismiss'],
+    ({ session, params }) =>
+      guarded(() => dismissLiveShareSharedWithMe(session.user, params.grantId)),
     desktopAvailable,
   ),
   'core.liveShare.sharedWithMe.list': defineWebCoreOperation(

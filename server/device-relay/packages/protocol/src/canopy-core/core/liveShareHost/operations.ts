@@ -111,6 +111,12 @@ export const LiveShareHostShareSchema = z.strictObject({
 });
 export type LiveShareHostShare = z.output<typeof LiveShareHostShareSchema>;
 
+/**
+ * How long an entry must stay gone, across two sweeps, before its share
+ * ends (CAN-10738).
+ */
+export const LIVE_SHARE_HOST_MISSING_CONFIRM_MS = 60_000;
+
 /** The most ended shares the host keeps owing a web delete (CAN-10455). */
 export const LIVE_SHARE_HOST_MAX_ENDED_SHARES = 256;
 
@@ -493,6 +499,33 @@ export const CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS =
       params: LiveShareHostShareEndParamsSchema,
       /** The shares ended, each now owed a web delete; empty if none was. */
       result: z.strictObject({ ended: z.array(LiveShareHostShareSchema) }),
+      error: ownerErrors,
+    }),
+    /**
+     * Ends every share on the list whose entry this computer no longer has
+     * (CAN-10738): one left behind when an entry went without its share
+     * ending, as on a build from before CAN-10455. Only a definite absence
+     * counts (missing from records that read in full; an absent index,
+     * manifest or list is unknown), and it must hold on two sweeps at least
+     * LIVE_SHARE_HOST_MISSING_CONFIRM_MS apart.
+     */
+    'core.liveShareHost.shares.endMissing': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'liveShareHost',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareHost.owner'],
+      params: z.strictObject({}),
+      result: z.strictObject({
+        /** The shares ended, each now owed a web delete; empty if none was. */
+        ended: z.array(LiveShareHostShareSchema),
+        /**
+         * When some entry read as gone for the first time: sweep again after
+         * this long to end it if it still is.
+         */
+        recheckAfterMs: z.number().int().min(0).max(3_600_000).optional(),
+      }),
       error: ownerErrors,
     }),
     'core.liveShareHost.endedShares.settle': defineCanopyInstruction({

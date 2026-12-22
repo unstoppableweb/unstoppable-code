@@ -1,7 +1,8 @@
 ---
 title: "What's in Labs?"
-description: 'Labs in Settings holds experimental desktop features, all off by default, such as Bots, Statistics, Audit trail, New Customize, and helper agents.'
+description: 'Labs in Settings holds experimental desktop features, all off by default, such as Statistics, Audit trail, One window for all computers, and helper agents.'
 date: 2026-12-17
+updated: 2026-12-21
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -11,11 +12,12 @@ keywords:
   - early access
   - helper agents setting
   - steer by default
+  - bots in labs
 heroImage: /support/agents-and-models/whats-in-labs/hero.png
 draft: false
 ---
 
-Labs is a page in **Settings** that holds experimental features. They're off until you turn them on, and any of them may change or be removed in a later release. This article lists what Labs contains in version 1.31.0 of the desktop app.
+Labs is a page in **Settings** that holds experimental features. They're off until you turn them on, and any of them may change or be removed in a later release. This article lists what Labs contains in version 1.35.0 of the desktop app.
 
 **Desktop app only.** The web app has no Labs page.
 
@@ -31,11 +33,8 @@ Some features appear only for some accounts, so your Labs page may list fewer th
 
 | Setting                          | What it does                                                                                                                                                                                        |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Bots**                         | Lets you create more Bots like Orchestrator, each with its own instructions and chats, and pin them to projects.                                                                                    |
 | **Statistics**                   | Adds a **Statistics** page to the sidebar with token, cost, and tool charts built from activity on this computer.                                                                                   |
 | **Audit trail**                  | Adds an **Audit trail** page to the sidebar: a log of what agents did on this computer.                                                                                                             |
-| **New Customize**                | Gives **Customize** fewer tabs and one filter menu. Customize on the web follows the same choice.                                                                                                   |
-| **Steer by default**             | Its description reads "Send a message while work is in progress to steer the current turn." In this release, turning it on does not change how messages are sent.                                   |
 | **One window for all computers** | Lists tasks from your online paired computers in this window's sidebar, under their projects. Opening one still opens that computer's own window. The row shows only in a window for this computer. |
 | **Keep app code ready**          | Windows open sooner after the first launch. The change applies the next time the app starts, and the row offers **Restart**. If windows can't open this way, the app turns it back off and says so. |
 
@@ -43,7 +42,13 @@ A sidebar page you turn on in Labs ends with a small flask icon.
 
 The **Statistics** page in Labs shows only this computer's activity. It's not the **Statistics** page in the sidebar's context switcher, which shows usage for your account or organization. For both, see [Track usage and costs](/support/accounts-and-billing/track-usage-and-costs).
 
-To steer a turn today, select **Steer** on a queued message in a chat that supports it. See [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
+## No longer in Labs
+
+These features left Labs, so they have no switch there:
+
+- "Steer by default" is now how the app works. In most Claude and Codex chats, a message you send while the agent works steers the current turn. To make it wait in the queue instead, change **When a turn is running** in **Settings** under **Models**. See [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
+- "New Customize" is now how **Customize** looks.
+- **Bots** don't have a Labs switch. When Bots are available on your account, the sidebar has a **Bots** section with Orchestrator and any Bots you add. If you hid that section, select **More** in the sidebar, then **Customize sidebar**, and turn on the switch beside **Bots** under **Sections**.
 
 ## Helper agents
 

@@ -2,7 +2,7 @@
 title: 'Add a second account to a connector'
 description: 'Connect another account to a supported MCP server, make sure the right account signs in, name each account, and choose the default.'
 date: '2026-12-01'
-updated: 2026-12-17
+updated: 2026-12-22
 author: 'drew-steadman'
 category: 'agents-and-models'
 keywords:
@@ -24,7 +24,7 @@ Connect a second account to the same supported connector, such as a work account
 
 ## Connect and name the account
 
-1. Select **Customize** in the sidebar, go to **MCP servers**, and open the connector.
+1. Select **Customize** in the sidebar, find the connector on **Installed**, and open it.
 2. Under **Accounts**, select **Add another account**.
 3. Under **Account name**, enter a name you'll recognize, such as the workspace name, and select **Continue**.
 4. Your default browser opens the service's sign-in page. Check the account or workspace name on the page before you allow access.

@@ -91,6 +91,8 @@ export const DirectComputerSchema = z.object({
   botTriggers: z.boolean().optional(),
   /** It reads a custom Bot's schedules for Bot settings (CAN-10512). */
   botSchedules: z.boolean().optional(),
+  /** It reads a Bot's work record for the Work panel (Bot work). */
+  botWork: z.boolean().optional(),
   archiveScheduleImpact: z.boolean().optional(),
   codexPersistentEffort: z.boolean().optional(),
   /** The computer serves a chat's workflow run by its ids (CAN-9286). */

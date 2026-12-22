@@ -3,6 +3,7 @@
  * and "Bots" name the product surface, as "Orchestrator" does, so they keep
  * their capital inside a sentence.
  */
+import type { BotsWriteFailureReason } from '@canopy/app-core';
 import {
   SHARED_BOT_MAX_ROUTINES,
   type BotShareFixFailure,
@@ -15,8 +16,12 @@ export const BOTS_COPY = {
   collapseSection: 'Collapse Bots',
   openList: 'All Bots',
   pageTitle: 'Bots',
-  pageDescription:
-    'Orchestrators you name and point at a job. Pin one to a project to keep it close at hand.',
+  pageDescription: 'Teammates you name and give a job.',
+  /** The New Bot split button's chevron and its menu rows. */
+  newBotMore: 'More ways to make a Bot',
+  newFromTemplate: 'New from template',
+  archivedBots: 'Archived Bots',
+  noArchivedBots: 'No archived Bots.',
   pageUnavailable: 'Bots are not available right now.',
   /** The Bots section's row when the registry could not be read. */
   listFailed: "Couldn't load Bots",
@@ -25,22 +30,10 @@ export const BOTS_COPY = {
     `${count} ${count === 1 ? 'Bot' : 'Bots'}`,
   projectFilterTitle: 'Project',
   projectFilterAny: 'Any project',
-  defaultSection: 'Default',
-  globalSection: 'Global',
-  pinnedSection: 'Pinned to projects',
   defaultBadge: 'Default',
-  open: 'Open',
-  morePins: (count: number): string => `+${count}`,
-  // BOTS-15: how many workflows run in a Bot, on its row and in settings.
-  workflowCount: (count: number): string =>
-    `${count} ${count === 1 ? 'workflow' : 'workflows'}`,
+  // BOTS-15: how many workflows run in a Bot, in its settings.
   workflowCountInBot: (count: number, botName: string): string =>
     `${count} ${count === 1 ? 'workflow runs' : 'workflows run'} in ${botName}.`,
-  firstRunTitle: 'Only the Orchestrator so far',
-  /** CAN-10494: opens New Bot's template gallery. */
-  firstRunChooseTemplate: 'Choose a template',
-  firstRunBody:
-    'A Bot is an Orchestrator you name and point at a job, like release coordination or project triage. It works across your projects by starting and watching tasks in them. Pin a Bot to a project to keep it close at hand.',
   noMatches: 'No Bots match',
   clearFilters: 'Clear filters',
   // Sidebar placement (BOTS-08). Hide from sidebar hides the Bots section
@@ -53,6 +46,11 @@ export const BOTS_COPY = {
   // The spinner standing in for a row's glyph while its chat opens
   // (CAN-8917). The Bot page's line meanwhile reads "Opening <name>…".
   rowOpening: 'Opening',
+  // CAN-10683: a Bot of an organization the person left, listed under
+  // Personal so it can still be found and deleted.
+  rowUnavailable: 'Unavailable',
+  rowUnavailableTooltip:
+    'This Bot belongs to an organization you’re no longer in. You can still delete it.',
   pinToTop: 'Pin to top',
   unpinFromTop: 'Unpin from top',
   pinToProject: 'Pin to project',
@@ -78,7 +76,6 @@ export const BOTS_COPY = {
   archiveFailedFallback:
     'The Bot was not archived. Some of its activity may still be running. Try again.',
   archivedNote: 'Bot archived. Everything it was doing has stopped.',
-  archivedSection: 'Archived',
   unarchive: 'Unarchive',
   unarchivedNote:
     'Bot unarchived. Its schedules stay off until you turn them back on.',
@@ -93,34 +90,11 @@ export const BOTS_COPY = {
 } as const;
 
 /**
- * The New Bot dialog (BOTS-26). "Create Bot" matches the proposal card's
- * action, so both ways of making a Bot say the same thing.
+ * New Bot (BOTS-26): its entry label, and the identity and instructions
+ * fields Bot settings and Migrate into a Bot share.
  */
 export const NEW_BOT_COPY = {
   newBot: 'New Bot',
-  title: 'New Bot',
-  // The gallery New Bot opens on (CAN-10494). Template names and lines come
-  // from the built-in catalog.
-  galleryIntro:
-    'Pick a job to start from. You can change everything before you create the Bot.',
-  galleryLabel: 'Templates',
-  fromScratch: 'Start from scratch',
-  fromScratchDescription: 'A Bot with only the orchestration instructions.',
-  fromTemplate: (templateName: string): string =>
-    `From the ${templateName} template`,
-  fromScratchLine: 'From scratch',
-  changeTemplate: 'Change template',
-  back: 'Back',
-  keptInstructions:
-    'Your edited instructions were kept, so they don’t include this template’s job.',
-  comesWith: 'Comes with',
-  comesWithOff: 'Each one stays off until you turn it on.',
-  /** The same line when the Bot comes with one thing (CAN-10616 P3). */
-  comesWithOffOne: 'It stays off until you turn it on.',
-  comesWithTrigger: (source: string, events: readonly string[]): string =>
-    `${source}: ${events.join(', ')}`,
-  comesWithRoutine: (routineName: string, when: string): string =>
-    `${routineName}: ${when}`,
   name: 'Name',
   namePlaceholder: 'Release coordinator',
   description: 'Description',
@@ -129,23 +103,15 @@ export const NEW_BOT_COPY = {
   descriptionPlaceholder: 'What this Bot is for',
   pins: 'Pinned projects',
   pinsHelp: 'The Bot also shows under these projects.',
-  pinsSummary: (on: number, total: number): string =>
-    on === 0 ? 'None' : on === total ? 'All projects' : `${on} of ${total}`,
+  /** The picker's trigger with nothing pinned; pinned projects show by name. */
+  pinsNone: 'None',
+  // CAN-10683: pins outside the Bot's Personal/organization scope, which
+  // the next pin save drops. `where` is the scope's name.
+  pinsOutOfScope: (where: string, projects: string): string =>
+    `Pinned outside ${where}: ${projects}. Changing pinned projects unpins them.`,
   instructions: 'Instructions',
   instructionsHelp:
     'Prefilled from the orchestration template and the template’s job, which follow the name and description until you edit them.',
-  create: 'Create Bot',
-  creating: 'Creating…',
-  tryAgain: 'Try again',
-  cancel: 'Cancel',
-  close: 'Close',
-  failedTitle: 'Couldn’t create this Bot',
-  instructionsNotSavedTitle: 'Bot created',
-  instructionsNotSaved:
-    'Its instructions weren’t saved. Try again to save them, or close to keep the template instructions.',
-  templateNotSavedTitle: 'Bot created',
-  templateNotSaved:
-    'Its template’s setup wasn’t finished. Try again to finish it, or close to keep the Bot as it is.',
 } as const;
 
 /**
@@ -178,6 +144,79 @@ export const NEW_BOT_SETUP_COPY = {
   setupNotFinished:
     'I was created, but part of my setup wasn’t saved. Try again to finish it.',
   tryAgain: 'Try again',
+  // CAN-10625: the first job, sent into the new Bot's Primary chat. Fixed
+  // copy: it never repeats the job.
+  firstJobSending: (name: string): string => `Sending to ${name}…`,
+  firstJobNotShown: (name: string): string =>
+    `${name} didn’t get this message.`,
+  sendAgain: 'Send again',
+  // CAN-10626: a chat's create proposal, as one card that opens this setup.
+  proposalUnnamed: 'A new Bot',
+  setUpProposal: (name: string): string =>
+    name === '' ? 'Set up' : `Set up ${name}`,
+  openProposalBot: (name: string): string =>
+    name === '' ? 'Open' : `Open ${name}`,
+  // CAN-10651: Back from a draft with edits asks first.
+  discardTitle: 'Discard this new Bot?',
+  discardMessage: 'What you entered so far won’t be kept.',
+  discard: 'Discard',
+  backWhileCreating: 'Creating your Bot…',
+} as const;
+
+/** CAN-10622: the New Bot setup's steps 3 (project) and 4 (how I start). */
+export const BOT_START_COPY = {
+  askProject: 'Which project should I work in?',
+  pickProject: 'Pick a project',
+  editProject: 'Change project',
+  noProjects: 'No projects yet. Add one, then pin it here.',
+  pinFailed: 'I couldn’t pin that project. Try again.',
+  askStart: 'How should I start working?',
+  askStartTemplate:
+    'How should I start working? I’ve ticked what this job usually needs. Change anything, then turn me on.',
+  askStartSuggested:
+    'How should I start working? I’ve ticked what I suggest for this job. Change anything, then turn me on.',
+  askStartTyped:
+    'How should I start working? Besides your messages, I can run on a schedule or start when something happens.',
+  messages: 'When you message me',
+  messagesLine: 'Chat with me here, from your phone or in Telegram.',
+  schedule: 'On a schedule',
+  scheduleLine: 'Start on my own, like a summary every weekday at 09:00.',
+  triggers: 'When something happens',
+  triggersLine: 'When something happens on',
+  triggersLineWebhook: 'or a',
+  webhook: 'webhook',
+  sourcesLabel: 'Where I start from',
+  routineHeading: 'What I’ll run',
+  routineLoading: 'Reading my routine…',
+  routineUnreadable: 'I couldn’t read my routine. Try again in a moment.',
+  routineHeld:
+    'Turn on starts only this routine. Any other routine from my template stays off in Triggers.',
+  routineNew: 'Turn on adds this routine to my Schedules.',
+  turnOn: 'Turn on',
+  turningOn: 'Turning on…',
+  changeLater: 'You can change this anytime in my settings.',
+  finishSetup: (source: string): string =>
+    `Finish setting up ${source}, or skip it.`,
+  skipSource: (source: string): string => `Skip ${source}`,
+  startsWhen: 'Starts when: ',
+  editStart: 'Edit how I start',
+  closing: 'All set. Tell me what to change anytime.',
+  parts: { schedule: 'Schedule', triggers: 'Triggers', telegram: 'Telegram' },
+  failed: {
+    refused: 'wasn’t saved.',
+    unknown: 'may not have saved: I didn’t hear back.',
+    unreadable: 'wasn’t saved: I couldn’t read what’s there now.',
+    not_applied: 'didn’t save as chosen.',
+  },
+  githubSetup: {
+    title: 'GitHub needs a project',
+    line: 'Pick the project whose pull requests start me.',
+  },
+  gmailNote: 'New email starts me once Gmail is connected in Claude.',
+  gmailConnect: 'Connect Gmail in Claude',
+  /** Telegram's one event in step 4 (CAN-10623). */
+  telegramMessages: 'Telegram messages',
+  telegramChecking: 'Checking your Telegram connection…',
 } as const;
 
 /** Why a field can't be used, as one sentence. */
@@ -314,6 +353,19 @@ export const NEW_BOT_FAILURE_COPY = {
   offline: 'The Bot may not have been created. Try again.',
   fallback: 'The Bot wasn’t created. Try again.',
 } as const;
+
+/** Why a Create failed, as one sentence. */
+export function newBotFailureCopy(reason: BotsWriteFailureReason): string {
+  switch (reason) {
+    case 'name_conflict':
+    case 'unknown_project':
+    case 'experiment_off':
+    case 'offline':
+      return NEW_BOT_FAILURE_COPY[reason];
+    default:
+      return NEW_BOT_FAILURE_COPY.fallback;
+  }
+}
 
 /**
  * Migrate into a Bot (CAN-9530): a legacy Orchestrator task moves into a new
@@ -474,10 +526,88 @@ export const BOTS_WRITE_FAILURE_COPY = {
   fallback: 'Try again in a moment.',
 } as const;
 
+/** Where a Bot lives: Personal or one organization (CAN-10684). */
+export const BOT_SCOPE_COPY = {
+  livesIn: 'Lives in',
+  // A Bot saved before scopes that nothing places yet.
+  notChosen: 'Not chosen yet',
+  moveTo: 'Move to…',
+  moveTitle: 'Move this Bot to',
+  move: 'Move Bot',
+  moving: 'Moving…',
+  cancel: 'Cancel',
+  unpinnedTitle: 'These pinned projects will be unpinned',
+  // Asked on the first click of a Bot saved before scopes, when nothing
+  // tells which of the person's scopes it belongs to.
+  belongsTitle: (name: string): string => `Where does ${name} belong?`,
+  belongsDetail:
+    'Afterwards it’s listed only where you choose. Its routines and triggers keep running either way.',
+  suggestedFromPins: (where: string): string =>
+    `Suggested: pinned to projects in ${where}`,
+  moveFailed: 'Couldn’t move this Bot. Close this and try again.',
+} as const;
+
+/** Publish update's "what changed" for a shared Bot (CAN-10655). */
+export const BOT_PUBLISH_CHANGES_COPY = {
+  unavailable:
+    'Couldn’t load what changed. Publishing sends the Bot as it is now.',
+  none: 'Nothing that people see changed.',
+  name: 'Name',
+  renamed: (before: string, after: string): string => `${before} → ${after}`,
+  details: 'Description and icon',
+  edited: 'Edited',
+  instructions: 'Instructions',
+  seeChanges: 'See changes',
+  hideChanges: 'Hide changes',
+  pluginsAdded: 'Plugins added',
+  pluginsUpdated: 'Plugins updated',
+  pluginsRemoved: 'Plugins removed',
+  routinesAdded: 'Routines added',
+  routinesChanged: 'Routines changed',
+  routinesRemoved: 'Routines removed',
+  other: 'Other details',
+  otherDetail: 'Settings that aren’t listed here changed',
+} as const;
+
+/**
+ * CAN-10682: Hide from sidebar's choice to pause a Bot's routines and
+ * triggers, its Paused mark and Resume.
+ */
+export const BOT_PAUSE_COPY = {
+  hideTitlePrefix: 'Hide',
+  hideChoices: 'What happens to its work',
+  hideAndPause: 'Hide and pause its routines and triggers',
+  hideAndPauseDetail:
+    'Nothing runs until you resume it from the Bot’s settings.',
+  hideOnly: 'Hide only',
+  hideOnlyDetail: 'Its routines and triggers keep running in the background.',
+  hide: 'Hide',
+  cancel: 'Cancel',
+  pausedTitle: 'Paused',
+  pausedDetail: 'Its routines and triggers don’t run.',
+  // A pause whose schedules weren't all turned off yet (main retries it at
+  // the next start, or Try again now).
+  pauseUnfinishedDetail:
+    'Pausing didn’t finish, so some routines may still run.',
+  pauseAgain: 'Try again',
+  resume: 'Resume',
+  rowPaused: 'Paused',
+  pauseFailed: 'Couldn’t pause this Bot. Try again.',
+  resumeFailed: 'Couldn’t resume this Bot. Try again.',
+} as const;
+
 /** Share a Bot (CAN-9525). */
 export const BOT_SHARE_COPY = {
   // CAN-9529: a newer version of a shared Bot's copy.
   updateAvailable: 'Update available',
+  // CAN-10655: the notice names the change and what Update keeps.
+  newVersion: (name: string): string => `New version of ${name}`,
+  newVersionDetail:
+    'Its creator published an update. Your copy stays as it is until you update.',
+  // CAN-10655: `source-gone`, the share stopped or this account can't see it.
+  noUpdates: (name: string): string =>
+    `${name} isn’t getting updates right now. Its creator may have stopped sharing it, or you may have lost access. Your copy keeps working.`,
+  ok: 'OK',
   reviewUpdate: 'Review update',
   notNow: 'Not now',
   share: 'Share…',
@@ -687,7 +817,7 @@ export const SHARED_BOT_LANDING_COPY = {
 
 /**
  * An organization's suggested Bot in the member's Bots list (CAN-9818). The
- * row names who suggests it; Turn on opens the normal Add dialog, and Hide
+ * row names who suggests it in its tooltip; Turn on opens the normal Add dialog, and Hide
  * takes the row away for this member only.
  */
 export const SUGGESTED_BOT_COPY = {
@@ -696,9 +826,12 @@ export const SUGGESTED_BOT_COPY = {
       ? 'Suggested by your organization'
       : `Suggested by ${organizationName}`,
   turnOn: 'Turn on',
-  hide: 'Hide',
+  /** The ✓ icon's tooltip; the source line is otherwise only the row's. */
+  turnOnTooltip: (source: string): string => `Turn on · ${source}`,
   /** Read with the Bot's name after it. */
   hideSuggestion: 'Hide suggestion',
+  /** The preview's Hide suggestion button while it is answered (CAN-10751). */
+  hiding: 'Hiding…',
   hideFailed: 'Couldn’t hide this Bot. Try again.',
 } as const;
 
@@ -706,31 +839,49 @@ export const SUGGESTED_BOT_COPY = {
 export const BOT_TRIGGERS_COPY = {
   tab: 'Triggers',
   tabsLabel: 'Trigger source',
+  /** New trigger's dialog for one source. */
+  add: (count: number): string =>
+    count > 1 ? `Add ${String(count)} triggers` : 'Add',
+  allAdded: (source: string): string =>
+    `All ${source} triggers are already added.`,
+  cancel: 'Cancel',
+  close: 'Close',
+  save: 'Save',
+  /** New trigger's GitHub step: pins the picked project, then the events. */
+  continue: 'Continue',
+  /**
+   * The add and edit dialogs' titles: fixed words and a source or event
+   * name only, never the person's own words.
+   */
+  dialog: {
+    add: (source: string): string => `New ${source} trigger`,
+    edit: (event: string): string => `Edit “${event}”`,
+  },
   sources: {
     linear: 'Linear',
     github: 'GitHub',
     webhook: 'Webhook',
     gmail: 'Gmail',
   },
+  /** A source's heading before it is set up: what it does, verb first. */
   notSetUp: {
-    linear: 'Linear isn’t set up',
-    github: 'GitHub isn’t set up',
-    webhook: 'Webhook isn’t set up',
-    gmail: 'Gmail isn’t set up',
+    linear: 'Start when Linear issues change',
+    github: 'Start when something happens on GitHub',
+    webhook: 'Start from any app with a webhook',
+    gmail: 'Start when an email arrives',
     telegram: 'Telegram isn’t set up',
   },
   setUpLine: {
-    linear:
-      'Hand Linear issues to this Bot by assigning, mentioning or labelling them.',
-    github: 'Let this Bot react to your pull requests in its pinned projects.',
-    githubNoPins: 'Pin a project to this Bot first.',
+    linear: 'Connect Linear and pick which issues I watch.',
+    github: 'Pick a project and the events I react to.',
+    githubNoPins: 'Pin a project first, then pick the events I react to.',
     /** GitHub with the project picker inline (CAN-10616 P7). */
-    githubPickProject: 'Pick the project whose pull requests start this Bot.',
-    webhook: 'Give this Bot a URL that any service can call.',
-    gmail: 'Start this Bot when new email arrives in Gmail.',
+    githubPickProject: 'Pick a project and the events I react to.',
+    webhook: 'Get a URL that any app can call to start me.',
+    gmail: 'Turn it on and I start when new mail reaches your inbox.',
   },
   setUpAction: {
-    linear: 'Install Linear app',
+    linear: 'Connect Linear',
     github: 'Turn on',
     webhook: 'Create URL',
     gmail: 'Turn on',
@@ -818,7 +969,12 @@ export const BOT_TRIGGERS_COPY = {
     /** Stops waiting for the browser (CAN-10457). */
     cancel: 'Cancel',
     retry: 'Try again',
-    signedOut: 'Log in to connect Linear.',
+    signedOut:
+      'Log in first, then connect Linear and pick which issues I watch.',
+    /** Signed out, where this window can log in (CAN-10689). */
+    logIn: 'Log in',
+    logInTitle: 'Log in to connect Linear',
+    logInToast: 'You’re logged in. You can connect Linear now.',
     loadFailed: 'Couldn’t check your Linear connection.',
     unavailable: 'Linear isn’t available for your account.',
     /** Only where the host can't set this computer up in place. */
@@ -940,6 +1096,9 @@ export const BOT_TRIGGERS_COPY = {
   gmail: {
     eventLine:
       'New email that matches the filter below starts this Bot. Anyone can send email, so these runs are read only.',
+    /** New trigger's checkbox: the filter is set in the row's Edit. */
+    addLine:
+      'New email that matches its filter starts this Bot. Anyone can send email, so these runs are read only.',
     filterTitle: 'Filter',
     from: 'From',
     fromLine: 'Addresses or @domain, separated by commas. Empty means anyone.',
@@ -1047,9 +1206,6 @@ export const BOT_SCHEDULES_COPY = {
   /** The computer answered that Bots are off there (web Portal). */
   off: 'Bots are off on your computer.',
   emptyTitle: 'No schedules yet',
-  emptyBody:
-    'Have this Bot start work on its own, like a summary every weekday at 09:00.',
-  newSchedule: 'New schedule',
   /** Where schedules can't be changed: web Remote Control. */
   readOnly: {
     title: 'Read-only here',
@@ -1071,6 +1227,7 @@ export const BOT_SCHEDULES_COPY = {
     other: 'Needs your review',
   },
   waitingForUsageLimit: 'Waiting for usage limits to reset',
+  waitingForCredits: 'Waiting for credits',
   next: (when: string): string => `Next: ${when}`,
   lastRun: {
     success: (age: string): string => `Last ran ${age}`,
@@ -1078,10 +1235,6 @@ export const BOT_SCHEDULES_COPY = {
     skipped: (age: string): string => `Last run skipped ${age}`,
     canceled: (age: string): string => `Last run canceled ${age}`,
   },
-  reviewAndTurnOn: 'Review and turn on',
-  moreActions: 'More actions',
-  edit: 'Edit',
-  delete: 'Delete',
   deleteTitle: 'Delete this schedule?',
   deleteBody: 'It stops running, and it’s removed from Workflows.',
   /** The editor's preset picker (CAN-10511). */

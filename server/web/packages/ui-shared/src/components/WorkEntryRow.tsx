@@ -299,6 +299,11 @@ export interface WorkEntryRowProps {
    * row shows a pin icon beside its age, exactly where the hover Pin lands.
    */
   hoverActions?: 'classic' | 'compact';
+  /**
+   * The title's own tooltip. Off where a hover card beside the row already
+   * shows the full title, so the two never stack (CAN-10633).
+   */
+  titleTooltip?: boolean;
   /** Compact hover Pin / Unpin, called with the next pin state. */
   onTogglePin?: (pinned: boolean) => void;
   /** Compact hover Archive. The host confirms and archives. */
@@ -435,6 +440,7 @@ function WorkEntryRowImpl({
   onDelete,
   deleteDisabledReason,
   hoverActions = 'classic',
+  titleTooltip = true,
   onTogglePin,
   onArchive,
   onOpenSettings,
@@ -823,7 +829,7 @@ function WorkEntryRowImpl({
           label={title}
           clamp
           replayBlock
-          disabled={!title}
+          disabled={!title || !titleTooltip}
           className="min-w-0 max-w-full flex-1"
           allowShrink
         >
@@ -843,7 +849,7 @@ function WorkEntryRowImpl({
             label={title}
             clamp
             replayBlock
-            disabled={!title}
+            disabled={!title || !titleTooltip}
             className="min-w-0 max-w-full flex-1"
             allowShrink
           >

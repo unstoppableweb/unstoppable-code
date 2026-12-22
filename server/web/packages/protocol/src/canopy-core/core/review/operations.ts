@@ -27,6 +27,8 @@ import {
   ReviewGetParamsSchema,
   ReviewGetResultSchema,
   ReviewStateFailureSchema,
+  ReviewViewSetOpenParamsSchema,
+  ReviewViewSetOpenResultSchema,
   ReviewWriteResultSchema,
 } from './schemas';
 
@@ -190,6 +192,14 @@ export const CORE_REVIEW_INSTRUCTION_DEFINITIONS =
       result: ReviewWriteResultSchema,
       error: ReviewInstructionErrorSchema,
       idempotency: 'keyed',
+      requiredGrants: [REVIEW_GRANTS.write],
+    }),
+    'core.review.view.setOpen': defineCanopyInstruction({
+      ...review,
+      params: ReviewViewSetOpenParamsSchema,
+      result: ReviewViewSetOpenResultSchema,
+      error: ReviewQueryErrorSchema,
+      idempotency: 'inherent',
       requiredGrants: [REVIEW_GRANTS.write],
     }),
   });

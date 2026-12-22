@@ -173,6 +173,7 @@ import {
   isCreditHeldQueuedMessage,
   queuedMessageForceKind,
 } from '@canopy/ui-shared/lib/queued-message-force';
+import { queuedEntryMoves } from '@canopy/ui-shared/lib';
 import {
   GENERIC_SEND_FAILURE,
   SendFailureNotice,
@@ -3115,6 +3116,32 @@ function RemoteControlWorktreeChatView({
     provisionalChatId,
     visibleHostEntryIds,
   ]);
+  const pendingQueuedMessageIds = useMemo(() => {
+    const pendingTargetChatId = pendingAdoptionTargets[provisionalChatId];
+    const showPendingQueue =
+      activeChatId === provisionalChatId ||
+      activeChatId === pendingTargetChatId;
+    const ids = new Set<string>();
+    if (heldFirstMessageEntry !== null) ids.add(heldFirstMessageEntry.id);
+    if (showPendingQueue) {
+      for (const entry of localQueuedMessages) {
+        if (
+          entry.chatId === provisionalChatId &&
+          !visibleHostEntryIds.has(entry.message.id)
+        ) {
+          ids.add(entry.message.id);
+        }
+      }
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [
+    activeChatId,
+    heldFirstMessageEntry,
+    localQueuedMessages,
+    pendingAdoptionTargets,
+    provisionalChatId,
+    visibleHostEntryIds,
+  ]);
 
   /**
    * A chat whose FIRST send is still in flight: queued work exists, and the
@@ -3418,6 +3445,8 @@ function RemoteControlWorktreeChatView({
                     }
                     onStop={commandsDisabled ? undefined : handleStop}
                     onCancelQueuedMessage={handleCancelQueuedMessage}
+                    pendingQueuedMessageIds={pendingQueuedMessageIds}
+                    onQueueReordered={isCloudChat ? undefined : retryChatList}
                     emptyState={
                       chatUnknown && chatListStatus === 'failed' ? (
                         <ErrorState
@@ -4095,6 +4124,39 @@ function RemoteControlStandaloneChatView({
   // cancelled it). Release the edit so other rows stay editable, and keep any
   // changed text visible so the user can copy it.
   const standaloneQueuedMessages = standaloneChat?.queuedMessages;
+  const visibleStandaloneQueued = (standaloneQueuedMessages ?? []).filter(
+    (queuedMessage) => queueEdit?.id !== queuedMessage.id,
+  );
+  const visibleStandaloneQueuedIds = visibleStandaloneQueued.map(
+    (queuedMessage) => queuedMessage.id,
+  );
+  const canReorderStandaloneQueue =
+    !commandsDisabled &&
+    queueTarget !== undefined &&
+    standaloneCapabilities.chatQueueSteerAndMove === true &&
+    queueEdit === null &&
+    !queueEditPending &&
+    !(standaloneQueuedMessages ?? []).some(
+      (queuedMessage) => queuedMessage.editLocked === true,
+    );
+  const moveStandaloneQueuedEntry = (
+    entryId: string,
+    beforeEntryId: string | null | undefined,
+  ): (() => void) | undefined => {
+    if (beforeEntryId === undefined || !queueTarget) return undefined;
+    return (): void =>
+      runQueueAction(async () => {
+        await canopyClient.command('chat.queue.move', {
+          ...queueTarget,
+          entryId,
+          beforeEntryId,
+        });
+        await onSendCommand({
+          type: 'portal.state.request',
+          payload: { scope: 'overview', refresh: true },
+        });
+      });
+  };
   const pairedStandalone = !isCloudLocalId(resolvedChatId);
   useEffect(() => {
     const owner = queueEditOwner.current;
@@ -4406,7 +4468,9 @@ function RemoteControlStandaloneChatView({
                           );
                       }}
                     />
-                    {standaloneChat?.queuedMessages?.map((queuedMessage) => {
+                    {/* The entry being edited steps out of the queue: its editor
+                         takes the composer's place (CAN-3607). */}
+                    {visibleStandaloneQueued.map((queuedMessage, pos) => {
                       const message = pairedStandalone
                         ? hideCreditHeldForceAction(queuedMessage)
                         : queuedMessage;
@@ -4425,11 +4489,23 @@ function RemoteControlStandaloneChatView({
                                 }),
                               )
                           : undefined;
-                      // The entry being edited steps out of the queue: its editor
-                      // takes the composer's place (CAN-3607).
-                      return queueEdit?.id === message.id ? null : (
+                      const moves = canReorderStandaloneQueue
+                        ? queuedEntryMoves(visibleStandaloneQueuedIds, pos)
+                        : {
+                            moveUpBeforeId: undefined,
+                            moveDownBeforeId: undefined,
+                          };
+                      return (
                         <QueuedMessageBubble
                           key={message.id}
+                          onMoveUp={moveStandaloneQueuedEntry(
+                            message.id,
+                            moves.moveUpBeforeId,
+                          )}
+                          onMoveDown={moveStandaloneQueuedEntry(
+                            message.id,
+                            moves.moveDownBeforeId,
+                          )}
                           onEdit={
                             queueTarget &&
                             !queueEditPending &&
@@ -4443,7 +4519,7 @@ function RemoteControlStandaloneChatView({
                           }
                           message={message}
                           steeringSupported={
-                            standaloneChat.steeringCapabilities?.steer === true
+                            standaloneChat?.steeringCapabilities?.steer === true
                           }
                           turnPhase={message.turnPhase}
                           heldOn={queuedHeldOn}
@@ -4461,7 +4537,7 @@ function RemoteControlStandaloneChatView({
                           }}
                           onSteer={
                             queueTarget &&
-                            standaloneChat.steeringCapabilities?.steer &&
+                            standaloneChat?.steeringCapabilities?.steer &&
                             message.canSteer === true &&
                             !message.editLocked
                               ? () =>

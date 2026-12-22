@@ -233,6 +233,14 @@ const updateAction = z.discriminatedUnion('type', [
     preserveModelSelectionMode: z.literal(true).optional(),
     autoRoutedMessageId: id.optional(),
     notice: json.optional(),
+    /** The provider a remote caller's change was decided on (CAN-7868). */
+    expectedProviderType: providerType.optional(),
+    /** Require confirmation before switching provider on a started chat. */
+    requireProviderSwitchConfirmation: z.literal(true).optional(),
+    /** Reject overwriting persistent effort from a legacy controller. */
+    legacyCodexEffort: z.literal(true).optional(),
+    /** Opaque correlation id for main's live pairing/publication guard. */
+    publishGuardId: id.optional(),
   }),
   // Approval mode never travels in a settings patch.
   z.strictObject({
@@ -327,6 +335,11 @@ const forkAction = z.strictObject({
   /** Fast mode for the session an `in-place` continue creates. */
   fastMode: z.boolean().optional(),
   destinationCreate: forkDestination.optional(),
+  /**
+   * `false` commits the fork without making it the scope's active tab
+   * (CAN-10546: a background Bot turn's fork). Absent or `true` activates it.
+   */
+  activate: z.boolean().optional(),
 });
 
 const envelope = {

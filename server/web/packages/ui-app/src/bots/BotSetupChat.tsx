@@ -12,6 +12,7 @@
  * - `BotNamedHeader`: the card once named, as a compact header.
  * - `BotTemplateBubbles`: the templates as the onboarding first-job step's
  *   bubbles (`RoleBubbles`), all of them.
+ * - `BotCreateProposalCard`: a chat's create proposal, which opens the setup.
  */
 import {
   useEffect,
@@ -448,5 +449,66 @@ export function BotSetupStep({
       </span>
       {children}
     </div>
+  );
+}
+
+/**
+ * A chat's "make me a Bot" proposal (`bots.propose` create, CAN-10626) as one
+ * compact card: the suggested avatar, name and job, and Set up, which opens
+ * the same New Bot setup as the sidebar's +, prefilled. Once the proposal
+ * made its Bot, the card opens that Bot instead.
+ */
+export function BotCreateProposalCard({
+  name,
+  glyph,
+  job,
+  applied,
+  onAction,
+}: {
+  readonly name: string | null;
+  readonly glyph: BotGlyphValue | null;
+  readonly job: string | null;
+  /** The proposal made its Bot: the button opens it. */
+  readonly applied: boolean;
+  readonly onAction: () => void;
+}): JSX.Element {
+  const shown = name?.trim() ?? '';
+  const shownJob = job?.trim() ?? '';
+  return (
+    <TranscriptCard data-testid="bot-create-proposal">
+      <div className="flex items-center gap-3 px-3 py-2.5">
+        {glyph === null || glyph.kind === 'default' ? (
+          <BotDraftGlyph size="md" />
+        ) : (
+          <BotGlyph value={glyph} size="md" />
+        )}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span
+            className={`truncate font-medium fg-primary ${shown === '' ? '' : REPLAY_MASK_CLASS}`}
+          >
+            {shown === '' ? NEW_BOT_SETUP_COPY.proposalUnnamed : shown}
+          </span>
+          {shownJob === '' ? null : (
+            <span
+              className={`truncate text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
+            >
+              {shownJob}
+            </span>
+          )}
+        </div>
+        <Button
+          variant={applied ? 'secondary' : 'primary'}
+          size="compact"
+          onClick={onAction}
+          data-testid={
+            applied ? 'bot-create-proposal-open' : 'bot-create-proposal-set-up'
+          }
+        >
+          {applied
+            ? NEW_BOT_SETUP_COPY.openProposalBot(shown)
+            : NEW_BOT_SETUP_COPY.setUpProposal(shown)}
+        </Button>
+      </div>
+    </TranscriptCard>
   );
 }

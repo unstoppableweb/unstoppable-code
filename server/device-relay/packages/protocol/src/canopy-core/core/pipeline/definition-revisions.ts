@@ -32,10 +32,15 @@ export const CORE_PIPELINE_DEFINITION_PREPARED_IMPORT_REVISION = 3;
  */
 export const CORE_PIPELINE_DEFINITION_UNLISTED_DELETE_REVISION = 2;
 
+/** Revision 2 accepts a field projection on owner metadata reads (CAN-9910). */
+export const CORE_PIPELINE_DEFINITION_METADATA_PROJECTION_REVISION = 2;
+
 /** The revisions a definitions module advertises on its manifest. */
 export const CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
+  'core.pipeline.definition.metadata.read':
+    CORE_PIPELINE_DEFINITION_METADATA_PROJECTION_REVISION,
   'core.pipeline.definition.upsert':
     CORE_PIPELINE_DEFINITION_OWNER_RECEIPT_REVISION,
   'core.pipeline.definition.duplicate':

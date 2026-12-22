@@ -468,6 +468,8 @@ const metadataApproval = z.strictObject({
  * read: callers treat it as they treat an unreadable file.
  */
 export const PipelineDefinitionMetadataReadParamsSchema = z.strictObject({
+  /** List reads omit unrelated fields such as retained schedule inputs. */
+  projection: z.enum(['ids', 'ownership', 'provenance']).optional(),
   definitionIds: z
     .array(id)
     .max(PIPELINE_DEFINITION_METADATA_READ_MAX_IDS)
