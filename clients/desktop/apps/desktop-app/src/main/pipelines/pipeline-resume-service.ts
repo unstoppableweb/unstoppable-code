@@ -5,6 +5,7 @@ import {
   type RedeemedExecutionSecrets,
 } from '@canopy/core-runtime/node/execution-secrets';
 import { authorizePipelineReplay } from './pipeline-replay-authorization';
+import { assertWorkflowRunNotHeldNow } from '../automations/schedule-fail-closed-hold';
 import { pipelineSpeedError } from './codex-speed';
 import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
@@ -247,7 +248,7 @@ export async function resumePipelineExecutionFromMain(
   // native usage-limit reasons this Resume answers before routing resolves
   // for the resumed step (CAN-7256). An empty or absent id list means all.
   if (request.replayQuotaLatch !== false)
-    latchNativeQuotaFromResumedReasons(
+    await latchNativeQuotaFromResumedReasons(
       state?.status_reasons,
       request.statusReasonIds,
     );
@@ -469,26 +470,21 @@ async function resumeOnLocalWorker(
         });
       }
       try {
-        const resumedState = authorization
-          ? await active.resumePaused(
-              activeReasonIds,
-              request.pauseResponses,
-              continuationInitiationSource,
-              request.portalCommandId,
-              authorization,
-            )
-          : request.portalCommandId
-            ? await active.resumePaused(
-                activeReasonIds,
-                request.pauseResponses,
-                continuationInitiationSource,
-                request.portalCommandId,
-              )
-            : await active.resumePaused(
-                activeReasonIds,
-                request.pauseResponses,
-                continuationInitiationSource,
-              );
+        // CAN-9910: checked before entering the resume and re-checked under
+        // the execution write lock immediately before installing the state.
+        const admitStart = (): void =>
+          assertWorkflowRunNotHeldNow(
+            activeState.pipeline_id,
+            activeState.initiator,
+          );
+        admitStart();
+        const resumedState = await active.resumePaused(
+          activeReasonIds,
+          request.pauseResponses,
+          continuationInitiationSource,
+          request.portalCommandId,
+          { ...(authorization ?? {}), admitStart },
+        );
         if (
           resumedState.status === 'success' ||
           resumedState.status === 'failure' ||
@@ -554,8 +550,18 @@ async function resumeOnLocalWorker(
     });
     const runtimeEnv = await runtimeEnvironment(state.project_id);
     const authorization = await authorizePipelineReplay(state);
+    const agentTerminalMode = await terminalMode(
+      getEffectiveClaudeWorkerModePreferences(preferences).pipelinesMode,
+    );
+    const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+    // CAN-9910: checked here and re-checked inside the executor under the
+    // execution write lock immediately before each atomic install attempt.
+    const admitStart = (): void =>
+      assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
+    admitStart();
     const handle = await pipelineExecutorControls.resume(request.executionId, {
       ...authorization,
+      admitStart,
       cwd,
       statusReasonIds: selectedReasonIds,
       inputAnswers: request.inputAnswers,
@@ -566,13 +572,11 @@ async function resumeOnLocalWorker(
       ...(request.portalCommandId
         ? { portalCommandId: request.portalCommandId }
         : {}),
-      agentTerminalMode: await terminalMode(
-        getEffectiveClaudeWorkerModePreferences(preferences).pipelinesMode,
-      ),
+      agentTerminalMode,
       claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
       env: {
         ...runtimeEnv.env,
-        ...(await buildPipelinePreferenceEnv(preferences)),
+        ...preferenceEnv,
         ...baseBranchEnv,
         ...(request.env ?? {}),
       },

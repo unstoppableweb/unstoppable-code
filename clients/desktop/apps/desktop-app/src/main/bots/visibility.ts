@@ -7,6 +7,7 @@ export {
   isBotsExperimentEnabled,
   projectVisible,
   readBotPinnedProjectIds,
+  readBotPinsInScope,
   readMemoryBotIds,
   readVisibleBot,
   readVisibleBots,

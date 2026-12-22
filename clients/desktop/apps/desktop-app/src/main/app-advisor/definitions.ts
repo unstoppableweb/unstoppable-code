@@ -228,7 +228,7 @@ export const GET_PIPELINE_DEBUG_CONTEXT_DESCRIPTION = `Build a redacted debuggin
 
 export const APP_ADVISOR_GET_SCRIPT_OUTPUT_DESCRIPTION = `Read output from a ${appName} worktree script run. Optional projectId and worktreeId override the current ${appName} UI selection; when omitted, the currently selected worktree from the sanitized UI snapshot is used. If no worktree is selected, the tool fails with surface_unavailable.`;
 
-export const APP_ADVISOR_SET_PROJECT_WORK_ENTRY_AUTO_DELETE_DESCRIPTION = `Arm removal of another worktree, Cowork work entry, or Orchestrator work entry in any ${appName} project once it is fully idle: no agents, workflows, or background work are active on it. This is how Orchestrator deletes or archives an item: projectId and worktreeId are required (worktreeId is the work entry id for Cowork and Orchestrator projects), and this chat’s own work entry is refused; use SetWorkEntryAutoDelete for that. The user sees the armed row in the sidebar and can turn it off, which is reported back to this chat, as are failures. Only a root chat can call this tool; delegates cannot. Set enabled to true to arm or replace an existing arm. Set enabled to false with only projectId and worktreeId to turn it off. By default, Delete keeps a restorable archive for the retention window; archive: true keeps an archive until the user deletes it. Worktrees only: teardown defaults to error (a teardown failure stops removal); force removes without teardown if teardown fails. Worktrees only: unmergedLocalBranchDelete defaults to ask, which waits for the user to answer in the sidebar; error stops removal for an unmerged local branch, force deletes it, keep removes the worktree and keeps the branch. This branch option applies only when the Git setting “Delete fully merged branches on archive” is on. Both worktree-only options are rejected for Cowork and Orchestrator work entries. A recurring schedule targeting the item makes the call fail. An item that is already idle is removed right away through the same Archive or Delete the sidebar uses, and the result says it was removed or why not; a busy item stays armed and the result states the mode and what it is waiting for. Use the projectId projects.list returns; the Orchestrator’s Bot ID app_advisor is also accepted.`;
+export const APP_ADVISOR_SET_PROJECT_WORK_ENTRY_AUTO_DELETE_DESCRIPTION = `Arm removal of another worktree, Cowork work entry, or Orchestrator work entry in any ${appName} project once it is fully idle: no agents, workflows, or background work are active on it. This is how Orchestrator deletes or archives an item: projectId and worktreeId are required (worktreeId is the work entry id for Cowork and Orchestrator projects), and this chat’s own work entry is refused; use SetWorkEntryAutoDelete for that. The user sees the armed row in the sidebar and can turn it off, which is reported back to this chat, as are failures. Only a root chat can call this tool; delegates cannot. Set enabled to true to arm or replace an existing arm. Set enabled to false with only projectId and worktreeId to turn it off. By default, Delete keeps a restorable archive for the retention window. Set archive: true only when the user asks to keep an archive; it then stays until they delete it. Worktrees only: teardown defaults to error (a teardown failure stops removal); force removes without teardown if teardown fails. Worktrees only: unmergedLocalBranchDelete defaults to ask, which waits for the user to answer in the sidebar; error stops removal for an unmerged local branch, force deletes it, keep removes the worktree and keeps the branch. This branch option applies only when the Git setting “Delete fully merged branches on archive” is on. Both worktree-only options are rejected for Cowork and Orchestrator work entries. A recurring schedule targeting the item makes the call fail. An item that is already idle is removed right away through the same Archive or Delete the sidebar uses, and the result says it was removed or why not; a busy item stays armed and the result states the mode and what it is waiting for. Use the projectId projects.list returns; the Orchestrator’s Bot ID app_advisor is also accepted.`;
 
 export const APP_ADVISOR_READ_PIPELINE_YAML_DESCRIPTION = `Read the raw YAML definition for a ${appName} pipeline. Optional projectId and worktreeId override the current ${appName} UI selection; when omitted, the currently selected worktree from the sanitized UI snapshot is used. Supports full reads, line number ranges, and grep-like filtering options.`;
 
@@ -401,7 +401,7 @@ const visibleAppAdvisorActionTypes = APP_ADVISOR_ACTION_CATALOG.filter(
   (entry) => !entry.hidden,
 ).map((entry) => entry.type);
 const providerActionTypeDescription =
-  'Action type discovered with SearchActions, such as projects.list, projects.send_message, bots.create_task, or navigation.go_to_page. Use the discovered canonical address and required fields.';
+  'Action type discovered with SearchActions, such as projects.list, projects.send_message, bots.send_message, or navigation.go_to_page. Use the discovered canonical address and required fields.';
 
 export const searchActionsSchema = z.object({
   query: z.string().optional(),
@@ -2275,6 +2275,10 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('archived.list'),
     workspaceId: z.string().min(1),
+    limit: z.number().int().min(1).max(200).optional(),
+    cursor: z.string().min(1).max(2048).optional(),
+    locked: z.boolean().optional(),
+    olderThanDays: z.number().int().min(0).max(36500).optional(),
   }),
   z.object({
     type: z.literal('archived.open_overview'),
@@ -2309,7 +2313,9 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('archived.set_locked'),
     workspaceId: z.string().min(1),
-    containerId: z.string().min(1),
+    containerId: z.string().min(1).optional(),
+    containerIds: z.array(z.string().min(1)).min(1).max(1000).optional(),
+    olderThanDays: z.number().int().min(0).max(36500).optional(),
     locked: z.boolean(),
   }),
   z.object({

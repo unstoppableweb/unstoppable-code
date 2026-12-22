@@ -1,44 +1,47 @@
 'use client';
 
 import {
+  AvatarStack,
   Button,
   ChatComposerToolbarChip,
   Chip,
   DisplayAvatar,
-  Divider,
   MenuItem,
+  MenuItemTrailing,
   MenuLabel,
   Popover,
+  TranscriptEventMarker,
+  type AvatarStackPerson,
 } from '@canopy/ui-shared/components';
 import {
   AgentIcon,
   ChevronDownIcon,
+  CloseIcon,
   MessageIcon,
   UserGroupIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { formatClockTimestamp } from '@canopy/ui-shared/lib';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { useRef, useState, type JSX, type Ref } from 'react';
-import { liveSharePresenceLabel } from './LiveShareButton';
 import {
-  LiveSharePersonName,
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
+import { Fragment, useRef, useState, type JSX, type Ref } from 'react';
+import {
+  LiveSharePersonRow,
   type LiveSharePersonIdentity,
 } from './live-share-people';
 import {
   liveShareRoomAttachedLabel,
+  liveShareRoomMessagesLabel,
   type LiveShareRecipient,
 } from './live-share-room';
 
 /*
- * Live share room mode's shared pieces (CAN-10563): the composer's presence
- * strip and the list it opens, the `@` menu, the recipient chip, the room
- * messages an `@agent` send attaches, and the chat's arrival and departure
- * line. Host-neutral: each host supplies who is where and what happens on a
+ * Live share room mode's shared pieces (CAN-10563, CAN-10560): the `@` list
+ * the recipient chip also opens, the recipient chip, the room messages an
+ * `@agent` send attaches, and the chat's arrival and departure line. Host-neutral: each host supplies who is where and what happens on a
  * pick. Names, emails and avatars stay out of session replay.
  */
-
-/** Avatars the strip shows before "+N". */
-const MAX_AVATARS = 3;
 
 /** A person on the share and where they are now. */
 export interface LiveShareRoomPerson {
@@ -56,238 +59,106 @@ export interface LiveShareRoomPerson {
   readonly owner?: boolean;
 }
 
-function Avatars({
-  people,
-}: {
-  readonly people: readonly LiveShareRoomPerson[];
-}): JSX.Element {
-  const shown = people.slice(0, MAX_AVATARS);
-  const more = people.length - shown.length;
-  return (
-    <span className={`flex items-center gap-0.5 ${REPLAY_BLOCK_CLASS}`}>
-      {shown.map((person) => (
-        <DisplayAvatar
-          key={person.id}
-          name={person.identity.displayName}
-          image={person.identity.image}
-          size="xs"
-        />
-      ))}
-      {more > 0 && (
-        <span
-          className="text-2xs fg-secondary tabular-nums"
-          data-testid="live-share-room-strip-more"
-        >
-          +{more}
-        </span>
-      )}
-    </span>
-  );
+/** What a person's `@` list row says at its end, if anything. */
+function mentionEnd(
+  person: LiveShareRoomPerson,
+  absenceKnown: boolean,
+): string | null {
+  if (person.owner === true) return 'Owner';
+  if (person.where === 'elsewhere' && person.chatTitle)
+    return `In “${person.chatTitle}”`;
+  if (person.where === 'away' && absenceKnown) return 'Away';
+  return null;
 }
 
 /**
- * Who is in the chat, above the owner's room-mode composer: up to three
- * avatars, then "+N", and "Sergii is here". With `notice` (people arrived
- * under an agent-mode draft) it says that instead. The avatars open the
- * presence list.
- */
-export function LiveShareRoomStrip({
-  people,
-  entryName,
-  notice = null,
-}: {
-  /** Everyone on the share, in this chat or not. */
-  readonly people: readonly LiveShareRoomPerson[];
-  /** The worktree's own name, for "Elsewhere in tarsier". */
-  readonly entryName: string | null;
-  readonly notice?: string | null;
-}): JSX.Element | null {
-  const here = people.filter((person) => person.where === 'here');
-  const anchorRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const label =
-    notice ??
-    liveSharePresenceLabel(here.map((person) => person.identity.displayName));
-  if (label === null) return null;
-  return (
-    <div
-      className="flex min-w-0 items-center gap-2 px-1 pb-1.5 text-xs fg-secondary"
-      data-testid="live-share-room-strip"
-    >
-      <Button
-        ref={anchorRef}
-        variant="ghost"
-        size="xs"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label="Who's in this chat"
-        data-testid="live-share-room-strip-people"
-        onClick={(): void => setOpen((value) => !value)}
-      >
-        <Avatars people={here} />
-      </Button>
-      <span
-        className={`min-w-0 truncate ${REPLAY_BLOCK_CLASS}`}
-        data-testid="live-share-room-strip-label"
-      >
-        {label}
-      </span>
-      <Popover
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={anchorRef}
-        placement="top-left"
-        width="md"
-        aria-label="Who's in this chat"
-        data-testid="live-share-presence-popover"
-      >
-        <LiveSharePresenceList people={people} entryName={entryName} />
-      </Popover>
-    </div>
-  );
-}
-
-/**
- * Who is where (CAN-10563): "In this chat" first, then "Elsewhere in
- * <worktree>" with the chat each person has open. People outside the
- * organization carry their email and External.
- */
-export function LiveSharePresenceList({
-  people,
-  entryName,
-}: {
-  readonly people: readonly LiveShareRoomPerson[];
-  readonly entryName: string | null;
-}): JSX.Element {
-  const here = people.filter((person) => person.where === 'here');
-  const elsewhere = people.filter((person) => person.where === 'elsewhere');
-  return (
-    <div
-      className="flex flex-col gap-0.5"
-      data-testid="live-share-presence-room-list"
-    >
-      {here.length > 0 && <MenuLabel>In this chat</MenuLabel>}
-      {here.map((person) => (
-        <PersonRow key={person.id} person={person} />
-      ))}
-      {elsewhere.length > 0 && (
-        <MenuLabel>
-          {entryName ? `Elsewhere in ${entryName}` : 'Elsewhere'}
-        </MenuLabel>
-      )}
-      {elsewhere.map((person) => (
-        <PersonRow
-          key={person.id}
-          person={person}
-          detail={person.chatTitle ? `In “${person.chatTitle}”` : null}
-        />
-      ))}
-    </div>
-  );
-}
-
-function PersonRow({
-  person,
-  detail = null,
-}: {
-  readonly person: LiveShareRoomPerson;
-  readonly detail?: string | null;
-}): JSX.Element {
-  return (
-    <div
-      className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-s"
-      data-testid="live-share-presence-person"
-    >
-      <DisplayAvatar
-        name={person.identity.displayName}
-        image={person.identity.image}
-        size="sm"
-      />
-      <span className="flex min-w-0 flex-col">
-        <LiveSharePersonName identity={person.identity} />
-        {detail !== null && (
-          <span
-            className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
-          >
-            {detail}
-          </span>
-        )}
-      </span>
-    </div>
-  );
-}
-
-/** What a person row in the `@` menu says under their name. */
-function mentionDetail(person: LiveShareRoomPerson): string {
-  if (person.owner === true) return 'Owner · mention';
-  return person.where === 'here' ? 'Here · mention' : 'Not here · mention';
-}
-
-/**
- * The `@` menu (CAN-10563): Agent first ("Answers in this chat"), then the
- * share's people. A mention only highlights the message for that person; it
- * never makes it private. For a viewer, Agent is shown disabled with who
- * can ask it.
+ * The one list `@` and the recipient chip open (CAN-10563, CAN-10560): Agent
+ * first ("Answers in this chat"), then the share's people on one line each,
+ * in the order given, under "In this chat" and "Not in this chat". A mention
+ * only highlights the message for that person; it never makes it private.
+ * For a viewer, Agent is shown disabled with who can ask it.
  */
 export function LiveShareMentionMenu({
   people,
   agentDisabledReason = null,
   activeIndex = 0,
+  absenceKnown = false,
   onPickAgent,
   onPickPerson,
 }: {
+  /** In display order, the people here first: rows and keys follow it. */
   readonly people: readonly LiveShareRoomPerson[];
   /** "Only Aaron can ask the agent" for a viewer; null for the owner. */
   readonly agentDisabledReason?: string | null;
-  /** The highlighted row, for keyboard selection. */
+  /** The highlighted row, for keyboard selection: 0 is Agent. */
   readonly activeIndex?: number;
+  /**
+   * The list knows who is off the share (the owner's): they read "Away". A
+   * viewer's does not, so it says nothing about them.
+   */
+  readonly absenceKnown?: boolean;
   readonly onPickAgent?: () => void;
   readonly onPickPerson: (person: LiveShareRoomPerson) => void;
 }): JSX.Element {
+  const firstHere = people.findIndex((person) => person.where === 'here');
+  const firstAbsent = people.findIndex((person) => person.where !== 'here');
   return (
     <div className="flex flex-col" data-testid="live-share-mention-menu">
       <MenuItem
-        multiline
         disabled={agentDisabledReason !== null}
         selected={activeIndex === 0 && agentDisabledReason === null}
         data-testid="live-share-mention-agent"
         onMouseDown={(event): void => event.preventDefault()}
         onClick={(): void => onPickAgent?.()}
       >
-        <span className="flex items-center gap-2">
-          <AgentIcon size="md" aria-hidden="true" />
-          <span className="flex flex-col items-start">
-            <span>Agent</span>
-            <span className="text-xs fg-tertiary">
-              {agentDisabledReason ?? 'Answers in this chat'}
-            </span>
-          </span>
+        <span className="flex min-w-0 flex-1 items-center gap-3">
+          <DisplayAvatar
+            name="Agent"
+            size="sm"
+            glyph={<AgentIcon size="xs" aria-hidden="true" />}
+          />
+          <span className="min-w-0 truncate text-s">Agent</span>
+          <MenuItemTrailing>
+            {agentDisabledReason ?? 'Answers in this chat'}
+          </MenuItemTrailing>
         </span>
       </MenuItem>
-      {people.map((person, index) => (
-        <MenuItem
-          key={person.id}
-          multiline
-          selected={activeIndex === index + 1}
-          data-testid="live-share-mention-person"
-          onMouseDown={(event): void => event.preventDefault()}
-          onClick={(): void => onPickPerson(person)}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <DisplayAvatar
-              name={person.identity.displayName}
-              image={person.identity.image}
-              size="sm"
-            />
-            <span className="flex min-w-0 flex-col items-start">
-              <LiveSharePersonName identity={person.identity} />
-              <span className="text-xs fg-tertiary">
-                {mentionDetail(person)}
-              </span>
-            </span>
-          </span>
-        </MenuItem>
-      ))}
+      {people.map((person, index) => {
+        const end = mentionEnd(person, absenceKnown);
+        return (
+          <Fragment key={person.id}>
+            {index === firstHere && <MenuLabel>In this chat</MenuLabel>}
+            {index === firstAbsent && <MenuLabel>Not in this chat</MenuLabel>}
+            <MenuItem
+              selected={activeIndex === index + 1}
+              data-testid="live-share-mention-person"
+              onMouseDown={(event): void => event.preventDefault()}
+              onClick={(): void => onPickPerson(person)}
+            >
+              <LiveSharePersonRow
+                size="sm"
+                identity={person.identity}
+                presence={
+                  person.where === 'here' || person.where === 'elsewhere'
+                    ? 'here'
+                    : null
+                }
+                {...(end !== null && {
+                  end: (
+                    <MenuItemTrailing>
+                      {person.where === 'elsewhere' ? (
+                        <span className={REPLAY_MASK_CLASS}>{end}</span>
+                      ) : (
+                        end
+                      )}
+                    </MenuItemTrailing>
+                  ),
+                })}
+              />
+            </MenuItem>
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
@@ -298,11 +169,14 @@ export function LiveShareMentionMenu({
  */
 export function LiveShareRecipientControl({
   recipient,
+  here,
   open,
   onClick,
   buttonRef,
 }: {
   readonly recipient: LiveShareRecipient;
+  /** The people in this chat now: their avatars lead "To everyone". */
+  readonly here: readonly LiveShareRoomPerson[];
   readonly open: boolean;
   readonly onClick: () => void;
   readonly buttonRef?: Ref<HTMLButtonElement>;
@@ -315,6 +189,15 @@ export function LiveShareRecipientControl({
       icon={
         agent ? (
           <AgentIcon size="sm" aria-hidden="true" />
+        ) : here.length > 0 ? (
+          <AvatarStack
+            size="xs"
+            people={here.map((person) => ({
+              id: person.id,
+              name: person.identity.displayName,
+              image: person.identity.image,
+            }))}
+          />
         ) : (
           <UserGroupIcon size="sm" aria-hidden="true" />
         )
@@ -349,8 +232,10 @@ function excerpt(body: string): string {
 }
 
 /**
- * The room messages an `@agent` send attaches, each removable before
- * sending; removing one leaves it out of the turn.
+ * The room messages an `@agent` send attaches (CAN-10560): one chip, led by
+ * the authors' avatars, that opens a list where each can be removed before
+ * sending; removing one leaves it out of the turn. The chip's own remove
+ * takes them all out.
  */
 export function LiveShareRoomAttachments({
   messages,
@@ -359,24 +244,85 @@ export function LiveShareRoomAttachments({
   readonly messages: readonly LiveShareAttachedRoomMessage[];
   readonly onRemove: (commentId: string) => void;
 }): JSX.Element | null {
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  const [open, setOpen] = useState(false);
   if (messages.length === 0) return null;
+  const authors = new Map<string, AvatarStackPerson>();
+  for (const message of messages)
+    if (!authors.has(message.author.email))
+      authors.set(message.author.email, {
+        id: message.author.email,
+        name: message.author.displayName,
+        image: message.author.image,
+      });
+  const removeAll = (): void => {
+    setOpen(false);
+    for (const message of messages) onRemove(message.commentId);
+  };
   return (
     <div
-      className={`flex flex-wrap gap-1.5 px-1 pb-1.5 ${REPLAY_BLOCK_CLASS}`}
+      className="flex flex-wrap gap-1.5 px-1 pb-1.5"
       data-testid="live-share-room-attachments"
     >
-      {messages.map((message) => (
+      <span ref={anchorRef} className="inline-flex">
         <Chip
-          key={message.commentId}
-          icon={MessageIcon}
-          onRemove={(): void => onRemove(message.commentId)}
-          removeLabel={`Remove ${message.author.displayName}'s message`}
-          removeTestId="live-share-room-attachment-remove"
+          onClick={(): void => setOpen((value) => !value)}
+          onRemove={removeAll}
+          removeLabel="Remove all room messages"
+          aria-haspopup="dialog"
+          aria-expanded={open}
           data-testid="live-share-room-attachment"
         >
-          {excerpt(message.body)}
+          <span className="flex items-center gap-1.5">
+            <AvatarStack size="xs" people={[...authors.values()]} />
+            {liveShareRoomMessagesLabel(messages.length)}
+          </span>
         </Chip>
-      ))}
+      </span>
+      <Popover
+        open={open}
+        onOpenChange={setOpen}
+        anchorRef={anchorRef}
+        placement="top-left"
+        width="lg"
+        aria-label="Room messages the agent will read"
+        data-testid="live-share-room-attachment-list"
+      >
+        <div className="flex flex-col">
+          <MenuLabel>The agent will also read</MenuLabel>
+          {messages.map((message) => (
+            <div
+              key={message.commentId}
+              className="flex min-w-0 items-center gap-2 py-1 pr-1 pl-2"
+            >
+              <LiveSharePersonRow
+                size="sm"
+                presence={null}
+                identity={message.author}
+                detail={
+                  <span className={REPLAY_BLOCK_CLASS}>
+                    {excerpt(message.body)}
+                  </span>
+                }
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label={`Remove ${message.author.displayName}'s message`}
+                data-testid="live-share-room-attachment-remove"
+                onClick={(): void => {
+                  // The last one going closes the list with the chip.
+                  if (messages.length === 1) setOpen(false);
+                  onRemove(message.commentId);
+                }}
+              >
+                <CloseIcon size="sm" aria-hidden="true" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      </Popover>
     </div>
   );
 }
@@ -409,15 +355,12 @@ export function LiveSharePresenceDivider({
   readonly now?: number;
 }): JSX.Element {
   return (
-    <div
-      className="flex items-center gap-3 py-1 text-2xs fg-tertiary"
-      data-testid="live-share-presence-line"
+    <TranscriptEventMarker
+      icon={<UserGroupIcon size="sm" aria-hidden="true" />}
+      dataTestId="live-share-presence-line"
     >
-      <Divider className="flex-1" aria-hidden />
-      <span className={REPLAY_BLOCK_CLASS}>
-        {text} · {formatClockTimestamp(at, now)}
-      </span>
-      <Divider className="flex-1" aria-hidden />
-    </div>
+      <span className={REPLAY_BLOCK_CLASS}>{text}</span> ·{' '}
+      {formatClockTimestamp(at, now)}
+    </TranscriptEventMarker>
   );
 }

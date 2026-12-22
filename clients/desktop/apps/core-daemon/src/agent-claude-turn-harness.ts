@@ -1,3 +1,7 @@
+import {
+  bindClaudeBotTools,
+  type DaemonBotToolCheck,
+} from './agent-claude-bot-tools';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   CanUseTool,
@@ -32,6 +36,7 @@ import { createAgentHostClaudeLaunchReaders } from '@canopy/execution-engine/nod
 import { verifiedCwd } from '@canopy/execution-engine/node/agent-host/daemon-host/codex-turn-harness';
 import {
   pluginFreeSession,
+  pluginFreeSystemPromptAppend,
   type PluginFreeCanopyRoute,
 } from '@canopy/execution-engine/node/agent-host/daemon-host/plugin-free-session';
 import type { DaemonAgentHostServeOptions } from '@canopy/execution-engine/node/agent-host/daemon-host/server';
@@ -52,16 +57,25 @@ import {
   type DaemonClaudeHostTurn,
   type ClaudeMcpHttpProxyService,
 } from './agent-claude-host-ports';
+import { isAdmittedClaudeSession } from './agent-claude-turn-admission';
+
+/**
+ * The provider each turn's session comes from. Core-plane tests observe its
+ * sessions through this worker-plane module: they may import no provider
+ * session module themselves.
+ */
+export { ClaudeCodeProvider };
 
 /*
- * The daemon agent host's Claude turn harness (CAN-9909 G0-3b-2): one new
- * Claude session per turn, in the narrow shape the hosted gate admitted, run
+ * The daemon agent host's Claude turn harness (CAN-9909 G0-3b-2): one
+ * Claude session per turn (new, resumed or forked, in plan mode or not), in
+ * the narrow shape the hosted gate admitted, run
  * by the Claude session code on the G0-3b-1 host ports (installed once per
  * process; each turn's answers are bound with AsyncLocalStorage, so a member
  * called outside a turn refuses). Every SDK attempt passes the plugin-free
  * isolation last: one toolless, daemon-minted Canopy route, so the worker
- * never holds a route that can write. Approvals are denied and the Bot gate
- * refuses tools, except AskUserQuestion on that route while the turn's
+ * never holds a route that can write. Bot calls pass the mode gate. Ordinary
+ * approvals are denied except AskUserQuestion on that route while the turn's
  * question waits are bound (S2b); no attempt skips permissions, and a tool
  * check that fails denies the tool. The turn is accepted on the CLI's first
  * turn message (never a setup frame) and ends on the root `result`, an
@@ -71,11 +85,18 @@ import {
 export const DAEMON_CLAUDE_APPROVAL_UNAVAILABLE =
   'Approvals are not available on the daemon agent host.';
 
-export const DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE =
-  'This Bot chat cannot use tools on the daemon agent host.';
+export { DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE } from './agent-claude-bot-tools';
 
 export const DAEMON_CLAUDE_TOOL_CHECK_FAILED =
   'The tool check did not finish, so the tool was not run.';
+
+/**
+ * Main's answer to ExitPlanMode once it has shared the plan: the turn stops
+ * and stays in plan mode until the user's next message. The daemon has no
+ * plan review surface; the plan reaches the user in the transcript.
+ */
+export const DAEMON_CLAUDE_PLAN_EXIT_DENIED =
+  'Plan shared with the user for review. Stay in plan mode and await their next message.';
 
 /** How long a PreToolUse hook may take before its tool is denied. */
 export const DAEMON_CLAUDE_TOOL_CHECK_DEADLINE_MS = 30_000;
@@ -116,6 +137,16 @@ function failClosedHook(hook: HookCallback, deadlineMs: number): HookCallback {
 
 function failClosedCanUseTool(canUseTool: CanUseTool): CanUseTool {
   return async (toolName, input, options) => {
+    // As main ends a plan exit: the turn stops and waits for the user. The
+    // session's plan review path needs a port the daemon refuses. The session
+    // marks this deny's aborted-tools result as the plan handoff, so the turn
+    // settles as done. Like main, this answers outside plan mode too.
+    if (toolName === 'ExitPlanMode')
+      return {
+        behavior: 'deny',
+        message: DAEMON_CLAUDE_PLAN_EXIT_DENIED,
+        interrupt: true,
+      };
     try {
       return await canUseTool(toolName, input, options);
     } catch {
@@ -126,11 +157,13 @@ function failClosedCanUseTool(canUseTool: CanUseTool): CanUseTool {
 
 /**
  * The daemon's last word on an attempt: no permission skip (not even Full
- * Access), every tool check fails closed, and no prompt suggestions.
+ * Access), every tool check fails closed, and no prompt suggestions. A plan
+ * mode turn runs in the CLI's plan mode, whatever the session asked for.
  */
 export function failClosedSdkOptions(
   options: QueryOptions,
   deadlineMs: number = DAEMON_CLAUDE_TOOL_CHECK_DEADLINE_MS,
+  planMode = false,
 ): QueryOptions {
   const { hooks, canUseTool } = options;
   const preToolUse = hooks?.PreToolUse;
@@ -143,7 +176,7 @@ export function failClosedSdkOptions(
   });
   return {
     ...options,
-    permissionMode: 'default',
+    permissionMode: planMode ? 'plan' : 'default',
     allowDangerouslySkipPermissions: false,
     promptSuggestions: false,
     ...(canUseTool && { canUseTool: failClosedCanUseTool(canUseTool) }),
@@ -270,6 +303,7 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly dataDir: string;
   /** The tool namespace the plugin-free isolation accepts. */
   readonly toolsNamespace: string;
+  readonly checkBotTool?: DaemonBotToolCheck;
   readonly resolveCwd: (
     scope: WorkerAgentTurnScope,
     cwdRootId: string,
@@ -279,6 +313,13 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly readPreferences: () => Promise<PreferencesData> | undefined;
   /** Tests only: shorter deadlines than the production ones. */
   readonly deadlines?: { readonly teardownMs: number; readonly waitMs: number };
+  /**
+   * The env of main's turn-scoped lease for a run (CAN-6995 native_auth
+   * option A), read when the turn starts.
+   */
+  readonly routeEnv?: (
+    turnRunId: string,
+  ) => Readonly<Record<string, string>> | undefined;
 }
 
 interface BoundTurn {
@@ -287,6 +328,8 @@ interface BoundTurn {
   readonly preferences: PreferencesData;
   readonly route: PluginFreeCanopyRoute;
   readonly isolate: (options: QueryOptions) => QueryOptions;
+  /** The launch's plan mode: its attempts run in the CLI's plan mode. */
+  readonly planMode: boolean;
   /**
    * The route's server while the turn's question waits are bound and the
    * turn runs (S2b); a callback that outlives the turn reads none.
@@ -382,7 +425,11 @@ function installOnce(
     // awaits: a deadline that passed during them stops this CLI too.
     if (harnessStopped())
       throw new DaemonClaudeHostPortRefusedError('sdkAttempt.stopped');
-    return failClosedSdkOptions(turn.isolate(options));
+    return failClosedSdkOptions(
+      turn.isolate(options),
+      undefined,
+      turn.planMode,
+    );
   });
   bound = { dataDir, turns };
   return turns;
@@ -520,12 +567,19 @@ function fits(payload: unknown): boolean {
 /** A terminal result that fits the frame limit, trimmed if it does not. */
 function terminalPayload(data: unknown): unknown {
   if (fits(data)) return data;
-  const [subtype, is_error, session_id] = [
+  const [subtype, is_error, session_id, canopy_plan_handoff] = [
     'subtype',
     'is_error',
     'session_id',
+    'canopy_plan_handoff',
   ].map((key) => field(data, key));
-  return { type: 'result', subtype, is_error, session_id };
+  return {
+    type: 'result',
+    subtype,
+    is_error,
+    session_id,
+    ...(canopy_plan_handoff === true && { canopy_plan_handoff }),
+  };
 }
 
 export function createDaemonClaudeTurnHarness(
@@ -603,11 +657,9 @@ export function createDaemonClaudeTurnHarness(
         !launch ||
         !claudeRouting ||
         !isPluginFreeClaudeTurn(params) ||
-        session.providerSessionId !== null ||
-        launch.session.providerSessionId !== null ||
-        launch.session.reconstructionSeedId !== null ||
-        launch.session.fork !== null ||
-        launch.mode.planMode === true ||
+        session.providerSessionId !== launch.session.providerSessionId ||
+        !isAdmittedClaudeSession(launch.session) ||
+        launch.mode.codexProposalMode !== null ||
         launch.prompt.blocks.some((block) => block.type !== 'text')
       ) {
         free(true);
@@ -659,37 +711,50 @@ export function createDaemonClaudeTurnHarness(
           waits && !signal.aborted && !ended.signal.aborted
             ? route.serverName
             : undefined;
+        const routeEnv = options.routeEnv?.(params.turnRunId);
         const turn: BoundTurn = {
           route,
           // No composer shows a prompt suggestion here: none is asked for.
           preferences: { ...read, promptSuggestionsEnabled: false },
           host: {
-            // What the gate proved; memory off and the Bot gate on are
-            // cautious defaults (the launch says neither).
+            // The launch has not admitted local memory.
             routing: claudeRouting,
             owner: { kind: 'personal' },
             nativeAuthenticated: true,
             modelPermitted: true,
             localMemoryEnabled: false,
-            botModeToolRefusal: (_chat, toolName) => {
-              const server = asks();
-              return Promise.resolve(
-                server !== undefined &&
-                  toolName === `mcp__${server}__${ASK_TOOL}`
-                  ? null
-                  : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
-              );
-            },
+            ...(routeEnv && { routeEnv }),
+            botModeToolRefusal: bindClaudeBotTools(
+              params.scope,
+              options.checkBotTool,
+              AbortSignal.any([signal, ended.signal]),
+              () => !harnessStopped(),
+              () => {
+                const server = asks();
+                return server === undefined
+                  ? undefined
+                  : `mcp__${server}__${ASK_TOOL}`;
+              },
+            ),
           },
           // Every field the isolation owns is taken from it.
           isolate: (sdk) => ({
             ...sdk,
             ...isolation.tools.isolateSdkOptions(sdk, route),
           }),
+          planMode: launch.mode.planMode === true,
           asks,
         };
+        // The launch's session, as main's stored-session send sets it.
+        const { providerSessionId, fork } = launch.session;
         const model = params.model ?? launch.model.selectedModelId;
         const instructions = launch.instructions;
+        // The user's global instructions reach the CLI's system prompt as
+        // main composes them: the snapshot on a resume or fork, else the block.
+        const systemPromptAppend = pluginFreeSystemPromptAppend(
+          instructions,
+          providerSessionId !== null,
+        );
         const sessionOptions: AgentSessionOptions = {
           cwd,
           projectId: params.scope.workspaceId,
@@ -699,16 +764,22 @@ export function createDaemonClaudeTurnHarness(
           executionHarness: 'claude',
           assistantMode: 'default',
           approvalMode: launch.approval.mode,
-          planMode: false,
+          planMode: turn.planMode,
+          ...(providerSessionId !== null && {
+            sdkSessionId: providerSessionId,
+          }),
+          ...(fork?.forkSession === true && { claudeForkSession: true }),
+          ...(fork?.startsFresh === true && { claudeForkStartsFresh: true }),
           ...(model !== null && { model }),
           ...(launch.model.thinkingLevel !== null && {
             thinkingLevel: launch.model.thinkingLevel,
           }),
-          ...(instructions.systemPromptAppend !== null && {
-            systemPromptAppend: instructions.systemPromptAppend,
-          }),
+          ...(systemPromptAppend !== undefined && { systemPromptAppend }),
           ...(instructions.globalInstructionsBlock !== null && {
             globalInstructionsBlock: instructions.globalInstructionsBlock,
+          }),
+          ...(instructions.globalInstructionsSnapshot !== null && {
+            globalInstructionsSnapshot: instructions.globalInstructionsSnapshot,
           }),
           pluginSelections: {
             collectionIds: [],
@@ -716,7 +787,8 @@ export function createDaemonClaudeTurnHarness(
             skillRefs: [],
           },
           applyGlobalPluginDefaults: false,
-          deferredToolsAllowed: false,
+          deferredToolsAllowed:
+            launch.capabilities.deferredToolsAllowed === true,
           codeGraphToolsAdvertised: false,
           rtkEnabled: false,
           interfaceTools: [],
@@ -770,11 +842,13 @@ export function createDaemonClaudeTurnHarness(
                     const terminal =
                       type === 'result' &&
                       field(data, 'parent_tool_use_id') == null;
-                    // Only a taken turn with frames before its result completes.
+                    // Only a taken turn with frames before its result completes;
+                    // a plan handed to the user ends it done, as in main.
                     const completed =
                       frames > 0 &&
-                      field(data, 'subtype') === 'success' &&
-                      field(data, 'is_error') !== true;
+                      ((field(data, 'subtype') === 'success' &&
+                        field(data, 'is_error') !== true) ||
+                        field(data, 'canopy_plan_handoff') === true);
                     if (taken && (terminal || fits(data))) {
                       frames += 1;
                       emit({
@@ -837,3 +911,36 @@ export function createDaemonClaudeTurnHarness(
     },
   };
 }
+
+/** A Claude session's binding, as the process-wide ports read it. */
+export type DaemonClaudeBoundSession = BoundTurn;
+
+/**
+ * The harness's process-wide state, shared with the long-lived
+ * plugin-capable sessions (CAN-9909 L3, agent-claude-plugin-sessions.ts).
+ * They install the same ports once, take the same chat slots, stop with the
+ * same deadline and deny approvals the same way, so a plugin-capable session
+ * and a plugin-free turn never hold one chat at once. Nothing here changes
+ * what a plugin-free turn does.
+ */
+export const daemonClaudeHarnessShared = Object.freeze({
+  installOnce,
+  harnessStopped,
+  tornDownBy,
+  untilAborted,
+  chatSlots,
+  createSession: (
+    sessionOptions: AgentSessionOptions,
+    onEvent: (data: unknown) => void,
+  ): ReturnType<AgentProvider['createSession']> =>
+    new ClaudeCodeProvider().createSession(
+      sessionOptions,
+      onEvent,
+      interfacePort,
+    ),
+  field,
+  fits,
+  terminalPayload,
+  CLI_MESSAGE_TYPES,
+  ASK_TOOL,
+});

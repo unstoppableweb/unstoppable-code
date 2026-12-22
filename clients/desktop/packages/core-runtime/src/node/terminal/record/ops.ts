@@ -5,6 +5,7 @@ import {
   WorkerTerminalRecordOpSchema,
   type WorkerTerminalRecordBinding,
   type WorkerTerminalRecordOp,
+  type WorkerTerminalRecordPresentation,
 } from '@canopy/protocol/canopy-core';
 import {
   TERMINAL_CUSTOM_NAME_MAX_LENGTH,
@@ -26,6 +27,11 @@ export interface TerminalRecordPayloadState {
   terminalCustomNames: Record<string, string>;
   /** Retained suffixes must not join an older record's unfinished line. */
   truncatedHistoryIds?: string[];
+  /**
+   * The drawer layout last saved, keyed to a lineage (CAN-9905). Absent
+   * until a client saves one; a reader composes it only with its lineage.
+   */
+  presentation?: WorkerTerminalRecordPresentation;
 }
 
 export function markHistoryTruncated(
@@ -585,6 +591,9 @@ export function mergePendingRecord(
       ...pending.terminalCustomNames,
     },
   };
+  // A layout saved meanwhile is newer than any the import could bring.
+  const presentation = pending.presentation ?? legacy.presentation;
+  if (presentation) merged.presentation = structuredClone(presentation);
   for (const entry of pending.terminals) {
     const existing = recordEntry(merged, entry.session.id);
     if (!existing) {
@@ -687,6 +696,17 @@ export function applyTerminalRecordOp(
     }
     case 'layout.save':
       saveLayout(record, op, hooks);
+      return;
+    case 'presentation.replace':
+      record.presentation = structuredClone(op.presentation);
+      return;
+    case 'presentation.collapse':
+      // Only a held layout collapses: one needs a lineage and groups.
+      if (record.presentation)
+        record.presentation = {
+          ...record.presentation,
+          drawerCollapsed: op.drawerCollapsed,
+        };
       return;
   }
 }

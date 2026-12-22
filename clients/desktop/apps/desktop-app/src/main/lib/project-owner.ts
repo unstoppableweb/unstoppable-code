@@ -130,6 +130,39 @@ export function isSameProjectOwner(
   );
 }
 
+/** The workspace whose manifest a real target's saved owner is read from. */
+function manifestWorkspaceId(
+  realTarget: ProjectOwnerTarget,
+): string | undefined {
+  if (realTarget.projectId !== STANDALONE_CHAT_PROJECT_ID)
+    return realTarget.projectId;
+  return realTarget.worktreeId
+    ? resolveCoworkWorkspaceId(realTarget.worktreeId)
+    : undefined;
+}
+
+/**
+ * The workspace whose `workspace.json` {@link resolveProjectSavedOwner} reads
+ * this target's owner from, or undefined when no manifest supplies it (a Bot,
+ * the Pipeline Editor, a target that names no workspace) or the lookup fails.
+ */
+export async function resolveProjectOwnerManifestId(
+  target: ProjectOwnerTarget,
+): Promise<string | undefined> {
+  if (
+    isBotProjectId(target.projectId) ||
+    target.projectId === PIPELINE_EDITOR_PROJECT_ID
+  )
+    return undefined;
+  try {
+    const realTarget = await resolveRealTarget(target);
+    if (!realTarget || isBotProjectId(realTarget.projectId)) return undefined;
+    return manifestWorkspaceId(realTarget);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether a target names no workspace at all, as opposed to one whose owner
  * cannot be read. A missing target must look exactly like another owner's.
@@ -140,12 +173,7 @@ export async function isMissingProjectTarget(
   try {
     const realTarget = await resolveRealTarget(target);
     if (!realTarget) return true;
-    const workspaceId =
-      realTarget.projectId === STANDALONE_CHAT_PROJECT_ID
-        ? realTarget.worktreeId
-          ? resolveCoworkWorkspaceId(realTarget.worktreeId)
-          : undefined
-        : realTarget.projectId;
+    const workspaceId = manifestWorkspaceId(realTarget);
     if (!workspaceId) return true;
     const { readWorkspaceConfigDetailed } =
       await import('./workspace-persistence');

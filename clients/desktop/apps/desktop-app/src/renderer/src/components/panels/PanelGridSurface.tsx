@@ -38,6 +38,7 @@ import {
   closePanelTabs,
   initChatPanelSync,
 } from '@/lib/panels/chat-panel-sync';
+import { useCanBatchClosePanelTab } from '@/lib/panels/use-batch-close-panel-tab';
 import { isLastTabOfFixedGroup } from '@/lib/panels/fixed-group-close';
 import {
   createBrowserPanel,
@@ -846,6 +847,7 @@ export function PanelGridSurface({
     worktreeKey,
   ]);
 
+  const canBatchClosePanelTab = useCanBatchClosePanelTab();
   const services = useMemo<PanelGridSurfaceServices>(
     () => ({
       renderPanelContent,
@@ -969,6 +971,7 @@ export function PanelGridSurface({
       onCloseTab: closePanelTab,
       onCloseGroup: closePanelGroup,
       onCloseTabs: closePanelTabs,
+      canBatchCloseTab: canBatchClosePanelTab,
       onCopyFilePath: copyFilePath,
       onCopyRelativeFilePath: copyRelativeFilePath,
       onOpenFileInFileManager: canRevealFile
@@ -1076,6 +1079,7 @@ export function PanelGridSurface({
       startPageForTab,
       worktreeId,
       worktreeKey,
+      canBatchClosePanelTab,
     ],
   );
 

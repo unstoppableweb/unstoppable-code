@@ -14,6 +14,7 @@ import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type { ChatScopeImportTabsResult } from '../canopy-runtime/daemon-chat-scope-import-tabs-route';
 import {
+  type CoreExternalProjectImportResult,
   CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES,
   CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES,
   CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
@@ -45,9 +46,16 @@ import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
 } from '@canopy/execution-engine/node/claude/claude-project-paths';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import {
+  resolveChatArchivesFilePath,
+  resolveChatJournalFilePath,
+  resolveChatTabsFilePath,
+  resolveWorktreeCwd,
+} from '../lib/resolve-worktree';
+import { isRecord } from '../lib/type-guards';
 import { sendToAllWindows } from '../lib/window-send';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
+import { readCommittedChatIndexes } from '@canopy/core-runtime/node/chat/storage/chat-storage-read';
 import {
   TranscriptTooLargeError,
   projectClaudeTranscriptFile,
@@ -68,11 +76,10 @@ import { projectT3Thread } from './t3code-projection';
 import {
   readExternalProjectImportLedger,
   recordExternalProjectChatDestination,
-  recordExternalProjectImport,
+  runExternalProjectImportStep,
   recordExternalProjectSessionImports,
   findImportedSession,
   isExternalProjectLedgerOutcomeUnknown,
-  removeExternalProjectImport,
   withExternalProjectLedgerCommit,
   type ExternalProjectImportedSession,
   type ExternalProjectSessionImport,
@@ -1097,30 +1104,106 @@ async function rollbackChatDestination(
   if (workspace.type !== 'cowork') return true;
   // The deletion fence drains saves already admitted to the scope and refuses
   // new ones, so the emptiness check (live and archived chats) and the
-  // removal see the same scope. Where the fence is unavailable (the daemon
-  // owns the scope's chats, so main builds no chat state service), the
-  // destination stays.
-  if (!isChatStateConstructionAdmitted()) return true;
+  // removal see the same scope.
   const scope = { projectId: workspace.id, worktreeId };
+  // Whether the destination was kept: false once its entry was removed.
+  const remove = async (): Promise<boolean> =>
+    !(await rollbackExternalChatDestination(
+      externalProjectChatDestinationPort,
+      workspace,
+      worktreeId,
+    ));
+  let removed = false;
   try {
     const { getAdmittedChatStateService } =
       await import('../services/chat-state-service');
     const chats = getAdmittedChatStateService();
-    if (!chats) return true;
-    return await chats.runWithScopeDeletion(scope, async () => {
-      const [live, archived] = await Promise.all([
-        chats.getCompatibilityTabs(scope),
-        chats.getCompatibilityArchives(scope),
-      ]);
-      if (live.tabs.length > 0 || archived.archived.length > 0) return true;
-      return !(await rollbackExternalChatDestination(
-        externalProjectChatDestinationPort,
-        workspace,
-        worktreeId,
-      ));
-    });
+    if (chats)
+      return await chats.runWithScopeDeletion(scope, async () => {
+        const [live, archived] = await Promise.all([
+          chats.getCompatibilityTabs(scope),
+          chats.getCompatibilityArchives(scope),
+        ]);
+        if (live.tabs.length > 0 || archived.archived.length > 0) return true;
+        return remove();
+      });
+    // CAN-6995: core-daemon hosts the scope's chats, so main builds no chat
+    // state service. The daemon's service fence holds the scope, and its
+    // committed storage, which only the daemon writes, answers emptiness
+    // without a writer claim. The fence commits (discarding the scope's
+    // queued sends) only once the entry is removed; a kept scope's fence is
+    // aborted, so its queued sends stay. A scope the daemon does not serve
+    // keeps its destination. The fence is renewed for the whole rollback and
+    // proven held (renewed) after the emptiness check and right before the
+    // removal: a fence its lease end released no longer excludes saves, so a
+    // chat saved after the check would otherwise be removed with the entry.
+    const { getChatScopeDeletion } =
+      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const { assertChatScopeFenceHeld } =
+      await import('../canopy-runtime/chat-scope-fence-hold');
+    const deletion = getChatScopeDeletion();
+    if (deletion.routesToDaemon?.(scope) !== true) return true;
+    return await deletion.runWithScopeDeletion(
+      scope,
+      async () => {
+        if (!(await committedChatScopeIsEmpty(scope))) return true;
+        await assertChatScopeFenceHeld();
+        const kept = await remove();
+        removed = !kept;
+        return kept;
+      },
+      { shouldCommit: () => removed, keepAlive: true },
+    );
   } catch {
+    // The entry is gone even when ending the fence after it failed.
+    return !removed;
+  }
+}
+
+/**
+ * Every chat id the scope's committed storage holds, live or archived, read
+ * without a writer claim, migration or repair: the storage core-daemon alone
+ * writes once it hosts the scope's chats (CAN-6995). Null when the scope's
+ * storage was never selected while a legacy chat file exists, which only a
+ * migration can read.
+ */
+async function readCommittedHeldChatIds(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): Promise<Set<string> | null> {
+  const paths = {
+    tabs: resolveChatTabsFilePath(scope.projectId, scope.worktreeId),
+    archives: resolveChatArchivesFilePath(scope.projectId, scope.worktreeId),
+    journal: resolveChatJournalFilePath(scope.projectId, scope.worktreeId),
+  };
+  const indexes = await readCommittedChatIndexes(paths);
+  if (indexes)
+    return new Set([
+      ...indexes.live.tabs.map((tab) => tab.id),
+      ...indexes.archive.archived.map((entry) => entry.tab.id),
+    ]);
+  // A destination this import created only ever holds chats core-daemon
+  // wrote; a legacy chat file would need a migration to read.
+  for (const path of [paths.tabs, paths.archives, paths.journal])
+    if (await pathExists(path)) return null;
+  return new Set();
+}
+
+/** Whether the scope's committed storage holds no live or archived chat. */
+async function committedChatScopeIsEmpty(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): Promise<boolean> {
+  return (await readCommittedHeldChatIds(scope))?.size === 0;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
     return true;
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return false;
+    throw error;
   }
 }
 
@@ -1158,6 +1241,7 @@ async function importChats(args: {
   onProgress: (completed: number, total: number) => void;
   /** The project's record was refused because the ledger is full. */
   ledgerFull?: boolean;
+  refused: boolean;
 }): Promise<ChatImportOutcome> {
   const { candidate, workspace } = args;
   const outcome: ChatImportOutcome = {
@@ -1186,6 +1270,17 @@ async function importChats(args: {
     outcome.chatsSkipped = plan.pendingCount;
     outcome.notices.push(
       'Chats cannot be imported into a multi-repo project yet.',
+    );
+    return outcome;
+  }
+  if (
+    !args.refused &&
+    ledgerEntry &&
+    ledgerEntry.workspaceId !== workspace.id
+  ) {
+    outcome.chatsSkipped = plan.pendingCount;
+    outcome.notices.push(
+      "Couldn't import chats because this folder's import record belongs to another project.",
     );
     return outcome;
   }
@@ -1279,7 +1374,8 @@ async function importChats(args: {
     recordTruncated(truncated);
     return outcome;
   }
-  if (!ledgerEntry) return args.ledgerFull ? refuseFull(false) : unrecorded('');
+  if (args.refused || !ledgerEntry)
+    return args.ledgerFull ? refuseFull(false) : unrecorded('');
 
   // A retry lands in the destination the earlier run created rather than
   // opening a second worktree or Work Entry for the same project.
@@ -1628,7 +1724,7 @@ function heldChatIds(error: unknown): Set<string> {
   );
 }
 
-interface ImportedChatTabsSave {
+export interface ImportedChatTabsSave {
   /** The tabs that landed (newly inserted or already held in the scope). */
   readonly saved: PersistedChatTab[];
   /**
@@ -1645,7 +1741,8 @@ interface ImportedChatTabsSave {
 }
 
 /**
- * Saves the prepared tabs. While main composes its chat state service this
+ * Saves the prepared tabs (exported for its golden). While main composes its
+ * chat state service this
  * inserts only missing tab IDs in one read and one write so a retry after a
  * receipt-recording failure never overwrites a chat the user renamed or
  * edited meanwhile. When the daemon hosts chats, main builds no service and
@@ -1653,7 +1750,7 @@ interface ImportedChatTabsSave {
  * under its tab and byte caps; each call is its own transaction, so a later
  * call's failure keeps the earlier calls' tabs.
  */
-async function saveImportedChatTabs(args: {
+export async function saveImportedChatTabs(args: {
   projectId: string;
   worktreeId: string;
   tabs: PersistedChatTab[];
@@ -1691,10 +1788,53 @@ async function saveImportedChatTabs(args: {
   const { createChatScopeImportTabsRoute } =
     await import('../canopy-runtime/daemon-chat-scope-import-tabs-route');
   const route = createChatScopeImportTabsRoute();
-  const { batches, oversized } = importTabBatches(args.tabs);
   const saved: PersistedChatTab[] = [];
   const alreadyHeldIds = new Set<string>();
   const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
+  // CAN-6995: a tab whose earlier id (an earlier run's id for the same
+  // session) the scope holds, live or archived, counts as held under that id
+  // and is not sent, as the in-process insert does. Only the import mints
+  // these ids, so one absent from the committed storage stays absent until
+  // this import writes it.
+  let pendingTabs = args.tabs;
+  if (args.aliasIdsByTabId.size > 0) {
+    let held: Set<string> | null;
+    try {
+      held = await readCommittedHeldChatIds(scope);
+    } catch (error) {
+      return {
+        saved,
+        alreadyHeldIds,
+        heldAs,
+        oversized: [],
+        failure: { error, uncertain: false },
+      };
+    }
+    if (held === null)
+      return {
+        saved,
+        alreadyHeldIds,
+        heldAs,
+        oversized: [],
+        failure: {
+          error: new Error('The destination still holds unmigrated chats'),
+          uncertain: false,
+        },
+      };
+    const heldIds = held;
+    pendingTabs = args.tabs.filter((tab) => {
+      if (heldIds.has(tab.id)) return true;
+      const alias = args.aliasIdsByTabId
+        .get(tab.id)
+        ?.find((id) => heldIds.has(id));
+      if (alias === undefined) return true;
+      saved.push(tab);
+      alreadyHeldIds.add(tab.id);
+      heldAs.set(tab.id, alias);
+      return false;
+    });
+  }
+  const { batches, oversized } = importTabBatches(pendingTabs);
   // One key per run: within a run a lost reply is resent under the same key
   // and answered from the first result, but a later run never replays an
   // earlier run's `applied` answer (the user may have archived or deleted
@@ -1826,7 +1966,21 @@ async function importOne(args: {
     chatsReadOnly: 0,
     chatsSkipped: 0,
   };
-  if (candidate.status === 'unavailable') {
+  // Scan paths stay on this side of the connection. Only the daemon can
+  // select a registration or allow this item to advance to chat import.
+  const selected = await runExternalProjectImportStep({
+    kind: 'select',
+    candidateId: candidate.id,
+    source: candidate.kind,
+    status: candidate.status,
+    directory:
+      candidate.status !== 'unavailable' &&
+      (await isDirectory(candidate.rootPath)),
+    ...(candidate.trackedWorkspaceId && {
+      trackedWorkspaceId: candidate.trackedWorkspaceId,
+    }),
+  });
+  if (selected.kind === 'unavailable') {
     return {
       ...base,
       status: 'skipped',
@@ -1834,7 +1988,7 @@ async function importOne(args: {
       retryable: false,
     };
   }
-  if (!(await isDirectory(candidate.rootPath))) {
+  if (selected.kind === 'missing') {
     return {
       ...base,
       status: 'failed',
@@ -1842,88 +1996,85 @@ async function importOne(args: {
       retryable: true,
     };
   }
-
-  let workspace: DestinationWorkspace;
-  try {
-    workspace = await registerExternalProject(
-      externalProjectRegistrationPorts,
-      candidate,
-    );
-  } catch (error) {
-    return {
-      ...base,
-      status: 'failed',
-      message: errorMessage(error),
-      retryable: true,
-    };
-  }
-  const alreadyPresent = candidate.status !== 'available';
-  // The ledger is bookkeeping for the next scan; a write failure is reported
-  // on the item, never allowed to fail a project that is already on disk.
-  const ledgerNotes: string[] = [];
-  let ledgerFull = false;
-  const recordProject = async (): Promise<void> => {
-    try {
-      await recordExternalProjectImport({
-        candidateId: candidate.id,
-        workspaceId: workspace.id,
-        rootPath: candidate.rootPath,
-        providers: candidate.providers,
-      });
-    } catch (error) {
-      ledgerFull = isLedgerFull(error);
-      ledgerNotes.push(
-        `The import record could not be saved, so a later scan may offer this project again: ${errorMessage(error)}.`,
-      );
-    }
+  if (selected.kind !== 'register')
+    throw new Error('Invalid import selection.');
+  const workspace = await registerExternalProject(
+    externalProjectRegistrationPorts,
+    candidate,
+    selected,
+  );
+  const { alreadyPresent } = selected;
+  const registered = {
+    ...base,
+    workspaceId: workspace.id,
+    workspaceType: workspace.type,
   };
-  // A project this run registered is ledgered right away. A pre-existing
-  // project is ledgered only once chats actually land in it, so a refused
-  // import (multi-repo chats, oversized transcripts) never hides the
-  // candidate as "already imported".
-  if (!alreadyPresent) await recordProject();
-
-  if (!args.importChatsRequested) {
-    const message = formatResultMessage(
-      alreadyPresent
-        ? [
-            candidate.statusReason ?? 'Already in your projects.',
-            ...ledgerNotes,
-          ]
-        : ledgerNotes,
-    );
-    return {
-      ...base,
-      status: alreadyPresent ? 'skipped' : 'imported',
+  const ledgerNotes: string[] = [];
+  let provisional = false;
+  let ledgerFull = false;
+  try {
+    const next = await runExternalProjectImportStep({
+      kind: 'recordImport',
+      candidateId: candidate.id,
       workspaceId: workspace.id,
+      ...(workspace.missingWorkspaceId && {
+        missingWorkspaceId: workspace.missingWorkspaceId,
+      }),
       workspaceType: workspace.type,
-      ...(message ? { message } : {}),
-      retryable: false,
-    };
+      providers: candidate.providers,
+      alreadyPresent,
+      importChats: args.importChatsRequested,
+    });
+    if (next.kind === 'done') {
+      return {
+        ...registered,
+        status: next.status,
+        retryable: next.retryable,
+        ...(next.status === 'skipped' && {
+          message: candidate.statusReason ?? 'Already in your projects.',
+        }),
+      };
+    }
+    if (next.kind !== 'chats' || !args.importChatsRequested)
+      throw new Error('Invalid import continuation.');
+    provisional = next.provisional;
+  } catch (error) {
+    // Registration may already have committed. Never create a chat
+    // destination after losing the answer. Count the unsaved chats using
+    // the same projection budgets as a refused receipt.
+    ledgerFull = isLedgerFull(error);
+    ledgerNotes.push(
+      `The import record could not be saved, so a later scan may offer this project again: ${errorMessage(error)}.`,
+    );
+    if (!args.importChatsRequested)
+      return {
+        ...registered,
+        status: alreadyPresent ? 'skipped' : 'imported',
+        retryable: false,
+        message: formatResultMessage(ledgerNotes),
+      };
   }
 
-  // An already-tracked project has no ledger entry yet, and the chat
-  // destination is recorded on that entry. Create it provisionally so the
-  // record can land, and drop it again below if no chat does, so a refused
-  // import never hides the candidate as "already imported".
-  let provisionalEntry = false;
-  if (alreadyPresent && workspace.type !== 'multi-repo') {
-    const known = (await readExternalProjectImportLedger()).imports[
-      candidate.id
-    ];
-    if (!known) {
-      await recordProject();
-      provisionalEntry = true;
-    }
-  }
-  const dropProvisionalEntry = async (): Promise<void> => {
-    if (!provisionalEntry) return;
-    await removeExternalProjectImport(candidate.id).catch(() => undefined);
+  type Done = Extract<CoreExternalProjectImportResult, { kind: 'done' }>;
+  const finish = async (outcome?: ChatImportOutcome): Promise<Done> => {
+    const result = await runExternalProjectImportStep({
+      kind: 'finish',
+      candidateId: candidate.id,
+      workspaceId: workspace.id,
+      alreadyPresent,
+      provisional,
+      failed: !outcome,
+      keptDestination: outcome?.keptDestination === true,
+      unresolved: outcome?.unresolved === true,
+      retryableSkips: (outcome?.retryableSkips ?? 0) > 0,
+    });
+    if (result.kind !== 'done') throw new Error('Invalid import result.');
+    return result;
   };
   let chats: ChatImportOutcome;
-  let receiptsRetryable = false;
+  let done: Done;
   try {
-    chats = await withExternalProjectLedgerCommit(async () => {
+    ({ chats, done } = await withExternalProjectLedgerCommit(async () => {
       const outcome = await importChats({
         candidate,
         workspace,
@@ -1931,59 +2082,59 @@ async function importOne(args: {
         runner: args.runner,
         onProgress: args.onChatProgress,
         ledgerFull,
+        refused: ledgerNotes.length > 0,
+      }).catch(async (error: unknown) => {
+        await finish().catch(() => undefined);
+        throw error;
       });
-      if (outcome.imported.length === 0) return outcome;
+      if (outcome.imported.length === 0)
+        return { chats: outcome, done: await finish(outcome) };
       try {
-        await recordChatReceipts(candidate.id, outcome.imported);
+        return {
+          chats: outcome,
+          done: await recordChatReceipts(candidate.id, workspace.id, outcome),
+        };
       } catch (error) {
-        // The chats landed under stable ids, so a Retry finds them held and
-        // records only their receipts; a full ledger would refuse it again.
-        if (!isLedgerFull(error)) receiptsRetryable = true;
+        // Chats already landed under stable ids. A retry can record
+        // their receipts, unless the ledger itself is full.
         ledgerNotes.push(
           `The chat import record could not be saved, so a later run may import these chats again: ${errorMessage(error)}.`,
         );
+        return {
+          chats: outcome,
+          done: {
+            kind: 'done',
+            status: 'imported',
+            retryable: outcome.retryableSkips > 0 || !isLedgerFull(error),
+          } satisfies Done,
+        };
       }
-      return outcome;
-    });
+    }));
   } catch (error) {
-    await dropProvisionalEntry();
+    // An unanswered finish may already have run. Never repeat a cleanup
+    // against a destination whose save is uncertain.
     return {
-      ...base,
+      ...registered,
       status: alreadyPresent ? 'failed' : 'imported',
-      workspaceId: workspace.id,
-      workspaceType: workspace.type,
       message: `Project added, but its chats could not be imported: ${errorMessage(error)}`,
       retryable: true,
     };
   }
-  const touched = chats.imported.length > 0;
-  // An unresolved save keeps the entry that names its destination, so a
-  // Retry lands there instead of in a second one.
-  if (!touched && !chats.unresolved && !chats.keptDestination)
-    await dropProvisionalEntry();
   const message = formatResultMessage(
     chats.notices.length === 0 &&
       chats.messages.length === 0 &&
-      alreadyPresent &&
-      !touched
+      done.status === 'skipped'
       ? [candidate.statusReason ?? 'Already in your projects.', ...ledgerNotes]
-      : // Item-level outcomes and record failures first; per-chat details
-        // last, so they never hide a full or unsaved record.
-        [...chats.notices, ...ledgerNotes, ...chats.messages],
+      : [...chats.notices, ...ledgerNotes, ...chats.messages],
   );
   return {
-    ...base,
-    status: alreadyPresent && !touched ? 'skipped' : 'imported',
-    workspaceId: workspace.id,
-    workspaceType: workspace.type,
+    ...registered,
+    status: done.status,
     chatsImported: chats.chatsImported,
     chatsReadOnly: chats.chatsReadOnly,
     chatsSkipped: chats.chatsSkipped,
     ...(message ? { message } : {}),
-    // Only skips a second attempt could change; an oversized transcript, an
-    // empty session, or a multi-repo refusal would just repeat. Receipts a
-    // refused write left unrecorded are recoverable too.
-    retryable: chats.retryableSkips > 0 || receiptsRetryable,
+    retryable: done.retryable,
   };
 }
 
@@ -2003,12 +2154,20 @@ const refusedBeforeRunning = (error: unknown): boolean =>
  */
 async function recordChatReceipts(
   candidateId: string,
-  sessions: ImportedChatRecord[],
-): Promise<void> {
+  workspaceId: string,
+  outcome: ChatImportOutcome,
+): Promise<Extract<CoreExternalProjectImportResult, { kind: 'done' }>> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await recordExternalProjectSessionImports({ candidateId, sessions });
-      return;
+      const result = await runExternalProjectImportStep({
+        kind: 'recordSessionImports',
+        candidateId,
+        workspaceId,
+        sessions: outcome.imported,
+        retryableSkips: outcome.retryableSkips > 0,
+      });
+      if (result.kind !== 'done') throw new Error('Invalid import receipt.');
+      return result;
     } catch (error) {
       if (attempt >= RECEIPT_ATTEMPTS || !refusedBeforeRunning(error))
         throw error;

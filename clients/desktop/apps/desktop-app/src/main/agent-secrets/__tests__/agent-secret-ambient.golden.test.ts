@@ -1,3 +1,10 @@
+import {
+  host as daemonHost,
+  replaceLease,
+} from '../../__tests__/helpers/secret-request-daemon';
+jest.mock('../../canopy-runtime/daemon-agent-secret-route', () =>
+  jest.requireActual<object>('../../__tests__/helpers/secret-request-daemon'),
+);
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -487,6 +494,58 @@ describePosix('Claude Full-access env file', () => {
 });
 
 describe('Codex Full-access spawn env and Restart to apply', () => {
+  it('does not restart a launch after losing the daemon', async () => {
+    const restart = jest.fn(() => true);
+    const launch = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart,
+    });
+    try {
+      daemonHost.online = false;
+      expect((await restartChatForSecrets(scope)).ok).toBe(false);
+      expect(restart).not.toHaveBeenCalled();
+    } finally {
+      daemonHost.online = true;
+      launch.dispose();
+    }
+  });
+  // CAN-9909 I3: a click that restarted nothing, or a daemon restart or
+  // lease change, must not leave Restart to apply broken for the launch, or a
+  // revoked value stays in the running process.
+  it('keeps Restart to apply working after a click restarted nothing and after a lease change', async () => {
+    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    let installed = false;
+    const restart = jest.fn(() => installed);
+    const launch = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart,
+    });
+    try {
+      await store.put(scope, { SENTRY_DSN: 'canary-dsn-value' });
+      expect((await restartChatForSecrets(scope)).ok).toBe(false);
+      installed = true;
+      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
+      expect(restart).toHaveBeenCalledTimes(2);
+    } finally {
+      launch.dispose();
+    }
+
+    const second = jest.fn(() => true);
+    const next = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart: second,
+    });
+    try {
+      replaceLease();
+      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
+      expect(second).toHaveBeenCalledTimes(1);
+    } finally {
+      next.dispose();
+    }
+  });
   it('puts held secrets in the spawn env and offers a restart for later ones', async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
     const restart = jest.fn(() => true);
@@ -504,7 +563,7 @@ describe('Codex Full-access spawn env and Restart to apply', () => {
     expect((await listChatSecrets(scope)).ambient).toBe('restart');
     expect(restart).not.toHaveBeenCalled();
 
-    expect(restartChatForSecrets(scope)).toEqual({ ok: true });
+    expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
     expect(restart).toHaveBeenCalledTimes(1);
     expect(await ambientSecretEnvStatus(scope)).toBe('restart-pending');
 
@@ -650,8 +709,8 @@ describe('Codex Full-access spawn env and Restart to apply', () => {
     expect(launch.env).toEqual({});
     expect(await ambientSecretEnvStatus(scope)).toBe('off');
     launch.dispose();
-    expect(restartForAmbientSecrets(scope)).toBe(false);
-    expect(restartChatForSecrets(scope).ok).toBe(false);
+    expect(await restartForAmbientSecrets(scope)).toBe(false);
+    expect((await restartChatForSecrets(scope)).ok).toBe(false);
   });
 });
 

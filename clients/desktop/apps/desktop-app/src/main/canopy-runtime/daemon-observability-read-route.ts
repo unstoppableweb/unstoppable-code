@@ -46,8 +46,9 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * paging; main enriches each page it returns (Vault-checked workflow
  * transcript availability, CAN-9055; context workspace; current worktree
  * owners); the summary overview's rows likewise (CAN-9913). Unverified or open
- * transcripts and the audit events stream stay in process, as does any read
- * the daemon can't serve (`capability_unavailable`). A latched or unreachable
+ * transcripts stay in process, as does any read the daemon can't serve
+ * (`capability_unavailable`); the audit events stream is the daemon's feed
+ * (daemon-observability-audit-events-route.ts). A latched or unreachable
  * daemon, a closed session or a lapsed lease fails closed as `unavailable`
  * (CAN-9913 PR 7.11d), except for the overview: main answers it from its live
  * rows, so load-snapshot's host-fed provider usage (CAN-4180) never fails.

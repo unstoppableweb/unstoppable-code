@@ -1,11 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { discoverAntigravityModels } from '@canopy/desktop-shared/node/antigravity/session-config';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { raceWithTimeout } from '../memory/memory-context';
-import { AcpClientError } from '@canopy/desktop-shared/node/acp/errors';
 import {
   getAntigravityModelEntries,
   initAntigravityModels,
@@ -14,8 +9,8 @@ import {
   antigravityRuntimeStatus,
   readAntigravityConnectionEnabled,
 } from './connection';
+import { discoverAntigravityModelsInDaemon } from './daemon-models-route';
 import {
-  antigravityPlanLabelFromMeta,
   peekAntigravityAccount,
   peekAntigravityDiscovery,
   peekAntigravitySignIn,
@@ -36,6 +31,7 @@ let latestScan:
       result: Promise<ModelDiscoveryResult>;
       running: boolean;
       requestedRefresh: boolean;
+      controller: AbortController;
     }
   | undefined;
 let checkedAt = 0;
@@ -171,93 +167,71 @@ export async function checkAntigravityModels({
   const previousSignIn = peekAntigravitySignIn();
   const previousEntries = getAntigravityModelEntries();
   const staleAtStart = staleEpoch;
-  // Created outside the probe so a deadline that fires during runtime startup
-  // or session creation, which surface as a closed connection, still counts
-  // as transient below.
+  // Created outside the probe so a deadline or supersession abort cancels
+  // the remote daemon scan and still counts as transient below.
+  const scanController = new AbortController();
   const deadline = AbortSignal.timeout(DISCOVERY_DEADLINE_MS);
+  const scanSignal = AbortSignal.any([scanController.signal, deadline]);
   const probe: Promise<ModelDiscoveryResult> = (async (): Promise<boolean> => {
-    const { antigravityProfileDirectory, openAntigravityRuntime } =
-      await import('./runtime');
-    const cwd = join(antigravityProfileDirectory(), 'discovery');
-    await mkdir(cwd, { recursive: true, mode: 0o700 });
-    const signal = deadline;
-    const runtime = await openAntigravityRuntime({
-      cwd,
-      signal,
-      owner: { kind: 'discovery', id: randomUUID() },
-      onUpdate: (): void => undefined,
+    const result = await discoverAntigravityModelsInDaemon({
+      recheck,
+      signal: scanSignal,
+      deadlineMs: DISCOVERY_DEADLINE_MS,
     });
-    try {
-      const session = await runtime.client.newSession({ cwd, mcpServers: [] });
-      if (mine === generation) setAntigravitySignIn('connected');
-      // Thinking levels are per model, so each model is selected once in
-      // this disposable session and its own live options are recorded.
-      const { entries, skipped } = await discoverAntigravityModels(
-        runtime.client,
-        session.sessionId,
-        session.configOptions,
-        {
-          signal,
-          assertCurrent: () => {
-            if (mine !== generation)
-              throw new Error('Google model discovery was superseded.');
-          },
-        },
-      );
-      await runtime.client.closeSession(session.sessionId);
-      if (skipped.length > 0)
-        logMainProcessWarn(
-          '[antigravity-models] Google did not select some listed models; they were left out of the catalog',
-          { skipped },
-        );
-      if (entries.length === 0 && skipped.length > 0)
-        throw new Error('Google refused every listed model.');
-      if (mine === generation) {
-        initAntigravityModels(entries);
-        available = entries.length > 0;
-        // The runtime's plan label only; never identity, quota or billing.
-        // The read succeeded even when no models are offered, so the plan
-        // stays "ready"; model availability is reported by the catalog.
-        const planLabel = antigravityPlanLabelFromMeta(session._meta);
-        setAntigravityAccount({
-          status: 'ready',
-          updatedAt: new Date().toISOString(),
-          ...(planLabel ? { planLabel } : {}),
-        });
-      }
-      return mine === generation && entries.length > 0;
-    } finally {
-      await runtime.close();
+    if (mine !== generation) return false;
+    if (result.discovery === 'disabled') {
+      clearAntigravityModels('unknown', undefined);
+      available = false;
+      checkedAt = Date.now();
+      return false;
     }
+    if (result.skipped.length > 0) {
+      logMainProcessWarn(
+        '[antigravity-models] Google did not select some listed models; they were left out of the catalog',
+        { skipped: result.skipped },
+      );
+    }
+    if (result.discovery === 'ready') {
+      setAntigravitySignIn(result.signIn);
+      initAntigravityModels(result.entries);
+      available = result.available;
+      setAntigravityAccount({
+        status: 'ready',
+        updatedAt: new Date().toISOString(),
+        ...(result.planLabel ? { planLabel: result.planLabel } : {}),
+      });
+      setAntigravityDiscovery('ready');
+      return result.available;
+    }
+    // Inconclusive / auth-required / failure from daemon.
+    setAntigravityDiscovery('inconclusive');
+    const requiresAuth = result.signIn === 'required';
+    const transient =
+      !requiresAuth && (deadline.aborted || result.transientFailure === true);
+    const kept = transient && getAntigravityModelEntries().length > 0;
+    if (requiresAuth || peekAntigravitySignIn() !== 'connected') {
+      setAntigravitySignIn(requiresAuth ? 'required' : result.signIn);
+    }
+    if (!kept) {
+      available = false;
+      initAntigravityModels([]);
+      setAntigravityAccount({
+        status: 'unavailable',
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return kept;
   })()
-    .then((hasModels) => {
-      if (mine === generation) setAntigravityDiscovery('ready');
-      return hasModels;
-    })
     .catch((error: unknown) => {
       if (mine === generation) setAntigravityDiscovery('inconclusive');
-      // ACP reserves -32000 for authentication required.
-      const requiresAuth =
-        error instanceof AcpClientError &&
-        error.method === 'session/new' &&
-        error.rpcCode === -32000;
-      // Only a transient failure (the deadline, a slow or busy runtime) keeps
-      // the last good catalog. Google owns credentials shared with the user's
-      // own install, so an expired or removed sign-in, a refusal or losing
-      // every model never reaches Canopy's invalidation: those clear the
-      // catalog and report Google unavailable, as before.
-      const transient =
-        !requiresAuth &&
-        (deadline.aborted || isTransientDiscoveryFailure(error));
+      const transient = deadline.aborted || isTransientDiscoveryFailure(error);
       const kept =
         mine === generation &&
         transient &&
         getAntigravityModelEntries().length > 0;
-      if (
-        mine === generation &&
-        (requiresAuth || peekAntigravitySignIn() !== 'connected')
-      )
-        setAntigravitySignIn(requiresAuth ? 'required' : 'unknown');
+      if (mine === generation && peekAntigravitySignIn() !== 'connected') {
+        setAntigravitySignIn('unknown');
+      }
       logMainProcessWarn('[antigravity-models] Google model discovery failed', {
         error: error instanceof Error ? error.message : String(error),
         superseded: mine !== generation,
@@ -318,7 +292,12 @@ export async function checkAntigravityModels({
       // the next probe to rediscover.
       if (staleEpoch === staleAtStart) checkedAt = Date.now();
     });
-  latestScan = { result: probe, running: true, requestedRefresh: recheck };
+  latestScan = {
+    result: probe,
+    running: true,
+    requestedRefresh: recheck,
+    controller: scanController,
+  };
   return probe;
 }
 
@@ -346,8 +325,6 @@ export async function refreshAntigravityAccount(): Promise<void> {
 }
 
 function isTransientDiscoveryFailure(error: unknown): boolean {
-  if (error instanceof AcpClientError)
-    return error.code === 'timeout' || error.code === 'busy';
   return (
     error instanceof Error &&
     (error.name === 'TimeoutError' || error.name === 'AbortError')
@@ -374,6 +351,7 @@ function clearAntigravityModels(
   discovery: 'inconclusive' | undefined,
 ): void {
   generation += 1;
+  latestScan?.controller.abort();
   setAntigravityDiscovery(discovery);
   setAntigravitySignIn(signIn);
   checkedAt = 0;

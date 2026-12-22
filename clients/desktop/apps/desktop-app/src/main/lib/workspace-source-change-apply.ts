@@ -1,3 +1,7 @@
+import { WorktreePruneRequired } from '../canopy-runtime/worktree-prune-required';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { applyOnDaemon } from '../canopy-runtime/electron-daemon-source-repo-init-access';
+import { mayHaveBeenInitialized } from './daemon-source-repo-init-route';
 import type { SourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { applyProjectInstructionsChange } from '@canopy/core-runtime/node/workspace/workspace-instructions';
@@ -41,6 +45,7 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { generateUniqueAnimalName } from './animals';
+import { logMainProcessWarn } from './main-process-logging';
 import {
   WORKSPACE_MANIFEST_STORAGE,
   WORKTREE_LIST_STORAGE,
@@ -54,7 +59,6 @@ import { readCanopyJson, writeCanopyJson } from './canopy-json';
 import { getRepoRootFromWorktree, runWorktreeNameProbeGit } from './git';
 import {
   getWorktreeDataDir,
-  getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreeRootRepoDir,
   getWorkspaceWorktreesRootDir,
@@ -71,7 +75,7 @@ import {
   applyWorktreeListRemoval,
   applyWorktreeListUpdate,
 } from './workspace-record-decision-port';
-import { syncSourceChangeRepoBindings } from './worktree-record-decision-apply';
+import { syncSourceChangeRepoBindings } from '@canopy/core-runtime/node/w5/workspace-metadata/source-change-bindings';
 import type {
   SourceChangeBindingsDecision,
   WorktreeListUpdateOutcome,
@@ -411,17 +415,15 @@ async function safeRemoveRepoWorktree(
   repoPath: string | null,
   worktreePath: string,
 ): Promise<void> {
-  if (repoPath) {
-    try {
-      await git.removeWorktree(repoPath, worktreePath);
-      return;
-    } catch {
-      // Fall back to force-removing the directory.
-    }
+  if (!repoPath) {
+    await rm(worktreePath, { recursive: true, force: true });
+    return;
   }
-
-  await rm(worktreePath, { recursive: true, force: true });
-  if (repoPath) {
+  try {
+    await git.removeWorktree(repoPath, worktreePath);
+  } catch (error) {
+    // A refusal or lost reply never authorizes deleting a checkout.
+    if (!(error instanceof WorktreePruneRequired)) throw error;
     git.bestEffortPruneWorktrees(
       repoPath,
       'workspace-source-change-apply cleanupWorktreeDirectory',
@@ -957,26 +959,33 @@ async function rollbackCreatedWorktree(
   context: TargetWorkspaceContext,
   repos: WorkspaceRepoData[],
 ): Promise<void> {
+  // A refused removal or lost reply never authorizes a local directory
+  // delete. Keep unwinding the other checkouts and the recorded row.
+  const remove = async (
+    repoPath: string,
+    worktreePath: string,
+  ): Promise<void> => {
+    try {
+      await safeRemoveRepoWorktree(git, repoPath, worktreePath);
+    } catch (error) {
+      logMainProcessWarn(
+        'Could not roll back a source change checkout.',
+        error,
+      );
+    }
+  };
   for (const repo of repos) {
     const repoWorktreePath = getWorkspaceWorktreeRepoDir(
       workspaceId,
       context.worktreeId,
       repo.id,
     );
-    await safeRemoveRepoWorktree(git, repo.repoPath, repoWorktreePath).catch(
-      (): Promise<void> => Promise.resolve(),
-    );
+    await remove(repo.repoPath, repoWorktreePath);
   }
-
-  await safeRemoveRepoWorktree(
-    git,
+  await remove(
     context.referenceRepoPath,
     getWorkspaceWorktreeRootRepoDir(workspaceId, context.worktreeId),
-  ).catch((): Promise<void> => Promise.resolve());
-  await rm(getWorkspaceWorktreeDir(workspaceId, context.worktreeId), {
-    recursive: true,
-    force: true,
-  });
+  );
 }
 
 async function ensureTargetWorkspaceWorktree(
@@ -1124,6 +1133,7 @@ export function applyWorkspaceSourceChangesToWorktree(
   git: SourceChangeGit,
   onApplied?: (event: WorkspaceSourceChangesAppliedEvent) => void,
   transition?: SourceChangesTransition<WorkspaceApplySourceChangesResponse>,
+  caller?: CanopyCallerDescriptor,
 ): Promise<WorkspaceApplySourceChangesResponse> {
   return withStorageAdmission(
     request.target.mode === 'new'
@@ -1136,6 +1146,7 @@ export function applyWorkspaceSourceChangesToWorktree(
         getWindow,
         onApplied,
         transition,
+        caller,
       ),
   );
 }
@@ -1146,6 +1157,7 @@ async function applyAdmittedWorkspaceSourceChanges(
   getWindow: () => BrowserWindow | null,
   onApplied?: (event: WorkspaceSourceChangesAppliedEvent) => void,
   transition?: SourceChangesTransition<WorkspaceApplySourceChangesResponse>,
+  caller?: CanopyCallerDescriptor,
 ): Promise<WorkspaceApplySourceChangesResponse> {
   const config = await readWorkspaceConfig(request.workspaceId);
   if (!config.sourceRepoPath) {
@@ -1185,25 +1197,6 @@ async function applyAdmittedWorkspaceSourceChanges(
 
   let acceptanceStarted = false;
   try {
-    await applyClaudeMdChange(
-      normalizedRequest.workspaceId,
-      targetContext.worktreeId,
-      normalizedRequest.claudeMd,
-    );
-
-    applyWorkspaceScriptChanges(
-      targetManifest,
-      normalizedRequest.workspaceScripts,
-    );
-    applyWorkspaceHookChanges(targetManifest, normalizedRequest.workspaceHooks);
-    applyWorkspacePluginChanges(
-      targetManifest,
-      normalizedRequest.workspacePlugins,
-    );
-    applyWorkspaceManifestStartPage(
-      targetManifest,
-      normalizedRequest.startPage,
-    );
     mergeRepoScripts(targetManifest, normalizedRequest);
     mergeRepoHooks(targetManifest, normalizedRequest);
     const repoIdsToRemove = applyRepoRemovalsToManifest({
@@ -1218,13 +1211,43 @@ async function applyAdmittedWorkspaceSourceChanges(
       manifest: targetManifest,
     });
 
-    await writeCanopyJson(
-      getWorkspaceWorktreeRootRepoDir(
+    const routed = await applyOnDaemon(
+      normalizedRequest,
+      targetContext.worktreeId,
+      caller,
+    );
+    if (routed) acceptanceStarted = true;
+    if (!routed) {
+      await applyClaudeMdChange(
         normalizedRequest.workspaceId,
         targetContext.worktreeId,
-      ),
-      targetManifest,
-    );
+        normalizedRequest.claudeMd,
+      );
+
+      applyWorkspaceScriptChanges(
+        targetManifest,
+        normalizedRequest.workspaceScripts,
+      );
+      applyWorkspaceHookChanges(
+        targetManifest,
+        normalizedRequest.workspaceHooks,
+      );
+      applyWorkspacePluginChanges(
+        targetManifest,
+        normalizedRequest.workspacePlugins,
+      );
+      applyWorkspaceManifestStartPage(
+        targetManifest,
+        normalizedRequest.startPage,
+      );
+      await writeCanopyJson(
+        getWorkspaceWorktreeRootRepoDir(
+          normalizedRequest.workspaceId,
+          targetContext.worktreeId,
+        ),
+        targetManifest,
+      );
+    }
     onApplied?.({
       clientRequestId: request.clientRequestId,
       workspaceId: normalizedRequest.workspaceId,
@@ -1243,11 +1266,12 @@ async function applyAdmittedWorkspaceSourceChanges(
       worktreeId: targetContext.worktreeId,
       branchName: targetContext.branchName,
       createdWorktree: targetContext.createdWorktree,
-      localRepoBindingsUpdated: syncedBindings.updated,
+      localRepoBindingsUpdated:
+        routed?.localRepoBindingsUpdated ?? syncedBindings.updated,
       referenceRepoPath,
     };
     // Canonical bindings must settle before admission and the accepted receipt retire.
-    if (syncedBindings.updated) {
+    if (!routed && syncedBindings.updated) {
       // An uncertain canonical decision must not delete the already-applied checkout.
       acceptanceStarted = true;
       await applyWorkspaceManifestDecision(
@@ -1318,6 +1342,7 @@ async function applyAdmittedWorkspaceSourceChanges(
     if (
       targetContext.createdWorktree &&
       !acceptanceStarted &&
+      !mayHaveBeenInitialized(error) &&
       (!transition ||
         !(
           error instanceof W5RevisionConflictError ||
@@ -1337,8 +1362,13 @@ async function applyAdmittedWorkspaceSourceChanges(
           worktreeId: targetContext.worktreeId,
         },
         {},
+      ).catch((cleanupError: unknown) =>
+        logMainProcessWarn(
+          'Could not remove the source change worktree row.',
+          cleanupError,
+        ),
       );
     }
-    throw error instanceof Error ? error : new Error(String(error));
+    throw error;
   }
 }

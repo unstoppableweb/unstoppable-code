@@ -72,7 +72,12 @@ export interface StorageOwnershipRow<Id extends string = string> {
 
 /**
  * TRANSITIONAL: the only rows whose `transitionalWriters` are honored (the
- * census refuses the key on any other row). O3b (CAN-9910) empties it.
+ * census refuses the key on any other row), the rows of the census's
+ * TRANSITIONAL_WRITER_TABLE (ownership-validate.mjs), each removed by its
+ * follow-up before its deadline: O3b (CAN-9910) for pipeline_local_metadata,
+ * before 2026-12-24. chat_history_legacy left the table with Path 2
+ * (CAN-6995): the row stays Electron main's, so main writes it as a current
+ * writer, not a transitional one.
  */
 export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
   'pipeline_local_metadata',
@@ -81,6 +86,7 @@ export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
 /** The only rows whose `daemonAdmitted` is honored (Ruling 08:09 C). */
 export const DAEMON_ADMITTED_NAMESPACES: readonly string[] = Object.freeze([
   'pipeline_plugin_preferences',
+  'bot_memory',
 ]);
 
 export type StorageWriteRefusalReason =

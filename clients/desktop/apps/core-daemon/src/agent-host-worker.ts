@@ -1,3 +1,7 @@
+import {
+  HelperConnectorReadRouteError,
+  type ConnectorReadDispatchGuard,
+} from '@canopy/core-runtime/node/agent/helpers';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentSessionEventHub,
@@ -258,6 +262,7 @@ export interface DaemonAgentHelperWorker {
     helperRunId: string,
     helper: DaemonAgentHelperInput,
     signal: AbortSignal,
+    beforeDispatch?: ConnectorReadDispatchGuard,
   ): Promise<DaemonAgentHelperResult>;
 }
 
@@ -1153,6 +1158,7 @@ class ServingAgentHost {
     helperRunId: string,
     helper: DaemonAgentHelperInput,
     signal: AbortSignal,
+    beforeDispatch?: ConnectorReadDispatchGuard,
   ): Promise<DaemonAgentHelperResult> {
     if (this.closed || !(await this.cleanup.wait()))
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
@@ -1173,7 +1179,12 @@ class ServingAgentHost {
     if (slot === 'closed')
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
     try {
-      return await this.runHelperInSlot(helperRunId, request, signal);
+      return await this.runHelperInSlot(
+        helperRunId,
+        request,
+        signal,
+        beforeDispatch,
+      );
     } finally {
       this.releaseHelperSlot();
     }
@@ -1218,6 +1229,7 @@ class ServingAgentHost {
     helperRunId: string,
     request: DaemonAgentHostHelperRunRequest,
     signal: AbortSignal,
+    beforeDispatch?: ConnectorReadDispatchGuard,
   ): Promise<DaemonAgentHelperResult> {
     this.cancelIdle();
     const host = await this.servingHost();
@@ -1231,7 +1243,32 @@ class ServingAgentHost {
       this.scheduleIdle();
       return { status: 'cancelled', usage: {} };
     }
-    return new Promise<DaemonAgentHelperResult>((resolve) => {
+    let checkAtPost: (() => void) | undefined;
+    if (beforeDispatch !== undefined) {
+      try {
+        checkAtPost = await beforeDispatch();
+      } catch (error) {
+        this.scheduleIdle();
+        throw error;
+      }
+      if (this.closed || host !== this.host)
+        throw canopyCapabilityUnavailableError(
+          'The agent host is unavailable.',
+        );
+      if (this.helpers.has(helperRunId)) {
+        this.scheduleIdle();
+        throw agentRunLaunchUnavailableError();
+      }
+      if (signal.aborted) {
+        this.scheduleIdle();
+        return { status: 'cancelled', usage: {} };
+      }
+    }
+    if (request.helper.connectorRead && !checkAtPost) {
+      this.scheduleIdle();
+      throw new HelperConnectorReadRouteError();
+    }
+    return new Promise<DaemonAgentHelperResult>((resolve, reject) => {
       let grace: ReturnType<typeof setTimeout> | null = null;
       const onAbort = (): void => {
         const cancel: DaemonAgentHostHelperCancelRequest = {
@@ -1250,18 +1287,31 @@ class ServingAgentHost {
         }, this.options.helperCancelGraceMs ?? DAEMON_AGENT_HOST_HELPER_CANCEL_GRACE_MS);
         grace.unref?.();
       };
+      const release = (): void => {
+        signal.removeEventListener('abort', onAbort);
+        if (grace !== null) clearTimeout(grace);
+        this.helpers.delete(helperRunId);
+        this.scheduleIdle();
+      };
       this.helpers.set(helperRunId, {
         host,
         settle: (result) => {
-          signal.removeEventListener('abort', onAbort);
-          if (grace !== null) clearTimeout(grace);
-          grace = null;
-          this.helpers.delete(helperRunId);
+          release();
           resolve(result);
-          this.scheduleIdle();
         },
       });
       signal.addEventListener('abort', onAbort, { once: true });
+      // Even synchronous registration can invalidate admission. Check after
+      // all setup, with no yield or callback between validation and post.
+      try {
+        checkAtPost?.();
+      } catch (error) {
+        release();
+        reject(
+          error instanceof Error ? error : new HelperConnectorReadRouteError(),
+        );
+        return;
+      }
       if (!this.post(host, request))
         this.helpers.get(helperRunId)?.settle(LOST_HELPER_RESULT);
     });
@@ -1608,8 +1658,8 @@ export function createDaemonAgentWorker(
       run: (params, signal) => serving.runSubagent(params, signal),
     },
     helpers: {
-      run: (helperRunId, helper, signal) =>
-        serving.runHelper(helperRunId, helper, signal),
+      run: (helperRunId, helper, signal, beforeDispatch) =>
+        serving.runHelper(helperRunId, helper, signal, beforeDispatch),
     },
     refusedPosts: () => serving.refusedPosts(),
     serving: () => serving.serving(),

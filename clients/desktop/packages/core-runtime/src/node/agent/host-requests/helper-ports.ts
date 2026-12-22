@@ -1,5 +1,6 @@
 import {
   workerAgentHelperRouteUnavailableReason,
+  isWorkerHelperProxyLease,
   type WorkerAgentHostResult,
 } from '@canopy/protocol/canopy-core';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
@@ -22,9 +23,8 @@ import {
  * The route that comes back carries only the SDK model, harness, Codex
  * provider block and Ollama or E2E-mock env; releasing it asks the owner to
  * drop the gateway routes it holds. An account-proxy, model-gateway or AI
- * Credits route never runs here (CAN-9909 QR-4): the owner answers
- * `unavailable`, and a route answer still flagged that way is released at
- * once and refused the same way.
+ * Credits route requires a matching one-use ticket and a validated loopback
+ * lease. Unticketed requests retain the QR-4 refusal.
  */
 
 /** How long a route release may wait for the owner. */
@@ -102,13 +102,38 @@ export function createOwnerHelperPorts(
         if (result.status !== 'route') throw unexpected(result);
         const { leaseId, ...route } = result.route;
         const refused = workerAgentHelperRouteUnavailableReason(route);
-        if (refused !== null) {
+        const ticket = request.routing.proxyTicket;
+        if (
+          ticket
+            ? ticket !== leaseId || !isWorkerHelperProxyLease(result.route)
+            : refused !== null
+        ) {
           release(leaseId);
-          throw new AgentHostRouteUnavailableError(refused);
+          if (refused) throw new AgentHostRouteUnavailableError(refused);
+          throw new AgentHostRequestRefusedError(
+            'The helper proxy lease is unavailable.',
+          );
         }
         let released = false;
         return {
           ...route,
+          ...(ticket &&
+            route.accountProxyRouted && {
+              async waitForQuotaRecovery(
+                _failure: unknown,
+                abort?: AbortSignal,
+              ): Promise<void> {
+                if (released)
+                  throw new AgentHostRequestRefusedError(
+                    'The helper route was released.',
+                  );
+                const reply = await broker.raise(
+                  { kind: 'helper.route.waitForQuota', leaseId },
+                  abort ?? signal,
+                );
+                if (reply.status !== 'quota.ready') throw unexpected(reply);
+              },
+            }),
           release: (): void => {
             if (released) return;
             released = true;

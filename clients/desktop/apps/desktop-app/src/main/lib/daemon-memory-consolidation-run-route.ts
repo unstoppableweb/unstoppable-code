@@ -1,5 +1,9 @@
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
+import {
+  getEffectiveModelContextWindow,
+  getListedModelContextWindow,
+  type LocalMemoryScopeRequest,
+} from '@canopy/desktop-shared/types';
 import {
   MEMORY_GRANTS,
   type CanopyCallerDescriptor,
@@ -71,6 +75,7 @@ export const DAEMON_MEMORY_CONSOLIDATION_RUN_PLATFORMS: Readonly<
 > = { darwin: true, linux: true, win32: true };
 
 const OWNER_SCOPE = 'core:memory-consolidation';
+const MAX_OWNER_CONTEXT_WINDOW = 100_000_000;
 const ownerOk = (
   value: Extract<
     DaemonPipelineOwnerAnswer['result'],
@@ -179,6 +184,19 @@ async function handleMemoryConsolidationOwnerRequest(
             refusalReason: BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
           });
         }
+      // The daemon budgets each consolidation call to this window
+      // (CAN-10328). The route isn't resolved until the helper runs, and an
+      // AI-credits route may run the model on a gateway with a smaller
+      // window, so this deliberately takes the smaller of the two. The
+      // protocol accepts at most 100M tokens.
+      const windows = [
+        getListedModelContextWindow(model),
+        getEffectiveModelContextWindow(model, true),
+      ].filter((value): value is number => value !== undefined && value > 0);
+      const contextWindow =
+        windows.length > 0
+          ? Math.min(...windows, MAX_OWNER_CONTEXT_WINDOW)
+          : undefined;
       return ownerOk({
         kind: 'memory.consolidation.resolveModel',
         status: 'ready',
@@ -186,6 +204,9 @@ async function handleMemoryConsolidationOwnerRequest(
         thinkingLevel,
         ...(modelConfig !== undefined
           ? { modelConfigJson: JSON.stringify(modelConfig) }
+          : {}),
+        ...(contextWindow !== undefined
+          ? { contextWindow: Math.floor(contextWindow) }
           : {}),
       });
     }

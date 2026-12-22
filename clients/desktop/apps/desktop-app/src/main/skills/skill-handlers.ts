@@ -29,7 +29,10 @@ import {
   cancelPackageAnalysis,
   createSubjectCapabilityPackage,
 } from '../pipelines/pipeline-package-service';
-import { installSkillCapabilityPackage } from './skill-package-install';
+import {
+  installSkillPackageInDaemon,
+  recoverPendingSkillReceipts,
+} from '../canopy-runtime/daemon-collection-entry-route';
 import { analyzeSkillFromDisk } from './analyze-skill-package';
 import {
   getSkillDependencyReadiness,
@@ -61,8 +64,7 @@ import {
   overlayPublisherSkillInstalls,
 } from './publisher-marketplace';
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
-import { insertCapabilityPackageInstallIfAbsent } from '../pipelines/pipeline-package-install-store';
-import { getPipelinePackageInstallStorePath } from '../lib/paths';
+import { insertPackageInstallIfAbsentInDaemon } from '../lib/daemon-pipeline-package-route';
 import { writeRawSkillInDaemon } from '../lib/daemon-skill-write-route';
 import { sendToWebContents } from '../lib/web-contents-send';
 
@@ -124,13 +126,8 @@ export async function getSharedSkillForCaller(
 
 export async function installSkillPackageForCaller(
   request: InstallSkillCapabilityPackageRequest,
-): Promise<Awaited<ReturnType<typeof installSkillCapabilityPackage>>> {
-  // A public share's package endpoints are anonymous, exactly like a
-  // public pipeline or automation package, so a signed-out recipient of a
-  // public link gets the whole skill. Only an owned team or organization
-  // package needs the account and its skills capability.
-  if (request.publicShare !== true) await assertSkillsSupported();
-  const result = await installSkillCapabilityPackage(request);
+): Promise<Awaited<ReturnType<typeof installSkillPackageInDaemon>>> {
+  const result = await installSkillPackageInDaemon(request);
   refreshInvocableInventoryAfterMutation('skills:package-install');
   return result;
 }
@@ -138,9 +135,8 @@ export async function installSkillPackageForCaller(
 export async function recordSkillShareOriginForCaller(
   request: RecordSkillShareOriginRequest,
 ): Promise<void> {
-  const storePath = getPipelinePackageInstallStorePath();
   const owner = { kind: 'skill' as const, localId: request.localId };
-  await insertCapabilityPackageInstallIfAbsent(storePath, {
+  await insertPackageInstallIfAbsentInDaemon({
     owner,
     originExternalId: request.originExternalId,
     pipelineContentHash: request.contentHash,
@@ -150,6 +146,7 @@ export async function recordSkillShareOriginForCaller(
 }
 
 export function registerSkillHandlers(): void {
+  recoverPendingSkillReceipts();
   // CAN-9911: main's own windows read the public rows from core-daemon.
   registerIpcHandler(SKILLS_CHANNELS.MARKETPLACE_LIST, async (event) =>
     (await ownWindow(event))
@@ -297,7 +294,9 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).createSharedSkillViaDaemon(event, request, credentials);
+        ).createSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         // A cloud that predates the create's audience precondition can answer
         // a share that named its audience with an identical skill shared more
         // widely; it is never linked, and fails as the cloud would (CAN-7037).
@@ -350,7 +349,9 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).updateSharedSkillViaDaemon(event, request, credentials);
+        ).updateSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials) {
           // The update has landed; only storing its local link can fail here.

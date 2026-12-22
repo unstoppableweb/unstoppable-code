@@ -1,4 +1,6 @@
 import type {
+  CatalogPackageAnalysisAnalyzeSubjectParams,
+  CatalogPackageAnalysisAnalyzeSubjectResult,
   CatalogPackageAnalysisBindCloudCopyParams,
   CatalogPackageAnalysisBindCloudCopyResult,
   CatalogPackageAnalysisCancelParams,
@@ -25,6 +27,17 @@ import {
 import type { PackageAnalysisRegistry } from './registry';
 
 export type { PackageAnalysisCommitCloudPort, PackageAnalysisCommitOptions };
+
+/**
+ * Runs a Collection or shared plugin reference analysis on this host and
+ * registers it (CAN-9911). Composed by core-daemon, which holds the analyzer,
+ * the invocable inventory and the dismissals store; absent, the operation is
+ * declined as `capability_unavailable`.
+ */
+export type PackageAnalysisSubjectAnalyzer = (
+  params: CatalogPackageAnalysisAnalyzeSubjectParams,
+  context: CanopyHandlerContext,
+) => Promise<CatalogPackageAnalysisAnalyzeSubjectResult>;
 
 export interface CoreCatalogPackageAnalysisHandlers {
   readonly queries: {
@@ -58,6 +71,10 @@ export interface CoreCatalogPackageAnalysisHandlers {
       params: CatalogPackageAnalysisCommitParams,
       context: CanopyHandlerContext,
     ) => Promise<CatalogPackageAnalysisCommitResult>;
+    readonly 'core.catalog.packageAnalysis.analyzeSubject': (
+      params: CatalogPackageAnalysisAnalyzeSubjectParams,
+      context: CanopyHandlerContext,
+    ) => Promise<CatalogPackageAnalysisAnalyzeSubjectResult>;
   };
 }
 
@@ -85,6 +102,7 @@ function runSync<T>(fn: () => T): Promise<T> {
 export function createCoreCatalogPackageAnalysisHandlers(
   registry: PackageAnalysisRegistry,
   commitOptions: PackageAnalysisCommitOptions = {},
+  analyzeSubject?: PackageAnalysisSubjectAnalyzer,
 ): CoreCatalogPackageAnalysisHandlers {
   return {
     queries: {
@@ -128,6 +146,20 @@ export function createCoreCatalogPackageAnalysisHandlers(
           context,
           commitOptions,
         );
+      },
+      'core.catalog.packageAnalysis.analyzeSubject': async (
+        params,
+        context,
+      ) => {
+        assertAuthorizedCaller(context);
+        if (!analyzeSubject) {
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            message: 'Package analysis is not served by this host.',
+            retry: { kind: 'never' },
+          });
+        }
+        return await analyzeSubject(params, context);
       },
     },
   };

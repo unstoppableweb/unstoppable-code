@@ -1,4 +1,5 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
+import { canopyUnavailableError } from '@canopy/core-runtime';
 import {
   ClaudeTerminalLaunchError,
   IPC_CHANNELS,
@@ -90,6 +91,7 @@ import {
 } from '../remote-control/host/bridge-window';
 import { recordTerminalInput } from '../remote-control/host/terminal-input-origin';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
+import { readClaudeTerminalState } from '../canopy-runtime/daemon-claude-terminal-route';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { isLiveClaudeTerminal } from '../integration/claude-terminal-liveness';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
@@ -830,16 +832,29 @@ export function registerTerminalHandlers(
 
   registerIpcHandler<
     [ClaudeTerminalGetStateRequest],
-    ClaudeTerminalRuntimeState | undefined
-  >(IPC_CHANNELS.claudeTerminalGetState, (_event, request) => {
+    Promise<ClaudeTerminalRuntimeState | undefined>
+  >(IPC_CHANNELS.claudeTerminalGetState, async (_event, request) => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.chatId, 'chatId');
-    return getClaudeTerminalSessionService().getState(
+    const state = await readClaudeTerminalState(request);
+    if (state && state.turnState !== 'error') return state;
+    // The host's launch diagnostic can include local paths. Attach it only
+    // to the failed generation the daemon returned, outside the protocol.
+    const host = getClaudeTerminalSessionService().getState(
       request.projectId,
       request.worktreeId,
       request.chatId,
     );
+    // A daemon restart can outlive its volatile record while a locally
+    // placed PTY is still attached. Never report that chat as free.
+    if (!state) {
+      if (isLiveClaudeTerminal(host)) throw canopyUnavailableError();
+      return undefined;
+    }
+    return host?.sessionKey === state.sessionKey && host.lastError !== undefined
+      ? { ...state, lastError: host.lastError }
+      : state;
   });
 
   registerIpcHandler<[ClaudeTerminalInterruptRequest], Promise<void>>(
@@ -859,6 +874,6 @@ export function registerTerminalHandlers(
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.chatId, 'chatId');
-    return getClaudeTerminalSessionService().syncTranscriptForChat(request);
+    return getClaudeTerminalSessionService().syncTranscriptForWindow(request);
   });
 }

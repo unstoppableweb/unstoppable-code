@@ -11,8 +11,8 @@ export interface DaemonCloneJobsOptions {
 }
 
 /**
- * Composes `core.cloneJob.{list,background,cancel,dismiss,events}` for
- * core-daemon (CAN-9912; desktop IPC wiring follows #14696/#14443).
+ * Composes `core.cloneJob.{list,background,cancel,dismiss,report,events}` for
+ * core-daemon (CAN-9912).
  */
 export function createDaemonCloneJobsModule(
   options: DaemonCloneJobsOptions = {},

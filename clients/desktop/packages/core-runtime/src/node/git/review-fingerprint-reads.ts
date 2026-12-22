@@ -8,6 +8,11 @@ import { GIT_OBJECT_ID_PATTERN, isGitChangeSetRevision } from './change-set';
  * always has; the daemon's other reads keep lazy fetch off.
  */
 export type GitReviewFingerprintRead =
+  | {
+      readonly kind: 'split-patch';
+      readonly base: string;
+      readonly head: string;
+    }
   | { readonly kind: 'review-head' }
   | { readonly kind: 'review-ref-exists'; readonly ref: string }
   | { readonly kind: 'review-merge-base'; readonly ref: string }
@@ -60,6 +65,7 @@ export function isReviewComparisonRef(value: string): boolean {
 const REVIEW_READ_KINDS: ReadonlySet<string> = new Set<
   GitReviewFingerprintRead['kind']
 >([
+  'split-patch',
   'review-head',
   'review-ref-exists',
   'review-merge-base',
@@ -92,6 +98,16 @@ export function parseGitReviewFingerprintRead(
       const ref = field('ref');
       return typeof ref === 'string' && isReviewComparisonRef(ref)
         ? Object.freeze({ kind, ref })
+        : undefined;
+    }
+    case 'split-patch': {
+      const base = field('base');
+      const head = field('head');
+      return typeof base === 'string' &&
+        typeof head === 'string' &&
+        GIT_OBJECT_ID_PATTERN.test(base) &&
+        GIT_OBJECT_ID_PATTERN.test(head)
+        ? Object.freeze({ kind, base, head })
         : undefined;
     }
     case 'review-patch': {
@@ -180,6 +196,22 @@ export function gitReviewFingerprintReadArgs(
         '--end-of-options',
         comparisonRef(read.ref),
         'HEAD',
+      ];
+    case 'split-patch':
+      return [
+        ...REVIEW_READ_PREFIX,
+        ...REVIEW_PATCH_PROTOCOLS,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-color',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        '-M',
+        '--end-of-options',
+        revisionArgument(read.base),
+        revisionArgument(read.head),
+        '--',
       ];
     case 'review-patch':
       return [

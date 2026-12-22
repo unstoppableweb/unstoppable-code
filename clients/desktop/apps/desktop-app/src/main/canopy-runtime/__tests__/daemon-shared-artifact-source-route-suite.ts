@@ -1,4 +1,11 @@
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import type * as CoreClientModule from '@canopy/core-client';
+import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import { readNativeRootIdentity } from '@canopy/core-runtime/node/filesystem/catalog-revision';
+import { createFilesystemScopeResolver } from '@canopy/core-runtime/node/filesystem/scope-resolver';
 import type * as CoreRuntimeErrorsModule from '@canopy/core-runtime/runtime/errors';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -26,6 +33,12 @@ import type * as SurfaceAllowlistModule from '../renderer-relay/surface-allowlis
 import type * as PathsModule from '../../lib/paths';
 import type * as ResolveWorktreeModule from '../../lib/resolve-worktree';
 import type * as WorkspaceRegistryModule from '../../lib/workspace-registry';
+import type * as FileBrowserRootsModule from '../../lib/file-browser-roots';
+import type * as SharingRuntimeModule from '../../canopy-tools/sharing-runtime';
+import type * as PipelineAgentActionsModule from '../../canopy-tools/pipeline-agent-actions';
+import type * as SharedArtifactsPortModule from '../../agent-actions/desktop-shared-artifacts-port';
+import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
+import { createDaemonSharedArtifactSourceModule } from '../../../../../core-daemon/src/shared-artifact-source';
 
 export function registerSharedArtifactSourceRouteSuite(): void {
   describe('worker.sharedArtifact.source.* desktop daemon route (CAN-9907)', () => {
@@ -43,6 +56,10 @@ export function registerSharedArtifactSourceRouteSuite(): void {
     let paths: typeof PathsModule;
     let resolveWorktree: typeof ResolveWorktreeModule;
     let workspaceRegistry: typeof WorkspaceRegistryModule;
+    let fileBrowserRoots: typeof FileBrowserRootsModule;
+    let sharingRuntime: typeof SharingRuntimeModule;
+    let pipelineAgentActions: typeof PipelineAgentActionsModule;
+    let sharedArtifactsPort: typeof SharedArtifactsPortModule;
     let CanopyClientError: typeof CoreClientModule.CanopyClientError;
     let CanopyOperationError: typeof CoreRuntimeErrorsModule.CanopyOperationError;
     const spies: jest.SpyInstance[] = [];
@@ -55,6 +72,12 @@ export function registerSharedArtifactSourceRouteSuite(): void {
         paths = await import('../../lib/paths');
         resolveWorktree = await import('../../lib/resolve-worktree');
         workspaceRegistry = await import('../../lib/workspace-registry');
+        fileBrowserRoots = await import('../../lib/file-browser-roots');
+        sharingRuntime = await import('../../canopy-tools/sharing-runtime');
+        pipelineAgentActions =
+          await import('../../canopy-tools/pipeline-agent-actions');
+        sharedArtifactsPort =
+          await import('../../agent-actions/desktop-shared-artifacts-port');
         route = await import('../daemon-shared-artifact-source-route');
         adapter = await import('../worker-shared-artifact-adapter');
         filesystemAdapter = await import('../worker-filesystem-adapter');
@@ -446,6 +469,282 @@ export function registerSharedArtifactSourceRouteSuite(): void {
       expect(query.mock.calls.length).toBe(callsBefore);
     });
 
+    // CAN-10634: a project-folder workflow run's agent borrows its execution
+    // id as its worktree. In a Cowork project its republish resolves in the
+    // project's home, which the daemon's own confined reads accept, and still
+    // refuses anything outside that folder or a work entry the project lacks.
+    // Both affected routines' shapes run through the real republish port as a
+    // directory-scoped run of a schedule bound by artifactRepublish: the usage
+    // dashboard and the CI cost dashboard, each a file the step built in the
+    // Cowork project folder.
+    it("resolves a Cowork project-folder run's file in the project home through the daemon's confined reads", async () => {
+      const coworkId = 'cowork-org-can-10634';
+      const executionId = '846fd445-7991-4914-a386-d73f72a75645';
+      const dataRoot = await realpath(
+        await mkdtemp(join(tmpdir(), 'can-10634-')),
+      );
+      try {
+        const base = join(dataRoot, 'workspaces', coworkId);
+        const home = join(base, 'home');
+        await mkdir(home, { recursive: true });
+        await writeFile(
+          join(dataRoot, 'workspaces', 'index.json'),
+          JSON.stringify({
+            version: 1,
+            workspaces: [
+              {
+                id: coworkId,
+                name: 'Team',
+                type: 'cowork',
+                color: '#3b82f6',
+                createdAt: '2026-12-18T00:00:00.000Z',
+              },
+            ],
+          }),
+        );
+        await writeFile(
+          join(base, 'workspace.json'),
+          JSON.stringify({ version: 1, type: 'cowork' }),
+        );
+        for (const routine of ['canopy-usage-dashboard', 'ci-cost-dashboard'])
+          await writeFile(
+            join(home, `${routine}.html`),
+            `<html><head><title>${routine}</title></head><body>ok</body></html>`,
+          );
+        await writeFile(join(dataRoot, 'outside.html'), '<html>no</html>');
+        // The daemon's real source module over this data root.
+        const daemonQueries = createDaemonSharedArtifactSourceModule({
+          canonicalDataRoot: dataRoot,
+          resolveScope: await createFilesystemScopeResolver({
+            canonicalDataRoot: dataRoot,
+            authorityId: 'auth-1',
+            targetId: 'in-process',
+            coworkManagedDirName: '.canopy',
+            paths: { join, resolve, isAbsolute, sep, basename },
+            rootIdentity: readNativeRootIdentity,
+          }),
+        }).handlers.queries;
+        const query = jest.fn(
+          async (op: string, params: unknown): Promise<unknown> => {
+            const handler = Object.entries(daemonQueries ?? {}).find(
+              ([name]) => name === op,
+            )?.[1];
+            if (typeof handler !== 'function') throw new Error(op);
+            // The daemon's source handlers read no handler context.
+            return await handler(params, {} as never);
+          },
+        );
+        const session = {
+          client: {
+            manifest: {
+              has: (_section: string, op: string): boolean =>
+                op.startsWith('worker.sharedArtifact.source.'),
+            },
+            query,
+            signal: new AbortController().signal,
+          },
+        };
+        const homeRoot = {
+          repoId: COWORK_WORKSPACE_FILE_ROOT_ID,
+          repoName: 'Team',
+          absolutePath: home,
+          rootKind: 'standalone' as const,
+          gitAware: false,
+          excludedDescendantRoots: [],
+        };
+        spies.push(
+          jest
+            .spyOn(guard, 'resolveReadRoutePlatform')
+            .mockReturnValue('darwin'),
+          jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+            isLatched: () => false,
+            observe: jest.fn(),
+          } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
+          jest
+            .spyOn(access, 'getElectronDaemonFilesContext')
+            .mockResolvedValue({
+              authorityId: 'auth-1',
+              canonicalDataRoot: dataRoot,
+            }),
+          jest.spyOn(paths, 'getDataDir').mockReturnValue(dataRoot),
+          jest.spyOn(paths, 'isSameDataRoot').mockResolvedValue(true),
+          jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+            get: () => Promise.resolve(session),
+          } as unknown as ReturnType<
+            typeof access.getElectronDaemonConnections
+          >),
+          jest
+            .spyOn(workspaceRegistry, 'isCoworkWorkspace')
+            .mockImplementation((id) => id === coworkId),
+          jest
+            .spyOn(workspaceRegistry, 'getWorkspaceType')
+            .mockImplementation((id) => (id === coworkId ? 'cowork' : null)),
+          // Main's file roots for a Cowork project are its home, whatever
+          // the worktree; the daemon's confined reads are the stricter check.
+          jest
+            .spyOn(fileBrowserRoots, 'getFileBrowserRoots')
+            .mockResolvedValue({
+              roots: [homeRoot],
+              rootMap: new Map([[homeRoot.repoId, homeRoot]]),
+            }),
+        );
+        const projectFolderRun = {
+          projectId: coworkId,
+          worktreeId: executionId,
+          chatId: `pipeline:${executionId}`,
+          cwd: home,
+          pipelineExecutionId: executionId,
+        };
+
+        // The schedule that started this run keeps one artifact updated.
+        const binding = {
+          version: 1 as const,
+          accountId: 'account-1',
+          artifactId: 'artifact-1',
+          grantId: 'grant-1',
+          artifactTitle: 'Dashboard',
+        };
+        const activity = {
+          version: 1,
+          id: 'routine-1',
+          name: 'Update the dashboard',
+          enabled: true,
+          schedule: {
+            kind: 'cron',
+            expression: '0 12 * * *',
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_pipeline',
+            workspaceId: coworkId,
+            target: { kind: 'project' },
+            pipelineId: 'refresh',
+            pipelineSource: 'user',
+          },
+          artifactRepublish: binding,
+          createdAt: '2026-12-18T00:00:00.000Z',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          failureCount: 0,
+        } satisfies ScheduledActivity;
+        const published: string[] = [];
+        const runOutcomes: (string | null)[] = [];
+        const port = sharedArtifactsPort.createDesktopSharedArtifactsPort({
+          findActivity: (id) =>
+            Promise.resolve(id === activity.id ? activity : undefined),
+          pipelineRun: (id) =>
+            Promise.resolve(
+              id === executionId
+                ? { pipelineId: 'refresh', automationId: activity.id }
+                : undefined,
+            ),
+          signedInAccount: () => Promise.resolve(binding.accountId),
+          drivenRemotely: () => false,
+          resolveSource: (source, scope) =>
+            sharingRuntime.resolveArtifactAgentSource(source, scope),
+          // The publisher reads the source again through the daemon.
+          publisher: () => ({
+            republish: async (
+              input,
+            ): Promise<{
+              status: 'published';
+              artifact: SharedArtifact;
+            }> => {
+              const prepared = await workerSources.prepareSharedArtifactSource(
+                input.source,
+              );
+              if (input.source.type !== 'workspaceFile')
+                throw new Error(input.source.type);
+              expect(input.source).toMatchObject({
+                projectId: coworkId,
+                worktreeId: COWORK_HOME_WORKTREE_ID,
+                fileRootLocalId: COWORK_WORKSPACE_FILE_ROOT_ID,
+              });
+              expect(prepared.kind).toBe('html');
+              published.push(input.source.relativePath);
+              return {
+                status: 'published',
+                artifact: {
+                  id: binding.artifactId,
+                  title: binding.artifactTitle,
+                  latestRevision: { revisionNumber: published.length },
+                } as unknown as SharedArtifact,
+              };
+            },
+          }),
+          markRefused: () => Promise.resolve(),
+          recordPublished: () => Promise.resolve(),
+          recordRunRepublish: (_id, _executionId, notPublished) => {
+            runOutcomes.push(notPublished);
+            return Promise.resolve();
+          },
+          publishDeps: () => {
+            throw new Error('A workflow step never publishes.');
+          },
+          audiences: () => Promise.resolve({ options: [], truncated: false }),
+        });
+        const call = {
+          host: {
+            requestUserAnswers: () => Promise.resolve([]),
+            loadScriptOutput: () =>
+              Promise.resolve({ found: false, lines: [] }),
+            worktreeActionRuntime:
+              pipelineAgentActions.pipelineAgentActionRuntime({
+                ...projectFolderRun,
+                executionId,
+              }),
+          },
+          toolUseId: 'toolu_1',
+          scope: { workspaceId: coworkId, worktreeId: executionId },
+        } as unknown as Parameters<typeof port.republish>[2];
+        const republish = (
+          path: string,
+          key: string,
+        ): ReturnType<typeof port.republish> =>
+          port.republish({ source: { type: 'file', path } }, key, call);
+
+        for (const routine of ['canopy-usage-dashboard', 'ci-cost-dashboard'])
+          for (const path of [`${routine}.html`, join(home, `${routine}.html`)])
+            await expect(republish(path, path)).resolves.toMatchObject({
+              status: 'published',
+              artifactId: binding.artifactId,
+            });
+        expect(published).toEqual([
+          'canopy-usage-dashboard.html',
+          'canopy-usage-dashboard.html',
+          'ci-cost-dashboard.html',
+          'ci-cost-dashboard.html',
+        ]);
+        expect(runOutcomes).toEqual([null, null, null, null]);
+
+        // A file outside the project folder is refused, and the run hears it.
+        for (const path of [join(dataRoot, 'outside.html'), '../outside.html'])
+          await expect(republish(path, `outside:${path}`)).resolves.toEqual({
+            status: 'refused',
+            reason: 'notFound',
+          });
+        expect(published).toHaveLength(4);
+        expect(runOutcomes.slice(4)).toEqual([
+          expect.stringContaining("wasn't found"),
+          expect.stringContaining("wasn't found"),
+        ]);
+        // A scope that isn't the run's own execution keeps its worktree,
+        // and the daemon refuses a work entry the project doesn't have.
+        await expect(
+          sharingRuntime.resolveArtifactAgentSource(
+            { type: 'file', path: 'ci-cost-dashboard.html' },
+            { ...projectFolderRun, pipelineExecutionId: 'another-execution' },
+          ),
+        ).resolves.toMatchObject({ ok: false });
+        const [lastOperation, lastParams] = query.mock.calls.at(-1) ?? [];
+        expect(lastOperation).toBe('worker.sharedArtifact.source.resolve');
+        expect(lastParams).toMatchObject({
+          scope: { workspaceId: coworkId, worktreeId: executionId },
+        });
+      } finally {
+        await rm(dataRoot, { recursive: true, force: true });
+      }
+    });
+
     it('validates desktop authority and target scope before dispatching to core-daemon (fail closed)', async () => {
       const query = jest.fn<
         Promise<unknown>,
@@ -695,6 +994,47 @@ export function registerSharedArtifactSourceRouteSuite(): void {
         } as unknown as ReturnType<typeof access.getElectronDaemonConnections>),
       );
 
+      // Step each call in real 40 ms timer slices and count slices instead of
+      // reading the wall clock, so CI CPU jitter can't trip the bound. The
+      // route's 40 ms deadline timer is due no later than the slice timer
+      // that follows it, so the call settles within a slice or two however
+      // slow the machine is. The slice budget stays far below the route's
+      // 30 s default deadline, so only the configured deadline can settle the
+      // call within it, and a real hang fails here rather than as a timeout.
+      // Real timers on purpose: installing jest fake timers here leaked into
+      // later suites in daemon-route-telemetry.test.ts.
+      const DEADLINE_MS = 40;
+      const SLICE_BUDGET = 25;
+      const settleWithinSlices = async (
+        invoke: () => Promise<unknown>,
+      ): Promise<{
+        readonly settled: boolean;
+        readonly error: unknown;
+        readonly slices: number;
+      }> => {
+        const outcome: { settled: boolean; error: unknown } = {
+          settled: false,
+          error: undefined,
+        };
+        void invoke().then(
+          () => {
+            outcome.settled = true;
+          },
+          (error: unknown) => {
+            outcome.settled = true;
+            outcome.error = error;
+          },
+        );
+        let slices = 0;
+        while (!outcome.settled && slices < SLICE_BUDGET) {
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, DEADLINE_MS),
+          );
+          slices += 1;
+        }
+        return { ...outcome, slices };
+      };
+
       const baseParams = {
         scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
         source: {
@@ -706,25 +1046,24 @@ export function registerSharedArtifactSourceRouteSuite(): void {
       for (const invoke of [
         (): Promise<unknown> =>
           route.resolveSharedArtifactSourceInDaemon(baseParams, {
-            deadlineMs: 40,
+            deadlineMs: DEADLINE_MS,
           }),
         (): Promise<unknown> =>
           route.prepareSharedArtifactSourceInDaemon(baseParams, {
-            deadlineMs: 40,
+            deadlineMs: DEADLINE_MS,
           }),
         (): Promise<unknown> =>
           route.readSharedArtifactPageTitleInDaemon(baseParams, {
-            deadlineMs: 40,
+            deadlineMs: DEADLINE_MS,
           }),
       ]) {
-        const startedAt = Date.now();
-        let caught: unknown;
-        try {
-          await invoke();
-        } catch (error) {
-          caught = error;
-        }
-        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        const {
+          settled,
+          error: caught,
+          slices,
+        } = await settleWithinSlices(invoke);
+        expect(settled).toBe(true);
+        expect(slices).toBeLessThan(SLICE_BUDGET);
         expect(caught).toBeInstanceOf(CanopyOperationError);
         expect(
           (caught as { payload: { kind: string; retry?: unknown } }).payload,
@@ -749,16 +1088,14 @@ export function registerSharedArtifactSourceRouteSuite(): void {
       // Hung session acquisition is bounded too and never dispatches a query.
       const queriesBeforeAcquireHang = query.mock.calls.length;
       getConnection.mockImplementationOnce(() => new Promise(() => undefined));
-      const acquireStart = Date.now();
-      let acquireError: unknown;
-      try {
-        await route.resolveSharedArtifactSourceInDaemon(baseParams, {
-          deadlineMs: 40,
-        });
-      } catch (error) {
-        acquireError = error;
-      }
-      expect(Date.now() - acquireStart).toBeLessThan(1_000);
+      const acquire = await settleWithinSlices(() =>
+        route.resolveSharedArtifactSourceInDaemon(baseParams, {
+          deadlineMs: DEADLINE_MS,
+        }),
+      );
+      expect(acquire.settled).toBe(true);
+      expect(acquire.slices).toBeLessThan(SLICE_BUDGET);
+      const acquireError = acquire.error;
       expect(acquireError).toBeInstanceOf(CanopyOperationError);
       expect((acquireError as { payload: { kind: string } }).payload.kind).toBe(
         'deadline_exceeded',

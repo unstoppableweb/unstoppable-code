@@ -1,6 +1,9 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
 import { NewBotSetupHost } from '@/components/bots/NewBotSetupHost';
-import { useNewBotSetupActive } from '@/stores/newBotSetupStore';
+import {
+  startNewBotDraftFromProposal,
+  useNewBotSetupActive,
+} from '@/stores/newBotSetupStore';
 import { DesktopLiveShareViewer } from '@/live-share/DesktopLiveShare';
 import { useLiveShareViewerStore } from '@/live-share/live-share-viewer-store';
 import { HomeLoading } from '@/components/home/HomeLoading';
@@ -81,6 +84,7 @@ import {
 } from 'react';
 import { ImportPlanModalHost } from './components/activity/ImportPlanModal';
 import { AppAdvisorDockPage } from './components/app-advisor/AppAdvisorDockPage';
+import { useBotWorkPanelOpenRequests } from './components/bots/DesktopBotWork';
 import { AppAdvisorMinimizedBubble } from './components/app-advisor/AppAdvisorMinimizedBubble';
 import { AppAdvisorPanelShadow } from './components/app-advisor/AppAdvisorPanelShadow';
 import { AppAdvisorMainRuntimeBridge } from './components/app-advisor/AppAdvisorRuntimeBridge';
@@ -710,6 +714,8 @@ function App(): JSX.Element {
   // does (CAN-10611). Starting it closes a docked page; until main has, the
   // docked page wins.
   const newBotSetupShown = useNewBotSetupActive() && !appAdvisorDocked;
+  // A Bot chat's Open shows its Work panel beside the Bot page here.
+  useBotWorkPanelOpenRequests();
   // An open live share replaces the page in this window's content area, over
   // the Orchestrator page too (CAN-10474).
   const liveShareOpen = useLiveShareViewerStore((s) => s.openGrantId !== null);
@@ -1573,6 +1579,14 @@ function App(): JSX.Element {
     return window.api.appAdvisor.onWorkflowDraftOpen(({ botId }) => {
       openOrchestratorWorkflowDraft(botId);
     });
+  }, []);
+
+  // CAN-10626: Set up on a chat's create proposal opens the New Bot setup
+  // here, prefilled with what main checked.
+  useEffect(() => {
+    return window.api.appAdvisor.onNewBotSetupOpen(
+      startNewBotDraftFromProposal,
+    );
   }, []);
 
   // Privacy opt-in links (CAN-3383) open a confirmation sheet; receipt never

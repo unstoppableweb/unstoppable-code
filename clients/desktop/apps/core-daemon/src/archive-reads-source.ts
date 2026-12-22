@@ -63,6 +63,9 @@ import { portableDaemonArchivedTab } from './chat-host-transcript-projection';
 
 const APPEND_INTENT_FILENAME = '.append-intent.json';
 
+// Keep the daemon archive reader and writer on one disk contract.
+export { isArchivedContainerManifest } from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
+
 function parseAppendIntent(value: unknown):
   | {
       readonly createdAt: string;
@@ -687,7 +690,7 @@ const IMAGE_DIFF_MIME_MAP: Readonly<Record<string, string>> = {
   '.avif': 'image/avif',
 };
 
-type ArchivedManifest = Awaited<
+export type ArchivedManifest = Awaited<
   ReturnType<typeof readArchivedContainerManifestFile>
 >;
 type ArchivedManifestV2 = Extract<ArchivedManifest, { version: 2 }>;

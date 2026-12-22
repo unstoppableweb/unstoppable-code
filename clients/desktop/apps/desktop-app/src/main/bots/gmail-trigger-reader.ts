@@ -8,6 +8,7 @@
 // ---------------------------------------------------------------------------
 
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import { WorkerAgentHelperConnectorReadParamsSchema } from '@canopy/protocol/canopy-core';
 import type { StructuredHelperUsage } from '@canopy/core-runtime/node/agent/helpers';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import { classifyAgentFailure } from '@canopy/execution-engine/agent-failures';
@@ -114,8 +115,16 @@ function initEvent(events: readonly unknown[]): Record<string, unknown> | null {
   return null;
 }
 
-/** Whether the next read's launch accepts `entry` in its deny list. */
+/** Whether the next read's launch and wire schema both accept `entry`. */
 function isAcceptedDenyEntry(entry: string): boolean {
+  if (
+    !WorkerAgentHelperConnectorReadParamsSchema.safeParse({
+      tool: GMAIL_SEARCH_THREADS_TOOL,
+      disallowedTools: [entry],
+    }).success
+  ) {
+    return false;
+  }
   try {
     assertConnectorRead({
       tool: GMAIL_SEARCH_THREADS_TOOL,
@@ -280,7 +289,7 @@ export async function readGmailTriggerMail(
       userMessage: userMessage(search),
       schema: ANSWER_SCHEMA,
       isResult: isAnswer,
-      disallowedTools: input.disallowedTools,
+      disallowedTools: input.disallowedTools.filter(isAcceptedDenyEntry),
       onEvent: (event) => {
         events.push(event);
       },

@@ -1,12 +1,12 @@
 // ---------------------------------------------------------------------------
 // One structured helper call for a Bot task (CAN-9946 avatar, CAN-10030 share
-// fix) on this computer's small-tasks helper model:
+// fix, CAN-10625 New Bot job) on this computer's small-tasks helper model:
 // `preferences.branchNamingModel`, its organization policy check,
 // report-only, no tools, no MCP, no project settings. Nothing here writes.
 //
-// Each task keeps its own prompt, schema and reply check. Both kinds are in
-// `HELPER_DAEMON_KINDS` (CAN-9909 H): core-daemon runs them, except on an
-// account proxy, model gateway or AI Credits route, which only main can run.
+// Each task keeps its own prompt, schema and reply check. Every kind is in
+// `HELPER_DAEMON_KINDS` (CAN-9909 H). Core-daemon runs all three even when
+// the owner must lease a loopback broker route for this invocation.
 // Main reads the inputs only it holds (preferences, work owner, policy,
 // whether a route can pay) and sends the rest as plain data; the reply's
 // answers are checked here.
@@ -30,6 +30,7 @@ const SCOPE = { workspaceId: APP_ADVISOR_PROJECT_ID } as const;
 const BOT_HELPER_KIND = {
   avatar: 'bot_avatar_generation',
   shareFix: 'bot_share_fix',
+  jobSuggestion: 'bot_job_suggestion',
 } as const;
 
 export interface BotHelperRequest<T> {
@@ -73,7 +74,7 @@ export async function checkBotHelperModel(
 }
 
 /**
- * The model call, on core-daemon or on main's own route: the checked reply,
+ * The daemon model call returns the checked reply,
  * `null` without one, or `policy_blocked`. Throws on no billing source,
  * abort, a daemon that cannot run it, or provider failure.
  */
@@ -81,6 +82,7 @@ export async function runBotHelper<T>(
   request: BotHelperRequest<T>,
   abortController: AbortController,
 ): Promise<T | null | 'policy_blocked'> {
+  abortController.signal.throwIfAborted();
   const preferences = await readPreferencesFile();
   const model = preferences.branchNamingModel;
   const admitted = await admitModel(model);

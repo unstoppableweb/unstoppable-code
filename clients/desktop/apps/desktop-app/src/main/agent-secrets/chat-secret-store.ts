@@ -306,6 +306,26 @@ function isInsideFolder(folder: string, path: string): boolean {
   );
 }
 
+/**
+ * The forgotten record's format, still 1 so an earlier release (which reads
+ * no other version, and ignores fields it doesn't know) can read it back.
+ * A record written with `datedLosses` flags its memory-only markers, to be
+ * dated as lost at the next start, and keeps each chat's latest loss; one
+ * without it, from an earlier release, did neither, so its times are
+ * re-dated on load.
+ */
+const FORGOTTEN_FILE_VERSION = 1;
+
+/**
+ * The forgotten record's stand-in for values a damaged store lost, whose
+ * chats it can't name. Not a chat: only the store-wide window reads it.
+ */
+const DAMAGED_STORE_LOSS_SCOPE: ChatSecretScope = {
+  projectId: 'agent-secrets',
+  worktreeId: 'damaged-store',
+  chatId: 'lost-values',
+};
+
 function validScope(value: unknown): value is ChatSecretScope {
   return (
     isRecord(value) &&
@@ -463,9 +483,9 @@ export class ChatSecretStore {
       if (isMissingFileError(error)) {
         // The paths file is written first and removed last, so one left
         // without the store means the store was lost: its files are marked
-        // lost, like a damaged store's.
-        await this.readLostRegistrations();
-        if (this.secretFiles.size) {
+        // lost, like a damaged store's, and so are its chats' values, even
+        // with no file registered.
+        if (await this.readLostRegistrations()) {
           logMainProcessWarn('[agent-secrets] Chat secrets file is missing');
           this.damaged = true;
         }
@@ -630,11 +650,27 @@ export class ChatSecretStore {
    */
   private async writeForgotten(): Promise<void> {
     if (this.forgottenUnreadable) return;
-    if (!this.forgotten.size && !this.volatile.size) return;
     const at = this.now();
+    // Any write while the store is damaged may replace or remove it, losing
+    // the only sign of its lost values: they are recorded as one loss first.
+    if (this.damaged) this.noteForgotten(DAMAGED_STORE_LOSS_SCOPE, at);
+    // A chat whose memory-only values all went this session (whatever else
+    // it still holds) lost them then: recorded once at that time, not again
+    // at every later write or start.
+    for (const [key, scope] of [...this.volatile])
+      if (!this.holdsMemoryValue(key)) {
+        this.volatile.delete(key);
+        if (!this.forgotten.has(key)) this.noteForgotten(scope, at);
+      }
+    if (!this.forgotten.size && !this.volatile.size) return;
     const records = [
       ...this.forgotten.values(),
-      ...[...this.volatile.values()].map((scope) => ({ scope, at })),
+      // Held in memory: lost at the next start, which dates them on load.
+      ...[...this.volatile.values()].map((scope) => ({
+        scope,
+        at,
+        memory: true,
+      })),
     ];
     const folder = dirname(this.filePath());
     const created = await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -647,8 +683,22 @@ export class ChatSecretStore {
     await syncDirectory(dirname(folder));
     await writeFileAtomically(
       this.forgottenPath(),
-      `${JSON.stringify({ version: 1, records })}\n`,
+      `${JSON.stringify({
+        version: FORGOTTEN_FILE_VERSION,
+        datedLosses: true,
+        records,
+      })}\n`,
       { encoding: 'utf8', mode: 0o600, durable: true },
+    );
+  }
+
+  /** Whether the chat still holds a value kept in memory only. */
+  private holdsMemoryValue(key: string): boolean {
+    const chat = this.chats.get(key);
+    return (
+      chat !== undefined &&
+      ([...chat.secrets.values()].some((e) => e.memoryValue !== undefined) ||
+        chat.retired.some(({ entry }) => entry.memoryValue !== undefined))
     );
   }
 
@@ -676,18 +726,37 @@ export class ChatSecretStore {
       value = null;
     }
     const items =
-      isRecord(value) && value.version === 1 && Array.isArray(value.records)
+      isRecord(value) &&
+      value.version === FORGOTTEN_FILE_VERSION &&
+      Array.isArray(value.records)
         ? value.records
         : null;
     if (!items) this.forgottenUnreadable = true;
+    // An earlier release dated a memory-only marker at its write and kept a
+    // chat's first loss, not its latest: its times can't be trusted, so its
+    // records are dated at this load, once, and written back flagged so a
+    // later load keeps that date. So are memory-only markers.
+    const migrating = isRecord(value) && value.datedLosses !== true;
+    let redated = false;
     for (const item of items ?? [])
       if (
         isRecord(item) &&
         validScope(item.scope) &&
         typeof item.at === 'number'
-      )
-        this.noteForgotten(item.scope, item.at);
-      else this.forgottenUnreadable = true;
+      ) {
+        // Values held only in memory were lost when the app last stopped:
+        // dated now, at this start, however long ago the marker was written.
+        const redate = migrating || item.memory === true;
+        redated ||= redate;
+        this.noteForgotten(item.scope, redate ? this.now() : item.at);
+      } else this.forgottenUnreadable = true;
+    if (redated && !this.forgottenUnreadable)
+      try {
+        await this.writeForgotten();
+      } catch {
+        // Kept in memory; the next load dates them again, which only holds
+        // the window longer.
+      }
   }
 
   /**
@@ -695,14 +764,15 @@ export class ChatSecretStore {
    * from the registrations file and marked as having lost their values. Only
    * a missing registrations file means none were registered; one that can't
    * be read or parsed, or holds a record it can't read, rejects, so the load
-   * fails and views of those files stay unavailable.
+   * fails and views of those files stay unavailable. Resolves whether the
+   * registrations file was there.
    */
-  private async readLostRegistrations(): Promise<void> {
+  private async readLostRegistrations(): Promise<boolean> {
     let raw: string;
     try {
       raw = await (this.options.readFile ?? readUtf8)(this.registrationsPath());
     } catch (error) {
-      if (isMissingFileError(error)) return;
+      if (isMissingFileError(error)) return false;
       logMainProcessWarn('[agent-secrets] Could not read secrets file paths');
       throw error;
     }
@@ -732,6 +802,7 @@ export class ChatSecretStore {
         lost: true,
       });
     }
+    return true;
   }
 
   /**
@@ -758,9 +829,37 @@ export class ChatSecretStore {
     );
   }
 
+  /**
+   * Whether any chat's values were forgotten within the last `withinMs`
+   * (or a retired value is past its expiry): another chat holding that
+   * context, a fork say, may still repeat one, and nothing redacts it now.
+   */
+  anyValuesForgottenWithin(withinMs: number): boolean {
+    const now = this.now();
+    if (this.forgottenUnreadable) return true;
+    for (const { at } of this.forgotten.values())
+      if (at >= now - withinMs) return true;
+    for (const chat of this.chats.values())
+      if (chat.retired.some((r) => r.entry.expiresAt <= now)) return true;
+    return false;
+  }
+
+  /**
+   * A damaged store repaired by new secrets lost values of chats it can't
+   * name: recorded, durably, as one store-wide loss before the damage flag
+   * clears (`writeForgotten` notes it), so redaction's gaps stay covered for
+   * the window ({@link anyValuesForgottenWithin}). `persist` writes it first
+   * too, before it replaces or removes a damaged store.
+   */
+  private async noteDamageRepaired(): Promise<void> {
+    if (this.damaged) await this.writeForgotten();
+  }
+
+  /** Records a chat's values as forgotten at `at`, keeping the latest loss. */
   private noteForgotten(scope: ChatSecretScope, at: number): void {
     const key = chatKey(scope);
-    if (!this.forgotten.has(key))
+    const known = this.forgotten.get(key);
+    if (!known || known.at < at)
       this.forgotten.set(key, {
         scope: {
           projectId: scope.projectId,
@@ -1208,6 +1307,12 @@ export class ChatSecretStore {
         });
       if (!encrypted && !prepared.some(([name]) => previous.has(name))) {
         // The person provided secrets again since a damaged store lost them.
+        try {
+          await this.noteDamageRepaired();
+        } catch (error) {
+          restore();
+          throw error;
+        }
         this.damaged = false;
         this.notify(chat.scope, 'values');
         return undo;
@@ -1375,6 +1480,10 @@ export class ChatSecretStore {
         const values = found.values.filter(
           ({ entry }) => entry.expiresAt > now,
         );
+        // Values leaving redaction are a loss for the chat that wrote them:
+        // a copy, or an agent's context, may still hold them.
+        if (values.length < found.values.length)
+          this.noteForgotten(found.scope, now);
         if (!values.length && !found.lost) {
           this.secretFiles.delete(path);
           continue;
@@ -1394,13 +1503,16 @@ export class ChatSecretStore {
         }
         // A file whose values were lost has none to keep for redaction.
         if (record.lost) {
+          this.noteForgotten(record.scope, now);
           this.secretFiles.delete(path);
           continue;
         }
         if (record.goneAt === undefined)
           this.secretFiles.set(path, { ...record, goneAt: now });
-        else if (record.goneAt + CHAT_SECRET_TTL_MS <= now)
+        else if (record.goneAt + CHAT_SECRET_TTL_MS <= now) {
+          this.noteForgotten(record.scope, now);
           this.secretFiles.delete(path);
+        }
       }
       for (const scope of changed) this.notify(scope, 'values');
       return swept;
@@ -1601,6 +1713,11 @@ export class ChatSecretStore {
           SECRET_FILE_MAX_VALUES
       )
         throw new SecretFileFullError();
+      // Another chat taking over a file whose values were lost: the lost
+      // values were the earlier chat's, recorded as its loss now (written by
+      // `persist` first), before the record names only the new one.
+      if (record?.lost && chatKey(record.scope) !== chatKey(scope))
+        this.noteForgotten(record.scope, this.now());
       const next: SecretFileRecord = {
         scope: {
           projectId: scope.projectId,
@@ -1664,8 +1781,11 @@ export class ChatSecretStore {
           ? item
           : { name: item.name, entry: { ...item.entry, expiresAt: retireAt } },
       );
-      // The file the replace installed no longer holds lost values.
+      // The file the replace installed no longer holds lost values. They
+      // leave redaction's reach now, though an agent may still hold one:
+      // a loss now, written (by `persist`) before the mark clears on disk.
       const installed: SecretFileRecord = { ...record, values: next };
+      if (record.lost) this.noteForgotten(record.scope, this.now());
       delete installed.lost;
       this.secretFiles.set(absolutePath, installed);
       await this.persist();

@@ -43,6 +43,11 @@ export interface HostedClaudeFacts {
   };
   readonly defaultProfile?: boolean;
   readonly equivalentCredentials?: boolean;
+  /**
+   * The Claude session the chat's own tab stores (absent or null for none).
+   * A launch may resume or fork only that one, and names none without it.
+   */
+  readonly providerSessionId?: string | null;
 }
 
 export type HostedClaudeRefusal =
@@ -64,6 +69,25 @@ export type HostedClaudeRefusal =
   | 'hosted_session_unsupported';
 
 /**
+ * The Claude sessions the gate admits (CAN-9909, for the CAN-9908 send
+ * launch): a new session, a resume of the chat's stored session, a
+ * whole-history fork of it, or a fork whose source had no session (a new
+ * session that says it was forked). Never a Codex seed, a point-in-time fork
+ * or open tool results: only main composes those yet.
+ */
+export function isAdmittedClaudeSession(
+  session: WorkerAgentTurnLaunch['session'],
+): boolean {
+  const { providerSessionId, reconstructionSeedId, fork } = session;
+  if (reconstructionSeedId !== null) return false;
+  if (fork === null) return true;
+  if (fork.resumeAt !== null || fork.toolResults !== null) return false;
+  return providerSessionId !== null
+    ? fork.forkSession === true && fork.startsFresh === null
+    : fork.forkSession === null && fork.startsFresh === true;
+}
+
+/**
  * The turn's refusal, or null once it is admitted: only with complete facts
  * and a Claude turn harness composed in the host. Never consult a broker,
  * open a store or start an SDK here.
@@ -82,12 +106,7 @@ export function hostedClaudeRefusal(
   )
     return 'harness';
   const { session, billing, capabilities } = launch;
-  if (
-    session.providerSessionId !== null ||
-    session.reconstructionSeedId !== null ||
-    session.fork !== null
-  )
-    return 'session';
+  if (!isAdmittedClaudeSession(session)) return 'session';
   if (launch.surface !== 'worktree') return 'surface';
   if (
     !facts ||
@@ -98,6 +117,9 @@ export function hostedClaudeRefusal(
     facts.scope.chatId !== params.scope.chatId
   )
     return 'scope';
+  // A resume or fork names the chat's own stored session, never another.
+  if ((facts.providerSessionId ?? null) !== session.providerSessionId)
+    return 'session';
   if (
     facts.owner !== 'personal' ||
     (launch.executionContext !== null && launch.executionContext !== 'personal')
@@ -114,8 +136,8 @@ export function hostedClaudeRefusal(
   if (!facts.modelPermitted) return 'model';
   if (launch.prompt.blocks.some((block) => block.type === 'attachment'))
     return 'attachment';
-  if (launch.mode.planMode || launch.mode.codexProposalMode !== null)
-    return 'plan_mode';
+  // Plan mode runs: the harness holds the CLI in its plan permission mode.
+  if (launch.mode.codexProposalMode !== null) return 'plan_mode';
   if (
     capabilities.applyGlobalPluginDefaults !== false ||
     params.materializationId !== null
@@ -123,8 +145,9 @@ export function hostedClaudeRefusal(
     return 'plugins';
   if (launch.delegation !== null && launch.delegation.mode !== 'off')
     return 'delegation';
+  // The deferred-tools permission crosses as the chat set it, true or false.
   if (
-    capabilities.deferredToolsAllowed !== false ||
+    capabilities.deferredToolsAllowed === null ||
     capabilities.codeGraphToolsAdvertised ||
     capabilities.rtkEnabled
   )

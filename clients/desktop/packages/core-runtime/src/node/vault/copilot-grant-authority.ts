@@ -75,13 +75,15 @@ function retiredLineage(
           epoch: completed.epoch,
         },
         phase: 'retired',
+        successorGeneration: null,
       }
     : undefined;
 }
 /**
  * The cancelled successor's own disabled receipt, committed with its
  * cancellation. Undefined keeps the witness predecessor: the receipt that
- * survives when the successor was never prepared.
+ * survives when the successor was never prepared, or whose nonce is not the
+ * one minted with the setup intent.
  */
 function cancelledLineage(
   witness: CopilotSetupLineageWitness | null | undefined,
@@ -94,8 +96,9 @@ function cancelledLineage(
 ): CopilotSetupLineageWitness | undefined {
   const parsed = CopilotHostSelectionSchema.safeParse(receipt);
   if (!witness || !parsed.success) return undefined;
-  const { identity, pin, state } = parsed.data;
+  const { identity, pin, pinGeneration, state } = parsed.data;
   return state === 'disabled' &&
+    pinGeneration === witness.successorGeneration &&
     cancelled.origin === 'setup' &&
     identity.origin === 'setup' &&
     witness.successor.operationId === cancelled.operationId &&
@@ -1961,6 +1964,7 @@ export function createCopilotVaultGrantAuthority(
             predecessor,
             successor: { operationId: m.operationId, epoch: m.epoch },
             phase: 'creating',
+            successorGeneration: randomUUID(),
           };
         }
         const supersededSetups = [...setupClosures.keys()];

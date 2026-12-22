@@ -48,8 +48,8 @@ function leaseMapFor(sender: WebContents): Map<string, () => void> {
 /**
  * Registers the `tracked-plans:file-visibility` handler that lets a plan
  * document/diagram view (or the plan-explore takeover) tell
- * {@link PlanFileSyncService} it is on screen, so the plan's working file is
- * checked for agent edits while shown and the shared slow poll keeps running.
+ * the daemon it is on screen. The daemon schedules file checks and decides
+ * whether the sampled working copy can become a revision.
  * Leases are tracked per sending `WebContents` and released in bulk when that
  * renderer is destroyed, its process is gone, or its main frame navigates to
  * a new document — see {@link leaseMapFor}. Ignored for scopes without

@@ -192,6 +192,35 @@ export async function mkdirConfined(
   }
 }
 
+/**
+ * CAN-9911 SEC C1: the creation record of a folder a writer has just created
+ * with exactly `files` in it, as {@link rollBackInstall} verifies it: the
+ * folder goes only while it still holds exactly these files, unchanged.
+ */
+export async function recordCreatedFolder(
+  directory: string,
+  files: readonly string[],
+): Promise<RecordedFolderCreation> {
+  const id = await statDir(directory);
+  const recorded = new Map<string, RecordedFileWrite>();
+  for (const rel of files) {
+    const file = path.join(directory, rel);
+    const read = await readRegularFileWithIdentity(file);
+    if (!read) throw new Error('Skill folder file is not a regular file');
+    const { dev, ino, birthtimeNs, ctimeNs, mtimeNs, sha256: h } = read;
+    recorded.set(rel, {
+      file,
+      dev,
+      ino,
+      birthtimeNs,
+      ctimeNs,
+      mtimeNs,
+      sha256: h,
+    });
+  }
+  return { directory, ...id, files: recorded, subfolders: new Map() };
+}
+
 export async function readRegularFileWithIdentity(
   p: string,
 ): Promise<VerifiedFileRead | null> {

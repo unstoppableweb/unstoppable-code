@@ -1,3 +1,7 @@
+import { appAdvisorHomeDir } from '@canopy/core-runtime/node/app-advisor';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { WORKER_PIPELINE_OWNER_SERVED_REVISIONS } from '@canopy/protocol/canopy-core';
+import type { DaemonBotToolCheck } from './agent-claude-bot-tools';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import { createCoreBotsApprovalsModule } from '@canopy/core-runtime/node/bots/approvals-module';
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
@@ -15,6 +19,7 @@ const BOT_APPROVAL_OWNER_DEADLINE_MS = 30_000;
  */
 export function createDaemonBotsApprovalsModule(options: {
   readonly dataRoot: string;
+  readonly bindBotTools?: (check: DaemonBotToolCheck) => void;
   readonly botsBundle: DaemonBotsCoreBundle;
   readonly brand: {
     readonly displayName: string;
@@ -31,6 +36,44 @@ export function createDaemonBotsApprovalsModule(options: {
     isEnabled: options.botsBundle.gate.isEnabled,
     refreshEnabled: options.botsBundle.gate.refresh,
     brand: options.brand,
+    botTools: {
+      cwd: (botId) =>
+        botId === APP_ADVISOR_BOT_ID
+          ? appAdvisorHomeDir(options.dataRoot)
+          : options.botsBundle.core.home.customBotHomeDir(botId),
+      approvalsChanged: (chat) => {
+        // Presentation only. The locked row is already authoritative.
+        void raiseBotOwnerRequest(
+          owner,
+          { action: 'owner.bots.approvalsChanged', chat },
+          10_000,
+        ).catch(() => undefined);
+      },
+      readFacts: async (chat) => {
+        const action = 'owner.bots.toolFacts';
+        if (
+          !owner?.broker.servesOwner(
+            action,
+            WORKER_PIPELINE_OWNER_SERVED_REVISIONS[action],
+          ) ||
+          !owner.broker.servesOwner(
+            'owner.bots.approvalsChanged',
+            WORKER_PIPELINE_OWNER_SERVED_REVISIONS[
+              'owner.bots.approvalsChanged'
+            ],
+          )
+        )
+          throw new Error('Bot tool facts are unavailable.');
+        const answer = await raiseBotOwnerRequest(
+          owner,
+          { action, chat },
+          20_000,
+        );
+        if (answer.kind !== 'bots.toolFacts')
+          throw new Error('Unexpected Bot tool facts.');
+        return answer.facts;
+      },
+    },
     deliverWatcherMessage: async (message) => {
       const answer = await raiseBotOwnerRequest(
         owner,
@@ -46,6 +89,7 @@ export function createDaemonBotsApprovalsModule(options: {
     },
   });
 
+  options.bindBotTools?.(composed.checkTool);
   let stopped = false;
   let unsubscribe: (() => void) | null = null;
   if (owner) {

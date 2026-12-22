@@ -1,4 +1,6 @@
 /**
+ * @jest-environment-options {"releaseFinishedTests": true}
+ *
  * CAN-8128 golden: an agent proposes a Bot change with bots.propose, Electron
  * main records it, and only the person's accept changes a Bot. Covers the
  * proposal record (main-owned file, bounds, expiry, crash replay), the
@@ -14,6 +16,7 @@
  * CAN-10159 (S7a): the "Waiting for you" row's words come only from closed
  * tables and the store's state; the stored call shows only as Details.
  */
+import { createBotPauseService, type BotPauseService } from '../bot-pause';
 import { APP_ADVISOR_ACTION_DISPOSITIONS } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import {
   BOT_ACTION_CLASSES,
@@ -54,6 +57,7 @@ import {
   botModeExceptionsFrom,
   botCallFingerprint,
   botModeHarnessRefusal,
+  botModeOrgLimitHoldsExceptions,
   botModeRefusal,
   botModeStepRefusal,
   botModeStepRequiredMode,
@@ -122,6 +126,7 @@ import type {
   PersistedChatTab,
 } from '@canopy/agent-transcript/chat-state/types';
 import {
+  hydrateChatTurnState,
   initialChatTurnState,
   reduceChatTurn,
   serializeChatTurnState,
@@ -246,7 +251,15 @@ import {
   botEditRequest,
   botIdentityDraft,
   botPinsAfter,
+  botPinsOutsideScope,
+  botScopePinProjects,
+  deriveBotsList,
+  needsBotScopeChoice,
+  type BotScopeFacts,
   editBotPins,
+  scopeBots,
+  suggestBotScope,
+  viewBotScope,
 } from '@canopy/app-state/bots';
 import {
   WAKE_CHECK_HIDDEN_DISPLAY,
@@ -257,6 +270,24 @@ import {
   type BotWakeCheckRoutine,
 } from '@canopy/core-runtime/node/bots/wake-check';
 import type * as BotRegistryStoreModule from '@canopy/core-runtime/node/bots/registry-store';
+import {
+  botPinsInScope,
+  resolveBotScope,
+  type BotScopeEvidence,
+} from '@canopy/protocol/bots/bot-scope';
+import {
+  BotOwnerScopeSchema,
+  type BotRecord as RegistryBotRecord,
+} from '@canopy/protocol/canopy-core';
+import {
+  keepPinsInBotScope,
+  readBotModeContext,
+  readBotModeNoLift,
+  resolveBotOwnerScope,
+  scopeBotMove,
+  scopeNewBot,
+  type BotOwnerScopeDeps,
+} from '../bot-owner-scope';
 import { createBotProposalHandlers } from '../../ipc/bot-proposals';
 import { createBotDecisionOverrideHandler } from '../../ipc/bot-decision-override';
 import { createBotApprovalHandlers } from '../../ipc/bot-approvals';
@@ -289,6 +320,21 @@ import {
   parseBotDecision,
 } from '@canopy/desktop-shared/lib/bot-decisions';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
+import {
+  BOT_CHECK_IN_NOTICE_KIND,
+  createBotCheckInService,
+  type BotCheckInCandidate,
+} from '@canopy/core-runtime/node/bots/work-check-ins';
+import { createCoreBotsWorkModule } from '@canopy/core-runtime/node/bots/work-module';
+import {
+  BotWorkListResultSchema,
+  DEFAULT_BOT_ACTIVE_HOURS,
+} from '@canopy/protocol/canopy-core';
+import {
+  BOT_QUIET_TURN_STAMP,
+  readBotQuietTurnStamp,
+} from '@canopy/agent-transcript/lib/bot-silence';
+import { stampQuietCheckIn } from '../quiet-check-in';
 import {
   createBotApprovalStore,
   type BotApprovalStore,
@@ -331,7 +377,10 @@ import {
 import { segmentCleanSteps } from '../../../renderer/src/components/chat/tool-step-groups';
 import type { DisplayMessage } from '../../../renderer/src/components/chat/types';
 import { mergeToolResults } from '@canopy/agent-transcript/lib/message-transforms';
-import { buildBotIdentityTurnBlock } from '../identity-block';
+import {
+  buildBotIdentityTurnBlock,
+  resolveBotTurnIdentity,
+} from '../identity-block';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import type { IpcMainInvokeEvent } from 'electron';
 import {
@@ -342,6 +391,7 @@ import { MAX_AUTOMATION_IF_COMMAND_CHARS } from '@canopy/desktop-shared/lib/auto
 import type { BotApprovalRow, BotRecord } from '@canopy/protocol/canopy-core';
 import type { ApprovalCheck } from '@canopy/desktop-shared/types';
 import {
+  BotTriggersGetResultSchema,
   isBotModeExceptable,
   WorkerPipelineOwnerRequestSchema,
 } from '@canopy/protocol/canopy-core';
@@ -377,7 +427,9 @@ import { AgentSenderContextError as DesktopAgentSenderContextError } from '../..
 import { DiscoveryError as DesktopDiscoveryError } from '../../project-discovery/errors';
 import { PrimaryChatProtectedError as DesktopPrimaryChatProtectedError } from '../primary-chat';
 import type * as DaemonBotsRouteModule from '../../lib/daemon-bots-route';
+import type * as BotOwnerScopeModule from '../bot-owner-scope';
 import * as RegistryStoreModule from '../store-runtime';
+import * as DaemonOwnerModule from '../../canopy-runtime/electron-daemon-owner';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
@@ -391,10 +443,13 @@ import {
   BOT_APPROVAL_LIMITS,
   BotApprovalFileSchema,
   BotGlyphSchema,
+  botProposalSetUpCreateKey,
   BotProposalAnswerResultSchema,
   BotProposalViewSchema,
   BOT_MONITOR_TITLE_MAX,
   BOT_THEME_COLORS,
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
   CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
   type BotApprovalRequest,
   type BotMonitorsListResult,
@@ -438,6 +493,7 @@ import {
 } from '@canopy/core-runtime/node/bots/proposal-store';
 import {
   BOT_PROPOSAL_MAX_OPEN_PER_CHAT,
+  BOT_PROPOSAL_TTL_MS,
   runBotProposalAnswer,
   type BotProposalService,
 } from '@canopy/core-runtime/node/bots/proposals';
@@ -456,6 +512,9 @@ import {
   type BotProposalNoticeMessage,
 } from '@canopy/core-runtime/node/bots/proposal-notices';
 import { BOT_PROPOSAL_BRIEF_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
+import { readNewBotSetupRequest } from '../new-bot-setup-request';
+import type * as BotCreateModule from '../../ipc/bot-create';
+import { deliverDeepLink } from '../../deep-link/deep-link-delivery';
 import { createRequire } from 'node:module';
 import { createServer, request, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -495,6 +554,20 @@ jest.mock('../../lib/bot-proposals-lazy', (): object => {
 let mockBotProposalsLoader: BotProposalsLazy.BotProposalsLogicLoader | null =
   null;
 
+// CAN-10693: every desktop runtime a fixture makes registers a hook to run
+// when main quits, and main keeps each one until the quit. No case here
+// quits main, but a hook made while a case's isolated registry is loaded
+// keeps that registry (about 500 MB) in this worker's heap until the file
+// ends, so this file's main keeps no quit hook. A case's own registry still
+// loads the real module, or the case's own mock of it.
+const ignoredQuitHooks = jest
+  .spyOn(DaemonOwnerModule, 'onDaemonOwnerQuit')
+  .mockImplementation((): void => undefined);
+afterEach(() => {
+  // The spy's record of a hook would keep it as long as main would.
+  ignoredQuitHooks.mockClear();
+});
+
 /**
  * CAN-9913: Jest keeps every test function, and with it the describe scope it
  * was written in, until this file ends. A describe that loads an isolated
@@ -513,6 +586,25 @@ function releaseIsolatedRegistriesAfterAll(): void {
   afterAll(() => {
     jest.clearAllMocks();
   });
+}
+
+/**
+ * CAN-10693: main's logger, quiet, for a test that loads an isolated registry.
+ * A module of this file's registry that imports the logger while the mock is
+ * on keeps this mock until the file ends, so it is made here: made inside a
+ * test, it would keep that test's scope and the registry the test loaded.
+ * A test that reads the warnings sets `sink`, and clears it when done.
+ */
+const mainProcessWarnings: { sink: ((message: string) => void) | null } = {
+  sink: null,
+};
+function quietMainProcessLogging(): object {
+  return {
+    ...jest.requireActual<object>('../../lib/main-process-logging'),
+    logMainProcessWarn: (message: string): void => {
+      mainProcessWarnings.sink?.(message);
+    },
+  };
 }
 
 describe('Bot proposals (CAN-8128)', () => {
@@ -2089,8 +2181,8 @@ describe('Always allow Bot changes (CAN-9953)', () => {
   });
 });
 
-describe("The default Bot's avatar and name over bots:edit (IPC_CHANNELS.botsEdit, CAN-10020, CAN-10062)", () => {
-  it("edits only its avatar and name: description and pins stay, a stale revision is refused, and it can't be deleted", async () => {
+describe("The default Bot's avatar, name and pins over bots:edit (IPC_CHANNELS.botsEdit, CAN-10020, CAN-10062, CAN-10646)", () => {
+  it("edits its avatar, name and pinned projects: description stays, a stale revision is refused, and it can't be deleted", async () => {
     const f = fixture();
     const handlers = createBotSettingsHandlers({
       isTrustedSender: () => true,
@@ -2124,17 +2216,19 @@ describe("The default Bot's avatar and name over bots:edit (IPC_CHANNELS.botsEdi
         idempotencyKey: `default-avatar-${key}`,
         ...fields,
       });
-    // Anything but the avatar and name is refused, even beside a new avatar.
-    for (const [key, fields] of Object.entries({
-      description: { description: 'Helps', glyph: rocket },
-      pins: { pins: [PROJECT], glyph: rocket },
-      none: {},
-    })) {
-      expect(await edit(before.revision, fields, key)).toEqual({
-        ok: false,
-        reason: 'default_bot_protected',
-      });
-    }
+    // Its description is the Orchestrator settings', even beside a new
+    // avatar; an edit that changes nothing is invalid, as for any Bot.
+    expect(
+      await edit(
+        before.revision,
+        { description: 'Helps', glyph: rocket },
+        'description',
+      ),
+    ).toEqual({ ok: false, reason: 'default_bot_protected' });
+    expect(await edit(before.revision, {}, 'none')).toEqual({
+      ok: false,
+      reason: 'invalid_input',
+    });
     const saved = await edit(before.revision, { glyph: rocket }, 'icon');
     expect(saved).toMatchObject({ ok: true, bot: { glyph: rocket } });
     const after = await defaultBot();
@@ -2146,6 +2240,17 @@ describe("The default Bot's avatar and name over bots:edit (IPC_CHANNELS.botsEdi
       glyph: rocket,
       revision: before.revision + 1,
     });
+    // CAN-10646: its pinned projects save as a custom Bot's, and clear.
+    const pinned = await edit(after.revision, { pins: [PROJECT] }, 'pins');
+    expect(pinned).toMatchObject({
+      ok: true,
+      bot: { kind: 'default', pins: [{ projectId: PROJECT }] },
+    });
+    expect((await defaultBot()).pins.map((pin) => pin.projectId)).toEqual([
+      PROJECT,
+    ]);
+    const unpinned = await edit(after.revision + 1, { pins: [] }, 'unpin');
+    expect(unpinned).toMatchObject({ ok: true, bot: { pins: [] } });
     // A Save from a dialog opened before that change is refused.
     expect(
       await edit(before.revision, { glyph: { kind: 'default' } }, 'stale'),
@@ -2153,7 +2258,11 @@ describe("The default Bot's avatar and name over bots:edit (IPC_CHANNELS.botsEdi
     expect((await defaultBot()).glyph).toEqual(rocket);
     // Reset puts the default mark back.
     expect(
-      await edit(after.revision, { glyph: { kind: 'default' } }, 'reset'),
+      await edit(
+        (await defaultBot()).revision,
+        { glyph: { kind: 'default' } },
+        'reset',
+      ),
     ).toMatchObject({ ok: true, bot: { glyph: { kind: 'default' } } });
     expect(
       await handlers.remove(event, { botId: APP_ADVISOR_BOT_ID }),
@@ -2163,6 +2272,57 @@ describe("The default Bot's avatar and name over bots:edit (IPC_CHANNELS.botsEdi
       name: before.name,
       deletedAt: null,
     });
+  });
+
+  it("reads any Bot's triggers over bots:settings:load {kind: 'triggers'}, the default Bot's included; untrusted senders and Bots off are refused (CAN-10646)", async () => {
+    const asked: unknown[] = [];
+    // As core.bots.triggers.get answers: parsed by its result schema, and
+    // with no answersTelegram for the default Bot.
+    const answer = (botId: string): unknown =>
+      BotTriggersGetResultSchema.parse({
+        triggers: {
+          linear: null,
+          github: null,
+          webhook: { events: { call: true }, webhookId: 'hook_1' },
+          gmail: null,
+        },
+        ...(botId === APP_ADVISOR_BOT_ID ? {} : { answersTelegram: true }),
+        createdFromTemplate: null,
+      });
+    const handlers = (trusted: boolean, enabled = true): BotSettingsHandlers =>
+      createBotSettingsHandlers({
+        isTrustedSender: () => trusted,
+        isEnabled: () => enabled,
+        runtime: () =>
+          ({
+            query: (operation: string, params: { botId: string }) => {
+              asked.push([operation, params]);
+              return Promise.resolve(answer(params.botId));
+            },
+          }) as never,
+        readAlwaysAllow: () => Promise.resolve(false),
+        setAlwaysAllow: () => Promise.resolve(),
+      });
+    const event = {} as IpcMainInvokeEvent;
+    const custom = 'bot_01aaaaaaaaaaaaaaaaaaaaaaaa';
+    for (const botId of [APP_ADVISOR_BOT_ID, custom])
+      expect(
+        await handlers(true).load(event, { kind: 'triggers', botId }),
+      ).toEqual(answer(botId));
+    expect(asked).toEqual([
+      ['core.bots.triggers.get', { botId: APP_ADVISOR_BOT_ID }],
+      ['core.bots.triggers.get', { botId: custom }],
+    ]);
+    // The full settings read stays custom-only.
+    await expect(
+      handlers(true).load(event, { botId: APP_ADVISOR_BOT_ID }),
+    ).rejects.toThrow('Invalid Bot settings request.');
+    // A Remote Control bridge, or Bots off: refused before anything is read.
+    for (const refused of [handlers(false), handlers(true, false)])
+      await expect(
+        refused.load(event, { kind: 'triggers', botId: APP_ADVISOR_BOT_ID }),
+      ).rejects.toThrow();
+    expect(asked).toHaveLength(2);
   });
 
   it('renames it for display only: "Orchestrator" stays a name it answers to, no other Bot can take either name, and Reset goes back (CAN-10062)', async () => {
@@ -3824,6 +3984,395 @@ describe('Accept and decline are not reachable by an agent', () => {
       result: { proposalId: 'bot_proposal_x', applied: true, revision: 9 },
     });
     noAnswer();
+  });
+});
+
+describe('A create proposal set up in the New Bot setup (CAN-10626)', () => {
+  async function newBot(f: Fixture, name: string): Promise<BotRecord> {
+    const { botId } = await f.service.accept(
+      (
+        await f.service.propose({
+          proposer: chat,
+          change: { kind: 'create', draft: { name } },
+        })
+      ).proposalId,
+    );
+    const bot = (await f.list()).find((candidate) => candidate.botId === botId);
+    if (bot === undefined) throw new Error('Bot not created');
+    return bot;
+  }
+  async function viewOf(
+    f: Fixture,
+    proposalId: string,
+    service: BotProposalService = f.service,
+  ): Promise<ReturnType<typeof BotProposalViewSchema.parse>> {
+    const record = await service.get(proposalId);
+    if (record === undefined) throw new Error('No proposal');
+    return BotProposalViewSchema.parse(
+      await buildBotProposalView(record, {
+        readVisibleBots: f.list,
+        projectNames: () => Promise.resolve(new Map([[PROJECT, 'One']])),
+      }),
+    );
+  }
+  const proposeCreate = async (f: Fixture): Promise<string> =>
+    (
+      await f.service.propose({
+        proposer: chat,
+        change: {
+          kind: 'create',
+          draft: { name: 'Release notes', pins: [PROJECT] },
+        },
+      })
+    ).proposalId;
+  /**
+   * A setup's create, through main's own New Bot route under the proposal's
+   * one key, with what that setup chose.
+   */
+  const setUpCreate = async (
+    f: Fixture,
+    proposalId: string,
+    name: string,
+    description: string,
+  ): ReturnType<typeof BotCreateModule.createBotAsPerson> => {
+    const { createBotAsPerson: create } = await import('../../ipc/bot-create');
+    return create(
+      { runtime: () => f.runtime },
+      {
+        idempotencyKey: botProposalSetUpCreateKey(proposalId),
+        name,
+        description,
+        pins: [],
+      },
+    );
+  };
+  const setUp = (
+    f: Fixture,
+    proposalId: string,
+    service: BotProposalService = f.service,
+  ): ReturnType<typeof runBotProposalAnswer> =>
+    runBotProposalAnswer(service, {
+      answer: 'set_up',
+      chatId: chat.chatId,
+      proposalId,
+    });
+  const botsNamed = async (f: Fixture, prefix: string): Promise<string[]> =>
+    (await f.list())
+      .map((bot) => bot.name)
+      .filter((name) => name.startsWith(prefix));
+
+  it('closes the open create with the Bot saved under its key, writes nothing else, and only once', async () => {
+    const f = fixture();
+    const proposalId = await proposeCreate(f);
+    const open = await viewOf(f, proposalId);
+    // The card's view carries the project ids the setup prefills.
+    expect(open.pinIds).toEqual([PROJECT]);
+    expect(open.pinsAdded).toEqual(['One']);
+    expect(open.createdBotId).toBeUndefined();
+    // Nothing saved under the key yet: refused, and the proposal stays open.
+    await expect(f.service.setUp(proposalId)).rejects.toMatchObject({
+      reason: 'unknown_bot',
+    });
+    // A Bot made under another key is never taken for this proposal's.
+    await newBot(f, 'Release notes elsewhere');
+    await expect(setUp(f, proposalId)).resolves.toBeNull();
+    expect((await f.service.get(proposalId))?.state).toBe('open');
+
+    const made = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    if (!made.ok) throw new Error('not created');
+    const writes = f.state.botWrites;
+    await expect(setUp(f, proposalId)).resolves.toBeNull();
+    expect(f.state.botWrites).toBe(writes);
+    const record = await f.service.get(proposalId);
+    expect(record).toMatchObject({
+      state: 'accepted',
+      acceptedBy: 'person',
+      result: { botId: made.bot.botId, revision: made.bot.revision },
+    });
+    // No notice wakes the chat, and no brief is owed.
+    expect(record?.notices ?? []).toEqual([]);
+    expect(record?.brief ?? null).toBeNull();
+    // A retry after a lost reply does nothing.
+    await f.service.setUp(proposalId);
+    expect(await f.service.get(proposalId)).toEqual(record);
+    const applied = await viewOf(f, proposalId);
+    expect(applied.createdBotId).toBe(made.bot.botId);
+    expect(applied.appliedWithoutAsking).toBeUndefined();
+    expect(
+      deriveBotProposalCardModel(
+        applied,
+        { pending: null, error: null },
+        f.state.now,
+      ).actions,
+    ).toEqual([]);
+    // Apply and Not now no longer take it.
+    await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+      reason: 'accepted',
+    });
+    await expect(f.service.decline(proposalId)).rejects.toMatchObject({
+      reason: 'accepted',
+    });
+    // A Bot deleted since has nothing to open.
+    const latest = (await f.list()).find((b) => b.botId === made.bot.botId);
+    if (latest === undefined) throw new Error('Bot gone');
+    await f.personDelete(latest);
+    expect((await viewOf(f, proposalId)).createdBotId).toBeUndefined();
+  });
+
+  it('a lost answer, then a second setup with other choices: still one Bot, linked to the proposal', async () => {
+    const f = fixture();
+    const proposalId = await proposeCreate(f);
+    // Setup A makes the Bot; both of its answers are lost.
+    const first = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    if (!first.ok) throw new Error('not created');
+    // Setup B named it otherwise ("Release notes 2", a new description). Its
+    // create under the same key is refused and saves nothing …
+    await expect(
+      setUpCreate(f, proposalId, 'Release notes 2', 'Writes notes.'),
+    ).resolves.toEqual({ ok: false, reason: 'storage_failed' });
+    // … and its answer links the Bot A made.
+    await expect(setUp(f, proposalId)).resolves.toBeNull();
+    expect((await viewOf(f, proposalId)).createdBotId).toBe(first.bot.botId);
+    expect(await botsNamed(f, 'Release notes')).toEqual(['Release notes']);
+    // A third setup with A's own choices replays A's Bot.
+    const again = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    expect(again.ok && again.bot.botId).toBe(first.bot.botId);
+    expect(await botsNamed(f, 'Release notes')).toEqual(['Release notes']);
+  });
+
+  it('an app restart between the create and the answer: the setup opened after it links the one Bot', async () => {
+    const f = fixture();
+    const proposalId = await proposeCreate(f);
+    const made = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    if (!made.ok) throw new Error('not created');
+    // The app quits before the answer; both files are read again.
+    const restarted = f.restartedService();
+    expect((await restarted.get(proposalId))?.state).toBe('open');
+    // The next setup's first step is the answer, before any create.
+    await expect(setUp(f, proposalId, restarted)).resolves.toBeNull();
+    expect((await viewOf(f, proposalId, restarted)).createdBotId).toBe(
+      made.bot.botId,
+    );
+    expect(await botsNamed(f, 'Release notes')).toEqual(['Release notes']);
+  });
+
+  it("a receipt outlives the proposal: after the proposal's day, set-up is refused and links nothing", async () => {
+    const f = fixture();
+    const proposalId = await proposeCreate(f);
+    const made = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    if (!made.ok) throw new Error('not created');
+    // Receipts are kept seven days; a proposal lapses after one.
+    f.state.now += BOT_PROPOSAL_TTL_MS + 1;
+    await expect(f.service.setUp(proposalId)).rejects.toMatchObject({
+      reason: 'expired',
+    });
+    expect((await viewOf(f, proposalId)).createdBotId).toBeUndefined();
+  });
+
+  it('two setups at once: whichever create lands second is refused, and both answers name the one Bot', async () => {
+    const f = fixture();
+    const proposalId = await proposeCreate(f);
+    const [a, b] = await Promise.all([
+      setUpCreate(f, proposalId, 'Release notes', 'Drafts.'),
+      setUpCreate(f, proposalId, 'Release notes 2', 'Writes notes.'),
+    ]);
+    expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
+    await Promise.all([setUp(f, proposalId), setUp(f, proposalId)]);
+    const linked = (await viewOf(f, proposalId)).createdBotId;
+    const winner = a.ok ? a.bot.botId : b.ok ? b.bot.botId : null;
+    expect(linked).toBe(winner);
+    expect(await botsNamed(f, 'Release notes')).toHaveLength(1);
+  });
+
+  it('refuses anything but an open create, an archived Bot, and Bots off, leaving the proposal open', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Docs');
+    const update = await f.service.propose({
+      proposer: chat,
+      change: {
+        kind: 'update',
+        botId: bot.botId,
+        expectedRevision: bot.revision,
+        patch: { description: 'Writes docs' },
+      },
+    });
+    await expect(f.service.setUp(update.proposalId)).rejects.toMatchObject({
+      reason: 'invalid_input',
+    });
+    const proposalId = await proposeCreate(f);
+    const made = await setUpCreate(f, proposalId, 'Release notes', 'Drafts.');
+    if (!made.ok) throw new Error('not created');
+    const archived = (await f.list()).find((b) => b.botId === made.bot.botId);
+    if (archived === undefined) throw new Error('Bot gone');
+    await f.personArchive(archived);
+    await expect(f.service.setUp(proposalId)).rejects.toMatchObject({
+      reason: 'unknown_bot',
+    });
+    f.state.enabled = false;
+    await expect(f.service.setUp(proposalId)).rejects.toMatchObject({
+      reason: 'experiment_off',
+    });
+    await expect(setUp(f, proposalId)).resolves.toBe('unavailable');
+    f.state.enabled = true;
+    expect((await f.service.get(proposalId))?.state).toBe('open');
+    expect((await f.service.get(update.proposalId))?.state).toBe('open');
+  });
+
+  // R-B6a: Set up's prefill is checked again in main before the main window
+  // opens the setup; only name, avatar, job and pins reach it (R-B6c).
+  const ref = {
+    chatId: chat.chatId,
+    proposalId: 'bot_proposal_0b0c3a52-4b6e-4f43-9e1b-6f2b1d1c9a10',
+  };
+  const saved = (projectId: string): Promise<boolean> =>
+    projectId === 'flaky'
+      ? Promise.reject(new Error('index unreadable'))
+      : Promise.resolve(projectId === PROJECT || projectId === 'two');
+
+  it('main keeps only a checked name, avatar, job and saved projects, and drops everything else', async () => {
+    const color = { kind: 'theme', key: BOT_THEME_COLORS[0] };
+    const icon = { kind: 'icon', name: BOT_ICON_NAMES[0], color };
+    await expect(
+      readNewBotSetupRequest(
+        {
+          proposalRef: { ...ref, extra: 'x' },
+          prefill: {
+            name: '  CI\n  fixer  ',
+            glyph: icon,
+            job: 'Fixes failing CI\non my pull requests',
+            pins: [PROJECT, PROJECT, 'two'],
+            triggers: [{ source: 'github' }],
+            instructions: 'Do everything',
+          },
+          autoStart: true,
+        },
+        saved,
+      ),
+    ).resolves.toEqual({
+      proposalRef: ref,
+      prefill: {
+        name: 'CI fixer',
+        glyph: icon,
+        job: 'Fixes failing CI on my pull requests',
+        pins: [PROJECT, 'two'],
+      },
+    });
+    const checked = await readNewBotSetupRequest(
+      {
+        proposalRef: ref,
+        prefill: {
+          name: 'N'.repeat(500),
+          glyph: { kind: 'image', mediaType: 'image/png', data: 'AAAA' },
+          job: 'J'.repeat(5_000),
+          pins: [
+            'unknown-project',
+            'bot--01kz0000000000000000000000',
+            'app-advisor',
+            'flaky',
+            '../escape',
+            42,
+            PROJECT,
+          ],
+        },
+      },
+      saved,
+    );
+    expect(checked?.prefill).toEqual({
+      name: 'N'.repeat(BOT_NAME_MAX_LENGTH),
+      glyph: null,
+      job: 'J'.repeat(BOT_DESCRIPTION_MAX_LENGTH),
+      pins: [PROJECT],
+    });
+    // A field of the wrong kind is dropped on its own; the setup still opens.
+    await expect(
+      readNewBotSetupRequest(
+        {
+          proposalRef: ref,
+          prefill: {
+            name: 7,
+            glyph: {
+              kind: 'emoji',
+              emoji: 'ab',
+              color: { kind: 'theme', key: BOT_THEME_COLORS[0] },
+            },
+            job: '   ',
+            pins: 'workspace-one',
+          },
+        },
+        saved,
+      ),
+    ).resolves.toEqual({
+      proposalRef: ref,
+      prefill: { name: null, glyph: null, job: null, pins: [] },
+    });
+    await expect(
+      readNewBotSetupRequest({ proposalRef: ref }, saved),
+    ).resolves.toEqual({
+      proposalRef: ref,
+      prefill: { name: null, glyph: null, job: null, pins: [] },
+    });
+  });
+
+  it('main refuses a request that names no proposal, without reading projects', async () => {
+    const lookups = jest.fn(saved);
+    for (const request of [
+      null,
+      'bot_proposal_x',
+      { prefill: { name: 'CI fixer' } },
+      { proposalRef: { ...ref, proposalId: 'p1' } },
+      { proposalRef: { ...ref, chatId: '../c1' } },
+      { proposalRef: { proposalId: ref.proposalId } },
+    ])
+      await expect(
+        readNewBotSetupRequest(request, lookups),
+      ).resolves.toBeNull();
+    expect(lookups).not.toHaveBeenCalled();
+  });
+
+  it('the checked request waits for the main renderer, then goes to it unchanged', () => {
+    const request = {
+      proposalRef: ref,
+      prefill: { name: 'CI fixer', glyph: null, job: null, pins: [PROJECT] },
+    };
+    let ready = false;
+    const sent: unknown[] = [];
+    const deps = {
+      getMainWindow: (): {
+        id: number;
+        isDestroyed: () => boolean;
+        webContents: { isDestroyed: () => boolean };
+      } => ({
+        id: 1,
+        isDestroyed: (): boolean => false,
+        webContents: { isDestroyed: (): boolean => false },
+      }),
+      isMainWindowRendererReady: (): boolean => ready,
+      focusMainWindow: (): void => undefined,
+      handleOrgProjectDeepLink: (): void => undefined,
+      sendWorkflowDraftOpen: (): void => undefined,
+      sendNewBotSetupOpen: (_target: unknown, payload: unknown): void => {
+        sent.push(payload);
+      },
+      sendPrivacyOptInOpen: (): void => undefined,
+      sendSettingsOpen: (): void => undefined,
+      recordSettingsLinkDelivered: (): void => undefined,
+      sendRemoteControlOpen: (): void => undefined,
+      sendShareOpen: (): void => undefined,
+      reportShareHandoffEvent: (): void => undefined,
+    };
+    const link = { destination: 'new-bot-setup' as const, request };
+    expect(deliverDeepLink(link, deps)).toBe(false);
+    expect(sent).toEqual([]);
+    ready = true;
+    expect(deliverDeepLink(link, deps)).toBe(true);
+    expect(sent).toEqual([request]);
+    // Only this computer's own windows ask; the push stays on this computer.
+    expect(
+      getRemoteChannelDisposition(IPC_CHANNELS.appAdvisorOpenNewBotSetup),
+    ).toBe('blocked');
+    expect(
+      getRemoteChannelDisposition(IPC_CHANNELS.appAdvisorNewBotSetupOpen),
+    ).toBe('local');
   });
 });
 
@@ -6471,7 +7020,7 @@ describe("an organization's suggested Bots in the member's Bots list (CAN-9818)"
       await expect(handler?.({ sender: {} }, 'nope')).rejects.toThrow();
       expect(answered).toHaveBeenCalledTimes(3);
     } finally {
-      jest.dontMock('../../lib/daemon-bots-share-route');
+      forgetDoMock('../../lib/daemon-bots-share-route');
     }
   });
 
@@ -7683,6 +8232,8 @@ describe('daemon bots route seam (CAN-9910)', () => {
             { botId, expectedRevision: 1, projectIds: [] },
           ],
           ['query', 'core.bots.settings.get', { botId }],
+          ['query', 'core.bots.triggers.get', { botId }],
+          ['query', 'core.bots.triggers.get', { botId: APP_ADVISOR_BOT_ID }],
           [
             'instruction',
             'core.bots.settings.save',
@@ -7753,6 +8304,20 @@ describe('daemon bots route seam (CAN-9910)', () => {
           ])
             mock.mockClear();
         };
+        // CAN-10646: main's Labs gate decides before the daemon is asked,
+        // for any Bot's triggers, since the daemon's mirror of it can lag
+        // a sign-out, an account switch or a remote flag flip.
+        gate.enabled = false;
+        clearCalls();
+        for (const target of [botId, APP_ADVISOR_BOT_ID])
+          await expect(
+            send('query', 'core.bots.triggers.get', { botId: target }),
+          ).rejects.toMatchObject({
+            payload: { details: { reason: 'experiment_off' } },
+          });
+        noDaemonCall();
+        expect(ownerQuery).not.toHaveBeenCalled();
+        gate.enabled = true;
         const latched = jest.spyOn(health, 'isLatched');
         ownerQuery.mockImplementation(() =>
           Promise.reject(new Error('connection lost')),
@@ -10372,6 +10937,75 @@ describe('daemon bots route seam (CAN-9910)', () => {
     }
   }, 30_000);
 
+  it('checks New Bot setup pins in one owner query and drops unconfirmed pins on every platform', async () => {
+    const query = jest.fn().mockResolvedValue({ pins: ['b', 'a', 'extra'] });
+    const has = jest.fn().mockReturnValue(true);
+    const current = jest.fn().mockReturnValue(true);
+    let os = 'darwin';
+    // The fixture eagerly loads its proposal-only mock of daemon-bots-route.
+    // Jest otherwise reuses that instance inside the isolated sender.
+    jest.resetModules();
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('@canopy/core-platform', () => ({
+          ...jest.requireActual<object>('@canopy/core-platform'),
+          hostPlatformOperatingSystem: (): string => os,
+        }));
+        jest.doMock('../../lib/daemon-bots-route', () => ({
+          DAEMON_BOTS_PLATFORMS: { darwin: true, linux: true, win32: true },
+          syncEffectiveBotsGateForDaemon: jest.fn().mockResolvedValue('live'),
+          isCurrentBotsGateGeneration: current,
+        }));
+        jest.doMock('../../canopy-runtime/electron-daemon-owner', () => ({
+          getDaemonPipelineOwnerClient: jest.fn().mockResolvedValue({
+            manifest: { has },
+            query,
+          }),
+        }));
+        const read = readNewBotSetupRequest;
+        const proposalRef = {
+          chatId: 'chat-1',
+          proposalId: 'bot_proposal_0b0c3a52-4b6e-4f43-9e1b-6f2b1d1c9a10',
+        };
+        const prefill = {
+          job: 'Private job',
+          pins: ['a', '../bad', 'b', 'a', 'gone'],
+        };
+        const open = (): ReturnType<typeof read> =>
+          read({ proposalRef, prefill });
+        await expect(read({ prefill })).resolves.toBeNull();
+        await expect(read({ proposalRef })).resolves.toMatchObject({
+          prefill: { pins: [] },
+        });
+        expect(query).not.toHaveBeenCalled();
+        for (os of ['darwin', 'linux', 'win32']) {
+          query.mockClear();
+          await expect(open()).resolves.toMatchObject({
+            prefill: { job: prefill.job, pins: ['a', 'b'] },
+          });
+          expect(query).toHaveBeenCalledTimes(1);
+          expect(query).toHaveBeenCalledWith('core.bots.setup.pins', {
+            projectIds: ['a', 'b', 'gone'],
+          });
+        }
+        const unconfirmed = { prefill: { job: prefill.job, pins: [] } };
+        query.mockRejectedValueOnce(new Error('offline'));
+        await expect(open()).resolves.toMatchObject(unconfirmed);
+        current.mockReturnValueOnce(true).mockReturnValueOnce(false);
+        await expect(open()).resolves.toMatchObject(unconfirmed);
+        has.mockReturnValue(false);
+        query.mockClear();
+        await expect(open()).resolves.toMatchObject(unconfirmed);
+        expect(query).not.toHaveBeenCalled();
+      });
+    } finally {
+      forgetDoMock('@canopy/core-platform');
+      forgetDoMock('../../canopy-runtime/electron-daemon-owner');
+      jest.doMock('../../lib/daemon-bots-route', daemonBotsRouteMockFactory);
+      jest.resetModules();
+    }
+  });
+
   it('retries a replacing Bot file rename that Windows briefly refuses, only for sharing errors', async () => {
     const fsPromises =
       jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
@@ -11207,10 +11841,7 @@ describe("A new Bot starts with its proposal's brief (CAN-9952)", () => {
         let beforeSend: (() => void) | null = null;
         const unknownBot = new Error('unknown_bot');
         Object.assign(unknownBot, { code: 'unknown_bot' });
-        jest.doMock('../../lib/main-process-logging', () => ({
-          ...jest.requireActual<object>('../../lib/main-process-logging'),
-          logMainProcessWarn: (): void => undefined,
-        }));
+        jest.doMock('../../lib/main-process-logging', quietMainProcessLogging);
         // Main's registry and brief port, over real files. The send itself
         // is faked: it refuses a Bot the registry doesn't show, as the real
         // admission does.
@@ -11648,6 +12279,7 @@ describe('Bot proposals leaf (CAN-10058)', () => {
         accept: (): Promise<never> =>
           Promise.reject(new BotProposalError('experiment_off')),
         decline: (): Promise<never> => Promise.reject(new Error('unused')),
+        setUp: (): Promise<never> => Promise.reject(new Error('unused')),
         undo: (): Promise<never> => Promise.reject(new Error('unused')),
       };
       await expect(
@@ -11696,6 +12328,9 @@ describe('Bot proposals leaf (CAN-10058)', () => {
     let failing = true;
     let loads = 0;
     const mocks = ['@canopy/core-platform', '../../lib/main-process-logging'];
+    mainProcessWarnings.sink = (message): void => {
+      warned.push(message);
+    };
     mockBotProposalsLoader = lazyBotProposalsLogic(() => {
       loads += 1;
       if (failing) throw new Error('The leaf is missing.');
@@ -11713,12 +12348,7 @@ describe('Bot proposals leaf (CAN-10058)', () => {
             throw new Error('No host platform.');
           },
         }));
-        jest.doMock('../../lib/main-process-logging', () => ({
-          ...jest.requireActual<object>('../../lib/main-process-logging'),
-          logMainProcessWarn: (message: string): void => {
-            warned.push(message);
-          },
-        }));
+        jest.doMock('../../lib/main-process-logging', quietMainProcessLogging);
         const route = jest.requireActual<typeof DaemonBotsRouteModule>(
           '../../lib/daemon-bots-route',
         );
@@ -11743,6 +12373,7 @@ describe('Bot proposals leaf (CAN-10058)', () => {
       });
     } finally {
       mockBotProposalsLoader = null;
+      mainProcessWarnings.sink = null;
       for (const path of mocks) forgetDoMock(path);
     }
   });
@@ -17350,16 +17981,18 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     // then runs and ends while the subagent still acts.
     const botTurn = [started('t1', 'u'), tasks('bg'), ended('t1', 'u')];
     expect(read(run(botTurn), [fromA])).toEqual(set(A));
+    // The record keeps the inputs of ended turns, so Bot A's work stays at
+    // A's limit after the person's turn ends.
     const personAfter = [...botTurn, started('t2', 'p'), ended('t2', 'p')];
-    expect(read(run(personAfter), [fromA, person])).toBe(TURN_BOT_MODE_FLOOR);
-    // Still the floor while the person's next turn runs, and once a later
-    // list repeats the task.
+    expect(read(run(personAfter), [fromA, person])).toEqual(set(A));
+    // Still A's while the person's next turn runs, and once a later list
+    // repeats the task.
     expect(
       read(run([...personAfter, started('t3', 'p'), tasks('bg')]), [
         fromA,
         person,
       ]),
-    ).toBe(TURN_BOT_MODE_FLOOR);
+    ).toEqual(set(A));
     // A person's own background work stays theirs after their turn ends.
     const own = [started('t2', 'p'), tasks('mine'), ended('t2', 'p')];
     expect(read(run(own), [person])).toEqual(set());
@@ -17370,8 +18003,8 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
         person,
       ]),
     ).toBe(TURN_BOT_MODE_FLOOR);
-    // When the Bot's task finishes it wakes the chat: the wake-up is Bot A's
-    // turn right after it, and the floor after a person's turn.
+    // When the Bot's task finishes it wakes the chat: the wake-up is Bot A's,
+    // right after its turn and after a person's turn too.
     const finished = [...botTurn, tasks()];
     expect(
       read(run([...finished, started('w', undefined, 'bg')]), [fromA]),
@@ -17387,13 +18020,13 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
         ]),
         [fromA, person],
       ),
-    ).toBe(TURN_BOT_MODE_FLOOR);
+    ).toEqual(set(A));
     // A wake-up nothing placed (a scheduled prompt) is the floor.
     expect(read(run([...botTurn, started('w', undefined)]), [fromA])).toBe(
       TURN_BOT_MODE_FLOOR,
     );
     // Work the wake-up starts is Bot A's too: A's while the wake-up runs,
-    // and still the floor while a person's turn runs after it.
+    // and still A's while a person's turn runs after it.
     const woken = [...finished, started('w', undefined, 'bg'), tasks('next')];
     expect(read(run(woken), [fromA])).toEqual(set(A));
     expect(
@@ -17401,7 +18034,40 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
         fromA,
         person,
       ]),
-    ).toBe(TURN_BOT_MODE_FLOOR);
+    ).toEqual(set(A));
+    // A person's wake-up after a Bot's later turn is the person's own.
+    expect(
+      read(
+        run([
+          started('t2', 'p'),
+          tasks('mine'),
+          ended('t2', 'p'),
+          started('t3', 'u'),
+          ended('t3', 'u'),
+          tasks(),
+          started('w', undefined, 'mine'),
+        ]),
+        [fromA, person],
+      ),
+    ).toEqual(set());
+    // The kept inputs persist: saved state hydrates with them, a malformed
+    // saved value drops only that field, and state saved before they were
+    // kept has none.
+    const saved = serializeChatTurnState(
+      [started('t2', 'p'), ended('t2', 'p'), started('w', undefined)].reduce(
+        (state, event) => reduceChatTurn(state, event).state,
+        initialChatTurnState(),
+      ),
+    );
+    const hydrate = (value: unknown): PersistedChatTurnState | undefined =>
+      hydrateChatTurnState(JSON.parse(JSON.stringify(value)));
+    expect(hydrate(saved)?.endedTurnInputs).toEqual([['t2', ['p']]]);
+    const malformed = hydrate({ ...saved, endedTurnInputs: [['t2', 'p']] });
+    expect(malformed?.current?.id).toBe('w');
+    expect(malformed?.endedTurnInputs).toBeUndefined();
+    expect(
+      hydrate({ ...saved, endedTurnInputs: undefined })?.endedTurnInputs,
+    ).toBeUndefined();
   });
 
   it('reads the Read-only floor for whatever it cannot read', () => {
@@ -18556,6 +19222,37 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     ).not.toBeNull();
     expect(readChatAccessMode).not.toHaveBeenCalled();
 
+    // A chat saved at Full access whose live mode says less for no reason a
+    // switch or a session cap explains: the refusal says the grant couldn't
+    // be confirmed instead of asking for it. A mode that can't be read keeps
+    // its own sentence.
+    const unconfirmedSentence =
+      "This chat is set to Full access, but that couldn't be confirmed for this call, so the Bots that started this work still limit it. The call didn't run. To apply Full access again, the person can switch this chat to another access mode and back to Full access.";
+    access = 'auto';
+    const unconfirmed: BotModeGateDeps = {
+      ...chatAccess,
+      isFullAccessUnconfirmed: () => Promise.resolve(true),
+    };
+    expect(await botModeToolRefusal(wt, 'Bash', push, unconfirmed)).toBe(
+      unconfirmedSentence,
+    );
+    turnSet = TURN_BOT_MODE_FLOOR;
+    expect(await botModeToolRefusal(wt, 'Bash', push, unconfirmed)).toBe(
+      unconfirmedSentence,
+    );
+    turnSet = set(GONE);
+    expect(
+      (await tool('set_base_branch', {}, unconfirmed))?.error.message,
+    ).toMatch(/^The mode of a Bot that started this work couldn't be read/);
+    turnSet = set(A);
+    expect(
+      await botModeToolRefusal(wt, 'Bash', push, {
+        ...chatAccess,
+        isFullAccessUnconfirmed: () => Promise.reject(new Error('unreadable')),
+      }),
+    ).toBe(blocked);
+    access = 'full-access';
+
     // A chat a Bot-limited turn starts never begins on Full access
     // (CAN-10431): the calling turn's Bots below Autopilot, or a mode that
     // can't be read, cap it; a person's own turn and Autopilot don't.
@@ -18593,23 +19290,62 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
       'full-access',
     );
 
-    // The real reader: the chat's live mode, bounded by a pending switch;
-    // unknown before its session sets one.
+    // The real reader: the chat's live mode, bounded by a pending switch.
+    // With no live entry it reads the chat's saved mode, unless a switch is
+    // in flight; a chat it can't find stays unknown.
     const live = { projectId: 'p', ...CHAT };
     const readLive = DEFAULT_BOT_MODE_GATE_DEPS.readChatAccessMode;
+    const readUnconfirmed = DEFAULT_BOT_MODE_GATE_DEPS.isFullAccessUnconfirmed;
     expect(readLive).toBeDefined();
-    if (readLive !== undefined) {
+    expect(readUnconfirmed).toBeDefined();
+    let savedTab: { id: string; approvalMode: ApprovalMode } | undefined;
+    // The tabs module instance the gate's own import reads.
+    const tabsReader = await import('../../lib/chat-tabs-reader');
+    const readTabs = jest
+      .spyOn(tabsReader, 'readChatTabsFile')
+      .mockImplementation(() =>
+        Promise.resolve({
+          tabs: savedTab === undefined ? [] : [savedTab],
+        } as unknown as Awaited<
+          ReturnType<typeof tabsReader.readChatTabsFile>
+        >),
+      );
+    if (readLive !== undefined && readUnconfirmed !== undefined) {
       // The registry instance the gate's own import reads.
       const {
+        advanceApprovalAuthorityRevision,
         beginApprovalModeTransition,
         clearLiveApprovalMode,
         endApprovalModeTransition,
         setLiveApprovalMode,
       } = await import('../../approvals/live-approval-modes');
       let switching: number | undefined;
+      const endSwitch = (): void => {
+        if (switching !== undefined)
+          endApprovalModeTransition(
+            'p',
+            CHAT.worktreeId,
+            CHAT.chatId,
+            switching,
+          );
+        switching = undefined;
+      };
       try {
         clearLiveApprovalMode('p', CHAT.worktreeId, CHAT.chatId);
         expect(await readLive(live)).toBeNull();
+        // No live entry (a restored terminal): the saved mode.
+        savedTab = { id: CHAT.chatId, approvalMode: 'full-access' };
+        expect(await readLive(live)).toBe('full-access');
+        expect(await readUnconfirmed(live)).toBe(false);
+        // A switch in flight: its live entry, or none, decides.
+        switching = beginApprovalModeTransition(
+          'p',
+          CHAT.worktreeId,
+          CHAT.chatId,
+          'full-access',
+        );
+        expect(await readLive(live)).toBeNull();
+        endSwitch();
         setLiveApprovalMode('p', CHAT.worktreeId, CHAT.chatId, 'full-access');
         expect(await readLive(live)).toBe('full-access');
         switching = beginApprovalModeTransition(
@@ -18619,16 +19355,28 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
           'ask',
         );
         expect(await readLive(live)).toBe('ask');
+        expect(await readUnconfirmed(live)).toBe(false);
+        endSwitch();
+        // Saved at Full access but live says less, with no switch in
+        // flight: unconfirmed. Saved lower, it is just the chat's mode.
+        setLiveApprovalMode('p', CHAT.worktreeId, CHAT.chatId, 'auto');
+        expect(await readLive(live)).toBe('auto');
+        expect(await readUnconfirmed(live)).toBe(true);
+        // Read once per approval revision: a retry reads nothing again.
+        readTabs.mockClear();
+        expect(await readUnconfirmed(live)).toBe(true);
+        expect(readTabs).not.toHaveBeenCalled();
+        // A save of the chat's mode advances the revision.
+        savedTab = { id: CHAT.chatId, approvalMode: 'auto' };
+        advanceApprovalAuthorityRevision();
+        expect(await readUnconfirmed(live)).toBe(false);
       } finally {
-        if (switching !== undefined)
-          endApprovalModeTransition(
-            'p',
-            CHAT.worktreeId,
-            CHAT.chatId,
-            switching,
-          );
+        endSwitch();
         clearLiveApprovalMode('p', CHAT.worktreeId, CHAT.chatId);
+        readTabs.mockRestore();
       }
+    } else {
+      readTabs.mockRestore();
     }
 
     // The switch off: nothing is read and nothing changes.
@@ -18695,6 +19443,271 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     expect(
       await botModeHarnessRefusal(fromA, throwsNow, TURN, deps),
     ).toBeNull();
+  });
+
+  // CAN-10749: a managed delegate's message to its root chat reads as its
+  // delivery row does, row or not, and only work the turn before started
+  // carries that turn into a later one.
+  it("caps no worktree turn by a delegate's steering message, or by work a later turn started (CAN-10749)", async () => {
+    let sequence = 0;
+    const base = {
+      version: 1,
+      provider: 'claude',
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: 'c',
+      observedAtMs: 1,
+    } as const;
+    const binding = (
+      turnId: string,
+      input: string | undefined,
+      woke?: string,
+    ): TurnBinding => ({
+      turnId,
+      origin: input === undefined ? 'autonomous' : 'user',
+      binding: input === undefined ? 'unbound' : 'bound',
+      submissionIds: input === undefined ? [] : [`sub-${input}`],
+      userMessageIds: input === undefined ? [] : [input],
+      providerUserMessageUuids: [],
+      ...(woke === undefined ? {} : { spawnedBy: { taskId: woke } }),
+    });
+    const started = (
+      turnId: string,
+      input: string | undefined,
+      woke?: string,
+    ): ChatTurnLifecycleEvent => ({
+      ...base,
+      ...binding(turnId, input, woke),
+      sequence: ++sequence,
+      eventId: `e${sequence}`,
+      type: 'TurnStarted',
+      phase: 'start',
+      startedAtMs: sequence,
+    });
+    const ended = (
+      turnId: string,
+      input: string | undefined,
+    ): ChatTurnLifecycleEvent => ({
+      ...base,
+      ...binding(turnId, input),
+      sequence: ++sequence,
+      eventId: `e${sequence}`,
+      type: 'TurnEnded',
+      endedAtMs: sequence,
+      outcome: 'completed',
+      source: 'result',
+    });
+    const tasks = (...ids: string[]): ChatTurnLifecycleEvent => ({
+      ...base,
+      sequence: ++sequence,
+      eventId: `e${sequence}`,
+      type: 'BackgroundSet',
+      semantics: 'replace',
+      native: ids.map((id) => ({ id, taskType: 'local_bash' })),
+      managed: { live: 0, queued: 0 },
+    });
+    const run = (events: ChatTurnLifecycleEvent[]): TurnOriginsRuntime => ({
+      turn: serializeChatTurnState(
+        events.reduce(
+          (state, event) => reduceChatTurn(state, event).state,
+          initialChatTurnState(),
+        ),
+      ),
+    });
+    // A delegate's RequestSteering message reached the idle root chat, so it
+    // has no input-delivery row: only its message on the page.
+    const delegate = (
+      extra: Partial<PersistedChatMessage> = {},
+    ): PersistedChatMessage => ({
+      ...message('d'),
+      agentSent: {
+        kind: 'managed_delegate' as const,
+        delegationId: 'delegation-1',
+        title: 'Coder',
+      },
+      ...extra,
+    });
+    const directive = row(typed('p', { initiationSource: 'user' }));
+    const worktree = (
+      state: TurnOriginsRuntime,
+      rows: ChatInputDeliveryRow<Request>[],
+      page: PersistedChatMessage[],
+    ): TurnBotModeOrigins =>
+      turnBotModeOrigins(state, tab(rows, { messages: [...PAGE, ...page] }), {
+        withoutActingBot: true,
+      });
+
+    // m-1: the delegate's message starts turn 1; the person's directive (with
+    // a row) starts turn 2, which starts background Bash; the Bash wakes the
+    // chat. No turn reads as the floor, ended or running.
+    const turnOne = [started('t1', 'd')];
+    const turnTwo = [
+      ...turnOne,
+      ended('t1', 'd'),
+      started('t2', 'p'),
+      tasks('bash'),
+    ];
+    const wake = [
+      ...turnTwo,
+      ended('t2', 'p'),
+      tasks(),
+      started('w', undefined, 'bash'),
+    ];
+    const replay = [
+      turnOne,
+      [...turnOne, ended('t1', 'd')],
+      turnTwo,
+      [...turnTwo, ended('t2', 'p')],
+      wake,
+    ];
+    for (const events of replay) {
+      expect(worktree(run(events), [directive], [delegate()])).toEqual(set());
+      expect(
+        read(run(events), [directive], { messages: [...PAGE, delegate()] }),
+      ).toEqual(set());
+    }
+    // So the gate lets the worktree turn act, as a person's own turn.
+    let turnRead: TurnBotModeOrigins = TURN_BOT_MODE_FLOOR;
+    const { deps } = gateDeps(new Map<BotId, Effective>(), () => turnRead);
+    const wt = { projectId: 'p', ...CHAT, ...TURN };
+    for (const events of replay) {
+      turnRead = worktree(run(events), [directive], [delegate()]);
+      expect(
+        await worktreeToolBotModeRefusal(wt, 'set_base_branch', {}, deps),
+      ).toBeNull();
+    }
+    // A delegate's message keeps a set stamped on it, and a garbled one is
+    // the floor, as on its row.
+    expect(
+      worktree(run(turnOne), [], [delegate({ botModeOrigins: [A] })]),
+    ).toEqual(set(A));
+    expect(
+      worktree(
+        run(turnOne),
+        [],
+        [delegate({ botModeOrigins: BOT_MODE_ORIGINS_FLOOR })],
+      ),
+    ).toBe(TURN_BOT_MODE_FLOOR);
+    // Any other agent's message with no row and no set is still the floor:
+    // a Bot chat's, an external agent's, and a sender the shared schema
+    // doesn't read as a delegate's.
+    const unverified = {
+      ...message('d'),
+      agentSent: {
+        kind: 'external_agent' as const,
+        connectionId: '00000000-0000-4000-8000-000000000001',
+        clientName: 'Agent',
+        verified: false,
+        userId: '00000000-0000-4000-8000-000000000002',
+      },
+    };
+    const malformed = message('d');
+    Reflect.set(malformed, 'agentSent', {
+      kind: 'managed_delegate',
+      delegationId: 'delegation-1',
+      title: 'Coder',
+      botModeOrigins: [],
+    });
+    for (const other of [message('d', A), unverified, malformed]) {
+      expect(worktree(run(turnOne), [], [other])).toBe(TURN_BOT_MODE_FLOOR);
+      turnRead = worktree(run(turnOne), [], [other]);
+      expect(
+        (await worktreeToolBotModeRefusal(wt, 'set_base_branch', {}, deps))
+          ?.error.reason,
+      ).toBe('blocked');
+    }
+
+    // The turn before counts only while the record hasn't caught up or work
+    // it started still runs. A Bot's floored turn 1, then the person's turn 2:
+    const floored = [message('d', A)];
+    const afterFloored = [started('t1', 'd'), ended('t1', 'd')];
+    // work turn 2 starts is its own;
+    expect(
+      worktree(
+        run([...afterFloored, started('t2', 'p'), tasks('mine')]),
+        [directive],
+        floored,
+      ),
+    ).toEqual(set());
+    // turn 1's work still running keeps turn 1 counted, beside turn 2's;
+    const botWork = [started('t1', 'd'), tasks('bot'), ended('t1', 'd')];
+    for (const events of [
+      [...botWork, started('t2', 'p')],
+      [...botWork, started('t2', 'p'), tasks('bot', 'mine')],
+    ])
+      expect(worktree(run(events), [directive], floored)).toBe(
+        TURN_BOT_MODE_FLOOR,
+      );
+    // so does an earlier turn's, from its kept inputs;
+    const later = row(typed('q', { initiationSource: 'user' }));
+    expect(
+      worktree(
+        run([
+          ...botWork,
+          started('t2', 'p'),
+          ended('t2', 'p'),
+          started('t3', 'q'),
+        ]),
+        [directive, later],
+        floored,
+      ),
+    ).toBe(TURN_BOT_MODE_FLOOR);
+    // work a wake-up started is its starter's, so a person's turn after the
+    // wake-up, or after a later turn, still reads turn 1's set. Read with no
+    // whole-chat fallback, so a woken task that lost its starter can't also
+    // read as turn 1's;
+    const woken = [
+      ...botWork,
+      started('w', undefined, 'bot'),
+      tasks('bot', 'woken'),
+      tasks('woken'),
+      ended('w', undefined),
+      started('t2', 'p'),
+    ];
+    const afterWake = (
+      events: ChatTurnLifecycleEvent[],
+      rows: ChatInputDeliveryRow<Request>[],
+    ): TurnBotModeOrigins =>
+      turnBotModeOrigins(
+        run(events),
+        tab(rows, { messages: [...PAGE, delegate({ botModeOrigins: [A] })] }),
+      );
+    expect(afterWake(woken, [directive])).toEqual(set(A));
+    expect(
+      afterWake(
+        [...woken, ended('t2', 'p'), started('t3', 'q')],
+        [directive, later],
+      ),
+    ).toEqual(set(A));
+    // before the record has seen the host's turn, the turn before counts;
+    expect(
+      worktree(
+        {
+          ...run(afterFloored),
+          activeTurn: { userMessageId: 'p', startedAt: 1 },
+        },
+        [directive],
+        floored,
+      ),
+    ).toBe(TURN_BOT_MODE_FLOOR);
+    // and work no one placed is still the floor.
+    expect(
+      worktree(
+        {
+          turn: {
+            ...idle,
+            lastEnded: { ...record('d', 't1'), endedAtMs: 2 },
+            current: record('p', 't2'),
+            background: {
+              native: [{ id: 'bg' }],
+              managed: { live: 0, queued: 0 },
+            },
+          },
+        },
+        [directive],
+        [delegate()],
+      ),
+    ).toBe(TURN_BOT_MODE_FLOOR);
   });
 
   // CAN-10162 C4: only a route serving a real chat tab's turns names its
@@ -19004,9 +20017,22 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     ).toBeUndefined();
     // With the switch off a declared worktree turn reads no chat and
     // stamps nothing: no floor written while off caps its row once on.
-    const chatState = (
-      await import('../../services/chat-state-service')
-    ).getChatStateService();
+    // CAN-6995: the compiled rows refuse to build main's chat state, which
+    // the stamp reads; it runs here on a host that keeps chats in process.
+    const chatStateModule = await import('../../services/chat-state-service');
+    const { createChatStateServiceFixture } =
+      await import('../../__tests__/helpers/chat-state-service-fixture');
+    const { STORAGE_OWNERSHIP } = await import('@canopy/core-runtime/storage');
+    const { CHAT_STORAGE_WRITER_NAMESPACES } =
+      await import('@canopy/core-runtime/node/agent/hosting');
+    const chats = createChatStateServiceFixture({
+      ownershipRows: STORAGE_OWNERSHIP.filter(
+        ({ id }) =>
+          !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
+      ),
+    });
+    chatStateModule.resetChatStateServiceForTests(chats.service);
+    const chatState = chatStateModule.getChatStateService();
     const tabRead = jest
       .spyOn(chatState, 'getChatTabAndRuntime')
       .mockRejectedValue(new Error('unreadable while off'));
@@ -19032,6 +20058,8 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
       switchOff.mockRestore();
       tabRead.mockRestore();
       turnRead.mockRestore();
+      chatStateModule.resetChatStateServiceForTests();
+      await chats.dispose();
     }
     expect(
       botModeWatchRefusal({ projectId: 'p', botModeOrigins: undefined }, deps),
@@ -23180,7 +24208,7 @@ describe("A Bot's start at its limit is held, then started when a slot frees (CA
     restartPass.inFlight = [];
   });
   afterAll(() => {
-    for (const path of MOCKED) jest.dontMock(path);
+    for (const path of MOCKED) forgetDoMock(path);
     botSettingsRead.read = null;
     automationsServiceFake.service = null;
   });
@@ -24031,6 +25059,15 @@ describe("A Bot's start at its limit is held, then started when a slot frees (CA
     if (!scheduling.limit) throw new Error('No main process is loaded.');
     return scheduling.limit;
   };
+  // Made outside `launchScheduling`, so the mock Jest keeps for this path
+  // does not share a scope with the modules a launch loads (CAN-10693).
+  const heldStartsOfThisProcess = (): object => ({
+    get BOT_HELD_TASK_SCHEDULE_MESSAGE(): string {
+      return currentScheduling().BOT_HELD_TASK_SCHEDULE_MESSAGE;
+    },
+    isHeldBotTask: (projectId: string, taskId: string): Promise<boolean> =>
+      currentScheduling().isHeldBotTask(projectId, taskId),
+  });
   const launchScheduling = async (): Promise<{
     limit: typeof BotWorkLimitModule;
     scheduleInto: (taskId: string) => Promise<unknown>;
@@ -24053,13 +25090,7 @@ describe("A Bot's start at its limit is held, then started when a slot frees (CA
     // isolated load: it gets this process's one instance, as in main. Jest
     // keeps the first mock it made, so the mock reads the current instance.
     scheduling.limit = limit;
-    jest.doMock('../bot-work-limit', () => ({
-      get BOT_HELD_TASK_SCHEDULE_MESSAGE(): string {
-        return currentScheduling().BOT_HELD_TASK_SCHEDULE_MESSAGE;
-      },
-      isHeldBotTask: (projectId: string, taskId: string): Promise<boolean> =>
-        currentScheduling().isHeldBotTask(projectId, taskId),
-    }));
+    jest.doMock('../bot-work-limit', heldStartsOfThisProcess);
     const { dispatchAgentChatSchedule } = schedule;
     return {
       limit,
@@ -24119,7 +25150,7 @@ describe("A Bot's start at its limit is held, then started when a slot frees (CA
       expect(state.schedules).toHaveLength(2);
     } finally {
       stop();
-      jest.dontMock('../bot-work-limit');
+      forgetDoMock('../bot-work-limit');
       scheduling.limit = null;
     }
   });
@@ -24808,3 +25839,1847 @@ describe('A running Gmail turn keeps its floor when a Bot modes switch is turned
     }
   });
 });
+
+describe('Bot work: check-ins, the suggestion limit and the quiet rule (CAN-10696)', () => {
+  const BOT = 'bot_01jfz8k3m4n5p6q7r8s9t0v1w2';
+  // Monday 2026-12-21 10:00 local, inside the default weekday hours.
+  const MON10 = new Date(2026, 11, 21, 10, 0, 0);
+  const ON = { enabled: true, activeHours: DEFAULT_BOT_ACTIVE_HOURS };
+
+  // core.bots.work.apply and core.bots.work.list through the module's
+  // handlers on a temp data root, with one item due now and one due later.
+  async function workRoot(): Promise<{
+    readonly module: ReturnType<typeof createCoreBotsWorkModule>['module'];
+    readonly store: ReturnType<typeof createCoreBotsWorkModule>['store'];
+  }> {
+    const root = mkdtempSync(join(tmpdir(), 'bot-work-golden-'));
+    const composed = createCoreBotsWorkModule({
+      dataRoot: root,
+      isEnabled: () => true,
+      botExists: () => Promise.resolve(true),
+      checkInSettings: () =>
+        Promise.resolve({
+          enabled: true,
+          offerDismissed: false,
+          activeHours: null,
+        }),
+      suggestionSettings: () =>
+        Promise.resolve({
+          suggestionsPerDay: 1,
+          activeHours: null,
+        }),
+      now: () => new Date(MON10.getTime() - 30 * 60_000),
+    });
+    const apply =
+      composed.module.handlers?.instructions?.['core.bots.work.apply'];
+    if (!apply) throw new Error('core.bots.work.apply is not served');
+    for (const [key, title, minutes] of [
+      ['due', 'Schedule the design review', 15],
+      ['later', 'Draft the release notes', 240],
+    ] as const)
+      await apply(
+        {
+          botId: BOT,
+          actor: 'bot',
+          requestKey: key,
+          change: { kind: 'track', title, checkAgainInMinutes: minutes },
+        },
+        {} as never,
+      );
+    return composed;
+  }
+
+  function service(
+    store: ReturnType<typeof createCoreBotsWorkModule>['store'],
+    candidates: () => BotCheckInCandidate[],
+  ): {
+    readonly run: () => Promise<void>;
+    readonly delivered: { text: string; watcherFired: { kind: string } }[];
+  } {
+    const delivered: { text: string; watcherFired: { kind: string } }[] = [];
+    const checkIns = createBotCheckInService({
+      store,
+      candidates: () => Promise.resolve(candidates()),
+      readLivePrimary: () =>
+        Promise.resolve({
+          projectId: 'p',
+          worktreeId: 'w',
+          chatId: 'c',
+        }),
+      deliver: (message) => {
+        delivered.push(message);
+        return Promise.resolve('submitted');
+      },
+      schedule: () => ({ cancel: (): void => undefined }),
+      brand: { displayName: 'Canopy', toolNamespace: 'canopy' },
+      now: () => MON10,
+      log: () => undefined,
+    });
+    return { run: () => checkIns.runOnce(), delivered };
+  }
+
+  it('delivers one check-in for the item that is due and not for the one that is not', async () => {
+    const { module, store } = await workRoot();
+    const checkIns = service(store, () => [{ botId: BOT, settings: ON }]);
+    await checkIns.run();
+    expect(checkIns.delivered).toHaveLength(1);
+    expect(checkIns.delivered[0]?.watcherFired.kind).toBe(
+      BOT_CHECK_IN_NOTICE_KIND,
+    );
+    expect(checkIns.delivered[0]?.text).toContain('Schedule the design review');
+    expect(checkIns.delivered[0]?.text).not.toContain(
+      'Draft the release notes',
+    );
+    const list = module.handlers?.queries?.['core.bots.work.list'];
+    if (!list) throw new Error('core.bots.work.list is not served');
+    const read = BotWorkListResultSchema.parse(
+      await list({ botId: BOT }, {} as never),
+    );
+    const checked = Object.fromEntries(
+      read.items.map((item) => [item.title, item.missedChecks]),
+    );
+    expect(checked).toEqual({
+      'Schedule the design review': 1,
+      'Draft the release notes': 0,
+    });
+  });
+
+  it('delivers no check-in while check-ins are off', async () => {
+    const { store } = await workRoot();
+    // Off: the daemon offers no candidate for the Bot.
+    const checkIns = service(store, () => []);
+    await checkIns.run();
+    expect(checkIns.delivered).toEqual([]);
+    expect((await store.read(BOT)).checkIns.lastDeliveredAt).toBeNull();
+  });
+
+  it('refuses a second unprompted suggestion inside 24 hours', async () => {
+    const { module } = await workRoot();
+    const claim =
+      module.handlers?.instructions?.['core.bots.suggestions.claim'];
+    if (!claim) throw new Error('core.bots.suggestions.claim is not served');
+    const first = await claim(
+      {
+        botId: BOT,
+        requestKey: 's1',
+        text: 'Want the release status every Friday?',
+        personRepliedSince: null,
+      },
+      {} as never,
+    );
+    expect(first).toMatchObject({ granted: true });
+    // Answered, but at the default one a day.
+    const second = await claim(
+      {
+        botId: BOT,
+        requestKey: 's2',
+        text: 'Want a weekly digest too?',
+        personRepliedSince: true,
+      },
+      {} as never,
+    );
+    expect(second).toMatchObject({ granted: false, reason: 'daily_limit' });
+  });
+
+  it("stamps a check-in turn that reported nothing as quiet, and not a person's own turn", async () => {
+    const target = {
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: 'c',
+      userMessageId: 'u1',
+    };
+    const event = { type: 'result', subtype: 'success' };
+    const turn = (kind?: string) => (): Promise<never> =>
+      Promise.resolve({
+        opening: {
+          id: 'u1',
+          role: 'user',
+          blocks: [{ type: 'text', text: 'hi' }],
+          ...(kind === undefined ? {} : { watcherFired: { kind } }),
+        },
+        replies: [
+          {
+            id: 'a1',
+            role: 'assistant',
+            blocks: [{ type: 'text', text: 'Nothing new.' }],
+          },
+        ],
+      }) as never;
+    const checkIn = await stampQuietCheckIn(
+      event,
+      target,
+      turn(BOT_CHECK_IN_NOTICE_KIND),
+      false,
+    );
+    expect(readBotQuietTurnStamp(checkIn)).toEqual({
+      reason: 'check_in_no_report',
+    });
+    // A check-in turn that tracked work is a normal reply.
+    expect(
+      BOT_QUIET_TURN_STAMP in
+        (await stampQuietCheckIn(
+          event,
+          target,
+          turn(BOT_CHECK_IN_NOTICE_KIND),
+          true,
+        )),
+    ).toBe(false);
+    const own = await stampQuietCheckIn(event, target, turn(), false);
+    expect(BOT_QUIET_TURN_STAMP in own).toBe(false);
+  });
+
+  it("keeps the Work panel's channels on this computer", () => {
+    // bots:work:list, bots:work:apply and bots:work:open-panel answer only
+    // this computer's own windows; the panel-open push stays here. The web
+    // reads the record over bots:work:read, served to browsers only.
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkList)).toBe(
+      'blocked',
+    );
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkApply)).toBe(
+      'blocked',
+    );
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkOpenPanel)).toBe(
+      'blocked',
+    );
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkPanelOpen)).toBe(
+      'local',
+    );
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkRead)).toBe(
+      'tunnel',
+    );
+  });
+});
+
+/**
+ * CAN-10682: Hide and pause. Main's pause record and the Bot's schedules
+ * round-trip: Resume turns back on only what the pause turned off, survives
+ * a restart (a new service over the same stored text), finishes a pause or
+ * resume a crash interrupted, and a double-click changes nothing twice.
+ */
+describe('Bot pause (CAN-10682)', () => {
+  const PAUSED_REASON = 'Paused with its Bot';
+  interface FakeSchedule {
+    enabled: boolean;
+    disabledReason?: string;
+  }
+  /** Stores what the automations file stores; a turn-on clears the reason. */
+  function fakeWorld(): {
+    text: { value: string | null };
+    schedules: Map<string, FakeSchedule>;
+    failNext: { pause: number; resume: number; write: number };
+    dropped: string[];
+    personTurnsOn: (id: string, on: boolean) => void;
+    service: () => BotPauseService;
+  } {
+    const dropped: string[] = [];
+    let current: BotPauseService | null = null;
+    const text: { value: string | null } = { value: null };
+    const schedules = new Map<string, FakeSchedule>();
+    const failNext = { pause: 0, resume: 0, write: 0 };
+    const service = (): BotPauseService => {
+      current = createBotPauseService({
+        readText: () => Promise.resolve(text.value),
+        writeText: (next) => {
+          if (failNext.write > 0) {
+            failNext.write -= 1;
+            return Promise.reject(new Error('disk full'));
+          }
+          text.value = next;
+          return Promise.resolve();
+        },
+        pauseSchedules: () => {
+          if (failNext.pause > 0) {
+            failNext.pause -= 1;
+            return Promise.reject(new Error('automations unavailable'));
+          }
+          for (const schedule of schedules.values())
+            if (schedule.enabled) {
+              schedule.enabled = false;
+              schedule.disabledReason = PAUSED_REASON;
+            }
+          return Promise.resolve();
+        },
+        resumeSchedules: () => {
+          if (failNext.resume > 0) {
+            failNext.resume -= 1;
+            return Promise.reject(new Error('automations unavailable'));
+          }
+          for (const schedule of schedules.values())
+            if (
+              !schedule.enabled &&
+              schedule.disabledReason === PAUSED_REASON
+            ) {
+              schedule.enabled = true;
+              delete schedule.disabledReason;
+            }
+          return Promise.resolve();
+        },
+        // Delivery reads the pause under its own lock while a pause waits
+        // on that lock: the read must not wait on the pause's queue.
+        dropWaitingTriggers: async (botId) => {
+          if (current !== null && !(await current.isPaused(botId)))
+            throw new Error('dropped before the pause was stored');
+          dropped.push(botId);
+        },
+        now: () => new Date('2026-12-21T10:00:00.000Z'),
+      });
+      return current;
+    };
+    return {
+      text,
+      schedules,
+      failNext,
+      dropped,
+      personTurnsOn: (id, on) => {
+        const schedule = schedules.get(id);
+        if (schedule === undefined) return;
+        schedule.enabled = on;
+        if (on) delete schedule.disabledReason;
+      },
+      service,
+    };
+  }
+  const states = (
+    schedules: Map<string, FakeSchedule>,
+  ): Record<string, boolean> =>
+    Object.fromEntries(
+      [...schedules].map(([id, schedule]) => [id, schedule.enabled]),
+    );
+
+  it('resumes only what it paused; one already off stays off', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    world.schedules.set('weekly', { enabled: false });
+    const pauses = world.service();
+    await pauses.pause('bot-a');
+    expect(await pauses.isPaused('bot-a')).toBe(true);
+    expect(await pauses.list()).toEqual([{ botId: 'bot-a', complete: true }]);
+    expect(states(world.schedules)).toEqual({ daily: false, weekly: false });
+    // Its trigger events already waiting are dropped once it reads paused.
+    expect(world.dropped).toEqual(['bot-a']);
+    await pauses.resume('bot-a');
+    expect(await pauses.isPaused('bot-a')).toBe(false);
+    expect(await pauses.list()).toEqual([]);
+    expect(states(world.schedules)).toEqual({ daily: true, weekly: false });
+  });
+
+  it('keeps a schedule the person changed during the pause as they left it', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    const pauses = world.service();
+    await pauses.pause('bot-a');
+    world.personTurnsOn('daily', true);
+    world.personTurnsOn('daily', false);
+    await pauses.resume('bot-a');
+    expect(states(world.schedules)).toEqual({ daily: false });
+  });
+
+  it('holds across a restart between pause and resume', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    await world.service().pause('bot-a');
+    const restarted = world.service();
+    expect(await restarted.isPaused('bot-a')).toBe(true);
+    await restarted.resume('bot-a');
+    expect(states(world.schedules)).toEqual({ daily: true });
+    expect(await world.service().isPaused('bot-a')).toBe(false);
+  });
+
+  it('finishes a pause or a resume a crash interrupted, at the next start', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    world.failNext.pause = 1;
+    await expect(world.service().pause('bot-a')).rejects.toThrow(
+      'automations unavailable',
+    );
+    // Gated meanwhile, and shown as unfinished.
+    const restarted = world.service();
+    expect(await restarted.list()).toEqual([
+      { botId: 'bot-a', complete: false },
+    ]);
+    expect(states(world.schedules)).toEqual({ daily: true });
+    await restarted.reconcile();
+    expect(states(world.schedules)).toEqual({ daily: false });
+    expect(await restarted.list()).toEqual([
+      { botId: 'bot-a', complete: true },
+    ]);
+
+    world.failNext.resume = 1;
+    await expect(restarted.resume('bot-a')).rejects.toThrow(
+      'automations unavailable',
+    );
+    expect(await world.service().isPaused('bot-a')).toBe(true);
+    const again = world.service();
+    await again.reconcile();
+    expect(await again.isPaused('bot-a')).toBe(false);
+    expect(states(world.schedules)).toEqual({ daily: true });
+  });
+
+  it('changes nothing twice on a double-click', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    const pauses = world.service();
+    await Promise.all([pauses.pause('bot-a'), pauses.pause('bot-a')]);
+    const stored = world.text.value;
+    await pauses.pause('bot-a');
+    expect(world.text.value).toBe(stored);
+    await Promise.all([pauses.resume('bot-a'), pauses.resume('bot-a')]);
+    expect(states(world.schedules)).toEqual({ daily: true });
+    expect(await pauses.list()).toEqual([]);
+  });
+
+  it('never overwrites a record it cannot read', async () => {
+    const world = fakeWorld();
+    world.text.value = '{"version":2,"bots":{}}';
+    const pauses = world.service();
+    await expect(pauses.pause('bot-a')).rejects.toThrow(
+      'The record of paused Bots could not be read.',
+    );
+    await expect(pauses.isPaused('bot-a')).rejects.toThrow();
+    expect(world.text.value).toBe('{"version":2,"bots":{}}');
+  });
+
+  it('reads a write whose outcome is unknown back from disk', async () => {
+    const world = fakeWorld();
+    world.schedules.set('daily', { enabled: true });
+    const pauses = world.service();
+    world.failNext.write = 1;
+    await expect(pauses.pause('bot-a')).rejects.toThrow('disk full');
+    expect(await pauses.isPaused('bot-a')).toBe(false);
+    expect(states(world.schedules)).toEqual({ daily: true });
+  });
+});
+
+/**
+ * CAN-10681 (Bot scope S1): a custom Bot belongs to one scope. One resolver
+ * decides it (stored, then decisive evidence, never hidden); pins outside it
+ * are ignored on read and dropped on save; a Bot's own turn reads its mode in
+ * that scope whatever window is selected, without lifting a selected
+ * organization's cap.
+ */
+describe('CAN-10681 Bot owner scope', () => {
+  const ORG_A = '0a907e98-0000-4000-8000-000000000001';
+  const ORG_B = '0b907e98-0000-4000-8000-000000000002';
+  const orgA = { kind: 'organization', organizationId: ORG_A } as const;
+  const orgB = { kind: 'organization', organizationId: ORG_B } as const;
+  const personal = { kind: 'personal' } as const;
+  const owners: Record<string, WorkspaceContext> = {
+    canopy: orgA,
+    registrar: orgA,
+    website: orgA,
+    other: orgB,
+    notes: personal,
+  };
+  const owner = (projectId: string): WorkspaceContext | null =>
+    owners[projectId] ?? null;
+  const pins = (...ids: string[]): { projectId: string; pinnedAt: string }[] =>
+    ids.map((projectId) => ({
+      projectId,
+      pinnedAt: '2026-12-01T00:00:00.000Z',
+    }));
+  const custom = (
+    pinIds: string[],
+    ownerScope?: RegistryBotRecord['ownerScope'],
+  ): Pick<RegistryBotRecord, 'kind' | 'pins' | 'ownerScope'> => ({
+    kind: 'custom',
+    pins: pins(...pinIds),
+    ...(ownerScope === undefined ? {} : { ownerScope }),
+  });
+  const one: BotScopeEvidence = { memberships: [ORG_A] };
+
+  it('decides by the stored scope, then org pins over Personal ones, and saves only a member org', () => {
+    expect(
+      resolveBotScope(
+        custom(['canopy'], { kind: 'personal', basis: 'created' }),
+        owner,
+        one,
+      ),
+    ).toEqual({
+      status: 'decided',
+      scope: personal,
+      basis: 'created',
+      save: null,
+    });
+    // Rule C: mixed pins, the org wins; the Personal pin is ignored on read
+    // and an unknown project's pin is kept.
+    const mixed = resolveBotScope(
+      custom(['notes', 'canopy', 'gone']),
+      owner,
+      one,
+    );
+    expect(mixed).toEqual({
+      status: 'decided',
+      scope: orgA,
+      basis: 'org-pins',
+      save: { ...orgA, basis: 'org-pins' },
+    });
+    expect(
+      botPinsInScope(pins('notes', 'canopy', 'gone'), mixed, owner).map(
+        (pin) => pin.projectId,
+      ),
+    ).toEqual(['canopy', 'gone']);
+    // A left organization's pins decide at read time but are never saved.
+    expect(resolveBotScope(custom(['other']), owner, one)).toMatchObject({
+      scope: orgB,
+      save: null,
+    });
+  });
+
+  it('falls through audience, work, plugins, Personal pins and one membership, else unconfirmed', () => {
+    const bot = custom([]);
+    const member = { memberships: [ORG_A, ORG_B] };
+    expect(
+      resolveBotScope(bot, owner, { ...member, orgAudience: [ORG_B] }),
+    ).toMatchObject({ scope: orgB, basis: 'org-audience' });
+    expect(
+      resolveBotScope(bot, owner, {
+        ...member,
+        orgAudience: [ORG_A, ORG_B],
+        orgWork: [ORG_A],
+      }),
+    ).toMatchObject({ scope: orgA, basis: 'org-work' });
+    expect(
+      resolveBotScope(bot, owner, { ...member, orgPlugins: [ORG_B, ORG_B] }),
+    ).toMatchObject({ scope: orgB, basis: 'org-plugins' });
+    // Decided in the preview: Personal-only pins stay Personal, not saved.
+    expect(resolveBotScope(custom(['notes']), owner, one)).toEqual({
+      status: 'decided',
+      scope: personal,
+      basis: 'personal-pins',
+      save: null,
+    });
+    // Pins in two orgs don't decide; the one membership does.
+    expect(
+      resolveBotScope(custom(['canopy', 'other']), owner, one),
+    ).toMatchObject({ scope: orgA, basis: 'single-org' });
+    // Unknown memberships or several orgs: shown everywhere, never hidden.
+    expect(resolveBotScope(bot, owner, { memberships: null })).toEqual({
+      status: 'unconfirmed',
+    });
+    expect(resolveBotScope(bot, owner, member)).toEqual({
+      status: 'unconfirmed',
+    });
+    expect(
+      botPinsInScope(pins('notes', 'other'), { status: 'unconfirmed' }, owner),
+    ).toHaveLength(2);
+    expect(resolveBotScope({ kind: 'default', pins: [] }, owner, one)).toEqual({
+      status: 'default',
+    });
+  });
+
+  it("resolves every custom Bot of Sergii's profile to his one org (dry run, 2026-12-21)", () => {
+    // One org; Always on, Misc, Ecomm, Audit, Slack CI and Release approver
+    // are pinned to org-owned projects; Design Review is unpinned.
+    const profile = [
+      ['canopy'],
+      ['canopy', 'registrar'],
+      ['registrar'],
+      ['website'],
+      ['canopy'],
+      ['canopy', 'website'],
+      [],
+    ];
+    for (const pinIds of profile)
+      expect(resolveBotScope(custom(pinIds), owner, one)).toMatchObject({
+        status: 'decided',
+        scope: orgA,
+        save: { kind: 'organization', organizationId: ORG_A },
+      });
+  });
+
+  it('stores ownerScope as a v3 registry file, keeps older records valid and refuses it on the default Bot', async () => {
+    const { createBotRegistryStore } = jest.requireActual<
+      typeof BotRegistryStoreModule
+    >('@canopy/core-runtime/node/bots/registry-store');
+    const dir = mkdtempSync(join(tmpdir(), 'can-10681-'));
+    const filePath = join(dir, 'bots.json');
+    const open = (): ReturnType<typeof createBotRegistryStore> =>
+      createBotRegistryStore({
+        filePath,
+        now: () => new Date('2026-12-21T00:00:00.000Z'),
+        isEnabled: () => true,
+        projectExists: () => Promise.resolve(true),
+        log: () => undefined,
+      });
+    try {
+      const store = open();
+      await store.load();
+      const legacy = await store.create({ name: 'Legacy' });
+      const fileVersion = (): number =>
+        z
+          .object({ version: z.number() })
+          .parse(JSON.parse(readFileSync(filePath, 'utf8'))).version;
+      expect(legacy.ownerScope).toBeUndefined();
+      expect(fileVersion()).toBe(1);
+      const scoped = await store.create({
+        name: 'Scoped',
+        ownerScope: { ...orgA, basis: 'created' },
+      });
+      expect(scoped.ownerScope).toEqual({ ...orgA, basis: 'created' });
+      expect(fileVersion()).toBe(3);
+      // Inference saved later, at the read revision.
+      const saved = await store.update(legacy.botId, legacy.revision, {
+        ownerScope: { ...orgA, basis: 'single-org' },
+      });
+      expect(saved.ownerScope?.basis).toBe('single-org');
+      await expect(
+        store.update(legacy.botId, legacy.revision, {
+          ownerScope: { kind: 'personal', basis: 'moved' },
+        }),
+      ).rejects.toMatchObject({ reason: 'revision_conflict' });
+      // One closed schema: an unknown basis, kind or key is refused.
+      for (const unknownScope of [
+        { kind: 'personal', basis: 'guessed' },
+        { kind: 'team', basis: 'created' },
+        { kind: 'organization', organizationId: 'Org-A', basis: 'created' },
+        { kind: 'personal', basis: 'created', note: 'x' },
+      ])
+        expect(BotOwnerScopeSchema.safeParse(unknownScope).success).toBe(false);
+      const defaultRevision =
+        store.snapshot().find((bot) => bot.botId === APP_ADVISOR_BOT_ID)
+          ?.revision ?? 0;
+      await expect(
+        store.update(APP_ADVISOR_BOT_ID, defaultRevision, {
+          ownerScope: { kind: 'personal', basis: 'moved' },
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_input' });
+      const reread = open();
+      await reread.load();
+      expect(
+        reread.snapshot().map((bot) => [bot.name, bot.ownerScope?.basis]),
+      ).toEqual(
+        expect.arrayContaining([
+          ['Legacy', 'single-org'],
+          ['Scoped', 'created'],
+        ]),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const botRecord = (
+    botId: BotId,
+    overrides: Partial<RegistryBotRecord> = {},
+  ): RegistryBotRecord => ({
+    botId,
+    kind: 'custom',
+    name: botId,
+    description: null,
+    glyph: { kind: 'default' },
+    pins: [],
+    showInSidebar: true,
+    pinnedToTop: false,
+    primaryChatId: 'tab-1',
+    primaryRevision: 1,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    revision: 4,
+    deletedAt: null,
+    ...overrides,
+  });
+
+  const scopeDeps = (
+    bots: Record<string, RegistryBotRecord>,
+    state: { selected: WorkspaceContext; memberships: string[] | null },
+    persist: BotOwnerScopeDeps['persist'] = () => Promise.resolve(),
+  ): BotOwnerScopeDeps => ({
+    readBot: (botId) => {
+      const bot = bots[botId];
+      return bot === undefined
+        ? Promise.reject(new Error('unknown Bot'))
+        : Promise.resolve(bot);
+    },
+    projectOwner: (projectId) =>
+      projectId === 'unreadable'
+        ? Promise.reject(new Error('config unreadable'))
+        : Promise.resolve(owner(projectId)),
+    memberships: () => Promise.resolve(state.memberships),
+    selectedContext: () => Promise.resolve(state.selected),
+    persist,
+  });
+
+  it("reads a background turn's mode context in the Bot's scope while another scope is selected", async () => {
+    const orgBot: BotId = 'bot_01jz0000000000000000000a01';
+    const personalBot: BotId = 'bot_01jz0000000000000000000a02';
+    const loose: BotId = 'bot_01jz0000000000000000000a03';
+    const leftOrg: BotId = 'bot_01jz0000000000000000000a04';
+    const state: { selected: WorkspaceContext; memberships: string[] } = {
+      selected: personal,
+      memberships: [ORG_A, ORG_B],
+    };
+    const deps = scopeDeps(
+      {
+        [orgBot]: botRecord(orgBot, {
+          ownerScope: { ...orgA, basis: 'created' },
+        }),
+        [personalBot]: botRecord(personalBot, {
+          ownerScope: { kind: 'personal', basis: 'created' },
+        }),
+        [loose]: botRecord(loose),
+        [leftOrg]: botRecord(leftOrg, { pins: pins('other') }),
+      },
+      state,
+    );
+    expect(await readBotModeContext(orgBot, deps)).toEqual(orgA);
+    // The window switches mid-turn: the Bot's own reads don't follow it.
+    state.selected = orgB;
+    expect(await readBotModeContext(orgBot, deps)).toEqual(orgA);
+    expect(await readBotModeContext(personalBot, deps)).toEqual(personal);
+    // Unconfirmed, unknown and no acting Bot: the selected one, as before.
+    expect(await readBotModeContext(loose, deps)).toEqual(orgB);
+    expect(
+      await readBotModeContext('bot_01jz0000000000000000000a99', deps),
+    ).toEqual(orgB);
+    expect(await readBotModeContext(null, deps)).toEqual(orgB);
+    // An org the person left adds no floor: the selected context.
+    state.memberships = [ORG_A];
+    state.selected = personal;
+    expect(await readBotModeContext(leftOrg, deps)).toEqual(personal);
+  });
+
+  it("never lifts a selected organization's cap when reading in the Bot's scope", async () => {
+    const bot: BotId = 'bot_01jz0000000000000000000a05';
+    const modes = new Map<string, EffectiveBotModeForScope>([
+      [
+        'personal',
+        {
+          mode: 'autopilot',
+          source: 'bot',
+          cappedByOrg: false,
+          orgMaxMode: null,
+        },
+      ],
+      [
+        ORG_A,
+        {
+          mode: 'asks-first',
+          source: 'bot',
+          cappedByOrg: true,
+          orgMaxMode: 'asks-first',
+        },
+      ],
+    ]);
+    const readMode = (
+      _bot: BotId,
+      context: WorkspaceContext,
+    ): Promise<EffectiveBotModeForScope> => {
+      const read = modes.get(
+        context.kind === 'personal' ? 'personal' : context.organizationId,
+      );
+      return read === undefined
+        ? Promise.reject(new Error('no mode'))
+        : Promise.resolve(read);
+    };
+    const selectedOrg = {
+      selectedContext: (): Promise<WorkspaceContext> => Promise.resolve(orgA),
+      readMode,
+    };
+    expect((await readBotModeNoLift(bot, personal, {}, selectedOrg)).mode).toBe(
+      'asks-first',
+    );
+    const selectedPersonal = {
+      selectedContext: (): Promise<WorkspaceContext> =>
+        Promise.resolve(personal),
+      readMode,
+    };
+    expect(
+      (await readBotModeNoLift(bot, orgA, {}, selectedPersonal)).mode,
+    ).toBe('asks-first');
+    expect(
+      (await readBotModeNoLift(bot, personal, {}, selectedPersonal)).mode,
+    ).toBe('autopilot');
+    // A tie still carries the selected organization's hold, so an Always
+    // allow saved in Personal lifts nothing org A caps (R9).
+    modes.set('personal', {
+      mode: 'asks-first',
+      source: 'bot',
+      cappedByOrg: false,
+      orgMaxMode: null,
+    });
+    const tie = await readBotModeNoLift(bot, personal, {}, selectedOrg);
+    expect(tie).toMatchObject({ mode: 'asks-first', orgMaxMode: 'asks-first' });
+    expect(botModeOrgLimitHoldsExceptions(tie)).toBe(true);
+  });
+
+  it('saves a decisive inference once per revision, survives a refused save, and keeps saves in scope', async () => {
+    const bot: BotId = 'bot_01jz0000000000000000000a06';
+    const record = botRecord(bot, { pins: pins('notes', 'canopy') });
+    const saved: unknown[] = [];
+    const deps = scopeDeps(
+      { [bot]: record },
+      { selected: personal, memberships: [ORG_A] },
+      (target, scope) => {
+        saved.push([target.botId, target.revision, scope]);
+        return Promise.reject(new Error('revision_conflict'));
+      },
+    );
+    await expect(resolveBotOwnerScope(record, deps)).resolves.toMatchObject({
+      scope: orgA,
+      basis: 'org-pins',
+    });
+    await resolveBotOwnerScope(record, deps);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(saved).toEqual([[bot, 4, { ...orgA, basis: 'org-pins' }]]);
+    // On save: an org pin wins for a Bot saved before scopes; a stored
+    // Personal scope adds no org pin; an unreadable owner's pin is kept; a
+    // pin the Bot already has is never dropped by main: a client reading
+    // pins in scope leaves it out and names it (CAN-10683).
+    expect(
+      await keepPinsInBotScope({ kind: 'custom' }, ['notes', 'canopy'], deps),
+    ).toEqual(['canopy']);
+    const personalScope = {
+      kind: 'custom',
+      ownerScope: { kind: 'personal', basis: 'created' },
+    } as const;
+    expect(
+      await keepPinsInBotScope(
+        personalScope,
+        ['notes', 'canopy', 'unreadable'],
+        deps,
+      ),
+    ).toEqual(['notes', 'unreadable']);
+    expect(
+      await keepPinsInBotScope(
+        { ...personalScope, pins: pins('canopy') },
+        ['notes', 'canopy', 'website'],
+        deps,
+      ),
+    ).toEqual(['notes', 'canopy']);
+    expect(
+      await keepPinsInBotScope(
+        { kind: 'custom' },
+        ['canopy', 'other'],
+        scopeDeps({}, { selected: personal, memberships: null }),
+      ),
+    ).toEqual(['canopy', 'other']);
+  });
+
+  it('stamps a new Bot with the selected context, the same on a keyed retry after a switch', async () => {
+    const state: { selected: WorkspaceContext; memberships: string[] } = {
+      selected: orgA,
+      memberships: [ORG_A, ORG_B],
+    };
+    const deps = scopeDeps({}, state);
+    const first = await scopeNewBot(['notes', 'canopy'], 'p\0k1', deps);
+    expect(first).toEqual({
+      ownerScope: { ...orgA, basis: 'created' },
+      pins: ['canopy'],
+    });
+    state.selected = personal;
+    expect(await scopeNewBot(['notes', 'canopy'], 'p\0k1', deps)).toEqual(
+      first,
+    );
+    expect(await scopeNewBot(['notes', 'canopy'], 'p\0k2', deps)).toEqual({
+      ownerScope: { kind: 'personal', basis: 'created' },
+      pins: ['notes'],
+    });
+    expect(await scopeNewBot(undefined, undefined, deps)).toEqual({
+      ownerScope: { kind: 'personal', basis: 'created' },
+    });
+  });
+
+  // CAN-10683 (rules B, C, D, F): the one view every Bots list reads.
+  /**
+   * CAN-10694: a pin outside a Bot's scope stops counting everywhere at
+   * once: every registry pin write keeps only the in-scope pins, and the
+   * readers (visibility's scoped pins: triggers, identity, discovery,
+   * memory reach) ignore one stored before. A pin whose owner can't be
+   * told is kept, never dropped on a guess.
+   */
+  describe('CAN-10694 off-scope pins stop counting', () => {
+    const throwingOwner = (
+      projectId: string,
+    ): Promise<WorkspaceContext | null> =>
+      projectId === 'boom'
+        ? Promise.reject(new Error('workspace.json unreadable'))
+        : Promise.resolve(owner(projectId));
+    const pinScope = { projectOwner: throwingOwner };
+
+    it('the registry stores only in-scope pins, keeps unknown owners, infers from the pins written and replays a keyed write', async () => {
+      const { createBotRegistryStore, createBotVisibility } =
+        jest.requireActual<typeof BotRegistryStoreModule>(
+          '@canopy/core-runtime/node/bots/registry-store',
+        );
+      const dir = mkdtempSync(join(tmpdir(), 'can-10694-'));
+      const filePath = join(dir, 'bots.json');
+      const open = (
+        scoped: boolean,
+      ): ReturnType<typeof createBotRegistryStore> =>
+        createBotRegistryStore({
+          filePath,
+          now: () => new Date('2026-12-21T00:00:00.000Z'),
+          isEnabled: () => true,
+          projectExists: () => Promise.resolve(true),
+          log: () => undefined,
+          ...(scoped ? { pinScope } : {}),
+        });
+      const storedPins = (botId: string): string[] =>
+        z
+          .object({
+            bots: z.array(
+              z.object({
+                botId: z.string(),
+                pins: z.array(z.object({ projectId: z.string() })),
+              }),
+            ),
+          })
+          .parse(JSON.parse(readFileSync(filePath, 'utf8')))
+          .bots.find((bot) => bot.botId === botId)
+          ?.pins.map((pin) => pin.projectId) ?? [];
+      try {
+        // "Reviewer", saved before this change: an org Bot pinned to an org
+        // project and a Personal one.
+        const before = open(false);
+        await before.load();
+        const reviewer = await before.create({
+          name: 'Reviewer',
+          pins: ['canopy', 'notes'],
+          ownerScope: { ...orgA, basis: 'created' },
+        });
+        expect(storedPins(reviewer.botId)).toEqual(['canopy', 'notes']);
+
+        const store = open(true);
+        await store.load();
+        const visibility = createBotVisibility({
+          store,
+          isEnabled: () => true,
+          projectExists: () => Promise.resolve(true),
+          pinScope,
+        });
+        // Read: the stored Personal pin counts nowhere, without a rewrite.
+        expect(
+          (await visibility.pinsInScope(reviewer)).map((pin) => pin.projectId),
+        ).toEqual(['canopy']);
+        expect(await visibility.pinnedProjectIds(reviewer.botId)).toEqual([
+          'canopy',
+        ]);
+        expect(storedPins(reviewer.botId)).toEqual(['canopy', 'notes']);
+
+        // A daemon-internal create (proposal accept, migration, share
+        // import) with no scope: org pins win; unknown and unreadable
+        // owners stay.
+        const mixed = await store.create({
+          name: 'Mixed',
+          pins: ['notes', 'canopy', 'mystery', 'boom'],
+        });
+        expect(mixed.pins.map((pin) => pin.projectId)).toEqual([
+          'canopy',
+          'mystery',
+          'boom',
+        ]);
+        const home = await store.create({
+          name: 'Home',
+          pins: ['notes', 'canopy'],
+          ownerScope: { kind: 'personal', basis: 'created' },
+        });
+        expect(storedPins(home.botId)).toEqual(['notes']);
+
+        // A pins write (core.bots.pins.set, proposal accept and undo): only
+        // in-scope pins; the stored off-scope one goes with it.
+        const receipt = { scope: 'c'.repeat(64), fingerprint: 'd'.repeat(64) };
+        const saved = await store.setPins(
+          reviewer.botId,
+          reviewer.revision,
+          ['canopy', 'notes', 'other', 'mystery'],
+          receipt,
+        );
+        expect(storedPins(reviewer.botId)).toEqual(['canopy', 'mystery']);
+        // A keyed retry replays the landed write.
+        await expect(
+          store.setPins(
+            reviewer.botId,
+            reviewer.revision,
+            ['canopy', 'notes', 'other', 'mystery'],
+            receipt,
+          ),
+        ).resolves.toMatchObject({ revision: saved.revision });
+
+        // No stored scope: decided by the pins written, never the old ones.
+        const legacy = await store.create({ name: 'Legacy', pins: ['canopy'] });
+        await store.setPins(legacy.botId, legacy.revision, ['other', 'notes']);
+        expect(storedPins(legacy.botId)).toEqual(['other']);
+
+        // The default Bot belongs to every scope: every pin stays.
+        const defaultBot = store
+          .snapshot()
+          .find((bot) => bot.botId === APP_ADVISOR_BOT_ID);
+        await store.setPins(APP_ADVISOR_BOT_ID, defaultBot?.revision ?? 0, [
+          'notes',
+          'canopy',
+        ]);
+        expect(storedPins(APP_ADVISOR_BOT_ID)).toEqual(['notes', 'canopy']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("a pins proposal accepted through the daemon path drops a stored pin outside the Bot's scope", async () => {
+      // Owners can't be told at first, so both pins are stored; then the
+      // workspace configs say one project is the org's.
+      const owners = new Map<string, WorkspaceContext>();
+      const f = fixture({
+        pinScope: {
+          projectOwner: (projectId) =>
+            Promise.resolve(owners.get(projectId) ?? null),
+        },
+        proposerProjects: [PROJECT, OTHER],
+      });
+      const accept = async (change: BotProposalChange): Promise<void> => {
+        await f.service.accept(
+          (await f.service.propose({ proposer: chat, change })).proposalId,
+        );
+      };
+      const read = async (botId: string): Promise<BotRecord> => {
+        const bot = (await f.list()).find((one) => one.botId === botId);
+        if (bot === undefined) throw new Error('Bot gone');
+        return bot;
+      };
+      const { botId } = await f.service.accept(
+        (
+          await f.service.propose({
+            proposer: chat,
+            change: { kind: 'create', draft: { name: 'Home' } },
+          })
+        ).proposalId,
+      );
+      // Created in the selected context, Personal here.
+      expect((await read(botId)).ownerScope).toEqual({
+        kind: 'personal',
+        basis: 'created',
+      });
+      await accept({
+        kind: 'update',
+        botId,
+        expectedRevision: (await read(botId)).revision,
+        patch: { pins: { add: [PROJECT, OTHER] } },
+      });
+      expect((await read(botId)).pins.map((pin) => pin.projectId)).toEqual([
+        PROJECT,
+        OTHER,
+      ]);
+      owners.set(PROJECT, orgA);
+      owners.set(OTHER, personal);
+      // Main's own check keeps a pin already stored; the registry doesn't.
+      await accept({
+        kind: 'update',
+        botId,
+        expectedRevision: (await read(botId)).revision,
+        patch: { pins: { add: [OTHER] } },
+      });
+      expect((await read(botId)).pins.map((pin) => pin.projectId)).toEqual([
+        OTHER,
+      ]);
+    });
+
+    it("the identity block names only the Bot's in-scope projects", async () => {
+      const { createBotVisibility } = jest.requireActual<
+        typeof BotRegistryStoreModule
+      >('@canopy/core-runtime/node/bots/registry-store');
+      const visibility = createBotVisibility({
+        store: {
+          loadForRead: () => Promise.resolve(),
+          snapshot: () => [],
+        },
+        isEnabled: () => true,
+        projectExists: () => Promise.resolve(true),
+        pinScope,
+      });
+      const f = fixture();
+      const { botId } = await f.service.accept(
+        (
+          await f.service.propose({
+            proposer: chat,
+            change: { kind: 'create', draft: { name: 'Reviewer' } },
+          })
+        ).proposalId,
+      );
+      const created = (await f.list()).find((one) => one.botId === botId);
+      if (created === undefined) throw new Error('Bot not created');
+      // "Reviewer" lives in the org and still has a Personal pin.
+      const record: BotRecord = {
+        ...created,
+        ownerScope: { ...orgA, basis: 'created' },
+        pins: pins('canopy', 'notes'),
+      };
+      const identity = await resolveBotTurnIdentity(
+        record.botId,
+        {},
+        {
+          isEnabled: () => true,
+          readVisibleBots: () => Promise.resolve([record]),
+          readPinsInScope: (bot) => visibility.pinsInScope(bot),
+          readSavedProjects: () =>
+            Promise.resolve([
+              { projectId: 'canopy', name: 'Canopy', type: 'single-repo' },
+              { projectId: 'notes', name: 'My blog', type: 'single-repo' },
+            ]),
+          isModesEnabled: () => false,
+          readEffectiveMode: () => Promise.resolve('asks-first'),
+        },
+      );
+      expect(identity?.turnBlock).toContain('Canopy');
+      expect(identity?.turnBlock).not.toContain('My blog');
+      expect(identity?.turnBlock).not.toContain('notes');
+    });
+  });
+
+  describe('CAN-10683 Bot scope view', () => {
+    const view = (
+      id: string,
+      overrides: Partial<RegistryBotRecord>,
+    ): RegistryBotRecord =>
+      botRecord(`bot_01jz0000000000000000000${id}` as BotId, overrides);
+    const orchestrator = view('d01', { kind: 'default' });
+    const unconfirmed = view('d02', {});
+    const mine = view('d03', {
+      ownerScope: { kind: 'personal', basis: 'created' },
+      pins: pins('notes'),
+    });
+    const ours = view('d04', {
+      ownerScope: { ...orgA, basis: 'created' },
+      pins: pins('canopy'),
+    });
+    const mixed = view('d05', { pins: pins('notes', 'canopy', 'gone') });
+    // An organization the person has left.
+    const ORG_C = '0c907e98-0000-4000-8000-000000000003';
+    const left = view('d06', {
+      ownerScope: {
+        kind: 'organization',
+        organizationId: ORG_C,
+        basis: 'created',
+      },
+    });
+    // Two organizations, so the unpinned legacy Bot stays unconfirmed.
+    const both = [ORG_A, ORG_B];
+    const snapshot = {
+      status: 'ready',
+      writable: true,
+      bots: [orchestrator, unconfirmed, mine, ours, mixed, left],
+    } as const;
+    const facts = (
+      context: WorkspaceContext | undefined,
+      memberships: readonly string[] = both,
+    ): BotScopeFacts => ({ context, projectOwner: owner, memberships });
+    const shown = (context: WorkspaceContext | undefined): string[] => {
+      const { filter } = scopeBots(snapshot, facts(context));
+      return snapshot.bots
+        .filter((bot) => filter === undefined || filter.shows(bot))
+        .map((bot) => bot.botId.slice(-3));
+    };
+
+    it('lists each Bot only in its scope, the default and unconfirmed everywhere, a left org under Personal', () => {
+      const two = scopeBots(snapshot, facts(personal));
+      expect(two.viewOf(unconfirmed).resolution).toEqual({
+        status: 'unconfirmed',
+      });
+      expect(shown(personal)).toEqual(['d01', 'd02', 'd03', 'd06']);
+      expect(shown(orgA)).toEqual(['d01', 'd02', 'd04', 'd05']);
+      // Rule F: org C is left, so its Bot is Personal's and Unavailable.
+      expect(two.filter?.unavailable(left)).toBe(true);
+      expect(two.filter?.unavailable(ours)).toBe(false);
+      expect(shown(orgB)).toEqual(['d01', 'd02']);
+      // Scoping off or not read yet: every Bot, nothing Unavailable.
+      expect(shown(undefined)).toEqual([
+        'd01',
+        'd02',
+        'd03',
+        'd04',
+        'd05',
+        'd06',
+      ]);
+      expect(viewBotScope(left, facts(undefined, [])).unavailable).toBe(false);
+      expect(viewBotScope(mixed, facts(undefined)).pins).toBe(mixed.pins);
+      expect(viewBotScope(mixed, facts(undefined)).droppedPins).toEqual([]);
+      // No organizations at all: an org Bot is Unavailable under Personal.
+      expect(viewBotScope(ours, facts(personal, [])).shown).toBe(true);
+      expect(viewBotScope(ours, facts(personal, [])).unavailable).toBe(true);
+    });
+
+    it('compares organization IDs in any case', () => {
+      const upper = {
+        kind: 'organization',
+        organizationId: ORG_A.toUpperCase(),
+      } as const;
+      expect(
+        viewBotScope(ours, {
+          context: upper,
+          projectOwner: (id) => (id === 'canopy' ? upper : owner(id)),
+          memberships: [ORG_A.toUpperCase()],
+        }),
+      ).toMatchObject({ shown: true, unavailable: false, scope: orgA });
+    });
+
+    it('reads pins in scope, names the dropped ones, and keeps the record when nothing drops', () => {
+      const scoped = scopeBots(snapshot, facts(orgA));
+      const mixedView = scoped.viewOf(mixed);
+      expect(mixedView.pins.map((pin) => pin.projectId)).toEqual([
+        'canopy',
+        'gone',
+      ]);
+      expect(mixedView.droppedPins.map((pin) => pin.projectId)).toEqual([
+        'notes',
+      ]);
+      expect(scoped.viewOf(ours).pins).toBe(ours.pins);
+      expect(scoped.viewOf(ours).droppedPins).toEqual([]);
+      expect(scoped.viewOf(unconfirmed).droppedPins).toEqual([]);
+      const read = scoped.snapshot;
+      if (read.status !== 'ready') throw new Error('not ready');
+      expect(
+        read.bots
+          .find((bot) => bot.botId === mixed.botId)
+          ?.pins.map((pin) => pin.projectId),
+      ).toEqual(['canopy', 'gone']);
+      expect(read.bots.find((bot) => bot.botId === ours.botId)).toBe(ours);
+      // A context switch re-reads the same snapshot without changing it.
+      expect(scopeBots(snapshot, facts(personal)).viewOf(mixed)).toMatchObject({
+        shown: false,
+        scope: orgA,
+      });
+      const plain = {
+        status: 'ready',
+        writable: true,
+        bots: [orchestrator, mine],
+      } as const;
+      expect(scopeBots(plain, facts(personal)).snapshot).toBe(plain);
+    });
+
+    it('drops on a pin save exactly the pins settings name, and none with scoping off or before load', async () => {
+      // A pin change from settings or the row menu: the Bot's pins as the
+      // client reads them, plus registrar (org A), through main's save.
+      const saveDrops = async (
+        context: WorkspaceContext | undefined,
+        main: { selected: WorkspaceContext; memberships: string[] | null },
+      ): Promise<{ named: string[]; dropped: string[] }> => {
+        const read = scopeBots(snapshot, facts(context)).snapshot;
+        if (read.status !== 'ready') throw new Error('not ready');
+        const shownMixed = read.bots.find((bot) => bot.botId === mixed.botId);
+        if (shownMixed === undefined) throw new Error('no Bot');
+        const sent = botPinsAfter(shownMixed, new Map([['registrar', true]]));
+        const kept = await keepPinsInBotScope(mixed, sent, scopeDeps({}, main));
+        expect(kept).toContain('registrar');
+        return {
+          named: viewBotScope(mixed, facts(context)).droppedPins.map(
+            (pin) => pin.projectId,
+          ),
+          dropped: mixed.pins
+            .map((pin) => pin.projectId)
+            .filter((id) => !kept.includes(id)),
+        };
+      };
+      // Scoping on: the Personal pin goes, and settings named it.
+      expect(
+        await saveDrops(orgA, { selected: orgA, memberships: both }),
+      ).toEqual({ named: ['notes'], dropped: ['notes'] });
+      // Scoping off (no organizations read): the mixed legacy Bot keeps both.
+      expect(
+        await saveDrops(undefined, { selected: personal, memberships: null }),
+      ).toEqual({ named: [], dropped: [] });
+      // The window hasn't read its context yet while main has: nothing drops.
+      expect(
+        await saveDrops(undefined, { selected: orgA, memberships: both }),
+      ).toEqual({ named: [], dropped: [] });
+    });
+
+    it('filters the Bots list and its archived Bots, with first run counting every Bot', () => {
+      const archived = view('d07', {
+        ownerScope: { ...orgA, basis: 'created' },
+        archive: { state: 'archived', since: '2026-12-02T00:00:00.000Z' },
+      });
+      const withArchived = {
+        ...snapshot,
+        bots: [...snapshot.bots, archived],
+      } as const;
+      const { filter } = scopeBots(withArchived, facts(personal));
+      const list = deriveBotsList(withArchived, { inScope: filter?.shows });
+      expect(list?.defaultBot?.botId).toBe(orchestrator.botId);
+      expect(
+        [...(list?.global ?? []), ...(list?.pinned ?? [])].map((bot) =>
+          bot.botId.slice(-3),
+        ),
+      ).toEqual(['d02', 'd06', 'd03']);
+      expect(list?.archived).toEqual([]);
+      expect(list?.firstRun).toBe(false);
+    });
+
+    it('offers pin projects in the Bot scope only, or the selected context as before', () => {
+      const projects = ['canopy', 'registrar', 'notes', 'linked', 'other'].map(
+        (id) => ({ id }),
+      );
+      const inContext = [{ id: 'canopy' }, { id: 'linked' }];
+      const ownerOf = (id: string): WorkspaceContext | null =>
+        id === 'linked' ? personal : owner(id);
+      expect(
+        botScopePinProjects(orgA, orgA, projects, inContext, ownerOf).map(
+          (project) => project.id,
+        ),
+      ).toEqual(['canopy', 'registrar']);
+      expect(
+        botScopePinProjects(null, orgA, projects, inContext, ownerOf),
+      ).toBe(inContext);
+      expect(
+        botScopePinProjects(orgA, undefined, projects, inContext, ownerOf),
+      ).toBe(inContext);
+    });
+  });
+
+  // CAN-10684 (rules H and J): the person's move, one keyed write through main.
+  describe('CAN-10684 Bot scope move', () => {
+    const UPPER_A = ORG_A.toUpperCase();
+
+    it('writes the scope and its unpins in one revision, keeps hidden pins, and only drops', async () => {
+      const { createBotRegistryStore } = jest.requireActual<
+        typeof BotRegistryStoreModule
+      >('@canopy/core-runtime/node/bots/registry-store');
+      const dir = mkdtempSync(join(tmpdir(), 'can-10684-'));
+      const filePath = join(dir, 'bots.json');
+      const existing = new Set(['notes', 'canopy', 'other', 'gone']);
+      const store = createBotRegistryStore({
+        filePath,
+        now: () => new Date('2026-12-21T00:00:00.000Z'),
+        isEnabled: () => true,
+        projectExists: (projectId) => Promise.resolve(existing.has(projectId)),
+        log: () => undefined,
+      });
+      const storedPins = (botId: string): string[] =>
+        z
+          .object({
+            bots: z.array(
+              z.object({
+                botId: z.string(),
+                pins: z.array(z.object({ projectId: z.string() })),
+              }),
+            ),
+          })
+          .parse(JSON.parse(readFileSync(filePath, 'utf8')))
+          .bots.find((bot) => bot.botId === botId)
+          ?.pins.map((pin) => pin.projectId) ?? [];
+      try {
+        await store.load();
+        const bot = await store.create({
+          name: 'Mover',
+          pins: ['notes', 'canopy', 'other', 'gone'],
+        });
+        // A project deleted since: reads hide its pin, a move keeps it.
+        existing.delete('gone');
+        const receipt = { scope: 'a'.repeat(64), fingerprint: 'b'.repeat(64) };
+        const moved = await store.update(
+          bot.botId,
+          bot.revision,
+          {
+            ownerScope: { ...orgA, basis: 'moved' },
+            unpin: ['notes', 'other'],
+          },
+          receipt,
+        );
+        expect(moved).toMatchObject({
+          ownerScope: { ...orgA, basis: 'moved' },
+          revision: bot.revision + 1,
+        });
+        expect(storedPins(bot.botId)).toEqual(['canopy', 'gone']);
+        // A retry under the same key replays the landed write.
+        await expect(
+          store.update(
+            bot.botId,
+            bot.revision,
+            {
+              ownerScope: { ...orgA, basis: 'moved' },
+              unpin: ['notes', 'other'],
+            },
+            receipt,
+          ),
+        ).resolves.toMatchObject({ revision: bot.revision + 1 });
+        // Drop only, and only with a scope: a pin it doesn't have, a
+        // duplicate, or unpins alone are refused and write nothing.
+        for (const patch of [
+          {
+            ownerScope: { kind: 'personal', basis: 'moved' },
+            unpin: ['notes'],
+          },
+          {
+            ownerScope: { kind: 'personal', basis: 'moved' },
+            unpin: ['canopy', 'canopy'],
+          },
+          { unpin: ['canopy'] },
+        ] as const)
+          await expect(
+            store.update(bot.botId, moved.revision, patch),
+          ).rejects.toMatchObject({ reason: 'invalid_input' });
+        // A dialog opened before the move is refused.
+        await expect(
+          store.update(bot.botId, bot.revision, {
+            ownerScope: { kind: 'personal', basis: 'moved' },
+          }),
+        ).rejects.toMatchObject({ reason: 'revision_conflict' });
+        expect(storedPins(bot.botId)).toEqual(['canopy', 'gone']);
+        const defaultRevision =
+          store.snapshot().find((record) => record.botId === APP_ADVISOR_BOT_ID)
+            ?.revision ?? 0;
+        await expect(
+          store.update(APP_ADVISOR_BOT_ID, defaultRevision, {
+            ownerScope: { kind: 'personal', basis: 'moved' },
+          }),
+        ).rejects.toMatchObject({ reason: 'invalid_input' });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('computes one move patch: basis moved, lower-cased org, known owners outside unpinned, same on retry', async () => {
+      const bot = botRecord('bot_01jz0000000000000000000b01', {
+        pins: pins('notes', 'canopy', 'other', 'unknown', 'unreadable'),
+      });
+      const owners: Record<string, WorkspaceContext> = {};
+      const deps = {
+        ...scopeDeps({}, { selected: personal, memberships: [ORG_A] }),
+        projectOwner: (projectId: string): Promise<WorkspaceContext | null> =>
+          projectId === 'unreadable'
+            ? Promise.reject(new Error('config unreadable'))
+            : Promise.resolve(owners[projectId] ?? owner(projectId)),
+      };
+      const toOrg = await scopeBotMove(
+        bot,
+        { kind: 'organization', organizationId: UPPER_A },
+        'p\0m1',
+        deps,
+      );
+      expect(toOrg).toEqual({
+        ownerScope: { ...orgA, basis: 'moved' },
+        unpin: ['notes', 'other'],
+      });
+      // An owner change between tries doesn't change a retry's params.
+      owners.notes = orgA;
+      expect(
+        await scopeBotMove(
+          bot,
+          { kind: 'organization', organizationId: UPPER_A },
+          'p\0m1',
+          deps,
+        ),
+      ).toEqual(toOrg);
+      // The same key for another scope is a new request, not a replay.
+      expect(await scopeBotMove(bot, orgB, 'p\0m1', deps)).toEqual({
+        ownerScope: { ...orgB, basis: 'moved' },
+        unpin: ['notes', 'canopy'],
+      });
+      // To Personal: every org pin is unpinned; unknown owners stay.
+      owners.notes = personal;
+      expect(await scopeBotMove(bot, personal, 'p\0m2', deps)).toEqual({
+        ownerScope: { kind: 'personal', basis: 'moved' },
+        unpin: ['canopy', 'other'],
+      });
+      expect(
+        await scopeBotMove(
+          botRecord('bot_01jz0000000000000000000b02', {
+            pins: pins('notes'),
+          }),
+          personal,
+          undefined,
+          deps,
+        ),
+      ).toEqual({ ownerScope: { kind: 'personal', basis: 'moved' } });
+    });
+
+    it('moves over bots:edit as one keyed update, alone, never the default Bot', async () => {
+      const botId: BotId = 'bot_01jz0000000000000000000b03';
+      let current = botRecord(botId, { pins: pins('notes', 'canopy') });
+      const updates: unknown[] = [];
+      const runtime = {
+        query: (): Promise<{ bot: RegistryBotRecord }> =>
+          Promise.resolve({ bot: current }),
+        instruction: (
+          operation: string,
+          params: unknown,
+          options: unknown,
+        ): Promise<{ bot: RegistryBotRecord }> => {
+          updates.push([operation, params, options]);
+          current = { ...current, revision: current.revision + 1 };
+          return Promise.resolve({ bot: current });
+        },
+      };
+      const patches: unknown[] = [];
+      const handlers = createBotSettingsHandlers({
+        isTrustedSender: () => true,
+        isEnabled: () => true,
+        runtime: () =>
+          runtime as unknown as ReturnType<
+            Parameters<typeof createBotSettingsHandlers>[0]['runtime']
+          >,
+        readAlwaysAllow: () => Promise.resolve(false),
+        setAlwaysAllow: () => Promise.resolve(),
+        scopeBotMove: (bot, target, retryKey) => {
+          patches.push([bot.botId, target, retryKey]);
+          return Promise.resolve({
+            ownerScope: { ...orgA, basis: 'moved' },
+            unpin: ['notes'],
+          });
+        },
+      });
+      const event = {} as IpcMainInvokeEvent;
+      const target = { kind: 'organization', organizationId: UPPER_A };
+      const moved = await handlers.edit(event, {
+        botId,
+        expectedRevision: 4,
+        idempotencyKey: 'move-key-1',
+        ownerScope: target,
+      });
+      expect(moved).toMatchObject({ ok: true, bot: { revision: 5 } });
+      expect(patches).toEqual([
+        [botId, target, 'local-desktop-user\0bots.settings:move-key-1:move'],
+      ]);
+      expect(updates).toEqual([
+        [
+          'core.bots.update',
+          {
+            botId,
+            expectedRevision: 4,
+            patch: {
+              ownerScope: { ...orgA, basis: 'moved' },
+              unpin: ['notes'],
+            },
+            _meta: { idempotencyKey: 'bots.settings:move-key-1:move' },
+          },
+          expect.objectContaining({
+            metadata: { idempotencyKey: 'bots.settings:move-key-1:move' },
+          }),
+        ],
+      ]);
+      // A move carries no other field, and the default Bot never moves.
+      expect(
+        await handlers.edit(event, {
+          botId,
+          expectedRevision: 5,
+          idempotencyKey: 'move-key-2',
+          ownerScope: target,
+          name: 'Renamed',
+        }),
+      ).toEqual({ ok: false, reason: 'invalid_input' });
+      expect(
+        await handlers.edit(event, {
+          botId: APP_ADVISOR_BOT_ID,
+          expectedRevision: 1,
+          idempotencyKey: 'move-key-3',
+          ownerScope: personal,
+        }),
+      ).toEqual({ ok: false, reason: 'default_bot_protected' });
+      expect(updates).toHaveLength(1);
+    });
+
+    it('asks only a person with an organization about an unconfirmed Bot, suggests by pins, and names the unpins', () => {
+      const facts = (
+        context: WorkspaceContext | undefined,
+        memberships: string[],
+      ): Pick<BotScopeFacts, 'context' | 'memberships'> => ({
+        context,
+        memberships,
+      });
+      const unconfirmed = { resolution: { status: 'unconfirmed' } } as const;
+      expect(
+        needsBotScopeChoice(unconfirmed, facts(orgA, [ORG_A, ORG_B])),
+      ).toBe(true);
+      // No organization, scoping off or not read, decided or the default Bot.
+      expect(needsBotScopeChoice(unconfirmed, facts(personal, []))).toBe(false);
+      expect(needsBotScopeChoice(unconfirmed, facts(undefined, [ORG_A]))).toBe(
+        false,
+      );
+      expect(
+        needsBotScopeChoice(
+          { resolution: { status: 'default' } },
+          facts(orgA, [ORG_A]),
+        ),
+      ).toBe(false);
+      expect(
+        needsBotScopeChoice(
+          {
+            resolution: {
+              status: 'decided',
+              scope: orgA,
+              basis: 'moved',
+              save: null,
+            },
+          },
+          facts(orgB, [ORG_A, ORG_B]),
+        ),
+      ).toBe(false);
+      const choices = [
+        { scope: personal, label: 'Personal' },
+        { scope: orgA, label: 'Org A' },
+        { scope: orgB, label: 'Org B' },
+      ];
+      const spanning = { pins: pins('canopy', 'other', 'gone') };
+      // A tie goes to the selected context, then to the list's order.
+      expect(suggestBotScope(spanning, choices, orgB, owner)).toEqual({
+        choice: choices[2],
+        fromPins: true,
+      });
+      expect(suggestBotScope(spanning, choices, personal, owner)).toEqual({
+        choice: choices[1],
+        fromPins: true,
+      });
+      expect(
+        suggestBotScope(
+          { pins: pins('canopy', 'website', 'other') },
+          choices,
+          orgB,
+          owner,
+        ),
+      ).toEqual({ choice: choices[1], fromPins: true });
+      // No pin with a known owner: the selected context, not from pins.
+      expect(suggestBotScope({ pins: [] }, choices, orgB, owner)).toEqual({
+        choice: choices[2],
+        fromPins: false,
+      });
+      expect(suggestBotScope({ pins: [] }, choices, undefined, owner)).toEqual({
+        choice: choices[0],
+        fromPins: false,
+      });
+      expect(
+        botPinsOutsideScope(spanning, personal, owner).map(
+          (pin) => pin.projectId,
+        ),
+      ).toEqual(['canopy', 'other']);
+      expect(
+        botPinsOutsideScope(
+          spanning,
+          { kind: 'organization', organizationId: UPPER_A },
+          owner,
+        ).map((pin) => pin.projectId),
+      ).toEqual(['other']);
+    });
+  });
+});
+
+/**
+ * CAN-10685 (Bot scope S5): no chat-app connection names a Canopy org, so a
+ * person's own Slack link serves their Bots in every scope. Rule G with
+ * CAN-10434: the owner's own Slack message to an org Bot, while Personal is
+ * selected, runs as the owner's input in the Bot's org, never Read-only, and
+ * its held call is saved in that org and heard by every window.
+ */
+describe('CAN-10685 owner Slack message to an org Bot', () => {
+  const ORG_A = '0a907e98-0000-4000-8000-000000000001';
+  const ORG_B = '0b907e98-0000-4000-8000-000000000002';
+  const orgA = { kind: 'organization', organizationId: ORG_A } as const;
+  const orgB = { kind: 'organization', organizationId: ORG_B } as const;
+  const personal = { kind: 'personal' } as const;
+  const BOT = 'bot--01jz0000000000000000000b01';
+  const ACTING: BotId = 'bot_01jz0000000000000000000b01';
+  const destination = { projectId: BOT, ...CHAT };
+  const OWNER = '00000000-0000-4000-8000-00000000000b';
+  const TEAM = 'ambient-00000000-0000-4000-8000-00000000000a';
+  // A Bot's Slack chat as it stores a message: the verified Slack sender,
+  // no input rows; a teammate's id carries the ambient prefix (CAN-9801).
+  const slackTurn = (
+    id: string,
+  ): { runtime: TurnOriginsRuntime; tab: PersistedChatTab } => ({
+    runtime: {
+      turn: {
+        ...serializeChatTurnState(initialChatTurnState()),
+        current: {
+          id: `turn-${id}`,
+          origin: 'user',
+          userMessageId: id,
+          inputIds: [id],
+          startedAtMs: 1,
+          pauses: [],
+        },
+      },
+    },
+    tab: {
+      id: CHAT.chatId,
+      title: 'Slack',
+      createdAt: '2026-12-21T00:00:00.000Z',
+      inputDelivery: { version: 1, epoch: 1, rows: [] },
+      messages: [
+        {
+          id,
+          role: 'user',
+          userMessageSource: 'human',
+          remoteInput: true,
+          agentSent: {
+            kind: 'external_agent',
+            connectionId: '00000000-0000-4000-8000-000000000001',
+            clientName: 'Slack',
+            verified: true,
+            userId: '00000000-0000-4000-8000-000000000002',
+          },
+          blocks: [{ type: 'text', text: 'save this' }],
+          timestamp: 1,
+        },
+      ],
+    },
+  });
+  const modeIn = (context: WorkspaceContext): BotMode =>
+    context.kind === 'organization' && context.organizationId === ORG_A
+      ? 'asks-first'
+      : 'autopilot';
+
+  it('runs as the owner in the org, saves its approval there once and notifies, whatever window is selected', async () => {
+    expect(botIdForProjectId(BOT)).toBe(ACTING);
+    const dir = mkdtempSync(join(tmpdir(), 'can-10685-'));
+    const previousDataDir = process.env.CANOPY_DATA_DIR;
+    const wasEnabled = gate.enabled;
+    const state: { selected: WorkspaceContext } = { selected: personal };
+    const scope: BotOwnerScopeDeps = {
+      readBot: (botId) =>
+        botId === ACTING
+          ? Promise.resolve({
+              botId: ACTING,
+              kind: 'custom',
+              name: 'Always on',
+              description: null,
+              glyph: { kind: 'default' },
+              pins: [],
+              showInSidebar: true,
+              pinnedToTop: false,
+              primaryChatId: CHAT.chatId,
+              primaryRevision: 1,
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+              revision: 4,
+              deletedAt: null,
+              ownerScope: { ...orgA, basis: 'created' },
+            })
+          : Promise.reject(new Error('unknown Bot')),
+      projectOwner: () => Promise.resolve(null),
+      memberships: () => Promise.resolve([ORG_A, ORG_B]),
+      selectedContext: () => Promise.resolve(state.selected),
+      persist: () => Promise.resolve(),
+    };
+    const readModeIn = (
+      _bot: BotId,
+      context: WorkspaceContext,
+    ): Promise<EffectiveBotModeForScope> =>
+      Promise.resolve({
+        mode: modeIn(context),
+        source: 'bot',
+        cappedByOrg: false,
+        orgMaxMode: null,
+      });
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../lib/daemon-bots-route');
+        // No daemon Bots host: the approval write runs on main's fallback
+        // store, a file under its lock, as the daemon's does.
+        jest.doMock('@canopy/core-platform', () => ({
+          ...jest.requireActual<object>('@canopy/core-platform'),
+          hostPlatformOperatingSystem: (): never => {
+            throw new Error('no host platform');
+          },
+        }));
+        // The gate's own defaults read the Bot's scope and mode through
+        // these, bound to this test's registry, memberships and window.
+        jest.doMock('../bot-owner-scope', () => {
+          const actual =
+            jest.requireActual<typeof BotOwnerScopeModule>(
+              '../bot-owner-scope',
+            );
+          return {
+            ...actual,
+            readBotModeContext: (
+              botId: BotId | null,
+            ): Promise<WorkspaceContext> =>
+              actual.readBotModeContext(botId, scope),
+            readBotModeNoLift: (
+              botId: BotId,
+              context: WorkspaceContext,
+              options: { readonly strictOrgPolicy?: boolean } = {},
+            ): Promise<EffectiveBotModeForScope> =>
+              actual.readBotModeNoLift(botId, context, options, {
+                selectedContext: scope.selectedContext,
+                readMode: readModeIn,
+              }),
+          };
+        });
+        gate.enabled = true;
+        process.env.CANOPY_DATA_DIR = dir;
+        const route = await import('../../lib/daemon-bots-route');
+        const { botModeRefusal: refusal, DEFAULT_BOT_MODE_GATE_DEPS: wired } =
+          await import('../../app-advisor/bot-mode-gate');
+        const heard: unknown[] = [];
+        const stop = route.onBotApprovalsChanged((chat) => heard.push(chat));
+        let turn = slackTurn(OWNER);
+        // Production wiring: the Bot's context, its no-lift mode and the
+        // approval write are the gate's defaults; only the acting Bot, the
+        // account and the chat's stored turn are given here.
+        const deps: BotModeGateDeps = {
+          ...wired,
+          isEnabled: () => true,
+          isShellEnabled: () => false,
+          resolveActingBot: (projectId) =>
+            projectId === BOT
+              ? Promise.resolve(ACTING)
+              : Promise.reject(new Error('not a Bot')),
+          exceptions: NO_BOT_MODE_EXCEPTIONS,
+          readAccountId: () => Promise.resolve('account-1'),
+          readTurnOrigins: (chat) =>
+            readTurnBotModeOrigins(chat, {
+              load: () => Promise.resolve(turn),
+              enabled: () => true,
+            }),
+        };
+        const rows = (): BotApprovalRow[] =>
+          BotApprovalFileSchema.parse(
+            JSON.parse(readFileSync(join(dir, 'bot-approvals.json'), 'utf8')),
+          ).approvals;
+        try {
+          // The owner's own Slack turn: no Bot caps it (CAN-10434).
+          expect(turnBotModeOrigins(turn.runtime, turn.tab)).toEqual({
+            kind: 'set',
+            origins: [],
+          });
+          const held = await refusal(destination, 'save_memory', {}, deps);
+          // Personal (selected) is Autopilot, so reading it would allow;
+          // Read-only would block. The org's Asks first holds the call.
+          expect(held?.error.reason).toBe('awaiting_approval');
+          const approvalId = held?.error.approvalId;
+          expect(approvalId).toMatch(/^bot_approval_/);
+          expect(rows()).toMatchObject([
+            {
+              approvalId,
+              botId: ACTING,
+              chat: destination,
+              state: 'pending',
+              context: { kind: 'organization', organizationId: ORG_A },
+              requestedMode: 'asks-first',
+            },
+          ]);
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(heard).toEqual([destination]);
+          // The window switches to org B mid-turn: the retry reads the
+          // Bot's org again and joins the same request.
+          state.selected = orgB;
+          const again = await refusal(destination, 'save_memory', {}, deps);
+          expect(again?.error).toMatchObject({
+            reason: 'awaiting_approval',
+            approvalId,
+          });
+          expect(rows()).toHaveLength(1);
+          // A teammate's message in the same chat stays Read-only and
+          // writes nothing.
+          turn = slackTurn(TEAM);
+          const team = await refusal(destination, 'save_memory', {}, deps);
+          expect(team?.error).toMatchObject({
+            reason: 'blocked',
+            mode: 'read-only',
+          });
+          expect(rows()).toHaveLength(1);
+        } finally {
+          stop();
+          route.resetDaemonBotsRouteForTesting();
+        }
+      });
+    } finally {
+      gate.enabled = wasEnabled;
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      forgetDoMock('@canopy/core-platform');
+      forgetDoMock('../bot-owner-scope');
+      jest.doMock('../../lib/daemon-bots-route', daemonBotsRouteMockFactory);
+      jest.resetModules();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+type EffectiveBotModeForScope = Awaited<ReturnType<typeof readBotModeNoLift>>;

@@ -30,6 +30,7 @@ import type {
 } from '../runtime/types';
 import {
   AuditEventJournal,
+  type AuditFeedEvent,
   type AuditJournalItem,
 } from './audit-event-journal';
 
@@ -157,23 +158,38 @@ async function summaryGet(
   };
 }
 
+type AuditEventsStreamHandler =
+  ObservabilityStreamHandlers['core.observability.audit.events'];
+
 /**
- * `core.observability.*` over one ingest host's stores (CAN-4137). Reads go
- * to the host's read model. The audit events stream opens with the overview
- * and then sends each audit change the host publishes; a client that
- * reconnects with its last cursor gets every entry that changed meanwhile in
- * its latest state, so terminal states are never lost to a disconnect.
+ * What the audit events stream reads: the overview as the host holds it now,
+ * read synchronously in step with the journal, and the changes it publishes.
+ * An ingest host's read model is one; so is a core that holds the changes an
+ * ingest host publishes to it (CAN-9905).
  */
-export function createCoreObservabilityHandlers(
-  model: ObservabilityReadModel,
+export interface AuditEventSource {
+  loadAuditOverview(): ObservabilityAuditOverview;
+  getRetentionDays(): number;
+  subscribe(listener: (event: AuditFeedEvent) => void): () => void;
+}
+
+/**
+ * `core.observability.audit.events` over one source. The stream opens with
+ * the overview and then sends each audit change the source publishes; a
+ * client that reconnects with its last cursor gets every entry that changed
+ * meanwhile in its latest state, so terminal states are never lost to a
+ * disconnect. One journal serves every stream; it is made on the first.
+ */
+export function createAuditEventsStreamHandler(
+  source: AuditEventSource,
   options: CoreObservabilityHandlerOptions = {},
-): CoreObservabilityHandlers {
+): AuditEventsStreamHandler {
   let journal: AuditEventJournal | null = null;
   const auditJournal = (): AuditEventJournal => {
     journal ??= new AuditEventJournal(
       {
-        retentionDays: (): number => model.getRetentionDays(),
-        subscribe: (listener): (() => void) => model.subscribe(listener),
+        retentionDays: (): number => source.getRetentionDays(),
+        subscribe: (listener): (() => void) => source.subscribe(listener),
       },
       {
         epoch: options.epoch ?? crypto.randomUUID(),
@@ -183,6 +199,61 @@ export function createCoreObservabilityHandlers(
     return journal;
   };
 
+  return (params, _context, sink): Promise<(() => void) | void> => {
+    const journalSource = auditJournal();
+    const cursorAt = (sequence: number): CanopyStreamCursor => ({
+      daemonEpoch: journalSource.epoch,
+      sequence,
+    });
+    const itemOf = (item: AuditJournalItem): ObservabilityAuditEventsItem => {
+      switch (item.kind) {
+        case 'entries':
+          return { kind: 'entries', entries: item.entries };
+        case 'retention':
+          return { kind: 'retention', retentionDays: item.retentionDays };
+        case 'overview':
+          return { kind: 'overview', overview: source.loadAuditOverview() };
+      }
+    };
+    const emit = (item: AuditJournalItem): boolean =>
+      sink.emitAt(cursorAt(item.sequence), itemOf(item)) !== null;
+
+    const cursor = params.cursor ?? null;
+    if (cursor === null) {
+      if (!emit({ sequence: journalSource.currentSequence, kind: 'overview' }))
+        return Promise.resolve();
+    } else {
+      const replay = journalSource.replaySince({
+        epoch: cursor.daemonEpoch,
+        sequence: cursor.sequence,
+      });
+      if (replay.kind === 'foreign') return Promise.reject(snapshotRequired());
+      const items: AuditJournalItem[] =
+        replay.kind === 'overview'
+          ? [{ sequence: replay.sequence, kind: 'overview' }]
+          : replay.items;
+      for (const item of items) if (!emit(item)) return Promise.resolve();
+    }
+
+    let stop = (): void => undefined;
+    // The sink refuses items once the stream has ended, including when a
+    // slow client overflows its buffer.
+    stop = journalSource.listen((item) => {
+      if (!emit(item)) stop();
+    });
+    return Promise.resolve(() => stop());
+  };
+}
+
+/**
+ * `core.observability.*` over one ingest host's stores (CAN-4137). Reads go
+ * to the host's read model; the audit events stream journals the changes the
+ * host publishes (see {@link createAuditEventsStreamHandler}).
+ */
+export function createCoreObservabilityHandlers(
+  model: ObservabilityReadModel,
+  options: CoreObservabilityHandlerOptions = {},
+): CoreObservabilityHandlers {
   return {
     queries: {
       'core.observability.audit.list': (params) => model.loadHistory(params),
@@ -192,57 +263,10 @@ export function createCoreObservabilityHandlers(
       'core.observability.summary.get': (params) => summaryGet(model, params),
     },
     streams: {
-      'core.observability.audit.events': (
-        params,
-        _context,
-        sink,
-      ): Promise<(() => void) | void> => {
-        const source = auditJournal();
-        const cursorAt = (sequence: number): CanopyStreamCursor => ({
-          daemonEpoch: source.epoch,
-          sequence,
-        });
-        const itemOf = (
-          item: AuditJournalItem,
-        ): ObservabilityAuditEventsItem => {
-          switch (item.kind) {
-            case 'entries':
-              return { kind: 'entries', entries: item.entries };
-            case 'retention':
-              return { kind: 'retention', retentionDays: item.retentionDays };
-            case 'overview':
-              return { kind: 'overview', overview: model.loadAuditOverview() };
-          }
-        };
-        const emit = (item: AuditJournalItem): boolean =>
-          sink.emitAt(cursorAt(item.sequence), itemOf(item)) !== null;
-
-        const cursor = params.cursor ?? null;
-        if (cursor === null) {
-          if (!emit({ sequence: source.currentSequence, kind: 'overview' }))
-            return Promise.resolve();
-        } else {
-          const replay = source.replaySince({
-            epoch: cursor.daemonEpoch,
-            sequence: cursor.sequence,
-          });
-          if (replay.kind === 'foreign')
-            return Promise.reject(snapshotRequired());
-          const items: AuditJournalItem[] =
-            replay.kind === 'overview'
-              ? [{ sequence: replay.sequence, kind: 'overview' }]
-              : replay.items;
-          for (const item of items) if (!emit(item)) return Promise.resolve();
-        }
-
-        let stop = (): void => undefined;
-        // The sink refuses items once the stream has ended, including when a
-        // slow client overflows its buffer.
-        stop = source.listen((item) => {
-          if (!emit(item)) stop();
-        });
-        return Promise.resolve(() => stop());
-      },
+      'core.observability.audit.events': createAuditEventsStreamHandler(
+        model,
+        options,
+      ),
     },
   };
 }

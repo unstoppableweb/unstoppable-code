@@ -35,6 +35,7 @@ import { getEnhancedEnv } from '../pipelines/config-paths';
 import { getAppAdvisorHomeDir } from './paths';
 import { desktopScriptWorker, scriptTimeoutMs } from './script-runner';
 import { assertWorkspaceTargetRuntimeStartAllowed } from './workspace-target-exclusion';
+import { assertCurrentScheduleStartAllowed } from '../automations/schedule-fail-closed-hold';
 import {
   currentDaemonScriptRoute,
   withDaemonScriptRoute,
@@ -491,6 +492,9 @@ export async function runCommandGate(args: {
   if (args.place) {
     const cwd = args.place.cwd ?? getAppAdvisorHomeDir();
     await mkdir(cwd, { recursive: true });
+    assertCurrentScheduleStartAllowed();
+    if (args.signal.aborted)
+      return { exitCode: null, output: '', failure: null };
     const ended = await desktopScriptWorker.runProcess({
       script: args.command,
       cwd,
@@ -513,6 +517,10 @@ export async function runCommandGate(args: {
     workspaceId: undefined,
     worktreeId: undefined,
   });
+  // Secret-binding setup awaits and may have yielded to a shared update's
+  // rollback hold. Recheck before staging secrets or starting the command.
+  assertCurrentScheduleStartAllowed();
+  if (args.signal.aborted) return { exitCode: null, output: '', failure: null };
   const grant = getDesktopExecutionSecrets().stage(
     { operation: 'worker.script.execute', key: executionId },
     bindings,

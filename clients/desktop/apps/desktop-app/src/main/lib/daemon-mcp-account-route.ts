@@ -3,6 +3,7 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   CanopyOperationError,
+  canopyCancelledError,
   DAEMON_LEASE_REQUIRED_MESSAGE,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
@@ -10,8 +11,11 @@ import {
   CATALOG_GRANTS,
   CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
   CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+  MCP_ACCOUNT_COPY_SUMMARY_REVISION,
   mcpAccountSignInError,
   type CanopyCallerDescriptor,
+  type DaemonMcpAccountConnectParams,
+  type DaemonMcpAccountConnectResult,
   type McpAccountCopyDeviceServerParams,
   type McpAccountCopyDeviceServerResult,
   type McpAccountListResult,
@@ -36,6 +40,7 @@ import {
   DAEMON_DOMAIN_IDS,
   getDaemonDomainRoute,
 } from '../canopy-runtime/electron-daemon-runtime-client';
+import type { McpAccountHandoff } from '../mcp/copy-to-cloud';
 import type { CloudAccountDaemonRoute } from '../canopy-cloud/daemon-account-provisioning';
 import { peekCanopyCloudAccountId } from './canopy-cloud-account-store';
 import { logMainProcessWarn } from './main-process-logging';
@@ -69,8 +74,9 @@ import { awaitAccountMcpConnection } from '../canopy-cloud/mcp-connections';
  * check, for local window senders only (a remote-bridge window runs in
  * process). A sign-in await polls `get` from main for every caller, Remote
  * Control included, bound to the account it started under (CAN-9913).
- * Credential-bearing start/update and MCP reference rewriting are not core
- * operations and stay main IPC paths.
+ * The integration connect operation and device copies always require the
+ * daemon. Only the separate legacy start-account, update-account and MCP
+ * reference rewriting IPC handlers keep their main paths.
  */
 
 /** Platforms that route MCP account READ ops via the daemon. */
@@ -679,6 +685,37 @@ export function disconnectAccountMcpConnectionSend(id: string): Send<void> {
   };
 }
 
+// No editor fields or credential-bearing update may enter this route.
+export function setAccountMcpEnabledInDaemon(
+  id: string,
+  enabled: boolean,
+  validateCurrent?: () => Promise<void>,
+): Promise<AccountMcpConnection> {
+  const operation = 'core.catalog.mcpAccount.setEnabled';
+  // The shared sender treats a throwing instruction as possibly sent. Keep
+  // a pre-dispatch validation refusal distinct from an unknown PATCH outcome.
+  let refusal: { error: unknown } | undefined;
+  return runOnDaemon<AccountMcpConnection>(
+    DAEMON_MCP_ACCOUNT_WRITE_PLATFORMS,
+    async (session, _meta, options) => {
+      try {
+        await validateCurrent?.();
+        if (peekCanopyCloudAccountId() !== _meta.expectedCloudAccountId)
+          throw accountUnavailable();
+      } catch (error) {
+        refusal = { error };
+        throw error;
+      }
+      return session.instruction(operation, { id, enabled, _meta }, options);
+    },
+    () => Promise.reject(outage()),
+    operation,
+    true,
+  ).catch((error: unknown) => {
+    throw refusal ? refusal.error : error;
+  });
+}
+
 export function setAccountMcpConnectionToolsSend(
   id: string,
   tools: string[] | null,
@@ -769,33 +806,34 @@ export function setAccountMcpConnectionToolsOnRoute(
 }
 
 const COPY_OPERATION = 'core.catalog.mcpAccount.copyDeviceServer';
-const COPY_CODES: ReadonlySet<string> = new Set(
-  CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
-);
+const START_ANSWER_CODES: ReadonlySet<string> = new Set([
+  ...CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
+  'core.catalog.mcpAccount.invalidUrl',
+  'core.catalog.mcpAccount.keyReused',
+  'core.catalog.mcpAccount.outcomeUnknown',
+]);
 
-/** A copy's own typed refusals settle it too, whatever their kind. */
-function isDefiniteCopyAnswer(error: unknown): boolean {
+/** Preserve a typed daemon answer, including its explicit unknown outcome. */
+function isKnownStartAnswer(error: unknown): boolean {
   const code = payloadOf(error)?.code;
   return (
-    (code !== undefined && COPY_CODES.has(code)) || isDefiniteWriteAnswer(error)
+    (code !== undefined && START_ANSWER_CODES.has(code)) ||
+    isDefiniteWriteAnswer(error)
   );
 }
 
-/**
- * Copies a device MCP server to the cloud account on the daemon (CAN-10237):
- * the daemon reads the server and its consented secrets from its own MCP
- * server store and starts the connection with its own Cloud account, bound to
- * `expectedCloudAccountId`. Main sends which server, configuration and slots,
- * and never reads a secret. There is no in-process path (q-69): an unselected
- * host, a latched or unreachable daemon, another data root, a connection that
- * doesn't offer the copy, or an unsettled or refused admission refuses as the
- * background service's outage with nothing sent. A copy that may have reached
- * the cloud without a definite answer is `daemonUnavailable`, never run again.
- */
-export async function copyDeviceMcpServerOnDaemon(
-  params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
+// Both starts fail closed on every pre-send decline. No write can fall
+// back to main, including when a session ends after the daemon received it.
+async function startOnDaemon<T>(
+  operation: string,
   expectedCloudAccountId: string,
-): Promise<McpAccountCopyDeviceServerResult> {
+  handoff: McpAccountHandoff,
+  send: (
+    session: ElectronDaemonClient,
+    binding: AccountBinding,
+    options: McpAccountHandoff,
+  ) => Promise<T>,
+): Promise<T> {
   const health = getElectronDaemonHealth();
   health.setConsumerEnabled('mcp_account_route', true);
   if (
@@ -803,26 +841,91 @@ export async function copyDeviceMcpServerOnDaemon(
     health.isLatched()
   )
     throw outage();
-  let answer: McpAccountCopyDeviceServerResult | typeof IN_PROCESS;
+  let dispatched = false;
+  let answer: T | typeof IN_PROCESS;
   try {
-    answer = await askDaemon<McpAccountCopyDeviceServerResult>(
-      (session, _meta, options) =>
-        session.instruction(COPY_OPERATION, { ...params, _meta }, options),
-      COPY_OPERATION,
+    answer = await askDaemon<T>(
+      (session, binding, options) =>
+        send(session, binding, {
+          signal: AbortSignal.any([handoff.signal, options.signal]),
+          // The client calls this only after admission and abort checks.
+          markDispatched: () => {
+            dispatched = true;
+            handoff.markDispatched?.();
+          },
+        }),
+      operation,
       true,
       expectedCloudAccountId,
-      isDefiniteCopyAnswer,
+      isKnownStartAnswer,
     );
   } catch (error) {
+    if (!dispatched && handoff.signal.aborted) throw canopyCancelledError();
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       health.noteFallback('mcp_account_route', reason);
       throw outage();
     }
     throw error instanceof CanopyClientError
-      ? new CanopyOperationError(error.payload, error)
+      ? new CanopyOperationError(error.payload)
       : error;
   }
   if (answer === IN_PROCESS) throw outage();
   return answer;
+}
+
+export function copyDeviceMcpServerOnDaemon(
+  params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
+  expectedCloudAccountId: string,
+  handoff: McpAccountHandoff,
+): Promise<McpAccountCopyDeviceServerResult> {
+  return startOnDaemon(
+    COPY_OPERATION,
+    expectedCloudAccountId,
+    handoff,
+    (session, _meta, options) => {
+      const summary =
+        (session.manifest.schemaRevisions?.get(COPY_OPERATION) ?? 1) >=
+        MCP_ACCOUNT_COPY_SUMMARY_REVISION;
+      return session.instruction(
+        COPY_OPERATION,
+        {
+          ...params,
+          _meta,
+          ...(summary && { revision: MCP_ACCOUNT_COPY_SUMMARY_REVISION }),
+        },
+        options,
+      );
+    },
+  );
+}
+
+const CONNECT_OPERATION = 'core.integration.mcpAccount.connect';
+
+export function connectMcpAccountOnDaemon(
+  params: DaemonMcpAccountConnectParams,
+  expectedCloudAccountId: string,
+  handoff: McpAccountHandoff,
+): Promise<DaemonMcpAccountConnectResult> {
+  return startOnDaemon(
+    CONNECT_OPERATION,
+    expectedCloudAccountId,
+    handoff,
+    (session, binding, options) => {
+      const deadlineAt = params._meta.deadlineAt;
+      const _meta = {
+        ...binding,
+        idempotencyKey: params._meta.idempotencyKey,
+        ...(deadlineAt &&
+        Date.parse(deadlineAt) < Date.parse(binding.deadlineAt)
+          ? { deadlineAt }
+          : {}),
+      };
+      return session.instruction(
+        CONNECT_OPERATION,
+        { ...params, _meta },
+        options,
+      );
+    },
+  );
 }

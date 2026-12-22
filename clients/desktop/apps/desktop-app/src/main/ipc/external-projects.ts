@@ -23,8 +23,8 @@ import { registerIpcHandler } from './register';
 
 /**
  * IPC surface for the bulk Claude/Codex project import (CAN-2439). Discovery
- * and import both run in the main process; the renderer only ever sees
- * candidate summaries and per-item results. See
+ * stays local. Each selected item runs through the daemon import instruction.
+ * The renderer sees only candidate summaries, progress and per-item results. See
  * docs/external-project-import.md.
  */
 

@@ -10,10 +10,6 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
-  createAgentDefinitionsLocalStore,
-  type AgentDefinitionsLocalStore,
-} from '@canopy/core-runtime/node/agent/definitions/store';
-import {
   CORE_AGENT_DEFINITIONS_GRANTS,
   projectCoreAgentDefinitionsParams as projectParams,
   type CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS as IDefs,
@@ -26,20 +22,36 @@ import {
   type CoreAgentDefinitionsQueryName as QName,
   type CoreAgentDefinitionsQueryParams as QIn,
   type CoreAgentDefinitionsQueryResult as QOut,
+  type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
   onElectronDaemonConnectionsDisposed,
   onElectronDaemonLeaseActive,
+  peekElectronDaemonHost,
 } from './electron-daemon-access';
 import { getElectronDaemonHealth } from './electron-daemon-health';
-import { getDataDir } from '../lib/paths';
+import type { ElectronDaemonSession } from './electron-daemon-connection';
+import type { ElectronDaemonClient } from './electron-daemon-host';
 
-export type { AgentDefinitionsLocalStore };
+type DaemonSession = ElectronDaemonSession<ElectronDaemonClient>;
 
-/** Platforms routing all 10 `core.agentDefinitions.*` ops to core-daemon: proven peer only (Windows main too since CAN-5771 D19); an attached desktop stays in process. */
+/** Whether a session's manifest offers this desktop the Agent definitions. */
+function offersAgentDefinitions(client: {
+  readonly manifest: { has(kind: 'operations', name: string): boolean };
+}): boolean {
+  return client.manifest.has('operations', 'core.agentDefinitions.list');
+}
+
+/**
+ * Platforms routing all 10 `core.agentDefinitions.*` ops to core-daemon:
+ * proven peer only (Windows main too since CAN-5771 D19). core-daemon is the
+ * only writer of agent-models.json (CAN-9909): an unselected host, or an
+ * attached desktop the daemon offers none of the ops, fails closed as
+ * unavailable and never reads or writes the file in process. A session that
+ * attached before the owner handover is replaced once (reprobe naming it).
+ */
 export const DAEMON_AGENT_DEFINITIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -52,8 +64,6 @@ export type AgentDefinitionsDaemonClient = Pick<
   CanopyClient<typeof QDefs, typeof IDefs, typeof SDefs>,
   'query' | 'instruction' | 'openStream' | 'signal' | 'manifest'
 >;
-type Local = AgentDefinitionsLocalStore;
-
 export interface DaemonAgentDefinitionsRouteOptions {
   readonly connect: () => Promise<AgentDefinitionsDaemonClient>;
   readonly reattachDelayMs?: number;
@@ -61,7 +71,14 @@ export interface DaemonAgentDefinitionsRouteOptions {
   readonly onClose?: () => void;
   readonly onDaemonReady?: (listener: () => void) => () => void;
   readonly canAttachStream?: () => boolean;
-  readonly createLocalStore?: (onChange: (item: EventItem) => void) => Local;
+  /**
+   * Called when the daemon refuses an Agent definition operation on this
+   * session (an attached, non-peer desktop). Once this process is the
+   * launching peer (CAN-6986 owner handover) it replaces the session that
+   * attached before the handover and resolves the replacement's client, on
+   * which the call is sent once more; null when no re-attach can help.
+   */
+  readonly reattachAsPeer?: () => Promise<AgentDefinitionsDaemonClient | null>;
 }
 
 type QOpt<K extends QName> = (p?: QIn<K>, o?: QOpts) => Promise<QOut<K>>;
@@ -108,26 +125,20 @@ export function unwrapAgentDefinitionsError(error: unknown): never {
   throw error;
 }
 
-let inProcessStore: AgentDefinitionsLocalStore | undefined;
-const inProcessListeners = new Set<(item: EventItem) => void>();
-export function getInProcessAgentDefinitionsStore(): AgentDefinitionsLocalStore {
-  return (inProcessStore ??= createAgentDefinitionsLocalStore({
-    dataRoot: getDataDir(),
-    normalizePluginSelections,
-    os: hostPlatform(),
-    onChange: (item) => {
-      for (const listener of inProcessListeners) listener(item);
-    },
-  }));
-}
 const MAX_REATTACH_MS = 30_000;
 const UNAVAILABLE = {
   kind: 'unavailable',
   message: 'The Agent service is unavailable. Try again in a moment.',
   retry: { kind: 'same_request', delayMs: 1_000 },
 } as const;
-const isReadRefusal = (e: unknown): boolean =>
+const isOperationRefusal = (e: unknown): boolean =>
   e instanceof CanopyClientError && e.payload.kind === 'capability_unavailable';
+/** A call its session's replacement or close cut short: never surfaced raw. */
+const isCancelled = (e: unknown): boolean =>
+  (e instanceof CanopyClientError || e instanceof CanopyOperationError) &&
+  e.payload.kind === 'cancelled';
+/** The fail-closed answer wherever core-daemon can't serve the operation. */
+const unavailable = (): CanopyClientError => new CanopyClientError(UNAVAILABLE);
 const isTerminalRefusal = (e: unknown): boolean =>
   e instanceof CanopyClientError &&
   (e.payload.kind === 'capability_unavailable' ||
@@ -142,13 +153,6 @@ export function createDaemonAgentDefinitionsRoute(
     canAttachStream = (): boolean => true,
   } = options;
   const listeners = new Set<(item: EventItem) => void>();
-  const createLocalStore =
-    options.createLocalStore ??
-    ((onChange: (item: EventItem) => void): Local => {
-      inProcessListeners.add(onChange);
-      return getInProcessAgentDefinitionsStore();
-    });
-  let localStore: Local | undefined;
   let daemonReadySeen = options.onDaemonReady === undefined;
   let closed = false;
   let nextDelayMs = reattachDelayMs;
@@ -170,42 +174,97 @@ export function createDaemonAgentDefinitionsRoute(
     if (!closed && listeners.size > 0 && selectDaemon()) ensureStream();
   };
   let stopDaemonReady = options.onDaemonReady?.(() => markDaemonReady());
-  const local = (): Local => (localStore ??= createLocalStore(notifyListeners));
+  const reattachAsPeer =
+    options.reattachAsPeer ??
+    ((): Promise<AgentDefinitionsDaemonClient | null> => Promise.resolve(null));
+  type Attempt<T> = (
+    client: AgentDefinitionsDaemonClient,
+  ) => Promise<{ readonly refused: true } | { readonly value: T }>;
+  /**
+   * Runs one attempt; on a refusal (the session is not the proven peer) asks
+   * for one replacement session after the owner handover and runs the call
+   * once more on it. Still refused, or no replacement: unavailable, never
+   * answered or written in process. Two attempts at most.
+   */
+  const withPeerSession = async <T>(
+    connectFirst: () => Promise<AgentDefinitionsDaemonClient>,
+    attempt: Attempt<T>,
+  ): Promise<T> => {
+    const first = await attempt(await connectFirst());
+    if ('value' in first) return first.value;
+    const replacement = await reattachAsPeer().catch(() => null);
+    if (replacement === null || closed) throw unavailable();
+    markDaemonReady();
+    const second = await attempt(replacement);
+    if ('value' in second) return second.value;
+    throw unavailable();
+  };
   const sendQuery = async <K extends QName>(
     op: K,
     params: QIn<K>,
     callOptions: QOpts | undefined,
-    inProcess: (store: Local) => Promise<QOut<K>>,
   ): Promise<QOut<K>> => {
-    if (!selectDaemon()) return inProcess(local());
-    const client = await options.connect().catch((error: unknown) => {
-      throw new CanopyOperationError(UNAVAILABLE, error);
-    });
-    markDaemonReady();
-    try {
-      return await client.query(op, projectParams(op, params), callOptions);
-    } catch (error) {
-      if (isReadRefusal(error)) return inProcess(local());
-      throw error;
-    }
+    if (!selectDaemon()) throw unavailable();
+    return withPeerSession<QOut<K>>(
+      async () => {
+        const client = await options.connect().catch((error: unknown) => {
+          throw new CanopyOperationError(UNAVAILABLE, error);
+        });
+        markDaemonReady();
+        return client;
+      },
+      async (client) => {
+        try {
+          return {
+            value: await client.query(
+              op,
+              projectParams(op, params),
+              callOptions,
+            ),
+          };
+        } catch (error) {
+          // An attached (non-peer) desktop is refused the read.
+          if (isOperationRefusal(error)) return { refused: true };
+          if (isCancelled(error)) throw unavailable();
+          throw error;
+        }
+      },
+    );
   };
   const sendWrite = async <K extends IName>(
     op: K,
     params: IIn<K>,
     callOptions: IOpts | undefined,
-    inProcess: (store: Local) => Promise<IOut<K>>,
   ): Promise<IOut<K>> => {
-    if (!selectDaemon()) return inProcess(local());
-    let client: AgentDefinitionsDaemonClient;
-    try {
-      client = await options.connect();
-      markDaemonReady();
-    } catch {
-      throw new CanopyClientError(UNAVAILABLE);
-    }
-    // An attached (non-peer) desktop is not offered the write: in process, unsent.
-    if (!client.manifest.has('operations', op)) return inProcess(local());
-    return client.instruction(op, projectParams(op, params), callOptions);
+    if (!selectDaemon()) throw unavailable();
+    return withPeerSession<IOut<K>>(
+      async () => {
+        let client: AgentDefinitionsDaemonClient;
+        try {
+          client = await options.connect();
+        } catch {
+          throw unavailable();
+        }
+        markDaemonReady();
+        return client;
+      },
+      async (client) => {
+        // An attached (non-peer) desktop is not offered the write: unsent.
+        if (!client.manifest.has('operations', op)) return { refused: true };
+        try {
+          return {
+            value: await client.instruction(
+              op,
+              projectParams(op, params),
+              callOptions,
+            ),
+          };
+        } catch (error) {
+          if (isCancelled(error)) throw unavailable();
+          throw error;
+        }
+      },
+    );
   };
   const canAttach = (): boolean =>
     !closed && listeners.size > 0 && daemonReadySeen && canAttachStream();
@@ -296,47 +355,21 @@ export function createDaemonAgentDefinitionsRoute(
       });
   }
 
-  const ctx = (p: {
-    resourceContextEnabled?: boolean;
-  }): { resourceContextEnabled?: boolean } => ({
-    resourceContextEnabled: p.resourceContextEnabled,
-  });
-
   return {
-    list: (p = {}, o) =>
-      sendQuery('core.agentDefinitions.list', p, o, async (s) => ({
-        agents: await s.list(ctx(p)),
-      })),
-    get: (p, o) =>
-      sendQuery('core.agentDefinitions.get', p, o, async (s) => ({
-        agent: await s.get(p.id, ctx(p)),
-      })),
-    save: (p, o) =>
-      sendWrite('core.agentDefinitions.save', p, o, async (s) => ({
-        agent: await s.save(p),
-      })),
-    delete: (p, o) =>
-      sendWrite('core.agentDefinitions.delete', p, o, (s) => s.delete(p)),
+    list: (p = {}, o) => sendQuery('core.agentDefinitions.list', p, o),
+    get: (p, o) => sendQuery('core.agentDefinitions.get', p, o),
+    save: (p, o) => sendWrite('core.agentDefinitions.save', p, o),
+    delete: (p, o) => sendWrite('core.agentDefinitions.delete', p, o),
     detectPublic: (p, o) =>
-      sendQuery('core.agentDefinitions.detectPublic', p, o, async (s) => ({
-        agent: await s.detectPublic(p),
-      })),
+      sendQuery('core.agentDefinitions.detectPublic', p, o),
     importPublic: (p, o) =>
-      sendWrite('core.agentDefinitions.importPublic', p, o, (s) =>
-        s.importPublic(p),
-      ),
+      sendWrite('core.agentDefinitions.importPublic', p, o),
     importReadiness: (p, o) =>
-      sendQuery('core.agentDefinitions.importReadiness', p, o, (s) =>
-        s.importReadiness(p),
-      ),
+      sendQuery('core.agentDefinitions.importReadiness', p, o),
     publicImportReadiness: (p, o) =>
-      sendQuery('core.agentDefinitions.publicImportReadiness', p, o, (s) =>
-        s.publicImportReadiness(p),
-      ),
+      sendQuery('core.agentDefinitions.publicImportReadiness', p, o),
     uninstallPublic: (p, o) =>
-      sendWrite('core.agentDefinitions.uninstallPublic', p, o, (s) =>
-        s.uninstallPublic(p),
-      ),
+      sendWrite('core.agentDefinitions.uninstallPublic', p, o),
     subscribeEvents(listener): () => void {
       if (closed) return () => undefined;
       listeners.add(listener);
@@ -352,7 +385,6 @@ export function createDaemonAgentDefinitionsRoute(
     close(): void {
       closed = true;
       listeners.clear();
-      inProcessListeners.delete(notifyListeners);
       stopDaemonReady?.();
       stopDaemonReady = undefined;
       clearReattachTimer();
@@ -368,24 +400,70 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
   if (defaultRoute) return defaultRoute;
   const owner = new AbortController();
   let stopDispose: (() => void) | undefined;
+  const caller = async (): Promise<CanopyCallerDescriptor> => ({
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:agent-definitions',
+    authorityId: (await getElectronDaemonFilesContext()).authorityId,
+    interfaceKind: 'desktop',
+    grants: [
+      CORE_AGENT_DEFINITIONS_GRANTS.read,
+      CORE_AGENT_DEFINITIONS_GRANTS.write,
+    ],
+  });
+  // The session this route last used, and the replacements made after the
+  // owner handover: their handshake carries the peer proof, so a refusal on
+  // one is final and never replaced again. A plain attach is never final: on
+  // the shared events lane the pool can hand back a view of a socket that
+  // handshook before the handover.
+  let current: DaemonSession | undefined;
+  const finalSessions = new WeakSet<object>();
   const route = createDaemonAgentDefinitionsRoute({
     connect: async () => {
-      const { authorityId } = await getElectronDaemonFilesContext();
-      return (
-        await getElectronDaemonConnections().get(
-          {
-            principalId: 'local-desktop-user',
-            clientInstanceId: 'electron-main:agent-definitions',
-            authorityId,
-            interfaceKind: 'desktop',
-            grants: [
-              CORE_AGENT_DEFINITIONS_GRANTS.read,
-              CORE_AGENT_DEFINITIONS_GRANTS.write,
-            ],
-          },
-          owner.signal,
-        )
-      ).client;
+      const session = await getElectronDaemonConnections().get(
+        await caller(),
+        owner.signal,
+      );
+      current = session;
+      return session.client;
+    },
+    // CAN-10353 pattern (daemon-provider-auth-route.ts, same shared lane): a
+    // reopened desktop can attach to a surviving daemon before the CAN-6986
+    // owner handover adopts the peer credential. Once this process is the
+    // launching peer, replace that session (closing a view would leave the
+    // shared socket and its pre-handover handshake in place), once more if
+    // the pool hands back a view opened before the handover.
+    reattachAsPeer: async () => {
+      const stale = current;
+      if (
+        stale === undefined ||
+        finalSessions.has(stale) ||
+        peekElectronDaemonHost()?.owner.hasSpawned() !== true
+      )
+        return null;
+      const descriptor = await caller();
+      const replace = async (
+        session: DaemonSession,
+      ): Promise<DaemonSession | null> => {
+        try {
+          return await getElectronDaemonConnections().get(
+            descriptor,
+            owner.signal,
+            { reprobe: true, replacing: [session] },
+          );
+        } catch (error) {
+          // Another call still holds the stale session: the next one
+          // replaces it. Unavailable until then.
+          if (isCancelled(error)) return null;
+          throw error;
+        }
+      };
+      let entry = await replace(stale);
+      if (entry !== null && !offersAgentDefinitions(entry.client))
+        entry = await replace(entry);
+      if (entry === null) return null;
+      finalSessions.add(entry);
+      current = entry;
+      return entry.client;
     },
     onDaemonReady: onElectronDaemonLeaseActive,
     canAttachStream: () => !getElectronDaemonHealth().isLatched(),

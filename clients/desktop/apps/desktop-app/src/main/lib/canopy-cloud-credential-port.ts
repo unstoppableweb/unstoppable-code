@@ -36,6 +36,24 @@ export type CanopyCloudCredentialPort<TRecord> = CloudCredentialPort<
   SafeStorageStatus
 >;
 
+// Account writes and grant publication share the account operation queue.
+// Retire existing grants synchronously before the file can become readable,
+// even when legacy cleanup delays the ordinary post-commit notification.
+const beforeInstall = new Set<(next: unknown) => void>();
+
+export function subscribeBeforeCloudCredentialInstall(
+  listener: (next: unknown) => void,
+): () => void {
+  beforeInstall.add(listener);
+  return () => {
+    beforeInstall.delete(listener);
+  };
+}
+
+function willInstall(next: unknown): void {
+  for (const listener of beforeInstall) listener(next);
+}
+
 export function assertCanopyCloudStorageWritable(): void {
   try {
     getSecretStoragePolicy().assertCanWrite();
@@ -118,7 +136,7 @@ export function createCanopyCloudCredentialPort<TRecord>(
         encode,
         storeKind: 'cloud-account',
         beforeWrite: async () => {
-          await mkdir(dirname(filePath), { recursive: true });
+          await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
           assertCanopyCloudStorageWritable();
         },
         writeOptions: { mode: 0o600 },
@@ -187,9 +205,12 @@ export function createCanopyCloudCredentialPort<TRecord>(
     const backend = observedStorageBackend();
     const encrypted = encode(record);
     const filePath = getCanopyCloudAccountFilePath();
-    await mkdir(dirname(filePath), { recursive: true });
+    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
     assertCanopyCloudStorageWritable();
-    await writeFileAtomically(filePath, encrypted, { mode: 0o600 });
+    await writeFileAtomically(filePath, encrypted, {
+      mode: 0o600,
+      beforeInstall: () => Promise.resolve(willInstall(record)),
+    });
     await rm(getLegacyCanopyCloudAccountFilePath(), { force: true }).catch(
       () => undefined,
     );
@@ -197,6 +218,7 @@ export function createCanopyCloudCredentialPort<TRecord>(
   };
 
   const clear = async (): Promise<void> => {
+    willInstall(null);
     await rm(getLegacyCanopyCloudAccountFilePath(), { force: true });
     await rm(getCanopyCloudAccountFilePath(), { force: true }).catch(
       (error: unknown) => {
@@ -252,7 +274,10 @@ export function createCanopyCloudCredentialPort<TRecord>(
         const backupPath = await chooseUnusedRecoveryBackupPath(unreadablePath);
         return {
           backupFileName: basename(backupPath),
-          move: () => rename(unreadablePath, backupPath),
+          move: () => {
+            willInstall(null);
+            return rename(unreadablePath, backupPath);
+          },
         };
       },
     };

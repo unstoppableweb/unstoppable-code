@@ -38,7 +38,7 @@ export type GitRepositoryWrite =
    * facts, within the origin fetch refspec; non-interactive and bounded at
    * 10 seconds (CAN-10303).
    */
-  | { readonly kind: 'fetch-origin-bounded' }
+  | { readonly kind: 'fetch-origin-bounded'; readonly prune?: true }
   /** `check-ref-format --branch <name>` */
   | { readonly kind: 'check-branch-name'; readonly name: string }
   /** `for-each-ref --format=%(refname) refs/heads/<name>/` */

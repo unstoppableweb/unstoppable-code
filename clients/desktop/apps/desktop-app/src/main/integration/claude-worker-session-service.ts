@@ -22,6 +22,7 @@ import {
 import { getDaemonClaudeWorkerRuntime } from '../canopy-runtime/daemon-claude-worker-runtime-route';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
+  getConfiguredClaudeWorkerConcurrencyLimit,
   getEffectiveClaudeWorkerConcurrencyLimit,
   isClaudeTuiWorkersEnabled,
 } from '../lib/claude-tui-workers';
@@ -30,6 +31,10 @@ import { workerTerminal } from '../terminal/worker-terminal';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { createApprovalSession } from '../approvals/approval-service';
+import {
+  configureClaudeWorkerSlots,
+  legacyClaudeWorkerLimit,
+} from '../lib/claude-worker-slots';
 
 let mainHost: ClaudeWorkerHost | null = null;
 
@@ -50,8 +55,11 @@ function ensureMainClaudeWorkerHostBound(): void {
     // Core-daemon keeps each worker's runtime folder (CAN-9909 W-a1').
     claudeWorkerRuntime: () => getDaemonClaudeWorkerRuntime(),
     readPreferencesFile: () => readPreferencesFile(),
+    // Shared budget with daemon-routed helpers (CAN-9909 B4 Batch 2).
     getEffectiveClaudeWorkerConcurrencyLimit: (...args) =>
-      getEffectiveClaudeWorkerConcurrencyLimit(...args),
+      legacyClaudeWorkerLimit(
+        getEffectiveClaudeWorkerConcurrencyLimit(...args),
+      ),
     isClaudeTuiWorkersEnabled: () => isClaudeTuiWorkersEnabled(),
     spawnPlacedManagedTerminal: (...args) =>
       spawnPlacedManagedTerminal(...args),
@@ -62,6 +70,19 @@ function ensureMainClaudeWorkerHostBound(): void {
   };
   bindClaudeWorkerHost(host);
   mainHost = host;
+  configureClaudeWorkerSlots({
+    // The configured limit, not the retained host's effective one (which is
+    // 0 on daemon-hosted chat builds where only daemon helpers run).
+    limit: async () =>
+      getConfiguredClaudeWorkerConcurrencyLimit(
+        await readPreferencesFile().catch(() => null),
+      ),
+    legacyActive: () =>
+      getSharedClaudeWorkerSessionService().activeWorkerCount(),
+    onDaemonSlotReleased: () => {
+      getSharedClaudeWorkerSessionService().refreshQueue();
+    },
+  });
 }
 
 export const DefaultClaudeWorkerSessionService: typeof SharedDefaultClaudeWorkerSessionService =

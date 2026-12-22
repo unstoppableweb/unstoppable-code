@@ -7,7 +7,10 @@ import {
   PipelineHostUnavailableError,
   type PipelineOwnerChannel,
 } from '@canopy/core-runtime/node/pipeline';
-import { WORKER_PIPELINE_OWNER_SERVED_REVISIONS } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  workerPipelineOwnerRequestRevision,
+} from '@canopy/protocol/canopy-core';
 
 const AUTOMATION_OWNER_SCOPE = 'core:automation';
 const ACTION = 'owner.automation.manage';
@@ -40,9 +43,12 @@ export function createAutomationManageHost(
     async raise(request: AutomationManageOwnerRequest, signal: AbortSignal) {
       if (
         !owner.ownerSubscribed() ||
+        // An install or review approval (CAN-9910 W622) needs an owner
+        // serving manage revision 2; an older one never receives it.
         !owner.broker.servesOwner(
           ACTION,
-          WORKER_PIPELINE_OWNER_SERVED_REVISIONS[ACTION],
+          workerPipelineOwnerRequestRevision(request) ??
+            WORKER_PIPELINE_OWNER_SERVED_REVISIONS[ACTION],
         )
       )
         return null;

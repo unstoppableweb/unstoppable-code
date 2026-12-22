@@ -22,6 +22,8 @@ import {
   type ConfigDocumentUpdateResult,
   type ConfigLoadErrorAcknowledgeParamsSchema,
   type ConfigLoadErrorAcknowledgeResultSchema,
+  type ConfigNotificationOfferMigrateParams,
+  type ConfigNotificationOfferMigrateResult,
 } from '@canopy/protocol/canopy-core/core';
 import type {
   PreferencesDocumentEvent,
@@ -107,6 +109,11 @@ interface DocumentCalls {
     params: ConfigDocumentUpdateParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<ConfigDocumentUpdateResult>;
+  instruction(
+    name: 'core.config.document.migrateNotificationOffer',
+    params: ConfigNotificationOfferMigrateParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<ConfigNotificationOfferMigrateResult>;
 }
 export type PreferencesDocumentSessionClient = DocumentCalls &
   CanopyEventsConnection;
@@ -586,6 +593,10 @@ export function createDaemonPreferencesRoute(
       return client === null || client.signal.aborted ? null : client;
     },
     get: () => call((client) => client.query('core.config.document.get', {})),
+    migrateNotificationOffer: () =>
+      call((client) =>
+        client.instruction('core.config.document.migrateNotificationOffer', {}),
+      ).then((result) => result.document),
     update: (params, callOptions) =>
       call((client) =>
         client.instruction('core.config.document.update', params, callOptions),

@@ -5,6 +5,7 @@ import { ARCHIVE_ROUTE_REGISTRY } from './archive';
 import { AUTOMATION_ROUTE_REGISTRY } from './automation';
 import { CATALOG_ROUTE_REGISTRY } from './catalog';
 import { CHAT_ROUTE_REGISTRY } from './chat';
+import { CLOUD_ACCOUNT_ROUTE_REGISTRY } from './cloud-account';
 import { CONFIG_ROUTE_REGISTRY } from './config';
 import { COST_ROUTE_REGISTRY } from './cost';
 import { HOOKS_ROUTE_REGISTRY } from './hooks';
@@ -14,6 +15,7 @@ import { MODELS_ROUTE_REGISTRY } from './models';
 import { OBSERVABILITY_ROUTE_REGISTRY } from './observability';
 import { PIPELINES_ROUTE_REGISTRY } from './pipelines';
 import { PLAN_ROUTE_REGISTRY } from './plan';
+import { REVIEW_ROUTE_REGISTRY } from './review';
 import { RUNTIME_ROUTE_REGISTRY } from './runtime';
 import type { DaemonRouteRegistryDomain } from './types';
 import { WORKSPACE_ROUTE_REGISTRY } from './workspace';
@@ -26,6 +28,7 @@ const DAEMON_ROUTE_REGISTRY_DOMAINS: readonly DaemonRouteRegistryDomain[] = [
   AUTOMATION_ROUTE_REGISTRY,
   CATALOG_ROUTE_REGISTRY,
   CHAT_ROUTE_REGISTRY,
+  CLOUD_ACCOUNT_ROUTE_REGISTRY,
   CONFIG_ROUTE_REGISTRY,
   COST_ROUTE_REGISTRY,
   HOOKS_ROUTE_REGISTRY,
@@ -35,6 +38,7 @@ const DAEMON_ROUTE_REGISTRY_DOMAINS: readonly DaemonRouteRegistryDomain[] = [
   OBSERVABILITY_ROUTE_REGISTRY,
   PIPELINES_ROUTE_REGISTRY,
   PLAN_ROUTE_REGISTRY,
+  REVIEW_ROUTE_REGISTRY,
   RUNTIME_ROUTE_REGISTRY,
   WORKSPACE_ROUTE_REGISTRY,
 ];

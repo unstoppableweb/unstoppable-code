@@ -125,6 +125,15 @@ const caller = {
   grants: ['core.chat.read' as const],
 };
 
+/*
+ * These suites project main's in-process chat state port. The compiled rows
+ * route chat reads to core-daemon (CAN-6995), so each runtime pins the
+ * in-process read route its projection runs on.
+ */
+const IN_PROCESS_CHAT_READS = {
+  route: (): 'in_process' => 'in_process',
+};
+
 function createPort(): ChatStateCommandPort {
   return {
     getState: jest.fn().mockResolvedValue(snapshot),
@@ -148,7 +157,10 @@ describe('core chat state read adapter', () => {
         );
       const port = createPort();
       port.getState = jest.fn().mockResolvedValue(source);
-      const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+      const runtime = createDesktopRuntime({
+        chatStateReadRoute: IN_PROCESS_CHAT_READS,
+        getChatStatePort: () => port,
+      });
       const context: RemoteControlAdapterContext = {
         sessionId: 'turn-query-session',
         getWindow: () => null,
@@ -216,7 +228,10 @@ describe('core chat state read adapter', () => {
         customTitle: 'My archived chat',
       })),
     });
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     try {
       const result = await runtime.query(
         'core.chat.snapshot.get',
@@ -247,7 +262,10 @@ describe('core chat state read adapter', () => {
   });
 
   it('keeps dispatched legacy reads available while chat state drains on quit', async () => {
-    const runtime = createDesktopRuntime({ getChatStatePort: createPort });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: createPort,
+    });
     let finishDrain: (() => void) | undefined;
     const drain = jest.fn(
       () =>
@@ -279,7 +297,10 @@ describe('core chat state read adapter', () => {
   it('returns an exact legacy snapshot alongside a path-free canonical projection', async () => {
     const port = createPort();
     const getStateSpy = jest.spyOn(port, 'getState');
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     const result = await runtime.queryChatStateForLegacyIpc(
       { scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' } },
       { caller },
@@ -339,7 +360,10 @@ describe('core chat state read adapter', () => {
 
   it('filters the snapshot while keeping its revision envelope and pages the tab list', async () => {
     const port = createPort();
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     const filtered = await runtime.query(
       'core.chat.snapshot.get',
       {
@@ -449,7 +473,10 @@ describe('core chat state read adapter', () => {
     };
     const port = createPort();
     jest.spyOn(port, 'getState').mockResolvedValue(sourceSnapshot);
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
 
     const projected = await runtime.query(
       'core.chat.snapshot.get',
@@ -488,7 +515,10 @@ describe('core chat state read adapter', () => {
     legacy.archives[0].archivedAt = '2026-09-05';
     const port = createPort();
     port.getState = jest.fn().mockResolvedValue(legacy);
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     const read = await runtime.queryChatStateForLegacyIpc(
       { scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' } },
       { caller },
@@ -513,7 +543,10 @@ describe('core chat state read adapter', () => {
   it('refuses revision 2 of a snapshot before reading the local port (CAN-6509)', async () => {
     const port = createPort();
     const getStateSpy = jest.spyOn(port, 'getState');
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     await expect(
       runtime.query(
         'core.chat.snapshot.get',
@@ -536,7 +569,10 @@ describe('core chat state read adapter', () => {
   it('rejects an explicit foreign target before reading the local port', async () => {
     const port = createPort();
     const getStateSpy = jest.spyOn(port, 'getState');
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     await expect(
       runtime.query(
         'core.chat.snapshot.get',
@@ -599,7 +635,10 @@ describe('feature readers through core.chat.snapshot.get (CAN-9138)', () => {
   async function installRuntime(
     port: ChatStateCommandPort,
   ): Promise<ReturnType<typeof createDesktopRuntime>> {
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     const access = await import('../desktop-runtime-access');
     access.setDesktopCanopyRuntime(runtime);
     return runtime;
@@ -619,7 +658,10 @@ describe('feature readers through core.chat.snapshot.get (CAN-9138)', () => {
   it('projects stored titles, the read-only flag and archive details', async () => {
     const port = createPort();
     port.getState = jest.fn().mockResolvedValue(featureSnapshot);
-    const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+    const runtime = createDesktopRuntime({
+      chatStateReadRoute: IN_PROCESS_CHAT_READS,
+      getChatStatePort: () => port,
+    });
     const result = await runtime.query(
       'core.chat.snapshot.get',
       { scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' } },
@@ -2612,6 +2654,83 @@ describe('chat scope flush and deletion fence route (CAN-9199 S27a)', () => {
     await expect(refused.wipe(scope)).rejects.toBeInstanceOf(
       PrimaryChatProtectedError,
     );
+  });
+
+  it('captures a resumed archive under its pre-UUID container ID, a saved reference of the fenced worktree, and refuses any other ID (CAN-9912 L6)', async () => {
+    const { createChatScopeRoute } = await import('../daemon-chat-scope-route');
+    const { runWithCapturedWorktreeKeys } =
+      await import('@canopy/core-runtime/node/w5/worktree-storage-keys');
+    // worktree-service.ts archiveContainerIdForRow: a build before UUID IDs
+    // began this archive under the row's old name, its storage key.
+    const legacy = 'worktree-legacy-name';
+    const { calls, write } = recordingDaemon((operation, params) => {
+      if (operation === 'core.chat.scope.capture') {
+        const { destination } = params as {
+          destination: { projectId: string; containerId: string };
+        };
+        return {
+          location: { kind: 'archivedContainer', ...destination },
+          capturedChatIds: ['chat-1'],
+          capturedArchiveIds: [],
+        };
+      }
+      return { outcome: 'applied', removedChatIds: [] };
+    });
+    const route = createChatScopeRoute({
+      route: () => 'daemon',
+      platform: () => 'linux',
+      daemon: write,
+    });
+    await runWithCapturedWorktreeKeys(
+      {
+        workspaceId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        storageKey: legacy,
+        checkoutName: legacy,
+      },
+      () =>
+        route.withFence(scope, 'service', async (hold) => {
+          await expect(
+            hold.captureArchivedContainer(
+              scope.projectId,
+              'unrelated-name',
+              'capture-unrelated',
+            ),
+          ).rejects.toMatchObject({
+            payload: { kind: 'capability_unavailable' },
+          });
+          await expect(
+            hold.captureArchivedContainer(
+              scope.projectId,
+              legacy,
+              'capture-legacy',
+            ),
+          ).resolves.toMatchObject({
+            location: {
+              kind: 'archivedContainer',
+              projectId: scope.projectId,
+              containerId: legacy,
+            },
+          });
+        }),
+    );
+    // The refused ID never reached the daemon; the checked one is captured
+    // under the scope the fence holds.
+    expect(
+      calls.filter(([operation]) => operation === 'core.chat.scope.capture'),
+    ).toEqual([
+      [
+        'core.chat.scope.capture',
+        expect.objectContaining({
+          scope,
+          destination: {
+            kind: 'archivedContainer',
+            projectId: scope.projectId,
+            containerId: legacy,
+          },
+        }),
+      ],
+    ]);
   });
 
   it('reconciles a lost wipe reply under the same key and keeps CanopyOutcomeUnknownError when it stays unknown (D06, D11)', async () => {
@@ -4922,6 +5041,46 @@ describe('code review chat scopes under the daemon route (CAN-9909 8a-H SC-5a)',
       expect(order).toEqual(['core.chat.snapshot.get']);
     });
   });
+
+  it("carries the daemon snapshot's unanswered questions into the tabs file a question settlement reads (CAN-6995)", async () => {
+    const { createDaemonChatStatePort } =
+      await import('../core-chat-state-adapter');
+    const question = {
+      requestId: 'request-1',
+      chatId: 'chat-1',
+      toolUseId: 'tool-use-1',
+      questions: [{ id: 'q1', question: 'Ship it?', options: ['Yes', 'No'] }],
+    };
+    const snapshot = (pendingQuestions: unknown[]): unknown => ({
+      workspaceId: 'project-1',
+      worktreeId: 'worktree-1',
+      revision: 3,
+      tabs: { activeTabId: '', items: [] },
+      archives: [],
+      runtimeByChatId: {},
+      queue: [],
+      pendingQuestions,
+    });
+    let answer = snapshot([question]);
+    const query = jest.fn(() => Promise.resolve(answer));
+    const port = createDaemonChatStatePort({ query } as never);
+    const scope = { projectId: 'project-1', worktreeId: 'worktree-1' };
+    // Settlement finds the question by request id or its tool-use alias.
+    expect((await port.getState(scope)).tabsFile.pendingQuestions).toEqual([
+      question,
+    ]);
+    // A row the daemon sent that isn't a pending question refuses the read,
+    // so no settlement proceeds as if the chat had no questions.
+    answer = snapshot([{ ...question, questions: [{ options: [] }] }]);
+    await expect(port.getState(scope)).rejects.toThrow();
+    // CAN-7865: so does a chat the daemon names as having questions it
+    // could not read, even beside readable ones.
+    answer = {
+      ...(snapshot([question]) as object),
+      unreadQuestionChatIds: ['chat-2'],
+    };
+    await expect(port.getState(scope)).rejects.toThrow();
+  });
 });
 
 describe('CAN-9908: prepared tabs through core.chat.scope.importTabs on the chat scope import tabs route', () => {
@@ -5781,4 +5940,138 @@ describe('split-temporary-workspace-items daemon and main branches (CAN-9908)', 
       rmSync(tempRoot, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+// CAN-6995 / CAN-9909 Z-ING-b: Electron main's host turn pauses (approval
+// waits) follow the agent host route: in process its own chat state service
+// commits them; under the daemon route core.chat.turnPause.commit does, keyed
+// by its params, one per chat at a time, and never falls back.
+describe('core.chat.turnPause.commit desktop route (CAN-9909 Z-ING-b)', () => {
+  const pause = {
+    projectId: 'ws-pause',
+    worktreeId: 'wt-pause',
+    chatId: 'chat-pause',
+    type: 'PauseOpened' as const,
+    ownerKind: 'approval' as const,
+    ownerId: 'approval-1',
+  };
+
+  it('commits in process under the in_process route and sends nothing to the daemon', async () => {
+    const { commitChatTurnPause } = await import('../daemon-chat-ingest-route');
+    const committed: unknown[] = [];
+    const session = jest.fn();
+    await commitChatTurnPause(
+      pause,
+      (inProcess) => {
+        committed.push(inProcess);
+        return Promise.resolve();
+      },
+      { route: () => 'in_process', platform: () => 'darwin', session },
+    );
+    expect(committed).toEqual([pause]);
+    expect(session).not.toHaveBeenCalled();
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'sends core.chat.turnPause.commit with the key its params determine under the daemon route on %s, never in process',
+    async (platform) => {
+      const { commitChatTurnPause } =
+        await import('../daemon-chat-ingest-route');
+      const sent: Array<{ operation: string; params: unknown }> = [];
+      const inProcess = jest.fn(() => Promise.resolve());
+      await commitChatTurnPause(pause, inProcess, {
+        route: () => 'daemon',
+        platform: () => platform,
+        session: () =>
+          Promise.resolve({
+            instruction: (operation: string, params: unknown) => {
+              sent.push({ operation, params });
+              return Promise.resolve({ committed: true });
+            },
+          } as never),
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(sent).toEqual([
+        {
+          operation: 'core.chat.turnPause.commit',
+          params: {
+            scope: { projectId: 'ws-pause', worktreeId: 'wt-pause' },
+            chatId: 'chat-pause',
+            type: 'PauseOpened',
+            ownerKind: 'approval',
+            ownerId: 'approval-1',
+            _meta: {
+              idempotencyKey:
+                'pause:chat-pause::approval:PauseOpened:approval-1',
+            },
+          },
+        },
+      ]);
+    },
+  );
+
+  it('keeps a daemon refusal typed and never commits in process instead', async () => {
+    const { commitChatTurnPause } = await import('../daemon-chat-ingest-route');
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const inProcess = jest.fn(() => Promise.resolve());
+    const refusal: CanopyErrorPayload = {
+      kind: 'not_found',
+      code: 'core.chat.ingest.chatNotFound',
+      message: 'The chat was not found in this scope.',
+      retry: { kind: 'never' },
+    };
+    await expect(
+      commitChatTurnPause(pause, inProcess, {
+        route: () => 'daemon',
+        platform: () => 'darwin',
+        session: () =>
+          Promise.resolve({
+            instruction: () => Promise.reject(new CanopyClientError(refusal)),
+          } as never),
+      }),
+    ).rejects.toMatchObject({ payload: refusal });
+    expect(inProcess).not.toHaveBeenCalled();
+  });
+
+  it("sends one chat's pauses in the order main made them, one at a time", async () => {
+    const { commitChatTurnPause } = await import('../daemon-chat-ingest-route');
+    const order: string[] = [];
+    let releaseOpen: (() => void) | undefined;
+    const session = (): Promise<never> =>
+      Promise.resolve({
+        instruction: (_operation: string, params: { type: string }) => {
+          order.push(`start:${params.type}`);
+          if (params.type === 'PauseOpened')
+            return new Promise((resolve) => {
+              releaseOpen = (): void => {
+                order.push('end:PauseOpened');
+                resolve({ committed: true });
+              };
+            });
+          order.push('end:PauseClosed');
+          return Promise.resolve({ committed: true });
+        },
+      } as never);
+    const options = {
+      route: () => 'daemon' as const,
+      platform: () => 'darwin' as const,
+      session,
+    };
+    const opened = commitChatTurnPause(pause, () => Promise.resolve(), options);
+    const closed = commitChatTurnPause(
+      { ...pause, type: 'PauseClosed' },
+      () => Promise.resolve(),
+      options,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(order).toEqual(['start:PauseOpened']);
+    releaseOpen?.();
+    await Promise.all([opened, closed]);
+    expect(order).toEqual([
+      'start:PauseOpened',
+      'end:PauseOpened',
+      'start:PauseClosed',
+      'end:PauseClosed',
+    ]);
+  });
 });

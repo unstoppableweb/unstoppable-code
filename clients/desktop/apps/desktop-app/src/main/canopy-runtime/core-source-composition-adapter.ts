@@ -3,6 +3,7 @@ import {
   type CoreSourceCompositionHandlers,
   type CoreSourceCompositionHost,
 } from '@canopy/core-runtime/node/workspace/source-composition-commands';
+import { daemonCompositionRefusalHandlers } from '../lib/daemon-workspace-composition-route';
 import type { WorkerGitWriteDispatcher } from './worker-git-adapter';
 
 /** The dispatcher a wire call's own worker effects run on, once it exists. */
@@ -50,9 +51,15 @@ export function createCoreSourceCompositionAdapter(
   host: CoreSourceCompositionHost | undefined,
   dispatcher: LifecycleEffectDispatcher,
 ): { instructions: CoreSourceCompositionHandlers } {
+  const instructions = createCoreSourceCompositionHandlers(
+    host ?? lazyHost(dispatcher),
+  );
   return {
-    instructions: createCoreSourceCompositionHandlers(
-      host ?? lazyHost(dispatcher),
-    ),
+    // CAN-9912: combine, retry and split go to the daemon, which refuses
+    // them with these same handlers.
+    instructions: {
+      ...instructions,
+      ...daemonCompositionRefusalHandlers(instructions),
+    },
   };
 }

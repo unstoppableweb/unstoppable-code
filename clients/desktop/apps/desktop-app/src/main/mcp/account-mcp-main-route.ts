@@ -51,9 +51,9 @@ function fullRow(
  * hands its claims to the "All projects" fills, unless the account changed
  * while it was read, which refuses the rows as main's own list does.
  */
-export async function listAccountMcpConnectionsOnMain(): Promise<
-  AccountMcpConnection[]
-> {
+export async function listAccountMcpConnectionsOnMain(
+  requireDaemon = false,
+): Promise<AccountMcpConnection[]> {
   const generation = accountMcpConnectionsGeneration();
   const accountId = peekCanopyCloudAccountId();
   let inProcess = false;
@@ -61,6 +61,7 @@ export async function listAccountMcpConnectionsOnMain(): Promise<
     'core.catalog.mcpAccount.list',
     listFullAccountMcpConnectionsSend(daemonReadGeneration !== generation),
     async () => {
+      if (requireDaemon) throw new AccountMcpConnectionError('account-changed');
       inProcess = true;
       return { connections: await listAccountMcpConnections() };
     },

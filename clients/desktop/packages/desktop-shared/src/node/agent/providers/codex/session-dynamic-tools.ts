@@ -18,6 +18,8 @@ export function buildCodexSessionDynamicToolSpecs(options: {
   includeAppAdvisorMemory?: boolean;
   /** Only for a Bot chat session that started with RecordDecision. */
   includeAppAdvisorDecision?: boolean;
+  /** Only for a Bot chat session that started with the work tools. */
+  includeAppAdvisorWork?: boolean;
   /** Only for an interactive root chat with secret requests on. */
   includeSecretRequests?: boolean;
   toolSchemaProfile: AiGatewayToolSchemaProfile;
@@ -32,6 +34,7 @@ export function buildCodexSessionDynamicToolSpecs(options: {
       includeLedger: options.includeLedger === true,
       includeMemory: options.includeAppAdvisorMemory === true,
       includeDecision: options.includeAppAdvisorDecision === true,
+      includeWork: options.includeAppAdvisorWork === true,
       includeUiState: options.interfaceTools.includes(
         'ui.get_current_ui_state',
       ),

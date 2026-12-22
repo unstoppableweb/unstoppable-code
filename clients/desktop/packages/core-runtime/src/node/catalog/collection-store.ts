@@ -81,6 +81,8 @@ export interface CollectionStoreDiskPlatform {
 export interface CollectionStoreOptions {
   dataRoot: string;
   platform: CollectionStoreDiskPlatform;
+  /** Keep a pending receipt's publication witness intact until settlement. */
+  assertMutable?: (id: string, reservation?: string) => Promise<void>;
   /** Warnings for repairs that are retried on the next read. */
   warn?: (message: string) => void;
   now?: () => Date;
@@ -390,6 +392,7 @@ export interface CollectionStore {
     collection: CatalogCollectionStoreConfig,
     expected: CollectionStoreExpectation,
     signal?: AbortSignal,
+    reservation?: string,
   ): Promise<{
     collection: CatalogCollectionStoreConfig;
     inventoryChanged: boolean;
@@ -407,6 +410,7 @@ export interface CollectionStore {
     id: string,
     expected: { kind: 'any' } | { kind: 'revision'; revision: string },
     signal?: AbortSignal,
+    reservation?: string,
   ): Promise<{
     sharedSource: NonNullable<
       CatalogCollectionStoreConfig['sharedSource']
@@ -1169,9 +1173,10 @@ export function createCollectionStore(
 
     readBytesState: (id) => queued((call) => bytesStateUnqueued(call, id)),
 
-    write: (prepared, expected, signal) =>
+    write: (prepared, expected, signal, reservation) =>
       queued(async (call) => {
         assertPreparedCollection(prepared);
+        await options.assertMutable?.(prepared.id, reservation);
         const existing = await readConfigUnqueued(call, prepared.id);
         if (expected.kind === 'absent') {
           if (existing)
@@ -1273,6 +1278,7 @@ export function createCollectionStore(
         const file = await readConfigUnqueued(call, id);
         if (!file)
           return { found: false, inventoryChanged: call.inventoryChanged };
+        await options.assertMutable?.(id);
         const collection: CatalogCollectionStoreConfig = {
           ...file.collection,
           remote: { ...remote },
@@ -1321,6 +1327,7 @@ export function createCollectionStore(
               () => null,
             );
             if (file?.collection.remote?.remoteId !== remoteId) continue;
+            await options.assertMutable?.(entry.id);
             const collection = { ...file.collection };
             delete collection.remote;
             collection.revision = randomUUID();
@@ -1346,9 +1353,10 @@ export function createCollectionStore(
         return { count, inventoryChanged: call.inventoryChanged };
       }, signal),
 
-    delete: (id, expected, signal) =>
+    delete: (id, expected, signal, reservation) =>
       queued(async (call) => {
         assertSafeId(id);
+        await options.assertMutable?.(id, reservation);
         if (expected.kind === 'revision') {
           const existing = await readConfigUnqueued(call, id);
           if (!existing)
@@ -1384,6 +1392,7 @@ export function createCollectionStore(
             sharedSource: null,
             inventoryChanged: call.inventoryChanged,
           };
+        await options.assertMutable?.(id);
         const sharedSource = await deleteUnqueued(call, id);
         return {
           outcome: 'deleted',
@@ -1396,6 +1405,7 @@ export function createCollectionStore(
       queued(async (call) => {
         assertSafeId(id);
         const file = await readConfigUnqueued(call, id);
+        await options.assertMutable?.(id);
         if (file && !acceptedRevisions.includes(file.collection.revision ?? ''))
           throw new CollectionStoreRefusal(
             'rollback_changed',

@@ -1,3 +1,4 @@
+import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import {
   isInstallReceipt,
@@ -9,7 +10,23 @@ import {
 export const RESOURCE_INSTALL_RECEIPTS_FILE_NAME =
   'resource-install-receipts.json';
 
+interface PendingCollection {
+  revision: string;
+  localId: string;
+  accountId: string;
+  receipt: InstallReceipt;
+}
+
+interface PendingSkills {
+  revision: string;
+  accountId: string;
+  receipt: InstallReceipt;
+  publishing: boolean;
+}
+
 interface ReceiptFile {
+  pendingSkills?: PendingSkills;
+  pendingCollection?: PendingCollection;
   version: 1;
   byAccount: Record<string, unknown[]>;
 }
@@ -55,6 +72,7 @@ interface ReadReceiptFile extends ReceiptFile {
 async function readReceipts(
   file: string,
   strict = false,
+  project = true,
 ): Promise<ReadReceiptFile> {
   let raw: string;
   try {
@@ -109,10 +127,85 @@ async function readReceipts(
       return [account, receipts];
     },
   );
-  return {
+  const state: ReadReceiptFile = {
     version: 1,
     byAccount: Object.fromEntries(entries),
     unreadableAccounts,
+  };
+  if ('pendingSkills' in value) {
+    const pending = value.pendingSkills;
+    if (
+      'pendingCollection' in value ||
+      !pending ||
+      typeof pending !== 'object' ||
+      !('revision' in pending) ||
+      typeof pending.revision !== 'string' ||
+      !/^[a-f0-9-]{36}$/.test(pending.revision) ||
+      !('accountId' in pending) ||
+      typeof pending.accountId !== 'string' ||
+      !pending.accountId.trim() ||
+      !('publishing' in pending) ||
+      typeof pending.publishing !== 'boolean' ||
+      !('receipt' in pending) ||
+      !isInstallReceipt(pending.receipt) ||
+      pending.receipt.family !== 'skills' ||
+      !pending.receipt.localResourceIds?.length
+    )
+      throw new Error('Invalid pending skill receipts');
+    const { revision, accountId, receipt, publishing } = pending;
+    state.pendingSkills = { revision, accountId, receipt, publishing };
+    // Publish intent precedes all copies. If the daemon stops partway through,
+    // keep the provenance of any bytes that may already be visible.
+    if (project && publishing) projectReceipt(state, accountId, receipt);
+    return state;
+  }
+  if (!('pendingCollection' in value)) return state;
+  const pending = value.pendingCollection;
+  if (
+    !pending ||
+    typeof pending !== 'object' ||
+    !('localId' in pending) ||
+    typeof pending.localId !== 'string' ||
+    !/^[a-f0-9-]{1,128}$/.test(pending.localId) ||
+    !('revision' in pending) ||
+    typeof pending.revision !== 'string' ||
+    !/^[a-f0-9-]{36}$/.test(pending.revision) ||
+    !('accountId' in pending) ||
+    typeof pending.accountId !== 'string' ||
+    !pending.accountId.trim() ||
+    !('receipt' in pending) ||
+    !isInstallReceipt(pending.receipt) ||
+    pending.receipt.family !== 'collections' ||
+    !pending.receipt.localResourceIds?.includes(pending.localId)
+  )
+    throw new Error('Invalid pending Collection receipt');
+  const { localId, revision, accountId, receipt } = pending;
+  state.pendingCollection = { localId, revision, accountId, receipt };
+  if (!project || !(await collectionPublished(file, localId, revision)))
+    return state;
+  projectReceipt(state, accountId, receipt);
+  return state;
+}
+
+function projectReceipt(
+  state: ReadReceiptFile,
+  accountId: string,
+  receipt: InstallReceipt,
+): void {
+  const rows = Object.prototype.hasOwnProperty.call(state.byAccount, accountId)
+    ? state.byAccount[accountId]
+    : [];
+  state.byAccount = {
+    ...state.byAccount,
+    [accountId]: [
+      ...rows.filter(
+        (row) =>
+          !isInstallReceipt(row) ||
+          row.family !== receipt.family ||
+          row.remoteId !== receipt.remoteId,
+      ),
+      receipt,
+    ],
   };
 }
 
@@ -183,3 +276,45 @@ export {
   readReceipts,
 };
 export type { ReceiptFile };
+
+// A crash on either side of the config rename has a deterministic result.
+// Until compaction, the exact revision is the publication witness. A missing
+// file is an unpublished create. All other I/O and decoding failures fail closed.
+async function collectionPublished(
+  file: string,
+  localId: string,
+  revision: string,
+): Promise<boolean> {
+  try {
+    const value: unknown = JSON.parse(
+      await readFile(
+        join(dirname(file), 'collections', `collection-${localId}.json`),
+        'utf8',
+      ),
+    );
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('version' in value) ||
+      value.version !== 2 ||
+      !('collection' in value) ||
+      !value.collection ||
+      typeof value.collection !== 'object' ||
+      !('id' in value.collection) ||
+      value.collection.id !== localId
+    )
+      throw new Error('Invalid Collection receipt witness');
+    return (
+      'revision' in value.collection && value.collection.revision === revision
+    );
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )
+      return false;
+    throw error;
+  }
+}

@@ -104,6 +104,8 @@ export interface WorkspaceContextService {
    * see a same-id transition.
    */
   accountEpoch(): number;
+  /** The signed-in account's id as synced to the core, null signed out. */
+  accountId(): string | null;
   /** Main-only resource mapping, never a switcher organization. */
   personalOrganizationId(): string | null;
   /** Terminal: stops retries and subscriptions, including a pending initialize. */
@@ -876,6 +878,9 @@ export function createWorkspaceContextService(
     },
     accountEpoch(): number {
       return accountGeneration;
+    },
+    accountId(): string | null {
+      return accountId;
     },
     personalOrganizationId(): string | null {
       return organizationProjectsAvailable() ? personalOrganizationId : null;

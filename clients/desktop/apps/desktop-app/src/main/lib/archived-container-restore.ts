@@ -1,3 +1,4 @@
+import { requireArchivePublicationDaemon } from './daemon-archive-storage-route';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { chatClaudeConfigDir } from './chat-claude-config-dir';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
@@ -2060,7 +2061,10 @@ async function restoreWorktree(
         createdAt: created.createdAt,
       },
     };
-    await commitArchivedContainer(committedManifest);
+    await commitArchivedContainer(
+      committedManifest,
+      'core.archive.container.restore',
+    );
   } catch (error) {
     await rollbackRestoredWorktree(manifest, created.id, created.createdAt);
     throw error;
@@ -2164,15 +2168,18 @@ async function restoreWorkEntry(
         warnings,
       }),
     );
-    await commitArchivedContainer({
-      ...manifest,
-      restoredTo: {
-        kind: 'work-entry',
-        id: destinationId,
-        restoredAt: new Date().toISOString(),
-        createdAt: created.entry.createdAt,
+    await commitArchivedContainer(
+      {
+        ...manifest,
+        restoredTo: {
+          kind: 'work-entry',
+          id: destinationId,
+          restoredAt: new Date().toISOString(),
+          createdAt: created.entry.createdAt,
+        },
       },
-    });
+      'core.archive.container.restore',
+    );
   } catch (error) {
     const { withBrowserTaskOwnerRemoval } =
       await import('../browser/browser-profile-lifecycle');
@@ -2238,6 +2245,10 @@ export async function restoreArchivedContainer(
             read: () => readArchivedContainerManifest(projectId, containerId),
             restore: async (manifest) => {
               await guardBotEntry(projectId);
+              if (!manifest.restoredTo)
+                await requireArchivePublicationDaemon(
+                  'core.archive.container.restore',
+                );
               return manifest.kind === 'worktree'
                 ? restoreWorktree(manifest, { commit, attempt })
                 : restoreWorkEntry(manifest, { commit, attempt });

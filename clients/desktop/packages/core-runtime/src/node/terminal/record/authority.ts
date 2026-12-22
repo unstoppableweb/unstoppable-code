@@ -6,6 +6,7 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import {
   WORKER_TERMINAL_LOST_SIGNAL,
   WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH,
+  WorkerTerminalRecordPresentationSchema,
   WorkerTerminalRecordShutdownParamsSchema,
   type WorkerTerminalRecordApplyParams,
   type WorkerTerminalRecordApplyResult,
@@ -317,8 +318,22 @@ function hasRecordContent(envelope: TerminalRecordEnvelope): boolean {
   return (
     envelope.record.terminals.length > 0 ||
     envelope.record.bindings.length > 0 ||
-    Object.keys(envelope.record.terminalCustomNames).length > 0
+    Object.keys(envelope.record.terminalCustomNames).length > 0 ||
+    envelope.record.presentation !== undefined
   );
+}
+
+/**
+ * The stored layout as served (CAN-9905). One a reader cannot take is left
+ * out, never a reason to damage the record its terminals live in.
+ */
+function servedPresentation(
+  envelope: TerminalRecordEnvelope,
+): Pick<WorkerTerminalRecordOpenResult, 'presentation'> {
+  const parsed = WorkerTerminalRecordPresentationSchema.safeParse(
+    envelope.record.presentation,
+  );
+  return parsed.success ? { presentation: parsed.data } : {};
 }
 
 function scopeKey(projectId: string, worktreeId: string): string {
@@ -2663,6 +2678,7 @@ export class TerminalRecordAuthority {
       import: importStatus,
       producerWatermarks: committed ? { ...committed.producerWatermarks } : {},
       snapshotProducerWatermarks: { ...envelope.producerWatermarks },
+      ...servedPresentation(envelope),
     };
   }
 

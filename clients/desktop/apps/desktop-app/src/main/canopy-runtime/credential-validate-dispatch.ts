@@ -23,8 +23,7 @@ import type { LazyCaller } from './github-pull-request-dispatch';
  * `settings:validate-canopy-cloud-api-key` and
  * `model-gateway:validate-credential` (CAN-8608). Each call holds only the
  * write grant and returns the legacy value its probe captured, byte for byte.
- * Input the operation's params refuse keeps the legacy path, so no legacy
- * input becomes `invalid_argument`.
+ * Only Cloud retains a compatibility path for an oversized key.
  */
 
 /** Where a projection dispatches, resolved only once it dispatches. */
@@ -99,7 +98,7 @@ export async function validateCanopyCloudApiKeyThroughCore(
   );
 }
 
-// IPC input is unvalidated: a missing object stays for the legacy path to refuse.
+// IPC input is unvalidated: project only the allowlisted fields.
 function field(input: unknown, name: string): unknown {
   return typeof input === 'object' && input !== null
     ? Reflect.get(input, name)
@@ -107,15 +106,12 @@ function field(input: unknown, name: string): unknown {
 }
 
 /**
- * `model-gateway:validate-credential`. Input outside the params, including a
- * non-string key, keeps `legacy` and its raw errors.
+ * Reject malformed gateway requests before dispatch. core-daemon answers every
+ * gateway key check; main never probes the gateway here.
  */
 export async function validateModelGatewayCredentialForIpc(
   route: CredentialValidateRoute,
   input: ModelGatewayCredentialInput,
-  legacy: (
-    input: ModelGatewayCredentialInput,
-  ) => Promise<ModelGatewayCredentialValidation>,
 ): Promise<ModelGatewayCredentialValidation> {
   const params = CoreIntegrationCredentialValidateParamsSchema.safeParse({
     credentialKind: 'modelGateway.apiKey',
@@ -127,7 +123,8 @@ export async function validateModelGatewayCredentialForIpc(
       ? {}
       : { gatewayId: field(input, 'gatewayId') }),
   });
-  if (!params.success) return legacy(input);
+  if (!params.success)
+    return { valid: false, error: 'Unable to reach the AI gateway.' };
   return dispatchForLegacy(route, params.data, (dispatch) =>
     captureCredentialForLegacyIpc('modelGateway', dispatch),
   );

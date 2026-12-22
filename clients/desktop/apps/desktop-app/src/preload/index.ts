@@ -24,6 +24,7 @@ import {
   type LabsExperimentsSnapshot,
 } from '@canopy/desktop-shared/lib/labs-experiments';
 import type { BotApprovalsChangedEvent } from '@canopy/desktop-shared/lib/bot-approvals';
+import type { BotWorkPanelOpenRequest } from '@canopy/desktop-shared/lib/bot-work';
 import type { OpenCodeConnectionStatus } from '@canopy/desktop-shared/types/opencode-connection';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
@@ -251,6 +252,7 @@ import {
   type AppAdvisorWatcherSummary,
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowOpenRequest,
+  type NewBotSetupRequest,
   type AppAdvisorWindowCloseOptions,
   type AppAdvisorWindowBatchRemovalDialog,
   type AppAdvisorWindowState,
@@ -5474,6 +5476,34 @@ const canopyApi: CanopyApi = {
           handler,
         );
     },
+    openNewBotSetup: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.appAdvisorOpenNewBotSetup, {
+        proposalRef: {
+          chatId: request.proposalRef.chatId,
+          proposalId: request.proposalRef.proposalId,
+        },
+        prefill: {
+          name: request.prefill.name,
+          glyph: request.prefill.glyph,
+          job: request.prefill.job,
+          pins: [...request.prefill.pins],
+        },
+      }),
+    // Main sends only a request it checked (CAN-10626).
+    onNewBotSetupOpen: (callback) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        value: NewBotSetupRequest,
+      ): void => {
+        callback(value);
+      };
+      ipcRenderer.on(IPC_CHANNELS.appAdvisorNewBotSetupOpen, handler);
+      return () =>
+        ipcRenderer.removeListener(
+          IPC_CHANNELS.appAdvisorNewBotSetupOpen,
+          handler,
+        );
+    },
     ensureWindow: (request?: AppAdvisorWindowOpenRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowEnsure, request),
     closeWindow: (options?: AppAdvisorWindowCloseOptions) =>
@@ -6248,6 +6278,14 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
         kind: 'always_allow',
       }),
+    // CAN-10682: main admits only this computer's own windows.
+    loadPausedBots: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, { kind: 'paused' }),
+    loadTriggers: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
+        kind: 'triggers',
+        botId: request.botId,
+      }),
     saveSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
     // CAN-10506: main admits only this computer's own windows.
@@ -6272,6 +6310,9 @@ const canopyApi: CanopyApi = {
     // CAN-10030: main admits only this computer's own windows.
     shareFixLines: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareFixLines, request),
+    // CAN-10625: main admits only this computer's own windows.
+    suggestJob: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSuggestJob, request),
     // CAN-9527: Add a shared Bot; main admits only this computer's own windows.
     shareInspectImport: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareInspectImport, request),
@@ -6308,6 +6349,28 @@ const canopyApi: CanopyApi = {
       return (): void => {
         ipcRenderer.removeListener(IPC_CHANNELS.botApprovalsChanged, handler);
       };
+    },
+  },
+  // A Bot's Work panel; main admits only this computer's own app windows.
+  botWork: {
+    list: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkList, request),
+    apply: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkApply, request),
+    openPanel: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botWorkOpenPanel, {
+        botId: request.botId,
+        itemId: request.itemId,
+        entryPoint: request.entryPoint,
+      }),
+    onPanelOpen: (callback) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        value: BotWorkPanelOpenRequest,
+      ): void => {
+        callback(value);
+      };
+      ipcRenderer.on(IPC_CHANNELS.botWorkPanelOpen, handler);
+      return () =>
+        ipcRenderer.removeListener(IPC_CHANNELS.botWorkPanelOpen, handler);
     },
   },
   experiments: {

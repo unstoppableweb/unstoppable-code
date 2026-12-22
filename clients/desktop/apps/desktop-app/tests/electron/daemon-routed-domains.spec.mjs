@@ -74,6 +74,9 @@ import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
  * flows instead of refusing with `experiment_off`.
  */
 const BOTS_ON_ENV = {
+  // Even a signed-out delete checks for a share before archiving the Bot.
+  // E2E daemons only serve that check with the Cloud account fixture enabled.
+  CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1',
   CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
     'canopy-desktop-labs-bots': 'on',
   }),
@@ -1366,7 +1369,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       (id) => window.api.bots.delete({ botId: id }),
       botId,
     );
-    expect(deletedBot.ok).toBe(true);
+    expect(deletedBot.ok, deletedBot.reason).toBe(true);
     const botAfterDelete = await window2.evaluate(async (id) => {
       try {
         await window.api.bots.loadSettings({ botId: id });

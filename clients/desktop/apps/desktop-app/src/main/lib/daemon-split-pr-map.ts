@@ -1,8 +1,12 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import type { SplitPrMap } from '@canopy/desktop-shared/types/github';
 import {
   CORE_PULL_REQUEST_SPLIT_MAP_GRANTS,
+  CORE_PULL_REQUEST_SPLIT_MAP_OPERATION_VERSION,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -13,18 +17,16 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { getDataDir, isSameDataRoot } from './paths';
 
 /*
- * `github:split-pr-get-map` on core-daemon (CAN-9912 row 21): reads the
- * legacy split map (`workspace_split_maps`) through
- * `core.pullRequest.splitMap.read` as the launching desktop's proven peer.
- * Main's split executor stays the file's only writer
- * (`lib/split-pr-persistence.ts`), so a read after a write main finished sees
- * it.
+ * Pull request split map client on core-daemon (CAN-9912 L6): reads, writes,
+ * and deletes `workspace_split_maps` through `core.pullRequest.splitMap.{read,
+ * write,delete}` as the launching desktop's proven peer on macOS, Linux and
+ * Windows (`win32: true`).
  *
- * Unavailable daemon: the read rejects. There is no in-process fallback.
+ * Unavailable daemon: every call rejects. There is no in-process fallback.
  *
- * Not wired yet: `ipc/github.ts` (open PRs #14443/#14622/#14725) still calls
- * `readSplitPrMap` in process; the route switches to this reader once those
- * land.
+ * `lib/split-pr-persistence.ts` delegates `readSplitPrMap`, `writeSplitPrMap`,
+ * and `deleteSplitPrMapForWorktree` here, making core-daemon the sole writer
+ * of `workspace_split_maps`.
  */
 
 /** Every desktop platform routes; nothing here is POSIX-only. */
@@ -38,6 +40,47 @@ export const DAEMON_SPLIT_PR_MAP_PLATFORMS: Readonly<
 
 /** A stalled daemon fails the read after this rather than hanging the panel. */
 export const DAEMON_SPLIT_PR_MAP_CALL_TIMEOUT_MS = 10_000;
+
+const SPLIT_MAP_READ_OPERATION = 'core.pullRequest.splitMap.read' as const;
+const SPLIT_MAP_WRITE_OPERATION = 'core.pullRequest.splitMap.write' as const;
+const SPLIT_MAP_DELETE_OPERATION = 'core.pullRequest.splitMap.delete' as const;
+
+/**
+ * Typed refusal code when an attached daemon does not advertise the required
+ * `core.pullRequest.splitMap.read` contract revision (e.g. a surviving daemon
+ * from an earlier build that would return null for long-command checkpoints).
+ */
+export const DAEMON_SPLIT_PR_MAP_UNSUPPORTED_REVISION_CODE =
+  'core.pullRequest.splitMap.unsupportedRevision' as const;
+
+interface SplitPrMapClientManifest {
+  has(kind: 'operations', name: string): boolean;
+  readonly schemaRevisions?: ReadonlyMap<string, number>;
+}
+
+function advertisedSplitMapRevision(
+  manifest: SplitPrMapClientManifest | undefined,
+): number {
+  if (!manifest?.has('operations', SPLIT_MAP_READ_OPERATION)) return 0;
+  return manifest.schemaRevisions?.get(SPLIT_MAP_READ_OPERATION) ?? 1;
+}
+
+function unsupportedSplitMapRevisionError(
+  advertisedRevision: number,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    code: DAEMON_SPLIT_PR_MAP_UNSUPPORTED_REVISION_CODE,
+    message:
+      'The running core-daemon does not support the required pull request split map contract revision. Restart the app and try again.',
+    details: {
+      operation: SPLIT_MAP_READ_OPERATION,
+      requiredRevision: CORE_PULL_REQUEST_SPLIT_MAP_OPERATION_VERSION,
+      advertisedRevision,
+    },
+    retry: { kind: 'never' },
+  });
+}
 
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
@@ -60,12 +103,14 @@ export function selectDaemonSplitPrMap(
 /** One owner for every call, so calls share one session. */
 const owner = new AbortController();
 
-function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+function withinBound<T>(
+  pending: Promise<T>,
+  signal: AbortSignal,
+  label: string = 'the split map read',
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void =>
-      reject(
-        new Error('core-daemon did not answer the split map read in time.'),
-      );
+      reject(new Error(`core-daemon did not answer ${label} in time.`));
     if (signal.aborted) return onAbort();
     signal.addEventListener('abort', onAbort, { once: true });
     pending.then(
@@ -81,21 +126,25 @@ function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Reads a worktree's split map on core-daemon; null when it has none. */
-export function readSplitPrMapFromDaemon(
-  projectId: string,
-  worktreeId: string,
-): Promise<SplitPrMap | null> {
-  if (!selectDaemonSplitPrMap())
-    return Promise.reject(
-      new Error('The PR split map is not routed to core-daemon here.'),
-    );
+async function withSplitMapClient<T>(
+  label: string,
+  grants: readonly CanopyCallerDescriptor['grants'][number][],
+  run: (
+    client: Awaited<
+      ReturnType<ReturnType<typeof getElectronDaemonConnections>['get']>
+    >['client'],
+    signal: AbortSignal,
+  ) => Promise<T>,
+): Promise<T> {
+  if (!selectDaemonSplitPrMap()) {
+    throw new Error('The PR split map is not routed to core-daemon here.');
+  }
   const signal = AbortSignal.any([
     owner.signal,
     AbortSignal.timeout(DAEMON_SPLIT_PR_MAP_CALL_TIMEOUT_MS),
   ]);
   return withinBound(
-    (async (): Promise<SplitPrMap | null> => {
+    (async (): Promise<T> => {
       const context = await getElectronDaemonFilesContext();
       if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
         throw new Error('core-daemon serves another data root.');
@@ -104,19 +153,76 @@ export function readSplitPrMapFromDaemon(
         clientInstanceId: 'electron-main:pr-split-map',
         authorityId: context.authorityId,
         interfaceKind: 'desktop',
-        grants: [CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.read],
+        grants: [...grants],
       };
       const { client } = await getElectronDaemonConnections().get(
         caller,
         owner.signal,
       );
+      return run(client, signal);
+    })(),
+    signal,
+    label,
+  );
+}
+
+/** Reads a worktree's split map on core-daemon; null when it has none. */
+export function readSplitPrMapFromDaemon(
+  projectId: string,
+  worktreeId: string,
+): Promise<SplitPrMap | null> {
+  return withSplitMapClient(
+    'the split map read',
+    [CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.read],
+    async (client, signal): Promise<SplitPrMap | null> => {
+      const advertisedRevision = advertisedSplitMapRevision(client.manifest);
+      if (advertisedRevision < CORE_PULL_REQUEST_SPLIT_MAP_OPERATION_VERSION) {
+        throw unsupportedSplitMapRevisionError(advertisedRevision);
+      }
       const result = await client.query(
-        'core.pullRequest.splitMap.read',
+        SPLIT_MAP_READ_OPERATION,
         { projectId, worktreeId },
         { signal },
       );
       return result.map;
-    })(),
-    signal,
+    },
+  );
+}
+
+/** Writes a worktree's split map on core-daemon (sole writer of `workspace_split_maps`). */
+export function writeSplitPrMapToDaemon(
+  projectId: string,
+  worktreeId: string,
+  map: SplitPrMap,
+): Promise<void> {
+  return withSplitMapClient(
+    'the split map write',
+    [CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.write],
+    async (client, signal): Promise<void> => {
+      await client.instruction(
+        SPLIT_MAP_WRITE_OPERATION,
+        { projectId, worktreeId, map },
+        { signal },
+      );
+    },
+  );
+}
+
+/** Deletes a worktree's split map on core-daemon. */
+export function deleteSplitPrMapFromDaemon(
+  projectId: string,
+  worktreeId: string,
+): Promise<boolean> {
+  return withSplitMapClient(
+    'the split map delete',
+    [CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.write],
+    async (client, signal): Promise<boolean> => {
+      const result = await client.instruction(
+        SPLIT_MAP_DELETE_OPERATION,
+        { projectId, worktreeId },
+        { signal },
+      );
+      return result.deleted;
+    },
   );
 }

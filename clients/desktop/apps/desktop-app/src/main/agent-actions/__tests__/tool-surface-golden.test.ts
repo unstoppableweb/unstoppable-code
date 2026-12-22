@@ -68,6 +68,12 @@ import {
   searchActionsJsonSchema,
   setupWatchersSchema,
 } from '../../app-advisor/definitions';
+import {
+  dispatchAdvisorRecordsAction,
+  type AdvisorRecordsActionHost,
+  type PersonConfirmation,
+} from '../../app-advisor/advisor-records-actions';
+import type { ArchiveContainerSummary } from '@canopy/protocol/canopy-core';
 
 const AGENT_ACTION_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
   'search_actions',
@@ -549,5 +555,243 @@ describe('daemon-resident Canopy tool executor (CAN-9911 A8)', () => {
       },
       { caller: caller(MEMORY_GRANTS.write), metadata: { idempotencyKey } },
     );
+  });
+});
+
+// CAN-10676: an agent clears many archives with ONE person confirmation, and
+// writes only what the card showed.
+describe('archived.set_locked batch consent and archived.list paging', () => {
+  const NOW = Date.parse('2026-12-21T12:00:00.000Z');
+  const DAY = 24 * 60 * 60 * 1000;
+  const archive = (
+    id: string,
+    daysAgo: number,
+    locked = true,
+  ): ArchiveContainerSummary => ({
+    archiveId: id,
+    kind: 'worktree',
+    workspaceId: 'ws',
+    workspaceName: 'Project',
+    revision: null,
+    name: id,
+    branchName: null,
+    archivedAt: new Date(NOW - daysAgo * DAY).toISOString(),
+    expiresAt: null,
+    locked,
+    lockedAt: locked ? new Date(NOW - daysAgo * DAY).toISOString() : null,
+    chatCount: 0,
+    archivedChatCount: 0,
+    executionCount: 0,
+    partiallyRestored: false,
+  });
+  /** Reads disk afresh each call, as production does; writes change lockedAt. */
+  const archiveHost = (
+    initial: ArchiveContainerSummary[],
+    answer: (
+      stored: Map<string, ArchiveContainerSummary>,
+    ) => PersonConfirmation = () => 'confirmed',
+  ): {
+    host: AdvisorRecordsActionHost;
+    stored: Map<string, ArchiveContainerSummary>;
+    cards: string[];
+    writes: string[];
+  } => {
+    const stored = new Map(initial.map((entry) => [entry.archiveId, entry]));
+    const cards: string[] = [];
+    const writes: string[] = [];
+    const unused = jest.fn();
+    return {
+      stored,
+      cards,
+      writes,
+      host: {
+        chatId: 'chat',
+        callKey: 'call',
+        now: () => NOW,
+        searchFeed: unused,
+        addFeedEntry: unused,
+        listWatchers: unused,
+        deleteOwnWatcher: unused,
+        deleteWatcher: unused,
+        readArchivedChat: unused,
+        restoreArchive: unused,
+        confirm: (question) => {
+          cards.push(question);
+          return Promise.resolve(answer(stored));
+        },
+        listArchive: (workspaceId) =>
+          Promise.resolve({
+            workspaceId,
+            containers: [...stored.values()].map((entry) => ({ ...entry })),
+          }),
+        setArchiveLocked: (_workspaceId, archiveId, locked) => {
+          writes.push(archiveId);
+          const current = stored.get(archiveId);
+          if (current === undefined)
+            return Promise.reject(new Error('not found'));
+          const next = {
+            ...current,
+            locked,
+            lockedAt: locked
+              ? new Date(NOW + writes.length).toISOString()
+              : null,
+          };
+          stored.set(archiveId, next);
+          return Promise.resolve(next);
+        },
+      },
+    };
+  };
+
+  it('asks once for a batch and writes every item', async () => {
+    const { host, cards, stored } = archiveHost([
+      archive('a', 10),
+      archive('b', 20),
+      archive('c', 30),
+    ]);
+    await expect(
+      dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.set_locked',
+          workspaceId: 'ws',
+          containerIds: ['a', 'b', 'c'],
+          locked: false,
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({ ok: true, result: { changed: 3 } });
+    expect(cards).toHaveLength(1);
+    expect([...stored.values()].some((entry) => entry.locked)).toBe(false);
+  });
+
+  it('olderThanDays unlocks only locked archives older than N, after one card', async () => {
+    const { host, cards, writes } = archiveHost([
+      archive('old-locked-1', 30),
+      archive('old-locked-2', 20),
+      archive('old-unlocked', 25, false),
+      archive('new-locked', 2),
+    ]);
+    await expect(
+      dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.set_locked',
+          workspaceId: 'ws',
+          olderThanDays: 7,
+          locked: false,
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      result: { matched: 3, changed: 2, unchanged: 1 },
+    });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatch(/^Unlock 2 archived items/);
+    expect(writes.sort()).toEqual(['old-locked-1', 'old-locked-2']);
+  });
+
+  it('skips an item changed or restored after the card, and declining writes nothing', async () => {
+    const { host, writes } = archiveHost(
+      [archive('a', 10), archive('b', 20), archive('c', 30)],
+      (stored) => {
+        stored.delete('a');
+        const b = stored.get('b');
+        if (b) stored.set('b', { ...b, lockedAt: new Date(NOW).toISOString() });
+        return 'confirmed';
+      },
+    );
+    await expect(
+      dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.set_locked',
+          workspaceId: 'ws',
+          olderThanDays: 0,
+          locked: false,
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({
+      ok: true,
+      result: {
+        changed: 1,
+        // Oldest first: c is written, b changed, a was restored.
+        skipped: [
+          { containerId: 'b', reason: 'changed' },
+          { containerId: 'a', reason: 'gone' },
+        ],
+      },
+    });
+    expect(writes).toEqual(['c']);
+
+    const declined = archiveHost([archive('d', 10)], () => 'declined');
+    await expect(
+      dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.set_locked',
+          workspaceId: 'ws',
+          containerIds: ['d'],
+          locked: false,
+        },
+        declined.host,
+      ),
+    ).resolves.toMatchObject({ ok: false });
+    expect(declined.writes).toEqual([]);
+  });
+
+  it('pages the list with a whole-set summary and a cursor bound to its filters', async () => {
+    const { host } = archiveHost(
+      Array.from({ length: 120 }, (_, index) =>
+        archive(
+          `c${String(index).padStart(3, '0')}`,
+          index % 40,
+          index % 3 === 0,
+        ),
+      ),
+    );
+    const seen: string[] = [];
+    const sizes: number[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.list',
+          workspaceId: 'ws',
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        host,
+      );
+      expect(page).toMatchObject({
+        ok: true,
+        result: { summary: { total: 120, locked: 40 } },
+      });
+      const result = z
+        .object({
+          containers: z.array(z.object({ id: z.string() })),
+          nextCursor: z.string().nullable(),
+        })
+        .parse(page.result);
+      sizes.push(result.containers.length);
+      seen.push(...result.containers.map((entry) => entry.id));
+      cursor = result.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(sizes).toEqual([50, 50, 20]);
+    expect(new Set(seen).size).toBe(120);
+
+    const first = await dispatchAdvisorRecordsAction(
+      { type: 'archived.list', workspaceId: 'ws', limit: 2, olderThanDays: 7 },
+      host,
+    );
+    const next = z.object({ nextCursor: z.string() }).parse(first.result);
+    await expect(
+      dispatchAdvisorRecordsAction(
+        {
+          type: 'archived.list',
+          workspaceId: 'ws',
+          cursor: next.nextCursor,
+          olderThanDays: 30,
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({ ok: false, error: { code: 'invalid_payload' } });
   });
 });

@@ -558,6 +558,7 @@ export function AppAdvisorWorkspaceSurface({
                 <BotUpdateHost
                   key={activeCustomBot.botId}
                   botId={activeCustomBot.botId}
+                  name={activeCustomBot.name}
                 />
               )}
               <WorktreeGitActionError
@@ -634,6 +635,7 @@ export function AppAdvisorWorkspaceSurface({
               <BotUpdateHost
                 key={activeCustomBot.botId}
                 botId={activeCustomBot.botId}
+                name={activeCustomBot.name}
               />
             )}
             {/* A failed git or GitHub action from this work entry's chats (a

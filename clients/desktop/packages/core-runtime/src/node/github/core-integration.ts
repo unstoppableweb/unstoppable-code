@@ -76,6 +76,22 @@ export interface CoreIntegrationHost {
 }
 
 /**
+ * The host ports `core.integration.get`, `list`, `resource.list` and
+ * `resource.get` need, alone: core-daemon serves them over its own vault
+ * copies, `gh` and GitHub listing (CAN-9907 L0).
+ */
+export interface CoreIntegrationReadHost {
+  readonly authorityId: string;
+  readonly targetId?: string;
+  readonly github: Pick<GitHubRequestHandle, 'describe' | 'listRepositories'>;
+  observeGitHubCli: CoreIntegrationHost['observeGitHubCli'];
+  readonly linear?: LinearIntegrationReadPort;
+}
+
+/** The Linear port the connection and resource reads use: no validation. */
+export type LinearIntegrationReadPort = Omit<LinearIntegrationPort, 'validate'>;
+
+/**
  * One credential probe as the host observed it. A verdict about the key is a
  * result; the other outcomes say nothing about the key and carry the host's
  * own error, so a legacy caller can still surface it.
@@ -241,7 +257,7 @@ function hostReadFailed(error: unknown): CanopyOperationError {
   );
 }
 
-async function readGitHub(host: CoreIntegrationHost): Promise<Connection> {
+async function readGitHub(host: CoreIntegrationReadHost): Promise<Connection> {
   let description: Awaited<ReturnType<GitHubRequestHandle['describe']>>;
   try {
     description = await host.github.describe();
@@ -323,7 +339,9 @@ function projectGitHubCliConnection(
   });
 }
 
-async function readLinear(linear: LinearIntegrationPort): Promise<Connection> {
+async function readLinear(
+  linear: LinearIntegrationReadPort,
+): Promise<Connection> {
   let credential: Awaited<
     ReturnType<LinearIntegrationPort['readCredentialState']>
   >;
@@ -351,7 +369,7 @@ async function readLinear(linear: LinearIntegrationPort): Promise<Connection> {
 }
 
 async function readGitHubCli(
-  host: CoreIntegrationHost,
+  host: CoreIntegrationReadHost,
   signal: AbortSignal,
 ): Promise<Connection> {
   let observation: GitHubCliObservation;
@@ -367,7 +385,7 @@ async function readGitHubCli(
 
 function assertServedScope(
   scope: CanopyWorkspaceScope | undefined,
-  host: CoreIntegrationHost,
+  host: Pick<CoreIntegrationReadHost, 'authorityId' | 'targetId'>,
 ): void {
   if (
     (scope?.authorityId !== undefined &&
@@ -510,7 +528,7 @@ const MAX_RETRY_DELAY_MS = 86_400_000;
  * fixed.
  */
 async function linearReadFailure(
-  port: LinearIntegrationPort,
+  port: LinearIntegrationReadPort,
   result: Parameters<typeof linearFailure>[0],
 ): Promise<CanopyOperationError> {
   if (
@@ -621,7 +639,7 @@ function teamResources(
  * serves the `linear` connection, its team keys and issue reads (CAN-4178).
  */
 export function createCoreIntegrationHandlers(
-  host: CoreIntegrationHost,
+  host: CoreIntegrationReadHost,
 ): CoreIntegrationHandlers {
   const { linear } = host;
   const connectionIds = linear
@@ -644,7 +662,7 @@ export function createCoreIntegrationHandlers(
     );
   };
   const listLinearTeams = async (
-    port: LinearIntegrationPort,
+    port: LinearIntegrationReadPort,
     { kinds, query, cursor, limit }: CoreIntegrationResourceListParams,
     signal: AbortSignal,
   ): Promise<CoreIntegrationResourceListResult> => {
@@ -984,9 +1002,9 @@ export function createCredentialValidateHandler(
   };
 }
 
-/** `core.integration.*` instructions over the full host. */
+/** `core.integration.*` instructions: the star and the credential probes. */
 export function createCoreIntegrationInstructionHandlers(
-  host: CoreIntegrationHost,
+  host: SourceRepositoryStarHost & CredentialValidateHost,
 ): CoreIntegrationInstructionHandlers {
   return {
     'core.integration.sourceRepository.star':

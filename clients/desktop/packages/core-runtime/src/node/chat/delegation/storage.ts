@@ -1005,15 +1005,30 @@ export class FileDelegationStorage implements DelegationStorage {
   /** guardReplace: each record file's identity at its last full read or commit. */
   private readonly readIdentities = new Map<string, RecordFileIdentity>();
 
-  /** Observation only: never creates directories, repairs or skips corrupt identities. */
-  async loadReadOnly(): Promise<{
+  /**
+   * Observation only: never creates directories, repairs or skips corrupt
+   * identities. Pass `skipInvalid: true` for callers migrating from `load()`
+   * that skip individual malformed legacy records instead of aborting the scan.
+   */
+  async loadReadOnly({ skipInvalid = false } = {}): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
   }> {
     const records: StoredDelegation[] = [];
     const present = await this.forEachRecordReadOnly(async (name) => {
-      records.push(await this.readRetained(name));
+      const record = skipInvalid
+        ? await this.read(name, storedDelegationRecord)
+        : await this.readRetained(name);
+      if (record) records.push(record);
     });
+    // Directory order differs by filesystem; recovery and readers need one order.
+    records.sort((left, right) =>
+      left.state.delegationId < right.state.delegationId
+        ? -1
+        : left.state.delegationId > right.state.delegationId
+          ? 1
+          : 0,
+    );
     return { records, missing: !present };
   }
 
@@ -1595,6 +1610,23 @@ export class FileManagedDelegationMessageStorage {
     const parsedId = z.uuid().safeParse(operationId);
     if (!parsedId.success) return undefined;
     await this.files.prepareDirectory();
+    return this.readReceipt(operationId);
+  }
+
+  /** No-create receipt lookup: never creates the receipts directory. */
+  async loadReadOnly(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
+    const parsedId = z.uuid().safeParse(operationId);
+    if (!parsedId.success) return undefined;
+    if (!(await this.files.prepareDirectory({ create: false })))
+      return undefined;
+    return this.readReceipt(operationId);
+  }
+
+  private async readReceipt(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
     try {
       return await this.files.read(
         managedMessageReceiptName(operationId),

@@ -3,8 +3,18 @@ import type {
   BotAvatarGenerateResponse,
 } from '@canopy/protocol/bot-avatar-generation';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type { BotTriggersGetResult } from '@canopy/protocol/canopy-core';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import type {
+  BotActiveHours,
+  BotCheckInsSetting,
+  BotSuggestionsPerDay,
+} from '@canopy/protocol/canopy-core';
 import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
+import type {
+  BotJobSuggestionRequest,
+  BotJobSuggestionResponse,
+} from '@canopy/protocol/bots/job-suggestion';
 import type {
   BotTemplateProvenance,
   BotTemplateRef,
@@ -116,6 +126,8 @@ export interface BotProposalView {
   glyph?: BotGlyph;
   /** Display names of the projects pinned and unpinned. */
   pinsAdded: string[];
+  /** CAN-10626: a create's project ids, which the New Bot setup prefills. */
+  pinIds?: string[];
   pinsRemoved: string[];
   showInSidebar?: boolean;
   pinnedToTop?: boolean;
@@ -146,7 +158,10 @@ export interface BotProposalView {
   undo?: 'available' | 'undone';
   /** CAN-9953: main offers Always allow on this open card. */
   offersAlwaysAllow?: boolean;
-  /** CAN-9953: the Bot a create made without a card. */
+  /**
+   * The Bot an accepted create made, while it exists: without a card
+   * (CAN-9953), on Apply, or in the New Bot setup (CAN-10626).
+   */
   createdBotId?: string;
   /** CAN-9969: what a change that was only partly applied did. */
   savedPart?: BotProposalSavedPart;
@@ -171,6 +186,11 @@ export type BotProposalAnswerRequest =
       alwaysAllow?: boolean;
     }
   | { chatId: string; proposalId: string; answer: 'decline' }
+  /**
+   * CAN-10626: the New Bot setup made this proposal's Bot; core links the one
+   * saved under the proposal's create key.
+   */
+  | { chatId: string; proposalId: string; answer: 'set_up' }
   /** CAN-9953: only on a change, or a saved part, the view offers it for. */
   | { chatId: string; proposalId: string; answer: 'undo' };
 
@@ -442,6 +462,10 @@ export interface BotEditRequest {
   description?: string | null;
   glyph?: BotGlyph;
   pins?: string[];
+  /** CAN-10684: move the Bot here; sent alone. */
+  ownerScope?:
+    | { kind: 'personal' }
+    | { kind: 'organization'; organizationId: string };
 }
 
 export type BotEditFailureReason =
@@ -522,11 +546,36 @@ export interface BotSettingsView {
    * (its trigger suggestions show in the Triggers tab), or `null`.
    */
   createdFromTemplate: BotTemplateProvenance | null;
+  /** Whether the Bot checks in on due work, and when Not now was chosen. */
+  checkIns: BotCheckInsSetting;
+  /** When the Bot may check in or suggest; `null` is any time. */
+  activeHours: BotActiveHours | null;
+  /** Unprompted suggestions a check-in may offer per rolling 24 hours. */
+  suggestionsPerDay: BotSuggestionsPerDay;
 }
+
+/**
+ * CAN-10646: any live Bot's triggers, the default Bot's included
+ * (`core.bots.triggers.get`). `answersTelegram` is absent for the default
+ * Bot, which has no such switch.
+ */
+export type BotTriggersView = BotTriggersGetResult;
 
 /** CAN-9953: the person's Always allow Bot changes, for every Bot. */
 export interface BotAlwaysAllowView {
   enabled: boolean;
+}
+
+/** CAN-10682: one Bot paused with Hide and pause. */
+export interface PausedBotView {
+  botId: string;
+  /** `false` while the pause hasn't finished turning its schedules off. */
+  complete: boolean;
+}
+
+/** CAN-10682: every paused Bot on this computer. */
+export interface BotPausedView {
+  paused: PausedBotView[];
 }
 
 /**
@@ -561,6 +610,29 @@ export type BotSettingsSaveRequest =
   | { botId: string; kind: 'triggers'; change: BotTriggerChange }
   /** CAN-10495: Answer Telegram messages. */
   | { botId: string; kind: 'answersTelegram'; answersTelegram: boolean }
+  /**
+   * Check-ins on or off, or Not now on the chat's offer. These three kinds
+   * apply to the Orchestrator too.
+   */
+  | {
+      botId: string;
+      kind: 'checkIns';
+      enabled?: boolean;
+      dismissOffer?: true;
+      /** Where the person changed it, for telemetry only. */
+      surface?: 'chat_card' | 'item' | 'settings';
+    }
+  | { botId: string; kind: 'activeHours'; activeHours: BotActiveHours | null }
+  | {
+      botId: string;
+      kind: 'suggestionsPerDay';
+      suggestionsPerDay: BotSuggestionsPerDay;
+    }
+  /**
+   * CAN-10682: pause (Hide and pause) or resume the Bot's routines and
+   * triggers. Idempotent.
+   */
+  | { botId: string; kind: 'pause' | 'resume' }
   /** CAN-9953: Settings' Always allow Bot changes, for every Bot. */
   | { kind: 'always_allow'; enabled: boolean };
 
@@ -581,6 +653,11 @@ export type BotSettingsSaveResponse =
   /** CAN-10216: every trigger as saved. */
   | { kind: 'triggers'; triggers: BotTriggerSettings }
   | { kind: 'answersTelegram'; answersTelegram: boolean }
+  | { kind: 'checkIns'; checkIns: BotCheckInsSetting }
+  | { kind: 'activeHours'; activeHours: BotActiveHours | null }
+  | { kind: 'suggestionsPerDay'; suggestionsPerDay: BotSuggestionsPerDay }
+  /** CAN-10682: every paused Bot after a pause or resume. */
+  | { kind: 'paused'; paused: PausedBotView[] }
   /**
    * CAN-9525: a retention, plugins or Work at once save refused because the settings file
    * couldn't be read (it may hold a share record). Nothing was written.
@@ -611,6 +688,10 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   loadSettings(request: { botId: string }): Promise<BotSettingsView>;
   /** CAN-9953: whether Always allow Bot changes is on. Rejects on failure. */
   loadAlwaysAllow(): Promise<BotAlwaysAllowView>;
+  /** CAN-10682: the Bots paused with Hide and pause. Rejects on failure. */
+  loadPausedBots(): Promise<BotPausedView>;
+  /** CAN-10646: any live Bot's triggers. Rejects on failure. */
+  loadTriggers(request: { botId: string }): Promise<BotTriggersView>;
   /**
    * Saves one part of a custom Bot's settings (the Orchestrator's own mode
    * too), or Always allow Bot changes. Rejects on failure.
@@ -638,4 +719,12 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   ): Promise<BotAvatarGenerateResponse>;
   /** Cancels the window's generation when its request id matches. */
   cancelGenerateAvatar(request: { requestId: string }): Promise<void>;
+  /**
+   * CAN-10625: asks this computer's small-tasks model to describe a typed
+   * New Bot job as a template would; the window's previous request is
+   * cancelled. Never remote. The reply is input to check, never authority.
+   */
+  suggestJob(
+    request: BotJobSuggestionRequest,
+  ): Promise<BotJobSuggestionResponse>;
 }

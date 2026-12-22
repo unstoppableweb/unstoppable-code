@@ -14,6 +14,9 @@ import type * as ProviderUsageRefreshModule from '../../agent-providers/provider
 import type * as ProviderUsageRouteModule from '../../agent-providers/daemon-provider-usage-route';
 import type * as PreferencesDaemonClientModule from '../preferences-daemon-client';
 import type * as PreferenceOutboxModule from '../../lib/preference-outbox';
+import type * as AccountProxyDesktopModule from '@canopy/core-runtime/node/account-proxy/desktop';
+import type * as CoreRuntimeModule from '@canopy/core-runtime';
+import type * as PreferencesDomainModule from '@canopy/core-runtime/node/preferences/domain';
 import type * as CorePlatformModule from '@canopy/core-platform';
 import type * as CoreClientOutcomeModule from '@canopy/core-client/outcome';
 import type * as CoreRuntimeStorageModule from '@canopy/core-runtime/storage';
@@ -928,13 +931,56 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
           aiCreditsChosen: false,
         });
 
-      const reader = refreshMod.createProviderUsageReader({
+      const host = refreshMod.createProviderUsageReader({
         usageOverview: () => currentOverview,
         accountProxySource: () => proxySourceImpl(),
         refreshAccountProxyUsage: refreshProxyMock,
         refreshProviderUsage: refreshNativeMock,
       });
 
+      const { createProviderUsageDaemonRoute } =
+        await import('../../agent-providers/daemon-provider-usage-route');
+      const { createWorkerAgentProviderUsageModule } =
+        await import('@canopy/core-runtime/node/agent/providers');
+      const worker = createWorkerAgentProviderUsageModule();
+      const route = createProviderUsageDaemonRoute({
+        source: {
+          read: host.load.bind(host),
+          readQuota: host.readQuota,
+          onChanged: () => (): void => undefined,
+          onSignInChanged: () => (): void => undefined,
+          onAccountsChanged: refreshMod.onProxyAccountsChanged,
+        },
+        sessions: {
+          run: (_op, fn) =>
+            fn(
+              {
+                instruction: (
+                  name: string,
+                  params: unknown,
+                ): Promise<unknown> => {
+                  const handler = worker.handlers.instructions[name];
+                  if (!handler) throw new Error('Unknown usage instruction');
+                  const result: unknown = Reflect.apply(handler, undefined, [
+                    params,
+                  ]);
+                  return Promise.resolve(result);
+                },
+              } as unknown as Parameters<typeof fn>[0],
+              {
+                metadata: {
+                  deadlineAt: new Date(Date.now() + 5000).toISOString(),
+                },
+                signal: new AbortController().signal,
+              },
+            ),
+        },
+        onReconnect: () => (): void => undefined,
+      });
+      const reader = {
+        load: host.load.bind(host),
+        refresh: route.refresh.bind(route),
+      };
       // 1. Disconnect (`accountProxyConnection: null`) fences an in-flight load.
       const beforeDisconnect = Promise.withResolvers<{
         readonly status: AccountProxyStatus | null;
@@ -1195,6 +1241,7 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
         'after-reconnect@example.com',
       );
 
+      route.dispose();
       // 4. Exhausting all 3 rechecks in load() throws a typed retryable
       // CanopyOperationError (not a plain Error).
       proxySourceImpl = (): Promise<{
@@ -1538,6 +1585,7 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
 
     it('revalidates proxy route targets and first broker requests, fences disconnect/opt-out synchronously, prevents reconnect from restoring deleted accounts, and ignores late DELETE replies on replaced connections', async () => {
       const MOCKED = [
+        '../../lib/daemon-account-proxy-route',
         '../../lib/preferences-store',
         '../../lib/account-proxy-credential-store',
         '../../account-proxy/management-client',
@@ -1624,6 +1672,57 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
         ],
       ]);
 
+      let canonicalPrefs: typeof currentPrefs | undefined;
+      // Preserve the real account-proxy decision handlers while the
+      // preference and credential ports below exercise commit races.
+      jest.doMock('../../lib/daemon-account-proxy-route', () => {
+        const { createAccountProxyDesktopModule } = jest.requireActual<
+          typeof AccountProxyDesktopModule
+        >('@canopy/core-runtime/node/account-proxy/desktop');
+        const { DESKTOP_DISPATCH_TAG_PRINCIPAL } = jest.requireActual<
+          typeof CoreRuntimeModule
+        >('@canopy/core-runtime');
+        const { DEFAULT_PREFERENCES } = jest.requireActual<
+          typeof PreferencesDomainModule
+        >('@canopy/core-runtime/node/preferences/domain');
+        const { handlers } = createAccountProxyDesktopModule(
+          () =>
+            Promise.resolve({
+              ...DEFAULT_PREFERENCES,
+              ...(canonicalPrefs ?? currentPrefs),
+            }),
+          { root: 'unused', platform: 'linux' },
+        );
+        const invoke = (action: string, params: unknown): unknown => {
+          const handle = (
+            action === 'status' ? handlers.queries : handlers.instructions
+          )['core.integration.accountProxy.desktop.' + action];
+          if (!handle) throw new Error('Missing account proxy operation');
+          return handle(params, {
+            caller: {
+              principalId: 'desktop',
+              authorityId: 'local-desktop',
+              clientInstanceId: 'electron-main:account-proxy',
+              interfaceKind: 'desktop',
+              dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+              grants: ['core.integration.accountProxy.desktop.host'],
+            },
+            metadata: {},
+            signal: new AbortController().signal,
+            requestId: 'proxy-race',
+          });
+        };
+        return {
+          daemonAccountProxy: {
+            status: (refresh: boolean, refreshUsage: boolean): unknown =>
+              invoke('status', { refresh, refreshUsage }),
+            connect: (url: string, hasKey: boolean): unknown =>
+              invoke('connect', { url, hasKey }),
+            removeAccount: (facts: unknown): unknown =>
+              invoke('removeAccount', facts),
+          },
+        };
+      });
       jest.doMock('../../lib/preferences-store', () => ({
         readPreferencesFile: (): Promise<typeof currentPrefs> =>
           Promise.resolve({ ...currentPrefs }),
@@ -1784,6 +1883,14 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
             await import('../../account-proxy/preference-commits');
           const proxyService = await import('../../account-proxy/service');
           const proxyRouting = await import('../../account-proxy/routing');
+
+          // A pending preference write can change routing before the commit
+          // revision advances, even on the same connection.
+          canonicalPrefs = { ...currentPrefs, accountProxyRouteCodex: false };
+          await expect(
+            proxyService.readAccountProxyDesktopStatus(false, false),
+          ).rejects.toThrow('The connection changed');
+          canonicalPrefs = undefined;
 
           // Warm snapshot with account a1.
           const initial = await proxyService.getAccountProxyStatus({
@@ -2788,6 +2895,393 @@ export function registerDaemonProviderUsageFollowupSuite(): void {
         });
       } finally {
         for (const name of MOCKED) jest.dontMock(name);
+      }
+    });
+
+    it('resolves parallel provider refreshes when another provider publishes a usage revision mid-refresh (CAN-9909)', async () => {
+      const {
+        createProviderUsageDaemonRoute,
+      }: typeof ProviderUsageRouteModule =
+        await import('../../agent-providers/daemon-provider-usage-route');
+      const { createWorkerAgentProviderUsageModule } =
+        await import('@canopy/core-runtime/node/agent/providers');
+      const worker = createWorkerAgentProviderUsageModule();
+      const usage = { claude: 10, codex: 20 };
+      const usageListeners = new Set<() => void>();
+      const projection = (): RemoteControlProviderUsageProjection => ({
+        updatedAt: '2026-12-20T10:00:00.000Z',
+        providers: (['claude', 'codex'] as const).map((provider) => ({
+          provider,
+          authState: 'authenticated' as const,
+          windows: [
+            { id: 'primary', label: 'Session', usedPercent: usage[provider] },
+          ],
+        })),
+      });
+      const publishUsage = (provider: 'claude' | 'codex'): void => {
+        usage[provider] += 1;
+        for (const listener of usageListeners) listener();
+      };
+      let heldRevision = 0;
+      const published = async (above: number): Promise<void> => {
+        for (let turn = 0; turn < 50 && heldRevision <= above; turn += 1)
+          await settle();
+        expect(heldRevision).toBeGreaterThan(above);
+      };
+      const codexRead = Promise.withResolvers<undefined>();
+      const readQuota = jest.fn(async (provider: string): Promise<void> => {
+        if (provider === 'codex') await codexRead.promise;
+        publishUsage(provider === 'codex' ? 'codex' : 'claude');
+      });
+      let overtakeCodex = true;
+      const call = async (name: string, params: unknown): Promise<unknown> => {
+        const request = params as {
+          readonly provider?: string;
+          readonly action?: { readonly kind: string };
+        };
+        // Claude publishes a newer revision after Codex synced its read.
+        if (
+          overtakeCodex &&
+          request.provider === 'codex' &&
+          request.action?.kind === 'complete'
+        ) {
+          overtakeCodex = false;
+          const before = heldRevision;
+          publishUsage('claude');
+          await published(before);
+        }
+        const handler = worker.handlers.instructions[name];
+        if (!handler) throw new Error('Unknown usage instruction');
+        const result: unknown = await Reflect.apply(handler, undefined, [
+          params,
+        ]);
+        if (name === 'worker.agent.providerUsage.snapshot.publish')
+          heldRevision = (result as { revision: number }).revision;
+        return result;
+      };
+      const route = createProviderUsageDaemonRoute({
+        source: {
+          read: () => Promise.resolve(projection()),
+          readQuota: (provider) => readQuota(provider),
+          onChanged: (listener) => {
+            usageListeners.add(listener);
+            return (): void => {
+              usageListeners.delete(listener);
+            };
+          },
+          onSignInChanged: () => (): void => undefined,
+          onAccountsChanged: () => (): void => undefined,
+        },
+        sessions: {
+          run: (_op, fn) =>
+            fn(
+              {
+                instruction: call,
+                query: (name: string, params: unknown): Promise<unknown> => {
+                  const handler = worker.handlers.queries[name];
+                  if (!handler) throw new Error('Unknown usage query');
+                  return Promise.resolve(
+                    Reflect.apply(handler, undefined, [params]),
+                  );
+                },
+              } as unknown as Parameters<typeof fn>[0],
+              {
+                metadata: {
+                  deadlineAt: new Date(Date.now() + 5000).toISOString(),
+                },
+                signal: new AbortController().signal,
+              },
+            ),
+        },
+        onReconnect: () => (): void => undefined,
+      });
+      try {
+        const results = Promise.allSettled([
+          route.refresh('claude'),
+          route.refresh('codex'),
+        ]);
+        await settle();
+        codexRead.resolve(undefined);
+        const [claude, codex] = await results;
+        expect(claude).toMatchObject({ status: 'fulfilled' });
+        expect(codex).toMatchObject({ status: 'fulfilled' });
+        expect(overtakeCodex).toBe(false);
+        expect(readQuota).toHaveBeenCalledTimes(2);
+        // Both answers carry every read the provider asked for.
+        const usedOf = (
+          outcome: PromiseSettledResult<RemoteControlProviderUsageProjection>,
+          provider: string,
+        ): number | undefined =>
+          outcome.status === 'fulfilled'
+            ? outcome.value.providers.find(
+                (entry) => entry.provider === provider,
+              )?.windows[0]?.usedPercent
+            : undefined;
+        expect(usedOf(claude, 'claude')).toBeGreaterThanOrEqual(11);
+        expect(usedOf(codex, 'codex')).toBe(21);
+        expect(usedOf(codex, 'claude')).toBe(12);
+        // The race left a live refresh path, not a fenced snapshot.
+        await expect(route.load()).resolves.toMatchObject({
+          providers: [
+            { provider: 'claude', windows: [{ usedPercent: 12 }] },
+            { provider: 'codex', windows: [{ usedPercent: 21 }] },
+          ],
+        });
+      } finally {
+        route.dispose();
+      }
+    });
+
+    it('observability:refresh-usage reads each provider through worker.agent.providerUsage.refresh with scope native: the own sign-in, never the account proxy, never joining a routed read (CAN-9905)', async () => {
+      const {
+        createProviderUsageDaemonRoute,
+      }: typeof ProviderUsageRouteModule =
+        await import('../../agent-providers/daemon-provider-usage-route');
+      const { createProviderUsageReader }: typeof ProviderUsageRefreshModule =
+        await import('../../agent-providers/provider-usage-refresh');
+      const {
+        WorkerAgentProviderUsageRefreshParamsSchema,
+        WorkerAgentProviderUsageRefreshResultSchema,
+      } = await import('@canopy/protocol/canopy-core');
+      const { createWorkerAgentProviderUsageModule } =
+        await import('@canopy/core-runtime/node/agent/providers');
+      const worker = createWorkerAgentProviderUsageModule();
+      // The account proxy serves Claude (it lists accounts); Codex and
+      // Copilot read their native sign-ins.
+      const projection: RemoteControlProviderUsageProjection = {
+        updatedAt: '2026-12-21T10:00:00.000Z',
+        providers: [
+          {
+            provider: 'claude',
+            authState: 'authenticated',
+            windows: [],
+            accounts: [],
+          },
+          { provider: 'codex', authState: 'authenticated', windows: [] },
+          { provider: 'copilot', authState: 'authenticated', windows: [] },
+        ],
+      };
+      const codexRead = Promise.withResolvers<undefined>();
+      let holdCodex = false;
+      // Records each read's provider and its join choice.
+      const refreshProviderUsage = jest.fn(
+        async (provider: string): Promise<void> => {
+          if (holdCodex && provider === 'codex') await codexRead.promise;
+        },
+      );
+      const refreshAccountProxyUsage = jest.fn(
+        (): Promise<void> => Promise.resolve(),
+      );
+      const reader = createProviderUsageReader({
+        usageOverview: () => ({
+          updatedAt: projection.updatedAt,
+          providers: [],
+        }),
+        accountProxySource: () =>
+          Promise.resolve({ status: null, aiCreditsChosen: false }),
+        refreshAccountProxyUsage,
+        refreshProviderUsage,
+      });
+      const begins: { provider: string; scope?: string; source?: string }[] =
+        [];
+      const call = async (name: string, params: unknown): Promise<unknown> => {
+        const handler = worker.handlers.instructions[name];
+        if (!handler) throw new Error('Unknown usage instruction');
+        const result: unknown = await Reflect.apply(handler, undefined, [
+          params,
+        ]);
+        if (name === 'worker.agent.providerUsage.refresh') {
+          // Both sides of the wire hold to the published contract.
+          const request =
+            WorkerAgentProviderUsageRefreshParamsSchema.parse(params);
+          const reply =
+            WorkerAgentProviderUsageRefreshResultSchema.parse(result);
+          if (request.action.kind === 'begin')
+            begins.push({
+              provider: request.provider,
+              ...(request.scope ? { scope: request.scope } : {}),
+              ...(reply.kind === 'read' ? { source: reply.source } : {}),
+            });
+        }
+        return result;
+      };
+      const route = createProviderUsageDaemonRoute({
+        source: {
+          read: () => Promise.resolve(projection),
+          readQuota: (provider, port, signal, scope) =>
+            reader.readQuota(provider, port, signal, scope),
+          onChanged: () => (): void => undefined,
+          onSignInChanged: () => (): void => undefined,
+          onAccountsChanged: () => (): void => undefined,
+        },
+        sessions: {
+          run: (_op, fn) =>
+            fn(
+              {
+                instruction: call,
+                query: (name: string, params: unknown): Promise<unknown> => {
+                  const handler = worker.handlers.queries[name];
+                  if (!handler) throw new Error('Unknown usage query');
+                  return Promise.resolve(
+                    Reflect.apply(handler, undefined, [params]),
+                  );
+                },
+              } as unknown as Parameters<typeof fn>[0],
+              {
+                metadata: {
+                  deadlineAt: new Date(Date.now() + 5000).toISOString(),
+                },
+                signal: new AbortController().signal,
+              },
+            ),
+        },
+        onReconnect: () => (): void => undefined,
+      });
+      try {
+        // The desktop Usage refresh of a proxy-served provider reads its own
+        // sign-in, as a newer read; Remote Control's routed one reads the proxy.
+        await expect(
+          route.refresh('claude', { scope: 'native' }),
+        ).resolves.toHaveProperty('providers');
+        expect(refreshProviderUsage.mock.calls).toEqual([
+          ['claude', { joinInFlight: false }],
+        ]);
+        expect(refreshAccountProxyUsage).not.toHaveBeenCalled();
+        await route.refresh('claude');
+        expect(refreshAccountProxyUsage).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'claude', interactive: true }),
+        );
+        expect(refreshProviderUsage).toHaveBeenCalledTimes(1);
+
+        // Every desktop provider, Cursor and Antigravity included.
+        refreshProviderUsage.mockClear();
+        for (const provider of [
+          'codex',
+          'copilot',
+          'cursor',
+          'opencode',
+          'antigravity',
+        ] as const)
+          await route.refresh(provider, { scope: 'native' });
+        expect(refreshProviderUsage.mock.calls).toEqual(
+          ['codex', 'copilot', 'cursor', 'opencode', 'antigravity'].map(
+            (provider) => [provider, { joinInFlight: false }],
+          ),
+        );
+        expect(begins).toEqual([
+          { provider: 'claude', scope: 'native', source: 'subscription' },
+          { provider: 'claude', source: 'proxy' },
+          { provider: 'codex', scope: 'native', source: 'subscription' },
+          { provider: 'copilot', scope: 'native', source: 'copilotQuota' },
+          { provider: 'cursor', scope: 'native', source: 'subscription' },
+          { provider: 'opencode', scope: 'native', source: 'openCodeAccounts' },
+          {
+            provider: 'antigravity',
+            scope: 'native',
+            source: 'subscription',
+          },
+        ]);
+
+        // A native read never joins a routed one in flight: both are ticketed.
+        refreshProviderUsage.mockClear();
+        holdCodex = true;
+        const both = Promise.all([
+          route.refresh('codex'),
+          route.refresh('codex', { scope: 'native' }),
+        ]);
+        for (
+          let turn = 0;
+          turn < 50 && refreshProviderUsage.mock.calls.length < 2;
+          turn += 1
+        )
+          await settle();
+        expect(refreshProviderUsage.mock.calls).toEqual([
+          ['codex', { joinInFlight: true }],
+          ['codex', { joinInFlight: false }],
+        ]);
+        codexRead.resolve(undefined);
+        await expect(both).resolves.toHaveLength(2);
+      } finally {
+        route.dispose();
+      }
+    });
+
+    it('routes the observability:refresh-usage IPC through worker.agent.providerUsage.refresh and refuses typed on a daemon outage, with no in-process read (CAN-9905)', async () => {
+      const registered = new Map<string, (...args: unknown[]) => unknown>();
+      const inProcessRead = jest.fn((): Promise<void> => Promise.resolve());
+      const refresh = jest.fn();
+      const spies: jest.SpyInstance[] = [];
+      let unavailable: (() => Error) | undefined;
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const ipcRegister = await import('../../ipc/register');
+          const observability = await import('../../observability');
+          const diagnostics = await import('../../ipc/renderer-diagnostics');
+          const usageRefresh: typeof ProviderUsageRefreshModule =
+            await import('../../agent-providers/provider-usage-refresh');
+          const usageRoute: typeof ProviderUsageRouteModule =
+            await import('../../agent-providers/daemon-provider-usage-route');
+          unavailable = (): Error =>
+            usageRoute.createProviderUsageUnavailableError();
+          spies.push(
+            jest
+              .spyOn(ipcRegister, 'registerIpcHandler')
+              .mockImplementation((channel, handler) => {
+                registered.set(
+                  channel,
+                  handler as (...args: unknown[]) => unknown,
+                );
+              }),
+            jest
+              .spyOn(observability, 'getObservabilityService')
+              .mockReturnValue({
+                subscribe: (): (() => void) => (): void => undefined,
+                refreshProviderUsage: inProcessRead,
+              } as unknown as ReturnType<
+                (typeof observability)['getObservabilityService']
+              >),
+            jest
+              .spyOn(diagnostics, 'registerRendererDiagnosticsHandler')
+              .mockImplementation((): (() => void) => (): void => undefined),
+            jest
+              .spyOn(usageRefresh, 'getProviderUsageDaemonRoute')
+              .mockReturnValue({
+                refresh,
+                load: jest.fn(),
+                dispose: jest.fn(),
+              }),
+          );
+          (
+            await import('../../ipc/observability')
+          ).registerObservabilityHandlers(
+            () => null,
+            { query: jest.fn() },
+            jest.fn(),
+          );
+        });
+        const handler = registered.get('observability:refresh-usage');
+        if (!handler) throw new Error('observability:refresh-usage missing');
+        refresh.mockResolvedValue({ updatedAt: 'x', providers: [] });
+        await expect(handler({}, 'cursor')).resolves.toBeUndefined();
+        await expect(handler({}, 'antigravity')).resolves.toBeUndefined();
+        expect(refresh.mock.calls).toEqual([
+          ['cursor', { scope: 'native' }],
+          ['antigravity', { scope: 'native' }],
+        ]);
+        refresh.mockRejectedValue(unavailable?.());
+        await expect(handler({}, 'claude')).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'worker.agent.providerUsage.daemonUnavailable',
+          },
+        });
+        await expect(handler({}, 'gemini')).rejects.toThrow(
+          'Invalid provider: gemini',
+        );
+        expect(refresh).toHaveBeenCalledTimes(3);
+        expect(inProcessRead).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of spies) spy.mockRestore();
       }
     });
 

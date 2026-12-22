@@ -17,30 +17,37 @@ import { getDataDir } from '../../../lib/paths';
 import type * as Client from '../../pipeline-local-metadata-client';
 import { pipelineLocalMetadataCodec } from '../../pipeline-local-metadata-store';
 
-/**
- * The daemon's `core.pipeline.definition.metadata.update`, run in process
- * over the test's data root (CAN-9910 O3a), for goldens that host no daemon:
- * the same service and fence, so main's standalone writes land as the
- * daemon writes them. Synchronous under its promise, as main's writes were.
- */
+/** The daemon service over the test's data root for goldens without a daemon. */
+function service(): ReturnType<typeof createPipelineLocalMetadataService> {
+  const store = createPipelineLocalMetadataStore(
+    createDaemonPipelineLocalMetadataEnvironment({
+      dataRoot: getDataDir(),
+      flushDirectorySync,
+    }),
+    DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
+  );
+  return createPipelineLocalMetadataService({
+    store,
+    codec: DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
+    fence: createPipelineLocalMetadataFence({
+      withStoredPipelineDefinitionLock,
+      readStoredPipelineIndexStatus,
+      inspectStoredPipelineDocument,
+    }),
+  });
+}
+
+export const inProcessUserPipelineMetadataRead: typeof Client.queryUserPipelineMetadata =
+  (definitionIds, projection) =>
+    Promise.resolve(service().read(definitionIds, projection));
+
 export const inProcessUserPipelineMetadataUpdate: typeof Client.updateUserPipelineMetadata =
   (definitionId, patches, expectedRevision) => {
-    const store = createPipelineLocalMetadataStore(
-      createDaemonPipelineLocalMetadataEnvironment({
-        dataRoot: getDataDir(),
-        flushDirectorySync,
-      }),
-      DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
-    );
-    const result = createPipelineLocalMetadataService({
-      store,
-      codec: DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
-      fence: createPipelineLocalMetadataFence({
-        withStoredPipelineDefinitionLock,
-        readStoredPipelineIndexStatus,
-        inspectStoredPipelineDocument,
-      }),
-    }).update({ definitionId, expectedRevision, patches: [...patches] });
+    const result = service().update({
+      definitionId,
+      expectedRevision,
+      patches: [...patches],
+    });
     return Promise.resolve({
       outcome: result.outcome,
       ...(result.entry !== undefined && {

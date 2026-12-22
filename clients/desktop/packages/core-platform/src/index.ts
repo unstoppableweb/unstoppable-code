@@ -16,6 +16,7 @@ export {
   loadFolderEntryCommit,
   loadFolderEntryUnlink,
   loadSocketPeer,
+  loadTranscriptFs,
   OWNED_CHILD_FILE,
   OwnedChildError,
   type ConfinedAtomicWrite,
@@ -27,6 +28,7 @@ export {
   type OwnedChildLaunch,
   type OwnedChildServices,
   type SocketPeer,
+  type TranscriptFsCalls,
 } from './supervision/owned-child';
 export {
   createProcessTableReader,

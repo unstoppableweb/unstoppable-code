@@ -7,6 +7,8 @@ import {
 import {
   CORE_CATALOG_PACKAGE_ANALYSIS_GRANT,
   type CanopyCallerDescriptor,
+  type CatalogPackageAnalysisAnalyzeSubjectParams,
+  type CatalogPackageAnalysisAnalyzeSubjectResult,
   type CatalogPackageAnalysisBindCloudCopyParams,
   type CatalogPackageAnalysisBindCloudCopyResult,
   type CatalogPackageAnalysisCancelParams,
@@ -77,6 +79,8 @@ const OP_INSPECT = 'core.catalog.packageAnalysis.inspect' as const;
 const OP_PREPARE_COMMIT = 'core.catalog.packageAnalysis.prepareCommit' as const;
 const OP_READ_BLOB = 'core.catalog.packageAnalysis.readBlob' as const;
 const OP_COMMIT = 'core.catalog.packageAnalysis.commit' as const;
+const OP_ANALYZE_SUBJECT =
+  'core.catalog.packageAnalysis.analyzeSubject' as const;
 
 function noteUnavailable(operation: string, reason: string): void {
   logMainProcessWarn('Package analysis daemon operation unavailable', {
@@ -118,6 +122,7 @@ async function acquireSession(
 async function runOnDaemon<T>(
   operation: string,
   call: (session: ElectronDaemonClient) => Promise<T>,
+  dispatched: () => boolean = () => false,
 ): Promise<T> {
   if (!selectDaemonPackageAnalysis()) {
     throw daemonUnavailableError('same_request');
@@ -149,7 +154,8 @@ async function runOnDaemon<T>(
         getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
       }
       noteUnavailable(operation, reason);
-      throw daemonUnavailableError('same_request');
+      // A request the daemon may already have run is never offered for replay.
+      throw daemonUnavailableError(dispatched() ? 'never' : 'same_request');
     }
     if (
       wrapped instanceof CanopyClientError ||
@@ -160,7 +166,7 @@ async function runOnDaemon<T>(
         !wrapped.payload.code?.startsWith('core.catalog.packageAnalysis.')
       ) {
         noteUnavailable(operation, 'lease_lapsed');
-        throw daemonUnavailableError('same_request');
+        throw daemonUnavailableError(dispatched() ? 'never' : 'same_request');
       }
       throw new CanopyOperationError(wrapped.payload);
     }
@@ -173,6 +179,30 @@ export function registerPackageAnalysisInDaemon(
 ): Promise<CatalogPackageAnalysisRegisterResult> {
   return runOnDaemon(OP_REGISTER, (session) =>
     session.instruction(OP_REGISTER, params),
+  );
+}
+
+/**
+ * A Collection or shared plugin reference analysis, run and registered by
+ * `core-daemon` (CAN-9911). Fails closed like every other registry call:
+ * main keeps no analyzer of its own for these subjects.
+ */
+export function analyzeSubjectPackageInDaemon(
+  params: CatalogPackageAnalysisAnalyzeSubjectParams,
+): Promise<CatalogPackageAnalysisAnalyzeSubjectResult> {
+  // It saves dismissals: once handed to the transport it may have run, so a
+  // lost reply is reported as not retryable (the operation is idempotency
+  // `none`).
+  let dispatched = false;
+  return runOnDaemon(
+    OP_ANALYZE_SUBJECT,
+    (session) =>
+      session.instruction(OP_ANALYZE_SUBJECT, params, {
+        markDispatched: () => {
+          dispatched = true;
+        },
+      }),
+    () => dispatched,
   );
 }
 

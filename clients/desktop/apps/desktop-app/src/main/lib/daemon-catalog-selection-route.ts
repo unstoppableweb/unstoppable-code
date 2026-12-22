@@ -125,15 +125,17 @@ function selected(): boolean {
 
 async function onSession<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
+  options: { readonly needsOwner?: boolean } = {},
 ): Promise<T> {
   if (!selected()) throw daemonUnavailableError();
   // Reuse the existing catalog read consumer ID so daemon health tracks this route.
   getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_reads', true);
-  registerDaemonCatalogOwnerHandler();
+  const needsOwner = options.needsOwner !== false;
+  if (needsOwner) registerDaemonCatalogOwnerHandler();
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
     context = await getElectronDaemonFilesContext();
-    await ensureDaemonPipelineOwnerSettlement();
+    if (needsOwner) await ensureDaemonPipelineOwnerSettlement();
   } catch (error) {
     throw unavailable(markUnreachable(error, 'host_unavailable'));
   }
@@ -434,6 +436,45 @@ export function withDaemonPluginPublish(
         )
       : inProcess(params, context);
 }
+
+type UnpublishHandler =
+  CoreCatalogHandlers['instructions']['core.catalog.entry.unpublish'];
+
+/**
+ * CAN-9911: `core.catalog.entry.unpublish` is served only by core-daemon,
+ * under this route's session and a key scoped to the original caller, on
+ * macOS, Linux and Windows (`win32: true`). Does not need the catalog owner
+ * facts channel.
+ */
+export const daemonCatalogEntryUnpublish: UnpublishHandler = (
+  params,
+  context,
+) =>
+  onSession(
+    (session) => {
+      context.markDispatched?.();
+      const deadlineAt = context.metadata?.deadlineAt;
+      const meta = {
+        ...params._meta,
+        idempotencyKey: daemonCatalogSelectionKey(
+          context.caller.principalId,
+          params._meta.idempotencyKey,
+        ),
+        ...(deadlineAt !== undefined &&
+        !('deadlineAt' in params._meta && params._meta.deadlineAt)
+          ? { deadlineAt }
+          : {}),
+      };
+      return session.instruction(
+        'core.catalog.entry.unpublish',
+        params.kind === 'collection'
+          ? { ...params, _meta: meta }
+          : { ...params, _meta: meta },
+        { signal: context.signal },
+      );
+    },
+    { needsOwner: false },
+  );
 
 /** Every entry of the daemon's snapshot, for main's publish checks. */
 export async function readDaemonSnapshot(): Promise<CatalogEntry[]> {

@@ -26,6 +26,7 @@ import { readClaudeEntryIdentities } from '@canopy/core-runtime/node/catalog/plu
 import {
   createCodexAdminClient,
   type CodexAdminClient,
+  type CodexAdminClientOptions,
 } from '@canopy/core-runtime/node/catalog/codex-admin-client';
 import {
   createMarketplaceService,
@@ -445,6 +446,43 @@ function codexSkillsList(value: unknown): CodexSkillsList {
 const SHARED_MARKETPLACE_NOT_NAMED =
   "This marketplace isn't added. The share doesn't name a plugin from it.";
 
+// Every admin app-server syncs each unpinned Git marketplace on startup,
+// even for account/read (CAN-10040). The marketplace client pins only the
+// marketplaces a share names; `pinAll` pins every one, as the passive reads
+// do, so a passive account read never fetches a remote.
+function daemonCodexAdminOptions(
+  options: {
+    readonly environment: Environment;
+    readonly os: PlatformOperatingSystem;
+    readonly dataRoot: string;
+  },
+  launch: ProviderLaunchPort,
+  pinAll: boolean,
+): CodexAdminClientOptions {
+  return {
+    launch,
+    clientInfo: { name: 'canopy-core-daemon', version: '1' },
+    sharedMarketplaceGuardArgs: () =>
+      sharedMarketplaceGuardArgs({
+        environment: options.environment,
+        os: options.os,
+        dataDir: pinAll ? undefined : () => options.dataRoot,
+      }),
+  };
+}
+
+/** The passive Settings account read (CAN-9909): every Git marketplace pinned. */
+export function daemonCodexAccountReadOptions(
+  options: {
+    readonly environment: Environment;
+    readonly os: PlatformOperatingSystem;
+    readonly dataRoot: string;
+  },
+  launch: ProviderLaunchPort,
+): CodexAdminClientOptions {
+  return daemonCodexAdminOptions(options, launch, true);
+}
+
 export function createDaemonMarketplaceAddHost(options: {
   readonly dataRoot: string;
   readonly environment: Environment;
@@ -471,16 +509,9 @@ export function createDaemonMarketplaceAddHost(options: {
   readonly listCodexSkills: () => Promise<CodexSkillsList>;
 } {
   const { dataRoot, launcher } = options;
-  const codex = createCodexAdminClient({
-    launch: launcher,
-    clientInfo: { name: 'canopy-core-daemon', version: '1' },
-    sharedMarketplaceGuardArgs: () =>
-      sharedMarketplaceGuardArgs({
-        environment: options.environment,
-        os: options.os,
-        dataDir: () => dataRoot,
-      }),
-  });
+  const codex = createCodexAdminClient(
+    daemonCodexAdminOptions(options, launcher, false),
+  );
   // Codex's startup sync refreshes every unpinned Git marketplace. A listing
   // pins them all, an upgrade all but its target and a registration all but
   // its source's, so none refreshes ahead of the providerUpdates decision.

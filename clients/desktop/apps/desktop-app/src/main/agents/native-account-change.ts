@@ -122,7 +122,11 @@ async function seedChangedAt(): Promise<void> {
     if (recorded) {
       if (!seenAccountKeyByProvider.has(provider))
         seenAccountKeyByProvider.set(provider, recorded.accountKey);
-      seedProviderQuotaRecovery(provider, recorded);
+      // A cold daemon must not prevent seeding the local account facts.
+      // Its own restore also presents both durable recovery watermarks.
+      await seedProviderQuotaRecovery(provider, recorded).catch(() => {
+        logMainProcessWarn('Could not seed provider quota recovery');
+      });
     }
     const changedAt = accounts?.[provider]?.changedAt;
     if (changedAt !== undefined && !changedAtByProvider.has(provider)) {
@@ -170,11 +174,16 @@ async function recordConfirmedAccount(
   changedAtByProvider.set(provider, changedAt);
   restoredAtByProvider.delete(provider);
   broadcastPreferencesChanged();
-  clearProviderQuotaReached(provider);
-  clearRoutingCaches();
-  changedThisSession.add(provider);
-  for (const listener of Array.from(accountChangeListeners))
-    deliverAccountChange(listener, provider);
+  try {
+    await clearProviderQuotaReached(provider);
+  } finally {
+    // The account change has already committed. Invalidate routing even
+    // when the daemon could not acknowledge the separate quota release.
+    clearRoutingCaches();
+    changedThisSession.add(provider);
+    for (const listener of Array.from(accountChangeListeners))
+      deliverAccountChange(listener, provider);
+  }
 }
 
 /**
@@ -204,7 +213,7 @@ export async function recordNativeSubscriptionRestored(
     .then(async () => {
       if (
         !isCurrentObservation() ||
-        !canReconcileProviderQuotaReached(provider, read)
+        !(await canReconcileProviderQuotaReached(provider, read))
       )
         return;
       await updatePreferencesFile((latest) => {
@@ -214,8 +223,7 @@ export async function recordNativeSubscriptionRestored(
         if (
           (previous !== undefined && previous.accountKey !== accountKey) ||
           (previous?.subscriptionRestoredAt ?? 0) >= fetchStartedAt ||
-          !isCurrentObservation() ||
-          !canReconcileProviderQuotaReached(provider, read)
+          !isCurrentObservation()
         ) {
           return null;
         }
@@ -235,7 +243,7 @@ export async function recordNativeSubscriptionRestored(
       if (!recorded) return;
       if (
         !isCurrentObservation() ||
-        !reconcileProviderQuotaReached(provider, read)
+        !(await reconcileProviderQuotaReached(provider, read))
       ) {
         // A newer observation or rejection arrived during the pending write.
         // Undo only our own watermark; never erase another newer read.

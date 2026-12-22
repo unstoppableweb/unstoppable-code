@@ -1,4 +1,3 @@
-import { BRAND } from '@canopy/brand/current';
 import type {
   PipelinePackageRef,
   PublicWorkspaceTemplateShareSnapshot,
@@ -11,18 +10,22 @@ import type { ChatProjectTemplateShareInfo } from '@canopy/desktop-shared/types'
 import {
   requestCanopyCloudJson,
   requestCanopyCloudBinary,
-  requestCanopyCloudNoContent,
   requestCanopyCloudPublicBinary,
   requestCanopyCloudPublicJson,
 } from './client';
 import { CanopyCloudClientError } from './client';
-import { getPublicWorkspaceTemplateSnapshot } from './public-share-client';
+import {
+  createTemplateShareInDaemon,
+  getTemplateShareSnapshotInDaemon,
+  republishTemplateShareInDaemon,
+  revokeTemplateShareInDaemon,
+} from '../lib/daemon-cowork-chat-project-route';
+import { listSharedTemplatesInDaemon } from '../lib/daemon-blueprint-catalog-route';
 import {
   withPackageVersionNegotiation,
   type PipelinePackageDownload,
 } from '../pipelines/canopy-server-client';
 
-const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}/workspace-template-shares`;
 const PUBLIC_PACKAGE_PREFIX = '/api/v1/public-shares/blueprints';
 const SCOPED_PACKAGE_PREFIX = '/api/v1/workspace-template-shares';
 
@@ -45,10 +48,11 @@ export async function createWorkspaceTemplateShare(
     committedPackageUploadId?: string;
   } = {},
 ): Promise<Omit<ChatProjectTemplateShareInfo, 'upToDate'>> {
-  return requestCanopyCloudJson(`${API_PREFIX}`, {
-    method: 'POST',
-    body: JSON.stringify({ document, clientPublicationKey, ...packageInput }),
-  });
+  return createTemplateShareInDaemon(
+    document,
+    clientPublicationKey,
+    packageInput,
+  );
 }
 
 export async function republishWorkspaceTemplateShare(
@@ -62,33 +66,19 @@ export async function republishWorkspaceTemplateShare(
     committedPackageUploadId?: string;
   } = {},
 ): Promise<{ pinnedContentHash: string }> {
-  return requestCanopyCloudJson(
-    `${API_PREFIX}/${encodeURIComponent(externalId)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ document, ...packageInput }),
-    },
-  );
+  return republishTemplateShareInDaemon(externalId, document, packageInput);
 }
 
 export async function listWorkspaceTemplateShares(
   request: ListWorkspaceTemplateSharesRequest = {},
 ): Promise<ListWorkspaceTemplateSharesResponse> {
-  const query = new URLSearchParams();
-  if (request.createdBy) query.set('createdBy', request.createdBy);
-  if (request.query) query.set('q', request.query);
-  return requestCanopyCloudJson<ListWorkspaceTemplateSharesResponse>(
-    `${API_PREFIX}${query.size > 0 ? `?${query}` : ''}`,
-  );
+  return listSharedTemplatesInDaemon(request);
 }
 
 export async function revokeWorkspaceTemplateShare(
   externalId: string,
 ): Promise<void> {
-  await requestCanopyCloudNoContent(
-    `${API_PREFIX}/${encodeURIComponent(externalId)}`,
-    { method: 'DELETE' },
-  );
+  await revokeTemplateShareInDaemon(externalId);
 }
 
 export async function getWorkspaceTemplateShareSnapshot(
@@ -96,7 +86,7 @@ export async function getWorkspaceTemplateShareSnapshot(
   expectedContentHash?: string,
   options: { readonly readPluginPins?: boolean } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot> {
-  return getPublicWorkspaceTemplateSnapshot(
+  return getTemplateShareSnapshotInDaemon(
     externalId,
     expectedContentHash,
     options,

@@ -42,7 +42,10 @@ import { admitDisplacedClaudeHelperLaunch } from './displaced-claude-launch-gate
 import {
   getEffectiveClaudeWorkerModePreferences,
   isClaudeWorkerHostUnavailable,
+  isEligibleForDaemonClaudeWorkerRunner,
 } from '../lib/claude-tui-workers';
+import { runDaemonClaudeWorker } from '../canopy-runtime/daemon-workers-ipc-bridge';
+import { helperProfileEnvironment } from '../helper-runs/helper-claude-profile';
 import { codexRuntimeForWorkerRun } from '../codex/runtime-service';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
@@ -467,9 +470,32 @@ export async function runStructuredHelper<T>(
   const workerCompatible =
     (options.executionHarness ?? getExecutionHarnessForModel(options.model)) ===
       'claude' && !hasLocalClaudeRuntime(pluginRuntime);
+  const effectiveSettingSources = options.settingSources ?? [
+    'user',
+    'project',
+    'local',
+  ];
+  const daemonWorkerBaseEligible = isEligibleForDaemonClaudeWorkerRunner({
+    settingSources: effectiveSettingSources,
+    mcpServers: pluginRuntime.claudeMcpServers,
+    onResultRejected: options.onResultRejected,
+    resultValidationSchema: options.resultValidationSchema,
+    permission: options.permission ?? structuredHelperReadOnlyPermission(),
+    projectId: options.projectId ?? options.workspaceId,
+    worktreeId: options.worktreeId,
+    ...(options.claudeEnvOverride !== undefined && {
+      claudeEnvOverride: options.claudeEnvOverride,
+    }),
+    ...helperProfileEnvironment(
+      options.projectId ?? options.workspaceId,
+      options.worktreeId,
+    ),
+  });
   const shouldUseWorker =
     workerCompatible &&
-    effectivePreferences?.canopyBackgroundProcessesMode === 'terminal';
+    (effectivePreferences?.canopyBackgroundProcessesMode === 'terminal' ||
+      (preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+        daemonWorkerBaseEligible));
 
   // A connector read never runs as a terminal worker, which reads the
   // person's settings; the query applies its own closed launch.
@@ -540,45 +566,69 @@ export async function runStructuredHelper<T>(
       abortSignal?.addEventListener('abort', cancelWorker, { once: true });
 
       let result: ClaudeWorkerRunResult<T>;
+      const useDaemonRunner =
+        daemonWorkerBaseEligible && resumeSessionId === undefined;
       try {
-        result = await workerService.runWorker<T>({
-          kind: options.kind,
-          label: options.label,
-          cwd: options.repoPath,
-          systemPrompt: options.systemPrompt,
-          prompt: resumeSessionId
-            ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
-            : options.userMessage,
-          schema: options.schema,
-          resultValidationSchema: options.resultValidationSchema,
-          onResultRejected: options.onResultRejected,
-          isResult: options.isResult,
-          model: options.model,
-          thinkingLevel: options.thinkingLevel,
-          permission:
-            options.permission ?? structuredHelperReadOnlyPermission(),
-          // Terminal workers cannot answer prompts. Auto permits safe
-          // workspace writes while failing closed for credentialed MCP tools
-          // that the built-in helper preset cannot constrain.
-          approvalMode: 'auto',
-          settingSources: options.settingSources ?? [
-            'user',
-            'project',
-            'local',
-          ],
-          maxTurns: options.maxTurns,
-          mcpServers: pluginRuntime.claudeMcpServers,
-          claudeEnvOverride: options.claudeEnvOverride,
-          projectId: options.projectId ?? options.workspaceId,
-          worktreeId: options.worktreeId,
-          chatId: options.chatId,
-          linkTarget: options.linkTarget,
-          timeoutMs: options.timeoutMs,
-          ...(resumeSessionId ? { resumeSessionId } : {}),
-          onCreated: captureWorkerId,
-          onStarted: captureWorkerId,
-          onQueued: captureWorkerId,
-        });
+        if (useDaemonRunner) {
+          result = await runDaemonClaudeWorker<T>({
+            kind: options.kind,
+            label: options.label,
+            systemPrompt: options.systemPrompt,
+            prompt: options.userMessage,
+            schema: options.schema,
+            isResult: options.isResult,
+            model: options.model,
+            thinkingLevel: options.thinkingLevel,
+            permission:
+              options.permission ?? structuredHelperReadOnlyPermission(),
+            approvalMode: 'auto',
+            maxTurns: options.maxTurns,
+            claudeEnvOverride: options.claudeEnvOverride,
+            projectId: options.projectId ?? options.workspaceId,
+            worktreeId: options.worktreeId,
+            chatId: options.chatId,
+            timeoutMs: options.timeoutMs,
+            onCreated: captureWorkerId,
+            onStarted: captureWorkerId,
+            onQueued: captureWorkerId,
+            signal: abortSignal,
+          });
+        } else {
+          result = await workerService.runWorker<T>({
+            kind: options.kind,
+            label: options.label,
+            cwd: options.repoPath,
+            systemPrompt: options.systemPrompt,
+            prompt: resumeSessionId
+              ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
+              : options.userMessage,
+            schema: options.schema,
+            resultValidationSchema: options.resultValidationSchema,
+            onResultRejected: options.onResultRejected,
+            isResult: options.isResult,
+            model: options.model,
+            thinkingLevel: options.thinkingLevel,
+            permission:
+              options.permission ?? structuredHelperReadOnlyPermission(),
+            // Terminal workers cannot answer prompts. Auto permits safe
+            // workspace writes while failing closed for credentialed MCP tools
+            // that the built-in helper preset cannot constrain.
+            approvalMode: 'auto',
+            settingSources: effectiveSettingSources,
+            maxTurns: options.maxTurns,
+            mcpServers: pluginRuntime.claudeMcpServers,
+            claudeEnvOverride: options.claudeEnvOverride,
+            projectId: options.projectId ?? options.workspaceId,
+            worktreeId: options.worktreeId,
+            chatId: options.chatId,
+            linkTarget: options.linkTarget,
+            timeoutMs: options.timeoutMs,
+            ...(resumeSessionId ? { resumeSessionId } : {}),
+            onCreated: captureWorkerId,
+            onStarted: captureWorkerId,
+            onQueued: captureWorkerId,
+          });
+        }
       } finally {
         abortSignal?.removeEventListener('abort', cancelWorker);
       }
@@ -591,7 +641,7 @@ export async function runStructuredHelper<T>(
           captureEvent,
         );
       }
-      if (result.sessionStarted) {
+      if (result.sessionStarted && !useDaemonRunner) {
         resumeSessionId = result.sessionId;
         await options.transcriptObserver?.markSessionId?.(result.sessionId);
       }

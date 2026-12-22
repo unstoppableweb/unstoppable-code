@@ -1,3 +1,4 @@
+import type { CoreExternalProjectImportResult } from '@canopy/protocol/canopy-core';
 import { basename, dirname, isAbsolute } from 'node:path';
 import {
   normalizeRepositoryCloneUrl,
@@ -1066,16 +1067,14 @@ export interface ExternalProjectDestination<Item extends ExternalProjectItem> {
   id: string;
   type: ExternalProjectDestinationType;
   item: Item;
+  /** The recorded project was absent from the registration snapshot. */
+  missingWorkspaceId?: string;
 }
 
 /** A scanned external project, as registration reads it. */
 export interface ExternalProjectRegistrationCandidate {
-  readonly id: string;
-  readonly kind: 'git' | 'folder';
   readonly rootPath: string;
   readonly displayName: string;
-  /** The project the scan saw tracking this root. */
-  readonly trackedWorkspaceId?: string;
 }
 
 /** The host's reads and creates for an external project registration. */
@@ -1090,8 +1089,6 @@ export interface ExternalProjectRegistrationPorts<
   readItems(): Promise<Item[]>;
   /** The folder an item is rooted at, if it has one. */
   rootPath(item: Item): string | undefined;
-  /** The project an earlier import of this candidate registered. */
-  recordedWorkspaceId(candidateId: string): Promise<string | undefined>;
   /** Registers a repository as a single-repo project without writing `canopy.json`. */
   registerRepository(repoPath: string, name: string): Promise<Item>;
   /** Refuses a folder that may not become an external Cowork project. */
@@ -1102,8 +1099,14 @@ export interface ExternalProjectRegistrationPorts<
 
 function externalProjectDestination<Item extends ExternalProjectItem>(
   item: Item,
+  missingWorkspaceId?: string,
 ): ExternalProjectDestination<Item> {
-  return { id: item.id, type: item.type, item };
+  return {
+    id: item.id,
+    type: item.type,
+    item,
+    ...(missingWorkspaceId && { missingWorkspaceId }),
+  };
 }
 
 /**
@@ -1113,15 +1116,16 @@ function externalProjectDestination<Item extends ExternalProjectItem>(
  */
 async function registeredExternalProject<Item extends ExternalProjectItem>(
   ports: ExternalProjectRegistrationPorts<Item>,
-  candidate: ExternalProjectRegistrationCandidate,
+  selection: Extract<CoreExternalProjectImportResult, { kind: 'register' }>,
   canonicalRootPath: string,
 ): Promise<ExternalProjectDestination<Item> | null> {
   const items = await ports.readItems();
   const byId = (id: string | undefined): Item | undefined =>
     id ? items.find((item) => item.id === id) : undefined;
-  const tracked = byId(candidate.trackedWorkspaceId);
-  if (tracked) return externalProjectDestination(tracked);
-  const recorded = byId(await ports.recordedWorkspaceId(candidate.id));
+  const tracked = byId(selection.trackedWorkspaceId);
+  const recorded = byId(selection.reuseWorkspaceId);
+  const missingWorkspaceId = recorded ? undefined : selection.reuseWorkspaceId;
+  if (tracked) return externalProjectDestination(tracked, missingWorkspaceId);
   if (recorded) return externalProjectDestination(recorded);
   for (const item of items) {
     const rootPath = ports.rootPath(item);
@@ -1130,7 +1134,7 @@ async function registeredExternalProject<Item extends ExternalProjectItem>(
       rootPath === canonicalRootPath ||
       (await ports.resolvesTo(rootPath, canonicalRootPath))
     ) {
-      return externalProjectDestination(item);
+      return externalProjectDestination(item, missingWorkspaceId);
     }
   }
   return null;
@@ -1144,13 +1148,14 @@ async function registeredExternalProject<Item extends ExternalProjectItem>(
 export async function registerExternalProject<Item extends ExternalProjectItem>(
   ports: ExternalProjectRegistrationPorts<Item>,
   candidate: ExternalProjectRegistrationCandidate,
+  selection: Extract<CoreExternalProjectImportResult, { kind: 'register' }>,
 ): Promise<ExternalProjectDestination<Item>> {
   // The scan's path was canonical when it was taken; resolve it again now so
   // a folder swapped for a symlink since then is judged by where it points.
   const rootPath = await ports.canonicalPath(candidate.rootPath);
-  const existing = await registeredExternalProject(ports, candidate, rootPath);
+  const existing = await registeredExternalProject(ports, selection, rootPath);
   if (existing) return existing;
-  if (candidate.kind === 'git') {
+  if (selection.registration === 'repository-without-manifest') {
     const workspace = await ports.registerRepository(
       rootPath,
       candidate.displayName,

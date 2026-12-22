@@ -10,6 +10,7 @@ import type {
   AccountProxySignInRequest,
 } from '@canopy/desktop-shared/types/account-proxy';
 import { accountProxyRemoteSignInFor } from '../account-proxy/remote-sign-in';
+import { listAccountProxySessionAccountsFromDaemon } from '../lib/daemon-account-proxy-session-accounts-route';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
@@ -126,12 +127,12 @@ export function registerAccountProxyHandlers(): void {
   registerIpcHandler(
     IPC_CHANNELS.accountProxyStatus,
     async (_event, options?: unknown) => {
-      const { getAccountProxyStatus } =
+      const { readAccountProxyDesktopStatus } =
         await import('../account-proxy/service');
-      return getAccountProxyStatus({
-        refresh: isRecord(options) && options.refresh === true,
-        refreshUsage: isRecord(options) && options.refreshUsage === true,
-      });
+      return readAccountProxyDesktopStatus(
+        isRecord(options) && options.refresh === true,
+        isRecord(options) && options.refreshUsage === true,
+      );
     },
   );
   registerIpcHandler(
@@ -159,12 +160,9 @@ export function registerAccountProxyHandlers(): void {
     IPC_CHANNELS.accountProxySessionAccounts,
     async (_event, request: unknown) => {
       const chat = parseChatRequest(request);
-      const [{ getAccountProxySessionAccounts }, { findAccountProxyAccount }] =
-        await Promise.all([
-          import('../account-proxy/attribution'),
-          import('../account-proxy/service'),
-        ]);
-      return getAccountProxySessionAccounts(
+      const { findAccountProxyAccount } =
+        await import('../account-proxy/service');
+      return listAccountProxySessionAccountsFromDaemon(
         buildChatSessionKey(chat.projectId, chat.worktreeId, chat.chatId),
         findAccountProxyAccount,
       );

@@ -19,6 +19,7 @@ import {
   type TerminalHostLaunch,
   type TerminalHostProcess,
   type TerminalHostTerminal,
+  type WorkerTerminalHandlerOptions,
 } from '@canopy/core-runtime/node/terminal/host';
 import {
   TerminalRecordAuthority,
@@ -108,6 +109,11 @@ export interface DaemonTerminalOptions {
   /** The host's directory flush after each record install. */
   readonly flushDirectorySync: (directory: string) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
+  /**
+   * Env a managed create adds before it starts: a daemon-owned Claude
+   * terminal's route token (CAN-9905, `claude-terminal-hooks.ts`).
+   */
+  readonly launchEnvironment?: WorkerTerminalHandlerOptions['launchEnvironment'];
   /**
    * Tests only: give every Claude worker spawn its own private terminal host
    * (the win32 default; see {@link createDaemonTerminalRuntime}).
@@ -451,6 +457,9 @@ export function createDaemonTerminalRuntime(
   };
   const terminalHandlers = createWorkerTerminalHandlers({
     supervisor,
+    ...(options.launchEnvironment && {
+      launchEnvironment: options.launchEnvironment,
+    }),
     record: {
       attribute: (attribution): TerminalRecordRegistration | undefined =>
         activeRecord()?.attribute(attribution),

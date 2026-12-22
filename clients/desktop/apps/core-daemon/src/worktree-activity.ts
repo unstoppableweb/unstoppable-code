@@ -87,6 +87,7 @@ import { readWorktreeSummaryFileFromDataRoot } from '@canopy/core-runtime/node/w
 import { readablePlans } from '@canopy/core-runtime/plans';
 import {
   CanopyJsonValueSchema,
+  isHookKeyPaused,
   WorkerPipelineSurvivalAssessmentSchema,
   type CanopyJsonValue,
   type CorePipelineExecutionState,
@@ -1246,7 +1247,7 @@ export function createDaemonWorktreeActivityHost(
             triggerName,
             target: 'project',
             source: 'project',
-            paused: pausedHookKeys.has(hookKey),
+            paused: isHookKeyPaused(pausedHookKeys, hookKey),
           });
         }
       } else {
@@ -1267,7 +1268,7 @@ export function createDaemonWorktreeActivityHost(
             triggerName,
             target: 'workspace-root',
             source: 'workspace-root',
-            paused: pausedHookKeys.has(hookKey),
+            paused: isHookKeyPaused(pausedHookKeys, hookKey),
           });
         }
         const repoHookResults = await Promise.all(
@@ -1300,7 +1301,7 @@ export function createDaemonWorktreeActivityHost(
               repoId: repo.id,
               repoName: repo.name,
               source: repo.name,
-              paused: pausedHookKeys.has(hookKey),
+              paused: isHookKeyPaused(pausedHookKeys, hookKey),
             });
           }
         }

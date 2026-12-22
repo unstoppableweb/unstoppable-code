@@ -82,6 +82,7 @@ export interface PreferencesDocumentRoute {
    */
   session(): object | null;
   get(): Promise<ConfigDocumentGetResult>;
+  migrateNotificationOffer?(): Promise<ConfigDocumentGetResult>;
   update(
     params: ConfigDocumentUpdateParams,
     options: CanopyClientInstructionOptions,
@@ -527,12 +528,14 @@ export function createDaemonPreferencesClient<T extends object>(
     codec.normalize(document.stored ?? document.value, 'persisted');
 
   /** One daemon read: the document and the verdict on that same read. */
-  async function fetchSnapshot(): Promise<Snapshot<T>> {
+  async function fetchSnapshot(
+    readDocument: () => Promise<ConfigDocumentGetResult> = () => route.get(),
+  ): Promise<Snapshot<T>> {
     // Taken before the read: a session that ends during it is re-read next.
     const session = route.session();
     readSequence += 1;
     const readMark = readSequence;
-    const document = await route.get();
+    const document = await readDocument();
     const legacy = verdictOf(document);
     return {
       revision: document.revision,
@@ -1088,6 +1091,26 @@ export function createDaemonPreferencesClient<T extends object>(
     },
     hasPendingOverlay: () => Promise.resolve(false),
     isDaemonOwned: () => true,
+    migrateNotificationOffer: async () => {
+      await writesTail;
+      if (!route.migrateNotificationOffer) {
+        throw new Error(
+          'Daemon preferences route is missing migrateNotificationOffer.',
+        );
+      }
+      return runSerial(async () => {
+        const next = await fetchSnapshot(() => {
+          if (!route.migrateNotificationOffer) {
+            throw new Error(
+              'Daemon preferences route is missing migrateNotificationOffer.',
+            );
+          }
+          return route.migrateNotificationOffer();
+        });
+        adoptDiscovered(next);
+        return next.stored;
+      });
+    },
     migrationTimestamp: () => (migrationTimestamp ??= new Date().toISOString()),
     resetForTests: () => {
       snapshot = null;

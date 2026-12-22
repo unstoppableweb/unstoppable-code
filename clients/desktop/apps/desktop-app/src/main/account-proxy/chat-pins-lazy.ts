@@ -5,8 +5,8 @@
  * refuses a static import of either (MAIN_BUNDLE_FORBIDDEN_INPUTS).
  *
  * The built file holds its own pins cache and route reads, so it must stay
- * one instance: main's stateful modules (the proxy service, paths, atomic
- * writes, logging) go in through `setChatPinsIo` rather than being bundled
+ * one instance: main's stateful modules (the proxy service, daemon
+ * client, logging) go in through `setChatPinsIo` rather than being bundled
  * into it again. `require` is synchronous, so two calls can't both start a
  * load; a load that throws keeps nothing, so the next call loads again.
  */
@@ -25,9 +25,8 @@ import {
 } from '../agents/work-owner';
 import { isProviderNativelyAuthenticatedForRouting } from '../auth/provider-auth-state';
 import { getModelGatewayRequirementForOwner } from '../lib/model-gateway-state';
-import { writeFileAtomically } from '../lib/atomic-file';
+import { daemonAccountProxy } from '../lib/daemon-account-proxy-route';
 import { logMainProcessInfo } from '../lib/main-process-logging';
-import { getAccountProxyChatPinsPath } from '../lib/paths';
 import type * as ChatPins from './chat-pins';
 import { canResumeAccountProxyChat } from './quota-recovery';
 import {
@@ -137,6 +136,7 @@ export function chatPins(): ChatPinsModule {
   );
   if (!isChatPins(built)) throw new Error('Account pins are unavailable.');
   built.setChatPinsIo({
+    daemon: daemonAccountProxy,
     connectionRouting: accountProxyConnectionRouting,
     pinSnapshot: getAccountProxyPinSnapshot,
     readStatus: getAccountProxyStatus,
@@ -144,8 +144,6 @@ export function chatPins(): ChatPinsModule {
     setCredentialPrefix: setAccountProxyCredentialPrefix,
     canResume: canResumeAccountProxyChat,
     chatKey: buildChatSessionKey,
-    pinsPath: getAccountProxyChatPinsPath,
-    write: writeFileAtomically,
     log: logMainProcessInfo,
     turnActive: (chat) =>
       getActiveChatIds(chat.projectId, chat.worktreeId).includes(chat.chatId),

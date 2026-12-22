@@ -65,7 +65,7 @@ import {
 import { type TrackedPlanData } from '@canopy/desktop-shared/types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatPlanSlice } from '../state';
-import { chatBackendFor, localChatBackend } from '../backend';
+import { chatBackendFor } from '../backend';
 import {
   createTrackedPlan,
   updateTrackedPlan,
@@ -889,12 +889,11 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     );
     if (!applied) return;
 
-    let reviewSync: Promise<unknown> | undefined;
-    if (target.tab.trackedPlanId) {
-      reviewSync = updateTrackedPlanReview(target, 'dismissed');
-    } else if (requestId) {
-      void localChatBackend().chat.denyPlanExit({ requestId });
-    }
+    // An untracked plan needs no main call: the resolution commit above is
+    // the deny (the plan:exit-deny handler never had a pending request).
+    const reviewSync = target.tab.trackedPlanId
+      ? updateTrackedPlanReview(target, 'dismissed')
+      : undefined;
 
     set((state) =>
       applyPlanExitTabReviewState(

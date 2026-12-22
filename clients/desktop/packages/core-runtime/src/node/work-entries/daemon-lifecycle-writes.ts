@@ -38,7 +38,10 @@ import {
   type WorkEntryRemovalRefusal,
   type WorkEntryUpdatePatch,
 } from './lifecycle';
-import { workEntryRegistryRevision } from './registry';
+import {
+  workEntryRegistryRevision,
+  workEntryReuseFingerprint,
+} from './registry';
 import type { WorkEntryRepository } from './repository';
 
 /*
@@ -46,10 +49,8 @@ import type { WorkEntryRepository } from './repository';
  * full `core.workEntry.update` with title/status + activity watermark, and
  * `core.workEntry.delete`) in a dedicated module outside `daemon-host.ts`.
  *
- * All three remain unwired in Electron main and uncomposed in production
- * core-daemon until `work_entries` single-writer ownership flips to `daemon`
- * and main's chat/archive/browser teardown ports (#12932, archive lock,
- * runtime-start reservation) move onto core-daemon.
+ * Desktop supplies layout/history inspection and holds the retirement
+ * through the daemon's registry commit. W5 registers the full update handler.
  */
 
 export const CORE_WORK_ENTRY_LIFECYCLE_WRITE_OPERATIONS = [
@@ -161,6 +162,14 @@ export interface DaemonWorkEntryDeleteHost<
     entryId: string,
     run: (prepared: DaemonWorkEntryDeletePrepared<T>) => Promise<R>,
   ): Promise<R>;
+  /** Desktop has already committed the archive under its retirement lock. */
+  commitArchivedRemoval?(
+    workspaceId: string,
+    entryId: string,
+    expectedCreatedAt: string,
+    locked: boolean,
+    onInstalled: () => void,
+  ): Promise<void>;
   /** Classifies host errors into typed `WorkEntryRemovalRefusal` codes. */
   classifyRemovalError?(
     error: Error,
@@ -192,17 +201,16 @@ function entryRecencyMs(row: WorkEntryRegistryCodecRow): number {
   return Number.isFinite(created) ? created : 0;
 }
 
-function assertDeadlineInTime(
+export function assertWorkEntryUpdateInTime(
   call: { signal: AbortSignal; deadlineAt?: string } | undefined,
-  nowMs: number,
-  message: string,
+  nowMs = Date.now(),
 ): void {
   const deadline =
     call?.deadlineAt === undefined ? Number.NaN : Date.parse(call.deadlineAt);
   if (call?.signal.aborted || nowMs >= deadline) {
     throw new CanopyOperationError({
       kind: 'deadline_exceeded',
-      message,
+      message: 'The work entry update ran out of time before its write.',
       retry: { kind: 'same_idempotency_key' },
     });
   }
@@ -423,6 +431,14 @@ export function createWorkEntryCreateHandler(
 
             // Reuse an untouched empty entry when no entryId and no non-empty title.
             if (explicitEntryId === undefined && !trimmedTitle) {
+              const inspected = params.reuseInspection;
+              const current =
+                inspected !== undefined &&
+                inspected.fingerprint ===
+                  workEntryReuseFingerprint(file.entries);
+              const customized = new Set(
+                current ? inspected.customizedEntryIds : [],
+              );
               const candidates = file.entries
                 .filter((row) => {
                   if (
@@ -448,7 +464,14 @@ export function createWorkEntryCreateHandler(
               for (const candidate of candidates) {
                 const inspection = host.inspectEmptyCandidate
                   ? await host.inspectEmptyCandidate(workspaceId, candidate)
-                  : { eligible: true as const };
+                  : current && candidate.id === inspected.emptyEntryId
+                    ? { eligible: true as const }
+                    : {
+                        eligible: false as const,
+                        ...(customized.has(candidate.id) && {
+                          markHasUserChanges: true as const,
+                        }),
+                      };
                 if (!inspection.eligible) {
                   if (inspection.markHasUserChanges === true) {
                     const target = workingEntries.find(
@@ -625,11 +648,7 @@ export function createWorkEntryFullUpdateHandler(
           );
           if (!applied.updated) return false;
           const assertCanCommit = (): void =>
-            assertDeadlineInTime(
-              call,
-              now(),
-              'The work entry update ran out of time before its write.',
-            );
+            assertWorkEntryUpdateInTime(call, now());
           assertCanCommit();
           await tx.write(
             { ...file, entries: applied.entries },
@@ -692,6 +711,25 @@ export function createWorkEntryDaemonDeleteHandler<
         );
       }
       try {
+        if (host.commitArchivedRemoval) {
+          if (!options.expectedCreatedAt) {
+            throw new WorkEntryRemovalRefusedError(
+              'incarnationChanged',
+              new Error(
+                'Work Entry deletion requires an archived incarnation.',
+              ),
+            );
+          }
+          await host.commitArchivedRemoval(
+            workspaceId,
+            entryId,
+            options.expectedCreatedAt,
+            options.lockAfterArchive,
+            options.onArchiveCommitted,
+          );
+          // The desktop finishes browser retirement after this commit.
+          return { browserCleanupPending: true };
+        }
         return await host.withPreparedDeletion(
           workspaceId,
           entryId,
@@ -747,8 +785,7 @@ export interface CoreWorkEntryLifecycleWritesModuleOptions {
   readonly deleteHost: DaemonWorkEntryDeleteHost;
   /**
    * Optional full-update handler override (test/standalone composition only;
-   * in daemon.ts `core.workEntry.update` remains registered by W5WorkEntryHost
-   * until #15022/#12932 folds).
+   * in daemon.ts W5WorkEntryHost registers `core.workEntry.update` once).
    */
   readonly fullUpdateHost?: DaemonWorkEntryFullUpdateHost;
 }
@@ -794,6 +831,7 @@ export function createCoreWorkEntryLifecycleWritesModule(
   }
   return defineRuntimeModule({
     name: 'core-work-entry-lifecycle-writes',
+    schemaRevisions: { 'core.workEntry.create': 2, 'core.workEntry.delete': 2 },
     plane: 'core',
     definitions: {
       queries: {},

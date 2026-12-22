@@ -4,15 +4,22 @@ import {
   CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type DeferredToolsRecipient,
   type DeferredToolsReport,
 } from '@canopy/protocol/canopy-core';
+import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
 import type { RuntimeService } from '../../../kernel/service-container';
-import { CanopyOperationError } from '../../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyInvalidArgumentError,
+} from '../../../runtime/errors';
+import { validateId } from '../../identifiers';
 import { KeyedOutcomes } from '../../operations/keyed-outcomes';
 import {
   buildDeferredToolsCatalogFromSnapshot,
@@ -36,6 +43,9 @@ export type { DeferredToolsHostBridge, DeferredToolsHostPort };
 export const CORE_AGENT_DEFERRED_TOOLS_OPERATIONS: readonly string[] = [
   'core.agent.deferredTools.search',
   'core.agent.deferredTools.load',
+  'core.agent.deferredTools.reload.begin',
+  'core.agent.deferredTools.reload.finish',
+  'core.agent.deferredTools.reload.cancel',
   'core.agent.deferredTools.hostRequests',
   'core.agent.deferredTools.hostRequest.respond',
 ];
@@ -81,6 +91,27 @@ function assertHostGrantIfRequired(
       kind: 'permission_denied',
       message:
         'Deferred tools operations require the launching desktop proven peer.',
+      retry: { kind: 'never' },
+    });
+  }
+}
+
+function validateReloadRecipient(recipient: DeferredToolsRecipient): void {
+  try {
+    validateId(recipient.workspaceId, 'projectId');
+    validateId(recipient.worktreeId, 'worktreeId');
+    validateId(recipient.chatId, 'chatId');
+  } catch {
+    throw canopyInvalidArgumentError('Invalid deferred-tools chat scope.');
+  }
+}
+
+function assertWritableReloadScope(workspaceId: string): void {
+  if (workspaceId.toLowerCase() === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'core.chat.scopeReadOnly',
+      message: 'This chat is read-only.',
       retry: { kind: 'never' },
     });
   }
@@ -140,6 +171,7 @@ export function createCoreAgentDeferredToolsModule(
       queries: CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
       instructions: {
         ...CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+        ...CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
         ...CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
       },
       streams: CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
@@ -326,6 +358,44 @@ export function createCoreAgentDeferredToolsModule(
               }),
             };
           });
+        },
+        'core.agent.deferredTools.reload.begin': async (params, context) => {
+          assertHostGrantIfRequired(context.caller, requireHostGrant);
+          validateReloadRecipient(params.recipient);
+          return hostBridge.port.beginReload(
+            {
+              recipient: params.recipient,
+              toolCallId: params.toolCallId,
+              requestId: params.requestId,
+            },
+            context.signal,
+          );
+        },
+        'core.agent.deferredTools.reload.finish': async (params, context) => {
+          assertHostGrantIfRequired(context.caller, requireHostGrant);
+          validateReloadRecipient(params.recipient);
+          return hostBridge.port.finishReload(
+            {
+              recipient: params.recipient,
+              toolCallId: params.toolCallId,
+              requestId: params.requestId,
+            },
+            context.signal,
+          );
+        },
+        'core.agent.deferredTools.reload.cancel': async (params, context) => {
+          assertHostGrantIfRequired(context.caller, requireHostGrant);
+          assertWritableReloadScope(params.recipient.workspaceId);
+          validateReloadRecipient(params.recipient);
+          return hostBridge.port.cancelReload(
+            {
+              recipient: params.recipient,
+              toolCallId: params.toolCallId,
+              requestId: params.requestId,
+              ...(params.reason !== undefined ? { reason: params.reason } : {}),
+            },
+            context.signal,
+          );
         },
         'core.agent.deferredTools.hostRequest.respond': (params, context) =>
           Promise.resolve(

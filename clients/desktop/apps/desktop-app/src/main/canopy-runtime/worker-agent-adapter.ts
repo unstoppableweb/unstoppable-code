@@ -79,11 +79,23 @@ export function createWorkerAgentAdapter(options: {
         controls: control.desktopTurnControlWorker,
       };
     });
+  const providers = createWorkerAgentProviderHandlers(
+    options.providerHost ?? createDesktopProviderHost(),
+  ).queries;
+  const listInProcess = providers['worker.agent.provider.list'];
   return {
     queries: {
-      ...createWorkerAgentProviderHandlers(
-        options.providerHost ?? createDesktopProviderHost(),
-      ).queries,
+      ...providers,
+      // The desktop host's facts reach core-daemon's provider registry on
+      // selected platforms (CAN-9909); an injected host answers in process.
+      'worker.agent.provider.list': options.providerHost
+        ? listInProcess
+        : async (params, context) =>
+            (
+              await import('../agent-providers/daemon-provider-list-route')
+            ).listProvidersInDaemon(params, () =>
+              Promise.resolve(listInProcess(params, context)),
+            ),
       ...createWorkerAgentUsageLimitsHandlers(
         options.usageHost ?? createDesktopUsageLimitsHost(),
       ).queries,

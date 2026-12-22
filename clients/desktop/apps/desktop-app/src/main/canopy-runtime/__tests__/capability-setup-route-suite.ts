@@ -5,6 +5,10 @@
  * daemon connection, health and host platform (win32 by default).
  */
 import type * as McpCuratedRouteModule from '../../lib/daemon-mcp-curated-route';
+import type {
+  OrganizationCapabilityCache,
+  OrganizationCapabilityService,
+} from '../../organization-capabilities/service';
 
 export interface CapabilitySetupRouteContext {
   route(): typeof McpCuratedRouteModule;
@@ -100,6 +104,159 @@ const FAIL_CLOSED = [
 export function registerCapabilitySetupRouteCases(
   context: CapabilitySetupRouteContext,
 ): void {
+  describe('organization installation receipts (CAN-9911)', () => {
+    const scope = { organizationId: ORG, projectId: null };
+    const workspace = { kind: 'org-workspace', organizationId: ORG } as const;
+    const skillRef = { sourceId: `org:${ORG}`, skillName: 'notes' };
+
+    async function installer(): Promise<{
+      service: OrganizationCapabilityService;
+      read: jest.Mock<Promise<OrganizationCapabilityCache>, []>;
+      removeOrganizationAgent: jest.Mock<Promise<never>, [string]>;
+    }> {
+      const { createOrganizationCapabilityService } =
+        await import('../../organization-capabilities/service');
+      let cache: OrganizationCapabilityCache = {
+        revision: 'original',
+        snapshots: [
+          {
+            scope,
+            accountId: 'account',
+            setupRevision: null,
+            defaultsRevision: 1,
+            fetchedAt: 1,
+            items: [
+              {
+                key: 'skill:notes',
+                name: 'Notes',
+                source: 'organization',
+                status: 'installed',
+                skillRef,
+              },
+            ],
+          },
+        ],
+        pendingAgentRemovals: [],
+      };
+      const read = jest.fn<Promise<OrganizationCapabilityCache>, []>(() =>
+        Promise.resolve(cache),
+      );
+      const removeOrganizationAgent = jest.fn<Promise<never>, [string]>(() =>
+        Promise.reject(new Error('Removal unavailable')),
+      );
+      let installed = false;
+      const service = createOrganizationCapabilityService({
+        accountId: () => Promise.resolve('account'),
+        now: () => 1,
+        store: {
+          read,
+          write: (next) => {
+            if (next.revision !== cache.revision)
+              return Promise.reject(new Error('Revision conflict'));
+            cache = { ...next, revision: 'published' };
+            return Promise.resolve(cache.revision);
+          },
+        },
+        fetchEntries: () =>
+          Promise.resolve({
+            kind: 'ok',
+            setupRevision: null,
+            defaultsRevision: 2,
+            switchedOffPipelines: [],
+            connections: [],
+            entries: [
+              {
+                source: 'organization',
+                item: {
+                  ref: { kind: 'agent', id: 'shared' },
+                  name: 'Helper',
+                  description: null,
+                  available: true,
+                },
+              },
+            ],
+          }),
+        install: {
+          agentsEnabled: () => true,
+          agentsSettledOff: () => false,
+          importOrganizationAgent: () => {
+            // The daemon restarts after saving the copy but before its first receipt.
+            if (!installed) cache = { ...cache, revision: 'restarted' };
+            const existedBefore = installed;
+            installed = true;
+            return Promise.resolve({ agentId: 'copy', existedBefore });
+          },
+          removeOrganizationAgent,
+          publishAgentChanges: () => Promise.resolve(),
+          listSkills: () => Promise.resolve([]),
+          getSharedSkill: jest.fn(),
+          getSharedPluginRef: jest.fn(),
+          importMarketplacePlugin: jest.fn(),
+          writeSkill: jest.fn(),
+          removeSkill: jest.fn(),
+          skillExists: jest.fn(),
+        },
+      });
+      return { service, read, removeOrganizationAgent };
+    }
+
+    it('keeps organization receipts and connector scope off the renderer relay', async () => {
+      const relay = await import('../renderer-relay/surface-allowlist');
+      for (const method of [
+        'core.catalog.organizationLayer.fetch',
+        'core.catalog.organizationLayer.receipts',
+        'core.catalog.organizationLayer.overlay',
+        'core.catalog.organizationLayer.publish',
+        'core.catalog.connectorScope.get',
+      ])
+        expect(relay.isAdminMethod(method)).toBe(true);
+    });
+
+    it('keeps a workspace skill available during another layer read and revokes it on failure', async () => {
+      const { service, read } = await installer();
+      await service.layerFor('workspace', workspace);
+      expect(await service.skillAllowed('workspace', skillRef)).toBe(true);
+      const started = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<OrganizationCapabilityCache>();
+      read.mockImplementationOnce(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const concurrent = service.layerFor('workspace', workspace);
+      await started.promise;
+      const allowed = await service.skillAllowed('workspace', skillRef);
+      pending.reject(new Error('Read failed'));
+      await expect(concurrent).rejects.toThrow('Read failed');
+      expect(allowed).toBe(true);
+      expect(await service.skillAllowed('workspace', skillRef)).toBe(false);
+    });
+
+    it('keeps an unrecorded Agent out of Personal and records it on the next pass', async () => {
+      const { service, read, removeOrganizationAgent } = await installer();
+      const personal = (): Promise<boolean> =>
+        service.agentAllowed('personal', 'copy', () =>
+          Promise.resolve({ kind: 'personal' }),
+        );
+      await expect(service.refresh(scope)).rejects.toThrow('Revision conflict');
+      const allowedAfterConflict = await personal();
+      await service.reconcileAgents();
+      expect({
+        allowedAfterConflict,
+        due: (await read()).pendingAgentRemovals,
+      }).toEqual({ allowedAfterConflict: false, due: ['copy'] });
+      expect(removeOrganizationAgent).toHaveBeenCalledWith('copy');
+      expect(await personal()).toBe(false);
+      await service.refresh(scope);
+      expect((await read()).pendingAgentRemovals).toEqual([]);
+      expect(
+        await service.agentAllowed('workspace', 'copy', () =>
+          Promise.resolve(workspace),
+        ),
+      ).toBe(true);
+      expect(await personal()).toBe(false);
+    });
+  });
+
   const session = (
     advertised = true,
     signal: AbortSignal = new AbortController().signal,

@@ -1,13 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import {
-  gatewayBaseUrlSchema,
-  gatewayDisplayNameSchema,
-  gatewayKindSchema,
-  gatewayModelsSchema,
   personalAiGatewayUpdateSchema,
   type PersonalAiGatewayConfig,
 } from '@canopy/protocol/model-gateway';
@@ -16,6 +12,14 @@ import {
   type AiGatewayKind,
 } from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
+import {
+  localGatewayConfigSchema as storedConfigSchema,
+  type StoredLocalGatewayConfig as StoredConfig,
+} from '@canopy/protocol/canopy-core';
+import {
+  localGatewayConfigRevision as revisionOf,
+  projectLocalGatewayConfig as projectConfig,
+} from '@canopy/core-runtime/node';
 import { writeFileAtomically } from './atomic-file';
 import { isMissingFileError } from './fs-utils';
 import { getLocalModelGatewayStorePath } from './paths';
@@ -45,23 +49,7 @@ const storedCredentialSchema = z.object({
   validated: z.boolean().optional(),
   lastError: z.string().optional(),
 });
-type StoredCredential = z.output<typeof storedCredentialSchema>;
-
-const storedConfigSchema = z.object({
-  displayName: gatewayDisplayNameSchema,
-  baseUrl: gatewayBaseUrlSchema.nullable(),
-  models: gatewayModelsSchema,
-  enabled: z.boolean(),
-  onlyThisGateway: z.boolean(),
-  promptCachePassthrough: z.boolean(),
-  /**
-   * The preset a custom URL belongs to. Stored only when set, so it joins the
-   * revision only then and older files keep their revision.
-   */
-  // A kind this build doesn't know (written by a newer one) reads as none.
-  kind: gatewayKindSchema.optional().catch(undefined),
-});
-type StoredConfig = z.output<typeof storedConfigSchema>;
+export type StoredCredential = z.output<typeof storedCredentialSchema>;
 
 const storedFileSchema = z.object({
   version: z.literal(1),
@@ -105,10 +93,17 @@ let loading: Promise<LocalGatewayFile> | null = null;
 let mutationQueue: Promise<void> = Promise.resolve();
 const listeners = new Set<(config: PersonalAiGatewayConfig | null) => void>();
 
+// Until the first save there is no durable id. Give the daemon and the
+// writer the same provisional id without opening the store on an IPC read.
+let provisionalId: string | undefined;
+export function provisionalLocalGatewayId(): string {
+  return cache?.organizationId ?? (provisionalId ??= randomUUID());
+}
+
 function emptyFile(organizationId?: string): LocalGatewayFile {
   return {
     version: 1,
-    organizationId: organizationId ?? randomUUID(),
+    organizationId: organizationId ?? provisionalLocalGatewayId(),
     credentials: {},
     conflictNotices: {},
     keptAccountGateway: {},
@@ -161,6 +156,58 @@ function salvageOrganizationId(raw: string): string | null {
   }
 }
 
+/**
+ * CAN-10598: the device file as main's own read keeps it, for the daemon
+ * seed; read-only, so a corrupt file is never set aside here. `config` is
+ * the file's own value, present only when main reads one, and each
+ * credential keeps its endpoint as written: the daemon normalizes both once,
+ * as main's read does.
+ */
+export function readLocalModelGatewaySeedFields(raw: string):
+  | {
+      readonly kind: 'file';
+      readonly organizationId: string;
+      readonly config?: unknown;
+      readonly credentials: readonly (readonly [string, StoredCredential])[];
+      readonly conflictNotices: Readonly<Record<string, string>>;
+      readonly keptAccountGateway: Readonly<Record<string, string>>;
+    }
+  | { readonly kind: 'corrupt'; readonly organizationId: string } {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    value = undefined;
+  }
+  const file = storedFileSchema.safeParse(value);
+  const organizationId = file.success
+    ? normalizeUuid(file.data.organizationId)
+    : null;
+  if (!file.success || !organizationId)
+    return {
+      kind: 'corrupt',
+      organizationId: salvageOrganizationId(raw) ?? provisionalLocalGatewayId(),
+    };
+  const credentials: (readonly [string, StoredCredential])[] = [];
+  for (const [endpoint, record] of Object.entries(
+    file.data.credentials ?? {},
+  )) {
+    const parsed = storedCredentialSchema.safeParse(record);
+    if (parsed.success && normalizeModelGatewayBaseUrl(endpoint))
+      credentials.push([endpoint, parsed.data]);
+  }
+  return {
+    kind: 'file',
+    organizationId,
+    ...(storedConfigSchema.safeParse(file.data.config).success
+      ? { config: file.data.config }
+      : {}),
+    credentials,
+    conflictNotices: file.data.conflictNotices ?? {},
+    keptAccountGateway: file.data.keptAccountGateway ?? {},
+  };
+}
+
 async function loadStore(): Promise<LocalGatewayFile> {
   const path = getLocalModelGatewayStorePath();
   let raw: string;
@@ -200,32 +247,6 @@ async function readStore(): Promise<LocalGatewayFile> {
   return loading;
 }
 
-function revisionOf(config: StoredConfig): string {
-  const fields = Object.fromEntries(
-    Object.entries(config).sort(([a], [b]) => a.localeCompare(b)),
-  );
-  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-}
-
-/**
- * The config as the strict shared shape, which has no kind: the kind travels
- * beside it, as the hosted gateway's does.
- */
-function projectConfig(file: LocalGatewayFile): PersonalAiGatewayConfig | null {
-  if (!file.config) return null;
-  const { config } = file;
-  return {
-    organizationId: file.organizationId,
-    displayName: config.displayName,
-    baseUrl: config.baseUrl,
-    models: config.models,
-    enabled: config.enabled,
-    onlyThisGateway: config.onlyThisGateway,
-    promptCachePassthrough: config.promptCachePassthrough,
-    revision: revisionOf(config),
-  };
-}
-
 function notify(config: PersonalAiGatewayConfig | null): void {
   for (const listener of listeners) {
     try {
@@ -248,7 +269,7 @@ function queueMutation<T>(
     const draft: LocalGatewayFile = structuredClone(current);
     const result = await mutation(draft);
     const path = getLocalModelGatewayStorePath();
-    await mkdir(dirname(path), { recursive: true });
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFileAtomically(path, `${JSON.stringify(draft, null, 2)}\n`, {
       encoding: 'utf8',
       mode: 0o600,
@@ -593,6 +614,7 @@ export async function markLocalModelGatewayCredentialRejected(
 }
 
 export function resetLocalModelGatewayStoreForTests(): void {
+  provisionalId = undefined;
   cache = null;
   loading = null;
   mutationQueue = Promise.resolve();

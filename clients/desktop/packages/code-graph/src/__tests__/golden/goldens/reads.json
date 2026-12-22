@@ -8,7 +8,7 @@
           "state": "ready",
           "projection": {
             "formatVersion": 1,
-            "schemaVersion": 5,
+            "schemaVersion": 6,
             "extractorVersion": 6,
             "projectionRevision": 3,
             "lastBuildAt": "<lastBuildAt>",
@@ -183,7 +183,7 @@
           "state": "pending",
           "reason": "build-incomplete",
           "observed": {
-            "schemaVersion": 5,
+            "schemaVersion": 6,
             "extractorVersion": null,
             "projectionRevision": null,
             "lastBuildAt": null,
@@ -203,7 +203,7 @@
         "state": "ready",
         "projection": {
           "formatVersion": 1,
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "projectionRevision": 3,
           "lastBuildAt": "<lastBuildAt>",
@@ -365,7 +365,7 @@
         "state": "ready",
         "projection": {
           "formatVersion": 1,
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "projectionRevision": 1,
           "lastBuildAt": "<lastBuildAt>",
@@ -536,7 +536,7 @@
         "state": "pending",
         "reason": "build-incomplete",
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": null,
           "projectionRevision": null,
           "lastBuildAt": null,
@@ -553,7 +553,7 @@
       "kind": "fingerprint-metadata",
       "value": {
         "fingerprint": null,
-        "schemaVersion": 5,
+        "schemaVersion": 6,
         "extractorVersion": 6,
         "completed": true,
         "derivedPending": false,
@@ -567,7 +567,7 @@
       "kind": "fingerprint-metadata",
       "value": {
         "fingerprint": null,
-        "schemaVersion": 5,
+        "schemaVersion": 6,
         "extractorVersion": null,
         "completed": false,
         "derivedPending": false,
@@ -2315,7 +2315,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"
@@ -2350,7 +2350,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"
@@ -2385,7 +2385,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"
@@ -2420,7 +2420,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"
@@ -2455,7 +2455,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"
@@ -2490,7 +2490,7 @@
           "completed": true
         },
         "observed": {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "extractorVersion": 6,
           "lastBuildAt": "<lastBuildAt>",
           "completedBuildAt": "<completedBuildAt>"

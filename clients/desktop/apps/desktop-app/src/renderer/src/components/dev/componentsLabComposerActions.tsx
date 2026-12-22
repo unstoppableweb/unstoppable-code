@@ -40,6 +40,24 @@ export function ComposerActionsSpecimen(): JSX.Element {
               pending
             />
           </SpecimenCell>
+          <SpecimenCell label="Room send, ready">
+            <ComposerSendButton
+              kind="send"
+              onSend={demoAction}
+              disabled={false}
+              pending={false}
+              tone="neutral"
+            />
+          </SpecimenCell>
+          <SpecimenCell label="Room send, empty draft">
+            <ComposerSendButton
+              kind="send"
+              onSend={demoAction}
+              disabled
+              pending={false}
+              tone="neutral"
+            />
+          </SpecimenCell>
         </SpecimenGrid>
       </SpecimenPanel>
       <SpecimenPanel title="Stop">

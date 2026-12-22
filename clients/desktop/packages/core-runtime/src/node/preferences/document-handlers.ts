@@ -12,6 +12,7 @@ import {
   type ConfigDocumentUpdateParams,
   type ConfigDocumentUpdateResult,
   type ConfigLegacyClientLocalGetResult,
+  type ConfigNotificationOfferMigrateResult,
 } from '@canopy/protocol/canopy-core/core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
@@ -85,6 +86,10 @@ export interface CoreConfigDocumentHandlers {
       acknowledged: boolean;
       loadError: ConfigDocumentLoadError | null;
     }>;
+    'core.config.document.migrateNotificationOffer': (
+      params: object,
+      context: Context,
+    ) => Promise<ConfigNotificationOfferMigrateResult>;
   };
 }
 
@@ -93,6 +98,8 @@ export interface CoreConfigDocumentHandlersOptions {
   readonly events: ConfigCommitEvents;
   /** Keys an organization enforces; none by default. */
   readonly enforcedPaths?: () => readonly string[];
+  /** Called before a conditional migration writes to disk (write-latch check). */
+  readonly admitWrite?: () => void;
 }
 
 function projectLoadError(
@@ -148,7 +155,7 @@ function refusal(
       | 'core.config.revisionConflict'
       | 'core.config.enablementChainBroken'
       | 'core.config.protectedKey';
-    retry?: 'never' | 'same_idempotency_key' | 'after_refresh';
+    retry?: 'never' | 'same_idempotency_key' | 'same_request' | 'after_refresh';
   } = {},
 ): CanopyOperationError {
   const retry = options.retry ?? 'never';
@@ -170,7 +177,12 @@ const notKeptHere = (message: string, cause: Error): CanopyOperationError =>
   );
 
 /** Typed answers for the repository's and the storage gate's failures. */
-function operationError(error: unknown): unknown {
+function operationError(
+  error: unknown,
+  unknownRetry:
+    | 'same_idempotency_key'
+    | 'same_request' = 'same_idempotency_key',
+): unknown {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof PreferencesRecoveryRequiredError)
     return refusal(
@@ -188,7 +200,7 @@ function operationError(error: unknown): unknown {
       'unavailable',
       'The preferences save may not have completed.',
       {
-        retry: 'same_idempotency_key',
+        retry: unknownRetry,
       },
     );
   return error;
@@ -352,26 +364,41 @@ export function createCoreConfigDocumentHandlers(
     }
   };
 
+  const buildDocumentResult = async (
+    served: Awaited<ReturnType<typeof repository.readServed>>,
+  ): Promise<ConfigDocumentGetResult> => {
+    // Judged on this same read: authority never comes from another one.
+    const document = {
+      ...documentOf(served.preferences),
+      ...(served.provisional && { restoreHeld: true as const }),
+      legacyClientLocal: legacyClientLocalOf(served),
+    };
+    // After the read, so a recovery it latched reads as unconfirmed. A
+    // choice that can't be proven never fails the document read: the
+    // field is left out, which the client reads as `unconfirmed`.
+    const storedUsageData = await options.preferences
+      .readStoredUsageData()
+      .catch(() => undefined);
+    return storedUsageData === undefined
+      ? document
+      : { ...document, storedUsageData };
+  };
+
+  const needsNotificationOfferMigration = (
+    record: DaemonStoredPreferences,
+  ): boolean => {
+    const osNotifications = record.osNotifications;
+    return (
+      isRecord(osNotifications) &&
+      osNotifications.enabled === true &&
+      typeof record.osNotificationOfferAnsweredAt !== 'string'
+    );
+  };
+
   return {
     queries: {
-      'core.config.document.get': async () => {
-        const served = await repository.readServed('persisted');
-        // Judged on this same read: authority never comes from another one.
-        const document = {
-          ...documentOf(served.preferences),
-          ...(served.provisional && { restoreHeld: true as const }),
-          legacyClientLocal: legacyClientLocalOf(served),
-        };
-        // After the read, so a recovery it latched reads as unconfirmed. A
-        // choice that can't be proven never fails the document read: the
-        // field is left out, which the client reads as `unconfirmed`.
-        const storedUsageData = await options.preferences
-          .readStoredUsageData()
-          .catch(() => undefined);
-        return storedUsageData === undefined
-          ? document
-          : { ...document, storedUsageData };
-      },
+      'core.config.document.get': async () =>
+        buildDocumentResult(await repository.readServed('persisted')),
       'core.config.legacyClientLocal.get': () =>
         readLegacyClientLocal(repository),
     },
@@ -424,6 +451,70 @@ export function createCoreConfigDocumentHandlers(
         return {
           acknowledged,
           loadError: projectLoadError(repository.peekLoadError()),
+        };
+      },
+      'core.config.document.migrateNotificationOffer': async (
+        _params,
+        context,
+      ) => {
+        const initial = await repository.readServed('persisted');
+        if (
+          repository.peekLoadError() !== null ||
+          initial.provisional ||
+          repository.isRecoveryLatched() ||
+          !needsNotificationOfferMigration(initial.preferences)
+        ) {
+          return {
+            migrated: false,
+            document: await buildDocumentResult(initial),
+          };
+        }
+        options.admitWrite?.();
+        let previous: DaemonStoredPreferences | undefined;
+        try {
+          await repository.update(
+            (latest) => {
+              previous = undefined;
+              if (repository.peekLoadError() !== null) {
+                throw new Error(
+                  'Preferences could not be read for notification offer migration.',
+                );
+              }
+              if (!needsNotificationOfferMigration(latest)) {
+                return null;
+              }
+              const patch: Record<string, unknown> = {
+                osNotificationOfferAnsweredAt: repository.migrationTimestamp(),
+              };
+              const next = codec.merge(latest, patch, {
+                loadError: repository.peekLoadError(),
+                migrationTimestamp: () => repository.migrationTimestamp(),
+              });
+              if (
+                configDocumentRevision(next) === configDocumentRevision(latest)
+              ) {
+                return null;
+              }
+              previous = latest;
+              return patch;
+            },
+            (committed) => {
+              if (previous !== undefined) {
+                events.committed(
+                  { previous, next: committed },
+                  context.caller.clientInstanceId,
+                );
+              }
+            },
+          );
+        } catch (error) {
+          throw operationError(error, 'same_request');
+        }
+        return {
+          migrated: previous !== undefined,
+          document: await buildDocumentResult(
+            await repository.readServed('persisted'),
+          ),
         };
       },
     },

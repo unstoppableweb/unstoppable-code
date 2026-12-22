@@ -21,7 +21,7 @@ import { getElectronDaemonHealth } from './electron-daemon-health';
  * answers `core.workspace.sharedMultiRepo.prepare` from its own account
  * record, W5 records, workspace context, catalog and Git reader. Electron
  * main authenticates the window, then only asks on its own peer session;
- * it decides nothing in process. Create and the creation reads stay in main.
+ * it decides nothing in process.
  */
 
 const QUERY = 'core.workspace.sharedMultiRepo.prepare';

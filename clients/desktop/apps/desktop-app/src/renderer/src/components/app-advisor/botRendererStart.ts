@@ -16,17 +16,94 @@ import {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
 import { admitSelectedCustomBot } from '@/stores/chat/bot-write-admission';
+import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
 type SelectBotCommand = Extract<
   AppAdvisorWindowCommand,
   { type: 'select_bot' }
 >;
+
+type SendBotFirstPromptCommand = Extract<
+  AppAdvisorWindowCommand,
+  { type: 'send_bot_first_prompt' }
+>;
+
+/**
+ * Waits before each new try of a first prompt that a new Bot window refused
+ * before dispatch, about 30 s in all. Its first seconds refuse a send to a
+ * fresh Primary while the scope hydrates and the account lane settles
+ * (CAN-3637). A refusal before dispatch sent nothing, so a try with the same
+ * message ID can't send twice.
+ */
+const FIRST_PROMPT_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000];
+
+/**
+ * Sends a custom Bot's first prompt into its Primary chat as the person's
+ * message, through the same send a quick prompt uses (CAN-10624). The Bot
+ * shows on its Primary first, also when a newer open replaced this one's
+ * selection before the window started. Nothing is sent when this window's
+ * write guard no longer admits the Bot; main checks the send again.
+ */
+async function sendBotFirstPrompt(
+  command: SendBotFirstPromptCommand,
+  bots: Pick<BotsClient, 'list'> | undefined,
+): Promise<void> {
+  const projectId = projectIdForBotId(command.botId);
+  if (!(await admitSelectedCustomBot(projectId, bots)))
+    throw new Error("This Bot can't take a first prompt now.");
+  await useStandaloneChatStore
+    .getState()
+    .initializeScoped(projectId, { openPrimary: true });
+  const target = {
+    projectId,
+    worktreeId: BOT_PRIMARY_SCOPE_ID,
+    chatId: command.chatId,
+  };
+  if (await trySendFirstPrompt(command, target)) return;
+  // Later tries run off this window's command queue, so a Bot the person
+  // opens meanwhile doesn't wait behind them.
+  void retryFirstPrompt(command, target).catch((error: unknown) => {
+    reportClientAppError(error);
+  });
+}
+
+/** One try; false when the window refused it before dispatch. */
+async function trySendFirstPrompt(
+  command: SendBotFirstPromptCommand,
+  target: { projectId: string; worktreeId: string; chatId: string },
+): Promise<boolean> {
+  let refused = false;
+  await useChatStore
+    .getState()
+    .sendMessage(command.text, undefined, target, undefined, {
+      userMessageId: command.userMessageId,
+      throwOnDispatchFailure: true,
+      onPreDispatchRejected: () => {
+        refused = true;
+      },
+    });
+  return !refused;
+}
+
+async function retryFirstPrompt(
+  command: SendBotFirstPromptCommand,
+  target: { projectId: string; worktreeId: string; chatId: string },
+): Promise<void> {
+  for (const delay of FIRST_PROMPT_RETRY_DELAYS_MS) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, delay);
+    });
+    if (await trySendFirstPrompt(command, target)) return;
+  }
+  throw new Error("This Bot's first prompt couldn't be sent.");
+}
 
 /**
  * Selects the Bot main admitted. This window re-reads the registry first so
@@ -85,8 +162,9 @@ async function showDefaultBotIfUnselected(): Promise<void> {
 /**
  * Subscribes this renderer to main's window commands, reports it ready and
  * shows the default Bot when nothing selected another. `handleCommand` runs
- * every command other than `select_bot`, once the Bot it runs on shows, and
- * the chat or Task a `select_bot` names, on that Bot.
+ * every command other than `select_bot` and `send_bot_first_prompt`, once the
+ * Bot it runs on shows, and the chat or Task a `select_bot` names, on that
+ * Bot.
  * Returns the unsubscribe.
  */
 export function startBotRendererCommands(
@@ -108,6 +186,10 @@ export function startBotRendererCommands(
         // default Bot's use, on the Bot just shown (CAN-8614).
         if ((await selectBot(command, bots)) && command.select !== undefined)
           await handleCommand(command.select);
+        return;
+      }
+      if (command.type === 'send_bot_first_prompt') {
+        await sendBotFirstPrompt(command, bots);
         return;
       }
       await showCommandBot(command);

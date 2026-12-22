@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   createRuntimeProfileGraph,
@@ -57,20 +57,10 @@ function reason(error: unknown): string {
   if (error instanceof Error && error.name === 'AbortError') return 'cancelled';
   return 'unexpected';
 }
-/** One private cold invocation. No ordinary graph, publication, lease or SHARED presence. */
-export async function runDaemonW5Recovery(
-  options: DaemonW5RecoveryOptions,
+async function requirePrivateRuntime(
+  dataRoot: string,
+  platform: PlatformServices,
 ): Promise<void> {
-  const { dataRoot, auth } = options;
-  const claimPort: { current?: CanopyStartupClaimPort } = {};
-  const platform = options.platformFor(
-    (claim) => claimPort.current?.verify(claim) ?? Promise.resolve(false),
-  );
-  if (
-    !/^[a-f0-9]{24}$/.test(options.nonce) ||
-    auth.dataRootHash !== createHash('sha256').update(dataRoot).digest('hex')
-  )
-    throw new W5MaintenanceRefusedError('invalid-request');
   for (const path of [dataRoot, join(dataRoot, 'runtime')]) {
     if (
       (await realpath(path)) !== path ||
@@ -86,6 +76,42 @@ export async function runDaemonW5Recovery(
     )
       throw new W5MaintenanceRefusedError('runtime-unavailable');
   }
+}
+
+/** Restart intent only. Never open the W5 log while a normal daemon may still be exiting. */
+async function writeRecoveryRequest(dataRoot: string): Promise<void> {
+  const runtime = join(dataRoot, 'runtime');
+  const file = await open(
+    join(runtime, 'w5-recovery-request.json'),
+    'wx',
+    0o600,
+  );
+  try {
+    await file.writeFile(
+      `${JSON.stringify({ version: 1, createdAt: Date.now() })}\n`,
+    );
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await flushDirectory(runtime);
+}
+
+/** One private cold invocation. No ordinary graph, publication, lease or SHARED presence. */
+export async function runDaemonW5Recovery(
+  options: DaemonW5RecoveryOptions,
+): Promise<void> {
+  const { dataRoot, auth } = options;
+  const claimPort: { current?: CanopyStartupClaimPort } = {};
+  const platform = options.platformFor(
+    (claim) => claimPort.current?.verify(claim) ?? Promise.resolve(false),
+  );
+  if (
+    !/^[a-f0-9]{24}$/.test(options.nonce) ||
+    auth.dataRootHash !== createHash('sha256').update(dataRoot).digest('hex')
+  )
+    throw new W5MaintenanceRefusedError('invalid-request');
+  await requirePrivateRuntime(dataRoot, platform);
   const endpoints = platform.endpoints;
   const self = await platform.supervision.inspectProcess({ pid: process.pid });
   if (self.state !== 'running')
@@ -150,6 +176,32 @@ export async function runDaemonW5Recovery(
             queries: {},
             streams: {},
             instructions: {
+              'core.workspaceRecovery.prepare': async (_request, context) => {
+                if (used)
+                  throw new W5MaintenanceRefusedError('invalid-request');
+                used = true;
+                try {
+                  await requirePrivateRuntime(dataRoot, platform);
+                } catch {
+                  return {
+                    state: 'refused',
+                    reason: 'runtime-unavailable',
+                  } as const;
+                }
+                if (!(await claims.identity(claimHandle)))
+                  return { state: 'refused', reason: 'claim-lost' } as const;
+                context.signal.throwIfAborted();
+                try {
+                  await writeRecoveryRequest(dataRoot);
+                  return { state: 'prepared' } as const;
+                } catch {
+                  // Includes exclusive-create collisions and uncertain flushes.
+                  return {
+                    state: 'refused',
+                    reason: 'request-unavailable',
+                  } as const;
+                }
+              },
               'core.workspaceRecovery.execute': async (request, context) => {
                 if (used)
                   throw new W5MaintenanceRefusedError('invalid-request');

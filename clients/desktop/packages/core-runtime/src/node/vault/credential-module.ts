@@ -1,5 +1,7 @@
 import {
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+  CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
+  LINEAR_CREDENTIAL_WRITE_GRANT,
   type CoreIntegrationCredentialResult,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -20,6 +22,9 @@ import type {
   GitHubCredentialMutation,
   VaultFamilyAuthority,
 } from './github-credential-authority';
+
+import { VAULT_FAMILY_OWNED_PUT_GENERATION } from './repository/family-custody';
+import type { LegacyCredentialDeletion } from './legacy-credential-deletion';
 
 function refused(
   code: 'storageUnavailable' | 'writeFailed' | 'removeFailed',
@@ -62,9 +67,10 @@ function result(
 
 /**
  * CAN-10593: the owned Linear row serves only its fenced seed here, the
- * import of main's file. Its owned save is L-3b's own peer-only instruction,
- * so a plain set or a clear is unsupported. Every other row, the PAT's owned
- * row included, keeps its writes.
+ * import of main's file. Its owned save is
+ * `core.integration.linear.credential.save`, a peer-only instruction, so a
+ * plain set or a clear is unsupported. Every other row, the PAT's owned row
+ * included, keeps its writes.
  */
 function seedOnly(row: DaemonVaultFamilyRow): boolean {
   return row.family === LINEAR_TOKEN_OWNED_FAMILY_ROW.family;
@@ -73,6 +79,11 @@ function seedOnly(row: DaemonVaultFamilyRow): boolean {
 /** One `credential.set` family a core serves: its row, authority and generation. */
 export interface IntegrationCredentialFamily {
   readonly row: DaemonVaultFamilyRow;
+  /**
+   * Runs after a committed or unchanged seed, never awaited by the reply.
+   * It must check the held copy came from this generation before deleting.
+   */
+  readonly afterImport?: (generation: string) => Promise<void>;
   readonly authority: VaultFamilyAuthority;
   readonly legacyGeneration: (
     source: GitHubCredentialIdentity,
@@ -130,18 +141,21 @@ export function createIntegrationCredentialFamiliesModule(options: {
       queries: {},
       streams: {},
       instructions: {
-        'core.integration.credential.set': async ({
-          credentialKind,
-          secret,
-          expectedLegacyGeneration,
-          ifAbsent,
-        }) => {
+        'core.integration.credential.set': async (
+          { credentialKind, secret, expectedLegacyGeneration, ifAbsent },
+          context,
+        ) => {
           const family = served.get(credentialKind);
           if (!family) return unsupported();
           // A seed this core doesn't serve for the row is unavailable.
           if (ifAbsent && servedVaultFamilySeed(family.row) === null)
             return unsupported();
-          if (!ifAbsent && seedOnly(family.row)) return unsupported();
+          if (
+            seedOnly(family.row) &&
+            (!ifAbsent ||
+              !context.caller.grants.includes(LINEAR_CREDENTIAL_WRITE_GRANT))
+          )
+            return unsupported();
           if (!expectedLegacyGeneration) throw refused('writeFailed');
           let generation: string | null;
           try {
@@ -158,13 +172,20 @@ export function createIntegrationCredentialFamiliesModule(options: {
             material,
           };
           try {
-            return result(
-              credentialKind,
-              await (ifAbsent
-                ? family.authority.importIfAbsent(write)
-                : family.authority.set(write)),
-              true,
-            );
+            const outcome = await (ifAbsent
+              ? family.authority.importIfAbsent(write)
+              : family.authority.set(write));
+            const reply = result(credentialKind, outcome, true);
+            // Cleanup after an import runs off the reply path. An `unchanged`
+            // seed retries it; `afterImport` checks the held copy is this
+            // import before it deletes anything.
+            if (ifAbsent && family.afterImport) {
+              const after = family.afterImport;
+              void Promise.resolve()
+                .then(() => after(generation))
+                .catch(() => undefined);
+            }
+            return reply;
           } finally {
             material.fill(0);
           }
@@ -173,6 +194,95 @@ export function createIntegrationCredentialFamiliesModule(options: {
           const family = served.get(credentialKind);
           if (!family || seedOnly(family.row)) return unsupported();
           return result(credentialKind, await family.authority.clear(), false);
+        },
+      },
+    },
+  });
+}
+
+/** A closed outcome kind and reason, never a path or a value. */
+function outcomeOf(outcome: GitHubCredentialMutation): string {
+  return 'reason' in outcome
+    ? `${outcome.kind}:${outcome.reason}`
+    : outcome.kind;
+}
+
+/** Which off-path cleanup step after an owned save did not finish. */
+export type OwnedLinearCleanupStep = 'mirror' | 'legacy';
+
+/** Trusted composition supplies both authorities and all legacy paths. */
+export function createOwnedLinearCredentialModule(options: {
+  readonly identity: GitHubCredentialIdentity;
+  readonly authority: VaultFamilyAuthority;
+  readonly mirror: Pick<VaultFamilyAuthority, 'clear'>;
+  readonly deletion?: LegacyCredentialDeletion;
+  /** Content-free: a closed step and outcome kind, never a path or value. */
+  readonly onCleanupIncomplete?: (
+    step: OwnedLinearCleanupStep,
+    outcome: string,
+  ) => void;
+}): RuntimeModule {
+  const report = (step: OwnedLinearCleanupStep, outcome: string): void => {
+    try {
+      options.onCleanupIncomplete?.(step, outcome);
+    } catch {
+      // A reporting failure never reaches the save.
+    }
+  };
+  /*
+   * The owned journal already pins the replacement or the cleared marker, so
+   * the save has landed. Mirror and legacy cleanup never decide its result:
+   * a failed unlink would otherwise leave a `submitted` deletion record that
+   * fails every later save. The deletion helper finishes an unfinished record
+   * on the next remove and at startup reconcile, so retry stays automatic.
+   */
+  async function cleanup(): Promise<void> {
+    try {
+      const mirror = await options.mirror.clear();
+      if (mirror.kind !== 'committed' && mirror.kind !== 'unchanged')
+        report('mirror', outcomeOf(mirror));
+    } catch {
+      report('mirror', 'threw');
+    }
+    if (!options.deletion) return;
+    try {
+      const legacy = await options.deletion.remove({ kind: 'supersede' });
+      if (legacy.kind !== 'completed' && legacy.kind !== 'absent')
+        report('legacy', legacy.kind);
+    } catch {
+      report('legacy', 'threw');
+    }
+  }
+  return defineRuntimeModule({
+    name: 'core.integration.linear.credential.save',
+    plane: 'core',
+    services: [],
+    definitions: {
+      queries: {},
+      streams: {},
+      instructions: CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
+    },
+    handlers: {
+      queries: {},
+      streams: {},
+      instructions: {
+        'core.integration.linear.credential.save': async ({ secret }) => {
+          const material = Buffer.from(secret.trim(), 'utf8');
+          const configured = material.length > 0;
+          try {
+            const outcome = configured
+              ? await options.authority.set({
+                  source: options.identity,
+                  legacyGeneration: VAULT_FAMILY_OWNED_PUT_GENERATION,
+                  material,
+                })
+              : await options.authority.clear();
+            result('linear.apiToken', outcome, configured);
+          } finally {
+            material.fill(0);
+          }
+          void cleanup();
+          return { configured };
         },
       },
     },

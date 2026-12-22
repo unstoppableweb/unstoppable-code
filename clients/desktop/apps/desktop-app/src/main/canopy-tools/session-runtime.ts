@@ -86,6 +86,7 @@ import {
 } from '@canopy/execution-engine/node/canopy-tools/session-operations';
 import { activeAgentCoreOperations } from './active-agent-core-operations';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { registerSecretForm } from '../agent-secrets/daemon-broker';
 import { getChatStateService } from '../services/chat-state-service';
 import { markPersonOnlyChatQuestion } from '../chat-questions/remote-answers';
 
@@ -172,8 +173,14 @@ export async function requestAnswersFromRenderer(options: {
     questions: options.questions,
     ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
   };
+  let closeForm: (() => void) | undefined;
+  let daemonForm = false;
   let consumePromise: Promise<void> | undefined;
   const consumePending = (): Promise<void> => {
+    if (daemonForm) {
+      clearAskUserRequestCancellation(requestId);
+      return Promise.resolve();
+    }
     consumePromise ??= getChatStateService().consumePendingQuestion(
       { projectId: options.projectId, worktreeId: options.worktreeId },
       options.chatId,
@@ -191,9 +198,9 @@ export async function requestAnswersFromRenderer(options: {
   let cancelled = false;
   let persistenceStarted = false;
   let upsertPromise: Promise<void> | undefined;
-  let rejectAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    rejectAbort = (): void => reject(new Error('ask_user_cancelled'));
+  let notifyAbort: (() => void) | undefined;
+  const abortPromise = new Promise<void>((resolve) => {
+    notifyAbort = resolve;
   });
   const cleanupAfterAbort = async (): Promise<void> => {
     await Promise.resolve();
@@ -226,7 +233,7 @@ export async function requestAnswersFromRenderer(options: {
     if (cancelled) return;
     if (!rejectRequest(requestId, 'ask_user_cancelled')) return;
     cancelled = true;
-    rejectAbort?.();
+    notifyAbort?.();
     void cleanupAfterAbort().catch(() => undefined);
   };
   options.signal?.addEventListener('abort', abortPendingRequest, {
@@ -236,32 +243,68 @@ export async function requestAnswersFromRenderer(options: {
     try {
       if (options.signal?.aborted) abortPendingRequest();
       if (cancelled) throw new Error('ask_user_cancelled');
-      persistenceStarted = true;
       try {
-        upsertPromise = getChatStateService().upsertPendingQuestion(
-          { projectId: options.projectId, worktreeId: options.worktreeId },
-          {
-            requestId,
+        const first = options.questions[0];
+        if (first?.secretRequest) {
+          if (
+            !options.personOnly ||
+            !first.secret ||
+            options.questions.length !== 1
+          )
+            throw new Error('Invalid secret request.');
+          const scope = {
+            projectId: options.projectId,
+            worktreeId: options.worktreeId,
             chatId: options.chatId,
-            questions: options.questions,
-            ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
-            ...(askingTurn
-              ? {
-                  questionOwner: serializeWorkspaceContext(
-                    askingTurn.originOwner,
-                  ),
-                }
-              : {}),
-          },
-          // Checked as the question is written: once another owner is
-          // selected it is neither stored nor sent to any window.
-          askingTurn
-            ? (): void => {
-                if (!isWorkflowTurnOwnerSelectedNow(askingTurn))
-                  throw new WorkflowTurnOwnerChangedError();
-              }
-            : undefined,
-        );
+          };
+          daemonForm = getChatStateService().isDaemonScope(scope);
+          const opening = registerSecretForm(requestId, scope, {
+            window: options.getWindow(),
+            request: first.secretRequest,
+            questionText: first.question,
+            daemonScope: daemonForm,
+          }).then((close) => {
+            // Stop can finish the tool before the daemon returns its handle.
+            if (cancelled || !isPendingRequestOpen(requestId)) close();
+            else closeForm = close;
+          });
+          await Promise.race([opening, abortPromise]);
+          if (
+            cancelled ||
+            options.signal?.aborted ||
+            !isPendingRequestOpen(requestId)
+          )
+            throw new Error('ask_user_cancelled');
+        }
+        // A daemon chat's private form lives only for the broker wait. Never
+        // send it to the generic chat question writer or its answer channel.
+        persistenceStarted = true;
+        upsertPromise = daemonForm
+          ? Promise.resolve()
+          : getChatStateService().upsertPendingQuestion(
+              { projectId: options.projectId, worktreeId: options.worktreeId },
+              {
+                requestId,
+                chatId: options.chatId,
+                questions: options.questions,
+                ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
+                ...(askingTurn
+                  ? {
+                      questionOwner: serializeWorkspaceContext(
+                        askingTurn.originOwner,
+                      ),
+                    }
+                  : {}),
+              },
+              // Checked as the question is written: once another owner is
+              // selected it is neither stored nor sent to any window.
+              askingTurn
+                ? (): void => {
+                    if (!isWorkflowTurnOwnerSelectedNow(askingTurn))
+                      throw new WorkflowTurnOwnerChangedError();
+                  }
+                : undefined,
+            );
       } catch (error) {
         upsertPromise = Promise.reject(
           error instanceof Error ? error : new Error(String(error)),
@@ -358,6 +401,11 @@ export async function requestAnswersFromRenderer(options: {
       );
     }
   } finally {
+    closeForm?.();
+    if (daemonForm)
+      sendToWindow(options.getWindow(), IPC_CHANNELS.mcpExpireAskUser, {
+        requestId,
+      });
     options.signal?.removeEventListener('abort', abortPendingRequest);
   }
 }

@@ -34,12 +34,16 @@ import {
   type WaitForAgentReplyInputs,
 } from '@canopy/execution-engine/pipelines/host-wait-for-agent-reply';
 import {
+  isBotId,
+  isBotProjectId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
+import {
   parseWorkspaceContext,
   PERSONAL_WORKSPACE_CONTEXT,
+  serializeWorkspaceContext,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
-import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
-import { automationPrimaryTabForStep } from '../automations/automation-primary-tab';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { ADVISOR_ACCESS_DISABLED } from '../lib/app-advisor-project-agent-access';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
@@ -82,8 +86,6 @@ export interface WaitForAgentReplyHostDeps {
   wait?: typeof waitForAgentReplyTurn;
   /** Pause between reads while the transcript catches up. Default 1 s. */
   readRetryMs?: number;
-  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
-  primaryTab?: typeof automationPrimaryTabForStep;
 }
 
 const BINDING_FILE = 'binding.json';
@@ -137,6 +139,70 @@ function turnFailed(outputs: Record<string, string>): Failure {
     "Couldn't get a reply from this chat. The agent's turn failed before a reply was sent.",
     outputs,
   );
+}
+
+function outOfCredits(
+  outputs: Record<string, string>,
+  /** The wallet the watched chat bills; never an output a step reads. */
+  billingOwner: string,
+  /** The provider whose own sign-in also runs the refused model. */
+  signInProvider?: 'claude' | 'codex',
+): Failure {
+  return {
+    ...failure(
+      'no_credits',
+      "Couldn't get a reply from this chat because it ran out of credits.",
+      outputs,
+    ),
+    creditsRefusal: {
+      billingOwner,
+      ...(signInProvider === undefined ? {} : { signInProvider }),
+    },
+  };
+}
+
+/**
+ * CAN-5727: the wallet the watched chat's turns bill, for a credits refusal:
+ * the owner its chat session bound when it started, which its turns bill.
+ * Without one (the session ended), Personal for a Bot chat, else the
+ * project's work owner as the run's owner reads it. `''` when neither can be
+ * established.
+ */
+async function chatBillingOwner(
+  chat: HostChatAddress,
+  runOwner: WorkspaceContext,
+): Promise<string> {
+  const { peekSessionWorkOwner } = await import('../agents/work-owner');
+  const sessionProjectId =
+    chat.kind === 'project'
+      ? chat.projectId
+      : isBotId(chat.botId)
+        ? projectIdForBotId(chat.botId)
+        : undefined;
+  const captured =
+    sessionProjectId === undefined
+      ? undefined
+      : await peekSessionWorkOwner({
+          projectId: sessionProjectId,
+          worktreeId: chat.taskId,
+          chatId: chat.chatId,
+        });
+  if (captured) return serializeWorkspaceContext(captured);
+  if (chat.kind === 'bot' || isBotProjectId(chat.projectId))
+    return serializeWorkspaceContext(PERSONAL_WORKSPACE_CONTEXT);
+  const { resolveWorkOwnerOrganization } = await import('../lib/work-owner');
+  const owner = await resolveWorkOwnerOrganization(
+    { projectId: chat.projectId, worktreeId: chat.taskId },
+    () => Promise.resolve(runOwner),
+  );
+  if (owner.kind === 'organization')
+    return serializeWorkspaceContext({
+      kind: 'organization',
+      organizationId: owner.organizationId,
+    });
+  return owner.kind === 'none'
+    ? serializeWorkspaceContext(PERSONAL_WORKSPACE_CONTEXT)
+    : '';
 }
 
 function stepDeadlineMessage(chatId: string): string {
@@ -224,6 +290,48 @@ async function projectReadOwner(
   return resolved.matches && resolved.targetOwner.kind === 'personal'
     ? PERSONAL_WORKSPACE_CONTEXT
     : runOwner;
+}
+
+/**
+ * CAN-5727: a credits refusal's result. The engine records the watched
+ * chat's wallet from `creditsRefusal`, which no step reads; the
+ * `billing_owner` output names it only when it is the run's own owner, so
+ * an owner the run doesn't bill as (another organization) stays out of a
+ * step's outputs.
+ */
+async function creditRefusal(
+  outputs: Record<string, string>,
+  chat: HostChatAddress,
+  caller: PipelineHostActionCaller,
+  refusal: {
+    signInProvider?: 'claude' | 'codex';
+    /** The wallet recorded with the refusal; the chat's session otherwise. */
+    billingOwner?: string;
+  } = {},
+): Promise<Failure> {
+  const { signInProvider } = refusal;
+  const runOwner = runOwnerOf(caller);
+  // The refusing session's own wallet, as recorded with the refusal: a
+  // session bound to the chat since may bill another (CAN-5727).
+  const recorded =
+    refusal.billingOwner === undefined
+      ? null
+      : parseWorkspaceContext(refusal.billingOwner);
+  const billed =
+    recorded === null
+      ? await chatBillingOwner(chat, runOwner)
+      : serializeWorkspaceContext(recorded);
+  outputs.billing_owner =
+    billed === serializeWorkspaceContext(runOwner) ? billed : '';
+  return outOfCredits(outputs, billed, signInProvider);
+}
+
+/** The run's recorded owner; Personal when none was recorded. */
+function runOwnerOf(caller: PipelineHostActionCaller): WorkspaceContext {
+  return (
+    parseWorkspaceContext(caller.executionContext ?? 'personal') ??
+    PERSONAL_WORKSPACE_CONTEXT
+  );
 }
 
 /** The run's recorded owner, as the host owner check reads it. */
@@ -363,19 +471,15 @@ export async function runWaitForAgentReplyHostAction(
   );
 
   try {
-    // CAN-9022: a run waits in the Primary scope only on its automation's
-    // own tab there; any other `home` chat is refused as before.
-    const primaryTab =
-      chat.kind === 'bot' && chat.taskId === BOT_PRIMARY_SCOPE_ID
-        ? await (deps.primaryTab ?? automationPrimaryTabForStep)(caller)
-        : null;
     const { target } = await resolveTask(
       chat.kind === 'project'
         ? { kind: 'project', projectId: chat.projectId, taskId: chat.taskId }
         : { kind: 'bot', botId: chat.botId, taskId: chat.taskId },
       caller,
       undefined,
-      primaryTab?.kind === 'reuse' && primaryTab.chatId === chat.chatId,
+      // CAN-10645: a Bot's home, by the agent action's rule; the chat itself
+      // is checked when the read below binds it.
+      true,
     );
     await deps.assertTargetOwner(caller, target);
     signal.throwIfAborted();
@@ -434,6 +538,20 @@ export async function runWaitForAgentReplyHostAction(
       },
     });
 
+    // CAN-5727: what the chat recorded with a turn's credits refusal.
+    const refusalOf = async (
+      turnId: string,
+    ): Promise<{
+      signInProvider?: 'claude' | 'codex';
+      billingOwner?: string;
+    }> => {
+      const signInProvider = await waitDeps.refusalSignInProvider?.(turnId);
+      const billingOwner = await waitDeps.refusalBillingOwner?.(turnId);
+      return {
+        ...(signInProvider === undefined ? {} : { signInProvider }),
+        ...(billingOwner === undefined ? {} : { billingOwner }),
+      };
+    };
     switch (result.kind) {
       case 'unknown_message':
         return failure(
@@ -444,6 +562,16 @@ export async function runWaitForAgentReplyHostAction(
       case 'never_ran':
         outputs.reply_state = 'cancelled';
         return { status: 'success', outputs: { ...outputs } };
+      case 'credit_refused':
+        // The refused turn, so the run can tell which chat it billed.
+        outputs.turn_id = result.turnId;
+        outputs.reply_state = 'failed';
+        return await creditRefusal(
+          outputs,
+          chat,
+          caller,
+          await refusalOf(result.turnId),
+        );
       case 'none':
         outputs.reply_state = 'none';
         return { status: 'success', outputs: { ...outputs } };
@@ -459,7 +587,16 @@ export async function runWaitForAgentReplyHostAction(
       case 'settled':
         outputs.reply_state = result.state;
         outputs.turn_id = result.turnId;
-        if (result.state === 'failed') return turnFailed(outputs);
+        if (result.state === 'failed') {
+          if ((await waitDeps.creditRefused?.(result.endedTurnId)) !== true)
+            return turnFailed(outputs);
+          return await creditRefusal(
+            outputs,
+            chat,
+            caller,
+            await refusalOf(result.endedTurnId),
+          );
+        }
         break;
     }
 

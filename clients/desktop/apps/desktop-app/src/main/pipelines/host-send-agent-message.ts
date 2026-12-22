@@ -44,11 +44,17 @@ import { interpolateAutomationIfCommandOutput } from '@canopy/desktop-shared/lib
 import { mapConfiguredPromptText } from '@canopy/protocol/configured-prompt-references';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_CHAT_ALIAS,
   BOT_PRIMARY_SCOPE_ID,
   isBotId,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  NO_PRIMARY_CHAT_MESSAGE,
+  isBotPrimaryAlias,
+  resolveBotPrimaryAddress,
+} from '../bots/primary-chat';
 import {
   automationPrimaryTabForStep,
   rememberAutomationPrimaryTabForStep,
@@ -79,6 +85,8 @@ import type {
   PipelinePackageCapabilityOverlay,
 } from '@canopy/execution-engine/types/pipeline';
 import { z } from 'zod';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { ConcreteModelCreditsRefusal } from '../lib/default-model-lane-resolver';
 import { dispatchPipelineProjectBotAction } from '../agent-actions/desktop-project-bot-port';
 import {
   pipelineTrustedCaller,
@@ -172,6 +180,12 @@ interface SendTarget {
   primaryTab?: AutomationPrimaryTab;
   /** CAN-9022: creates the automation's new tab beside the Primary. */
   primaryScopeTab?: true;
+  /**
+   * CAN-10645: `chatId` is the Bot's Primary, resolved from `primary` or from
+   * `home` with no chat (`defaulted`). A resumed attempt keeps its journaled
+   * chat instead.
+   */
+  primary?: { defaulted: boolean };
   /** Empty outputs with the target's ids set. */
   baseOutputs: Record<string, string>;
 }
@@ -339,7 +353,7 @@ async function resolveSendTarget(
       : { kind: 'bot', botId: requested.botId, taskId: requested.taskId },
     caller,
     deps.resolveBot,
-    primaryTab !== undefined,
+    true,
   ).catch(async (error: unknown) => {
     if (
       error instanceof HostTaskNotFoundError ||
@@ -354,7 +368,11 @@ async function resolveSendTarget(
     throw error;
   });
   await deps.assertTargetOwner(caller, target);
-  const { chatId } = requested;
+  const primary =
+    target.kind === 'bot' && primaryTab === undefined
+      ? await primarySendChat(target.botId, target.taskId, requested.chatId)
+      : undefined;
+  const chatId = primary?.chatId ?? requested.chatId;
   const chatOutputs: Record<string, string> =
     chatId !== undefined ? { chat_id: chatId } : {};
   const resolved: SendTarget =
@@ -376,14 +394,15 @@ async function resolveSendTarget(
       : {
           kind: 'bot',
           id: target.botId,
-          taskId: target.taskId,
+          taskId: primary ? BOT_PRIMARY_SCOPE_ID : target.taskId,
           tabsProjectId: projectIdForBotId(target.botId),
           ...(chatId !== undefined ? { chatId } : {}),
           ...(primaryTab ? { primaryTab } : {}),
+          ...(primary ? { primary: { defaulted: primary.defaulted } } : {}),
           baseOutputs: {
             ...emptySendAgentMessageOutputs(),
             bot_id: target.botId,
-            task_id: target.taskId,
+            task_id: primary ? BOT_PRIMARY_SCOPE_ID : target.taskId,
             ...chatOutputs,
           },
         };
@@ -416,6 +435,39 @@ async function resolveSendTarget(
     }
   }
   return resolved;
+}
+
+/**
+ * CAN-10645: a Bot send's chat by the agent action's rule
+ * (`resolveBotPrimaryAddress`). `primary` with any admitted task names the
+ * current Primary; `home` with no chat does too, so a routine posts into the
+ * Primary instead of a new tab. Undefined keeps the requested address.
+ */
+async function primarySendChat(
+  botId: string,
+  taskId: string,
+  chatId: string | undefined,
+): Promise<{ chatId: string; defaulted: boolean } | undefined> {
+  if (
+    chatId === undefined
+      ? taskId !== BOT_PRIMARY_SCOPE_ID
+      : !isBotPrimaryAlias(chatId)
+  )
+    return undefined;
+  const { ensureBotRegistryLoaded } =
+    await import('../project-discovery/bots/registry');
+  await ensureBotRegistryLoaded();
+  const resolution = resolveBotPrimaryAddress({
+    botId,
+    taskId,
+    chatId: BOT_PRIMARY_CHAT_ALIAS,
+  });
+  if (resolution.kind === 'no_primary')
+    throw new PipelineHostRefusal('not_found', NO_PRIMARY_CHAT_MESSAGE);
+  return {
+    chatId: resolution.address.chatId,
+    defaulted: chatId === undefined,
+  };
 }
 
 async function checkMissingTargetAuthor(
@@ -1684,6 +1736,25 @@ function settlePrimaryTab(
   }
 }
 
+/**
+ * CAN-10645: a routine defaulted into a Bot's Primary keeps its plugins and
+ * accounts for its turn, but not the new chat's model, thinking, speed, modes
+ * or interface: an automation's model change resets the chat's session, and
+ * the Primary keeps its own runtime and modes.
+ */
+function withPrimaryTurnSettings(
+  inputs: ResolvedSendAgentMessageInputs,
+): ResolvedSendAgentMessageInputs {
+  const { plugins, pluginSelections } = inputs.settings;
+  return {
+    ...inputs,
+    settings: {
+      ...(plugins !== undefined ? { plugins } : {}),
+      ...(pluginSelections !== undefined ? { pluginSelections } : {}),
+    },
+  };
+}
+
 function newRecord(
   caller: PipelineHostActionCaller,
   fingerprint: string,
@@ -1729,8 +1800,81 @@ function refused(target: SendTarget, error: PortError): SendOutcome {
   };
 }
 
-/** Creates the chat with its first message, or sends to the given chat. */
+const OUT_OF_CREDITS_MESSAGE =
+  "Couldn't send this message because it ran out of credits.";
+
+/**
+ * Creates the chat with its first message, or sends to the given chat. A
+ * send its billing preflight refused because AI Credits ran out is a
+ * `no_credits` refusal, with the wallet the preflight read, so the run's
+ * schedule waits for credits (CAN-5727).
+ */
 async function dispatchSend(
+  target: SendTarget,
+  record: SendJournalRecord,
+  resolved: ResolvedSend,
+  source: PipelineSenderSource,
+  deps: SendAgentMessageHostDeps,
+  artifactsDir: string,
+  hostCaller: PipelineHostActionCaller,
+): Promise<SendOutcome> {
+  const { SendCreditsRefusedError, takeSendCreditsRefusal } =
+    await import('../lib/send-billing-refusal');
+  // The preflight's own record, under the ID this step chose: the layers
+  // between (a chat command dispatch, a new chat's first message) turn the
+  // typed error into a plain refusal.
+  const outOfCredits = (): SendOutcome | undefined => {
+    const credits = takeSendCreditsRefusal(record.ids.userMessageId);
+    return credits === undefined
+      ? undefined
+      : refusedForCredits(target, credits);
+  };
+  let sent: SendOutcome;
+  try {
+    sent = await dispatchSendUnchecked(
+      target,
+      record,
+      resolved,
+      source,
+      deps,
+      artifactsDir,
+      hostCaller,
+    );
+  } catch (error) {
+    if (error instanceof SendCreditsRefusedError) {
+      takeSendCreditsRefusal(record.ids.userMessageId);
+      return refusedForCredits(target, error.credits);
+    }
+    throw error;
+  }
+  return sent.kind === 'refused' ? (outOfCredits() ?? sent) : sent;
+}
+
+function refusedForCredits(
+  target: SendTarget,
+  credits: ConcreteModelCreditsRefusal,
+): SendOutcome {
+  const { billingOwner, signInProvider } = credits;
+  return {
+    kind: 'refused',
+    result: {
+      status: 'failure',
+      failureReason: 'no_credits',
+      error: OUT_OF_CREDITS_MESSAGE,
+      outputs: { ...target.baseOutputs },
+      creditsRefusal: {
+        billingOwner:
+          billingOwner === undefined
+            ? ''
+            : serializeWorkspaceContext(billingOwner),
+        ...(signInProvider === undefined ? {} : { signInProvider }),
+      },
+    },
+    transient: false,
+  };
+}
+
+async function dispatchSendUnchecked(
   target: SendTarget,
   record: SendJournalRecord,
   resolved: ResolvedSend,
@@ -2033,6 +2177,16 @@ async function runOperation(
     }
   }
   if (target.primaryTab) settlePrimaryTab(target, read);
+  // CAN-10645: a resumed attempt sends to the chat its first attempt chose,
+  // even after the Bot's Primary moved, so it never sends a second copy.
+  if (
+    target.primary &&
+    read.kind === 'present' &&
+    read.record.chatId !== undefined
+  ) {
+    target.chatId = read.record.chatId;
+    target.baseOutputs = { ...target.baseOutputs, chat_id: read.record.chatId };
+  }
   // A resumed attempt keeps its IDs, so every dispatch below replays.
   const record =
     read.kind === 'present'
@@ -2040,7 +2194,10 @@ async function runOperation(
       : newRecord(caller, fingerprint, target);
 
   const resolved = await resolveSend(
-    withGateOutput(inputs, caller),
+    withGateOutput(
+      target.primary?.defaulted ? withPrimaryTurnSettings(inputs) : inputs,
+      caller,
+    ),
     caller,
     target,
     trusted.agentOrigin !== undefined,

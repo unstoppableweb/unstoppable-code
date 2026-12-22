@@ -31,6 +31,8 @@ import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import { BotProposalToolCard } from './BotProposalToolCard';
 import { BotDecisionToolLine } from './BotDecisionToolLine';
+import { BotWorkToolLine } from './BotWorkToolLine';
+import { useDesktopBotWorkEnabled } from '@/components/bots/DesktopBotWork';
 import { BotApprovalRowLine } from './BotApprovalRowLine';
 import { useBotApprovalRowsEnabled } from './bot-approval-rows';
 import { readBotApprovalRefusal } from '@canopy/desktop-shared/lib/bot-approvals';
@@ -41,6 +43,7 @@ import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { RoutineChangeToolLine } from './RoutineChangeToolLine';
 import {
   readBotProposalToolCall,
+  readBotWorkToolCall,
   readRoutineChangeToolCall,
 } from '@canopy/ui-shared/components/bots';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
@@ -98,7 +101,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
    * settled row that has no result must pass one to avoid a pending spinner.
    */
   status?: ToolCallStatus;
-}): JSX.Element {
+}): JSX.Element | null {
   const forceExpanded = useContext(TranscriptSearchRevealContext);
   const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
@@ -112,6 +115,18 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     () =>
       botModesEnabled ? readBotDecisionToolCall(toolName, input, result) : null,
     [botModesEnabled, input, result, toolName],
+  );
+  // A Bot's work call: TrackWork as a quiet "Tracking" or "Updated" line, a
+  // granted Suggest as "Suggestion", and ListWork or a refused Suggest as
+  // nothing. A failed or garbled call stays an ordinary tool row;
+  // `useBotWorkRows` keeps the lines on their own row when the turn folds.
+  const botWorkEnabled = useDesktopBotWorkEnabled();
+  const workCall = useMemo(
+    () =>
+      botWorkEnabled
+        ? readBotWorkToolCall(toolName, result, brand.tools.namespace)
+        : null,
+    [botWorkEnabled, result, toolName],
   );
   // A call the Bot's mode held for the person (CAN-10159) shows its
   // "Waiting for you" row in its place: only on the first loaded call for
@@ -236,6 +251,20 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   }
   if (approvalView !== null && originChatTabId !== undefined) {
     return <BotApprovalRowLine chatId={originChatTabId} view={approvalView} />;
+  }
+  if (workCall !== null) {
+    if (
+      workCall.kind === 'list' ||
+      (workCall.kind === 'suggest' && !workCall.granted)
+    )
+      return null;
+    return (
+      <BotWorkToolLine
+        call={workCall}
+        toolUseId={toolUseId}
+        chatId={originChatTabId}
+      />
+    );
   }
   if (decision !== null && toolUseId !== undefined) {
     return (

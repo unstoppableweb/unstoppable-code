@@ -82,6 +82,7 @@ export function createCopilotSelectionReceipt(
   prepare(
     identity: CopilotSelectionIdentity,
     expectedGeneration: string | null,
+    pinGeneration?: string,
   ): Promise<boolean>;
 } {
   return {
@@ -123,9 +124,10 @@ export function createCopilotSelectionReceipt(
         ? record
         : undefined;
     },
-    async prepare(identity, expectedGeneration) {
+    async prepare(identity, expectedGeneration, minted) {
       const captured = structuredClone(identity);
-      const pinGeneration = randomUUID();
+      // A lineage setup carries the nonce P4 journaled with its intent.
+      const pinGeneration = minted ?? randomUUID();
       function finished(record: CopilotHostSelection | undefined): boolean {
         const accepted =
           !!record &&

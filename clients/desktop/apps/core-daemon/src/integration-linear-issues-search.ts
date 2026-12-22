@@ -109,6 +109,25 @@ function isBlockedByEgressSync(
   }
 }
 
+/**
+ * CAN-9907 L0: the same egress checks for the daemon's other Linear reads
+ * (the reference previews behind `core.integration.resource.*`).
+ */
+export function daemonLinearEgressGuards(
+  dataRoot: string,
+  egressPolicy: DaemonEgressPolicy,
+): {
+  readonly isBlockedByEgress: (endpoint: string) => Promise<boolean>;
+  readonly isBlockedByEgressSync: (endpoint: string) => boolean;
+} {
+  return {
+    isBlockedByEgress: (endpoint) =>
+      isBlockedByEgress(endpoint, dataRoot, egressPolicy),
+    isBlockedByEgressSync: (endpoint) =>
+      isBlockedByEgressSync(endpoint, dataRoot, egressPolicy),
+  };
+}
+
 export function resolveDaemonLinearSearchEndpoint(options?: {
   readonly endpoint?: string | null;
   readonly isE2e?: boolean;

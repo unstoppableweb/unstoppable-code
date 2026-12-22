@@ -2,8 +2,10 @@ import { join } from 'node:path';
 import {
   BOT_GRANTS,
   BOT_INSTRUCTION_DEFINITIONS,
+  CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
   BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
+  BOT_SETUP_QUERY_DEFINITIONS,
   BOT_STREAM_DEFINITIONS,
   type BotCreateParams,
   type BotEventsItem,
@@ -17,8 +19,12 @@ import {
   type BotSetPinsParams,
   type BotSettingsGetParams,
   type BotSettingsGetResult,
+  type BotTriggersGetParams,
+  type BotTriggersGetResult,
   type BotSettingsSaveParams,
   type BotSettingsSaveResult,
+  type BotSetupPinsParams,
+  type BotSetupPinsResult,
   type BotUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import { normalizeArchiveRetentionDays } from '@canopy/protocol/archive-retention';
@@ -30,6 +36,8 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
+  assertBotSettingsKindWritable,
+  readBotTriggerView,
   BotDefinitionVersionError,
   BotSettingsUnreadableError,
   createBotHomeService,
@@ -50,12 +58,16 @@ import {
   type BotUpdatePatch,
   type BotVisibility,
 } from './registry-store';
+import type { BotPinScopeSource } from './pin-scope';
+import { readSavedSetupPins } from './saved-projects';
 
 /** What the daemon serves for Slice B1 (CAN-9910). */
 export const CORE_BOTS_B1_QUERY_DEFINITIONS = {
+  ...BOT_SETUP_QUERY_DEFINITIONS,
   'core.bots.list': BOT_QUERY_DEFINITIONS['core.bots.list'],
   'core.bots.get': BOT_QUERY_DEFINITIONS['core.bots.get'],
   'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
+  'core.bots.triggers.get': BOT_QUERY_DEFINITIONS['core.bots.triggers.get'],
 } as const;
 
 export const CORE_BOTS_B1_INSTRUCTION_DEFINITIONS = {
@@ -123,6 +135,8 @@ export interface CoreBotsModuleOptions {
   /** Optional async stat-cached refresh invoked before each operation checks `isEnabled`. */
   readonly refreshEnabled?: () => Promise<boolean>;
   readonly projectExists: (projectId: string) => Promise<boolean>;
+  /** CAN-10694: pinned projects' owners, so pins outside a Bot's scope don't count. */
+  readonly pinScope?: BotPinScopeSource;
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
@@ -147,12 +161,30 @@ export interface CoreBotsModuleResult {
   readonly home: BotHomeService;
   readonly settings: BotSettingsStore;
   readonly emitEvent: (event: BotEventsItem) => void;
+  /**
+   * Hears each saved check-in setting (check-ins, active hours or
+   * suggestions per day), so the check-in timer re-arms. Returns an
+   * unsubscribe.
+   */
+  readonly onCheckInSettingsSaved: (
+    listener: (botId: BotId) => void,
+  ) => () => void;
 }
 
 export function createCoreBotsModule(
   options: CoreBotsModuleOptions,
 ): CoreBotsModuleResult {
   let stopped = false;
+  const checkInSettingsListeners = new Set<(botId: BotId) => void>();
+  const notifyCheckInSettingsSaved = (botId: BotId): void => {
+    for (const listener of checkInSettingsListeners) {
+      try {
+        listener(botId);
+      } catch {
+        // A listener never changes a save's outcome.
+      }
+    }
+  };
   const log =
     options.log ??
     ((message: string, error?: unknown): void => {
@@ -173,12 +205,14 @@ export function createCoreBotsModule(
     projectExists: options.projectExists,
     log: (message, error) => log(`[bots] ${message}`, error),
     ...(options.syncDirectory && { syncDirectory: options.syncDirectory }),
+    ...(options.pinScope && { pinScope: options.pinScope }),
   });
   const visibility = createBotVisibility({
     store,
     isEnabled: options.isEnabled,
     projectExists: options.projectExists,
     log: (message) => log(message),
+    ...(options.pinScope && { pinScope: options.pinScope }),
   });
   const home = createBotHomeService({
     dataRoot: options.dataRoot,
@@ -263,6 +297,20 @@ export function createCoreBotsModule(
             await requireNotStopped();
             return { bot: await visibility.readVisibleBot(params.botId) };
           }),
+        'core.bots.setup.pins': async (
+          params: BotSetupPinsParams,
+        ): Promise<BotSetupPinsResult> =>
+          withBotErrors(async () => {
+            await requireNotStopped();
+            if (!options.isEnabled())
+              throw new BotRegistryError('experiment_off');
+            return {
+              pins: await readSavedSetupPins(
+                options.dataRoot,
+                params.projectIds,
+              ),
+            };
+          }),
         'core.bots.settings.get': async (
           params: BotSettingsGetParams,
         ): Promise<BotSettingsGetResult> =>
@@ -292,7 +340,19 @@ export function createCoreBotsModule(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
+              checkIns: stored.checkIns,
+              activeHours: stored.activeHours,
+              suggestionsPerDay: stored.suggestionsPerDay,
             };
+          }),
+        'core.bots.triggers.get': async (
+          params: BotTriggersGetParams,
+        ): Promise<BotTriggersGetResult> =>
+          withBotErrors(async () => {
+            await requireNotStopped();
+            if (!options.isEnabled())
+              throw new BotRegistryError('experiment_off');
+            return readBotTriggerView(settings, params.botId);
           }),
       },
       instructions: {
@@ -311,6 +371,8 @@ export function createCoreBotsModule(
               input.showInSidebar = params.showInSidebar;
             if (params.pinnedToTop !== undefined)
               input.pinnedToTop = params.pinnedToTop;
+            if (params.ownerScope !== undefined)
+              input.ownerScope = params.ownerScope;
             const record = await store.create(
               input,
               botReceipt(context, params),
@@ -433,7 +495,7 @@ export function createCoreBotsModule(
             await requireNotStopped();
             if (!options.isEnabled())
               throw new BotRegistryError('experiment_off');
-            requireCustomBotId(params.botId);
+            assertBotSettingsKindWritable(params.botId, params.kind);
             switch (params.kind) {
               case 'instructions': {
                 const revision = await home.saveCustomBotInstructions(
@@ -593,6 +655,50 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
+              // Check-in settings. Nothing a Bot session reads changes, so
+              // no settings_changed; the check-in timer re-arms.
+              case 'checkIns':
+              case 'activeHours':
+              case 'suggestionsPerDay': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    params.kind === 'checkIns'
+                      ? {
+                          checkInsChange: {
+                            ...(params.enabled === undefined
+                              ? {}
+                              : { enabled: params.enabled }),
+                            ...(params.dismissOffer === true
+                              ? { dismissOffer: true }
+                              : {}),
+                          },
+                        }
+                      : params.kind === 'activeHours'
+                        ? { activeHours: params.activeHours }
+                        : { suggestionsPerDay: params.suggestionsPerDay },
+                    { durable: true },
+                  );
+                  notifyCheckInSettingsSaved(params.botId);
+                  return params.kind === 'checkIns'
+                    ? { kind: 'checkIns', checkIns: saved.checkIns }
+                    : params.kind === 'activeHours'
+                      ? { kind: 'activeHours', activeHours: saved.activeHours }
+                      : {
+                          kind: 'suggestionsPerDay',
+                          suggestionsPerDay: saved.suggestionsPerDay,
+                        };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
               // CAN-10495: Answer Telegram messages. Nothing reads it yet.
               case 'answersTelegram': {
                 try {
@@ -685,7 +791,24 @@ export function createCoreBotsModule(
         },
       },
     },
+    // CAN-10681: main sends `ownerScope` only to a daemon that stores it.
+    schemaRevisions: {
+      'core.bots.create': CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
+    },
   });
 
-  return { module, store, visibility, home, settings, emitEvent };
+  return {
+    module,
+    store,
+    visibility,
+    home,
+    settings,
+    emitEvent,
+    onCheckInSettingsSaved: (listener) => {
+      checkInSettingsListeners.add(listener);
+      return () => {
+        checkInSettingsListeners.delete(listener);
+      };
+    },
+  };
 }

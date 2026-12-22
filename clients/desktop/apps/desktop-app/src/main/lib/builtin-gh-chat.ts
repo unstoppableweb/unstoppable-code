@@ -30,6 +30,15 @@ import { getChatStateService } from '../services/chat-state-service';
 import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { resolvePersistedApprovalMode } from './approval-mode-resolution';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  builtinGhChatRoutesToDaemon,
+  launchBuiltinGhChatOnDaemon,
+} from '../canopy-runtime/daemon-builtin-gh-chat-route';
+import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import { findWorkerRoot } from '../agent-runs/turn-runs';
+import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
+import { resolveWorktreeCwd } from './resolve-worktree';
 
 /** Plugin name of the bundled GitHub workflow plugin in the built-in marketplace. */
 const BUILTIN_GH_PLUGIN_NAME = 'builtin-gh';
@@ -234,16 +243,37 @@ export interface LaunchBuiltinGhChatArgs {
    * an agent action starts it. Decides whether its completion can push.
    */
   turnSource: AgentTurnSource;
+  /**
+   * Whether the new chat becomes its worktree's active tab. False for an
+   * agent action from a Bot turn the person didn't start (CAN-10546), so the
+   * tab is added without moving them. Absent: true.
+   */
+  activateTab?: boolean;
+  /**
+   * The IPC sender's caller. Under the daemon agent host route the chat is
+   * created and started on core-daemon for this caller only (CAN-9912 L6);
+   * without one that route refuses typed. The in-process route ignores it.
+   */
+  caller?: CanopyCallerDescriptor;
 }
 
-/**
- * Creates a worktree chat using the user's defaults with the `builtin-gh`
- * plugin enabled, marks it with a source banner, and dispatches the
- * provider-specific skill invocation.
- */
-async function launchBuiltinGhChatWithScopeLease(
+/** The chat a launch commits and the turn it starts, before any effect. */
+interface PreparedBuiltinGhChat {
+  chatId: string;
+  userMessageId: string;
+  tab: PersistedChatTab;
+  promptText: string;
+  model: ChatModel;
+  providerType: AgentProviderType;
+  executionHarness: ModelHarness;
+  thinkingLevel: ThinkingLevel;
+  approvalMode: Awaited<ReturnType<typeof resolvePersistedApprovalMode>>;
+  pluginSelections: ChatTabPluginSelections;
+}
+
+async function prepareBuiltinGhChat(
   args: LaunchBuiltinGhChatArgs,
-): Promise<LaunchBuiltinGhChatResult> {
+): Promise<PreparedBuiltinGhChat> {
   const config = KIND_CONFIG[args.kind];
   const skillCommand = config.skillCommand(args.context);
   const [modelSelection, approvalMode] = await Promise.all([
@@ -277,6 +307,40 @@ async function launchBuiltinGhChatWithScopeLease(
     ...newChatPluginDefaultsStamp(args.projectId),
     ...(args.selectedRepoId ? { selectedRepoId: args.selectedRepoId } : {}),
   };
+  return {
+    chatId,
+    userMessageId,
+    tab,
+    promptText,
+    model,
+    providerType,
+    executionHarness,
+    thinkingLevel,
+    approvalMode,
+    pluginSelections,
+  };
+}
+
+/**
+ * Creates a worktree chat using the user's defaults with the `builtin-gh`
+ * plugin enabled, marks it with a source banner, and dispatches the
+ * provider-specific skill invocation.
+ */
+async function launchBuiltinGhChatWithScopeLease(
+  args: LaunchBuiltinGhChatArgs,
+): Promise<LaunchBuiltinGhChatResult> {
+  const {
+    chatId,
+    userMessageId,
+    tab,
+    promptText,
+    model,
+    providerType,
+    executionHarness,
+    thinkingLevel,
+    approvalMode,
+    pluginSelections,
+  } = await prepareBuiltinGhChat(args);
 
   // Ordinary admission precedes the prompt's first effect (contracts §6).
   await runAdmittedDirectDispatch(
@@ -287,7 +351,7 @@ async function launchBuiltinGhChatWithScopeLease(
         projectId: args.projectId,
         worktreeId: args.worktreeId,
         tab,
-        activateTab: true,
+        activateTab: args.activateTab ?? true,
       });
 
       const delivered = sendToWindow(
@@ -298,7 +362,7 @@ async function launchBuiltinGhChatWithScopeLease(
           worktreeId: args.worktreeId,
           chatId,
           tab,
-          activateTab: true,
+          activateTab: args.activateTab ?? true,
         },
       );
       if (!delivered) {
@@ -369,9 +433,63 @@ async function launchBuiltinGhChatWithScopeLease(
   return { chatId };
 }
 
+/**
+ * The same chat under the daemon agent host route (CAN-9912 L6): created and
+ * started on core-daemon, with no in-process fallback.
+ */
+async function launchBuiltinGhChatThroughDaemon(
+  args: LaunchBuiltinGhChatArgs,
+): Promise<LaunchBuiltinGhChatResult> {
+  const prepared = await prepareBuiltinGhChat(args);
+  return launchBuiltinGhChatOnDaemon(
+    {
+      projectId: args.projectId,
+      worktreeId: args.worktreeId,
+      chatId: prepared.chatId,
+      userMessageId: prepared.userMessageId,
+      tab: prepared.tab,
+      promptText: prepared.promptText,
+      turnSource: args.turnSource,
+    },
+    {
+      caller: args.caller,
+      create: (params, options) =>
+        getDesktopCanopyRuntime().instruction(
+          'core.chat.create',
+          params,
+          options,
+        ),
+      send: (params, options) =>
+        getDesktopCanopyRuntime().instruction(
+          'core.chat.message.send',
+          params,
+          options,
+        ),
+      findWorkerRoot,
+      resolveCwd: resolveWorktreeCwd,
+      approvalRevision: chatTurnApprovalRevision,
+      hasWindow: () => {
+        const window = args.getWindow();
+        return window !== null && !window.isDestroyed();
+      },
+      notifyTabStarted: (tab) => {
+        sendToWindow(args.getWindow(), IPC_CHANNELS.chatHookTabStarted, {
+          projectId: args.projectId,
+          worktreeId: args.worktreeId,
+          chatId: prepared.chatId,
+          tab,
+          activateTab: args.activateTab ?? true,
+        });
+      },
+    },
+  );
+}
+
 export async function launchBuiltinGhChat(
   args: LaunchBuiltinGhChatArgs,
 ): Promise<LaunchBuiltinGhChatResult> {
+  if (builtinGhChatRoutesToDaemon())
+    return launchBuiltinGhChatThroughDaemon(args);
   return getChatStateService().runWithScopeActivity(
     { projectId: args.projectId, worktreeId: args.worktreeId },
     () => launchBuiltinGhChatWithScopeLease(args),

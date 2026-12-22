@@ -1,3 +1,4 @@
+import type * as PackageInstallDaemonRouteHelper from '../../__tests__/helpers/package-install-daemon-route';
 import {
   chmod,
   lstat,
@@ -49,7 +50,8 @@ jest.mock('../../lib/paths', () => ({
   getClientPreferencesFilePath: (): string =>
     join(mockPreferencesRoot(), 'client-preferences.json'),
   getPipelineInstallIntentsDir: (): string => `${mockRoot}/intents`,
-  getPipelinePackageInstallStorePath: (): string => `${mockRoot}/installs.json`,
+  getPipelinePackageInstallStorePath: (): string =>
+    `${mockRoot}/pipeline-package-installs.json`,
   getPipelineAssetsDir: (id: string): string =>
     `${mockRoot}/pipeline-data/${id}/assets`,
   getPipelineAssetsManifestPath: (id: string): string =>
@@ -58,6 +60,13 @@ jest.mock('../../lib/paths', () => ({
 jest.mock('../../canopy-cloud/shared-item-subscriptions', () => ({
   recordSharedItemLocalUninstall: jest.fn(),
 }));
+jest.mock('../../lib/daemon-pipeline-package-route', () =>
+  jest
+    .requireActual<
+      typeof PackageInstallDaemonRouteHelper
+    >('../../__tests__/helpers/package-install-daemon-route')
+    .packageInstallRouteInProcess(),
+);
 jest.mock('../pipeline-local-metadata-store', () => ({
   deleteUserPipelineLocalMetadata: jest.fn(),
 }));
@@ -66,10 +75,8 @@ import { recordSharedItemLocalUninstall } from '../../canopy-cloud/shared-item-s
 import { createResourceInstallReceiptsStore } from '../../lib/resource-install-receipts';
 import { deleteUserPipelineLocalMetadata } from '../pipeline-local-metadata-store';
 import * as installStore from '../pipeline-package-install-store';
-import {
-  listPipelinePackageInstalls,
-  upsertPipelinePackageInstall,
-} from '../pipeline-package-install-store';
+import { listPipelinePackageInstalls } from '../pipeline-package-install-store';
+import { upsertPipelinePackageInstall } from '../../__tests__/helpers/package-install-writer';
 import * as pipelineStore from '@canopy/execution-engine/pipelines/store';
 import * as pipelineReadStore from '@canopy/execution-engine/pipelines/store-read';
 import * as logging from '../../lib/main-process-logging';
@@ -154,7 +161,7 @@ const receipts = (): ReturnType<typeof createResourceInstallReceiptsStore> =>
 async function installRecordFor(
   id: string,
 ): Promise<PipelinePackageInstallRecordV1 | undefined> {
-  return (await listPipelinePackageInstalls(`${mockRoot}/installs.json`)).find(
+  return (await listPipelinePackageInstalls(mockRoot)).find(
     (row) => row.localPipelineId === id,
   );
 }
@@ -287,7 +294,7 @@ function installSteps(
     () => intent.noteInstallRecord(id, record(id, text)),
     () =>
       upsertPipelinePackageInstall(
-        `${mockRoot}/installs.json`,
+        `${mockRoot}/pipeline-package-installs.json`,
         record(id, text),
       ),
   ];
@@ -409,7 +416,7 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
       const after = yaml('After');
       save(id, before, true);
       await upsertPipelinePackageInstall(
-        `${mockRoot}/installs.json`,
+        `${mockRoot}/pipeline-package-installs.json`,
         record(id, before, OLD_DIGEST),
       );
       await receipts().record(receipt([id], before));
@@ -440,7 +447,7 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
   async function seedReplaced(id: string, before: string): Promise<void> {
     save(id, before, true);
     await upsertPipelinePackageInstall(
-      `${mockRoot}/installs.json`,
+      `${mockRoot}/pipeline-package-installs.json`,
       record(id, before, OLD_DIGEST),
     );
     await receipts().record(receipt([id], before));
@@ -468,6 +475,65 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
         hashPipelinePackageYaml(before),
       ),
     ).toEqual(['33333333-3333-4333-8333-333333333333']);
+  });
+
+  it('compares share cleanup against the row recorded in the intent', async () => {
+    const id = 'share-cleanup';
+    await seedReplaced(id, yaml('Before'));
+    const intent = await beginPipelineInstallIntent('shared');
+    for (const step of installSteps(
+      intent,
+      id,
+      yaml('After'),
+      'replaced',
+    ).slice(0, 4))
+      await step();
+    const newer = record(id, yaml('Concurrent'));
+    const lookup = installStore.findCapabilityPackageInstallByOwner;
+    const race = jest
+      .spyOn(installStore, 'findCapabilityPackageInstallByOwner')
+      .mockImplementationOnce(async (...args) => {
+        const observed = await lookup(...args);
+        await upsertPipelinePackageInstall(
+          `${mockRoot}/pipeline-package-installs.json`,
+          newer,
+        );
+        return observed;
+      });
+    try {
+      await expect(intent.removeInstallRecord(id)).rejects.toThrow('changed');
+      expect(await installRecordFor(id)).toEqual(newer);
+      expect(await intentFiles()).toHaveLength(1);
+    } finally {
+      race.mockRestore();
+    }
+  });
+
+  it('keeps a concurrent pin and leaves the journal pending on a refused restore', async () => {
+    const id = 'concurrent-pin';
+    await seedReplaced(id, yaml('Before'));
+    const intent = await beginPipelineInstallIntent('shared');
+    for (const step of installSteps(intent, id, yaml('After'), 'replaced'))
+      await step();
+    const newer = record(id, yaml('Concurrent'));
+    const lookup = installStore.findCapabilityPackageInstallByOwner;
+    const race = jest
+      .spyOn(installStore, 'findCapabilityPackageInstallByOwner')
+      .mockImplementationOnce(async (...args) => {
+        const observed = await lookup(...args);
+        await upsertPipelinePackageInstall(
+          `${mockRoot}/pipeline-package-installs.json`,
+          newer,
+        );
+        return observed;
+      });
+    try {
+      await expect(intent.rollBack()).rejects.toThrow();
+      expect(await installRecordFor(id)).toEqual(newer);
+      expect(await intentFiles()).toHaveLength(1);
+    } finally {
+      race.mockRestore();
+    }
   });
 
   it('keeps a receipt a later install recorded after the rolled-back replacement', async () => {

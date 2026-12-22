@@ -15,6 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -40,11 +41,21 @@ import {
   type FilePreviewResponse,
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
+import type * as TerminalTranscriptRoute from '../../canopy-runtime/daemon-chat-terminal-transcript-route';
 import type * as AtomicFile from '../../lib/atomic-file';
 import type * as SessionManager from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 type Handler = (event: unknown, request: unknown) => unknown;
 const handlers = new Map<string, Handler>();
+// CAN-6995: the terminal transcript sync case runs on a host that keeps
+// chats in process (its IN_PROCESS_CHAT_ROWS fixture), so the sync stays on
+// main's own path rather than the daemon route the compiled rows select.
+jest.mock('../../canopy-runtime/daemon-chat-terminal-transcript-route', () => ({
+  ...jest.requireActual<typeof TerminalTranscriptRoute>(
+    '../../canopy-runtime/daemon-chat-terminal-transcript-route',
+  ),
+  routesTerminalTranscriptToDaemon: (): boolean => false,
+}));
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);
@@ -165,6 +176,7 @@ import {
   setChatSecretStoreForTests,
   type ChatSecretScope,
 } from '../chat-secret-store';
+import { secretSafePromptSuggestion } from '../prompt-suggestion';
 import { agentSecretUseTools } from '../secret-tool-runtime';
 import { isRunWithSecretsSupported } from '../feature-gate';
 import { stopRunningSecretCommands } from '../running-commands';
@@ -190,6 +202,9 @@ import {
 import { ChatSecretStorageBackstop } from '../storage-redaction';
 import { quoteDotenvValue, secretsFileText } from '../secrets-file-format';
 import { writePrivateFileAtomically } from '../private-file';
+import type { WorkerFilesystemDocumentBytesReadResult } from '@canopy/protocol/canopy-core';
+import { readFilesystemDocumentBytesChunk } from '@canopy/core-runtime/node';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { registerFilePreviewHandlers } from '../../ipc/file-preview';
@@ -221,6 +236,20 @@ import type {
   FileWriteOutput,
 } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import { isCanopyAuthFailureEventData } from '@canopy/protocol/auth-recovery';
+import { RemoteControlFileReadRangeReplySchema } from '@canopy/protocol/remote-control/file-read-range';
+import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
+import { resetChatStateServiceForTests } from '../../services/chat-state-service';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+
+/**
+ * The compiled rows less the two chat writer rows, as a host that keeps chats
+ * in process reads them: Electron main writes its own chats.
+ */
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) =>
+    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
+);
 import {
   isAiCreditsNoBillingSourceEventData,
   isAiCreditsRoutingStatusEventData,
@@ -971,8 +1000,13 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual(page);
     // Ended (closed or archived): its values go, and a restored chat with
     // the same id reads nothing.
+    expect(await secretSafePromptSuggestion(ended, 'Now ship it')).toBe(
+      'Now ship it',
+    );
     await timed.endChat(ended);
     expect(timed.valuesForgotten(ended)).toBe(true);
+    // A next prompt suggestion repeating its values would no longer redact.
+    expect(await secretSafePromptSuggestion(ended, 'Now ship it')).toBeNull();
     expect(await secretSafeTaskOutput(page, undefined, ended)).toEqual({
       status: 'not_found',
     });
@@ -983,6 +1017,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     now += CHAT_SECRET_TTL_MS + 1;
     await timed.sweepExpired();
     expect(timed.valuesForgotten(scope)).toBe(true);
+    expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
     expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual({
       status: 'not_found',
     });
@@ -990,6 +1025,9 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     const never = { ...scope, chatId: 'chat-never' };
     expect(timed.valuesForgotten(never)).toBe(false);
     expect(await secretSafeTaskOutput(page, undefined, never)).toEqual(page);
+    // A next prompt suggestion is withheld in every chat while any chat's
+    // values were forgotten lately: a fork may still hold one in context.
+    expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBeNull();
     expect(await secretSafeTaskOutput(page, undefined, {})).toEqual({
       status: 'not_found',
     });
@@ -999,6 +1037,16 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     expect(reopened.valuesForgotten(scope)).toBe(true);
     expect(reopened.valuesForgotten(ended)).toBe(true);
     expect(reopened.valuesForgotten(never)).toBe(false);
+    // Seven days on, a chat that never held a value is offered one again.
+    now += CHAT_SECRET_TTL_MS + 1;
+    expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    // A later loss in a chat forgotten long ago opens the window again.
+    await timed.put(scope, { API_TOKEN: 'canary-second-value' });
+    now += CHAT_SECRET_TTL_MS + 1;
+    await timed.sweepExpired();
+    expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBeNull();
   });
 
   it("marks a chat whose value went without the sweep, and one holding a retired value past its expiry, and stays closed when its record can't be read (CAN-9622)", async () => {
@@ -1052,8 +1100,10 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
       'forgotten-transient',
       'chat-secrets-forgotten.json',
     );
+    // Version 1 still, so an earlier release reads it back after a rollback.
     expect(JSON.parse(readFileSync(record, 'utf8'))).toMatchObject({
       version: 1,
+      datedLosses: true,
       records: [{ scope: marked }],
     });
     // The record can't be read once (an I/O error, not its contents): the
@@ -2251,6 +2301,323 @@ describe('WriteSecretsFile', () => {
 
   it('refuses a dotenv value holding a carriage return', () => {
     expect(() => quoteDotenvValue('canary\r\nvalue')).toThrow('json or raw');
+  });
+
+  it('withholds a next prompt suggestion that repeats a value, or one a value could be left in', async () => {
+    expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBe(
+      'deploy now',
+    );
+    // One that repeats a value is of no use: it is withheld, not redacted.
+    expect(
+      await secretSafePromptSuggestion(scope, `deploy with ${CANARY}`),
+    ).toBeNull();
+    // A suggestion is trimmed: a value stored with whitespace around it
+    // could be repeated bare, past what redaction matches.
+    const spaced = { ...scope, chatId: 'chat-spaced' };
+    await store.put(spaced, { LEAD: '  canary-lead-value' });
+    expect(
+      await secretSafePromptSuggestion(scope, 'use canary-lead-value'),
+    ).toBeNull();
+    // Or encoded, as hex of its trimmed bytes.
+    expect(
+      await secretSafePromptSuggestion(
+        scope,
+        `use ${Buffer.from('canary-lead-value').toString('hex')}`,
+      ),
+    ).toBeNull();
+    // So could a value spanning lines, repeated whole once trimmed, as
+    // stored or encoded.
+    const multiline = { ...scope, chatId: 'chat-multiline' };
+    await store.put(multiline, { CERT: '  cert-line-one\ncert-line-two  ' });
+    expect(
+      await secretSafePromptSuggestion(
+        scope,
+        `use ${Buffer.from('cert-line-one\ncert-line-two').toString('base64')}`,
+      ),
+    ).toBeNull();
+    // Or encoded and wrapped across lines.
+    const wrapped = Buffer.from('cert-line-one\ncert-line-two')
+      .toString('base64')
+      .replace(/(.{8})/g, '$1\n');
+    expect(
+      await secretSafePromptSuggestion(scope, `use\n${wrapped}`),
+    ).toBeNull();
+    // Or wrapped with escaped line breaks, as in JSON.
+    expect(
+      await secretSafePromptSuggestion(
+        scope,
+        `use ${Buffer.from('canary-lead-value')
+          .toString('base64')
+          .replace(/(.{8})/g, '$1\\n')}`,
+      ),
+    ).toBeNull();
+    // As could one too short to match once trimmed.
+    const trimmed = { ...scope, chatId: 'chat-trimmed' };
+    await store.put(spaced, { LEAD: 'canary-lead-value-2' });
+    await store.put(trimmed, { PAD: '  ab  ' });
+    expect(store.hasUnredactableValues()).toBe(false);
+    expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBeNull();
+    // Another chat's value too short to redact could be in it, checked on a
+    // store holding nothing else that withholds.
+    const short = storeAt('short');
+    setChatSecretStoreForTests(short);
+    await short.put(scope, { API_TOKEN: CANARY });
+    expect(await secretSafePromptSuggestion(scope, 'deploy with abc')).toBe(
+      'deploy with abc',
+    );
+    const other = { ...scope, chatId: 'chat-short' };
+    await short.put(other, { TINY: 'abc' });
+    expect(short.hasUnredactableValues()).toBe(true);
+    expect(
+      await secretSafePromptSuggestion(scope, 'deploy with abc'),
+    ).toBeNull();
+    // So could any value of a damaged store.
+    writeFileSync(join(dir, 'store', 'chat-secrets.json'), '{ not json');
+    const damaged = storeAt('store');
+    setChatSecretStoreForTests(damaged);
+    await damaged.ensureLoaded();
+    expect(damaged.isDamaged()).toBe(true);
+    expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBeNull();
+    // Repaired by an unrelated secret, its lost values may still be in an
+    // agent's context: suggestions stay withheld for the window.
+    await damaged.put(
+      { ...scope, chatId: 'chat-repair' },
+      { FRESH: 'canary-repair-value' },
+    );
+    expect(damaged.isDamaged()).toBe(false);
+    expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBeNull();
+  });
+
+  it("records a damaged store's loss before any write replaces it", async () => {
+    const before = storeAt('damaged-sweep');
+    await before.put(scope, { API_TOKEN: CANARY });
+    writeFileSync(
+      join(dir, 'damaged-sweep', 'chat-secrets.json'),
+      '{ not json',
+    );
+    const damaged = storeAt('damaged-sweep');
+    setChatSecretStoreForTests(damaged);
+    await damaged.ensureLoaded();
+    expect(damaged.isDamaged()).toBe(true);
+    // The sweep rewrites the store; its lost values stay covered after.
+    await damaged.sweepExpired();
+    const restarted = storeAt('damaged-sweep');
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(restarted.isDamaged()).toBe(false);
+    expect(
+      await secretSafePromptSuggestion(
+        { ...scope, chatId: 'chat-unrelated' },
+        'Now ship it',
+      ),
+    ).toBeNull();
+  });
+
+  it("dates an earlier release's forgotten records at the upgrade, once", async () => {
+    let now = 50 * CHAT_SECRET_TTL_MS;
+    mkdirSync(join(dir, 'upgraded'), { recursive: true });
+    writeFileSync(
+      join(dir, 'upgraded', 'chat-secrets-forgotten.json'),
+      `${JSON.stringify({
+        version: 1,
+        records: [{ scope: { ...scope, chatId: 'chat-old' }, at: 1 }],
+      })}\n`,
+    );
+    const unrelated = { ...scope, chatId: 'chat-unrelated' };
+    const upgraded = storeAt('upgraded', { now: () => now });
+    setChatSecretStoreForTests(upgraded);
+    await upgraded.ensureLoaded();
+    // Its time can't be trusted: the window runs from the upgrade.
+    expect(
+      await secretSafePromptSuggestion(unrelated, 'Now ship it'),
+    ).toBeNull();
+    // Written back dated, in the version an earlier release still reads.
+    expect(
+      JSON.parse(
+        readFileSync(
+          join(dir, 'upgraded', 'chat-secrets-forgotten.json'),
+          'utf8',
+        ),
+      ),
+    ).toMatchObject({ version: 1, datedLosses: true, records: [{ at: now }] });
+    // So a restart keeps that date rather than renew it.
+    now += CHAT_SECRET_TTL_MS + 1;
+    const restarted = storeAt('upgraded', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+  });
+
+  it('dates values held only in memory as lost at the next start', async () => {
+    let now = 1_000_000;
+    const session = storeAt('memory-held', { now: () => now });
+    setChatSecretStoreForTests(session);
+    const memory = { ...scope, chatId: 'chat-memory' };
+    await session.put(memory, { API_TOKEN: CANARY }, { sessionOnly: true });
+    // Another under a new name writes nothing more.
+    await session.put(memory, { OTHER: OTHER_CANARY }, { sessionOnly: true });
+    now += CHAT_SECRET_TTL_MS + 1;
+    const restarted = storeAt('memory-held', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    const unrelated = { ...scope, chatId: 'chat-unrelated' };
+    expect(
+      await secretSafePromptSuggestion(unrelated, 'Now ship it'),
+    ).toBeNull();
+    // Dated at that start and written back, so a later start, with no write
+    // between, keeps that date rather than renew it.
+    now += CHAT_SECRET_TTL_MS + 1;
+    const again = storeAt('memory-held', { now: () => now });
+    setChatSecretStoreForTests(again);
+    await again.ensureLoaded();
+    expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+  });
+
+  it('stops marking a chat held in memory once its last memory-only value goes, though it keeps others', async () => {
+    let now = 1_000_000;
+    const session = storeAt('memory-mixed', { now: () => now });
+    setChatSecretStoreForTests(session);
+    const mixed = { ...scope, chatId: 'chat-mixed' };
+    await session.put(mixed, { API_TOKEN: CANARY }, { sessionOnly: true });
+    now += CHAT_SECRET_TTL_MS / 2;
+    await session.put(mixed, { OTHER: OTHER_CANARY });
+    now += CHAT_SECRET_TTL_MS / 2 + 1;
+    // The memory-only value goes; the chat keeps the other.
+    await session.sweepExpired();
+    const lostAt = now;
+    now += CHAT_SECRET_TTL_MS / 2;
+    const restarted = storeAt('memory-mixed', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    // The loss is dated by the sweep, not by a start after it.
+    now = lostAt + CHAT_SECRET_TTL_MS + 1;
+    const unrelated = { ...scope, chatId: 'chat-unrelated' };
+    expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+  });
+
+  it('treats a store gone while its registrations file is left as lost, though no file was registered', async () => {
+    const before = storeAt('store-gone');
+    await before.put(scope, { API_TOKEN: CANARY });
+    expect(
+      readFileSync(join(dir, 'store-gone', 'secret-file-paths.json'), 'utf8'),
+    ).toContain('"files":[]');
+    rmSync(join(dir, 'store-gone', 'chat-secrets.json'));
+    const gone = storeAt('store-gone');
+    setChatSecretStoreForTests(gone);
+    await gone.ensureLoaded();
+    expect(gone.isDamaged()).toBe(true);
+    expect(
+      await secretSafePromptSuggestion(
+        { ...scope, chatId: 'chat-unrelated' },
+        'Now ship it',
+      ),
+    ).toBeNull();
+  });
+
+  it("records a loss when a replace installs over a lost secrets file's values", async () => {
+    let now = 1_000_000;
+    const file = join(realpathSync(root), '.env.lost-replaced');
+    const before = storeAt('lost-replaced', { now: () => now });
+    await before.put(scope, { API_TOKEN: CANARY });
+    await before.registerSecretFile(scope, file, [
+      { name: 'API_TOKEN', value: CANARY },
+    ]);
+    writeFileSync(
+      join(dir, 'lost-replaced', 'chat-secrets.json'),
+      '{ not json',
+    );
+    const damaged = storeAt('lost-replaced', { now: () => now });
+    setChatSecretStoreForTests(damaged);
+    await damaged.ensureLoaded();
+    await damaged.put(scope, { API_TOKEN: 'canary-provided-again' });
+    expect(damaged.secretFileValuesLost(file)).toBe(true);
+    // Long after the damage, the replace drops the lost values from
+    // redaction's reach: a loss then, so the window runs from it.
+    now += CHAT_SECRET_TTL_MS + 1;
+    await damaged.registerSecretFile(
+      scope,
+      file,
+      [{ name: 'API_TOKEN', value: 'canary-provided-again' }],
+      { replace: true },
+    );
+    await damaged.keepOnlySecretFileValues(file, [
+      { name: 'API_TOKEN', value: 'canary-provided-again' },
+    ]);
+    expect(damaged.secretFileValuesLost(file)).toBe(false);
+    const unrelated = { ...scope, chatId: 'chat-unrelated' };
+    expect(
+      await secretSafePromptSuggestion(unrelated, 'Now ship it'),
+    ).toBeNull();
+    // Durably: a restart keeps it.
+    const restarted = storeAt('lost-replaced', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(
+      await secretSafePromptSuggestion(unrelated, 'Now ship it'),
+    ).toBeNull();
+  });
+
+  it('keeps the loss of a lost secrets file another chat replaces with the chat whose values they were', async () => {
+    let now = 1_000_000;
+    const file = join(realpathSync(root), '.env.lost-taken');
+    const owner = { ...scope, chatId: 'chat-owner' };
+    const taker = { ...scope, chatId: 'chat-taker' };
+    const before = storeAt('lost-taken', { now: () => now });
+    await before.put(owner, { API_TOKEN: CANARY });
+    await before.registerSecretFile(owner, file, [
+      { name: 'API_TOKEN', value: CANARY },
+    ]);
+    writeFileSync(join(dir, 'lost-taken', 'chat-secrets.json'), '{ not json');
+    const damaged = storeAt('lost-taken', { now: () => now });
+    setChatSecretStoreForTests(damaged);
+    await damaged.ensureLoaded();
+    await damaged.put(taker, { API_TOKEN: 'canary-taken-over' });
+    await damaged.registerSecretFile(
+      taker,
+      file,
+      [{ name: 'API_TOKEN', value: 'canary-taken-over' }],
+      { replace: true },
+    );
+    await damaged.keepOnlySecretFileValues(file, [
+      { name: 'API_TOKEN', value: 'canary-taken-over' },
+    ]);
+    // Past the store-wide window, the owner's own loss still withholds.
+    now += CHAT_SECRET_TTL_MS + 1;
+    expect(damaged.valuesForgotten(owner)).toBe(true);
+    expect(await secretSafePromptSuggestion(owner, 'Now ship it')).toBeNull();
+    const restarted = storeAt('lost-taken', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(restarted.valuesForgotten(owner)).toBe(true);
+  });
+
+  it('dates a session-only loss by when it happened, so a restart does not reopen the window', async () => {
+    let now = 1_000_000;
+    const session = storeAt('session', { now: () => now });
+    setChatSecretStoreForTests(session);
+    const memory = { ...scope, chatId: 'chat-memory' };
+    await session.put(memory, { API_TOKEN: CANARY }, { sessionOnly: true });
+    now += CHAT_SECRET_TTL_MS + 1;
+    await session.sweepExpired();
+    const unrelated = { ...scope, chatId: 'chat-unrelated' };
+    expect(
+      await secretSafePromptSuggestion(unrelated, 'Now ship it'),
+    ).toBeNull();
+    // A week on, a later write and a restart leave the old loss old.
+    now += CHAT_SECRET_TTL_MS + 1;
+    await session.put(unrelated, { OTHER: OTHER_CANARY });
+    const restarted = storeAt('session', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
+      'Now ship it',
+    );
   });
 
   it('fails closed when the store is damaged: tools refuse and lost files are withheld', async () => {
@@ -4583,6 +4950,154 @@ describe('the file a scoped view checks (CAN-7244)', () => {
   });
 });
 
+// A paired phone downloads a file range by range (file:read-range). A range
+// is withheld wherever the file's text or byte view would be, including a
+// value that crosses a range boundary or is Base64 wrapped across lines.
+// A paired phone's download ranges, read through
+// worker.filesystem.documentBytes.read by the real desktop runtime.
+describe('file downloads for phones (file:read-range)', () => {
+  const MiB = 1024 * 1024;
+  const range = async (
+    absolutePath: string,
+    offset: number,
+    version?: string,
+  ): Promise<unknown> =>
+    RemoteControlFileReadRangeReplySchema.parse(
+      await handlers.get(IPC_CHANNELS.fileReadRange)?.(
+        { sender: { id: 7 } },
+        {
+          absolutePath,
+          workspaceTarget: {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+          },
+          offset,
+          length: MiB,
+          ...(version !== undefined && { version }),
+        },
+      ),
+    );
+
+  beforeEach(() => {
+    const fileRoot = {
+      repoId: 'repo',
+      repoName: 'repo',
+      absolutePath: realpathSync(root),
+      rootKind: 'git-repo' as const,
+      gitAware: true,
+      excludedDescendantRoots: [],
+    };
+    jest.mocked(getFileBrowserRoots).mockResolvedValue({
+      roots: [fileRoot],
+      rootMap: new Map([['repo', fileRoot]]),
+    });
+    registerFilePreviewHandlers(
+      createDesktopRuntime({
+        shutdownTimeoutMs: 1_000,
+        // Exercise the real byte reader with this secret store's fixture.
+        // The route suite separately exercises lease and catalog admission.
+        daemonDocumentBytesRoute: () => ({
+          readDocumentBytesChunk: async (
+            params,
+            { caller },
+            { sender },
+          ): Promise<WorkerFilesystemDocumentBytesReadResult> => {
+            expect(caller.clientInstanceId).toBe(`remote-bridge:${sender.id}`);
+            expect(params.maxFileBytes).toBe(100 * MiB);
+            return (
+              await readFilesystemDocumentBytesChunk({
+                ...params,
+                roots: [
+                  { id: fileRoot.repoId, absolutePath: fileRoot.absolutePath },
+                ],
+              })
+            ).result;
+          },
+          readDocumentBytes: (): Promise<never> =>
+            Promise.reject(new Error('Unexpected whole-file read')),
+          dispose: (): void => undefined,
+        }),
+      }),
+      () =>
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 7 }, [
+          'worker.filesystem.read',
+        ]),
+    );
+  });
+
+  it('downloads a clean binary file in ranges of one version', async () => {
+    const payload = randomBytes(2 * MiB + 12_345);
+    const path = join(realpathSync(root), 'clip.mp4');
+    writeFileSync(path, payload);
+    const parts: Buffer[] = [];
+    let version: string | undefined;
+    for (let offset = 0; offset < payload.length; ) {
+      const reply = await range(path, offset, version);
+      expect(reply).toMatchObject({
+        kind: 'bytes',
+        offset,
+        sizeBytes: payload.length,
+        ...(version !== undefined && { version }),
+      });
+      const {
+        content,
+        returnedBytes,
+        version: current,
+      } = reply as {
+        content: string;
+        returnedBytes: number;
+        version: string;
+      };
+      expect(returnedBytes).toBeGreaterThan(0);
+      expect(returnedBytes).toBeLessThanOrEqual(MiB);
+      parts.push(Buffer.from(content, 'base64'));
+      version = current;
+      offset += returnedBytes;
+    }
+    expect(parts).toHaveLength(3);
+    expect(Buffer.concat(parts).equals(payload)).toBe(true);
+    await expect(range(path, payload.length, version)).resolves.toMatchObject({
+      kind: 'bytes',
+      returnedBytes: 0,
+    });
+  });
+
+  it('returns changed when the pinned version no longer matches', async () => {
+    const path = join(realpathSync(root), 'download.bin');
+    writeFileSync(path, 'before');
+    const first = RemoteControlFileReadRangeReplySchema.parse(
+      await range(path, 0),
+    );
+    if (first.kind !== 'bytes') throw new Error('Expected the first range');
+    writeFileSync(path, 'after');
+    await expect(range(path, 1, first.version)).resolves.toEqual({
+      kind: 'changed',
+    });
+  });
+
+  it('answers hidden for every range a value crosses', async () => {
+    const path = join(realpathSync(root), 'dump.bin');
+    const body = Buffer.alloc(2 * MiB, 0x2e);
+    Buffer.from(CANARY).copy(body, MiB - 10);
+    writeFileSync(path, body);
+    await expect(range(path, 0)).resolves.toEqual({ kind: 'hidden' });
+    await expect(range(path, MiB)).resolves.toEqual({ kind: 'hidden' });
+  });
+
+  it('answers hidden for a value Base64 wrapped across lines', async () => {
+    const long = `canary-long-${'b7'.repeat(150)}-value`;
+    await store.put(scope, { LONG_TOKEN: long });
+    const wrapped = (
+      Buffer.from(long)
+        .toString('base64')
+        .match(/.{1,76}/g) ?? []
+    ).join('\n');
+    const path = join(realpathSync(root), 'export.log');
+    writeFileSync(path, `header\n${wrapped}\nfooter\n`);
+    await expect(range(path, 0)).resolves.toEqual({ kind: 'hidden' });
+  });
+});
+
 describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
   // A fake GitHub token: `ghp_` and 36 characters.
   const TOKEN = `ghp_${'A1b2C3d4E5'.repeat(3)}x9Y8z7`;
@@ -5334,6 +5849,13 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     };
     const dataDir = process.env.CANOPY_DATA_DIR;
     process.env.CANOPY_DATA_DIR = join(dir, 'data');
+    // CAN-6995: main's terminal transcript sync reads and writes the chat
+    // through main's chat state, which exists only on a host that keeps
+    // chats in process; the compiled rows refuse its construction.
+    const chats = createChatStateServiceFixture({
+      ownershipRows: IN_PROCESS_CHAT_ROWS,
+    });
+    resetChatStateServiceForTests(chats.service);
     try {
       // The CLI's own log, read as hooks fire: the failed Edit's call comes
       // in one sync and its result in the next, after a line caught half
@@ -5501,6 +6023,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         .sort((a, b) => b - a);
       expect([helper, step]).toEqual([sdk.length * 2, loop.length]);
     } finally {
+      resetChatStateServiceForTests();
+      await chats.dispose();
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
     }

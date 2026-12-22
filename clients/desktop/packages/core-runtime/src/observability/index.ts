@@ -78,15 +78,22 @@ export type {
 export {
   AuditEventJournal,
   type AuditEventFeed,
+  type AuditFeedEvent,
   type AuditJournalItem,
   type AuditJournalReplay,
 } from './audit-event-journal';
 export {
+  createAuditEventsStreamHandler,
   createCoreObservabilityHandlers,
+  type AuditEventSource,
   type CoreObservabilityHandlerOptions,
   type CoreObservabilityHandlers,
   type ObservabilityReadModel,
 } from './handlers';
+export {
+  PublishedAuditFeed,
+  type PublishedAuditBatch,
+} from './published-audit-feed';
 export {
   contentFreeSessionDiagnostic,
   contentFreeSessionDiagnosticLine,

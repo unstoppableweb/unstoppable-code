@@ -64,6 +64,10 @@ export interface QueuedMessageBubbleProps {
   readonly onCancel?: () => void;
   /** Opens the editor from the Edit badge or a double-click on the bubble. */
   readonly onEdit?: MessageEditHandler;
+  /** Moves this queued message one slot earlier in the queue. */
+  readonly onMoveUp?: () => void;
+  /** Moves this queued message one slot later in the queue. */
+  readonly onMoveDown?: () => void;
   /** Interrupt: stops the running turn so this message sends now. */
   readonly onForce?: () => void;
   readonly onSteer?: () => void;
@@ -87,6 +91,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   attachment,
   onCancel,
   onEdit,
+  onMoveUp,
+  onMoveDown,
   onForce,
   onSteer,
   onRetry,
@@ -167,6 +173,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
             <QueuedMessageActions
               placement="corner"
               variant="badge"
+              onMoveUp={onMoveUp}
+              onMoveDown={onMoveDown}
               onEdit={onEdit}
               onCancel={onCancel}
               editLocked={message.editLocked}

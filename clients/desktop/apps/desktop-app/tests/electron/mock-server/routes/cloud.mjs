@@ -686,11 +686,17 @@ const SHARED_PIPELINES = [
   },
 ];
 
+const MARKETPLACE_SHARED_SKILL_RAW =
+  '---\nname: Marketplace Review Skill\ndescription: Reviews a release before publishing.\n---\n\n# Review\n';
+
 const MARKETPLACE_SHARED_SKILL = {
   id: 'marketplace-review-skill',
   name: 'Marketplace Review Skill',
   description: 'Reviews a release before publishing.',
-  contentHash: 'sha256:marketplace-review-skill',
+  // Bare SHA-256 hex: CatalogSkillShareLinkSchema requires /^[a-f0-9]{64}$/.
+  contentHash: createHash('sha256')
+    .update(MARKETPLACE_SHARED_SKILL_RAW)
+    .digest('hex'),
   shareScope: 'organization',
   owner: { type: 'organization', id: 'org-e2e', name: 'E2E Organization' },
   createdBy: {
@@ -703,8 +709,7 @@ const MARKETPLACE_SHARED_SKILL = {
   canUpdate: true,
   canDelete: true,
   publicShare: null,
-  rawSkill:
-    '---\nname: Marketplace Review Skill\ndescription: Reviews a release before publishing.\n---\n\n# Review\n',
+  rawSkill: MARKETPLACE_SHARED_SKILL_RAW,
 };
 
 const MARKETPLACE_SHARED_COLLECTION = {
@@ -4836,7 +4841,8 @@ export async function handleCloudRequest(request, response, url) {
       id: randomUUID(),
       name,
       description: '',
-      contentHash: `sha256:${createHash('sha256').update(rawSkill).digest('hex')}`,
+      // Bare SHA-256 hex: CatalogSkillShareLinkSchema requires /^[a-f0-9]{64}$/.
+      contentHash: createHash('sha256').update(rawSkill).digest('hex'),
       shareScope: 'private',
       owner: { type: 'user', id: CLOUD_ACCOUNT.id, name: CLOUD_ACCOUNT.name },
       rawSkill,

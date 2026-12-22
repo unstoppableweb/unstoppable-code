@@ -6,6 +6,7 @@ import {
 import {
   cloudAccountRouteIdentity,
   readCloudAccountRecord,
+  type CloudAccountRecord,
 } from '@canopy/core-runtime/node/cloud-account/record';
 import {
   CloudAccountEntryJsonSchema,
@@ -36,6 +37,10 @@ export interface DaemonCloudAccountClient {
     readonly runtimeId?: string;
     readonly daemonEpoch?: string;
   };
+  /** The operations this connection was offered at its handshake. */
+  readonly manifest?: {
+    has(kind: 'operations', name: string): boolean;
+  };
   query(
     name: 'core.integration.cloudAccount.custody.get',
     params: { readonly endpointAuthority?: string },
@@ -63,6 +68,15 @@ export interface DaemonCloudAccountSession {
 
 /** The app's sign-in as the route sees it: a whole entry, or signed out. */
 export type ClientCloudAccountEntry = { readonly apiKey: string } | null;
+
+/** Live custody state reconciled for one daemon instance (CAN-9909). */
+export type DaemonCloudAccountCustodyBinding =
+  | { readonly kind: 'signed_out' }
+  | {
+      readonly kind: 'signed_in';
+      readonly routeIdentity: string;
+      readonly credentialGeneration: number;
+    };
 
 export function cloudAccountCredentialDigest(apiKey: string): string {
   return createHash('sha256').update(apiKey, 'utf8').digest('hex');
@@ -147,14 +161,51 @@ function holdsSignIn(
   );
 }
 
-/** The sign-in provisioning follows: its credential and route identity. */
+/**
+ * A local comparison only. Never send the entry or its fingerprint on a
+ * helper instruction. Store confirmations and loss handoffs are not policy.
+ */
+export function connectorReadAccountFingerprint(
+  record: CloudAccountRecord | null,
+): string {
+  if (!record) return 'empty';
+  const { entry: fields } = record;
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        record.apiKey,
+        record.authMode,
+        record.credentialSource,
+        record.serverApiKeyId,
+        record.accountId,
+        record.personalOrganizationId,
+        record.organizationIds,
+        record.enforcedSettings,
+        record.modelPolicyEnforcementUnavailable,
+        record.modelGatewayEnforcementUnavailable,
+        fields.personalModelGateway,
+        fields.personalModelGateways,
+        fields.personalModelGatewayEnforcementUnavailable,
+        fields.personalModelGatewayConfig,
+        fields.organizationModelGatewayConfigs,
+      ]),
+    )
+    .digest('hex');
+}
+
+/** A same-key policy change also needs reconciliation. */
 interface Target {
+  readonly enforcement: string;
   readonly digest: string | null;
   readonly identity?: string;
 }
 
 function sameTarget(a: Target, b: Target): boolean {
-  return a.digest === b.digest && a.identity === b.identity;
+  return (
+    a.digest === b.digest &&
+    a.identity === b.identity &&
+    a.enforcement === b.enforcement
+  );
 }
 
 interface SignIn {
@@ -218,6 +269,8 @@ interface Owner {
   heldDigest: string | null | undefined;
   /** Why the owner's last custody read or write could not reconcile. */
   cause?: UnreconciledCause;
+  /** The daemon's closed reason for `custody_unavailable`, when it sent one. */
+  custodyReason?: CloudAccountCustodyView['unavailableReason'];
 }
 
 /**
@@ -252,6 +305,20 @@ export const DAEMON_ACCOUNT_ADMISSION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 const PROVISION_ATTEMPTS = 3;
 /** Re-asks after a timeout; the daemon's probe deadline is 15 s plus billing. */
 const VERIFICATION_FOLLOW_UPS = 2;
+
+/** Whether this connection was offered the custody read, as the peer's is. */
+function offersCustodyRead(client: DaemonCloudAccountClient): boolean {
+  try {
+    return (
+      client.manifest?.has(
+        'operations',
+        'core.integration.cloudAccount.custody.get',
+      ) === true
+    );
+  } catch {
+    return false;
+  }
+}
 
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -368,6 +435,18 @@ export function createDaemonCloudAccountRoute(options: {
     client: DaemonCloudAccountClient,
     identity: string,
   ): Promise<string | undefined>;
+  /**
+   * Reads live custody from an observed session matching `client`'s daemon
+   * instance (`runtimeId` + `daemonEpoch`) and returns the bound custody
+   * snapshot only when it currently matches `entry` and the route's reconciled
+   * target (`signed_out` for positively confirmed empty/inactive custody, or
+   * `signed_in` with `routeIdentity` and `credentialGeneration`). Returns
+   * undefined on any mismatch, pending transition, wrong daemon, or outage.
+   */
+  currentCustodyBinding(
+    client: DaemonCloudAccountClient,
+    entry: ClientCloudAccountEntry,
+  ): Promise<DaemonCloudAccountCustodyBinding | undefined>;
   /** Settles queued provisioning; tests and quit. */
   idle(): Promise<void>;
 } {
@@ -399,7 +478,7 @@ export function createDaemonCloudAccountRoute(options: {
    */
   const landable = new Set<LandableWrite>();
   /** The cause last logged; any reconciliation clears it, so a recurrence logs. */
-  let warnedCause: UnreconciledCause | undefined;
+  let warnedCause: string | undefined;
 
   function inTransit<T>(
     client: DaemonCloudAccountClient,
@@ -539,6 +618,7 @@ export function createDaemonCloudAccountRoute(options: {
   function targetOf(entry: ClientCloudAccountEntry): Target {
     const record = entry && readCloudAccountRecord(entry);
     return {
+      enforcement: connectorReadAccountFingerprint(record),
       digest: entry?.apiKey.trim()
         ? cloudAccountCredentialDigest(entry.apiKey)
         : null,
@@ -857,17 +937,31 @@ export function createDaemonCloudAccountRoute(options: {
       return;
     }
     if (!alive(owner)) return;
+    // Only the proven peer's session is offered the custody operations; any
+    // other session's client refuses before a request. That says nothing
+    // about custody, and taking over `warnedCause` would alternate it with
+    // the peer's real cause on every pass. The peer check warns for itself.
+    // A refusal on a session that was offered custody still logs.
+    if (
+      failure instanceof CanopyClientError &&
+      failure.payload.kind === 'capability_unavailable' &&
+      !offersCustodyRead(owner.client)
+    )
+      return;
     const cause =
       owner.cause ??
       (failure instanceof RequestTimedOut ? 'timed_out' : 'failed');
-    if (cause === warnedCause) return;
-    warnedCause = cause;
     const detail =
       cause === 'failed'
         ? `: ${failure instanceof CanopyClientError ? failure.payload.kind : failure instanceof Error ? failure.name : typeof failure}`
-        : '';
+        : cause === 'custody_unavailable' && owner.custodyReason
+          ? `: ${owner.custodyReason}`
+          : '';
+    const named = `${cause}${detail}`;
+    if (named === warnedCause) return;
+    warnedCause = named;
     options.warn?.(
-      `[cloud-account] this sign-in did not reach the daemon (${cause}${detail}); the next connection retries`,
+      `[cloud-account] this sign-in did not reach the daemon (${named}); the next connection retries`,
     );
   }
 
@@ -882,6 +976,7 @@ export function createDaemonCloudAccountRoute(options: {
       view.state === 'unavailable'
         ? 'custody_unavailable'
         : 'endpoint_mismatch';
+    owner.custodyReason = view.unavailableReason;
     return true;
   }
 
@@ -1168,6 +1263,69 @@ export function createDaemonCloudAccountRoute(options: {
           view.credentialDigest === wanted?.digest
           ? JSON.stringify([identity, fenceOf(view)])
           : undefined;
+      }
+      return undefined;
+    },
+    async currentCustodyBinding(
+      given,
+      entry,
+    ): Promise<DaemonCloudAccountCustodyBinding | undefined> {
+      if (!options.selected || !wanted) return undefined;
+      const expectedTarget = targetOf(entry);
+      if (!sameTarget(wanted, expectedTarget) || rejected(entry))
+        return undefined;
+      const client = own(given);
+      if (!client) return undefined;
+      const endpointAuthority = options.endpointAuthority();
+      for (const [session, held] of sessions) {
+        const owner = held.owner;
+        if (
+          owner === undefined ||
+          usable(session) !== owner.client ||
+          !sameDaemonInstance(owner.client, client)
+        )
+          continue;
+        if (
+          expectedTarget.digest === null &&
+          (owner.outcome !== 'reconciled' || owner.heldDigest !== null)
+        )
+          continue;
+        const view = await readCustody(owner, endpointAuthority).catch(
+          () => undefined,
+        );
+        if (
+          !view ||
+          !readable(view, endpointAuthority) ||
+          usable(session) !== owner.client ||
+          !wanted ||
+          rejected(entry) ||
+          !sameTarget(wanted, expectedTarget)
+        )
+          return undefined;
+        if (expectedTarget.digest === null) {
+          if (
+            owner.outcome !== 'reconciled' ||
+            owner.heldDigest !== null ||
+            view.credentialDigest !== null ||
+            landableAt(endpointAuthority, fenceOf(view).generation)
+          )
+            return undefined;
+          return { kind: 'signed_out' };
+        }
+        if (
+          typeof expectedTarget.identity !== 'string' ||
+          expectedTarget.identity.length === 0 ||
+          !holdsSignIn(view, entry, expectedTarget.digest) ||
+          typeof view.credentialGeneration !== 'number' ||
+          !Number.isInteger(view.credentialGeneration) ||
+          view.credentialGeneration < 1
+        )
+          return undefined;
+        return {
+          kind: 'signed_in',
+          routeIdentity: expectedTarget.identity,
+          credentialGeneration: view.credentialGeneration,
+        };
       }
       return undefined;
     },

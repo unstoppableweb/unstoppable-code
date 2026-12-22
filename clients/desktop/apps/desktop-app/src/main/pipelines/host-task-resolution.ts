@@ -11,6 +11,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
@@ -340,10 +341,10 @@ export async function resolveTask(
   caller?: PipelineHostActionCaller,
   resolveBot: typeof resolveHostBot = resolveHostBot,
   /**
-   * CAN-9022: the caller already admitted the Orchestrator's Primary scope
-   * (`home`) for an automation's own tab; every other caller keeps refusing it.
+   * CAN-10645: chat steps admit a Bot's Primary scope (`home`) by the agent
+   * action's rule, `isBotPrimaryScopeTask`; move-to-group keeps refusing it.
    */
-  primaryScope = false,
+  admitPrimaryScope = false,
 ): Promise<ResolvedTask> {
   if (task.kind === 'bot') {
     const bot = await resolveBot(task.botId, caller);
@@ -352,12 +353,17 @@ export async function resolveTask(
       botId: bot.botId,
       taskId: task.taskId,
     };
-    if (
-      primaryScope &&
-      bot.botId === APP_ADVISOR_BOT_ID &&
-      isBotPrimaryScopeTask(bot.botId, task.taskId)
-    )
-      return { target, scope: { appAdvisor: true } };
+    if (admitPrimaryScope && task.taskId === BOT_PRIMARY_SCOPE_ID) {
+      // The Orchestrator resolves without reading the registry; the rule does.
+      const { ensureBotRegistryLoaded } =
+        await import('../project-discovery/bots/registry');
+      await ensureBotRegistryLoaded();
+    }
+    if (admitPrimaryScope && isBotPrimaryScopeTask(bot.botId, task.taskId))
+      return {
+        target,
+        scope: bot.botId === APP_ADVISOR_BOT_ID ? { appAdvisor: true } : null,
+      };
     const found = await hasWorkEntry(bot.projectId, task.taskId).catch(
       (error: unknown) => {
         throw new HostTaskLookupError(target, error);

@@ -71,6 +71,7 @@ import {
   orderedRows,
   requireAppliedWorktreeInventory as requireAppliedW5WorktreeInventory,
   sidebarGroupItemId,
+  sidebarGroupPinnedIds,
   sidebarGroupRegistryItems,
   type SidebarGroupWorkEntryRow,
 } from '@canopy/core-runtime/node/sidebar-groups/registry-reconcile';
@@ -318,6 +319,7 @@ async function readGroupListSnapshot(
   return navOrderedGroups({
     groups: views.groups,
     order: items.map(sidebarGroupItemId),
+    pinnedIds: sidebarGroupPinnedIds(items),
   });
 }
 
@@ -385,7 +387,10 @@ async function readSnapshot<T>(
     order: items.map(sidebarGroupItemId),
     sortMode: resolved.sortMode,
   };
-  state.groups = navOrderedGroups(state);
+  state.groups = navOrderedGroups({
+    ...state,
+    pinnedIds: sidebarGroupPinnedIds(items),
+  });
   return operation(state);
 }
 
@@ -470,11 +475,19 @@ async function registryTransaction<T>(
 
 /** The same group objects, sorted into left-nav order. */
 function navOrderedGroups(
-  state: Pick<RegistryState, 'groups' | 'order'>,
+  state: Pick<RegistryState, 'groups' | 'order'> & {
+    items?: readonly SidebarGroupItemRow[];
+    pinnedIds?: ReadonlySet<string>;
+  },
 ): SidebarItemGroup[] {
-  const navOrder = orderedSidebarItemGroups(state.groups, state.order).map(
-    (group) => group.id,
-  );
+  const pinnedIds =
+    state.pinnedIds ??
+    (state.items ? sidebarGroupPinnedIds(state.items) : undefined);
+  const navOrder = orderedSidebarItemGroups(
+    state.groups,
+    state.order,
+    pinnedIds,
+  ).map((group) => group.id);
   return [...state.groups].sort(
     (left, right) => navOrder.indexOf(left.id) - navOrder.indexOf(right.id),
   );
@@ -526,7 +539,11 @@ export const sidebarItemGroupsService = {
     scope: SidebarItemGroupScope,
   ): Promise<Array<SidebarItemGroup & { order: number }>> =>
     readSnapshot(scopeSchema.parse(scope), (state) =>
-      orderedSidebarItemGroups(state.groups, state.order),
+      orderedSidebarItemGroups(
+        state.groups,
+        state.order,
+        sidebarGroupPinnedIds(state.items),
+      ),
     ),
   listItems: async (
     input: unknown,

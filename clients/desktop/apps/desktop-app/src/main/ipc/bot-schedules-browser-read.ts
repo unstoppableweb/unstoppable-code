@@ -1,7 +1,8 @@
 /**
- * A custom Bot's schedules for web Remote Control's read-only Bot settings
- * (CAN-10512): `bots:schedules:read`, a thin projection over main's
- * authorized target read, the one the Bots count and the Library use.
+ * A Bot's schedules for web Remote Control's read-only Bot settings
+ * (CAN-10512), the default Bot's included (CAN-10646): `bots:schedules:read`,
+ * a thin projection over main's authorized target read, the one the Bots
+ * count and the Library use.
  *
  * - Only a browser controller's bridge is served, as the host admits only
  *   browsers to the channel (`controller-profile.ts`). This computer's own
@@ -16,11 +17,10 @@ import {
   botScheduleRows,
   type BotScheduleSource,
 } from '@canopy/protocol/bots/bot-schedules';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   RemoteBotSchedulesReadRequestSchema,
   remoteBotScheduleRow,
-  type RemoteBotSchedulesReadReply,
+  type RemoteBotSchedulesReadWireReply,
 } from '@canopy/protocol/remote-control/bot-schedules-read';
 import {
   workflowTargetsBot,
@@ -50,7 +50,7 @@ export interface BotSchedulesBrowserReadDependencies {
   readonly now: () => Date;
 }
 
-const UNREADABLE: RemoteBotSchedulesReadReply = { status: 'unreadable' };
+const UNREADABLE: RemoteBotSchedulesReadWireReply = { status: 'unreadable' };
 
 /**
  * Main's target read, as the Library and the Bots count take it, routed
@@ -79,12 +79,11 @@ export function createBotSchedulesBrowserRead(
 ): (
   event: ReadEvent,
   request: unknown,
-) => Promise<RemoteBotSchedulesReadReply> {
+) => Promise<RemoteBotSchedulesReadWireReply> {
   return async (event, request) => {
     if (!dependencies.isBrowserBridge(event)) return UNREADABLE;
     const parsed = RemoteBotSchedulesReadRequestSchema.safeParse(request);
-    if (!parsed.success || parsed.data.botId === APP_ADVISOR_BOT_ID)
-      return UNREADABLE;
+    if (!parsed.success) return UNREADABLE;
     const { botId } = parsed.data;
     if (!dependencies.isBotsEnabled()) return { status: 'off' };
     try {
@@ -109,7 +108,7 @@ export function registerBotSchedulesBrowserReadHandler(
   dependencies: BotSchedulesBrowserReadDependencies,
 ): void {
   const read = createBotSchedulesBrowserRead(dependencies);
-  registerIpcHandler<[unknown], RemoteBotSchedulesReadReply>(
+  registerIpcHandler<[unknown], RemoteBotSchedulesReadWireReply>(
     IPC_CHANNELS.botsSchedulesRead,
     (event, request) => read(event, request),
   );

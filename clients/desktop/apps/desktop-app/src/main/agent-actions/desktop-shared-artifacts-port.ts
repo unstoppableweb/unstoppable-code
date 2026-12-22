@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
+import {
+  isSharedArtifactSiteRefusalReason,
+  MAX_SHARED_ARTIFACT_BYTES,
+  type SharedArtifactSource,
+} from '@canopy/protocol/shared-artifacts';
 import {
   AgentPortError,
   type AgentSharedArtifactSource,
@@ -49,6 +53,12 @@ import type { SharedArtifactPublisher } from '../shared-artifacts/publish';
  * republish flow. A server `grantRequired` or `not_found` marks the binding
  * refused, only while it still names the grant this call used; a
  * publication clears the mark and refreshes the title.
+ *
+ * Once the call has a bound automation (after check 2), every outcome is
+ * reported for the run it belongs to (CAN-10634): a refusal fails that run
+ * when its workflow ends, and a later publication or unchanged content in
+ * the same run clears it, so a run never reads as a success while its
+ * artifact went stale.
  */
 /** A pipeline execution's stored identity, as the store holds it now. */
 export interface PipelineRunIdentity {
@@ -89,6 +99,17 @@ export interface DesktopSharedArtifactsPortDeps {
     grantId: string,
     artifactTitle: string,
   ) => Promise<void>;
+  /**
+   * A bound run's republish outcome (CAN-10634): the person-facing reason it
+   * wasn't published, or null once it was published or found unchanged.
+   * `executionId` is the pipeline agent step's execution, when the call came
+   * from one.
+   */
+  readonly recordRunRepublish: (
+    automationId: string,
+    executionId: string | undefined,
+    notPublished: string | null,
+  ) => Promise<void>;
   /** `shared_artifact.publish`'s publisher and hosted calls, as the signed-in account. */
   readonly publishDeps: () => AgentPublishDeps;
   /**
@@ -108,6 +129,75 @@ const refused = (
   page === undefined
     ? { status: 'refused', reason }
     : { status: 'refused', reason, page };
+
+/**
+ * A cause the refusal reason alone doesn't say, when the agent's refusal is
+ * deliberately the same for several checks (`grantRequired` keeps them
+ * indistinguishable to the caller) but the person needs a different fix.
+ */
+export type ArtifactNotPublishedCause =
+  | 'otherAccount'
+  | 'otherArtifact'
+  | 'drivenRemotely'
+  | 'sourceUnreadable'
+  | 'serviceFailed';
+
+/**
+ * Why a bound run's artifact wasn't updated, for the person reading its run
+ * (CAN-10634). The agent gets the action's own refusal message; this one
+ * says what the schedule's run didn't do and what to check.
+ */
+export function artifactNotPublishedRunError(
+  reason: SharedArtifactRepublishRefusal,
+  options: {
+    readonly cause?: ArtifactNotPublishedCause;
+    readonly page?: string;
+  } = {},
+): string {
+  const lead = "The shared artifact wasn't updated";
+  switch (options.cause) {
+    case 'otherAccount':
+      return `${lead}: another account is signed in. Sign in with the account that set up this schedule.`;
+    case 'otherArtifact':
+      return `${lead}: the run asked to update a different artifact than the one this schedule keeps updated.`;
+    case 'drivenRemotely':
+      return `${lead}: the run's chat was driven from another computer, which can't update it.`;
+    case 'sourceUnreadable':
+      return `${lead}: the file or folder couldn't be read.`;
+    case 'serviceFailed':
+      return `${lead}: the sharing service couldn't be reached or failed. The next run tries again.`;
+    case undefined:
+      break;
+  }
+  if (isSharedArtifactSiteRefusalReason(reason))
+    return options.page === undefined
+      ? `${lead}: the site folder can't be published as it is.`
+      : `${lead}: the site folder can't be published as it is (${options.page}).`;
+  switch (reason) {
+    case 'notFound':
+      return `${lead}: the file or folder wasn't found in the run's workspace.`;
+    case 'grantRequired':
+      return `${lead}: this schedule can no longer update it. Choose the artifact again in the schedule.`;
+    case 'surface_unavailable':
+      return `${lead}: sharing wasn't available. Check that you're signed in and shared artifacts are on.`;
+    case 'tooLarge':
+      return `${lead}: the content is larger than ${String(MAX_SHARED_ARTIFACT_BYTES / (1024 * 1024))} MiB.`;
+    case 'unsupportedContent':
+      return `${lead}: the content isn't a kind this artifact can show.`;
+    case 'quotaExceeded':
+      return `${lead}: the artifact storage quota is full.`;
+    case 'publicationDisabled':
+      return `${lead}: publishing is turned off on the server right now.`;
+    case 'takenDown':
+      return `${lead}: the artifact was taken down.`;
+    case 'uploadNotReady':
+      return `${lead}: the upload didn't finish.`;
+    default: {
+      const unhandled: never = reason;
+      return unhandled;
+    }
+  }
+}
 
 /** The publisher's key: bounded, printable, derived from the action's key. */
 function publisherKey(
@@ -134,9 +224,15 @@ function refusalOf(error: unknown): {
   readonly reason: SharedArtifactRepublishRefusal;
   readonly grantRefused: boolean;
   readonly page?: string;
+  /** Not a refusal the service named: a transport or unexpected failure. */
+  readonly unexpected?: true;
 } {
   if (!(error instanceof SharedArtifactHostedError))
-    return { reason: 'surface_unavailable', grantRefused: false };
+    return {
+      reason: 'surface_unavailable',
+      grantRefused: false,
+      unexpected: true,
+    };
   // A site folder refusal (CAN-8079): its local detail and failing page.
   if (error.detail !== undefined)
     return {
@@ -153,7 +249,11 @@ function refusalOf(error: unknown): {
     return { reason: 'grantRequired', grantRefused: true };
   if (error.kind === 'invalid_argument')
     return { reason: 'unsupportedContent', grantRefused: false };
-  return { reason: 'surface_unavailable', grantRefused: false };
+  return {
+    reason: 'surface_unavailable',
+    grantRefused: false,
+    unexpected: true,
+  };
 }
 
 /**
@@ -209,21 +309,58 @@ export function createDesktopSharedArtifactsPort(
         !isArtifactRepublishEligible(activity)
       )
         return refused('grantRequired');
+      // From here the run keeps an artifact updated: its outcome is the run's.
+      // Best effort: recording it never changes the action's own answer.
+      const report = async (notPublished: string | null): Promise<void> => {
+        try {
+          await deps.recordRunRepublish(
+            automationId,
+            runtime.pipelineExecutionId,
+            notPublished,
+          );
+        } catch (error) {
+          logMainProcessWarn(
+            `[shared-artifacts] Recording a run's republish outcome failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      };
+      const notPublished = async (
+        reason: SharedArtifactRepublishRefusal,
+        options: {
+          readonly page?: string;
+          readonly cause?: ArtifactNotPublishedCause;
+        } = {},
+      ): Promise<SharedArtifactRepublishOutcome> => {
+        await report(artifactNotPublishedRunError(reason, options));
+        return refused(reason, options.page);
+      };
       // 3. The grant is the binding account's only (D8).
       const accountId = await deps.signedInAccount();
-      if (accountId === null) return refused('surface_unavailable');
-      if (accountId !== binding.accountId) return refused('grantRequired');
+      if (accountId === null) return notPublished('surface_unavailable');
+      if (accountId !== binding.accountId)
+        return notPublished('grantRequired', { cause: 'otherAccount' });
       // 4. Only the bound artifact.
       if (
         request.artifactId !== undefined &&
         request.artifactId !== binding.artifactId
       )
-        return refused('grantRequired');
+        return notPublished('grantRequired', { cause: 'otherArtifact' });
       // 5. The calling chat's own scope; nobody here drives a remote chat's run.
       if (deps.drivenRemotely(runtime.chatId))
-        return refused('surface_unavailable');
-      const resolved = await deps.resolveSource(request.source, runtime);
-      if (!resolved.ok) return refused('notFound');
+        return notPublished('surface_unavailable', { cause: 'drivenRemotely' });
+      let resolved: Awaited<ReturnType<typeof deps.resolveSource>>;
+      try {
+        resolved = await deps.resolveSource(request.source, runtime);
+      } catch (error) {
+        // Not a refusal, so the action still throws, but the run didn't publish.
+        await report(
+          artifactNotPublishedRunError('notFound', {
+            cause: 'sourceUnreadable',
+          }),
+        );
+        throw error;
+      }
+      if (!resolved.ok) return notPublished('notFound');
       // 6. The scheduled republish flow.
       try {
         const outcome = await deps.publisher().republish({
@@ -242,6 +379,7 @@ export function createDesktopSharedArtifactsPort(
               outcome.artifact.title,
             )
             .catch(() => undefined);
+        await report(null);
         return {
           status: outcome.status,
           artifactId: outcome.artifact.id,
@@ -253,7 +391,10 @@ export function createDesktopSharedArtifactsPort(
           await deps
             .markRefused(automationId, binding.grantId)
             .catch(() => undefined);
-        return refused(refusal.reason, refusal.page);
+        return notPublished(refusal.reason, {
+          ...(refusal.page === undefined ? {} : { page: refusal.page }),
+          ...(refusal.unexpected ? { cause: 'serviceFailed' as const } : {}),
+        });
       }
     },
     publish: async (request, idempotencyKey, call) => {
@@ -411,6 +552,14 @@ async function productionPort(): Promise<
         grantId,
         title,
       ),
+    recordRunRepublish: (id, executionId, notPublished) => {
+      getAutomationsService().recordRunArtifactRepublish(
+        id,
+        executionId,
+        notPublished,
+      );
+      return Promise.resolve();
+    },
     publishDeps: () => ({
       publisher,
       updateAudience: async (

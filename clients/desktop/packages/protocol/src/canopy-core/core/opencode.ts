@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { THINKING_LEVELS } from '../../thinking';
 import {
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
@@ -15,16 +16,14 @@ import { inherentOperationErrorSchema } from './shared';
 // ---------------------------------------------------------------------------
 // The managed OpenCode connection on the core (CAN-9909, RC-10 / CAN-3745).
 //
-// Core owns only the `opencodeEnabled` preference write (through its own
-// preferences document, with client-level write admission) and the setup
-// reservation lifecycle: `connect` admits and reserves the setup and saves
-// `opencodeEnabled: false`, `enable` saves `opencodeEnabled: true` for that
-// same setup, and `cancel` and `disconnect` end it. Electron main keeps
-// runtime installation, revocation, provider sign-in, and model/account
-// discovery (worker work core never runs) until a production split agent
-// worker exists. Main also keeps the window that owns each setup, the Remote
-// Control sign-in guards, its live runtime leases, the model registry and
-// the account snapshot. Nothing here calls back into main.
+// Core owns the `opencodeEnabled` preference write (through its own
+// preferences document, with client-level write admission), the setup
+// reservation lifecycle (`connect`, `enable`, `cancel`, `disconnect`), status
+// reads, and managed OpenCode model/account discovery (`models.list`).
+// Electron main keeps runtime installation/downloads, revocation, provider
+// sign-in, window setup ownership, Remote Control sign-in guards, live
+// runtime leases, the model registry, and account snapshot publication.
+// Nothing here calls back into main.
 // ---------------------------------------------------------------------------
 
 /** Only Electron main's own session holds this; windows and other peers never do. */
@@ -59,6 +58,84 @@ export const CoreOpenCodeStatusResultSchema = z.strictObject({
   setupRunning: z.boolean(),
 });
 
+const isoInstant = z.iso.datetime({ offset: true });
+
+export const CoreOpenCodeModelEntrySchema = z.strictObject({
+  id: z.string().min(1).max(512),
+  rawModelId: z.string().min(1).max(512),
+  label: z.string().min(1).max(256),
+  contextWindow: z.number().int().positive().optional(),
+  supportsVision: z.boolean(),
+  supportedThinkingLevels: z.array(z.enum(THINKING_LEVELS)).max(16),
+});
+export type CoreOpenCodeModelEntry = z.output<
+  typeof CoreOpenCodeModelEntrySchema
+>;
+
+const CoreOpenCodeUsageWindowSchema = z.strictObject({
+  id: z.enum(['rolling', 'weekly', 'monthly']),
+  percent: z.number().finite().min(0).max(100),
+  resetsAt: isoInstant,
+});
+
+const CoreOpenCodeAccountUsageSchema = z.union([
+  z.strictObject({
+    status: z.enum([
+      'unsupported',
+      'not-selected',
+      'sign-in-required',
+      'unavailable',
+    ]),
+  }),
+  z.strictObject({
+    status: z.literal('ready'),
+    plan: z.literal('OpenCode Go'),
+    checkedAt: isoInstant,
+    windows: z.array(CoreOpenCodeUsageWindowSchema).length(3),
+  }),
+]);
+
+const CoreOpenCodeAccountSchema = z.strictObject({
+  label: z.string().max(320),
+  method: z.enum(['key', 'oauth', 'external', 'env']),
+  selected: z.boolean(),
+  needsSignIn: z.boolean(),
+  usage: CoreOpenCodeAccountUsageSchema.optional(),
+});
+
+const CoreOpenCodeAccountProviderSchema = z.strictObject({
+  id: z.string().min(1).max(320),
+  name: z.string().max(320),
+  accounts: z.array(CoreOpenCodeAccountSchema).max(50),
+});
+
+export const CoreOpenCodeAccountSnapshotSchema = z.discriminatedUnion(
+  'status',
+  [
+    z.strictObject({
+      status: z.literal('ready'),
+      updatedAt: isoInstant,
+      providers: z.array(CoreOpenCodeAccountProviderSchema).max(50),
+    }),
+    z.strictObject({
+      status: z.literal('unavailable'),
+      updatedAt: isoInstant,
+      providers: z.array(CoreOpenCodeAccountProviderSchema).max(0),
+    }),
+  ],
+);
+export type CoreOpenCodeAccountSnapshot = z.output<
+  typeof CoreOpenCodeAccountSnapshotSchema
+>;
+
+export const CoreOpenCodeModelsResultSchema = z.strictObject({
+  models: z.array(CoreOpenCodeModelEntrySchema).max(5000),
+  accounts: CoreOpenCodeAccountSnapshotSchema.optional(),
+});
+export type CoreOpenCodeModelsResult = z.output<
+  typeof CoreOpenCodeModelsResultSchema
+>;
+
 const openCodeError = CanopyErrorPayloadSchema.extend({
   code: z.enum(CORE_OPENCODE_ERROR_CODES).optional(),
   retry: z.strictObject({ kind: z.literal('never') }),
@@ -80,6 +157,25 @@ export const CORE_OPENCODE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       }),
       result: CoreOpenCodeStatusResultSchema,
       error: inherentOperationErrorSchema(['core.opencode.failed']),
+    }),
+    // Verifies the installed pinned OpenCode runtime and discovers its
+    // connected models and account metadata over a temporary ACP session.
+    'core.opencode.connection.models.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'opencode',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_OPENCODE_GRANT],
+      idempotency: 'inherent',
+      params: z.strictObject({
+        refresh: z.boolean().optional(),
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: CoreOpenCodeModelsResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.opencode.cancelled',
+        'core.opencode.failed',
+      ]),
     }),
   },
 );
@@ -160,6 +256,9 @@ export type CoreOpenCodeQueryName =
   keyof typeof CORE_OPENCODE_QUERY_DEFINITIONS;
 export type CoreOpenCodeInstructionName =
   keyof typeof CORE_OPENCODE_INSTRUCTION_DEFINITIONS;
+export type CoreOpenCodeQueryParams<K extends CoreOpenCodeQueryName> = z.input<
+  (typeof CORE_OPENCODE_QUERY_DEFINITIONS)[K]['params']
+>;
 export type CoreOpenCodeQueryResult<K extends CoreOpenCodeQueryName> = z.output<
   (typeof CORE_OPENCODE_QUERY_DEFINITIONS)[K]['result']
 >;

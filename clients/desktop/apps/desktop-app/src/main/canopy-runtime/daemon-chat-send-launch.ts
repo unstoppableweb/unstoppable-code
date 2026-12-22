@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import {
   CanopyOperationError,
@@ -5,14 +6,19 @@ import {
 } from '@canopy/core-runtime/runtime/errors';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
-import type {
-  ChatCancelIpcRequest,
-  ChatCancelResult,
-  ChatSendMessageRequest,
-  ChatSendMessageResult,
+import {
+  hasAnySelections,
+  type ChatCancelIpcRequest,
+  type ChatCancelResult,
+  type ChatSendMessageRequest,
+  type ChatSendMessageResult,
 } from '@canopy/desktop-shared/types';
 import {
+  CoreChatMessageSendHostSendSchema,
   CoreChatTurnLaunchIntentSchema,
+  type CORE_CHAT_HOST_SEND_FEATURES,
+  chatSendCommandId,
+  chatTurnLaunchRequestId,
   type CanopyCallerDescriptor,
   type CanopyInstructionParams,
   type CanopyInstructionResult,
@@ -29,7 +35,11 @@ import {
   assertDaemonChatWriter,
   typedChatDaemonError,
 } from './daemon-chat-session';
-import { isDaemonRoutableChatWriteCaller } from './daemon-routable-caller';
+import { runAsTrustedHostSend } from './daemon-host-send-trust';
+import {
+  isDaemonRoutableChatWriteCaller,
+  isMainFeatureChatCaller,
+} from './daemon-routable-caller';
 import {
   launchAdmittedTurn,
   type DaemonChatTurnLaunchWrites,
@@ -63,6 +73,29 @@ const DAEMON_SEND_FIELDS: ReadonlySet<string> = new Set([
   'modelConfig',
   'codexFastModeEnabled',
   'approvalMode',
+  // CAN-9908 L2 wire-field parity: carried on the launch intent and honored
+  // by the daemon launch.
+  'inputMode',
+  'planMode',
+  'deferredToolsAllowed',
+  'providerType',
+  'executionHarness',
+  'codexProposalMode',
+  // Echoes of the chat's own state. Only whether the send named a session
+  // crosses (the intent's `resume`); the daemon resumes the session and
+  // instruction snapshot its chat store holds, as another computer's send
+  // resumes only the session stored for the chat (CAN-9343).
+  'sdkSessionId',
+  'codexReconstructionSeedId',
+  'globalInstructionsSnapshot',
+  // Only when empty (checked in carriesOnlyWireFields). A daemon launch
+  // carries the approval mode and revision, never session rules: a deny rule
+  // dropped under full access would let its tool run, so a send with rules
+  // stays refused until they reach the daemon.
+  'sessionApprovalRules',
+  // Checked in carriesOnlyWireFields: only the chat surface, no selections.
+  'interfaceMode',
+  'pluginSelections',
 ]);
 const MODEL_CONFIG_FIELDS: ReadonlySet<string> = new Set([
   'thinkingLevel',
@@ -99,6 +132,146 @@ export interface DaemonChatSendLaunchDependencies {
   readonly route?: () => AgentHostRoute;
   readonly platform?: () => PlatformOperatingSystem | null;
   readonly writes?: DaemonChatTurnLaunchWrites;
+  /**
+   * CAN-9912 L6: trusted main-process initiation attribution (for example a
+   * PR status bar workflow chat), never accepted from an untrusted composer
+   * IPC request.
+   */
+  readonly trustedInitiationSource?: 'hook';
+  /**
+   * CAN-9908: set only by Electron main's own send wiring for one of its
+   * features (never from an IPC, Remote Control, Portal or MCP request). With
+   * it, and only with it and that feature's exact `desktop-main:<feature>`
+   * caller, a send may carry main's own facts (see {@link HOST_SEND_FIELDS}).
+   */
+  readonly trustedHostSend?: TrustedHostSend;
+}
+
+export interface TrustedHostSend {
+  readonly feature: (typeof CORE_CHAT_HOST_SEND_FEATURES)[number];
+  /**
+   * Where the person who started it pressed it: this computer, or another
+   * device (a Resume pressed on a paired computer or a controller). A remote
+   * one is refused typed: the daemon send carries no remote-input
+   * provenance yet, so it would be recorded as this computer's.
+   */
+  readonly initiator: 'local' | 'remote';
+  /**
+   * A Resume's account-proxy connection: refused typed while set, because a
+   * daemon launch runs native billing with the account proxy off.
+   */
+  readonly requiredAccountProxyConnectionId?: string;
+  /**
+   * A Resume that keeps main's usage-limit registry entry. Accepted: this
+   * route never touches that main-owned registry, so it is kept by
+   * construction.
+   */
+  readonly preserveUsageLimitRegistry?: boolean;
+}
+
+/**
+ * CAN-9908: the request fields only main's own sends carry. Without a
+ * trusted host send each is refused typed (`host_send_untrusted`), never
+ * stripped. `watcherDeliveryId` is main's own ingress check, run before the
+ * route (`assertWatcherDeliveryIngress`); it does not cross.
+ */
+const HOST_SEND_FIELDS = [
+  'autoResume',
+  'resumesInterruptedTurn',
+  'hiddenContext',
+  'watcherFired',
+  'watcherDeliveryId',
+  'internalRow',
+  'agentSent',
+  'managedDelegationDeliveryId',
+] as const satisfies readonly (keyof ChatSendMessageRequest)[];
+
+/** What a send may carry: the wire's fields, and main's own for a host send. */
+const HOST_AND_DAEMON_SEND_FIELDS: ReadonlySet<string> = new Set([
+  ...DAEMON_SEND_FIELDS,
+  ...HOST_SEND_FIELDS,
+]);
+
+function hostSendUntrusted(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'Only the desktop app can send this message on its own behalf.',
+    details: {
+      reason: 'host_send_untrusted',
+      operation: 'core.chat.message.send',
+    },
+    retry: { kind: 'never' },
+  });
+}
+
+function remoteHostSendUnwired(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'A message started on another device cannot be sent here yet.',
+    details: {
+      reason: 'remote_host_send_unwired',
+      operation: 'core.chat.message.send',
+    },
+    retry: { kind: 'never' },
+  });
+}
+
+function accountProxyUnwired(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'This message needs a billing connection the core cannot use yet.',
+    details: {
+      reason: 'account_proxy_unwired',
+      operation: 'core.chat.message.send',
+    },
+    retry: { kind: 'never' },
+  });
+}
+
+const carriesHostFacts = (req: ChatSendMessageRequest): boolean =>
+  req.initiationSource === 'automation' ||
+  HOST_SEND_FIELDS.some((field) => req[field] !== undefined);
+
+/**
+ * The host send's wire facts, or a typed refusal: main's facts only from a
+ * trusted host send by that feature's exact caller, and only the kinds the
+ * daemon stores and launches (a watcher's hidden context, a managed delegate).
+ */
+function hostSendOf(
+  req: ChatSendMessageRequest,
+  caller: CanopyCallerDescriptor,
+  trusted: TrustedHostSend | undefined,
+): SendParams['hostSend'] {
+  if (!trusted) {
+    if (carriesHostFacts(req)) throw hostSendUntrusted();
+    return undefined;
+  }
+  if (!isMainFeatureChatCaller(caller, trusted.feature))
+    throw hostSendUntrusted();
+  if (trusted.initiator !== 'local') throw remoteHostSendUnwired();
+  if (trusted.requiredAccountProxyConnectionId !== undefined)
+    throw accountProxyUnwired();
+  const parsed = CoreChatMessageSendHostSendSchema.safeParse({
+    feature: trusted.feature,
+    ...(req.initiationSource === 'automation' && {
+      initiationSource: 'automation',
+    }),
+    ...(req.autoResume && { autoResume: req.autoResume }),
+    ...(req.resumesInterruptedTurn === true && {
+      resumesInterruptedTurn: true,
+    }),
+    ...(req.hiddenContext && { hiddenContext: req.hiddenContext }),
+    ...(req.watcherFired && { watcherFired: req.watcherFired }),
+    ...(req.internalRow && { internalRow: req.internalRow }),
+    ...(req.agentSent && { agentSent: req.agentSent }),
+    ...(req.managedDelegationDeliveryId !== undefined && {
+      managedDelegationDeliveryId: req.managedDelegationDeliveryId,
+    }),
+  });
+  // Another hidden-context kind, an agent chat's sender or a malformed fact
+  // has no daemon form: refused, never sent without it.
+  if (!parsed.success) throw hostStateUnwired();
+  return parsed.data;
 }
 
 /**
@@ -201,17 +374,35 @@ function carriesOnlyWireFields(req: ChatSendMessageRequest): boolean {
         entry === undefined || field === checked || allowed.has(field),
     );
   return (
-    // Usage attribution other than the person's own has no wire field yet.
-    (req.initiationSource === undefined || req.initiationSource === 'user') &&
-    only(req, DAEMON_SEND_FIELDS, 'initiationSource') &&
+    // Usage attribution: the person's own, or main's automation (a trusted
+    // host send only; checked in hostSendOf).
+    (req.initiationSource === undefined ||
+      req.initiationSource === 'user' ||
+      req.initiationSource === 'automation') &&
+    only(req, HOST_AND_DAEMON_SEND_FIELDS, 'initiationSource') &&
     (req.modelConfig === undefined ||
       only(req.modelConfig, MODEL_CONFIG_FIELDS)) &&
     // Two thinking levels that disagree name no one setting to launch with.
     (req.thinkingLevel === undefined ||
       req.modelConfig?.thinkingLevel === undefined ||
-      req.thinkingLevel === req.modelConfig.thinkingLevel)
+      req.thinkingLevel === req.modelConfig.thinkingLevel) &&
+    // Session approval rules do not reach a daemon launch yet (see above).
+    (req.sessionApprovalRules === undefined ||
+      req.sessionApprovalRules.length === 0) &&
+    // Only the input modes the launch intent names; checked before any read.
+    (req.inputMode === undefined ||
+      req.inputMode === 'typed' ||
+      req.inputMode === 'voice') &&
+    // The Claude Code terminal interface runs its turn in the terminal.
+    req.interfaceMode !== 'claude-code' &&
+    // Plugin selections are composed in process (CAN-4123); none crosses.
+    (req.pluginSelections === undefined ||
+      !hasAnySelections(req.pluginSelections))
   );
 }
+
+const sha256 = (input: string): string =>
+  createHash('sha256').update(input).digest('hex');
 
 /** The value-free launch intent; refused before the send when it can't be built. */
 async function buildLaunchIntent(
@@ -249,6 +440,21 @@ async function buildLaunchIntent(
       mode: req.approvalMode ?? 'ask',
       policyRevision: deps.approvalRevision(req),
     },
+    // CAN-9908: the composer's settings, honored by the daemon launch.
+    mode: {
+      planMode: req.planMode ?? null,
+      codexProposalMode: req.codexProposalMode ?? null,
+    },
+    capabilities: { deferredToolsAllowed: req.deferredToolsAllowed ?? null },
+    harness: {
+      providerType: req.providerType ?? null,
+      executionHarness: req.executionHarness ?? null,
+    },
+    ...(req.inputMode === undefined ? {} : { inputMode: req.inputMode }),
+    // CAN-9343: only whether the window named a session or a Codex seed,
+    // never either id; a seed alone never resumes the stored session.
+    resume: req.sdkSessionId !== undefined,
+    reseed: req.codexReconstructionSeedId !== undefined,
   });
   if (!intent.success) throw hostStateUnwired();
   return intent.data;
@@ -258,8 +464,10 @@ function sendParams(
   req: ChatSendMessageRequest,
   scope: Scope,
   launchIntent: CoreChatTurnLaunchIntent,
+  trustedInitiationSource?: 'hook',
+  hostSend?: SendParams['hostSend'],
 ): SendParams {
-  const commandId = `chat-send:${req.chatId}:${req.userMessageId}`;
+  const commandId = chatSendCommandId(req.chatId, req.userMessageId, sha256);
   return {
     scope,
     commandId,
@@ -267,6 +475,10 @@ function sendParams(
     chatId: req.chatId,
     messageId: req.userMessageId,
     text: req.text,
+    ...(trustedInitiationSource === 'hook'
+      ? { initiationSource: 'hook' as const }
+      : {}),
+    ...(hostSend ? { hostSend } : {}),
     // CAN-9908: stored on the send's attempt, so a queued send a launch never
     // claimed still carries the settings a steer or drain checks.
     launchIntent,
@@ -290,14 +502,38 @@ export async function routeChatSendToDaemon(
   assertDaemonChatWriter(caller, 'core.chat.message.send');
   // Refused above; never a fall-through to the in-process body.
   if (caller === undefined) throw canopyCapabilityUnavailableError();
+  // CAN-9908: main's own facts only from a trusted host send, checked first
+  // so an untrusted caller's are refused as such, never as unwired.
+  const hostSend = hostSendOf(req, caller, deps.trustedHostSend);
+  if (hostSend && deps.trustedInitiationSource !== undefined)
+    throw hostStateUnwired();
   if (!carriesOnlyWireFields(req)) throw hostStateUnwired();
   const scope = { workspaceId: req.projectId, worktreeId: req.worktreeId };
   const intent = await buildLaunchIntent(req, scope, deps);
-  const params = sendParams(req, scope, intent);
+  // The idempotency key derives from the caller's own message id: a host
+  // send retried under the same id replays, never sends twice.
+  const params = sendParams(
+    req,
+    scope,
+    intent,
+    deps.trustedInitiationSource,
+    hostSend,
+  );
+  // CAN-9908: only main's own trusted host send passes main's messaging
+  // route with `hostSend` (daemon-host-send-trust.ts); every other send runs
+  // outside that scope.
+  const send: DaemonChatSendLaunchDependencies['send'] = (sent, options) =>
+    hostSend
+      ? runAsTrustedHostSend(hostSend.feature, () => deps.send(sent, options))
+      : deps.send(sent, options);
   // One id per press, derived from the message: a lost reply, a replay of an
   // accepted send and a restart all launch under the same key.
-  const launchRequestId = `chat-turn:${req.chatId}:${req.userMessageId}`;
-  const sent = await deps.send(params, {
+  const launchRequestId = chatTurnLaunchRequestId(
+    req.chatId,
+    req.userMessageId,
+    sha256,
+  );
+  const sent = await send(params, {
     caller,
     metadata: { idempotencyKey: params.commandId },
   });
@@ -308,7 +544,7 @@ export async function routeChatSendToDaemon(
   // An unconfirmed steer's replay throws its unknown outcome.
   const resend = { caller, metadata: { idempotencyKey: params.commandId } };
   const steered = async (): Promise<boolean> =>
-    (await deps.send(params, resend)).reason === CHAT_SEND_STEERED_REASON;
+    (await send(params, resend)).reason === CHAT_SEND_STEERED_REASON;
   const launched = await launchAdmittedTurn(
     {
       send: sent,

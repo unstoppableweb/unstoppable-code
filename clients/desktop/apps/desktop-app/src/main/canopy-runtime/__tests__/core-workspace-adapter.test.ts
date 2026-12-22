@@ -23,6 +23,14 @@ import {
 } from '@canopy/core-runtime';
 import { CoworkFolderMissingError } from '@canopy/core-runtime/node/workspace/cowork-folder';
 import { createCoreWorkspaceItemsDaemonModule } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
+import {
+  unavailableWorktreeRecovery,
+  type WorktreeRecoveryDescription,
+} from '@canopy/protocol/remote-control/shell/worktree-recovery';
+import * as recoveryClient from '../../lib/daemon-worktree-recovery-route';
+import * as recoveryReview from '../../lib/worktree-recovery-description';
+import * as destructiveRecovery from '../../lib/w5-destructive-recovery';
+import { registerDaemonWorktreeRecoveryRouteSuite } from './daemon-worktree-recovery-route-suite';
 import { BRAND } from '@canopy/brand/current';
 import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
@@ -101,6 +109,7 @@ import {
   CORE_WORKSPACE_ITEM_QUERIES,
   CoreWorkspaceItemImportParamsSchema,
   type CanopyCallerDescriptor,
+  type WorktreeRecoveryListResult,
   type CoreWorkspaceItemDeleteResult,
   type CoreWorkspaceItemListResult,
 } from '@canopy/protocol/canopy-core';
@@ -5564,6 +5573,8 @@ import type * as WorkspaceFailClosedConnection from '../electron-daemon-connecti
 import type * as WorkspaceFailClosedRoute from '../../lib/daemon-workspace-read-route';
 import type * as WorkspaceFailClosedCoreClient from '@canopy/core-client';
 import { registerCoworkFolderForwardSuite } from './cowork-folder-forward-suite';
+import { registerCoworkSendRollbackForwardSuite } from './cowork-send-rollback-forward-suite';
+import { registerCoworkChatProjectRouteSuite } from './cowork-chat-project-route-suite';
 
 describe('workspace reads fail closed on a daemon outage for a local window (CAN-9913 PR 7.11n)', () => {
   const WINDOW: CanopyCallerDescriptor = {
@@ -6074,6 +6085,8 @@ describe('workspace reads fail closed on a daemon outage for a local window (CAN
       }),
   });
 });
+
+registerCoworkSendRollbackForwardSuite();
 
 import { CanopyClientError } from '@canopy/core-client';
 import { desktopWorkspaceInstructionsHost } from '../core-workspace-instructions-adapter';
@@ -7962,5 +7975,155 @@ describe('worktree hook pauses fail closed on pre-send daemon outage (CAN-9913)'
       expect(localCommit).not.toHaveBeenCalled();
       expect(localWorktreesUpdate).not.toHaveBeenCalled();
     });
+  });
+});
+
+// CAN-9912 L6: Cowork (chat project) desktop daemon route suite.
+registerCoworkChatProjectRouteSuite();
+registerDaemonWorktreeRecoveryRouteSuite();
+
+describe('core.worktree.recovery.list desktop adapter', () => {
+  const operationId = randomUUID();
+  const workspaceId = 'ws-1';
+  const revision = 'a'.repeat(64);
+
+  function evidence(version?: string): WorktreeRecoveryDescription {
+    const entry = unavailableWorktreeRecovery(
+      { workspaceId, worktreeId: 'wt-1', createdAt: null },
+      { intent: 'archive', expectedCreatedAt: null, operationId },
+    );
+    entry.evidence = {
+      kind: 'journal',
+      operation: 'worktree-archive',
+      operationId,
+      attribution: 'subject',
+    };
+    if (version)
+      entry.diagnosis = {
+        operationId,
+        revision: version,
+        copies: 1,
+        slot: 'same-operation',
+        rawState: 'active',
+        verdict: 'refused',
+        check: 'operation-owned',
+      };
+    return entry;
+  }
+
+  function setup(): {
+    daemon: jest.SpiedFunction<
+      typeof recoveryClient.listWorktreeRecoveryInDaemon
+    >;
+    running: jest.SpiedFunction<
+      typeof destructiveRecovery.inFlightDestructiveOperationIds
+    >;
+    local: jest.SpiedFunction<typeof recoveryReview.listWorktreeRecovery>;
+    query: (id?: string) => Promise<WorktreeRecoveryListResult>;
+  } {
+    // Exercise the adapter installed by createDesktopRuntime, including its
+    // actual dispatcher, read grant, and wire schemas.
+    const runtime = createDesktopRuntime();
+    const daemon = jest
+      .spyOn(recoveryClient, 'listWorktreeRecoveryInDaemon')
+      .mockResolvedValue({
+        entries: [evidence(revision)],
+        check: 'ok',
+        resolutions: [],
+      });
+    const running = jest
+      .spyOn(destructiveRecovery, 'inFlightDestructiveOperationIds')
+      .mockReturnValue(new Set<string>());
+    const local = jest
+      .spyOn(recoveryReview, 'listWorktreeRecovery')
+      .mockResolvedValue({ entries: [], check: 'ok' });
+    const query = (id?: string): Promise<WorktreeRecoveryListResult> =>
+      runtime.query(
+        'core.worktree.recovery.list',
+        { workspaceId, ...(id && { operationId: id }) },
+        { caller },
+      );
+    return { daemon, running, local, query };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([revision, 'b'.repeat(64)])(
+    'shows the complete live review at revision %s',
+    async (reviewRevision) => {
+      const { daemon, local, query } = setup();
+      const reviewed = evidence(reviewRevision);
+      if (!reviewed.diagnosis) throw new Error('Expected a live diagnosis');
+      reviewed.code = 'external.worktree_recovery_retryable';
+      reviewed.actions.retry = { eligible: true };
+      reviewed.diagnosis.verdict = 'retry';
+      reviewed.diagnosis.check = 'existing-retry-admission';
+      local.mockResolvedValue({ entries: [reviewed], check: 'ok' });
+      await expect(query()).resolves.toEqual({
+        entries: [reviewed],
+        check: 'ok',
+        resolutions: [],
+      });
+      expect(daemon).toHaveBeenCalledWith({ workspaceId });
+    },
+  );
+
+  it.each(['before', 'after'])(
+    'hides an archive running %s the read unless explicitly named',
+    async (when) => {
+      const { running, local, query } = setup();
+      const entry = evidence(revision);
+      local.mockResolvedValue({ entries: [entry], check: 'ok' });
+      const active = new Set([operationId]);
+      running
+        .mockReturnValueOnce(when === 'before' ? active : new Set<string>())
+        .mockReturnValueOnce(when === 'after' ? active : new Set<string>())
+        .mockReturnValue(active);
+      await expect(query()).resolves.toMatchObject({ entries: [] });
+      await expect(query(operationId)).resolves.toMatchObject({
+        entries: [entry],
+      });
+    },
+  );
+
+  it('keeps undiagnosed evidence visible without granting actions or masking an unreadable journal', async () => {
+    const { daemon, query } = setup();
+    const undiagnosed = evidence();
+    undiagnosed.actions.retry = { eligible: true };
+    daemon.mockResolvedValue({
+      entries: [undiagnosed],
+      check: 'journal-evidence-unreadable',
+    });
+    await expect(query()).resolves.toEqual({
+      entries: [evidence()],
+      check: 'journal-evidence-unreadable',
+    });
+  });
+
+  it('retains the evidence but disables offers when the local review disappears', async () => {
+    const { daemon, query } = setup();
+    const stale = evidence(revision);
+    stale.actions.setAside = { eligible: true };
+    daemon.mockResolvedValue({ entries: [stale], check: 'ok' });
+    await expect(query()).resolves.toEqual({
+      entries: [evidence(revision)],
+      check: 'ok',
+    });
+  });
+
+  it('refuses unavailable and unadvertised reads without falling back to local enumeration', async () => {
+    const { daemon, local, query } = setup();
+    daemon.mockResolvedValueOnce(null);
+    await expect(query()).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(true);
+    daemon.mockRestore();
+    await expect(query()).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    expect(local).not.toHaveBeenCalled();
   });
 });

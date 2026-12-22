@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { renameWithRetry } from '@canopy/core-platform/rename-with-retry';
 import { CanopyOperationError, type RuntimeModule } from '@canopy/core-runtime';
@@ -36,11 +36,14 @@ import {
   type WorkEntryEmptyReuseInspection,
 } from '@canopy/core-runtime/node/work-entries/daemon-lifecycle-writes';
 import {
+  evaluateDaemonStorageWrite,
   evaluateStorageWrite,
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PROJECT_ID_PREFIX,
   isBotProjectId,
   isCustomBotProject,
 } from '@canopy/protocol/chat-targets';
@@ -48,6 +51,10 @@ import {
   isSidebarItemGroupId,
   type SidebarItemGroup,
 } from '@canopy/protocol/sidebar';
+import {
+  assertExternalCoworkRoot,
+  CoworkFolderMissingError,
+} from '@canopy/core-runtime/node/workspace/cowork-folder';
 import { daemonBotStorageAuthority } from './chat-repository-port';
 import { daemonSidebarGroups } from './sidebar-group-ports';
 
@@ -56,12 +63,8 @@ import { daemonSidebarGroups } from './sidebar-group-ports';
  * (`core.workEntry.create`, full `core.workEntry.update` with title/status +
  * activity watermark, and `core.workEntry.delete`).
  *
- * Production `STORAGE_OWNERSHIP` keeps `work_entries` at `transitionOwner: legacy`,
- * so `daemon.ts` does not compose this module in production until `work_entries`
- * flips to `daemon` and main's chat/archive/browser teardown ports (#12932,
- * archive lock, runtime-start reservation) move onto core-daemon. Every write
- * also re-checks `evaluateStorageWrite('work_entries', 'daemon', ownership)`
- * before touching disk, failing closed under legacy ownership.
+ * A desktop with a recoverable owner holds the lifecycle guards while
+ * this admitted writer commits under the same lock as W5 reorder and pin.
  */
 
 const SHARED_CONTAINER_VIEWER_WORKSPACE_ID = 'shared-container-viewer';
@@ -93,6 +96,8 @@ export interface DaemonWorkEntryLifecycleManifestRead {
 
 export interface DaemonWorkEntryLifecycleWritesOptions {
   readonly dataRoot: string;
+  /** A handover-capable desktop supplies layout and retirement effects. */
+  readonly desktopLifecycle?: boolean;
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly now?: () => number;
   readonly generateId?: () => string;
@@ -184,10 +189,24 @@ export interface DaemonWorkEntryLifecycleHosts {
   >;
 }
 
+export function desktopWorkEntryWriterAdmitted(
+  ownership: readonly StorageOwnershipRow[],
+): boolean {
+  return (
+    evaluateDaemonStorageWrite('work_entries', ownership).allowed &&
+    ownership
+      .find((row) => row.id === 'work_entries')
+      ?.admittedWriters?.includes(
+        'apps/core-daemon/src/work-entry-lifecycle-writes.ts',
+      ) === true
+  );
+}
+
 export function createDaemonWorkEntryLifecycleHosts(
   options: DaemonWorkEntryLifecycleWritesOptions,
 ): DaemonWorkEntryLifecycleHosts {
-  const ownership = options.ownership ?? STORAGE_OWNERSHIP;
+  const ownership: readonly StorageOwnershipRow[] =
+    options.ownership ?? STORAGE_OWNERSHIP;
   const workspacesRoot = join(options.dataRoot, 'workspaces');
   const appWorkspacesRoot = join(options.dataRoot, 'app-workspaces');
   const bots = daemonBotStorageAuthority(options.dataRoot);
@@ -221,13 +240,14 @@ export function createDaemonWorkEntryLifecycleHosts(
       : Promise.resolve();
   };
   const assertWriteAdmitted = (): void => {
-    const decision = evaluateStorageWrite('work_entries', 'daemon', ownership);
-    if (!decision.allowed) {
+    const admitted = options.desktopLifecycle
+      ? desktopWorkEntryWriterAdmitted(ownership)
+      : evaluateStorageWrite('work_entries', 'daemon', ownership).allowed;
+    if (!admitted) {
       throw new CanopyOperationError({
         kind: 'failed_precondition',
         code: 'core.workEntry.workspaceUnavailable',
-        message:
-          'core-daemon is not yet the single-writer authority for work_entries.',
+        message: 'The Work Entry lifecycle writer is unavailable.',
         retry: { kind: 'never' },
       });
     }
@@ -248,6 +268,8 @@ export function createDaemonWorkEntryLifecycleHosts(
   const sidecar = (workspaceId: string): string =>
     join(dirname(registryPath(workspaceId)), 'sidebar-item-groups.json');
   const fencedLock = workEntryRegistryFencedLockPort(registryPath, 'refuse');
+  // The built-in Bot has no provisioning step before its first task.
+  const advisorLock = workEntryRegistryFencedLockPort(registryPath, 'install');
 
   const reconcilers = createSidebarGroupRegistryReconcilers<
     never,
@@ -265,6 +287,7 @@ export function createDaemonWorkEntryLifecycleHosts(
         return await readSidebarItemGroupsEnvelope(workspaceId);
       } catch (error) {
         if (
+          !options.desktopLifecycle &&
           error instanceof Error &&
           error.message === 'Sidebar group sidecar store is not configured'
         ) {
@@ -279,6 +302,7 @@ export function createDaemonWorkEntryLifecycleHosts(
         await writeSidebarItemGroups(workspaceId, groups, inventory);
       } catch (error) {
         if (
+          !options.desktopLifecycle &&
           error instanceof Error &&
           error.message === 'Sidebar group sidecar store is not configured'
         ) {
@@ -305,7 +329,11 @@ export function createDaemonWorkEntryLifecycleHosts(
       io: {
         readText: (path) => orMissing(readFile(path, 'utf8'), null),
         exists,
-        mkdirParent: guard,
+        async mkdirParent(path) {
+          await guard(path);
+          if (path === registryPath(APP_ADVISOR_PROJECT_ID))
+            await mkdir(dirname(path), { recursive: true });
+        },
         tempPath: (path) =>
           join(dirname(path), `.work-entries-${randomUUID()}.tmp`),
         async writeFile(path, data) {
@@ -343,7 +371,9 @@ export function createDaemonWorkEntryLifecycleHosts(
           }
           if (!live) throw workEntryProjectDeletedError(workspaceId);
         };
-        return fencedLock(workspaceId, async (prepare) => {
+        const lock =
+          workspaceId === APP_ADVISOR_PROJECT_ID ? advisorLock : fencedLock;
+        return lock(workspaceId, async (prepare) => {
           if (!isBotProjectId(workspaceId)) await assertLive();
           return work(async (createParent) => {
             await prepare(createParent);
@@ -383,6 +413,7 @@ export function createDaemonWorkEntryLifecycleHosts(
       }
       if (!isCustomBotProject(workspaceId)) return;
       try {
+        await bots.gitHome(workspaceId);
         await bots.guardStorage(workspaceId, [registryPath(workspaceId)]);
       } catch (error) {
         const err =
@@ -393,6 +424,21 @@ export function createDaemonWorkEntryLifecycleHosts(
     assertCoworkFolderPresent: async (workspaceId) => {
       if (options.assertCoworkFolderPresent) {
         await options.assertCoworkFolderPresent(workspaceId);
+        return;
+      }
+      const root = (await readManifest(workspaceId)).document?.externalPath;
+      if (typeof root === 'string' && root) {
+        try {
+          await assertExternalCoworkRoot(workspaceId, root);
+        } catch (error) {
+          if (error instanceof CoworkFolderMissingError)
+            throw new WorkEntryCreateRefusedError(
+              'folderMissing',
+              error,
+              error.folderName,
+            );
+          throw error;
+        }
       }
     },
     ...(options.inspectEmptyCandidate
@@ -434,6 +480,55 @@ export function createDaemonWorkEntryLifecycleHosts(
     },
     resolveWorkspace,
     isRetired,
+    ...(options.desktopLifecycle && {
+      async commitArchivedRemoval(
+        workspaceId,
+        entryId,
+        expectedCreatedAt,
+        locked,
+        onInstalled,
+      ) {
+        await repository.transact(workspaceId, async (tx) => {
+          const file = await tx.read();
+          const row = file.entries.find((entry) => entry.id === entryId);
+          if (!row) throw new Error(`Unknown work entry ${entryId}`);
+          const path = join(
+            dirname(registryPath(workspaceId)),
+            'archived-containers',
+            entryId,
+            'container.json',
+          );
+          if (isCustomBotProject(workspaceId))
+            await bots.guardStorage(workspaceId, [path]);
+          const manifest: unknown = JSON.parse(await readFile(path, 'utf8'));
+          if (
+            row.createdAt !== expectedCreatedAt ||
+            !isRecord(manifest) ||
+            manifest.version !== 1 ||
+            manifest.kind !== 'work-entry' ||
+            manifest.projectId !== workspaceId ||
+            manifest.id !== entryId ||
+            manifest.createdAt !== expectedCreatedAt ||
+            typeof manifest.archivedAt !== 'string' ||
+            (locked && !manifest.lockedAt)
+          ) {
+            throw new Error('The Work Entry changed before deletion.');
+          }
+          const firstTask =
+            isBotProjectId(workspaceId) &&
+            entryId ===
+              `task-${workspaceId.slice(BOT_PROJECT_ID_PREFIX.length)}`;
+          await tx.write(
+            {
+              ...file,
+              entries: file.entries.filter((entry) => entry.id !== entryId),
+              ...(firstTask && { firstTaskCommitted: true as const }),
+            },
+            { onInstalled },
+          );
+        });
+      },
+    }),
     withPreparedDeletion: async (workspaceId, entryId, run) => {
       if (!options.withPreparedDeletion) {
         throw new CanopyOperationError({

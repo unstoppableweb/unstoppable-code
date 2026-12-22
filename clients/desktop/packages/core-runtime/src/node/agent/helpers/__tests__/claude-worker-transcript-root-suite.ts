@@ -25,8 +25,23 @@ const [T, F] = [(): boolean => true, (): boolean => false];
 const F0 = { dev: 1n, isDirectory: T, isSymbolicLink: F };
 const mkSt = (ino = 42n, b = 1000n, statxMask?: number): Stat =>
   Object.assign({ ...F0, ino, birthtimeNs: b }, { statxMask });
-const dirH = (fd: number, s: Stat): Promise<tr.TranscriptDirHandle> =>
-  ok({ fd, stat: () => ok(s), close: cl });
+const dirH = (
+  fd: number,
+  s: Stat,
+  onClose?: () => void,
+  onStat?: () => void,
+): Promise<tr.TranscriptDirHandle> =>
+  ok({
+    fd,
+    stat: () => {
+      onStat?.();
+      return ok(s);
+    },
+    close: () => {
+      onClose?.();
+      return cl();
+    },
+  });
 const mkFs = (rp: string, st: Stat, o?: OpenD): RootFs => {
   const openDir: OpenD = o ?? (() => dirH(12, st));
   return { realpath: () => ok(rp), lstat: () => ok(st), openDir };
@@ -102,6 +117,213 @@ export function registerClaudeWorkerTranscriptRootSuite(): void {
       const p = ver(lp, '/a', { fs: pFs, signal: ac.signal });
       ac.abort();
       eq(await Promise.race([p, new Promise((r) => setTimeout(r, 15))]), false);
+    });
+    it('closes opened handles and halts on mid-walk abort', async () => {
+      const st = mkSt(77n, 1000n, BT);
+      const ms = (): Promise<unknown> => new Promise((r) => setTimeout(r, 15));
+      const root = await pin('/a/b', {
+        platform: 'linux',
+        fs: mkFs('/a/b', st),
+      });
+      const ac = new AbortController();
+      ac.signal.addEventListener('abort', (e) => e.stopImmediatePropagation());
+      let [c1, c2, s2] = [0, 0, 0];
+      const ws: string[] = [];
+      let rel: ((h: tr.TranscriptDirHandle) => void) | undefined;
+      const sFs = mkFs('/a/b', st, (t) => {
+        ws.push(t);
+        if (t === '/') return dirH(8, st, () => void (c1 += 1));
+        return new Promise((r) => {
+          queueMicrotask(() => ac.abort());
+          rel = r;
+        });
+      });
+      const sO = { platform: 'linux' as const, signal: ac.signal, fs: sFs };
+      const pending = res('/a/b/p/a.jsonl', [root], sO);
+      eq(await Promise.race([pending.then((v) => v ?? 'ok'), ms()]), 'ok');
+      eq(await res('/a/b/p/a.jsonl', [root], sO), null);
+      rel?.({
+        fd: 9,
+        stat: () => ((s2 += 1), ok(st)),
+        close: () => ((c2 += 1), cl()),
+      });
+      await ms();
+      eq([ws, c1, c2, s2], [['/', '/proc/self/fd/8/a'], 1, 1, 0]);
+      const ac2 = new AbortController();
+      let [dc1, dc2, ds2] = [0, 0, 0];
+      const dws: string[] = [];
+      const dFs = mkFs('/a/b', st, (t) => {
+        dws.push(t);
+        if (t === '/') return dirH(18, st, () => void (dc1 += 1));
+        ac2.abort();
+        return dirH(
+          19,
+          st,
+          () => void (dc2 += 1),
+          () => void (ds2 += 1),
+        );
+      });
+      await rej(
+        pin('/a/b', { platform: 'linux', signal: ac2.signal, fs: dFs }),
+        'not_directory',
+      );
+      eq([dws, dc1, dc2, ds2], [['/', '/proc/self/fd/18/a'], 1, 1, 0]);
+      const ac3 = new AbortController();
+      let openAfterRealpath = 0;
+      const rpFs: RootFs = {
+        realpath: () => {
+          ac3.abort();
+          return ok('/a/b');
+        },
+        lstat: () => ok(st),
+        openDir: () => {
+          openAfterRealpath += 1;
+          return dirH(20, st);
+        },
+      };
+      await rej(
+        pin('/a/b', { platform: 'linux', signal: ac3.signal, fs: rpFs }),
+        'not_directory',
+      );
+      eq(openAfterRealpath, 0);
+      const ac4 = new AbortController();
+      let [aliasClosed, aliasStat] = [0, 0];
+      const alFs: RootFs = {
+        realpath: () => ok('/real/b'),
+        lstat: () => ok(st),
+        openDir: (t) => {
+          if (t === '/alias/b') {
+            ac4.abort();
+            return dirH(
+              21,
+              st,
+              () => void (aliasClosed += 1),
+              () => void (aliasStat += 1),
+            );
+          }
+          return dirH(22, st);
+        },
+      };
+      await rej(
+        pin('/alias/b', { platform: 'darwin', signal: ac4.signal, fs: alFs }),
+        'not_directory',
+      );
+      eq([aliasClosed, aliasStat], [1, 0]);
+    });
+    it('refuses, closes and starts nothing new for an abort at any step', async () => {
+      const st = mkSt(91n, 1000n, BT);
+      // Aborts as step `k` starts or settles, and records what ran afterwards.
+      const run = async (
+        platform: tr.TranscriptRootPlatform,
+        k: number,
+        at: 'start' | 'end',
+        go: (o: tr.TranscriptRootOptions) => Promise<unknown>,
+      ): Promise<{ hit: boolean; out: unknown; bad: string[] }> => {
+        const ac = new AbortController();
+        const bad: string[] = [];
+        let [n, open] = [0, 0];
+        const step = async <T>(name: string, v: T): Promise<T> => {
+          const mine = (n += 1) === k;
+          if (ac.signal.aborted && name !== 'close') bad.push(name);
+          if (mine && at === 'start') ac.abort();
+          await new Promise((r) => setImmediate(r));
+          if (mine && at === 'end') ac.abort();
+          return v;
+        };
+        const close = (): Promise<void> => (
+          (open -= 1),
+          step('close', undefined)
+        );
+        const stat = (): Promise<Stat> => step('stat', st);
+        const fs: RootFs = {
+          realpath: () => step('realpath', '/a/b'),
+          lstat: () => step('lstat', st),
+          openDir: () => ((open += 1), step('open', { fd: 30, stat, close })),
+          openWin32Dir: (t) => (
+            (open += 1),
+            step('open', { ...st, realPath: t, fileId: 'v1:s', close })
+          ),
+        };
+        const out = await go({ platform, fs, signal: ac.signal }).catch(
+          (e: unknown) => (e instanceof tr.TranscriptRootError ? null : e),
+        );
+        // verify answers an abort at once; its walk cleans up behind it.
+        for (let i = 0; i < 20; i += 1)
+          await new Promise((r) => setImmediate(r));
+        if (open !== 0) bad.push(`left ${open} open`);
+        return { hit: ac.signal.aborted, out, bad };
+      };
+      for (const p of ['linux', 'darwin', 'win32'] as const) {
+        const admitted = p === 'win32' ? 'C:\\r' : '/al/b';
+        const sep = p === 'win32' ? '\\' : '/';
+        const target = [admitted, 'p', 'a.jsonl'].join(sep);
+        const root = (await run(p, 0, 'start', (o) => pin(admitted, o))).out;
+        const pinned = root as tr.PinnedTranscriptRoot;
+        eq(pinned.admittedPath, admitted);
+        const calls: Array<(o: tr.TranscriptRootOptions) => Promise<unknown>> =
+          [(o) => pin(admitted, o), (o) => res(target, [pinned, pinned], o)];
+        for (const [c, go] of calls.entries())
+          for (const at of ['start', 'end'] as const) {
+            let k = 1;
+            for (; k < 60; k += 1) {
+              const { hit, out, bad } = await run(p, k, at, go);
+              if (!hit) break;
+              eq([p, c, at, k, out, bad], [p, c, at, k, null, []]);
+            }
+            // The sweep covered every step, including the last close.
+            expect(k).toBeGreaterThan(p === 'win32' ? 2 : 9);
+            expect(k).toBeLessThan(60);
+          }
+      }
+    });
+    it('uses O_PATH for Linux search-only ancestors and keeps leaf flags', async () => {
+      const st = mkSt(88n, 1000n, BT);
+      const oPath = 0x200000;
+      const ancFlags = oPath | (fsC.O_DIRECTORY || 0) | (fsC.O_NOFOLLOW || 0);
+      const leafFlags = tr.posixDirOpenFlags('linux');
+      const seen: Array<[string, number]> = [];
+      const wFs = mkFs('/a/b/c', st, (t, f) => {
+        seen.push([t, f]);
+        return dirH(10, st);
+      });
+      await pin('/a/b/c', { platform: 'linux', fs: wFs });
+      eq(seen, [
+        ['/', ancFlags],
+        ['/proc/self/fd/10/a', ancFlags],
+        ['/proc/self/fd/10/b', ancFlags],
+        ['/proc/self/fd/10/c', leafFlags],
+      ]);
+      const rootSeen: Array<[string, number]> = [];
+      const rFs = mkFs('/', st, (t, f) => {
+        rootSeen.push([t, f]);
+        return dirH(11, st);
+      });
+      await pin('/', { platform: 'linux', fs: rFs });
+      eq(rootSeen, [['/', leafFlags]]);
+      if (HOST === 'linux') {
+        const base = await fsP.mkdtemp(join(tmpdir(), 't-opath-'));
+        const anc = join(base, 'anc');
+        const leaf = join(anc, 'leaf');
+        const symAnc = join(base, 'sym-anc');
+        await fsP.mkdir(leaf, { recursive: true });
+        await fsP.symlink(anc, symAnc);
+        await fsP.chmod(anc, 0o111);
+        try {
+          if (process.getuid?.() !== 0)
+            await rej(fsP.open(anc, leafFlags), 'EACCES');
+          const pinned = await pin(leaf, hO);
+          eq(pinned.realPath, await fsP.realpath(leaf));
+          const symLeaf = join(await fsP.realpath(base), 'sym-anc', 'leaf');
+          const symFs: RootFs = { ...lH, realpath: () => ok(symLeaf) };
+          await rej(
+            pin(symLeaf, { platform: 'linux', fs: symFs }),
+            'not_directory',
+          );
+        } finally {
+          await fsP.chmod(anc, 0o700);
+          await fsP.rm(base, { recursive: true, force: true });
+        }
+      }
     });
   });
 }

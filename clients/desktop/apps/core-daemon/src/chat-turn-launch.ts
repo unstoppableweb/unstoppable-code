@@ -28,6 +28,7 @@ import {
   type CoreChatTurnLaunchRefusal,
   type CoreChatTurnLaunchResult,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonTurnModelDefault } from './chat-turn-model-default';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   isBotProjectId,
@@ -91,6 +92,8 @@ export interface DaemonChatTurnAttemptMint {
    * from this record alone, before any claim, park or hand-off.
    */
   readonly agentSend?: ChatTurnLaunchAttemptRecord['agentSend'];
+  /** CAN-9908: main's own send's hidden context, durable on its attempt. */
+  readonly hiddenContext?: ChatTurnLaunchAttemptRecord['hiddenContext'];
 }
 
 /** D5c-L: the run of one accepted attempt, exactly. */
@@ -320,6 +323,11 @@ export type DaemonChatTurnHandoff = (claimed: {
    * add it as `live-share-quote` hidden context, never drop it.
    */
   readonly liveShareQuote: string | null;
+  /**
+   * CAN-9908: main's own send's hidden context, from the attempt record; the
+   * turn adds its text ahead of the prompt, as main's turn does.
+   */
+  readonly hiddenContext: string | null;
 }) => Promise<
   | 'accepted'
   | 'accept_failed'
@@ -334,6 +342,14 @@ export interface DaemonChatTurnAttemptsOptions {
   readonly fileRoots?: DaemonChatFileRoots;
   readonly facts?: DaemonChatTurnAttemptFacts;
   readonly modelPolicy?: TurnModelPolicyCheck;
+  /**
+   * CAN-6995 G2-b: main's lane-aware default (`owner.model.default`) for a
+   * launch whose send and stored tab name no model. It is resolved, then
+   * policy-checked like a named model, and frozen on the intent before the
+   * claim. Absent, or no answer: such a launch refuses
+   * `model_policy_unavailable`.
+   */
+  readonly modelDefault?: DaemonTurnModelDefault;
   readonly handoff?: DaemonChatTurnHandoff;
   /** CAN-10172: the comments an attached live share message is read from. */
   readonly liveShareQuotes?: DaemonLiveShareQuotes;
@@ -658,7 +674,13 @@ export function createDaemonChatTurnAttempts(
     return `${stat.dev}:${stat.ino}`;
   };
 
-  /** Gates 5-7, in order, each bound to this attempt. */
+  /**
+   * Gates 5-7, in order, each bound to this attempt. CAN-6995 G2-b: they run
+   * after the model policy, on the intent it froze, so a launch that fails
+   * both is refused for its model (model_policy_blocked or
+   * model_policy_unavailable) before secrets, ambient approvals or
+   * native_auth.
+   */
   const requireFacts = async (
     attempt: AttemptRef,
     intent: CoreChatTurnLaunchIntent,
@@ -701,7 +723,7 @@ export function createDaemonChatTurnAttempts(
     });
   };
   type PolicyOutcome =
-    | { ok: true; model: string | null }
+    | { ok: true; model: string }
     | {
         ok: false;
         reason: 'model_policy_blocked' | 'model_policy_unavailable';
@@ -713,29 +735,66 @@ export function createDaemonChatTurnAttempts(
   ): Promise<PolicyOutcome> => {
     assertActive(input.signal);
     const check = options.modelPolicy;
-    const state = check
-      ? await repo
-          .getState(input.scope, { chatIds: [input.chatId] })
-          .catch(() => undefined)
-      : undefined;
-    if (!check || !state)
-      return { ok: false, reason: 'model_policy_unavailable' };
+    const state = await repo
+      .getState(input.scope, { chatIds: [input.chatId] })
+      .catch(() => undefined);
+    if (!state) return { ok: false, reason: 'model_policy_unavailable' };
     const found = state.tabsFile.tabs.find((t) => t.id === input.chatId);
     const tab = found && found.kind !== 'file' ? found : undefined;
-    const raw = input.intent.model.selectedModelId ?? tab?.model ?? null;
+    // An empty model, sent or stored, names none.
+    const named = (value: unknown): unknown =>
+      value === '' ? null : (value ?? null);
+    const raw =
+      named(input.intent.model.selectedModelId) ?? named(tab?.model) ?? null;
     const pid = input.scope.projectId;
+    // CAN-6995 G2-a, policy parity with Electron main, stricter than main: a
+    // stored tab model is checked too. Main checks the stored policy only for
+    // a send that names a model
+    // (apps/desktop-app/src/main/services/chat-service.ts:3701-3706, `if
+    // (request.model && isModelBlockedByStoredPolicy(...))`). A named model
+    // (the send's, else the chat's stored one) is checked here, trimmed, and
+    // fails closed; so does a malformed one (not a string, or only
+    // whitespace).
+    // CAN-6995 G2-b: a launch that names no model (neither the send nor the
+    // chat's stored tab) runs on main's lane-aware default, as main's own
+    // model-less send does (worktree-chat-turn.ts `laneDefault`). It is
+    // resolved, then checked exactly like a named model; no owner, no answer,
+    // or a blank or malformed default refuses. Never "no model, unchecked".
+    let model: string;
+    if (raw === null) {
+      const provider = tab?.providerType;
+      const resolved =
+        options.modelDefault && (provider === 'claude' || provider === 'codex')
+          ? await options
+              .modelDefault({
+                workspaceId: pid,
+                provider,
+                ...(input.signal && { signal: input.signal }),
+              })
+              .catch(() => null)
+          : null;
+      assertActive(input.signal);
+      model = typeof resolved === 'string' ? resolved.trim() : '';
+      if (model === '' || model.length > 256)
+        return { ok: false, reason: 'model_policy_unavailable' };
+    } else {
+      model = typeof raw === 'string' ? raw.trim() : '';
+      if (model === '')
+        return { ok: false, reason: 'model_policy_unavailable' };
+    }
+    if (!check) return { ok: false, reason: 'model_policy_unavailable' };
     const owners = resolveLaunchPolicyOwners(pid, tab, isolateNav);
     const o = { workspaceId: pid, signal: input.signal };
     assertActive(input.signal);
     const settled = await Promise.allSettled(
-      owners.map((w) => check(raw, w, o)),
+      owners.map((w) => check(model, w, o)),
     );
     assertActive(input.signal);
     if (settled.some((r) => r.status === 'fulfilled' && r.value === 'blocked'))
       return { ok: false, reason: 'model_policy_blocked' };
     if (settled.some((r) => r.status !== 'fulfilled' || r.value !== 'allowed'))
       return { ok: false, reason: 'model_policy_unavailable' };
-    return { ok: true, model: typeof raw === 'string' ? raw.trim() : null };
+    return { ok: true, model };
   };
   const disposition = (
     record: ChatTurnLaunchAttemptRecord,
@@ -1010,6 +1069,7 @@ export function createDaemonChatTurnAttempts(
           ...(parked.intent && { intent: parked.intent }),
           ...(parked.queueEntryId && { queueEntryId: parked.queueEntryId }),
           ...(parked.agentSend && { agentSend: parked.agentSend }),
+          ...(parked.hiddenContext && { hiddenContext: parked.hiddenContext }),
         });
         return [];
       },
@@ -1117,7 +1177,6 @@ export function createDaemonChatTurnAttempts(
       attemptRef: record.attemptRef,
     };
     const identity = await bindCwd(input.scope, input.intent.cwdRootId);
-    await requireFacts(attempt, input.intent);
     const prior = view
       .toLedger()
       .records.some(
@@ -1144,6 +1203,9 @@ export function createDaemonChatTurnAttempts(
       checked !== null && checked !== m.selectedModelId
         ? { ...input.intent, model: { ...m, selectedModelId: checked } }
         : input.intent;
+    // Gates 5-7 read the frozen model (CAN-6995 G2-b): main vouches for, and
+    // routes, the model that will run, its resolved default included.
+    await requireFacts(attempt, effectiveIntent);
     // CAN-10172: the prompt, read before the claim, for its attached live
     // share message; a failed read, or no prompt, leaves it unclaimed.
     const text = options.handoff ? await userText(repository, input) : '';
@@ -1236,6 +1298,7 @@ export function createDaemonChatTurnAttempts(
               turnRunId,
               intent: effectiveIntent,
               liveShareQuote,
+              hiddenContext: record.hiddenContext?.text ?? null,
             })
           : 'harness_unavailable';
         // AQ-5b2: a spent permission with no known end stays claimed, so it
@@ -1343,7 +1406,10 @@ export function createDaemonChatTurnAttempts(
   };
 
   const attempts: Omit<DaemonChatTurnAttempts, 'counts'> = {
-    mint: (transaction, { key, intent, queueEntryId, agentSend }) => {
+    mint: (
+      transaction,
+      { key, intent, queueEntryId, agentSend, hiddenContext },
+    ) => {
       const view = transaction.turnLaunchAttempts;
       if (!view)
         throw uncomposed('This chat repository keeps no launch attempts.');
@@ -1360,6 +1426,7 @@ export function createDaemonChatTurnAttempts(
         ...(intent && { intent }),
         ...(queueEntryId !== undefined && { queueEntryId }),
         ...(agentSend && { agentSend }),
+        ...(hiddenContext && { hiddenContext }),
       });
       tally.minted += 1;
       return {

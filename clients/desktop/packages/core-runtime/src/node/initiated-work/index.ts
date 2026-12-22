@@ -53,6 +53,7 @@ export {
 export {
   HOOK_QUEUE_DOMAIN,
   HookQueue,
+  isQueuedHookPipelineWaiting,
   type HookQueueEntryRef,
   type HookQueueEnqueueRequest,
   type HookQueueAdmission,
@@ -61,6 +62,12 @@ export {
   type HookQueueReconciliation,
   type HookQueueHost,
 } from './hook-queue';
+export {
+  HookQueueChatControls,
+  type HookQueueChatControlHost,
+  type HookQueueChatControlsOptions,
+  type HookQueueChatEditSync,
+} from './hook-queue-chat-controls';
 export {
   HookQueuePayloadStore,
   type HookQueueKind,

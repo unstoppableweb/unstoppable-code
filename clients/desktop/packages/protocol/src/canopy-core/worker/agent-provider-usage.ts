@@ -34,7 +34,7 @@ import {
  * from it; it never calls back into main. A load names the publisher and the
  * lowest revision it accepts, so a snapshot from another desktop instance, an
  * invalidated snapshot or one older than main's newest publish is refused
- * typed instead of served. Refresh stays in main.
+ * typed instead of served. Refresh is coordinated by the same worker against the held revision.
  */
 
 /** Held only by the launching desktop's proven peer. */
@@ -225,6 +225,74 @@ export type WorkerAgentProviderUsageLoadResult = z.output<
   typeof WorkerAgentProviderUsageLoadResultSchema
 >;
 
+const refreshProvider = z.enum([
+  'claude',
+  'codex',
+  'copilot',
+  'opencode',
+  'cursor',
+  'antigravity',
+]);
+const ticket = z.string().uuid();
+
+/**
+ * Which read a refresh asks for (CAN-9905). Cursor and Antigravity read
+ * their own sign-in, the `subscription` source, in either scope. `routed` (the default) is
+ * Remote Control's: the account proxy while it serves the provider,
+ * otherwise the native sign-in. `native` is the desktop Usage surface's:
+ * the provider's own sign-in, a newer read that never joins an older one.
+ */
+export const WorkerAgentProviderUsageRefreshScopeSchema = z.enum([
+  'routed',
+  'native',
+]);
+export type WorkerAgentProviderUsageRefreshScope = z.output<
+  typeof WorkerAgentProviderUsageRefreshScopeSchema
+>;
+
+// The publisher reports only a monotonic account/routing epoch. Connection
+// strings, credential identities and the provider response stay off the wire.
+export const WorkerAgentProviderUsageRefreshParamsSchema = z.strictObject({
+  publisherId,
+  revision,
+  epoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  provider: refreshProvider,
+  scope: WorkerAgentProviderUsageRefreshScopeSchema.optional(),
+  action: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('begin') }),
+    z.strictObject({ kind: z.literal('complete'), ticket }),
+    z.strictObject({ kind: z.literal('failed'), ticket }),
+  ]),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type WorkerAgentProviderUsageRefreshParams = z.input<
+  typeof WorkerAgentProviderUsageRefreshParamsSchema
+>;
+
+export const WorkerAgentProviderUsageRefreshResultSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({
+      kind: z.literal('read'),
+      ticket,
+      source: z.enum([
+        'subscription',
+        'proxy',
+        'copilotQuota',
+        'openCodeAccounts',
+      ]),
+    }),
+    z.strictObject({
+      kind: z.literal('done'),
+      revision,
+      projection: WorkerAgentProviderUsageProjectionSchema,
+    }),
+  ],
+);
+export type WorkerAgentProviderUsageRefreshResult = z.output<
+  typeof WorkerAgentProviderUsageRefreshResultSchema
+>;
+
 const loadError = CanopyErrorPayloadSchema.extend({
   code: z
     .enum([
@@ -258,6 +326,17 @@ export const WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS =
 
 export const WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
+    'worker.agent.providerUsage.refresh': defineCanopyInstruction({
+      plane: 'worker',
+      domain: 'agent',
+      placement: 'worker-only',
+      version: 1,
+      requiredGrants: [WORKER_AGENT_PROVIDER_USAGE_GRANT],
+      idempotency: 'none',
+      params: WorkerAgentProviderUsageRefreshParamsSchema,
+      result: WorkerAgentProviderUsageRefreshResultSchema,
+      error: loadError,
+    }),
     'worker.agent.providerUsage.snapshot.publish': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
@@ -274,5 +353,6 @@ export const WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS =
 
 export const WORKER_AGENT_PROVIDER_USAGE_OPERATIONS = [
   'worker.agent.providerUsage.load',
+  'worker.agent.providerUsage.refresh',
   'worker.agent.providerUsage.snapshot.publish',
 ] as const;

@@ -12,6 +12,10 @@ import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 import type { AgentProviderType } from '@canopy/protocol/agent-providers';
 import type { ApprovalMode } from '@canopy/protocol/approval-policy';
+import type {
+  CodexSpeedRouteObservation,
+  CodexSpeedRouteDecision,
+} from '@canopy/protocol/canopy-core';
 import type { CodexSpeed } from '@canopy/protocol/automations';
 
 import type { CodexGatewayProxyService } from '../../../model-broker/gateway-proxy';
@@ -237,6 +241,9 @@ export interface CodexProviderRuntimePort {
   ) => Promise<CodexSpeedRouteFactsContract>;
   readonly readCodexSpeedRouteFacts: (
     request: CodexHostParam<'readCodexSpeedRouteRequest', never>,
+    decide?: (
+      facts: CodexSpeedRouteObservation,
+    ) => Promise<CodexSpeedRouteDecision>,
   ) => Promise<CodexSpeedRouteFactsContract>;
 
   // transcript-seed
@@ -540,7 +547,8 @@ export const reportCodexSpeedTurnFailure: CodexProviderRuntimePort['reportCodexS
 export const predictCodexSpeedRouteFacts: CodexProviderRuntimePort['predictCodexSpeedRouteFacts'] =
   (inputs) => codexProviderRuntime().predictCodexSpeedRouteFacts(inputs);
 export const readCodexSpeedRouteFacts: CodexProviderRuntimePort['readCodexSpeedRouteFacts'] =
-  (request) => codexProviderRuntime().readCodexSpeedRouteFacts(request);
+  (request, decide) =>
+    codexProviderRuntime().readCodexSpeedRouteFacts(request, decide);
 
 export const persistedMessagesToCodexSeedItems: CodexProviderRuntimePort['persistedMessagesToCodexSeedItems'] =
   (messages) =>

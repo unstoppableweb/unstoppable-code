@@ -272,7 +272,7 @@ async function readStoredFile(): Promise<StoredMcpOAuthTokenFile> {
     encode: (file) => reencryptStoredFile(safeStorage, file),
     storeKind: 'mcp-oauth',
     beforeWrite: async () => {
-      await mkdir(dirname(filePath), { recursive: true });
+      await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
       safeStorage.assertCanWrite();
     },
     writeOptions: { encoding: 'utf8', mode: 0o600 },
@@ -314,7 +314,7 @@ async function writeStoredFile(
   requiresWrite = false,
 ): Promise<void> {
   const filePath = getMcpOAuthTokenStorePath();
-  await mkdir(dirname(filePath), { recursive: true });
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   if (requiresWrite) getMcpSecretStoragePolicy().assertCanWrite();
   await writeFileAtomically(filePath, JSON.stringify(file, null, 2), {
     encoding: 'utf8',

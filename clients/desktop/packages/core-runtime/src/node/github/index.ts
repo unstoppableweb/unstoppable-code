@@ -37,3 +37,10 @@ export {
   type TrackedPrWorktree,
 } from './pr-poller-scheduler';
 export { type PrRateLimitNotice } from './pr-tracking-snapshot';
+export {
+  createCorePullRequestWorktreeStatusModule,
+  readWorktreePrStatus,
+  type ResolvedWorktreePrStatusTarget,
+  type WorktreePrStatusReadHost,
+  type WorktreePrStatusRepoTarget,
+} from './worktree-status-read';

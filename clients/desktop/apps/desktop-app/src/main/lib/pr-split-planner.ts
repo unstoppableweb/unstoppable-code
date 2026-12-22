@@ -10,59 +10,50 @@
  * is validated deterministically; on validation errors the model is retried
  * exactly once with the issues appended, then the issues are surfaced.
  *
- * No git or GitHub mutation happens here — Phase B (the deterministic
- * orchestrator) owns all mutations after the human gate.
+ * The daemon can refresh remote tracking refs. PR changes and branch
+ * creation stay in Phase B after the human gate.
+ *
+ * CAN-9912 (L6 row 22): `pr_split_planning` is in `HELPER_DAEMON_KINDS`, so
+ * core-daemon gathers the PR, Git and worktree inputs and runs the model.
+ * Main reads preferences and resolves the work owner,
+ * sends the prompts, schema and model choices as one plain-data
+ * `worker.agent.helper.request` per attempt, and validates the answer here.
+ * Proxy routes use a single-use ticket for the selected billing route.
+ * Main keeps the observed task (its route and usage) but no prompt or
+ * transcript, which stay with the helper host.
  */
 
-import { runHelperThroughWorker } from '../helper-runs/helper-runs';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-import { type ThinkingLevel } from '@canopy/desktop-shared/types';
+import { join } from 'node:path';
+import { WORKER_AGENT_HELPER_REQUEST_TEXT_MAX } from '@canopy/protocol/canopy-core';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   PrDiffSnapshot,
   SplitPlan,
   SplitPrPlanRefusalCode,
   SplitPrPlanResponse,
 } from '@canopy/desktop-shared/types/github';
-import { gatherPrDiffSnapshot } from '@canopy/desktop-shared/node/lib/pr-split-diff';
+import { parseUnifiedDiff } from '@canopy/desktop-shared/node/lib/pr-split-diff';
 import {
   isSplitPlan,
   validateSplitPlan,
 } from '@canopy/desktop-shared/lib/pr-split-plan';
 import type { SplitPlanIssue } from '@canopy/desktop-shared/types/pr-split-plan';
-import {
-  getStructuredHelperQueryErrorUsage,
-  runCodexStructuredHelperQuery,
-} from '@canopy/desktop-shared/lib/structured-helper-query';
+import { getStructuredHelperQueryErrorUsage } from '@canopy/desktop-shared/lib/structured-helper-query';
 import type { HelperUsage } from '@canopy/execution-engine/lib/helper-usage';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import {
-  codexStructuredHelperRunner,
-  runStructuredHelper,
-  structuredHelperReportOnlyPermission,
-} from '../integration/structured-helper-dispatch';
-import { resolveHelperInvocation } from '../ollama/helper-invocation';
 import { resolveInvocationWorkOwner } from '../agents/work-owner';
-import {
-  fetchOrigin,
-  getCurrentBranch,
-  isAncestor,
-  resolveRefSha,
-} from './git';
-import { fetchRepoPrTrackingData } from './github-pr';
+import { prepareSplitInputsInDaemon } from './daemon-split-workflow-route';
 import {
   finalizeObservedHelperTask,
   startObservedHelperTask,
 } from './helper-observed-task';
-import { createHelperTranscriptObserver } from './helper-transcript-observer';
+import { runPortableHelper } from './daemon-helper-request-route';
 import {
   readLocalMemoryEnabledPreference,
   readPreferencesFile,
 } from './preferences-store';
-import { resolveWorktreeCwd } from './resolve-worktree';
-import { isMultiRepoWorkspace } from './workspace-registry';
-import { resolveEffectiveBaseBranchForRepo } from './worktree-base-branches';
 import type * as PrSplitPlannerPromptModule from './pr-split-planner-prompt';
 import type { SplitPlannerRepoContext } from './pr-split-planner-prompt';
 
@@ -108,114 +99,9 @@ export class PrSplitPlanningError extends Error {
   }
 }
 
-const MAX_CONTEXT_CHARS = 4000;
 const MAX_PLANNER_TURNS = 4;
-const ORIGIN_FETCH_TIMEOUT_MS = 30_000;
-
-// ---------------------------------------------------------------------------
-// Repo context gathering (SKILL.md §"Inspect Local Context")
-// ---------------------------------------------------------------------------
-
-function isInsidePath(parentPath: string, childPath: string): boolean {
-  const childRelativePath = relative(parentPath, childPath);
-  return (
-    childRelativePath === '' ||
-    (!childRelativePath.startsWith('..') && !isAbsolute(childRelativePath))
-  );
-}
-
-async function readSafeRepoFile(
-  repoPath: string,
-  relativePath: string,
-): Promise<string | null> {
-  const absolutePath = resolve(repoPath, relativePath);
-  try {
-    const [repoRealPath, candidateStats] = await Promise.all([
-      realpath(repoPath),
-      lstat(absolutePath),
-    ]);
-    if (candidateStats.isSymbolicLink() || !candidateStats.isFile()) {
-      return null;
-    }
-
-    const candidateRealPath = await realpath(absolutePath);
-    if (!isInsidePath(repoRealPath, candidateRealPath)) {
-      return null;
-    }
-
-    return await readFile(candidateRealPath, 'utf-8');
-  } catch {
-    return null;
-  }
-}
-
-async function readOptionalRepoFile(
-  repoPath: string,
-  relativePaths: string[],
-): Promise<string | null> {
-  for (const relativePath of relativePaths) {
-    const text = await readSafeRepoFile(repoPath, relativePath);
-    if (text !== null) {
-      return text.length > MAX_CONTEXT_CHARS
-        ? `${text.slice(0, MAX_CONTEXT_CHARS)}\n… (truncated)`
-        : text;
-    }
-  }
-  return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-async function gatherBuildTestHint(repoPath: string): Promise<string | null> {
-  const hints: string[] = [];
-  try {
-    const raw = await readSafeRepoFile(repoPath, 'package.json');
-    if (raw === null) {
-      throw new Error('package.json unavailable');
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (isRecord(parsed) && isRecord(parsed.scripts)) {
-      const scriptNames = Object.keys(parsed.scripts);
-      if (scriptNames.length > 0) {
-        hints.push(`package.json scripts: ${scriptNames.join(', ')}`);
-      }
-    }
-  } catch {
-    // No package.json (or unparsable) — fall through to other manifests.
-  }
-
-  for (const manifest of ['pyproject.toml', 'Cargo.toml', 'go.mod']) {
-    const text = await readSafeRepoFile(repoPath, manifest);
-    if (text !== null) {
-      hints.push(`${manifest} present`);
-    }
-  }
-
-  return hints.length > 0 ? hints.join('\n') : null;
-}
-
-async function gatherRepoContext(
-  repoPath: string,
-): Promise<SplitPlannerRepoContext> {
-  const [codeowners, prTemplate, contributing, claudeMd, buildTestHint] =
-    await Promise.all([
-      readOptionalRepoFile(repoPath, [
-        '.github/CODEOWNERS',
-        'CODEOWNERS',
-        'docs/CODEOWNERS',
-      ]),
-      readOptionalRepoFile(repoPath, [
-        '.github/PULL_REQUEST_TEMPLATE.md',
-        '.github/pull_request_template.md',
-      ]),
-      readOptionalRepoFile(repoPath, ['CONTRIBUTING.md']),
-      readOptionalRepoFile(repoPath, ['CLAUDE.md']),
-      gatherBuildTestHint(repoPath),
-    ]);
-  return { codeowners, prTemplate, contributing, claudeMd, buildTestHint };
-}
+/** How long one planner attempt may take on the helper host. */
+const PLANNER_ATTEMPT_TIMEOUT_MS = 600_000;
 
 // ---------------------------------------------------------------------------
 // E2E fixture seam
@@ -287,15 +173,13 @@ function hasUsageData(usage: HelperUsage): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// LLM query (Claude/Ollama via runStructuredHelper, Codex via the SDK query)
+// LLM query on core-daemon
 // ---------------------------------------------------------------------------
 
 interface PlannerQueryArgs {
-  repoPath: string;
   projectId: string;
-  worktreeId: string;
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: StandardThinkingLevel;
   systemPrompt: string;
   userMessage: string;
   taskKey: string;
@@ -307,89 +191,50 @@ interface PlannerQueryResult {
   usage: HelperUsage;
 }
 
+/**
+ * The request carries at most this many characters of prompt. A PR whose
+ * hunk snapshot does not fit fails before anything is sent.
+ */
+function assertPlannerPromptFits(text: string): void {
+  if (text.length > WORKER_AGENT_HELPER_REQUEST_TEXT_MAX) {
+    throw new Error(
+      'This pull request is too large for the Split PR planner. Split it by hand or reduce the diff first.',
+    );
+  }
+}
+
 async function runPlannerQuery(
   args: PlannerQueryArgs,
 ): Promise<PlannerQueryResult> {
-  const transcriptObserver = createHelperTranscriptObserver(args.taskKey);
-  const invocation = await resolveHelperInvocation(args.model, undefined, {
-    workspaceId: args.projectId,
-    workOwner: args.workOwner,
-  });
-  try {
-    if (invocation.harness === 'codex') {
-      const combinedPrompt = `${args.systemPrompt}\n\n${args.userMessage}\n\nRespond with ONLY the JSON Split Plan object, with no code fence or explanation.`;
-      await transcriptObserver.seed({
-        provider: invocation.providerType,
-        originalText: args.userMessage,
-        submittedText: combinedPrompt,
-        systemPrompt: args.systemPrompt,
-      });
-      const result = await runCodexStructuredHelperQuery({
-        runner: codexStructuredHelperRunner,
-        repoPath: args.repoPath,
-        model: invocation.sdkModel ?? args.model,
-        systemPrompt: '',
-        userMessage: '',
-        combinedPrompt,
-        schema: plannerPrompt().SPLIT_PLAN_JSON_SCHEMA,
-        thinkingLevel: args.thinkingLevel,
-        workspaceId: args.projectId,
-        localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-        transcriptObserver,
-        isResult: isSplitPlan,
-        codexConfigOverride: invocation.codexConfig,
-        waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-      });
-      return { plan: result.value, usage: result.usage };
-    }
-
-    await transcriptObserver.seed({
-      provider: invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-      originalText: args.userMessage,
-      submittedText: args.userMessage,
-      systemPrompt: args.systemPrompt,
-    });
-    const result = await runStructuredHelper({
+  assertPlannerPromptFits(args.systemPrompt);
+  assertPlannerPromptFits(args.userMessage);
+  let usage: HelperUsage = {};
+  const plan = await runPortableHelper(
+    {
       kind: 'pr_split_planning',
       label: 'Split PR Planning',
-      repoPath: args.repoPath,
-      model: invocation.sdkModel ?? args.model,
-      provider: invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-      executionHarness: invocation.harness,
-      maxTurns: MAX_PLANNER_TURNS,
+      model: args.model,
+      thinkingLevel: args.thinkingLevel,
+      workspaceId: args.projectId,
+      workOwner: args.workOwner,
       systemPrompt: args.systemPrompt,
       userMessage: args.userMessage,
       schema: plannerPrompt().SPLIT_PLAN_JSON_SCHEMA,
-      thinkingLevel: args.thinkingLevel,
-      workspaceId: args.projectId,
+      maxTurns: MAX_PLANNER_TURNS,
+      timeoutMs: PLANNER_ATTEMPT_TIMEOUT_MS,
       localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-      projectId: args.projectId,
-      worktreeId: args.worktreeId,
-      claudeEnvOverride: invocation.envOverride,
-      waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-      isResult: isSplitPlan,
-      permission: structuredHelperReportOnlyPermission(),
-      settingSources: [],
-      linkTarget: {
-        page: 'main',
-        kind: 'worktree-chat',
-        projectId: args.projectId,
-        worktreeId: args.worktreeId,
+      routing: { onDeviceOnly: false },
+    },
+    isSplitPlan,
+    new AbortController().signal,
+    {
+      taskKey: args.taskKey,
+      onUsage: (reported): void => {
+        usage = reported;
       },
-      transcriptObserver: {
-        // Seeded above; keep the dispatched observer's seed a no-op so the
-        // transcript is not seeded twice (matches the branch-namer pattern).
-        seed: () => undefined,
-        appendEvent: transcriptObserver.appendEvent,
-        markChatMode: transcriptObserver.markChatMode,
-        markAttempt: transcriptObserver.markAttempt,
-        markSessionId: transcriptObserver.markSessionId,
-      },
-    });
-    return { plan: result.value, usage: result.usage };
-  } finally {
-    invocation.dispose?.();
-  }
+    },
+  );
+  return { plan, usage };
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +242,6 @@ async function runPlannerQuery(
 // ---------------------------------------------------------------------------
 
 interface PlanningInputs {
-  repoPath: string;
   snapshot: PrDiffSnapshot;
   repoContext: SplitPlannerRepoContext;
   originalPr: SplitPrPlanResponse['originalPr'];
@@ -410,115 +254,23 @@ async function gatherPlanningInputs(
 ): Promise<PlanningInputs> {
   const { projectId, worktreeId } = options;
 
-  // Step 1 — topology refusals that need no PR data.
-  if (isMultiRepoWorkspace(projectId)) {
-    throw new PrSplitPlanningError(
-      'multi_repo_unsupported',
-      'Split PR is not supported for multi-repo projects yet. Open the PR from a single-repo worktree to split it.',
-    );
-  }
   await guardBotEntry(projectId);
-  const repoPath = resolveWorktreeCwd(projectId, worktreeId);
-
-  // Step 2 — locate the open PR for the current branch and detect its base.
-  const branchName = await getCurrentBranch(repoPath);
-  const tracking = await fetchRepoPrTrackingData(repoPath, branchName, {
-    priority: 'high',
-  });
-  const prSnapshot = tracking.snapshot;
-  if (
-    !prSnapshot ||
-    (prSnapshot.pr.state !== 'open' && prSnapshot.pr.state !== 'draft')
-  ) {
-    throw new PrSplitPlanningError(
-      'no_open_pr',
-      `No open pull request was found for branch "${branchName}". Open a PR before splitting it.`,
-    );
-  }
-  // Fork detection: `fetchRepoPrTrackingData` computes `isCrossRepository` as
-  // `pulls.get().head.repo.full_name !== base.repo.full_name`, which is the
-  // only fork signal the snapshot carries. The carve phase pushes new branches
-  // to origin, which cannot work when the PR head lives in a different repo.
-  if (prSnapshot.pr.isCrossRepository) {
-    throw new PrSplitPlanningError(
-      'fork_pr_unsupported',
-      'The open PR is a fork/cross-repository PR. Split PR only supports PRs whose head branch lives in the same repository as the base.',
-    );
-  }
-
-  // Detected base = the branch the PR targets (never assumed `main`). The
-  // worktree-configured base is only a fallback when the PR snapshot somehow
-  // lacks a base ref; on mismatch the PR's own base wins.
-  const worktreeBase = await resolveEffectiveBaseBranchForRepo({
-    projectId,
-    worktreeId,
-    repoPath,
-  }).catch(() => null);
-  const baseBranch = prSnapshot.branch.baseRefName || worktreeBase?.branch;
-  if (!baseBranch) {
-    throw new PrSplitPlanningError(
-      'no_open_pr',
-      'Could not determine the base branch of the open pull request.',
-    );
-  }
-  const originalHeadSha = prSnapshot.branch.headSha;
-
-  // Step 3 — freshness and topology gates. Prune so stale remote-tracking
-  // refs do not skew the base-ancestry gate against a deleted/rewritten base.
-  // The fetch is non-interactive and bounded: with no stored credential git
-  // asks for one on any terminal it can reach and then waits forever, which
-  // leaves the split on "Analyzing PR diff…". The bound is a signal, not a
-  // process timeout, because this call usually joins the automatic refresh
-  // fetch already in flight for the repository, and only a signal limits that
-  // wait. A fetch that fails or times out is tolerated, as before, and the
-  // gates run on the refs already here.
-  await fetchOrigin(repoPath, {
-    prune: true,
-    nonInteractive: true,
-    signal: AbortSignal.timeout(ORIGIN_FETCH_TIMEOUT_MS),
-  }).catch((error: unknown) => {
-    // eslint-disable-next-line no-console
-    console.warn(
-      '[split-pr] origin fetch failed or timed out; planning on the refs already present',
-      { repoPath, error },
-    );
-  });
-  const baseSha = await resolveRefSha(repoPath, `origin/${baseBranch}`);
-  const localHeadSha = await resolveRefSha(repoPath, 'HEAD');
-  if (localHeadSha !== originalHeadSha) {
-    throw new PrSplitPlanningError(
-      'head_out_of_sync',
-      `Local HEAD (${localHeadSha.slice(0, 12)}) does not match the PR head (${originalHeadSha.slice(0, 12)}). Sync your worktree and push the branch first.`,
-    );
-  }
-  if (!(await isAncestor(repoPath, baseSha, originalHeadSha))) {
-    throw new PrSplitPlanningError(
-      'base_not_ancestor',
-      `origin/${baseBranch} is not an ancestor of the PR head. Rebase onto or merge the base branch first.`,
-    );
-  }
-
-  // Step 4 — gather the hunk-level diff snapshot and repo context.
-  const snapshot: PrDiffSnapshot = await gatherPrDiffSnapshot(
-    repoPath,
-    baseSha,
-    originalHeadSha,
-  );
-  const repoContext = await gatherRepoContext(repoPath);
-
+  const inputs = await prepareSplitInputsInDaemon({ projectId, worktreeId });
+  if (inputs.status === 'refused')
+    throw new PrSplitPlanningError(inputs.code, inputs.message);
+  const files = parseUnifiedDiff(inputs.patch);
   return {
-    repoPath,
-    snapshot,
-    repoContext,
-    originalPr: {
-      prNumber: prSnapshot.pr.number,
-      prUrl: prSnapshot.pr.htmlUrl,
-      baseBranch,
-      headBranch: prSnapshot.branch.headRefName,
-      headSha: originalHeadSha,
+    snapshot: {
+      baseRef: inputs.baseSha,
+      headRef: inputs.originalPr.headSha,
+      files,
+      totalAdditions: files.reduce((total, file) => total + file.additions, 0),
+      totalDeletions: files.reduce((total, file) => total + file.deletions, 0),
     },
-    prTitle: prSnapshot.pr.title,
-    prBody: prSnapshot.pr.body,
+    repoContext: inputs.repoContext,
+    originalPr: inputs.originalPr,
+    prTitle: inputs.prTitle,
+    prBody: inputs.prBody,
   };
 }
 
@@ -579,26 +331,20 @@ async function buildFixturePlanResponse(
 // behavior where two validation failures in a row (with no structural issue)
 // also stop after attempt 2 with issues surfaced rather than looping again.
 //
-// This single seam is shared by both providers (`runPlannerQuery` dispatches
-// to Codex vs Claude internally), so hooking the retry here covers both
-// without provider-specific branching. In practice this matters almost
-// entirely for Codex: `runCodexStructuredHelperQuery` only conveys the schema
-// as prose in `combinedPrompt`, so a wrong-shape response is plausible and
-// returns `{ value: null }` rather than throwing (see
-// `runCodexStructuredHelperQuery` in `structured-helper-query.ts`). Claude's
-// path (`runStructuredHelper` / `runClaudeStructuredHelperQuery`) passes a
-// real `outputFormat: { type: 'json_schema', schema }` to the SDK, so a
-// structural mismatch is expected to be rare — but `isResult` can still
-// return false there in principle (e.g. if the model's structured-output
-// tool call is truncated), and the same generic retry seam handles it for
-// free without any provider-specific code.
+// This single seam covers every provider: each attempt is one portable
+// helper request (`runPlannerQuery`), and the helper host picks the provider.
+// A Codex helper conveys the schema only as prose, so a wrong-shape answer is
+// plausible there and comes back as no candidate `isSplitPlan` accepts;
+// Claude gets a real JSON schema output format, so a structural miss is rare
+// but still possible (e.g. a truncated structured-output tool call). The
+// same generic retry handles both without provider-specific code.
 
 interface ObservedPlanningLoopArgs {
   projectId: string;
   worktreeId: string;
   inputs: PlanningInputs;
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: StandardThinkingLevel;
   taskKey: string;
 }
 
@@ -639,9 +385,7 @@ async function runPlanningLoop(
     let result: PlannerQueryResult;
     try {
       result = await runPlannerQuery({
-        repoPath: inputs.repoPath,
         projectId: args.projectId,
-        worktreeId: args.worktreeId,
         model: args.model,
         thinkingLevel: args.thinkingLevel,
         systemPrompt,
@@ -742,7 +486,7 @@ export async function planPrSplit(
   // observed task starts only here so pre-LLM refusals never create one.
   const preferences = await readPreferencesFile();
   const model = preferences.splitPrPlannerModel;
-  const taskKey = `helper:pr-split-planning:${inputs.repoPath}:${Date.now()}`;
+  const taskKey = `helper:pr-split-planning:${projectId}:${worktreeId}:${Date.now()}`;
   startObservedHelperTask({
     taskKey,
     eventType: 'pr_split_planning',
@@ -752,21 +496,13 @@ export async function planPrSplit(
   });
 
   try {
-    const { response, usage } = await runHelperThroughWorker({
-      kind: 'pr_split_planning',
+    const { response, usage } = await runPlanningLoop({
+      projectId,
+      worktreeId,
+      inputs,
       model,
-      scope: { workspaceId: projectId, worktreeId },
-      origin: 'client',
-      launch: async () =>
-        runPlanningLoop({
-          projectId,
-          worktreeId,
-          inputs,
-          model,
-          thinkingLevel: preferences.splitPrPlannerThinkingLevel,
-          taskKey,
-        }),
-      usageOf: (result) => result.usage,
+      thinkingLevel: preferences.splitPrPlannerThinkingLevel,
+      taskKey,
     });
     finalizeObservedHelperTask(taskKey, 'success', undefined, usage);
     return response;

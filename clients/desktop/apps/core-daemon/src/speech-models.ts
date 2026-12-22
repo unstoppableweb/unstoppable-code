@@ -121,7 +121,7 @@ function normalizeEgressHost(raw: string): string {
   return host;
 }
 
-function isLoopbackHost(rawHost: string): boolean {
+export function isLoopbackHost(rawHost: string): boolean {
   const host = normalizeEgressHost(rawHost);
   if (host === 'localhost') return true;
   if (isIP(host) === 4) return host.split('.')[0] === '127';

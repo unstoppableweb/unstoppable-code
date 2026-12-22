@@ -1,4 +1,4 @@
-import type { McpRemovalPlan } from '../mcp/config-repository';
+import type { McpDefinitionConfigIdsRead } from '../mcp/config-repository';
 import {
   InspectMcpRemovalRequestSchema,
   ForceMcpRemovalRequestSchema,
@@ -42,6 +42,7 @@ import {
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
 import {
+  loadCanopyCloudAccount,
   loadCanopyCloudAccountPublicState,
   peekCanopyCloudAccountId,
   peekCanopyCloudAccountIdentity,
@@ -79,19 +80,15 @@ import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   readMcpAccountIndexEntry,
   readMcpAccountIndexLookup,
-  withAccountMcpProxy,
 } from '../mcp/account-routing';
 import { spawnMcpConnectionProbe } from '../mcp/connection-process';
-import {
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mcpConfigRepository as configRepository } from '../mcp/config-store';
 import {
   McpConfigRemovalService,
   McpOrdinaryRemovalError,
+  removalChangedNothing,
+  withNoEffects,
   type McpOrdinaryRemovalOptions,
 } from '../mcp/config-removal-service';
 import {
@@ -103,34 +100,48 @@ import {
   confirmRemovalCredentialsInDaemon,
   forceRemovalInDaemon,
 } from '../lib/daemon-mcp-curated-route';
-import { McpScopeFillSchema } from '@canopy/protocol/canopy-core';
-import { MCP_SCOPE_CLAIM_EXCLUSIONS_MAX } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
+import {
+  McpScopeFillSchema,
+  MCP_SCOPE_CLAIM_EXCLUSIONS_MAX,
+  type CatalogMcpServerDeletePrecondition,
+  type CatalogMcpServerLeafIdentity,
+  type McpOAuthLogin,
+} from '@canopy/protocol/canopy-core';
 import type {
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
 } from '@canopy/protocol/mcp-removal';
+import { McpConfigStateError } from '../mcp/config-repository-format';
 import {
-  McpConfigNotFoundError,
-  McpConfigStateError,
-} from '../mcp/config-repository-format';
-import {
+  accountProbeReroutedRefusal,
   checkMcpServerHealthInDaemon,
   deleteMcpServerInDaemon,
+  discoverAccountMcpToolsInDaemon,
   getMcpServerToolsInDaemon,
   isMcpServerDaemonProbeEligible,
+  isMcpServerReadRefusal,
   isUnconfirmedMcpServerWrite,
   listDetectedMcpServersInDaemon,
   listMcpServerStatusesInDaemon,
   loadMcpServerInDaemon,
   loadMcpServerIndexInDaemon,
+  readMcpServerIndexFromDaemon,
+  removeMcpServerInDaemon,
   saveMcpServerInDaemon,
   setMcpConfigEnabledInDaemon,
+  startMcpOAuthLoginInDaemon,
   testMcpServerConnectionInDaemon,
-  type McpServerCallOptions,
+  type McpServerProbeCallOptions,
   type McpServerReadOptions,
+  type McpServerRemovalDaemon,
+  type McpServerRemovalLocalStep,
 } from '../lib/daemon-mcp-server-route';
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
-import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
+import {
+  DEFAULT_MCP_HTTP_AUTH_HANDLER,
+  type PreferencesData,
+} from '@canopy/desktop-shared/types';
+import { sameMcpRemovalLeaf } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence';
 import { MCP_SERVER_CHANNELS } from '@canopy/desktop-shared/constants/mcp-server-channels';
 import type {
   AccountMcpConnectionSummary,
@@ -167,18 +178,12 @@ import type {
   ProviderConnectorProvider,
   McpScopeProjectsRead,
 } from '@canopy/execution-engine/types/mcp-servers';
-import {
-  AccountMcpConnectionError,
-  normalizeCuratedMetadata,
-  normalizeHttpAuthHandler,
-} from '@canopy/execution-engine/types/mcp-servers';
+import { AccountMcpConnectionError } from '@canopy/execution-engine/types/mcp-servers';
 import { sanitizeEnvVars } from '@canopy/execution-engine/lib/mcp-security';
 import {
   projectMcpServerData,
-  mergeControllerServerUrls,
   projectMcpServerFile,
   resolveAccountSecretInputs,
-  resolveMcpServerInput,
 } from '../mcp/server-secret-view';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { StoredSecretError } from '../lib/stored-secrets';
@@ -208,6 +213,7 @@ import {
   getMcpOAuthCredentialRevision,
   setMcpOAuthTokensChangedListener,
   takeMcpOAuthToken,
+  type TakenMcpOAuthToken,
 } from '../mcp/oauth-token-store';
 import {
   logMainProcessError,
@@ -247,7 +253,6 @@ import {
   validateMcpServerRefId,
 } from '../lib/validation';
 import {
-  listCuratedMcpServers,
   readCachedCuratedMcpServers,
   refreshCuratedMcpServers,
 } from '../mcp/curated-catalog';
@@ -274,6 +279,7 @@ import {
   MCP_ACCEPT_HEADER,
   discoverHttpTools,
   getMcpToolsCacheEntry,
+  mcpToolsSource,
   mcpToolsSourceFingerprint,
   mergeConfigIntoDefinition,
   withStoredOAuthAuthorization,
@@ -592,6 +598,7 @@ function parseRewriteRefsRequest(raw: unknown): RewriteMcpServerRefsRequest {
   return request;
 }
 
+/** A retire runs only on the daemon, for every caller (CAN-10242 W2b). */
 export async function rewriteMcpServerRefsOutcome(
   raw: unknown,
 ): Promise<McpRefRewriteOutcome> {
@@ -617,11 +624,7 @@ export async function rewriteMcpServerRefsOutcome(
 }
 
 function removalService(): McpConfigRemovalService {
-  return new McpConfigRemovalService({
-    repository: configRepository,
-    clearConfigCredentials: takeMcpOAuthToken,
-    removed: publishMcpServerRemoved,
-  });
+  return new McpConfigRemovalService({ repository: configRepository });
 }
 
 /** After a confirmed removal: harness installs and the inventory. */
@@ -841,40 +844,17 @@ export async function forceDeviceMcpRemoval(
   }
 }
 
-/** Serialized device deletion; cloud connections retain their own credentials. */
-export async function deleteMcpServer(id: string): Promise<void> {
-  if (!id || !SAFE_ID_RE.test(id)) throw new Error('Invalid MCP server id.');
-  await configRepository.withServerMutation(id, () =>
-    deleteMcpServerAndOAuthTokens(id),
-  );
-}
-
 /**
  * The window's device delete under the server lease (CAN-10242): the daemon
  * deletes, then main clears the server's sign-ins, which only main holds
  * (`readDeviceSignIns`, read before the send), and publishes every confirmed
- * delete. The in-process path clears its own before its unlink.
+ * delete. Nothing runs in process, for any caller (W2b).
  */
-async function deleteDeviceMcpServerAndOAuthTokens(
-  id: string,
-  windowCall: boolean,
-): Promise<void> {
+async function deleteDeviceMcpServerAndOAuthTokens(id: string): Promise<void> {
   await configRepository.withServerMutation(id, async () => {
     const signIns = await readDeviceSignIns(id);
-    let servedByDaemon: boolean;
     try {
-      ({ servedByDaemon } = await deleteMcpServerInDaemon(
-        id,
-        (admitted) => deleteMcpServerAndOAuthTokens(id, undefined, admitted),
-        {
-          windowCall,
-          serializeDaemonCall: (fn) =>
-            configRepository.withExternalDiskMutation(fn),
-          revisionOnePreflight: async () => {
-            await prepareStrictDeviceRemoval(id);
-          },
-        },
-      ));
+      await deleteMcpServerInDaemon(id);
     } catch (error) {
       // A refused, unavailable or unconfirmed delete leaves the stored
       // sign-in untouched (CAN-9913 7.11ap). An unconfirmed one keeps the
@@ -888,7 +868,6 @@ async function deleteDeviceMcpServerAndOAuthTokens(
       if (!(error instanceof McpOrdinaryRemovalError)) throw error;
       throw recordedRemovalFailure(error);
     }
-    if (!servedByDaemon) return;
     try {
       await finishDaemonRemoval(id, signIns);
     } catch (error) {
@@ -905,7 +884,6 @@ async function deleteDeviceMcpServerAndOAuthTokens(
  */
 export function deleteMcpServerOutcome(
   id: string,
-  windowCall: boolean,
 ): Promise<McpServerDeleteOutcome> {
   return captureMcpServerDeleteOutcome(async () => {
     if (!id || !SAFE_ID_RE.test(id))
@@ -914,39 +892,16 @@ export function deleteMcpServerOutcome(
         'validation',
         'invalidRef',
       );
-    await deleteDeviceMcpServerAndOAuthTokens(id, windowCall);
+    await deleteDeviceMcpServerAndOAuthTokens(id);
     return { deleted: true };
   });
-}
-
-async function prepareStrictDeviceRemoval(id: string): Promise<McpRemovalPlan> {
-  try {
-    return await configRepository.prepareRemoval(id);
-  } catch (error) {
-    const refusal = new McpOrdinaryRemovalError(
-      'preflight',
-      'none',
-      'preflight_refused',
-    );
-    throw recordMcpRefRewriteFailure(
-      refusal,
-      'removalPreflight',
-      'removalRefused',
-      [error],
-    );
-  }
 }
 
 /** The removal failure as the reference rewrite and delete outcomes record it. */
 function recordedRemovalFailure(
   error: McpOrdinaryRemovalError,
 ): McpOrdinaryRemovalError {
-  const phase =
-    error.phase === 'preflight'
-      ? 'removalPreflight'
-      : error.phase === 'revalidation'
-        ? 'removalRevalidation'
-        : error.phase;
+  const phase = removalPhaseOf(error);
   return recordMcpRefRewriteFailure(
     error,
     phase,
@@ -954,21 +909,6 @@ function recordedRemovalFailure(
       ? 'removalRefused'
       : mcpRemovalIncompleteCode(phase, error.serverUnlinked),
   );
-}
-
-/** `admitted` is the route's admission, checked again up to the first publication. */
-async function deleteMcpServerAndOAuthTokens(
-  id: string,
-  prepared?: McpRemovalPlan,
-  admitted?: () => void,
-): Promise<void> {
-  const plan = prepared ?? (await prepareStrictDeviceRemoval(id));
-  try {
-    await removalService().removeWithinLease(plan, undefined, admitted);
-  } catch (error) {
-    if (!(error instanceof McpOrdinaryRemovalError)) throw error;
-    throw recordedRemovalFailure(error);
-  }
 }
 
 /** An installed plugin's sign-in server id: half a sha256 hex digest (`plugin-mcp-auth.ts`). */
@@ -1018,8 +958,8 @@ async function clearDeviceSignIns(
 /**
  * After a daemon delete committed: clear the server's sign-ins, then publish
  * the removal, then report a clear that failed or could not run (CAN-10242).
- * The daemon removes first and main clears after, the reverse of the
- * in-process order, so the failure says the server is already removed.
+ * The daemon removes first and main clears after, so the failure says the
+ * server is already removed.
  */
 async function finishDaemonRemoval(
   serverId: string,
@@ -1038,17 +978,199 @@ async function finishDaemonRemoval(
     );
 }
 
+/** The delete precondition for what a plan saw: that definition, or none. */
+function planPrecondition(
+  source: CatalogMcpServerLeafIdentity | null,
+): CatalogMcpServerDeletePrecondition {
+  return source === null ? { absentOnly: true } : { source };
+}
+
+type PendingUninstall = NonNullable<
+  PreferencesData['pendingInstalledItemUninstalls']
+>[number];
+
+function targetsServer(entry: PendingUninstall, serverId: string): boolean {
+  return (
+    entry.target.kind === 'mcp-server' && entry.target.serverId === serverId
+  );
+}
+
+/**
+ * A reference retire's cleanup entry (CAN-10575): unscoped, with no refs to
+ * prune and the v2 leaf its delete names. Installed Items finishes one as its
+ * own, with an empty prune; one with refs or a scope is never a retire's.
+ */
+function retireEntrySource(
+  entry: PendingUninstall,
+): CatalogMcpServerLeafIdentity | undefined {
+  return entry.context === undefined &&
+    entry.refs.length === 0 &&
+    entry.harnessKeep === undefined &&
+    entry.mcpRemoval?.version === 2
+    ? entry.mcpRemoval.source
+    : undefined;
+}
+
+function isRetireEntryFor(
+  entry: PendingUninstall,
+  serverId: string,
+  source: CatalogMcpServerLeafIdentity,
+): boolean {
+  const recorded = retireEntrySource(entry);
+  return (
+    targetsServer(entry, serverId) &&
+    recorded !== undefined &&
+    sameMcpRemovalLeaf(recorded, source)
+  );
+}
+
+/**
+ * Records a fresh retire's cleanup entry, or adopts the same one a lost reply
+ * left. A single retire entry for another leaf names a definition already
+ * gone, so this one replaces it. Any other entry for the server (scoped, with
+ * refs, or a legacy one with no v2 leaf) is another uninstall's, which its
+ * own resume finishes after this delete: nothing is recorded, as on develop.
+ * True when the retire owns an entry. A failed save warns and records
+ * nothing; the retire goes on without one (q-34).
+ */
+async function recordRetireEntry(
+  serverId: string,
+  source: CatalogMcpServerLeafIdentity,
+): Promise<boolean> {
+  const entry: PendingUninstall = {
+    // `kind` first: Installed Items compares targets as JSON.
+    target: { kind: 'mcp-server', serverId },
+    refs: [],
+    mcpRemoval: { version: 2, source },
+  };
+  const outcome = { owned: false };
+  try {
+    await updatePreferencesFile((current) => {
+      // The updater may run more than once; only the last run counts.
+      outcome.owned = false;
+      const entries = current.pendingInstalledItemUninstalls ?? [];
+      const matching = entries.filter((pending) =>
+        targetsServer(pending, serverId),
+      );
+      if (matching.length === 0) {
+        outcome.owned = true;
+        return { pendingInstalledItemUninstalls: [...entries, entry] };
+      }
+      const only = matching.length === 1 ? matching[0] : undefined;
+      if (only === undefined || retireEntrySource(only) === undefined)
+        return null;
+      outcome.owned = true;
+      if (isRetireEntryFor(only, serverId, source)) return null;
+      return {
+        pendingInstalledItemUninstalls: entries.map((pending) =>
+          pending === only ? entry : pending,
+        ),
+      };
+    });
+  } catch (error) {
+    logMainProcessWarn('MCP retire cleanup entry could not be saved', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return false;
+  }
+  if (!outcome.owned)
+    logMainProcessWarn('MCP retire left another pending uninstall in place', {
+      serverId,
+    });
+  return outcome.owned;
+}
+
+/** Drops the retire's own entry; a failed save warns (q-34). */
+async function dropRetireEntry(
+  serverId: string,
+  source: CatalogMcpServerLeafIdentity,
+): Promise<void> {
+  try {
+    await updatePreferencesFile((current) => {
+      const entries = current.pendingInstalledItemUninstalls ?? [];
+      const kept = entries.filter(
+        (pending) => !isRetireEntryFor(pending, serverId, source),
+      );
+      return kept.length === entries.length
+        ? null
+        : { pendingInstalledItemUninstalls: kept };
+    });
+  } catch (error) {
+    logMainProcessWarn('MCP retire cleanup entry could not be dropped', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+  }
+}
+
+/**
+ * The leaf a retire resumes: the definition is absent and exactly one entry
+ * targets the server, a retire's. An unreadable definition or preferences,
+ * or any other entry, is no resume.
+ */
+async function retireResumeSource(
+  serverId: string,
+): Promise<CatalogMcpServerLeafIdentity | undefined> {
+  const absent = await configRepository.readServerForMutation(serverId).then(
+    (current) => current === undefined,
+    (): boolean => false,
+  );
+  if (!absent) return undefined;
+  const pending = await readPreferencesFile().then(
+    (preferences) => preferences.pendingInstalledItemUninstalls ?? [],
+    (): PendingUninstall[] => [],
+  );
+  const matching = pending.filter((entry) => targetsServer(entry, serverId));
+  return matching.length === 1 ? retireEntrySource(matching[0]) : undefined;
+}
+
+/** A retire's later check found the definition gone or changed (CAN-10575). */
+class RetireChanged extends Error {
+  constructor() {
+    super('The retired MCP server changed.');
+    this.name = 'RetireChanged';
+  }
+}
+
+/** The rewrite outcome's phase for a removal failure. */
+function removalPhaseOf(
+  error: McpOrdinaryRemovalError,
+):
+  | Exclude<McpOrdinaryRemovalError['phase'], 'preflight' | 'revalidation'>
+  | 'removalPreflight'
+  | 'removalRevalidation' {
+  return error.phase === 'preflight'
+    ? 'removalPreflight'
+    : error.phase === 'revalidation'
+      ? 'removalRevalidation'
+      : error.phase;
+}
+
 /**
  * Moves references and retires the device server as one step: nothing is
- * rewritten or removed unless the server file is still the one the caller saw.
+ * rewritten or removed unless the server file is still the one the caller
+ * saw. The removal runs on core-daemon through the uninstall flow
+ * (CAN-10575): plan, rewrite, recheck, record a cleanup entry, take the
+ * definition's sign-ins, delete that definition, clear, drop the entry. With
+ * the definition gone and only the retire's entry left, a re-send resumes:
+ * rewrite again, delete the recorded leaf, clear, drop. Nothing runs in
+ * process, for any caller (W2b): a daemon that can't serve it refuses before
+ * any reference moves, and a resume keeps its entry. Once references moved,
+ * any failure is `retirementFailed`.
  */
 async function removeServerAndOAuthTokensAfterMovingRefs(
   request: RewriteMcpServerRefsRequest,
   retire: NonNullable<RewriteMcpServerRefsRequest['retire']>,
 ): Promise<RewriteMcpServerRefsResponse> {
-  return configRepository.withServerMutation(retire.serverId, async () => {
+  const serverId = retire.serverId;
+  const unchanged: RewriteMcpServerRefsResponse = {
+    globalDefaults: false,
+    workspaces: 0,
+    chats: 0,
+    retired: 'changed',
+  };
+  return configRepository.withServerMutation(serverId, async () => {
     const current = await inMcpRefRewritePhase('retirementGuard', () =>
-      readServer(retire.serverId).then(
+      readServer(serverId).then(
         async ({ server }) =>
           (await resolveStandaloneHttpHandler(server.definition)) === 'canopy'
             ? // The caller fingerprints the reply it saw, which carries
@@ -1058,30 +1180,99 @@ async function removeServerAndOAuthTokensAfterMovingRefs(
         (): undefined => undefined,
       ),
     );
-    if (current !== retire.fingerprint) {
-      return {
-        globalDefaults: false,
-        workspaces: 0,
-        chats: 0,
-        retired: 'changed',
-      };
+    const resumeSource =
+      current === retire.fingerprint
+        ? undefined
+        : current === undefined
+          ? await retireResumeSource(serverId)
+          : undefined;
+    if (current !== retire.fingerprint && resumeSource === undefined)
+      return unchanged;
+    const state: {
+      result: RewriteMcpServerRefsResponse;
+      refsMoved: boolean;
+      owned: CatalogMcpServerLeafIdentity | undefined;
+    } = { result: unchanged, refsMoved: false, owned: resumeSource };
+    // A resume replays this request's move, which is idempotent; only the
+    // recorded leaf guards its delete and clear.
+    const moveRefs = async (): Promise<void> => {
+      state.result = await rewriteMcpServerRefs({
+        from: request.from,
+        to: request.to,
+      });
+      state.refsMoved = true;
+    };
+    const stillCurrent = (): Promise<boolean> =>
+      inMcpRefRewritePhase('retirementGuard', () =>
+        readServer(serverId).then(
+          ({ server }) =>
+            stableStringify(projectMcpServerData(server)) ===
+            retire.fingerprint,
+          (): boolean => false,
+        ),
+      );
+    const steps: RetireSteps =
+      resumeSource === undefined
+        ? {
+            afterSource: async (planned) => {
+              if (planned === null) throw new RetireChanged();
+              await moveRefs();
+              if (!(await stillCurrent())) throw new RetireChanged();
+              // Unsaved, it still deletes, as develop did with no entry (q-34).
+              if (await recordRetireEntry(serverId, planned))
+                state.owned = planned;
+            },
+          }
+        : { afterSource: moveRefs };
+    try {
+      await removeMcpServerInDaemon(serverId, (daemon, local) =>
+        removeDeviceServerOnDaemon(
+          serverId,
+          daemon,
+          local,
+          resumeSource === undefined ? {} : { expectedSource: resumeSource },
+          steps,
+        ),
+      );
+    } catch (error) {
+      if (error instanceof RetireChanged)
+        return state.refsMoved
+          ? { ...state.result, retired: 'changed' }
+          : unchanged;
+      const owned = state.owned;
+      // A live replacement under the recorded leaf: the resume is over, and
+      // nothing was cleared.
+      if (
+        resumeSource !== undefined &&
+        error instanceof McpOrdinaryRemovalError &&
+        error.code === 'source_changed'
+      ) {
+        await dropRetireEntry(serverId, resumeSource);
+        return { ...state.result, retired: 'changed' };
+      }
+      // Only a fresh delete that changed nothing drops its entry: an unsent
+      // resume still owes the server-wide clear.
+      if (
+        resumeSource === undefined &&
+        owned !== undefined &&
+        removalChangedNothing(error)
+      )
+        await dropRetireEntry(serverId, owned);
+      // Recorded first: the first code recorded for an error wins.
+      if (state.refsMoved)
+        throw recordMcpRefRewriteFailure(
+          error,
+          error instanceof McpOrdinaryRemovalError
+            ? removalPhaseOf(error)
+            : 'serverUnlink',
+          'retirementFailed',
+        );
+      if (error instanceof McpOrdinaryRemovalError)
+        throw recordedRemovalFailure(error);
+      throw error;
     }
-    // Refusal precedes reference changes; the same plan is revalidated after them.
-    const removalPlan = await prepareStrictDeviceRemoval(retire.serverId);
-    const result = await rewriteMcpServerRefs({
-      from: request.from,
-      to: request.to,
-    });
-    const stillCurrent = await inMcpRefRewritePhase('retirementGuard', () =>
-      readServer(retire.serverId).then(
-        ({ server }) =>
-          stableStringify(projectMcpServerData(server)) === retire.fingerprint,
-        (): boolean => false,
-      ),
-    );
-    if (!stillCurrent) return { ...result, retired: 'changed' };
-    await deleteMcpServerAndOAuthTokens(retire.serverId, removalPlan);
-    return { ...result, retired: 'removed' };
+    if (state.owned !== undefined) await dropRetireEntry(serverId, state.owned);
+    return { ...state.result, retired: 'removed' };
   });
 }
 
@@ -1152,6 +1343,14 @@ async function notifyConfigIndexChanged(): Promise<void> {
   // Publication already succeeded; notification errors must not invite a replay.
   try {
     notifyDesktopInventoryChanged(['mcp_servers']);
+  } catch (error) {
+    logMainProcessError('MCP inventory notification failed', error);
+  }
+  await notifyInstalledItemsOfIndexChange();
+}
+
+async function notifyInstalledItemsOfIndexChange(): Promise<void> {
+  try {
     const { notifyInstalledItemsChanged } =
       await import('../installed-items/installed-item-events');
     notifyInstalledItemsChanged();
@@ -1276,20 +1475,27 @@ async function resolvePluginOAuthTarget(
  * token keeps inventory offering Reconnect, and a health check can see a 401
  * past an open `initialize`, so either one keeps the real flow.
  */
-async function connectNeedsNoSignIn(
+async function discoverLoginProbe(
   probeInputs: { url: string; headers: Record<string, string> } | null,
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-): Promise<boolean> {
-  if (!probeInputs) return false;
+): Promise<McpOAuthLogin['probe']> {
+  if (!probeInputs) return { kind: 'required' };
   const probe = await probeMcpHttpOAuthRequirement(
     probeInputs.url,
     probeInputs.headers,
   );
-  if (probe.requirement !== 'none') return false;
-  if (getMcpServerHealth(definition.id)?.status === 'needs_auth') return false;
-  const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
-  return auth.hasStoredToken !== true;
+  if (probe.requirement !== 'none') return { kind: 'required' };
+  const needsAuth = getMcpServerHealth(definition.id)?.status === 'needs_auth';
+  // A tools challenge already requires authorization, so don't touch storage.
+  const auth = needsAuth
+    ? undefined
+    : await getMcpOAuthAuthStatusForDefinition(definition, config);
+  return {
+    kind: 'open',
+    needsAuth,
+    hasStoredToken: auth?.hasStoredToken === true,
+  };
 }
 
 /** Non-secret parts of an HTTP server URL: never a path, query, or credentials. */
@@ -1309,41 +1515,6 @@ function urlIndexFields(url: string | undefined): {
     urlHost: parsed.hostname,
     urlScheme: parsed.protocol.replace(/:$/, ''),
   };
-}
-
-function lacksUrlIndexFields(entry: McpServerIndexEntry): boolean {
-  return (
-    entry.type === 'http' &&
-    (entry.urlHost === undefined || entry.urlScheme === undefined)
-  );
-}
-
-/**
- * Index entries written before `urlHost`/`urlScheme` existed carry neither, so
- * a custom HTTPS row would never be promotable. Derive them from the stored
- * definition for just those rows and persist the result once. Both read paths
- * omit confirmed-absent device definitions before adding account rows.
- */
-async function readIndexWithUrlBackfill(): Promise<McpServersIndexFile> {
-  let backfilled;
-  try {
-    backfilled = await configRepository.backfill(
-      lacksUrlIndexFields,
-      (server) =>
-        server.definition.type === 'http'
-          ? urlIndexFields(server.definition.url)
-          : {},
-    );
-  } catch (error) {
-    if (!(error instanceof McpConfigStateError)) throw error;
-    // Display fallback only: the refused index is never rewritten from it.
-    logMainProcessWarn('MCP index backfill refused', error.detail);
-    return withNormalizedCreatedAt(
-      await configRepository.readIndexForPresentation(),
-    );
-  }
-  if (backfilled.changed) await notifyConfigIndexChanged();
-  return withNormalizedCreatedAt(backfilled.index);
 }
 
 /**
@@ -1375,21 +1546,16 @@ async function readIndexReadOnly(): Promise<McpServersIndexFile> {
 }
 
 /**
- * The device index with its URL backfill, which the daemon writes
- * (CAN-10242). `readInProcess` answers where the daemon can't serve it; the
- * backfill that writes stays its default only until W2b.
+ * The device index with its URL backfill, which only the daemon writes
+ * (CAN-10242). Where the daemon can't serve it, a caller outside a window
+ * lists read-only (R1 debt, CAN-10733).
  */
 async function loadDeviceMcpServerIndex(
   windowCall: boolean,
-  readInProcess: () => Promise<McpServersIndexFile> = readIndexWithUrlBackfill,
 ): Promise<McpServersIndexFile> {
   const { value } = await loadMcpServerIndexInDaemon(
-    async () => ({ index: await readInProcess(), backfilled: false }),
-    {
-      windowCall,
-      serializeDaemonCall: (fn) =>
-        configRepository.withExternalDiskMutation(fn),
-    },
+    async () => ({ index: await readIndexReadOnly(), backfilled: false }),
+    { windowCall },
   );
   if (value.backfilled) await notifyConfigIndexChanged();
   return value.index;
@@ -1397,22 +1563,15 @@ async function loadDeviceMcpServerIndex(
 
 /**
  * The MCP index the window's list shows, account connections included. The
- * Orchestrator's read host lists it too, so its backfill runs on the daemon
- * only. The host listed in process before, so wherever the daemon can't answer
- * (down, a lost reply, a reply stricter than the stored index) it lists
- * read-only instead; a lost reply may follow the daemon's own backfill.
+ * Orchestrator's read host lists it too, through the daemon's read seam: it
+ * never reads the files in process, and an outage or a daemon that doesn't
+ * offer the read refuses (CAN-10242 W2b).
  */
 export async function readMcpServersIndexForPresentation(): Promise<McpServersIndexFile> {
-  let device: McpServersIndexFile;
-  try {
-    device = await loadDeviceMcpServerIndex(false, readIndexReadOnly);
-  } catch (error) {
-    logMainProcessWarn('MCP index listed read-only after a daemon failure', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    device = await readIndexReadOnly();
-  }
-  return withAccountMcpInventory(device);
+  const read = await readMcpServerIndexFromDaemon();
+  // The seam notifies the desktop inventory only.
+  if (read.backfilled) await notifyInstalledItemsOfIndexChange();
+  return withAccountMcpInventory(read.index);
 }
 
 export function toIndexEntry(
@@ -1455,125 +1614,6 @@ export function toIndexEntry(
 // ---------------------------------------------------------------------------
 // Health check helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Merge a specific config into a definition to produce a
- * fully-resolved definition for testing purposes.
- */
-function validateCommandDefinition(
-  definition: McpServerDefinitionData,
-  configs: McpServerConfigData[],
-): void {
-  if (!definition.command) {
-    throw new Error('Command server command is required');
-  }
-  if (!isCommandSafe(definition.command)) {
-    throw new Error(commandRefusal(definition.command));
-  }
-  if (!areArgsSafe(definition.args)) {
-    throw new Error(
-      'Command args contain dangerous flags or shell metacharacters',
-    );
-  }
-  for (const config of configs) {
-    if (!areArgsSafe(config.extraArgs)) {
-      throw new Error(
-        `Config '${config.name}' args contain dangerous flags or shell metacharacters`,
-      );
-    }
-  }
-}
-
-function validateHttpDefinition(definition: McpServerDefinitionData): void {
-  if (!definition.url?.trim()) {
-    throw new Error('HTTP server URL is required');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(definition.url);
-  } catch {
-    throw new Error('HTTP server URL is not a valid URL');
-  }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new Error('HTTP server URL must use http:// or https://');
-  }
-}
-
-function validateOAuthDefinition(definition: McpServerDefinitionData): void {
-  if (!definition.oauth) {
-    return;
-  }
-
-  if (definition.type !== 'http') {
-    throw new Error('OAuth is only supported for HTTP MCP servers.');
-  }
-
-  if (
-    definition.oauth.clientId !== undefined &&
-    typeof definition.oauth.clientId !== 'string'
-  ) {
-    throw new Error('OAuth client ID must be a string.');
-  }
-
-  if (
-    definition.oauth.clientSecret !== undefined &&
-    typeof definition.oauth.clientSecret !== 'string'
-  ) {
-    throw new Error('OAuth client secret must be a string.');
-  }
-
-  if (
-    definition.oauth.callbackPort !== undefined &&
-    (!Number.isInteger(definition.oauth.callbackPort) ||
-      definition.oauth.callbackPort < 1 ||
-      definition.oauth.callbackPort > 65_535)
-  ) {
-    throw new Error('OAuth callback port must be an integer from 1 to 65535.');
-  }
-
-  if (
-    typeof definition.oauth.clientSecret === 'string' &&
-    definition.oauth.clientSecret.trim().length > 0
-  ) {
-    throw new Error(
-      'Standalone MCP OAuth client secrets are not supported because they would be stored unencrypted.',
-    );
-  }
-
-  if (
-    definition.oauth.scopes !== undefined &&
-    (!Array.isArray(definition.oauth.scopes) ||
-      definition.oauth.scopes.some((scope) => typeof scope !== 'string'))
-  ) {
-    throw new Error('OAuth scopes must be an array of strings.');
-  }
-
-  if (
-    definition.oauth.usePkce !== undefined &&
-    typeof definition.oauth.usePkce !== 'boolean'
-  ) {
-    throw new Error('OAuth PKCE setting must be a boolean.');
-  }
-
-  try {
-    if (definition.oauth.authorizationUrl !== undefined) {
-      const authorizationUrl = new URL(definition.oauth.authorizationUrl);
-      if (!['http:', 'https:'].includes(authorizationUrl.protocol)) {
-        throw new Error('Invalid OAuth URL protocol');
-      }
-    }
-    if (definition.oauth.tokenUrl !== undefined) {
-      const tokenUrl = new URL(definition.oauth.tokenUrl);
-      if (!['http:', 'https:'].includes(tokenUrl.protocol)) {
-        throw new Error('Invalid OAuth URL protocol');
-      }
-    }
-  } catch {
-    throw new Error(
-      'OAuth authorization and token URLs must be valid HTTP or HTTPS URLs.',
-    );
-  }
-}
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -2319,72 +2359,6 @@ function healthFromConnectionTest(
   };
 }
 
-/**
- * Validate and persist an MCP server (create or update), then refresh the
- * portal MCP projection. Extracted from the SAVE_SERVER IPC handler so the
- * portal `portal.mcp.set_config_enabled` adapter saves through the EXACT
- * same validation path the renderer uses — a browser-side toggle can never
- * bypass the definition/config/OAuth checks or skip the projection refresh.
- *
- * Throws plain `Error`s on validation failure (the IPC layer and the portal
- * adapter both translate them for their own transports).
- */
-/**
- * Saves a device server. Every caller (IPC, Portal, catalog) shares the
- * per-server write queue, so a save never interleaves with a retirement.
- */
-export async function saveMcpServer(
-  server: SaveMcpServerRequest,
-  sender: 'local' | 'controller' = 'local',
-  isUpdate = Boolean(server.definition.id),
-  /** The route's admission, checked again in the disk turn until the first file is published. */
-  admitted?: () => void,
-): Promise<McpServerFile> {
-  const id = server.definition.id || randomUUID();
-  if (!SAFE_ID_RE.test(id)) throw new Error(`Invalid MCP server id: ${id}`);
-  // The writer replaces createdAt with the stored copy's date (CAN-5239).
-  const definition = { ...server.definition, id };
-  const saved = await configRepository.withServerMutation(id, async () => {
-    // Kept stored secrets resolve against the server as stored now, inside
-    // its lease, so a value kept here is the one this save replaces.
-    const current = isUpdate
-      ? (await configRepository.readServerForMutation(id))?.server
-      : undefined;
-    const sent = { definition, configs: server.configs };
-    const resolved = resolveMcpServerInput(
-      id,
-      sender === 'controller' ? mergeControllerServerUrls(sent, current) : sent,
-      current,
-    );
-    return writeMcpServer(
-      {
-        ...resolved,
-        ...(server.accountConnectionId !== undefined
-          ? { accountConnectionId: server.accountConnectionId }
-          : {}),
-        ...(server.accountRouting !== undefined
-          ? { accountRouting: server.accountRouting }
-          : {}),
-      },
-      undefined,
-      { beforeFirstPublication: admitted },
-    );
-  });
-  // Every harness it was installed for is checked against the saved
-  // definition (CAN-6817). The save already succeeded, so a failure here is
-  // only logged; the record keeps its last result.
-  if (isUpdate)
-    await resyncMcpServerHarnessInstalls(harnessInstallDeps, id).catch(
-      (error: unknown) => {
-        logMainProcessWarn(
-          '[mcp-harness-installs]',
-          `Could not update the install record: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-    );
-  return saved;
-}
-
 const destinationChanged = (): StoredSecretError =>
   new StoredSecretError(
     'stored_secret_destination_changed',
@@ -2457,89 +2431,280 @@ async function resolveAccountRequestSecrets(
 /**
  * Turns one device config on or off under the server lease. The daemon
  * decides the no-op from the state it reads in the same locked turn
- * (CAN-10242); the scope is checked first, again in the disk turn just
- * before the send, and after the reply. A failed check after the reply
- * cannot undo the toggle. For this computer's own window (`windowCall`) an
- * outage refuses and nothing runs in process, as save does (CAN-9913 7.11ap).
+ * (CAN-10242); the scope is checked first, again just before the send, and
+ * after the reply. A failed check after the reply cannot undo the toggle.
+ * Nothing runs in process, for any caller (W2b).
  */
 export function setInstalledMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
-  options?: McpServerCallOptions,
 ): Promise<void> {
   if (!SAFE_ID_RE.test(serverId)) throw new Error('Invalid MCP server id.');
   return configRepository.withServerMutation(serverId, async () => {
     await validateCurrent?.();
-    const { servedByDaemon } = await setMcpConfigEnabledInDaemon(
+    await setMcpConfigEnabledInDaemon(
       serverId,
       configId,
       enabled,
-      async (admitted) => {
-        // W5 recovery may begin while the write waits for its disk turn.
-        const current = await configRepository.readServerForMutation(serverId);
-        if (!current) throw new McpConfigNotFoundError('server');
-        const { server } = current;
-        const target = server.configs.find((config) => config.id === configId);
-        if (!target) throw new McpConfigNotFoundError('config');
-        if (target.enabled === enabled) {
-          await writeMcpServer(server, validateCurrent, {
-            preserveStoredDefinitionTimestamps: true,
-            indexOnly: true,
-            beforeFirstPublication: admitted,
-          });
-          return false;
-        }
-        await validateCurrent?.();
-        await writeMcpServer(
-          {
-            definition: server.definition,
-            configs: server.configs.map((config) =>
-              config.id === configId ? { ...config, enabled } : config,
-            ),
-          },
-          validateCurrent,
-          { beforeFirstPublication: admitted },
-        );
-        return true;
-      },
-      {
-        windowCall: options?.windowCall === true,
-        serializeDaemonCall: (fn) =>
-          configRepository.withExternalDiskMutation(fn),
-        ...(validateCurrent ? { beforeSend: validateCurrent } : {}),
-      },
+      validateCurrent ? { beforeSend: validateCurrent } : undefined,
     );
-    if (!servedByDaemon) return;
     await notifyConfigIndexChanged();
     await validateCurrent?.();
   });
 }
 
+/**
+ * A reference retire's own step in the removal flow (CAN-10575). Module
+ * private, so Installed Items' port can't pass it.
+ */
+interface RetireSteps {
+  /**
+   * Under the lease once the delete's source is known, before the takes:
+   * the reference rewrite, and for a fresh retire its recheck and cleanup
+   * entry. Its failure is the retire's own answer.
+   */
+  afterSource(
+    this: void,
+    planned: CatalogMcpServerLeafIdentity | null,
+  ): Promise<void>;
+}
+
+/**
+ * Takes the sign-ins of the definition a daemon uninstall deletes, under the
+ * server lease before the send, so a delete whose reply is lost leaves none
+ * usable (CAN-10242). `planned` is that definition, null when the plan found
+ * none. Unreadable or another file refuses with nothing sent. A fresh
+ * uninstall whose planned definition is gone takes its index row's config
+ * ids instead, and an index it can't read, or a config id the removal never
+ * accepts, refuses with nothing taken or sent; its planned delete then drops
+ * the leftover row. Any failed take refuses with nothing sent and every take
+ * stored again: a server is never deleted after a failed clear.
+ */
+async function takeUninstallSignIns(
+  serverId: string,
+  planned: CatalogMcpServerLeafIdentity | null,
+  resume: boolean,
+  validateCurrent?: () => Promise<void>,
+): Promise<readonly TakenMcpOAuthToken[]> {
+  if (planned === null) return [];
+  const read = await configRepository
+    .readPlannedDefinitionConfigIds(serverId, planned)
+    .catch((): McpDefinitionConfigIdsRead => ({ kind: 'unknown' }));
+  if (read.kind === 'unknown')
+    throw new McpOrdinaryRemovalError('preflight', 'none', 'state_changed');
+  // A delete is sent only after every take succeeded, so a resume whose
+  // recorded definition is gone took its sign-ins in the attempt that
+  // recorded the receipt: nothing is left to take.
+  if (read.kind === 'absent' && resume) return [];
+  const configIds =
+    read.kind === 'configs'
+      ? read.configIds
+      : await configRepository
+          .readIndexRowConfigIds(serverId)
+          .catch((error: unknown) => {
+            throw new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              error instanceof McpConfigStateError
+                ? `index_${error.state}`
+                : 'preflight_unavailable',
+            );
+          });
+  // The daemon refuses such a row only after the takes, whose revoked handles
+  // a restore never brings back, so it is refused here before any take.
+  if (configIds.some((configId) => !/^[a-f0-9-]{1,256}$/.test(configId)))
+    throw new McpOrdinaryRemovalError('preflight', 'none', 'identity_mismatch');
+  let refused: { readonly error: unknown } | undefined;
+  const check =
+    validateCurrent &&
+    (async (): Promise<void> => {
+      try {
+        await validateCurrent();
+      } catch (error) {
+        refused ??= { error };
+        throw error;
+      }
+    });
+  const settled = await Promise.allSettled(
+    configIds.map((configId) => takeMcpOAuthToken(serverId, configId, check)),
+  );
+  const taken = settled.flatMap((entry) =>
+    entry.status === 'fulfilled' ? [entry.value] : [],
+  );
+  if (taken.length === settled.length) return taken;
+  await restoreUninstallSignIns(taken);
+  if (refused) throw refused.error;
+  throw new McpOrdinaryRemovalError('preflight', 'none', 'credentials_failed');
+}
+
+/**
+ * Stores taken sign-ins again; one that can't be is the clear's unknown
+ * failure. A restore that failed before its store turn ran never settled
+ * its take, so it is discarded here.
+ */
+async function restoreUninstallSignIns(
+  taken: readonly TakenMcpOAuthToken[],
+): Promise<void> {
+  let restored: readonly PromiseSettledResult<void>[] = [];
+  try {
+    restored = await Promise.allSettled(
+      taken.map((credential) => credential.restore()),
+    );
+  } finally {
+    for (const [index, credential] of taken.entries())
+      if (restored[index]?.status !== 'fulfilled') credential.discard();
+  }
+  if (restored.some((entry) => entry.status === 'rejected'))
+    throw new McpOrdinaryRemovalError(
+      'tokenClear',
+      'unknown',
+      'credentials_failed',
+    );
+}
+
+/**
+ * After a confirmed uninstall delete (CAN-10242): any id but a 32-hex one
+ * also clears server-wide, as the window's delete does, then the removal
+ * publishes. A failed clear reports the server removed with its sign-in not
+ * cleared.
+ */
+async function finishDaemonUninstall(
+  serverId: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  const cleared =
+    PLUGIN_SIGN_IN_SERVER_ID_RE.test(serverId) ||
+    (await clearMcpOAuthTokensForServer(serverId, validateCurrent).then(
+      (): boolean => true,
+      (): boolean => false,
+    ));
+  await publishMcpServerRemoved(serverId);
+  if (!cleared)
+    throw new McpOrdinaryRemovalError(
+      'tokenClear',
+      'unknown',
+      'credentials_failed',
+      true,
+    );
+}
+
+/**
+ * Ordinary removal on the daemon (CAN-10242). A v2 receipt resumes with the
+ * identity it recorded; otherwise the daemon plans, main records the
+ * recovery pointer, and the daemon deletes only the planned definition. The
+ * scope is checked before each send and again right before it
+ * (`beforeSend`). Under the server lease, after the recovery record and
+ * before the send, main takes the planned definition's sign-ins, or its
+ * index row's once that definition is gone (`takeUninstallSignIns`). A
+ * delete that changed
+ * nothing (`removalChangedNothing`: never sent or served, a typed refusal
+ * with no effects, a scope refusal) stores them again; any other outcome
+ * keeps them cleared. A reference retire passes `retire` (CAN-10575).
+ */
+async function removeDeviceServerOnDaemon(
+  serverId: string,
+  daemon: McpServerRemovalDaemon,
+  local: McpServerRemovalLocalStep,
+  options: McpOrdinaryRemovalOptions,
+  retire?: RetireSteps,
+): Promise<void> {
+  const validateCurrent = async (): Promise<void> => {
+    await options.validateCurrent?.();
+  };
+  // A refused check only reads, so once the recovery record exists its
+  // refusal changed nothing and the caller drops that record.
+  const recheck = async (): Promise<void> => {
+    try {
+      await options.validateCurrent?.();
+    } catch (error) {
+      throw withNoEffects(error);
+    }
+  };
+  let precondition: CatalogMcpServerDeletePrecondition;
+  let planned: CatalogMcpServerLeafIdentity | null;
+  const expectedSource = options.expectedSource;
+  if (expectedSource !== undefined) {
+    precondition = { source: expectedSource };
+    planned = expectedSource;
+    if (retire) await local(() => retire.afterSource(expectedSource));
+  } else {
+    await local(validateCurrent);
+    const plan = await daemon.plan();
+    await local(validateCurrent);
+    if (retire) await local(() => retire.afterSource(plan.source));
+    const recordRecovery = options.recordRecovery;
+    if (recordRecovery)
+      await local(async () => {
+        if (plan.source === null)
+          throw new McpOrdinaryRemovalError(
+            'preflight',
+            'none',
+            'state_changed',
+          );
+        try {
+          await recordRecovery(plan.source);
+        } catch {
+          throw new McpOrdinaryRemovalError(
+            'preflight',
+            'none',
+            'recovery_unavailable',
+          );
+        }
+      });
+    precondition = planPrecondition(plan.source);
+    planned = plan.source;
+  }
+  await local(recheck);
+  const taken = await local(() =>
+    takeUninstallSignIns(
+      serverId,
+      planned,
+      expectedSource !== undefined,
+      options.validateCurrent && recheck,
+    ),
+  );
+  try {
+    await daemon.delete(precondition);
+  } catch (error) {
+    if (removalChangedNothing(error))
+      await local(() => restoreUninstallSignIns(taken));
+    else for (const credential of taken) credential.discard();
+    throw error;
+  }
+  for (const credential of taken) credential.discard();
+  await local(() => finishDaemonUninstall(serverId, options.validateCurrent));
+}
+
+/**
+ * Nothing runs in process, for any caller (W2b): a daemon that can't serve
+ * the removal refuses before anything is written, and a receipt-backed
+ * resume (`expectedSource`) keeps its receipt.
+ */
 export async function uninstallInstalledDeviceMcpServer(
   id: string,
-  options?: McpOrdinaryRemovalOptions,
+  options: McpOrdinaryRemovalOptions = {},
 ): Promise<void> {
   if (!id || !SAFE_ID_RE.test(id))
     throw new Error(`Invalid MCP server id: ${id}`);
   try {
-    await removalService().remove(id, options);
+    await configRepository.withServerMutation(id, () =>
+      removeMcpServerInDaemon(
+        id,
+        (daemon, local) =>
+          removeDeviceServerOnDaemon(id, daemon, local, options),
+        {
+          ...(options.validateCurrent
+            ? { beforeSend: options.validateCurrent }
+            : {}),
+          ...(options.deleteScope && { deleteScope: options.deleteScope }),
+        },
+      ),
+    );
   } catch (error) {
     if (!(error instanceof McpOrdinaryRemovalError)) throw error;
-    const phase =
-      error.phase === 'preflight'
-        ? 'removalPreflight'
-        : error.phase === 'revalidation'
-          ? 'removalRevalidation'
-          : error.phase;
-    throw recordMcpRefRewriteFailure(
-      error,
-      phase,
-      error.phase === 'preflight' && error.effects === 'none'
-        ? 'removalRefused'
-        : 'retirementFailed',
-    );
+    throw recordedRemovalFailure(error);
   }
 }
 
@@ -2552,14 +2717,48 @@ export function confirmInstalledDeviceMcpServerAbsent(
   return removalService().confirmAbsent(id);
 }
 
-/** Removes only stale index state after the server file is confirmed absent. */
-export function reconcileInstalledDeviceMcpServerAbsent(
+/**
+ * Removes only stale index state after the server file is confirmed absent.
+ * On the daemon (CAN-10242) that is a delete that refuses a live definition;
+ * false when one exists, with nothing changed. An outage refuses, for any
+ * caller (W2b).
+ */
+export async function reconcileInstalledDeviceMcpServerAbsent(
   id: string,
   validateCurrent?: () => Promise<void>,
+  options?: Pick<McpOrdinaryRemovalOptions, 'deleteScope'>,
 ): Promise<boolean> {
   if (!id || !SAFE_ID_RE.test(id))
     throw new Error(`Invalid MCP server id: ${id}`);
-  return removalService().reconcileAbsent(id, validateCurrent);
+  const check = async (): Promise<void> => {
+    await validateCurrent?.();
+  };
+  return removeMcpServerInDaemon<boolean>(
+    id,
+    (daemon, local) =>
+      configRepository.withServerMutation(id, async () => {
+        await local(check);
+        try {
+          await daemon.delete({ absentOnly: true });
+        } catch (error) {
+          if (
+            error instanceof McpOrdinaryRemovalError &&
+            error.code === 'source_changed'
+          )
+            return false;
+          throw error;
+        }
+        await local(async () => {
+          await check();
+          await publishMcpServerRemoved(id);
+        });
+        return true;
+      }),
+    {
+      ...(validateCurrent ? { beforeSend: validateCurrent } : {}),
+      ...(options?.deleteScope && { deleteScope: options.deleteScope }),
+    },
+  );
 }
 
 /** Resume one saved, already-authorized custody receipt under current scope. */
@@ -2576,157 +2775,6 @@ export function resumeInstalledDeviceMcpServerRemoval(
     },
     validateCurrent,
   );
-}
-
-async function writeMcpServer(
-  server: McpServerData &
-    Pick<SaveMcpServerRequest, 'accountConnectionId' | 'accountRouting'>,
-  validateCurrent?: () => Promise<void>,
-  options: {
-    preserveStoredDefinitionTimestamps?: boolean;
-    indexOnly?: boolean;
-    /** The route's W5 recovery admission, checked in the disk turn. */
-    beforeFirstPublication?: () => void;
-  } = {},
-): Promise<McpServerFile> {
-  if (
-    server.accountConnectionId !== undefined &&
-    !z.string().uuid().safeParse(server.accountConnectionId).success
-  ) {
-    throw new Error('Account connection id must be a UUID');
-  }
-  const now = new Date().toISOString();
-  const resolvedDefinition: McpServerDefinitionData = {
-    ...server.definition,
-    id: server.definition.id || randomUUID(),
-    // Replaced with the stored copy's date under the server lease below.
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  resolvedDefinition.curated = normalizeCuratedMetadata(resolvedDefinition);
-  const requestedHttpAuthHandler = normalizeHttpAuthHandler(
-    server.definition.httpAuthHandler,
-  );
-  const persistedProviderRequirement =
-    resolvedDefinition.curated?.requiresProviderAuth;
-  let curatedRequiresProvider = persistedProviderRequirement === true;
-  if (
-    resolvedDefinition.curated &&
-    persistedProviderRequirement === undefined
-  ) {
-    const catalog = await listCuratedMcpServers();
-    const catalogEntry = catalog.servers.find(
-      (entry) => entry.key === resolvedDefinition.curated?.key,
-    );
-    if (catalogEntry) {
-      curatedRequiresProvider = Boolean(
-        catalogEntry.requiredConfigFields?.some(
-          (field) => field.kind === 'oauth-client-secret',
-        ),
-      );
-      resolvedDefinition.curated.requiresProviderAuth = curatedRequiresProvider;
-    }
-  }
-  if (
-    curatedRequiresProvider &&
-    requestedHttpAuthHandler !== 'provider' &&
-    requestedHttpAuthHandler !== 'account'
-  ) {
-    throw new Error('This curated MCP server requires provider-managed OAuth.');
-  }
-  const preferences = await readPreferencesFile();
-  const serverFile = await configRepository.save(
-    resolvedDefinition.id,
-    (index, stored) => {
-      // CAN-5239: a stored copy keeps its date, even an empty legacy one; a
-      // caller's date never backdates it. Only a fresh copy is dated now.
-      resolvedDefinition.createdAt = stored ? stored.definition.createdAt : now;
-      if (stored && options.preserveStoredDefinitionTimestamps)
-        resolvedDefinition.updatedAt = stored.definition.updatedAt;
-      const isCreate = !index.servers.some(
-        (entry) => entry.id === resolvedDefinition.id,
-      );
-      const httpAuthHandler =
-        requestedHttpAuthHandler ??
-        (isCreate && resolvedDefinition.curated ? 'canopy' : undefined);
-      if (resolvedDefinition.type !== 'http' && httpAuthHandler !== undefined) {
-        throw new Error(
-          'HTTP auth handler is only supported for HTTP servers.',
-        );
-      }
-      resolvedDefinition.httpAuthHandler = httpAuthHandler;
-
-      if (!SAFE_ID_RE.test(resolvedDefinition.id)) {
-        throw new Error(`Invalid MCP server id: ${resolvedDefinition.id}`);
-      }
-      if (!resolvedDefinition.name || !resolvedDefinition.name.trim()) {
-        throw new Error('Server name is required');
-      }
-      if (!resolvedDefinition.type) {
-        throw new Error('Server type is required');
-      }
-
-      // Validate configs
-      if (!Array.isArray(server.configs)) {
-        throw new Error('Invalid server: configs must be an array');
-      }
-      for (const c of server.configs) {
-        if (!c.id || !c.name) {
-          throw new Error('Each config must have an id and name');
-        }
-      }
-      if (resolvedDefinition.type === 'command') {
-        validateCommandDefinition(resolvedDefinition, server.configs);
-      } else if (resolvedDefinition.type === 'http') {
-        validateHttpDefinition(resolvedDefinition);
-      }
-      validateOAuthDefinition(resolvedDefinition);
-
-      const resolvedServer: McpServerData = {
-        definition: resolvedDefinition,
-        configs: server.configs,
-      };
-
-      // Update index
-      const existing = index.servers.findIndex(
-        (s) => s.id === resolvedDefinition.id,
-      );
-      const previousEntry =
-        server.accountRouting === 'clear' ? undefined : index.servers[existing];
-      const effectiveHttpAuthHandler = getMcpHttpAuthDefault(
-        resolvedDefinition,
-        previousEntry,
-        preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
-      );
-      const accountConnectionId =
-        server.accountConnectionId ?? previousEntry?.accountConnectionId;
-      const entry: McpServerIndexEntry = {
-        ...(previousEntry
-          ? {
-              scope: previousEntry.scope,
-              authHandler: previousEntry.authHandler,
-              accountConnectionId: previousEntry.accountConnectionId,
-            }
-          : {}),
-        ...toIndexEntry(resolvedServer, effectiveHttpAuthHandler),
-        ...(resolvedDefinition.type === 'http' &&
-        effectiveHttpAuthHandler === 'account' &&
-        accountConnectionId !== undefined
-          ? { accountConnectionId }
-          : {}),
-      };
-      return { server: resolvedServer, entry };
-    },
-    validateCurrent,
-    {
-      indexOnly: options.indexOnly,
-      beforeFirstPublication: options.beforeFirstPublication,
-    },
-  );
-  await notifyConfigIndexChanged();
-
-  return serverFile;
 }
 
 /** Existing connection-test use case shared by IPC and Portal compatibility adapters. */
@@ -2750,6 +2798,12 @@ export async function testMcpServerConnection(
   let healthGeneration: number;
   if (def.type === 'http') {
     const handler = await resolveStandaloneHttpHandler(baseDefinition);
+    // CAN-10372: the daemon probes account servers through the Cloud MCP
+    // proxy; main never does, and never probes their raw upstream instead.
+    if (handler === 'account')
+      throw accountProbeReroutedRefusal(
+        'core.catalog.mcpServer.connection.test',
+      );
     // Probe the underlying endpoint directly (never the Canopy proxy),
     // attaching the stored Canopy-managed OAuth token when applicable.
     const probeDefinition =
@@ -2770,16 +2824,7 @@ export async function testMcpServerConnection(
         startTime,
       );
     };
-    result =
-      handler === 'account' && config
-        ? await withAccountMcpProxy(
-            baseDefinition,
-            config,
-            getMcpHttpProxyService(),
-            (await readPreferencesFile()).mcpProxyPort,
-            run,
-          )
-        : await run(probeDefinition);
+    result = await run(probeDefinition);
   } else {
     healthGeneration = getMcpServerHealthGeneration(serverId);
     result = await testCommandConnection(
@@ -2795,22 +2840,62 @@ export async function testMcpServerConnection(
   ) {
     notifyDesktopInventoryChanged(['mcp_servers']);
   }
-  if (result.success && config && result.tools) {
-    try {
-      await writeMcpToolsCacheEntry(serverId, config.id, {
-        tools: result.tools,
-        discoveredAt: new Date().toISOString(),
-        sourceFingerprint: await mcpToolsSourceFingerprint(
-          baseDefinition,
-          config,
-          await getMcpOAuthTokenRevision(serverId, config.id),
-        ),
-      });
-    } catch {
-      // Cache population is opportunistic and must not fail a valid probe.
-    }
-  }
+  await writeConnectionTestTools(serverId, result, resolved);
   return result;
+}
+
+/**
+ * Caches a passing connection test's tools in main's tools cache, under the
+ * config the test was resolved for. Main is the only writer of an account
+ * server's entry, including for a test the daemon ran (CAN-10372).
+ */
+async function writeConnectionTestTools(
+  serverId: string,
+  result: McpServerTestConnectionResult,
+  { baseDefinition, config }: ResolvedTestDefinition,
+  /**
+   * Present for a daemon-served account test: the account connection the
+   * daemon probed and its settings revision, or null when its reply lacks
+   * either.
+   */
+  probedAccountConnection?: {
+    readonly id: string;
+    readonly revision: string;
+  } | null,
+): Promise<void> {
+  // A daemon that resolved another config than main's routing read probed
+  // that one: its tools are never filed under this config.
+  if (
+    !result.success ||
+    !result.tools ||
+    !config ||
+    (result.configId !== undefined && result.configId !== config.id)
+  )
+    return;
+  try {
+    const source = await mcpToolsSource(
+      baseDefinition,
+      config,
+      await getMcpOAuthTokenRevision(serverId, config.id),
+    );
+    // The daemon resolves the connection from its own fresh list: tools of
+    // another connection, or of this one at other settings (routeId,
+    // enabledTools, enabled), are never filed under this fingerprint.
+    if (
+      probedAccountConnection !== undefined &&
+      (probedAccountConnection === null ||
+        source.accountConnectionId !== probedAccountConnection.id ||
+        source.accountConnectionRevision !== probedAccountConnection.revision)
+    )
+      return;
+    await writeMcpToolsCacheEntry(serverId, config.id, {
+      tools: result.tools,
+      discoveredAt: new Date().toISOString(),
+      sourceFingerprint: source.fingerprint,
+    });
+  } catch {
+    // Cache population is opportunistic and must not fail a valid probe.
+  }
 }
 
 async function verifyDeviceTools(
@@ -3442,7 +3527,7 @@ export function registerMcpServerHandlers(
   );
   registerIpcHandler(
     MCP_SERVER_CHANNELS.REWRITE_REFS,
-    async (_event, raw: unknown): Promise<RewriteMcpServerRefsResponse> => {
+    async (event, raw: unknown): Promise<RewriteMcpServerRefsResponse> => {
       return unwrapMcpRefRewriteOutcome(await rewriteMcpServerRefsOutcome(raw));
     },
   );
@@ -3764,6 +3849,10 @@ export function registerMcpServerHandlers(
   );
 
   registerIpcHandler(MCP_SERVER_CHANNELS.LIST_STATUS, async (event) => {
+    // Unbound (CAN-10372), so the daemon sends no Cloud read: main recomputes
+    // every row when account MCP is available, and a local-only daemon has
+    // no account custody. Main's check and test handlers record each account
+    // probe reply, so that health needs no hydration from here.
     const { value: daemonStatuses, servedByDaemon } =
       await listMcpServerStatusesInDaemon(() => listMcpServerStatuses(), {
         windowCall: isLocalWindowCall(event),
@@ -3859,8 +3948,9 @@ export function registerMcpServerHandlers(
         requested === undefined ? undefined : captureHarnessSaveScope();
       const sender: 'local' | 'controller' = local ? 'local' : 'controller';
       const isUpdate = Boolean(server.definition.id);
-      let savedInProcess: McpServerFile | undefined;
-      const { value: projected, servedByDaemon } = await saveMcpServerInDaemon(
+      // Remote Control's saves keep `sender: 'controller'`: the daemon merges
+      // the URLs it sends back (CAN-7082).
+      const projected = await saveMcpServerInDaemon(
         {
           definition: server.definition,
           configs: server.configs,
@@ -3872,28 +3962,9 @@ export function registerMcpServerHandlers(
             : {}),
           sender,
         },
-        async (assignedId, admitted) => {
-          const fallbackRequest =
-            !isUpdate && assignedId
-              ? {
-                  ...server,
-                  definition: { ...server.definition, id: assignedId },
-                }
-              : server;
-          savedInProcess = await saveMcpServer(
-            fallbackRequest,
-            sender,
-            isUpdate,
-            admitted,
-          );
-          return projectMcpServerFile(savedInProcess);
-        },
         {
-          windowCall: isLocalWindowCall(event),
           serializeDaemonCall: (assignedId, fn) =>
-            configRepository.withServerMutation(assignedId, () =>
-              configRepository.withExternalDiskMutation(fn),
-            ),
+            configRepository.withServerMutation(assignedId, fn),
           ...(!isUpdate
             ? {
                 reconcileAfterSendFailure: (
@@ -3915,31 +3986,28 @@ export function registerMcpServerHandlers(
             : {}),
         },
       );
-      if (servedByDaemon) {
-        const savedId = projected.server.definition.id;
-        if (isUpdate) {
-          await resyncMcpServerHarnessInstalls(
-            harnessInstallDeps,
-            savedId,
-          ).catch((error: unknown) => {
+      const savedId = projected.server.definition.id;
+      if (isUpdate) {
+        await resyncMcpServerHarnessInstalls(harnessInstallDeps, savedId).catch(
+          (error: unknown) => {
             logMainProcessWarn(
               '[mcp-harness-installs]',
               `Could not update the install record: ${error instanceof Error ? error.message : String(error)}`,
             );
-          });
-        }
-        await notifyConfigIndexChanged();
-        savedInProcess =
-          scope?.isCurrent() &&
-          scope.identity === requested?.harnessInstallAccountId
-            ? await readServer(savedId).catch((): undefined => undefined)
-            : undefined;
+          },
+        );
       }
-      const harnessInstallReceipt =
-        savedInProcess &&
+      await notifyConfigIndexChanged();
+      const saved =
         scope?.isCurrent() &&
         scope.identity === requested?.harnessInstallAccountId
-          ? scope.receipt(savedInProcess)
+          ? await readServer(savedId).catch((): undefined => undefined)
+          : undefined;
+      const harnessInstallReceipt =
+        saved &&
+        scope?.isCurrent() &&
+        scope.identity === requested?.harnessInstallAccountId
+          ? scope.receipt(saved)
           : undefined;
       return {
         ...projected,
@@ -3973,33 +4041,83 @@ export function registerMcpServerHandlers(
       if (!id || !SAFE_ID_RE.test(id)) {
         throw new Error(`Invalid MCP server id: ${id}`);
       }
-      await deleteDeviceMcpServerAndOAuthTokens(id, isLocalWindowCall(event));
+      await deleteDeviceMcpServerAndOAuthTokens(id);
     },
   );
 
-  const canProbeInDaemon = async (
+  /**
+   * The account main is signed in as, read from storage when main holds no
+   * snapshot yet; undefined when signed out (the daemon then refuses).
+   */
+  const mainCloudAccountId = async (): Promise<string | undefined> => {
+    const peeked = peekCanopyCloudAccountId();
+    const accountId =
+      peeked === undefined
+        ? (await loadCanopyCloudAccount().catch(() => null))?.account?.id
+        : peeked;
+    return typeof accountId === 'string' && accountId ? accountId : undefined;
+  };
+  /**
+   * Whether a probe routes to the daemon, and whether it is an account
+   * handler's, which never runs in process (CAN-10372).
+   */
+  const probeRoute = async (
     serverId: string,
     configId: string | undefined,
-  ): Promise<boolean> => {
+  ): Promise<
+    | { readonly kind: 'main' | 'daemon' }
+    | {
+        readonly kind: 'account';
+        readonly expectedCloudAccountId: string | undefined;
+        /** What the probe was routed for; main files its tools under it. */
+        readonly resolved: ResolvedTestDefinition;
+      }
+  > => {
     try {
       const resolved = await resolveDefinitionForTest(serverId, configId);
-      const oauthRevision = resolved.config
-        ? await getMcpOAuthTokenRevision(serverId, resolved.config.id)
-        : undefined;
       const handler =
         resolved.definition.type === 'http'
           ? await resolveStandaloneHttpHandler(resolved.baseDefinition)
           : undefined;
-      return isMcpServerDaemonProbeEligible({
+      const account =
+        resolved.definition.type === 'http' && handler === 'account';
+      // Routing an account probe never reads the local token, which its
+      // route never presents (D2).
+      const oauthRevision =
+        resolved.config && !account
+          ? await getMcpOAuthTokenRevision(serverId, resolved.config.id)
+          : undefined;
+      const eligible = isMcpServerDaemonProbeEligible({
         type: resolved.definition.type,
         handler,
         hasConfig: resolved.config !== undefined,
         oauthRevision,
       });
-    } catch {
-      return false;
+      if (!eligible) return { kind: 'main' };
+      if (!account) return { kind: 'daemon' };
+      // Bound to the account main is signed in as: the daemon refuses an
+      // unbound probe or another account's custody (D1).
+      return {
+        kind: 'account',
+        expectedCloudAccountId: await mainCloudAccountId(),
+        resolved,
+      };
+    } catch (error) {
+      // The index read's outage or not-offered refusal is the answer
+      // (CAN-10371): main's body would read the index again and refuse too.
+      if (isMcpServerReadRefusal(error)) throw error;
+      return { kind: 'main' };
     }
   };
+  const probeOptions = (
+    event: IpcMainInvokeEvent,
+    route: Awaited<ReturnType<typeof probeRoute>>,
+  ): McpServerProbeCallOptions => ({
+    windowCall: isLocalWindowCall(event),
+    ...(route.kind === 'account'
+      ? { account: { expectedCloudAccountId: route.expectedCloudAccountId } }
+      : {}),
+  });
 
   // Health check
   registerIpcHandler(
@@ -4025,8 +4143,12 @@ export function registerMcpServerHandlers(
         let healthGeneration: number;
         if (def.type === 'http') {
           const handler = await resolveStandaloneHttpHandler(baseDefinition);
-          // Local handlers probe the endpoint directly; account handlers use
-          // a temporary loopback route that supplies the cloud credential.
+          // CAN-10372: only the daemon probes account handlers (through the
+          // Cloud MCP proxy); main never probes their raw upstream.
+          if (handler === 'account')
+            throw accountProbeReroutedRefusal(
+              'core.catalog.mcpServer.health.check',
+            );
           const probeDefinition =
             handler === 'canopy' && config
               ? await withStoredOAuthAuthorization(def, config)
@@ -4036,16 +4158,7 @@ export function registerMcpServerHandlers(
             probe: McpServerDefinitionData,
           ): ReturnType<typeof checkHttpHealth> =>
             checkHttpHealth(serverId, config?.id ?? configId, probe, startTime);
-          result =
-            handler === 'account' && config
-              ? await withAccountMcpProxy(
-                  baseDefinition,
-                  config,
-                  getMcpHttpProxyService(),
-                  (await readPreferencesFile()).mcpProxyPort,
-                  run,
-                )
-              : await run(probeDefinition);
+          result = await run(probeDefinition);
         } else {
           healthGeneration = getMcpServerHealthGeneration(serverId);
           result = await checkCommandHealth(serverId, configId, def, startTime);
@@ -4054,17 +4167,17 @@ export function registerMcpServerHandlers(
         return result;
       };
 
-      if (!(await canProbeInDaemon(serverId, configId))) {
-        return runInProcess();
-      }
+      const route = await probeRoute(serverId, configId);
+      if (route.kind === 'main') return runInProcess();
       const healthGeneration = getMcpServerHealthGeneration(serverId);
-      const { value, servedByDaemon } = await checkMcpServerHealthInDaemon(
-        serverId,
-        configId,
-        runInProcess,
-        { windowCall: isLocalWindowCall(event) },
-      );
-      if (servedByDaemon) {
+      const { value, servedByDaemon, accountProbeStale } =
+        await checkMcpServerHealthInDaemon(
+          serverId,
+          configId,
+          runInProcess,
+          probeOptions(event, route),
+        );
+      if (servedByDaemon && accountProbeStale !== true) {
         recordMcpServerHealth(value, healthGeneration);
       }
       return value;
@@ -4088,16 +4201,26 @@ export function registerMcpServerHandlers(
         if (configId && !SAFE_ID_RE.test(configId)) {
           throw new Error(`Invalid MCP server config id: ${configId}`);
         }
-        if (!(await canProbeInDaemon(serverId, configId))) {
+        const route = await probeRoute(serverId, configId);
+        if (route.kind === 'main') {
           return testMcpServerConnection(serverId, configId);
         }
         const healthGeneration = getMcpServerHealthGeneration(serverId);
-        const { value, servedByDaemon } = await testMcpServerConnectionInDaemon(
+        const {
+          value,
+          servedByDaemon,
+          accountConnectionId,
+          accountConnectionRevision,
+          accountProbeStale,
+        } = await testMcpServerConnectionInDaemon(
           serverId,
           configId,
           () => testMcpServerConnection(serverId, configId),
-          { windowCall: isLocalWindowCall(event) },
+          probeOptions(event, route),
         );
+        // The daemon dropped a result probed under a since-replaced
+        // credential; the renderer still gets it, but no cache keeps it.
+        if (accountProbeStale === true) return value;
         if (
           servedByDaemon &&
           recordMcpServerHealth(
@@ -4107,6 +4230,18 @@ export function registerMcpServerHandlers(
         ) {
           notifyDesktopInventoryChanged(['mcp_servers']);
         }
+        // The daemon never writes an account server's tools (R2s-b debt):
+        // main caches them under its own fingerprint, as develop did.
+        if (servedByDaemon && route.kind === 'account')
+          await writeConnectionTestTools(
+            serverId,
+            value,
+            route.resolved,
+            accountConnectionId !== undefined &&
+              accountConnectionRevision !== undefined
+              ? { id: accountConnectionId, revision: accountConnectionRevision }
+              : null,
+          );
         return value;
       }
       const target = deviceOAuthVerification.parse(serverId);
@@ -4180,36 +4315,13 @@ export function registerMcpServerHandlers(
           ? await accountConnectionForTools(serverId, configId)
           : undefined;
       if (connection) {
-        const now = new Date().toISOString();
-        const definition: McpServerDefinitionData = {
-          id: connection.serverKey,
-          name: connection.displayName,
-          description: '',
-          type: 'http',
-          httpAuthHandler: 'account',
-          createdAt: now,
-          updatedAt: now,
-        };
-        const config: McpServerConfigData = {
-          id: connection.configId,
-          name: 'Default',
-          description: '',
-          enabled: true,
-          envVars: {},
-          extraArgs: [],
-          extraHeaders: {},
-          createdAt: now,
-          updatedAt: now,
-        };
-        const tools = await withAccountMcpProxy(
-          definition,
-          config,
-          getMcpHttpProxyService(),
-          (await readPreferencesFile()).mcpProxyPort,
-          discoverHttpTools,
-          { accountConnectionId: connection.id },
+        // CAN-10372: discovered by the daemon through the Cloud MCP proxy on
+        // its own credential, bound to main's account; never in process.
+        return discoverAccountMcpToolsInDaemon(
+          connection.id,
+          await mainCloudAccountId(),
+          { windowCall: isLocalWindowCall(event) },
         );
-        return { tools, discoveredAt: new Date().toISOString() };
       }
       validateId(serverId, 'MCP server id');
       if (configId) validateId(configId, 'MCP server config id');
@@ -4392,6 +4504,7 @@ export function registerMcpServerHandlers(
     const configurationIsCurrent = (): Promise<boolean> =>
       isDeviceSignInConfigurationCurrent(request);
     attempt?.assertStarting();
+    let loginProbe: McpOAuthLogin['probe'] = { kind: 'required' };
     let rejectedRevision = request.rejectedOAuthTokenRevision;
     if (attempt && probeInputs && !rejectedRevision) {
       const probe = verifications.begin(
@@ -4409,23 +4522,22 @@ export function registerMcpServerHandlers(
         probe.signal,
       ).finally(probe.finish);
       attempt.assertStarting();
-      if (verification.status === 'ready') {
-        return {
-          status: 'completed',
-          completion: verification.usedAuthorization
-            ? 'already_authorized'
-            : 'no_auth_required',
+      if (verification.status === 'ready')
+        loginProbe = {
+          kind: 'verified',
+          usedAuthorization: verification.usedAuthorization,
         };
-      }
-      if (verification.status === 'failed')
-        throw new Error('Could not test the server connection.');
-      rejectedRevision = verification.rejectedOAuthTokenRevision;
-    } else if (
-      !attempt &&
-      (await connectNeedsNoSignIn(probeInputs, definition, config))
-    ) {
-      return { status: 'completed' };
+      else if (verification.status === 'failed')
+        loginProbe = { kind: 'failed' };
+      else rejectedRevision = verification.rejectedOAuthTokenRevision;
+    } else if (!attempt) {
+      loginProbe = await discoverLoginProbe(probeInputs, definition, config);
     }
+    const login = await startMcpOAuthLoginInDaemon(loginProbe);
+    attempt?.assertStarting();
+    if (login.status === 'completed') return login;
+    if (login.status === 'failed')
+      throw new Error('Could not test the server connection.');
     const proxyPort = await mcpOAuthCallbackPort(remote !== undefined);
     const definitionForOAuth: McpServerDefinitionData = definition.oauth
       ? definition
@@ -4434,6 +4546,7 @@ export function registerMcpServerHandlers(
           oauth: { usePkce: true },
         };
     const result = await getMcpOAuthCoordinator().start({
+      state: login.state,
       definition: definitionForOAuth,
       attempt,
       ...(attempt && {
@@ -4521,17 +4634,19 @@ export function registerMcpServerHandlers(
           pluginServer.identity,
           pluginServer.rawValue,
         );
-        if (
-          await connectNeedsNoSignIn(
+        const login = await startMcpOAuthLoginInDaemon(
+          await discoverLoginProbe(
             probeInputs,
             pluginServer.definition,
             pluginServer.config,
-          )
-        ) {
-          return { status: 'completed' };
-        }
+          ),
+        );
+        if (login.status === 'completed') return login;
+        if (login.status === 'failed')
+          throw new Error('Could not test the server connection.');
         const proxyPort = await mcpOAuthCallbackPort(remote !== undefined);
         const result = await getMcpOAuthCoordinator().start({
+          state: login.state,
           definition: pluginServer.definition,
           config: pluginServer.config,
           proxyPort,

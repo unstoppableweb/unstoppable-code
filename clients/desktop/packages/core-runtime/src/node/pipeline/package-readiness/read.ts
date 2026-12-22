@@ -17,6 +17,9 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { readPipelinePackageInstalls } from '../package-installs/read';
 
+import { reviewPackageRequirements } from './review';
+export { packageProbeAvailability, type PackageProbe } from './review';
+
 export type PackageRequirementAvailability = {
   readonly status: 'available' | 'missing' | 'unknown';
   readonly detail?: string;
@@ -227,12 +230,14 @@ export async function evaluatePipelinePackageReadiness(
 export function createCorePipelinePackageReadinessHandlers(
   host: PipelinePackageReadinessHost,
 ): {
+  'core.pipeline.package.readiness.review': typeof reviewPackageRequirements;
   'core.pipeline.package.readiness.get': (
     params: PipelinePackageReadinessGetParams,
     context: CanopyHandlerContext,
   ) => Promise<PipelinePackageReadinessGetResult>;
 } {
   return {
+    'core.pipeline.package.readiness.review': reviewPackageRequirements,
     'core.pipeline.package.readiness.get': async (params, context) => {
       if (!context.caller.grants.includes(PIPELINE_PACKAGE_GRANTS.read)) {
         throw new CanopyOperationError({

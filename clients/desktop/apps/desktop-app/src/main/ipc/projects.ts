@@ -943,6 +943,7 @@ export function registerProjectHandlers(
       }).applySourceChanges(request.projectId, request, () =>
         applySourceChanges({
           kind: 'project',
+          caller: resolveCaller(event),
           git: sourceChangeGit(
             request.projectId,
             dispatcher,

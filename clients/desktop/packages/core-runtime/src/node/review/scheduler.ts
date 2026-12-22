@@ -95,6 +95,7 @@ export interface ReviewGenerationRequest<Repo, Selection> {
   repos: Repo[];
   selection: Selection;
   userInitiated: boolean;
+  signal?: AbortSignal;
 }
 
 export interface ReviewGenerated<Value, Usage> {
@@ -199,8 +200,14 @@ export interface ReviewSchedulerPorts<
 }
 
 export interface ReviewScheduler {
-  arm(scope: ReviewSchedulerScope): Promise<ReviewGenerationResult>;
-  refresh(scope: ReviewSchedulerScope): Promise<ReviewGenerationResult>;
+  arm(
+    scope: ReviewSchedulerScope,
+    signal?: AbortSignal,
+  ): Promise<ReviewGenerationResult>;
+  refresh(
+    scope: ReviewSchedulerScope,
+    signal?: AbortSignal,
+  ): Promise<ReviewGenerationResult>;
   noteActivity(scope: ReviewSchedulerScope): void;
   turnStart(scopeKey: string): void;
   turnEnd(scopeKey: string): void;
@@ -351,8 +358,9 @@ export function createReviewScheduler<
   async function runNow(
     scope: ReviewSchedulerScope,
     userInitiated = false,
+    signal?: AbortSignal,
   ): Promise<ReviewGenerationResult> {
-    if (fence.stopped(scope)) return { status: 'stopped' };
+    if (fence.stopped(scope) || signal?.aborted) return { status: 'stopped' };
     const state = stateOf(scope);
     if (state.inFlight) {
       state.pendingRerun = true;
@@ -362,7 +370,7 @@ export function createReviewScheduler<
     }
     state.inFlight = true;
     try {
-      return await generate(scope, userInitiated);
+      return await generate(scope, userInitiated, signal);
     } finally {
       state.inFlight = false;
       if (state.pendingRerun) {
@@ -414,6 +422,31 @@ export function createReviewScheduler<
     };
   }
 
+  function cancelledFrom<Data>(
+    fingerprint: string,
+    previous: ReviewArtifact<Data> | undefined,
+  ): WrittenReviewArtifact<Data> {
+    if (
+      previous &&
+      (previous.status === 'ready' || previous.status === 'error')
+    ) {
+      return {
+        data: previous.data,
+        derivedFromFingerprint: previous.derivedFromFingerprint,
+        status: previous.status,
+        ...(previous.generatedAt !== undefined
+          ? { generatedAt: previous.generatedAt }
+          : {}),
+        ...(previous.error !== undefined ? { error: previous.error } : {}),
+      };
+    }
+    return errorFrom(
+      fingerprint,
+      previous,
+      'Code review generation was cancelled.',
+    );
+  }
+
   function readyWith<Data>(
     data: Data,
     fingerprint: string,
@@ -441,6 +474,7 @@ export function createReviewScheduler<
     request: (taskKey: string) => ReviewGenerationRequest<Repo, Selection>;
     selection: Selection;
     repos: Repo[];
+    signal?: AbortSignal;
   }
 
   function messageOf(error: unknown): string {
@@ -464,6 +498,7 @@ export function createReviewScheduler<
     run: Run,
     previous: ReviewArtifact<D['annotations']> | undefined,
   ): Promise<void> {
+    if (run.signal?.aborted) return;
     const { scope, fingerprint } = run;
     const taskKey = observe.start(
       'annotations',
@@ -475,8 +510,16 @@ export function createReviewScheduler<
       const { value, usage } = await generator.annotations(
         run.request(taskKey),
       );
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled', usage);
+        return;
+      }
       if (value) {
         const sanitized = await generator.sanitizeAnnotations(value, run.repos);
+        if (run.signal?.aborted) {
+          observe.finalize(taskKey, 'failure', 'Cancelled', usage);
+          return;
+        }
         await persist(
           scope,
           { key: 'annotations', artifact: readyWith(sanitized, fingerprint) },
@@ -496,6 +539,10 @@ export function createReviewScheduler<
         observe.finalize(taskKey, 'failure', message, usage);
       }
     } catch (error) {
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled');
+        return;
+      }
       const message = messageOf(error);
       await failArtifact(
         run,
@@ -513,6 +560,7 @@ export function createReviewScheduler<
     run: Run,
     previous: ReviewArtifact<D['logicDiff']> | undefined,
   ): Promise<void> {
+    if (run.signal?.aborted) return;
     const { scope, fingerprint } = run;
     const taskKey = observe.start(
       'logicDiff',
@@ -522,6 +570,10 @@ export function createReviewScheduler<
     );
     try {
       const { value, usage } = await generator.logicDiff(run.request(taskKey));
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled', usage);
+        return;
+      }
       if (value) {
         await persist(
           scope,
@@ -542,6 +594,10 @@ export function createReviewScheduler<
         observe.finalize(taskKey, 'failure', message, usage);
       }
     } catch (error) {
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled');
+        return;
+      }
       const message = messageOf(error);
       await failArtifact(
         run,
@@ -559,6 +615,7 @@ export function createReviewScheduler<
     run: Run,
     previous: ReviewArtifact<D['dataModelDiff']> | undefined,
   ): Promise<void> {
+    if (run.signal?.aborted) return;
     const { scope, fingerprint } = run;
     const taskKey = observe.start(
       'dataModelDiff',
@@ -570,6 +627,10 @@ export function createReviewScheduler<
       const { value, usage } = await generator.dataModelDiff(
         run.request(taskKey),
       );
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled', usage);
+        return;
+      }
       if (value?.applicable === true && value.diagram) {
         await persist(
           scope,
@@ -608,6 +669,10 @@ export function createReviewScheduler<
       );
       observe.finalize(taskKey, 'failure', message, usage);
     } catch (error) {
+      if (run.signal?.aborted) {
+        observe.finalize(taskKey, 'failure', 'Cancelled');
+        return;
+      }
       const message = messageOf(error);
       await failArtifact(
         run,
@@ -624,19 +689,24 @@ export function createReviewScheduler<
   async function generate(
     scope: ReviewSchedulerScope,
     userInitiated: boolean,
+    signal?: AbortSignal,
   ): Promise<ReviewGenerationResult> {
     const state = stateOf(scope);
+    if (signal?.aborted) return { status: 'stopped' };
     const repos = await diff.repos(scope);
+    if (signal?.aborted) return { status: 'stopped' };
     const [fingerprint, file, current] = await Promise.all([
       diff.fingerprint(repos),
       store.file(scope),
       settings.read(),
     ]);
+    if (signal?.aborted) return { status: 'stopped' };
     if (allFresh(file, fingerprint)) {
       state.lastGeneratedFingerprint = fingerprint;
       return { status: 'fresh' };
     }
     const bundle = await diff.bundle(repos);
+    if (signal?.aborted) return { status: 'stopped' };
     if (bundle.text.length === 0) {
       // An armed review with nothing to review settles here instead of
       // rebuilding the bundle on every poll; any change moves the fingerprint.
@@ -644,6 +714,7 @@ export function createReviewScheduler<
       return { status: 'empty' };
     }
     const selection = settings.select(current);
+    if (signal?.aborted) return { status: 'stopped' };
     const repoPath = repos[0]?.repoPath ?? '';
     const shouldRunDataModel =
       Boolean(file.diagrams.dataModelDiff) ||
@@ -653,6 +724,7 @@ export function createReviewScheduler<
       fingerprint,
       selection,
       repos,
+      ...(signal ? { signal } : {}),
       request: (taskKey) => ({
         scope,
         taskKey,
@@ -661,7 +733,64 @@ export function createReviewScheduler<
         repos,
         selection,
         userInitiated,
+        ...(signal ? { signal } : {}),
       }),
+    };
+
+    const clearGeneratingOnCancel = async (written: {
+      annotations: boolean;
+      logicDiff: boolean;
+      dataModelDiff: boolean;
+    }): Promise<ReviewGenerationResult> => {
+      if (!fence.stopped(scope)) {
+        const latest = await store.file(scope);
+        if (
+          written.annotations &&
+          latest.annotations?.status === 'generating'
+        ) {
+          await persist(
+            scope,
+            {
+              key: 'annotations',
+              artifact: cancelledFrom(fingerprint, file.annotations),
+            },
+            fingerprint,
+          );
+        }
+        if (
+          written.logicDiff &&
+          latest.diagrams.logicDiff?.status === 'generating'
+        ) {
+          await persist(
+            scope,
+            {
+              key: 'logicDiff',
+              artifact: cancelledFrom(fingerprint, file.diagrams.logicDiff),
+            },
+            fingerprint,
+          );
+        }
+        if (
+          written.dataModelDiff &&
+          latest.diagrams.dataModelDiff?.status === 'generating'
+        ) {
+          await persist(
+            scope,
+            {
+              key: 'dataModelDiff',
+              artifact: cancelledFrom(fingerprint, file.diagrams.dataModelDiff),
+            },
+            fingerprint,
+          );
+        }
+      }
+      return { status: 'stopped' };
+    };
+
+    const written = {
+      annotations: false,
+      logicDiff: false,
+      dataModelDiff: false,
     };
 
     // A first data-model run writes its result directly: a placeholder would
@@ -674,6 +803,8 @@ export function createReviewScheduler<
       },
       fingerprint,
     );
+    written.annotations = true;
+    if (signal?.aborted) return clearGeneratingOnCancel(written);
     await persist(
       scope,
       {
@@ -682,6 +813,8 @@ export function createReviewScheduler<
       },
       fingerprint,
     );
+    written.logicDiff = true;
+    if (signal?.aborted) return clearGeneratingOnCancel(written);
     if (file.diagrams.dataModelDiff) {
       await persist(
         scope,
@@ -691,6 +824,8 @@ export function createReviewScheduler<
         },
         fingerprint,
       );
+      written.dataModelDiff = true;
+      if (signal?.aborted) return clearGeneratingOnCancel(written);
     }
 
     const runs: Array<Promise<void>> = [
@@ -701,10 +836,13 @@ export function createReviewScheduler<
       runs.push(runDataModel(run, file.diagrams.dataModelDiff));
     }
     await Promise.allSettled(runs);
+    if (signal?.aborted) return clearGeneratingOnCancel(written);
 
     state.lastGeneratedFingerprint = fingerprint;
     const reevaluated = await store.reevaluateAnchors(scope);
+    if (signal?.aborted) return clearGeneratingOnCancel(written);
     const finalReview = reevaluated ?? (await store.file(scope));
+    if (signal?.aborted) return clearGeneratingOnCancel(written);
     emit(scope, finalReview, fingerprint);
     const failed = [
       finalReview.annotations,
@@ -726,35 +864,41 @@ export function createReviewScheduler<
 
   async function armNow(
     scope: ReviewSchedulerScope,
+    signal?: AbortSignal,
   ): Promise<ReviewGenerationResult> {
+    if (signal?.aborted) return { status: 'stopped' };
     const repos = await diff.repos(scope);
+    if (signal?.aborted) return { status: 'stopped' };
     const [review, fingerprint] = await Promise.all([
       store.setArmed(scope),
       diff.fingerprint(repos),
     ]);
     emit(scope, review, fingerprint);
+    if (signal?.aborted) return { status: 'stopped' };
     // The run owns freshness: an unchanged fingerprint or an empty diff must
     // leave ready artifacts as they are, so nothing is marked stale here.
-    return runNow(scope, true);
+    return runNow(scope, true, signal);
   }
 
   return {
-    arm(scope) {
+    arm(scope, signal) {
+      if (signal?.aborted) return Promise.resolve({ status: 'stopped' });
       return fence.run(
         scope,
-        () => armNow(scope),
+        () => armNow(scope, signal),
         () => ({ status: 'stopped' }),
       );
     },
     // async like the desktop's refresh, so a caller's await settles on the
     // same turn and an equivalence run interleaves identically.
-    async refresh(scope) {
+    async refresh(scope, signal) {
+      if (signal?.aborted) return { status: 'stopped' };
       const state = stateOf(scope);
       clearIdle(state);
       state.pendingWhileTurnActive = false;
       return fence.run(
         scope,
-        () => runNow(scope, true),
+        () => runNow(scope, true, signal),
         () => ({ status: 'stopped' }),
       );
     },

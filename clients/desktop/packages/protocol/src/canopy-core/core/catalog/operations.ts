@@ -29,10 +29,8 @@ export const CATALOG_GRANTS = {
   read: 'core.catalog.read',
   write: 'core.catalog.write',
   /**
-   * Narrow write grant for the three daemon-served MCP account mutations
-   * (`remove`, `disconnect`, `tools.set`). Kept apart from `core.catalog.write`
-   * so the launching desktop's proven peer receives only those three writes on
-   * the daemon, never broader catalog mutations (CAN-9911 S12).
+   * The proven desktop peer can connect, copy a device server, remove,
+   * disconnect and set tools without broader catalog mutations (CAN-9911).
    */
   mcpAccountWrite: 'core.catalog.mcpAccount.write',
   /**

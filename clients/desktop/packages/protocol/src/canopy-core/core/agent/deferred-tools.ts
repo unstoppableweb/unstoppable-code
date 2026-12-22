@@ -335,6 +335,87 @@ export type DeferredToolsReloadAdditions = z.output<
   typeof DeferredToolsReloadAdditionsSchema
 >;
 
+export const DeferredToolsReloadStateSchema = z.enum([
+  'idle',
+  'result_pending',
+  'ui_prepared',
+  'interrupting',
+  'enabling',
+  'resuming',
+  'completed',
+]);
+export type DeferredToolsReloadState = z.output<
+  typeof DeferredToolsReloadStateSchema
+>;
+
+export const DeferredToolsReloadFailureSchema = z.enum([
+  'rejected',
+  'cancelled',
+  'enable_failed',
+  'resume_failed',
+]);
+export type DeferredToolsReloadFailure = z.output<
+  typeof DeferredToolsReloadFailureSchema
+>;
+
+export const DeferredToolsReloadLifecycleSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('state'),
+    state: DeferredToolsReloadStateSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('outcome'),
+    outcome: DeferredToolsReloadFailureSchema,
+  }),
+]);
+export type DeferredToolsReloadLifecycle = z.output<
+  typeof DeferredToolsReloadLifecycleSchema
+>;
+
+export const DeferredToolsReloadRejectionSchema = z.strictObject({
+  code: z.enum([
+    'reload_in_progress',
+    'stale_request',
+    'unknown_request',
+    'invalid_request',
+  ]),
+  message: z.string().min(1).max(4096),
+});
+export type DeferredToolsReloadRejection = z.output<
+  typeof DeferredToolsReloadRejectionSchema
+>;
+
+export const DeferredToolsReloadAckSchema = z.strictObject({
+  requestId: ID,
+  accepted: z.boolean(),
+  lifecycle: DeferredToolsReloadLifecycleSchema,
+  rejection: DeferredToolsReloadRejectionSchema.optional(),
+});
+export type DeferredToolsReloadAck = z.output<
+  typeof DeferredToolsReloadAckSchema
+>;
+
+export const DeferredToolsReloadStatusParamsSchema = z.strictObject({
+  recipient: DeferredToolsRecipientSchema,
+  toolCallId: ID,
+  requestId: ID,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type DeferredToolsReloadStatusParams = z.output<
+  typeof DeferredToolsReloadStatusParamsSchema
+>;
+
+export const DeferredToolsReloadCancelParamsSchema = z.strictObject({
+  recipient: DeferredToolsRecipientSchema,
+  toolCallId: ID,
+  requestId: ID,
+  reason: z.string().max(4096).optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type DeferredToolsReloadCancelParams = z.output<
+  typeof DeferredToolsReloadCancelParamsSchema
+>;
+
 export const CoreAgentDeferredToolsHostRequestPayloadSchema =
   z.discriminatedUnion('action', [
     z.strictObject({
@@ -351,6 +432,25 @@ export const CoreAgentDeferredToolsHostRequestPayloadSchema =
       assistantMode: DeferredToolsSessionSchema.shape.assistantMode,
       additions: DeferredToolsReloadAdditionsSchema,
       enabledResources: z.array(DeferredToolsResourceSummarySchema).max(256),
+    }),
+    z.strictObject({
+      action: z.literal('reload.begin'),
+      recipient: DeferredToolsRecipientSchema,
+      toolCallId: ID,
+      requestId: ID,
+    }),
+    z.strictObject({
+      action: z.literal('reload.finish'),
+      recipient: DeferredToolsRecipientSchema,
+      toolCallId: ID,
+      requestId: ID,
+    }),
+    z.strictObject({
+      action: z.literal('reload.cancel'),
+      recipient: DeferredToolsRecipientSchema,
+      toolCallId: ID,
+      requestId: ID,
+      reason: z.string().max(4096).optional(),
     }),
   ]);
 export type CoreAgentDeferredToolsHostRequestPayload = z.output<
@@ -410,6 +510,18 @@ export const CoreAgentDeferredToolsHostResponsePayloadSchema =
     z.strictObject({
       action: z.literal('reload.request'),
       admission: CoreAgentDeferredToolsReloadAdmissionSchema,
+    }),
+    z.strictObject({
+      action: z.literal('reload.begin'),
+      ack: DeferredToolsReloadAckSchema,
+    }),
+    z.strictObject({
+      action: z.literal('reload.finish'),
+      ack: DeferredToolsReloadAckSchema,
+    }),
+    z.strictObject({
+      action: z.literal('reload.cancel'),
+      ack: DeferredToolsReloadAckSchema,
     }),
   ]);
 export type CoreAgentDeferredToolsHostResponsePayload = z.output<
@@ -524,6 +636,45 @@ export const CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+// Reload lifecycle controls composed only on core-daemon (never on Electron
+// main's in-process dispatcher). Kept separate from
+// CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS so
+// desktop-instruction-definitions.ts never installs them in process.
+export const CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.agent.deferredTools.reload.begin': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_AGENT_DEFERRED_TOOLS_GRANTS.load],
+      params: DeferredToolsReloadStatusParamsSchema,
+      result: DeferredToolsReloadAckSchema,
+      error: inherentOperationErrorSchema([
+        'core.agent.deferredTools.unavailable',
+      ]),
+    }),
+    'core.agent.deferredTools.reload.finish': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_AGENT_DEFERRED_TOOLS_GRANTS.load],
+      params: DeferredToolsReloadStatusParamsSchema,
+      result: DeferredToolsReloadAckSchema,
+      error: inherentOperationErrorSchema([
+        'core.agent.deferredTools.unavailable',
+      ]),
+    }),
+    'core.agent.deferredTools.reload.cancel': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_AGENT_DEFERRED_TOOLS_GRANTS.load],
+      params: DeferredToolsReloadCancelParamsSchema,
+      result: DeferredToolsReloadAckSchema,
+      error: inherentOperationErrorSchema([
+        'core.agent.deferredTools.unavailable',
+        'core.chat.scopeReadOnly',
+      ]),
+    }),
+  });
+
 // Reverse host-request bridge composed only on core-daemon (never on Electron
 // main's in-process dispatcher). Kept in separate registries so
 // desktop-instruction-definitions.ts never installs them in process.
@@ -545,6 +696,8 @@ export const CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.agent.deferredTools.hostRequests': defineCanopyStream({
       ...BASE,
+      // Version 2 adds reload.begin, reload.finish and reload.cancel stream items.
+      version: 2,
       idempotency: 'inherent',
       requiredGrants: [CORE_AGENT_DEFERRED_TOOLS_GRANTS.host],
       params: CoreAgentDeferredToolsHostRequestsParamsSchema,

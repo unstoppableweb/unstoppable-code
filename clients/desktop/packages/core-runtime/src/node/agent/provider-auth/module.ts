@@ -3,24 +3,40 @@ import {
   CORE_PROVIDER_AUTH_INSTRUCTION_DEFINITIONS,
   CORE_PROVIDER_AUTH_QUERY_DEFINITIONS,
   CORE_PROVIDER_AUTH_STREAM_DEFINITIONS,
+  type CoreProviderAuthClaudeStatusResult as StatusResult,
+  type CoreProviderAuthProvider,
   type CoreProviderAuthEventsItem,
+  type CoreProviderAuthObserveResult,
+  type CoreProviderAuthStatus,
 } from '@canopy/protocol/canopy-core';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../../runtime/errors';
+// The check is an ENOENT test, as main's for either provider CLI.
+import { isMissingClaudeExecutableError as isMissingExecutableError } from './claude-status';
 import {
   createProviderAuthStateMachine,
+  fingerprintProviderAuthStatus,
   type ProviderAuthStateMachine,
 } from './state';
 
 // ---------------------------------------------------------------------------
 // `core.providerAuth.*` (CAN-9909 A3): the core daemon is the one writer of the
-// native Claude and Codex auth state. Electron main sends what its probes saw,
-// reads the revision back, and follows `core.providerAuth.events`; it acts on
-// its own sessions in reaction. The daemon never calls main.
-// ---------------------------------------------------------------------------
+// native Claude and Codex auth state. Both Settings probes run here and
+// publish to the same revision stream as main's routine session, Usage and
+// login observations.
+
+const AUTH_STATUS_CACHE_TTL_MS = 30_000;
+const PROBE_FAILURE_TTL_MS = 3_000;
+
+export interface CoreProviderAuthStatusPort {
+  probe(): Promise<CoreProviderAuthStatus>;
+  hasUserSuppliedCredential(signal?: AbortSignal): Promise<boolean>;
+}
+
+export type CoreProviderAuthClaudeStatusPort = CoreProviderAuthStatusPort;
 
 export interface CoreProviderAuthModuleOptions {
   /** Names this daemon run; defaults to a random id. */
@@ -31,6 +47,9 @@ export interface CoreProviderAuthModuleOptions {
    * the same snapshot (CAN-9909 G0-1); `epoch` and `now` then don't apply.
    */
   readonly machine?: ProviderAuthStateMachine;
+  /** Live Claude CLI prober and user-supplied credential check for `core.providerAuth.claude.status`. */
+  readonly claudeStatus?: CoreProviderAuthClaudeStatusPort;
+  readonly codexStatus?: CoreProviderAuthStatusPort;
 }
 
 function toOperationError(error: unknown): CanopyOperationError {
@@ -53,6 +72,7 @@ function toOperationError(error: unknown): CanopyOperationError {
 export function createCoreProviderAuthModule(
   options: CoreProviderAuthModuleOptions = {},
 ): RuntimeModule {
+  const now = options.now ?? Date.now;
   const machine =
     options.machine ??
     createProviderAuthStateMachine({
@@ -60,6 +80,172 @@ export function createCoreProviderAuthModule(
       ...(options.now && { now: options.now }),
     });
   const listeners = new Set<(item: CoreProviderAuthEventsItem) => void>();
+  const probes = new Map<CoreProviderAuthProvider, Promise<StatusResult>>();
+
+  const publish = (result: CoreProviderAuthObserveResult): void => {
+    if (result.transition.outcome === 'superseded') return;
+    const item: CoreProviderAuthEventsItem = {
+      snapshot: result.snapshot,
+      transition: result.transition,
+    };
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener(item);
+      } catch {
+        // A failing subscriber must never block its siblings.
+      }
+    }
+  };
+
+  const withUserSuppliedFlag = async (
+    port: CoreProviderAuthStatusPort,
+    status: CoreProviderAuthStatus,
+    signal?: AbortSignal,
+  ): Promise<CoreProviderAuthStatus> => {
+    if (status.authenticated) return status;
+    let userSupplied = false;
+    try {
+      userSupplied = await port.hasUserSuppliedCredential(signal);
+    } catch {
+      // Fail-closed: never misreport a user-supplied credential on error.
+      userSupplied = false;
+    }
+    return userSupplied ? { ...status, userSuppliedCredential: true } : status;
+  };
+
+  const awaitWithSignal = <T>(
+    promise: Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'cancelled',
+          message: 'Authentication check was cancelled.',
+          retry: { kind: 'never' },
+        }),
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(
+          new CanopyOperationError({
+            kind: 'cancelled',
+            message: 'Authentication check was cancelled.',
+            retry: { kind: 'never' },
+          }),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  };
+
+  const probe = async (
+    provider: CoreProviderAuthProvider,
+    port: CoreProviderAuthStatusPort,
+  ): Promise<StatusResult> => {
+    const started = machine.signInSequence(provider);
+    let status: CoreProviderAuthStatus;
+    let failed = false;
+    try {
+      status = await port.probe();
+    } catch (error) {
+      // Neither provider diagnostics nor the failed account response belong
+      // on the wire, including in the shared revision stream.
+      failed = true;
+      status = {
+        authenticated: false,
+        accountLabel: null,
+        detail: null,
+        error: isMissingExecutableError(error)
+          ? provider === 'codex'
+            ? 'Codex CLI is not installed.'
+            : 'Claude CLI is not installed.'
+          : provider === 'codex'
+            ? 'Could not verify Codex authentication.'
+            : 'Could not verify Claude authentication.',
+        probeFailed: true,
+      };
+    }
+    if (machine.signInSequence(provider) > started) {
+      const latest = machine.snapshot();
+      return {
+        status: latest.providers[provider].cache?.status ?? status,
+        snapshot: latest,
+        transition: null,
+      };
+    }
+    const observed = machine.observe({
+      provider,
+      kind: failed ? 'probe_failed' : 'probe',
+      reason: 'settings-status',
+      status,
+      fingerprint: status.probeFailed
+        ? null
+        : (status.authFingerprint ?? fingerprintProviderAuthStatus(status)),
+      forceInvalidation: false,
+      explicitInvalidationApplied: false,
+    });
+    publish(observed);
+    return {
+      status: observed.status ?? status,
+      snapshot: observed.snapshot,
+      transition: observed.transition,
+    };
+  };
+
+  const readStatus = async (
+    provider: CoreProviderAuthProvider,
+    forceRefresh: boolean | undefined,
+    signal?: AbortSignal,
+  ): Promise<StatusResult> => {
+    const port =
+      provider === 'claude' ? options.claudeStatus : options.codexStatus;
+    if (!port) {
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'Authentication probe is unavailable on this host.',
+        retry: { kind: 'never' },
+      });
+    }
+    const current = machine.snapshot();
+    const cache = current.providers[provider].cache;
+    // A custom provider that needs no OpenAI login is stably indeterminate.
+    const ttl =
+      cache?.status.probeFailed && cache.status.probeRetryable !== false
+        ? PROBE_FAILURE_TTL_MS
+        : AUTH_STATUS_CACHE_TTL_MS;
+    if (!forceRefresh && cache && now() - cache.checkedAtMs <= ttl) {
+      return {
+        status: await withUserSuppliedFlag(port, cache.status, signal),
+        snapshot: current,
+        transition: null,
+      };
+    }
+    let pending = probes.get(provider);
+    if (!pending) {
+      pending = probe(provider, port).finally(() => {
+        probes.delete(provider);
+      });
+      probes.set(provider, pending);
+    }
+    const result = await awaitWithSignal(pending, signal);
+    return {
+      ...result,
+      status: await withUserSuppliedFlag(port, result.status, signal),
+    };
+  };
 
   return defineRuntimeModule({
     name: 'core.providerAuth',
@@ -71,6 +257,7 @@ export function createCoreProviderAuthModule(
         stop: {
           4: (): Promise<void> => {
             listeners.clear();
+            probes.clear();
             return Promise.resolve();
           },
         },
@@ -90,24 +277,16 @@ export function createCoreProviderAuthModule(
         'core.providerAuth.observe': (params) => {
           try {
             const result = machine.observe(params);
-            if (result.transition.outcome === 'superseded')
-              return Promise.resolve(result);
-            const item: CoreProviderAuthEventsItem = {
-              snapshot: result.snapshot,
-              transition: result.transition,
-            };
-            for (const listener of Array.from(listeners)) {
-              try {
-                listener(item);
-              } catch {
-                // A failing subscriber must never block its siblings.
-              }
-            }
+            publish(result);
             return Promise.resolve(result);
           } catch (error) {
             return Promise.reject(toOperationError(error));
           }
         },
+        'core.providerAuth.claude.status': (params, context) =>
+          readStatus('claude', params.forceRefresh, context.signal),
+        'core.providerAuth.codex.status': (params, context) =>
+          readStatus('codex', params.forceRefresh, context.signal),
       },
       streams: {
         'core.providerAuth.events': (

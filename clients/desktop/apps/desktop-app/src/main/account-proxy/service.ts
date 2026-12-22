@@ -12,11 +12,16 @@ import {
 // address after five wrong keys, so once the server answers 401 or blocks us,
 // refreshes return the stored error until the user connects with a new key.
 
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { daemonAccountProxy } from '../lib/daemon-account-proxy-route';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
-import { isUnknownKeyedWriteOutcome } from '@canopy/protocol/canopy-core';
+import {
+  isUnknownKeyedWriteOutcome,
+  accountProxySettings,
+  type AccountProxyDesktopSettings,
+} from '@canopy/protocol/canopy-core';
 import {
   accountProxyNoUsableAccountsMessage,
   countReadyAccountProxyAccounts,
@@ -355,6 +360,7 @@ function cancelServedRequests(): void {
  * that began before then does not launch it.
  */
 let localLifecycle = 0;
+let localControlAttempt = 0;
 
 /**
  * Why the proxy on this device should run in this launch: it is set to start
@@ -446,17 +452,7 @@ function errorOf(error: unknown): AccountProxyError {
   return { code: 'unexpected', message: 'unexpected' };
 }
 
-interface Settings {
-  /** The proxy is turned on: on unless the user turned it off. */
-  readonly optedIn: boolean;
-  readonly connection: AccountProxyConnection | null;
-  readonly keepChatOnOneAccount: boolean;
-  readonly routeClaude: boolean;
-  readonly routeCodex: boolean;
-  readonly startWithApp: boolean;
-  /** The account order for the proxy on this device; null for its default. */
-  readonly localRoutingStrategy: AccountProxyRoutingStrategy | null;
-}
+type Settings = Readonly<AccountProxyDesktopSettings>;
 
 /** The settings last read, for decisions that cannot wait on a file read. */
 let lastSettings: Settings | null = null;
@@ -482,17 +478,7 @@ async function readSettings(options?: {
   } else {
     preferences = await readPreferencesFile();
   }
-  const optedIn = preferences.accountProxyEnabled === true;
-  const nextSettings: Settings = {
-    optedIn,
-    connection: preferences.accountProxyConnection ?? null,
-    keepChatOnOneAccount:
-      preferences.accountProxyKeepChatOnOneAccount !== false,
-    routeClaude: preferences.accountProxyRouteClaude !== false,
-    routeCodex: preferences.accountProxyRouteCodex !== false,
-    startWithApp: preferences.accountProxyLocalStartWithApp !== false,
-    localRoutingStrategy: preferences.accountProxyLocalRoutingStrategy ?? null,
-  };
+  const nextSettings = accountProxySettings(preferences);
   if (options?.allowRecovery === false) return nextSettings;
   const previous = lastSettings;
   const previousConnection = previous?.connection;
@@ -1272,6 +1258,41 @@ async function publish(): Promise<AccountProxyStatus> {
   return status;
 }
 
+function assertSameConnection(
+  current: AccountProxyConnection | null,
+  other: AccountProxyConnection | null,
+): void {
+  if (
+    current?.id !== other?.id ||
+    current?.kind !== other?.kind ||
+    current?.url !== other?.url
+  )
+    throw new Error('The connection changed. Try again.');
+}
+
+/** The settings read is canonical. The live catalog, key presence, sign-in
+ * progress and usage are projections from the desktop's running broker. */
+export async function readAccountProxyDesktopStatus(
+  refresh: boolean,
+  refreshUsage: boolean,
+): Promise<AccountProxyStatus> {
+  const revision = getAccountProxyPreferenceCommitRevision();
+  const result = await daemonAccountProxy.status(refresh, refreshUsage);
+  const current = await readSettings();
+  if (
+    revision !== getAccountProxyPreferenceCommitRevision() ||
+    current.optedIn !== result.settings.optedIn ||
+    current.routeClaude !== result.settings.routeClaude ||
+    current.routeCodex !== result.settings.routeCodex ||
+    current.keepChatOnOneAccount !== result.settings.keepChatOnOneAccount ||
+    current.startWithApp !== result.settings.startWithApp ||
+    current.localRoutingStrategy !== result.settings.localRoutingStrategy
+  )
+    throw new Error('The connection changed. Try again.');
+  assertSameConnection(current.connection, result.settings.connection);
+  return refreshStatus(result.settings, result, revision);
+}
+
 export async function getAccountProxyStatus(
   options: {
     readonly refresh?: boolean;
@@ -1279,7 +1300,18 @@ export async function getAccountProxyStatus(
     readonly refreshUsage?: boolean;
   } = {},
 ): Promise<AccountProxyStatus> {
-  const settings = await readSettings();
+  return refreshStatus(await readSettings(), options);
+}
+
+async function refreshStatus(
+  settings: Settings,
+  options: {
+    readonly refresh?: boolean;
+    readonly refreshUsage?: boolean;
+    readonly maxAgeMs?: number;
+  },
+  revision?: number,
+): Promise<AccountProxyStatus> {
   if (options.refresh && settings.optedIn && settings.connection) {
     // Background callers share successful snapshots and failed attempts. A
     // manual refresh still bypasses the cache; rejected keys remain latched.
@@ -1313,7 +1345,12 @@ export async function getAccountProxyStatus(
       interactive: true,
     });
   }
-  return buildStatus(await readSettings());
+  return buildStatus(
+    revision !== undefined &&
+      revision === getAccountProxyPreferenceCommitRevision()
+      ? settings
+      : await readSettings(),
+  );
 }
 
 function connectError(code: AccountProxyErrorCode): AccountProxyConnectResult {
@@ -1328,25 +1365,32 @@ export async function connectAccountProxy(
   connectAttempt += 1;
   const attempt = connectAttempt;
   const settings = await readSettings();
+  const startedOptOutRevision = getAccountProxyOptOutRevision();
   if (!settings.optedIn) return connectError('unexpected');
+  // Never send pasted URL credentials or query parameters over the transport.
   const url = normalizeAccountProxyUrl(request.url);
   if (!url.ok) return connectError(url.code);
   const managementKey = request.managementKey.trim();
-  if (!managementKey) return connectError('unauthorized');
-  const connection: AccountProxyConnection = {
-    // Reconnecting to the same server keeps its id, so per-account history
-    // recorded against it stays together.
-    id:
-      settings.connection?.url === url.url
-        ? settings.connection.id
-        : randomUUID(),
-    kind: 'server',
-    url: url.url,
-  };
+  const admitted = await daemonAccountProxy.connect(
+    request.url,
+    managementKey.length > 0,
+  );
+  if (!admitted.ok) return connectError(admitted.code);
+  const { connection } = admitted;
+  // A daemon reply can never redirect this key or overwrite a different
+  // server's credential. A same-server reconnect must keep its identity.
+  if (
+    !managementKey ||
+    connection.url !== url.url ||
+    (settings.connection?.url === url.url) !==
+      (settings.connection?.id === connection.id) ||
+    attempt !== connectAttempt ||
+    startedOptOutRevision !== getAccountProxyOptOutRevision()
+  )
+    return connectError('unexpected');
   const startedMutationEpoch = accountMutationEpoch;
   // A proxy opt-out after the opt-in check above stops every later request
   // sent with the management key and the inventory install (CAN-9909).
-  const startedOptOutRevision = getAccountProxyOptOutRevision();
   const connectStillWanted = (): boolean =>
     attempt === connectAttempt &&
     getAccountProxyOptOutRevision() === startedOptOutRevision;
@@ -1590,7 +1634,12 @@ function disconnectCurrent(): Promise<AccountProxyStatus> {
 async function removeCurrentConnection(): Promise<AccountProxyStatus> {
   const settings = await readSettings();
   const connection = settings.connection;
-  if (connection?.kind === 'local') {
+  const decision = await daemonAccountProxy.disconnect(
+    keyRejected(),
+    connection !== null && fencedStagedConnections.has(connection.id),
+  );
+  assertSameConnection(connection, decision.connection);
+  if (decision.cleanup === 'stop') {
     // The proxy goes with the connection. Its signed-in accounts stay on
     // this device, so setting it up again brings them back. Refreshes in
     // flight drop the key before the port is released.
@@ -1598,6 +1647,7 @@ async function removeCurrentConnection(): Promise<AccountProxyStatus> {
     localStartWanted = null;
     await releaseLocalProxy('disconnect');
   } else if (
+    decision.cleanup === 'revoke' &&
     connection &&
     !keyRejected() &&
     !fencedStagedConnections.has(connection.id)
@@ -2284,66 +2334,129 @@ function applyAccountAction(
   return applyManagementAction(() => signInAccount(authIndex), action);
 }
 
+function accountFacts(
+  authIndex: string,
+): Parameters<typeof daemonAccountProxy.removeAccount>[0] {
+  const account = snapshot?.accounts.find(
+    (item) => item.authIndex === authIndex,
+  );
+  return {
+    authIndex,
+    source: account?.source ?? null,
+    hasFile: Boolean(account?.fileName),
+  };
+}
+
+function checkManagementTarget(
+  decision:
+    | { ok: false; reason: 'disconnected' | 'server-only' }
+    | { ok: true; connection: AccountProxyConnection },
+  current: AccountProxyConnection,
+): void {
+  if (!decision.ok)
+    throw new Error(
+      decision.reason === 'server-only'
+        ? 'That account can only be changed on the server.'
+        : 'Connect to an account proxy first.',
+    );
+  assertSameConnection(current, decision.connection);
+}
+
 export function setAccountProxyAccountDisabled(
   authIndex: string,
   disabled: boolean,
 ): Promise<AccountProxyStatus> {
-  return applyAccountAction(authIndex, async (target) => {
-    await requestAccountProxyManagement({
-      baseUrl: target.connection.url,
-      managementKey: target.managementKey,
-      method: 'PATCH',
-      path: '/credentials/status',
-      body: { name: target.fileName, auth_index: authIndex, disabled },
-    });
-  });
+  return applyManagementAction(
+    async () => {
+      const command = await daemonAccountProxy.setAccountDisabled(
+        accountFacts(authIndex),
+        disabled,
+      );
+      const target = await signInAccount(authIndex);
+      checkManagementTarget(command, target.connection);
+      if (
+        !command.ok ||
+        command.authIndex !== authIndex ||
+        command.disabled !== disabled
+      )
+        throw new Error('The connection changed. Try again.');
+      return { ...target, command };
+    },
+    async (target) => {
+      await requestAccountProxyManagement({
+        baseUrl: target.connection.url,
+        managementKey: target.managementKey,
+        method: target.command.method,
+        path: target.command.path,
+        body: {
+          name: target.fileName,
+          auth_index: target.command.authIndex,
+          disabled: target.command.disabled,
+        },
+      });
+    },
+  );
 }
 
 export function removeAccountProxyAccount(
   authIndex: string,
 ): Promise<AccountProxyStatus> {
-  return applyAccountAction(authIndex, async (target) => {
-    await requestAccountProxyManagement({
-      baseUrl: target.connection.url,
-      managementKey: target.managementKey,
-      method: 'DELETE',
-      path: `/credentials?name=${encodeURIComponent(target.fileName)}`,
-    });
-    accountMutationEpoch += 1;
-    // If the connection was replaced with another server or torn down while
-    // DELETE was in flight, leave the replacement connection's generation and
-    // inventory intact. Both concurrent DELETEs and same-server reconnects
-    // keep `(id, url)`, so the deleted account is always evicted (CAN-9909).
-    if (
-      lastSettings?.connection?.id !== target.connection.id ||
-      lastSettings?.connection?.url !== target.connection.url
-    ) {
-      return;
-    }
-    // Evict the deleted account immediately and advance the generation so an
-    // in-flight refresh started before deletion cannot restore it (CAN-9909).
-    const current =
-      snapshot?.connectionId === target.connection.id ? snapshot : null;
-    const remainingAccounts = current
-      ? current.accounts.filter((account) => account.authIndex !== authIndex)
-      : null;
-    const remainingInventory = current
-      ? current.usageInventory.filter((entry) => entry.authIndex !== authIndex)
-      : null;
-    if (current && remainingAccounts && remainingInventory) {
-      snapshot = {
-        ...current,
-        accounts: remainingAccounts,
-        usageInventory: remainingInventory,
-      };
-      startNewGeneration({ notify: false });
-      bindUsageInventoryToGeneration(snapshot.usageInventory, generation);
-      usageInventoryGeneration = generation;
-      notifyUsageInventoryChanged();
-    } else {
-      startNewGeneration();
-    }
-  });
+  return applyManagementAction(
+    async () => {
+      const command = await daemonAccountProxy.removeAccount(
+        accountFacts(authIndex),
+      );
+      const target = await signInAccount(authIndex);
+      checkManagementTarget(command, target.connection);
+      if (!command.ok || command.authIndex !== authIndex)
+        throw new Error('The connection changed. Try again.');
+      return { ...target, command };
+    },
+    async (target) => {
+      await requestAccountProxyManagement({
+        baseUrl: target.connection.url,
+        managementKey: target.managementKey,
+        method: target.command.method,
+        path: `${target.command.path}?name=${encodeURIComponent(target.fileName)}`,
+      });
+      accountMutationEpoch += 1;
+      // If the connection was replaced with another server or torn down while
+      // DELETE was in flight, leave the replacement connection's generation and
+      // inventory intact. Both concurrent DELETEs and same-server reconnects
+      // keep `(id, url)`, so the deleted account is always evicted (CAN-9909).
+      if (
+        lastSettings?.connection?.id !== target.connection.id ||
+        lastSettings?.connection?.url !== target.connection.url
+      ) {
+        return;
+      }
+      // Evict the deleted account immediately and advance the generation so an
+      // in-flight refresh started before deletion cannot restore it (CAN-9909).
+      const current =
+        snapshot?.connectionId === target.connection.id ? snapshot : null;
+      const remainingAccounts = current
+        ? current.accounts.filter((account) => account.authIndex !== authIndex)
+        : null;
+      const remainingInventory = current
+        ? current.usageInventory.filter(
+            (entry) => entry.authIndex !== authIndex,
+          )
+        : null;
+      if (current && remainingAccounts && remainingInventory) {
+        snapshot = {
+          ...current,
+          accounts: remainingAccounts,
+          usageInventory: remainingInventory,
+        };
+        startNewGeneration({ notify: false });
+        bindUsageInventoryToGeneration(snapshot.usageInventory, generation);
+        usageInventoryGeneration = generation;
+        notifyUsageInventoryChanged();
+      } else {
+        startNewGeneration();
+      }
+    },
+  );
 }
 
 /**
@@ -2354,21 +2467,31 @@ export function removeAccountProxyAccount(
 export function setAccountProxyRoutingStrategy(
   strategy: AccountProxyRoutingStrategy,
 ): Promise<AccountProxyStatus> {
-  return applyManagementAction(routingTarget, async (target) => {
-    await requestAccountProxyManagement({
-      baseUrl: target.connection.url,
-      managementKey: target.managementKey,
-      method: 'PUT',
-      path: '/config/routing/strategy',
-      body: strategy,
-    });
-    if (target.connection.kind !== 'local') return;
-    await updatePreferencesFile((preferences) =>
-      preferences.accountProxyConnection?.id === target.connection.id
-        ? { ...preferences, accountProxyLocalRoutingStrategy: strategy }
-        : preferences,
-    );
-  });
+  return applyManagementAction(
+    async () => {
+      const command = await daemonAccountProxy.setRoutingStrategy(strategy);
+      const target = await routingTarget();
+      checkManagementTarget(command, target.connection);
+      if (!command.ok || command.strategy !== strategy)
+        throw new Error('The connection changed. Try again.');
+      return { ...target, command };
+    },
+    async (target) => {
+      await requestAccountProxyManagement({
+        baseUrl: target.connection.url,
+        managementKey: target.managementKey,
+        method: target.command.method,
+        path: target.command.path,
+        body: target.command.strategy,
+      });
+      if (!target.command.persistLocally) return;
+      await updatePreferencesFile((preferences) =>
+        preferences.accountProxyConnection?.id === target.connection.id
+          ? { ...preferences, accountProxyLocalRoutingStrategy: strategy }
+          : preferences,
+      );
+    },
+  );
 }
 
 /**
@@ -2578,13 +2701,21 @@ export async function setUpLocalAccountProxy(): Promise<AccountProxyConnectResul
   // Taken before any wait, so turning the feature off meanwhile cancels the
   // start this setup ends with.
   const lifecycle = localLifecycle;
+  const revision = getAccountProxyOptOutRevision();
   const settings = await readSettings();
-  if (!settings.optedIn) return connectError('unexpected');
-  if ((await getLocalAccountProxyRuntime(true)).phase === 'unsupported') {
-    return connectError('local-unsupported');
-  }
-  let connection = settings.connection;
-  if (connection?.kind !== 'local') {
+  const setup = await daemonAccountProxy.setUpLocal(
+    (await getLocalAccountProxyRuntime(true)).phase !== 'unsupported',
+  );
+  if (!setup.ok) return connectError(setup.code);
+  if (
+    !settings.optedIn ||
+    revision !== getAccountProxyOptOutRevision() ||
+    attempt !== connectAttempt
+  )
+    return connectError('unexpected');
+  assertSameConnection(settings.connection, setup.current);
+  let connection = setup.current;
+  if (setup.createId !== null) {
     // Picked before a server connection is removed, so failing to find a
     // port leaves that connection in place.
     let port: number;
@@ -2595,11 +2726,11 @@ export async function setUpLocalAccountProxy(): Promise<AccountProxyConnectResul
     }
     if (attempt !== connectAttempt) return connectError('unexpected');
     const created: AccountProxyConnection = {
-      id: randomUUID(),
+      id: setup.createId,
       kind: 'local',
       url: localUrl(port),
     };
-    const replacing = connection !== null;
+    const replacing = setup.replace;
     const saved = await withPersistenceLock(async () => {
       // A disconnect or a server connect made while this ran wins.
       if (attempt !== connectAttempt) {
@@ -2610,6 +2741,11 @@ export async function setUpLocalAccountProxy(): Promise<AccountProxyConnectResul
         return superseded;
       }
       if (replacing) await removeCurrentConnection();
+      if (
+        attempt !== connectAttempt ||
+        revision !== getAccountProxyOptOutRevision()
+      )
+        return { code: 'unexpected', message: 'unexpected' } as const;
       await updatePreferencesFile((preferences) => ({
         ...preferences,
         accountProxyConnection: created,
@@ -2622,6 +2758,7 @@ export async function setUpLocalAccountProxy(): Promise<AccountProxyConnectResul
     connection = created;
   }
   if (attempt !== connectAttempt) return connectError('unexpected');
+  if (!connection) return connectError('unexpected');
   // A stop made while this set up keeps the proxy from starting again later.
   if (lifecycle === localLifecycle) localStartWanted = 'user';
   try {
@@ -2639,22 +2776,23 @@ export async function controlLocalAccountProxy(
 ): Promise<AccountProxyStatus> {
   // Taken before any wait, so a stop made meanwhile cancels this request.
   let lifecycle = localLifecycle;
+  const attempt = ++localControlAttempt;
+  const decision = await daemonAccountProxy.controlLocal(request.action);
   const settings = await readSettings();
-  const connection = settings.connection;
+  const connection = decision.connection;
   if (!settings.optedIn || connection?.kind !== 'local') {
     throw new Error('The proxy on this device is not set up.');
   }
-  // A start a later stop superseded does not ask for the proxy again.
-  if (request.action === 'stop') localStartWanted = null;
-  else if (lifecycle === localLifecycle) localStartWanted = 'user';
-  if (request.action !== 'start') {
-    // Refreshes in flight drop the key before the port is released.
+  assertSameConnection(settings.connection, connection);
+  if (lifecycle !== localLifecycle || attempt !== localControlAttempt)
+    return publish();
+  if (!decision.start) localStartWanted = null;
+  else localStartWanted = 'user';
+  if (decision.stop) {
     endSignIn();
-    lifecycle = await releaseLocalProxy(
-      request.action === 'stop' ? 'user-stop' : 'restart',
-    );
+    lifecycle = await releaseLocalProxy(decision.stop);
   }
-  if (request.action !== 'stop') {
+  if (decision.start) {
     // A failed start is shown in the status; the request itself succeeds.
     await startLocalConnection(connection, lifecycle).catch(() => undefined);
   }

@@ -43,6 +43,8 @@ export interface OrgMemberMultiRepoCreatorDeps {
 }
 
 export interface OrgMemberMultiRepoCreator {
+  /** Existing W5 lifecycle ports, shared with the daemon's member workflow. */
+  readonly workspace: OrgMemberMultiRepoCreatorDeps['workspace'];
   create(
     request: CreateOrgMemberMultiRepoProjectRequest,
     options?: OrgMemberCreationOptions,
@@ -56,7 +58,7 @@ type LocalOrigin = 'existing' | 'created' | 'imported';
  * Refusals the organization gave before it made anything: the local project
  * this create added has nothing to resume, so it is removed again.
  */
-const NOTHING_CREATED: readonly OrgProjectConversionErrorCode[] = [
+export const NOTHING_CREATED: readonly OrgProjectConversionErrorCode[] = [
   'disabled',
   'member-project-limit',
   'repository-mismatch',
@@ -185,6 +187,7 @@ export function createOrgMemberMultiRepoCreator(
   }
 
   return {
+    workspace: deps.workspace,
     async create(
       request,
       options,

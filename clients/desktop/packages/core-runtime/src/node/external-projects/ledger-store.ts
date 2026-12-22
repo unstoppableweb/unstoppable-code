@@ -13,6 +13,8 @@ import {
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_INSTRUCTION_DEFINITIONS as IDEFS,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS as MAX_SES,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_QUERY_DEFINITIONS as QDEFS,
+  type CoreExternalProjectImportAction,
+  type CoreExternalProjectImportResult,
   type CoreWorkspaceExternalProjectImportedSession as Ses,
   type CoreWorkspaceExternalProjectLedgerAction as Action,
   type CoreWorkspaceExternalProjectLedgerEntry as Entry,
@@ -81,9 +83,18 @@ export interface ExternalProjectLedgerStoreOptions {
   readonly now?: () => string;
   readonly maxBytes?: number; // Test seam; defaults to 32 MiB.
 }
+interface ImportGuard {
+  readonly provisional?: boolean;
+  readonly missingWorkspaceId?: string;
+  readonly workspaceId?: string;
+}
 export interface ExternalProjectLedgerStore {
+  recordedWorkspaceId(
+    candidateId: string,
+    call: Call,
+  ): Promise<string | undefined>;
   read(page?: Page, call?: Call): Promise<ReadRes>;
-  mutate(action: Action, call?: Call): Promise<MutRes>;
+  mutate(action: Action, call?: Call, guard?: ImportGuard): Promise<MutRes>;
 }
 
 class CorruptError extends Error {}
@@ -448,9 +459,38 @@ export function createExternalProjectLedgerStore(
     pendingFlush = true;
     await flushDir();
   };
-  const runMut = async (a: Action, c?: Call): Promise<MutRes> => {
+  const runMut = async (
+    a: Action,
+    c?: Call,
+    guard?: ImportGuard,
+  ): Promise<MutRes> => {
     active(c);
     const { ledger } = await readLedgerFile(file, maxBytes);
+    // Check under the owner lock. Only an empty record for the exact
+    // project missing at registration can become a new provisional entry.
+    if (guard && 'candidateId' in a) {
+      const current = own(ledger.imports, a.candidateId);
+      if (guard.workspaceId && current?.workspaceId !== guard.workspaceId)
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          message: 'The import destination changed.',
+          retry: { kind: 'never' },
+        });
+      if (
+        guard.provisional &&
+        current &&
+        (a.kind !== 'recordImport' ||
+          current.workspaceId !== guard.missingWorkspaceId ||
+          current.workspaceId === a.workspaceId ||
+          current.chatWorktreeId ||
+          Object.keys(current.sessions).length > 0)
+      )
+        return {
+          changed: false,
+          lastScanAt: ledger.lastScanAt,
+          inviteShownAt: ledger.inviteShownAt,
+        };
+    }
     const changed = applyAction(ledger, a, now);
     if (a.kind === 'recordSessionImports' && a.dryRun) {
       if (changed) encode(ledger);
@@ -472,14 +512,19 @@ export function createExternalProjectLedgerStore(
     };
   };
   return {
+    recordedWorkspaceId: (candidateId, c) =>
+      serial(c, async () => {
+        const { ledger } = await readLedgerFile(file, maxBytes);
+        return own(ledger.imports, candidateId)?.workspaceId;
+      }),
     read: (p, c) =>
       serial(c, async () => {
         const { ledger, gen } = await readLedgerFile(file, maxBytes);
         return projectPage(ledger, gen, p);
       }),
-    mutate: (a, c) =>
+    mutate: (a, c, guard) =>
       serial(c, async () => {
-        if (!opts.lock) return runMut(a, c);
+        if (!opts.lock) return runMut(a, c, guard);
         const maxWaitMs =
           c?.deadlineAtMs !== undefined
             ? Math.max(1, Math.min(10_000, c.deadlineAtMs - Date.now()))
@@ -491,7 +536,7 @@ export function createExternalProjectLedgerStore(
           return await opts.lock.withOwnerLockFile(
             join(lockDir, LOCK_FILE),
             async () => {
-              const result = await runMut(a, c);
+              const result = await runMut(a, c, guard);
               committed = result;
               return result;
             },
@@ -505,6 +550,102 @@ export function createExternalProjectLedgerStore(
         }
       }),
   };
+}
+
+/**
+ * One selected candidate. The desktop supplies scan facts, applies the
+ * requested W5 registration and projects chats with its host-only ports.
+ * Each answer is a continuation or a terminal item result. No suspended
+ * transaction or transcript is held across calls.
+ */
+async function importProject(
+  store: ExternalProjectLedgerStore,
+  action: CoreExternalProjectImportAction,
+  call: Call,
+): Promise<CoreExternalProjectImportResult> {
+  const { candidateId } = action;
+  switch (action.kind) {
+    case 'select': {
+      if (action.status === 'unavailable') return { kind: 'unavailable' };
+      if (!action.directory) return { kind: 'missing' };
+      const reuseWorkspaceId = await store.recordedWorkspaceId(
+        candidateId,
+        call,
+      );
+      return {
+        kind: 'register',
+        registration:
+          action.source === 'git'
+            ? 'repository-without-manifest'
+            : 'external-cowork',
+        alreadyPresent: action.status !== 'available',
+        ...(reuseWorkspaceId && { reuseWorkspaceId }),
+        ...(action.trackedWorkspaceId && {
+          trackedWorkspaceId: action.trackedWorkspaceId,
+        }),
+      };
+    }
+    case 'recordImport': {
+      // A tracked project must not disappear from discovery just because
+      // the user attempted a chat import. Keep a new or reassigned
+      // receipt provisional until a chat or its destination lands.
+      const provisional =
+        action.alreadyPresent &&
+        action.importChats &&
+        action.workspaceType !== 'multi-repo';
+      let claimed = false;
+      if (!action.alreadyPresent || provisional) {
+        const { changed } = await store.mutate(
+          {
+            kind: 'recordImport',
+            candidateId,
+            workspaceId: action.workspaceId,
+            providers: action.providers,
+          },
+          call,
+          { provisional, missingWorkspaceId: action.missingWorkspaceId },
+        );
+        claimed = changed;
+      }
+      return action.importChats
+        ? { kind: 'chats', provisional: provisional && claimed }
+        : {
+            kind: 'done',
+            status: action.alreadyPresent ? 'skipped' : 'imported',
+            retryable: false,
+          };
+    }
+    case 'recordSessionImports':
+      await store.mutate(
+        {
+          kind: 'recordSessionImports',
+          candidateId,
+          sessions: action.sessions,
+        },
+        call,
+        { workspaceId: action.workspaceId },
+      );
+      return {
+        kind: 'done',
+        status: 'imported',
+        retryable: action.retryableSkips,
+      };
+    case 'finish':
+      // Uncertain saves must retry against the very same destination.
+      if (action.provisional && !action.unresolved && !action.keptDestination)
+        await store.mutate({ kind: 'removeImport', candidateId }, call, {
+          workspaceId: action.workspaceId,
+        });
+      return {
+        kind: 'done',
+        status: action.alreadyPresent
+          ? action.failed
+            ? 'failed'
+            : 'skipped'
+          : 'imported',
+        retryable: action.failed || action.retryableSkips,
+      };
+  }
 }
 
 export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_OPERATIONS: readonly string[] =
@@ -573,6 +714,8 @@ export function createCoreExternalProjectLedgerModule(
           run(ctx, true, (c) => store.read(p, c)),
       },
       instructions: {
+        'core.workspace.externalProjectLedger.import': (p, ctx) =>
+          run(ctx, false, (c) => importProject(store, p.action, c)),
         'core.workspace.externalProjectLedger.mutate': (p, ctx) =>
           run(ctx, false, (c) => store.mutate(p.action, c)),
       },

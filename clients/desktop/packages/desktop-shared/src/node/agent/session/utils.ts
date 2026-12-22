@@ -118,18 +118,27 @@ function resolveAgentEnvironment(workspaceId: string | undefined): {
 async function shouldUseBackgroundTextWorker(
   model: string,
   harness = getExecutionHarnessForModel(model),
+  daemonInput: {
+    readonly projectId?: string;
+    readonly claudeEnvOverride?: Record<string, string>;
+  } = {},
 ): Promise<boolean> {
+  if (harness !== 'claude') return false;
   const preferences = await agentSessionHostPort()
     .readPreferencesFile()
     .catch(() => null);
-  const effectivePreferences = preferences
-    ? agentSessionHostPort().helperExecution.getEffectiveClaudeWorkerModePreferences(
-        preferences,
-      )
-    : null;
+  if (!preferences) return false;
+  const helperExecution = agentSessionHostPort().helperExecution;
+  const effectivePreferences =
+    helperExecution.getEffectiveClaudeWorkerModePreferences(preferences);
+  if (effectivePreferences?.canopyBackgroundProcessesMode === 'terminal') {
+    return true;
+  }
+  // CAN-9909 B4 Batch 2: a saved terminal mode converted away from the
+  // retained worker still runs eligible text helpers on the daemon runner.
   return (
-    effectivePreferences?.canopyBackgroundProcessesMode === 'terminal' &&
-    harness === 'claude'
+    preferences.canopyBackgroundProcessesMode === 'terminal' &&
+    helperExecution.canRunClaudeTextWorkerOnDaemon?.(daemonInput) === true
   );
 }
 
@@ -722,7 +731,13 @@ async function generateChatSummaryWithClaude(
     // Workflow assistant titles keep no native session on disk, so they skip
     // the terminal worker and never resume a failed attempt.
     const persistNativeSession = workspaceId !== PIPELINE_EDITOR_PROJECT_ID;
-    if (persistNativeSession && (await shouldUseBackgroundTextWorker(model))) {
+    if (
+      persistNativeSession &&
+      (await shouldUseBackgroundTextWorker(model, undefined, {
+        projectId: workspaceId,
+        claudeEnvOverride: invocation.envOverride,
+      }))
+    ) {
       const result = await runBackgroundTextWorker({
         kind: 'chat_summary',
         label: 'Chat Summary',
@@ -1296,7 +1311,12 @@ ${conversationText}`;
           submittedText: prompt,
           systemPrompt,
         });
-        if (await shouldUseBackgroundTextWorker(archiveModel)) {
+        if (
+          await shouldUseBackgroundTextWorker(archiveModel, undefined, {
+            projectId: options?.workspaceId,
+            claudeEnvOverride: invocation.envOverride,
+          })
+        ) {
           const result = await runBackgroundTextWorker({
             kind: 'archive_summary',
             label: 'Archive Summary',
@@ -1606,7 +1626,14 @@ ${conversationText}`;
           systemPrompt: HANDOFF_SUMMARY_SYSTEM_PROMPT,
         });
         if (
-          await shouldUseBackgroundTextWorker(selectedModel, invocation.harness)
+          await shouldUseBackgroundTextWorker(
+            selectedModel,
+            invocation.harness,
+            {
+              projectId: options?.workspaceId,
+              claudeEnvOverride: invocation.envOverride,
+            },
+          )
         ) {
           const result = await runBackgroundTextWorker({
             kind: 'handoff_summary',

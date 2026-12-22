@@ -26,12 +26,8 @@ import {
 import { lstat, mkdir, readlink, rm } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import {
-  WORKSPACE_ROOT_REPO_ID,
   type AdhocMultiRepoCombineRequest,
   type AdhocMultiRepoCombineResponse,
-  type AdhocMultiRepoJoinOption,
-  type AdhocMultiRepoJoinOptionsRequest,
-  type AdhocMultiRepoJoinOptionsResponse,
   type MultiRepoSidebarItem,
   type PromoteTemporaryWorkspaceRequest,
   type RepoSelection,
@@ -78,7 +74,6 @@ import {
   resolveDestinationWorkspace,
   resolveJoinCandidatesForWorkspaces,
   resolveRepoIdentity,
-  resolveSidebarItemRepoIdentities,
   resolveSourceCandidates,
   resolveWorkspaceForTemporaryRepoSelection,
   restoreConsumedRoot,
@@ -86,7 +81,6 @@ import {
   reverseMovedCheckouts,
   scaffoldDestinationRoot,
   worktreeLedgerReference,
-  workspaceAddsNewRepo,
   type ConsumedRootRestore,
   type LedgerWorktreeMove,
   type RepoCandidate,
@@ -127,62 +121,6 @@ function getJoinWorkspaceIds(request: AdhocMultiRepoCombineRequest): string[] {
     ids.push(request.joinWorkspaceId);
   }
   return Array.from(new Set(ids));
-}
-
-function toJoinOption(item: SidebarItem): AdhocMultiRepoJoinOption {
-  if (item.type === 'multi-repo') {
-    return {
-      id: item.id,
-      name: item.name,
-      color: item.color,
-      isMultiRepo: true,
-      repoCount: item.repos.filter((repo) => repo.id !== WORKSPACE_ROOT_REPO_ID)
-        .length,
-      temporary: item.temporary === true,
-    };
-  }
-  return {
-    id: item.id,
-    name: item.name,
-    color: item.color,
-    isMultiRepo: false,
-    repoCount: 1,
-    temporary: false,
-    repoPath: item.type === 'single-repo' ? item.repoPath : undefined,
-  };
-}
-
-export async function listAdhocMultiRepoJoinOptions(
-  request: AdhocMultiRepoJoinOptionsRequest,
-): Promise<AdhocMultiRepoJoinOptionsResponse> {
-  validateId(request.sourceWorkspaceId, 'sourceWorkspaceId');
-  const items = await listWorkspaceItems();
-  const sourceWorkspace = findWorkspace(items, request.sourceWorkspaceId);
-  if (!sourceWorkspace) {
-    throw new Error(`Project ${request.sourceWorkspaceId} not found`);
-  }
-
-  // Cowork workspaces are non-git and have no repos, so they can neither be a
-  // combine source nor a join candidate. Exclude them entirely (matching
-  // `listExistingWorktreeJoinOptions`) so `resolveSidebarItemRepoIdentities`
-  // never throws on one.
-  if (sourceWorkspace.type === 'cowork') {
-    return { options: [] };
-  }
-
-  const sourceIdentities =
-    await resolveSidebarItemRepoIdentities(sourceWorkspace);
-  const options: AdhocMultiRepoJoinOption[] = [];
-  for (const item of items) {
-    if (item.id === request.sourceWorkspaceId || item.type === 'cowork') {
-      continue;
-    }
-    const joinIdentities = await resolveSidebarItemRepoIdentities(item);
-    if (workspaceAddsNewRepo(sourceIdentities, joinIdentities)) {
-      options.push(toJoinOption(item));
-    }
-  }
-  return { options };
 }
 
 export async function createOrReuseTemporaryWorkspaceFromRepos(

@@ -1,8 +1,10 @@
 import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
-import {
-  IPC_CHANNELS,
-  type WorkspaceOwnerBinding,
-} from '@canopy/desktop-shared/types';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-server';
+import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
+import { ensureCoworkHomeScaffold } from './chat-project-utils';
+import { DEFAULT_COWORK_WORKSPACE_NAME } from './cowork-workspace-records';
+import { ensureOrgDefaultCoworkInDaemon } from './daemon-cowork-chat-project-route';
 import type {
   ClaimOrgProjectInstanceRequest,
   ClaimOrgProjectInstanceResponse,
@@ -22,7 +24,10 @@ import {
 import { readCanopyCloudAccountWithStatus } from './canopy-cloud-account-store';
 import { readInstallationGeneration } from './installation-generation';
 import { isOrganizationTeamsLapsed } from './org-billing-state';
-import { readAllSidebarItemsSnapshot } from './sidebar-items';
+import {
+  readAllSidebarItems,
+  readAllSidebarItemsSnapshot,
+} from './sidebar-items';
 import {
   admitCoworkIndex,
   CoworkWorkspaceRecordRefusedError,
@@ -193,7 +198,7 @@ export async function getOrgMemberCodeEligibility(
     : 'ineligible';
 }
 
-/** Ensure the selected organization's bound local Chats workspace. */
+/** Ensure the selected organization's bound local Chats workspace via core-daemon. */
 export async function ensureOrgDefaultCoworkWorkspace(
   organizationId: string,
 ): Promise<void> {
@@ -218,47 +223,36 @@ export async function ensureOrgDefaultCoworkWorkspace(
         'configuration-unavailable',
         'The Chats project configuration is unavailable',
       );
-    let repairedIndexedWorkspace = false;
-    const ensureLocal = async (
-      owner: WorkspaceOwnerBinding,
-      publish: boolean,
-    ): Promise<void> => {
-      const snapshot = await readAllSidebarItemsSnapshot();
-      if (
-        snapshot.indexAuthority !== 'ok' &&
-        snapshot.indexAuthority !== 'absent'
-      ) {
-        throw new Error('The workspace index is unavailable');
-      }
-      const preserveWorkspaceIds = getSidebarItemsPreserveWorkspaceIds(
-        snapshot.file,
-      );
-      const repairsIndexedProjection =
-        !publish &&
-        !snapshot.file.items.some((item) => item.id === localWorkspaceId) &&
-        preserveWorkspaceIds.includes(localWorkspaceId);
-      // Deferred: cowork-workspace-crud reaches this module back through the
-      // sidebar, watcher and project-discovery imports.
-      const { ensureDefaultCoworkWorkspace } =
-        await import('./cowork-workspace-crud');
-      await ensureDefaultCoworkWorkspace(
-        snapshot.file.items,
-        preserveWorkspaceIds,
-        { id: localWorkspaceId, owner },
-        { publishToIndex: publish },
-      );
-      if (repairsIndexedProjection) repairedIndexedWorkspace = true;
-      if (publish && repairedIndexedWorkspace) {
-        sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
-          workspaceId: localWorkspaceId,
-        });
-      }
-    };
-    await getOrgCoworkBinding().ensureOrgDefaultCoworkWorkspace(
-      organizationId,
-      (owner) => ensureLocal(owner, false),
-      (owner) => ensureLocal(owner, true),
+    const preserveWorkspaceIds = getSidebarItemsPreserveWorkspaceIds(
+      initialSnapshot.file,
     );
+    const repairsIndexedProjection =
+      !initialSnapshot.file.items.some(
+        (item) => item.id === localWorkspaceId,
+      ) && preserveWorkspaceIds.includes(localWorkspaceId);
+    const deviceId = await getDesktopOAuthClientDeviceId();
+    const installationGeneration = await readInstallationGeneration(deviceId);
+    const ensured = await ensureOrgDefaultCoworkInDaemon({
+      organizationId,
+      deviceId,
+      installationGeneration,
+      name: DEFAULT_COWORK_WORKSPACE_NAME,
+      createdAt: '2025-01-01T00:00:00.000Z',
+    });
+    if (ensured.scaffold) {
+      await ensureCoworkHomeScaffold(ensured.workspaceId);
+    }
+    markDesktopW5ReadCacheDirty([
+      { kind: 'index' },
+      { kind: 'manifest', workspaceId: ensured.workspaceId },
+    ]);
+    if (ensured.notify || repairsIndexedProjection) {
+      await readAllSidebarItems({ persistRemovalCleanup: false });
+      scheduleDesktopStructureChanged('structural.cowork-workspace-records');
+      sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
+        workspaceId: ensured.workspaceId,
+      });
+    }
     permanentlyIneligibleOrganizations.delete(organizationId);
   } catch (error) {
     if (permanentRejection(error)) {

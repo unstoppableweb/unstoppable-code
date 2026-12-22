@@ -499,7 +499,13 @@ export function createCoreIntegrationGitHubRepositoriesModule(options: {
   readonly credentials: GitHubRepositoryListingCredentials;
   readonly log: (message: string) => void;
   readonly send: GitHubListingSend;
-}): { readonly module: RuntimeModule; clearCaches(): void; shutdown(): void } {
+}): {
+  readonly module: RuntimeModule;
+  /** The listing the module serves, for the same host's other readers. */
+  read(signal: AbortSignal): Promise<Snapshot>;
+  clearCaches(): void;
+  shutdown(): void;
+} {
   const listing = createGitHubRepositoryListing({
     credentials: options.credentials,
     log: options.log,
@@ -535,6 +541,7 @@ export function createCoreIntegrationGitHubRepositoriesModule(options: {
   });
   return {
     module,
+    read: (signal) => listing.read(signal),
     clearCaches: () => listing.clear(),
     shutdown: () => listing.shutdown(),
   };

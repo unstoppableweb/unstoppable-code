@@ -1061,6 +1061,20 @@ async function describeWorktreeRecoveryFromInspection(
   return description;
 }
 
+/**
+ * CAN-6948: A running archive looks active on disk but needs no review.
+ * Its owner joins before the first save and leaves after the last, so sample
+ * both sides of each recovery read, whether local or through the daemon.
+ */
+export async function readWithInFlightOperationIds<T>(
+  read: () => Promise<T>,
+): Promise<{ result: T; running: ReadonlySet<string> }> {
+  const running = new Set(inFlightDestructiveOperationIds());
+  const result = await read();
+  for (const id of inFlightDestructiveOperationIds()) running.add(id);
+  return { result, running };
+}
+
 /** Live operation enumeration is independent of the cold W5 ownership gate and canonical rows. */
 export async function listWorktreeRecovery(
   request: WorktreeRecoveryListParams,
@@ -1077,12 +1091,9 @@ export async function listWorktreeRecovery(
   resolutionInspection: 'metadata' | 'contents' = 'metadata',
 ): Promise<WorktreeRecoveryListResult> {
   recordMetadataWork('recovery.list');
-  // CAN-6948: a running archive is `active` on disk but needs no review. An
-  // owner joins before its first save and leaves after its last, so sampling
-  // both sides of the scan misses no archive that ran during it.
-  const running = new Set(inFlightDestructiveOperationIds());
-  const scan = await readArchiveJournalOperations(request.workspaceId);
-  for (const id of inFlightDestructiveOperationIds()) running.add(id);
+  const { result: scan, running } = await readWithInFlightOperationIds(() =>
+    readArchiveJournalOperations(request.workspaceId),
+  );
   const entries: WorktreeRecoveryDescription[] = [];
   let discardRows:
     | ReturnType<typeof readWorkspaceWorktreesDetailed>

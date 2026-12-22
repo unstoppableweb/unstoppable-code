@@ -30,12 +30,13 @@ import {
   recordCodexAuthenticationGrant,
   revokeCodexAuthenticationGrant,
 } from '../lib/usage-limited-chats-registry';
-import {
-  SignInWorkerUnavailableError,
-  beginSignInRun,
-} from '../sign-in-runs/sign-in-runs';
+import { beginSignInRun } from '../sign-in-runs/sign-in-runs';
 import { assertSignInWorkerContext } from '../sign-in-runs/sign-in-worker-context';
 import type { SignInLaunchOutcome } from '../sign-in-runs/sign-in-worker-host';
+import {
+  attachDaemonSignInHooks,
+  type DaemonSignInAttemptHooks,
+} from '../sign-in-runs/daemon-sign-in-hooks';
 
 function affectedPipelines(): ReturnType<
   typeof getActivePipelineExecutionHandles
@@ -69,7 +70,20 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
-/** One desktop-owned attempt. Credential material never crosses IPC. */
+/**
+ * One desktop-owned attempt. Credential material never crosses IPC.
+ *
+ * CAN-9909 codex-login flip: core-daemon owns the attempt
+ * (`worker.agent.signIn.run`, through `core.signIn.run` and the sign-in
+ * worker host): its 10-minute launch window, its account checks, Cancel and
+ * Retry. This manager keeps the provider session and every credential, and
+ * answers the daemon's sign-in host requests through the hooks it attaches
+ * for the run: the provider step ends at `launch` with `verification:
+ * 'required'`, the check and commit run on `verify`, and `stop` ends the step
+ * or closes the attempt. Cancel and Retry go to the daemon
+ * (`worker.agent.signIn.cancel` / `.retryVerification`); when the daemon no
+ * longer holds the attempt, it is closed here without a verified account.
+ */
 export class CodexLoginManager {
   private state: CodexLoginState = {
     attemptId: null,
@@ -80,8 +94,14 @@ export class CodexLoginManager {
   private launch: Promise<void> | null = null;
   private settling: Promise<void> | null = null;
   private releaseSessions: (() => void) | null = null;
-  private timeout: ReturnType<typeof setTimeout> | null = null;
   private browserLoginUrl: string | null = null;
+  /** The daemon run that owns this attempt, while it is open. */
+  private signInRunId: string | null = null;
+  private detachHooks: (() => void) | null = null;
+  /** The owner asked the daemon to cancel (not its window closing). */
+  private cancelRequested = false;
+  /** How a daemon stop closes a checked attempt (cancel or abandon). */
+  private pendingClose: 'cancelled' | 'failed' | null = null;
   private cancelled = false;
   private verificationEpoch = 0;
   private committing = false;
@@ -111,8 +131,10 @@ export class CodexLoginManager {
 
   private publish(update: Partial<CodexLoginState>): void {
     this.state = { ...this.state, ...update };
-    if (this.state.phase === 'complete' && this.attemptDone) {
-      this.attemptDone.resolve({
+    if (this.state.phase === 'complete') {
+      // Closed before its provider step ended (refused, or closed here):
+      // nothing is left for the daemon to check.
+      this.attemptDone?.resolve({
         status:
           this.state.outcome === 'success' && this.state.account
             ? 'succeeded'
@@ -121,9 +143,13 @@ export class CodexLoginManager {
               : 'failed',
         exitCode: null,
         signal: null,
+        verification: 'none',
       });
       this.attemptDone = null;
       this.enterRun = null;
+      this.signInRunId = null;
+      this.detachHooks?.();
+      this.detachHooks = null;
     }
     if (
       this.state.attemptId &&
@@ -229,6 +255,8 @@ export class CodexLoginManager {
     this.session = session;
     this.releaseSessions = pause.release;
     this.cancelled = false;
+    this.cancelRequested = false;
+    this.pendingClose = null;
     this.attemptTimedOut = false;
     this.internalFailureReason = null;
     this.settling = null;
@@ -239,16 +267,13 @@ export class CodexLoginManager {
       method: request.method,
     };
     this.publish({});
-    this.timeout = setTimeout(() => {
-      this.attemptTimedOut = true;
-      void this.finish('failed');
-    }, 10 * 60_000);
-    this.timeout.unref?.();
+    // The daemon's launch window replaces desktop's 10-minute timer: its
+    // stop reaches `stop` below, which fails the attempt as timed out.
     const attemptDone = deferred<SignInLaunchOutcome>();
     this.attemptDone = attemptDone;
     const entered = deferred<void>();
     try {
-      const { settled } = beginSignInRun({
+      const { signInRunId, settled } = beginSignInRun({
         provider: 'codex',
         method: request.method,
         launch: (signal) => {
@@ -264,8 +289,15 @@ export class CodexLoginManager {
           return attemptDone.promise;
         },
       });
-      void settled.then(({ ran }) => {
-        if (!ran) entered.reject(new SignInWorkerUnavailableError());
+      // Attached before the daemon can ask: the run is dispatched later.
+      this.signInRunId = signInRunId;
+      this.detachHooks = attachDaemonSignInHooks(
+        signInRunId,
+        this.hostHooks(signInRunId),
+      );
+      void settled.then((settlement) => {
+        if (!settlement.ran) entered.reject(settlement.error);
+        else this.runEnded(signInRunId);
       });
     } catch (error) {
       entered.reject(error);
@@ -325,6 +357,114 @@ export class CodexLoginManager {
     void this.finish('failed');
   }
 
+  /** Resolves at the next settled state: complete, or a failed check. */
+  private untilSettled(): Promise<void> {
+    return new Promise((resolve) => {
+      const off = this.onState((state) => {
+        if (state.phase !== 'complete' && state.phase !== 'verification-failed')
+          return;
+        off();
+        resolve();
+      });
+    });
+  }
+
+  /** What this attempt answers for the daemon's sign-in host requests. */
+  private hostHooks(signInRunId: string): DaemonSignInAttemptHooks {
+    const current = (): boolean =>
+      this.signInRunId === signInRunId && this.session !== null;
+    return {
+      verify: async (): Promise<boolean> => {
+        if (!current() || this.abandoning) return false;
+        if (this.state.phase !== 'verifying')
+          this.publish({ phase: 'verifying', error: undefined });
+        await this.inRun(() => this.verify());
+        return (
+          this.state.phase === 'complete' && this.state.account !== undefined
+        );
+      },
+      stop: async ({ runAborted }): Promise<void> => {
+        if (!current()) return;
+        const { phase } = this.state;
+        if (phase === 'verifying' || phase === 'verification-failed') {
+          // A commit under way finishes; the daemon reads it as verified.
+          if (this.committing) return;
+          await this.closeWithoutVerifying(
+            this.pendingClose ??
+              (runAborted || this.cancelRequested
+                ? 'cancelled'
+                : this.state.outcome === 'failed'
+                  ? 'failed'
+                  : 'cancelled'),
+          );
+          return;
+        }
+        // The provider step runs, or waits to: end it. A stop nobody here
+        // asked for is the daemon's launch window closing.
+        const asked = runAborted || this.cancelRequested;
+        if (!asked) this.attemptTimedOut = true;
+        void this.finish(asked ? 'cancelled' : 'failed');
+      },
+    };
+  }
+
+  /**
+   * The daemon run settled. An attempt still open here was ended without
+   * this manager (its owner channel went away, or an answer was lost): fail
+   * closed and close it without a verified account.
+   */
+  private runEnded(signInRunId: string): void {
+    if (this.signInRunId !== signInRunId) return;
+    this.signInRunId = null;
+    this.detachHooks?.();
+    this.detachHooks = null;
+    if (!this.session || this.committing) return;
+    void this.closeWithoutVerifying(
+      this.pendingClose ??
+        (this.state.outcome === 'cancelled' ? 'cancelled' : 'failed'),
+    ).catch(() => undefined);
+  }
+
+  /**
+   * Cancel through the daemon, which owns the attempt. While the provider
+   * step runs, the daemon stops it and still checks the account; once a
+   * check is under way or failed, it ends the attempt. When the daemon no
+   * longer holds the attempt, it is closed here without a verified account.
+   */
+  async cancel(): Promise<CodexLoginState> {
+    return this.requestCancel('cancelled');
+  }
+
+  private async requestCancel(
+    close: 'cancelled' | 'failed',
+  ): Promise<CodexLoginState> {
+    if (!this.session) return this.state;
+    const checked =
+      this.state.phase === 'verifying' ||
+      this.state.phase === 'verification-failed';
+    const signInRunId = this.signInRunId;
+    if (!signInRunId)
+      return checked
+        ? this.closeWithoutVerifying(close)
+        : this.finish('cancelled');
+    if (this.committing) {
+      await this.settling;
+      return this.state;
+    }
+    this.cancelRequested = true;
+    if (checked) this.pendingClose = close;
+    const settled = this.untilSettled();
+    try {
+      const route = await import('../sign-in-runs/daemon-sign-in-route');
+      await route.cancelSignInOnDaemon(signInRunId);
+    } catch {
+      if (this.session) await this.closeWithoutVerifying(close);
+      return this.state;
+    }
+    await settled;
+    return this.state;
+  }
+
   private async startLogin(
     session: CodexAuthenticationSession,
     method: CodexLoginStartRequest['method'],
@@ -363,7 +503,7 @@ export class CodexLoginManager {
         this.state.phase === 'verification-failed')
     )
       return this.state;
-    return this.finish('cancelled');
+    return this.cancel();
   }
 
   async finish(
@@ -399,9 +539,24 @@ export class CodexLoginManager {
         userCode: undefined,
         verificationUrl: undefined,
       });
-      if (this.timeout) clearTimeout(this.timeout);
-      this.timeout = null;
-      this.settling = this.inRun(() => this.verify());
+      const launched = this.attemptDone;
+      if (this.signInRunId && launched) {
+        // The provider step ended: the daemon checks the account next and
+        // asks for it over `verify`, whatever the step's outcome.
+        this.settling = this.untilSettled();
+        this.attemptDone = null;
+        launched.resolve({
+          status:
+            outcome === 'success'
+              ? 'succeeded'
+              : outcome === 'cancelled'
+                ? 'cancelled'
+                : 'failed',
+          exitCode: null,
+          signal: null,
+          verification: 'required',
+        });
+      } else this.settling = this.inRun(() => this.verify());
     }
     await this.settling;
     return this.state;
@@ -440,11 +595,10 @@ export class CodexLoginManager {
   async abandon(): Promise<CodexLoginState> {
     if (!this.session) return this.state;
     if (this.state.phase === 'verifying') await this.settling;
-    else if (this.state.phase !== 'verification-failed')
-      await this.finish('cancelled');
+    else if (this.state.phase !== 'verification-failed') await this.cancel();
     if (!this.session || this.state.phase !== 'verification-failed')
       return this.state;
-    return this.closeWithoutVerifying(
+    return this.requestCancel(
       this.state.outcome === 'failed' ? 'failed' : 'cancelled',
     );
   }
@@ -454,8 +608,6 @@ export class CodexLoginManager {
     session: CodexAuthenticationSession,
   ): Promise<void> {
     this.cancelled = true;
-    if (this.timeout) clearTimeout(this.timeout);
-    this.timeout = null;
     await session.close().catch(() => undefined);
     if (this.session === session) this.session = null;
     // A cancel that raced this cleanup raised the usage fence and its
@@ -485,8 +637,6 @@ export class CodexLoginManager {
   ): Promise<void> {
     const session = this.session;
     this.cancelled = true;
-    if (this.timeout) clearTimeout(this.timeout);
-    this.timeout = null;
     const cutoverConfirmed = session
       ? await session.ready.then(
           () => true,
@@ -597,12 +747,41 @@ export class CodexLoginManager {
     }
   }
 
+  /**
+   * The phase as it is now. A read through `this.state.phase` after an
+   * early-return guard keeps the guard's narrowing across awaits, though
+   * publishes and daemon requests change it meanwhile.
+   */
+  private phaseNow(): CodexLoginState['phase'] {
+    return this.state.phase;
+  }
+
   async retryVerification(): Promise<CodexLoginState> {
     if (this.state.phase !== 'verification-failed' || this.abandoning)
       return this.state;
+    const signInRunId = this.signInRunId;
     this.publish({ phase: 'verifying', error: undefined });
-    this.settling = this.inRun(() => this.verify());
-    await this.settling;
+    if (!signInRunId) {
+      this.settling = this.inRun(() => this.verify());
+      await this.settling;
+      return this.state;
+    }
+    // The daemon owns the retry and asks for the check over `verify`.
+    const settled = this.untilSettled();
+    this.settling = settled;
+    try {
+      const route = await import('../sign-in-runs/daemon-sign-in-route');
+      await route.retrySignInVerificationOnDaemon(signInRunId);
+    } catch {
+      // The daemon holds no attempt waiting to be checked: fail closed.
+      if (this.phaseNow() === 'verifying' && this.session)
+        this.publish({
+          phase: 'verification-failed',
+          error:
+            "Couldn't verify Codex authentication. Retry before resuming work.",
+        });
+    }
+    await settled;
     return this.state;
   }
 

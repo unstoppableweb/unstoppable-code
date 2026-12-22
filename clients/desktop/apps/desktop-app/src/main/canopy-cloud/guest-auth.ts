@@ -18,7 +18,7 @@ import type {
   CanopyOrganizationSummary,
   CanopyTeamSummary,
 } from '@canopy/protocol/pipelines';
-import { requestCanopyCloudJson, requestCanopyCloudPublicJson } from './client';
+import { requestCanopyCloudPublicJson } from './client';
 import { parseAuthoritativeOrganizationSnapshot } from './organization-snapshot';
 import {
   loadCanopyCloudAccount,
@@ -325,24 +325,4 @@ export function mintGuest(): Promise<GuestMintResult> {
     },
   );
   return mint;
-}
-
-/**
- * Mint a single-use guest-link ticket bound to the guest identified by the
- * saved guest `csk_` bearer. The ticket rides the OAuth authorize flow so a
- * later sign-in merges the guest's data into the real user. Returns the raw
- * ticket exactly once.
- */
-export async function requestGuestLinkTicket(): Promise<string> {
-  const payload = await requestCanopyCloudJson<unknown>(
-    `/api/v1/${BRAND.web.apiNamespace}/desktop-auth/guest-link-ticket`,
-    {
-      method: 'POST',
-      body: JSON.stringify({}),
-    },
-  );
-  if (!isRecord(payload) || typeof payload.ticket !== 'string') {
-    throw new Error('Guest link ticket response was invalid.');
-  }
-  return payload.ticket;
 }

@@ -9,6 +9,7 @@ import { createSavedLocalProjectExists } from '@canopy/core-runtime/node/bots/sa
 import type { RepositoryPort } from '@canopy/core-runtime/node/chat/host/repository';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
+  getModelSource,
   getProviderForModel,
   hasHydratedGatewayCatalog,
   hasHydratedModelRegistry,
@@ -52,7 +53,7 @@ export class DaemonRepositoryPortRefusalError extends Error {
   }
 }
 
-export { getProviderForModel };
+export { getModelSource, getProviderForModel };
 
 /** The six S4 RepositoryPort members implemented for core-daemon. */
 export type DaemonRepositoryPortS4Members = Pick<

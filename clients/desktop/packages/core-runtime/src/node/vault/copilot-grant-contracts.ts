@@ -50,6 +50,12 @@ export interface CopilotSetupLineageWitness {
   /** 'retired': the completed delete; otherwise the setup successor. */
   successor: { operationId: string; epoch: string };
   phase: 'creating' | 'cancelling' | 'cancelled' | 'retired';
+  /**
+   * The exact pin generation the setup successor's receipt must carry, minted
+   * with the setup intent so a restart can refuse a nonce-only mismatch.
+   * Null only when 'retired', which names no setup successor.
+   */
+  successorGeneration: string | null;
 }
 export interface CopilotAuthorityRecord {
   version: 1 | 2;
@@ -239,13 +245,22 @@ function completed(
 function lineage(value: unknown): value is CopilotSetupLineageWitness {
   if (
     !object(value) ||
-    !exact(value, ['version', 'predecessor', 'successor', 'phase']) ||
+    !exact(value, [
+      'version',
+      'predecessor',
+      'successor',
+      'phase',
+      'successorGeneration',
+    ]) ||
     value.version !== 1 ||
     !removal(value.successor) ||
     (value.phase !== 'creating' &&
       value.phase !== 'cancelling' &&
       value.phase !== 'cancelled' &&
-      value.phase !== 'retired')
+      value.phase !== 'retired') ||
+    (value.phase === 'retired'
+      ? value.successorGeneration !== null
+      : !text(value.successorGeneration))
   )
     return false;
   const predecessor = CopilotHostSelectionSchema.safeParse(value.predecessor);
@@ -257,7 +272,8 @@ function lineage(value: unknown): value is CopilotSetupLineageWitness {
     return (
       value.phase === 'cancelled' &&
       identity.epoch === value.successor.epoch &&
-      identity.origin === 'setup'
+      identity.origin === 'setup' &&
+      predecessor.data.pinGeneration === value.successorGeneration
     );
   return value.phase === 'retired'
     ? pin !== null && identity.epoch === value.successor.epoch

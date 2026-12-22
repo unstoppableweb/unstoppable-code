@@ -13,6 +13,8 @@ import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import type { LiveSharePresenceLineEntry } from './live-share-comments';
 import {
   onLiveShareFrames,
+  retainLiveShareChatHere,
+  setLiveShareChatHere,
   showLiveShareChat,
 } from './live-share-viewer-store';
 
@@ -51,7 +53,8 @@ export interface ViewerLiveShareRoom {
   };
 }
 
-function firstName(name: string): string {
+/** The first word of a name: "Aaron" from "Aaron Quirk". */
+export function firstName(name: string): string {
   return name.trim().split(/\s+/)[0] ?? name;
 }
 
@@ -86,6 +89,8 @@ export function useViewerLiveShareRoom(params: {
     baseline.current = null;
     hereRef.current = NO_KEYS;
     if (!connected || !hostServesRoom || chatId === null) return undefined;
+    // Who is here feeds the viewer's bar while this chat is shown.
+    const release = retainLiveShareChatHere(grantId, chatId);
     void window.api.liveShare
       .viewer({
         type: 'subscribe',
@@ -98,6 +103,9 @@ export function useViewerLiveShareRoom(params: {
         reportClientAppError(error, { source: 'live-share-viewer-here' });
       });
     return (): void => {
+      // Every view of a chat shares its stream (one subscription id): it
+      // closes only with the last, so another pane keeps its presence.
+      if (!release()) return;
       void window.api.liveShare.viewer({
         type: 'unsubscribe',
         grantId,
@@ -146,6 +154,7 @@ export function useViewerLiveShareRoom(params: {
         }
         baseline.current = chatId;
         setHere(next);
+        setLiveShareChatHere(grantId, chatId, next);
       }),
     [chatId, grantId],
   );
@@ -193,7 +202,10 @@ export function useViewerLiveShareRoom(params: {
           },
           where: here.includes(person.key) ? 'here' : 'away',
         }),
-      );
+      )
+      // The list draws its groups in this order, and the keyboard walks it:
+      // the people here first (a stable sort).
+      .sort((a, b) => Number(b.where === 'here') - Number(a.where === 'here'));
     return [owner, ...named];
   }, [here, keyedPeople, ownerImage, ownerName, readerName]);
 

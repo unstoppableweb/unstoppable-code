@@ -1,4 +1,7 @@
-import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { formatWorktreePrepareFailure } from '@canopy/ui-shared';
@@ -9,6 +12,7 @@ import type {
   finalizeCreatedWorktree as FinalizeCreatedWorktree,
   drainPendingTaskBranchNaming as DrainPendingTaskBranchNaming,
   removeTemporaryWorkspaceFromUi as RemoveTemporaryWorkspaceFromUi,
+  discardWorkspaceRepairReservation as DiscardWorkspaceRepairReservation,
 } from './projectsStore';
 import type { RefreshableWorktreeRef } from './projectsStore.diffStats';
 
@@ -34,6 +38,7 @@ export function createWorktreeCreationActions({
   finalizeCreatedWorktree,
   drainPendingTaskBranchNaming,
   removeTemporaryWorkspaceFromUi,
+  discardWorkspaceRepairReservation,
   refreshDiffStatsForWorktrees,
 }: {
   get: () => ProjectsState;
@@ -41,6 +46,7 @@ export function createWorktreeCreationActions({
   finalizeCreatedWorktree: typeof FinalizeCreatedWorktree;
   drainPendingTaskBranchNaming: typeof DrainPendingTaskBranchNaming;
   removeTemporaryWorkspaceFromUi: typeof RemoveTemporaryWorkspaceFromUi;
+  discardWorkspaceRepairReservation: typeof DiscardWorkspaceRepairReservation;
   refreshDiffStatsForWorktrees: (
     worktrees: RefreshableWorktreeRef[],
     options?: { skipFetch?: boolean },
@@ -114,6 +120,25 @@ export function createWorktreeCreationActions({
           const doneCreating = new Set(get().creatingWorktreeForProject);
           doneCreating.delete(projectId);
 
+          if (created.needsRepair && options?.onNeedsPerson) {
+            // CAN-10712: the repair dialog is the person's. A background
+            // turn's create undoes its reservation as Cancel would.
+            set({ creatingWorktreeForProject: doneCreating });
+            try {
+              await discardWorkspaceRepairReservation(
+                projectId,
+                created.id,
+                get,
+                set,
+              );
+            } catch (error) {
+              // The row stays as main has it; the agent is told it wasn't
+              // set up, and the person's error card is left alone.
+              reportClientAppError(error);
+            }
+            options.onNeedsPerson('worktree_repair');
+            return undefined;
+          }
           if (created.needsRepair) {
             set({
               creatingWorktreeForProject: doneCreating,
@@ -170,6 +195,7 @@ export function createWorktreeCreationActions({
         }
 
         const created = await window.api.createWorktree({
+          submissionId: crypto.randomUUID(),
           projectId,
           repoPath: item.repoPath,
           existingWorktreeIds: item.worktrees.map((wt) => worktreeNameOf(wt)),

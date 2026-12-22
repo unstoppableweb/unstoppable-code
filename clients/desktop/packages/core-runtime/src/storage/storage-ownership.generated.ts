@@ -2,6 +2,30 @@
 import type { StorageOwnershipRow } from './writer-authority';
 export const STORAGE_OWNERSHIP = [
   {
+    "id": "account_proxy_chat_pins",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/account-proxy/pin-state.ts"
+    ]
+  },
+  {
+    "id": "agent_models",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/definitions/store.ts"
+    ]
+  },
+  {
     "id": "app_advisor_instruction_save",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -126,6 +150,7 @@ export const STORAGE_OWNERSHIP = [
     "id": "bot_memory",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
     "schemaVersion": "none",
@@ -143,8 +168,37 @@ export const STORAGE_OWNERSHIP = [
       "packages/memory-store/src/snapshot-restore.ts",
       "main/memory/local/store",
       "main/memory/local/structured-helper",
-      "main/memory/local/usage"
-    ]
+      "main/memory/local/usage",
+      "packages/memory-store/src/usage.ts"
+    ],
+    "daemonAdmitted": true
+  },
+  {
+    "id": "bot_work",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "chat_history_legacy",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "chat_import_staging",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
   },
   {
     "id": "chat_plugins",
@@ -159,6 +213,15 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "chat_scope_deletion_records",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "chat_search_index",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -166,6 +229,26 @@ export const STORAGE_OWNERSHIP = [
       "electron_main"
     ],
     "schemaVersion": 12,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "chat_storage_manifests",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "chat_storage_v2",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": 2,
     "backupPolicy": "none"
   },
   {
@@ -495,9 +578,17 @@ export const STORAGE_OWNERSHIP = [
     "schemaVersion": "none",
     "backupPolicy": "none",
     "admittedWriters": [
-      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts",
-      "main/e2e-fixtures/delegation-stream-fixture"
+      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts"
     ]
+  },
+  {
+    "id": "delegation_startup_stream_repair_checkpoint",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
   },
   {
     "id": "delegation_transcript_spools",
@@ -560,6 +651,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "foreign_activity_ledger",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/workspace/daemon-foreign-activity.ts"
+    ]
   },
   {
     "id": "github_refresh_ledger",
@@ -667,6 +770,15 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "linear_token",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
     "id": "live_share_comments",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -726,30 +838,24 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_server_configs",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon",
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/mcp/config-repository",
-      "main/mcp/config-store",
-      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts",
-      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
+      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts",
+      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts"
     ]
   },
   {
     "id": "mcp_servers_index",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon",
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/mcp/config-repository",
-      "main/mcp/config-store",
       "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
@@ -807,6 +913,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none"
   },
   {
+    "id": "org_shared_multi_repo_creations",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/workspace/shared-multi-repo-create-daemon.ts"
+    ]
+  },
+  {
     "id": "panel_layout",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -825,6 +943,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "main/panels/layout-mode-persistence"
+    ]
+  },
+  {
+    "id": "personal_organization_upgrade",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/workspace/personal-upgrade-journal.ts"
     ]
   },
   {
@@ -886,15 +1016,26 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
-    "id": "pipeline_package_installs",
-    "transitionOwner": "legacy",
+    "id": "pipeline_package_install_locks",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
-    "schemaVersion": 1,
-    "backupPolicy": "none",
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
+    "id": "pipeline_package_installs",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "required_before_flip",
+    "workPackage": "W6",
+    "backupShape": "namespace_backup",
     "admittedWriters": [
-      "main/pipelines/pipeline-package-install-store"
+      "packages/core-runtime/src/node/pipeline/package-installs/write.ts"
     ]
   },
   {
@@ -1016,6 +1157,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "packages/core-runtime/src/node/git/repo-shadow-acceptance.ts"
+    ]
+  },
+  {
+    "id": "resume_queue",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/resume-queue/store.ts"
     ]
   },
   {
@@ -1164,18 +1317,6 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none"
   },
   {
-    "id": "terminal_presentation",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "electron_main"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none",
-    "admittedWriters": [
-      "main/terminal/persistence"
-    ]
-  },
-  {
     "id": "terminal_record",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -1247,6 +1388,30 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "usage_limit_resume_authorizations",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/chat/usage-limited-chats-store.ts"
+    ]
+  },
+  {
+    "id": "usage_limited_chats",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/chat/usage-limited-chats-store.ts"
+    ]
+  },
+  {
     "id": "w5_destructive_lifecycles",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -1278,8 +1443,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "main/lib/work-entry-repository",
-      "packages/core-runtime/src/node/work-entries/daemon-host.ts"
+      "packages/core-runtime/src/node/work-entries/daemon-host.ts",
+      "apps/core-daemon/src/work-entry-lifecycle-writes.ts"
     ]
+  },
+  {
+    "id": "work_entry_auto_delete",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "workspace_approvals",
@@ -1303,6 +1478,28 @@ export const STORAGE_OWNERSHIP = [
       "provider_native"
     ],
     "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
+    "id": "workspace_derived",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/workspace/cowork-derived-dir.ts"
+    ]
+  },
+  {
+    "id": "workspace_derived_history_index",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
     "backupPolicy": "none"
   },
   {
@@ -1349,6 +1546,15 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_repo_rules",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "workspace_split_maps",
     "transitionOwner": "daemon",
     "currentWriters": [
       "daemon"

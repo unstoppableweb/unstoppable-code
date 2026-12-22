@@ -1,9 +1,11 @@
-import { assertWorkingDirectoryAvailable } from '@canopy/desktop-shared/node/lib/working-directory';
 import {
+  isWorkspaceTargetRemovalPending,
   subscribeWorkspaceTargetRemoval,
   whenWorkspaceTargetRemovalSettled,
 } from '../lib/workspace-target-exclusion';
-import { isWorktreeReadAvailable } from '../lib/worktree-read-availability';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
+import { recordWorktreeDiscovery } from '../lib/worktree-repair';
 import {
   BrowserWindow,
   type BrowserWindow as ElectronBrowserWindow,
@@ -11,28 +13,16 @@ import {
 import {
   IPC_CHANNELS,
   WORKSPACE_ROOT_REPO_ID,
-  hasAnySelections,
   type AgentProviderType,
   type ChatTabPluginSelections,
-  type CodexSelectedCapabilityRoot,
   type SlashCommandData,
   type WorktreeDiscovery,
   type WorktreeDiscoveryEvent,
   type WorktreeDiscoveryRequest,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { discoverCodexWorktreeEnvironment } from '@canopy/core-runtime/node/agent/providers/codex';
-import { discoverWorktreeEnvironment } from '../agents/sdk-discovery';
-import type { ClaudeModLaunchPluginRequest } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
-import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
-import { resolvePlugins } from '../plugins/plugin-resolver';
-import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
-import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { validateId } from '../lib/validation';
-import { recordWorktreeDiscovery } from '../lib/worktree-repair';
+import { discoverWorktreeEnvironmentInDaemon } from '../lib/workspace-reference-repo';
 import { registerIpcHandler } from './register';
 import {
   detachedWorkCallback,
@@ -97,19 +87,6 @@ subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
   }
 });
 
-async function resolveDiscoveryCwd(
-  projectId: string,
-  worktreeId: string,
-  selectedRepoId?: string,
-): Promise<string> {
-  if (isBotProjectId(projectId)) {
-    await ensureAppAdvisorHomeScaffold();
-    return resolveWorktreeCwd(projectId, worktreeId, selectedRepoId);
-  }
-
-  return resolveWorktreeCwd(projectId, worktreeId, selectedRepoId);
-}
-
 function emit(
   getWindow: () => SendableBrowserWindow | null,
   event: WorktreeDiscoveryEvent,
@@ -130,23 +107,52 @@ function emit(
   }
 }
 
+function daemonDiscoveryProvider(
+  providerType: AgentProviderType,
+): 'claude' | 'codex' | 'ollama' {
+  if (providerType === 'codex' || providerType === 'ollama') {
+    return providerType;
+  }
+  return 'claude';
+}
+
+/**
+ * Ollama discovery: main prepares the managed server under the port it
+ * reserves (`core.ollama.server.prepare`), as a chat launch does; the daemon
+ * then only confirms that server's API under the request and never starts
+ * one itself (CAN-7679).
+ */
+async function prepareDiscoveryProvider(
+  providerType: AgentProviderType,
+): Promise<void> {
+  if (providerType !== 'ollama') return;
+  await resolveClaudeCompatibleInvocation(undefined, {
+    providerType: 'ollama',
+    ensureRunningReason: 'chat',
+  });
+}
+
+/** Removal belongs to main: a retiring code worktree is never sent. */
+function isRetiringTarget(projectId: string, worktreeId: string): boolean {
+  return (
+    !isBotProjectId(projectId) &&
+    isWorkspaceTargetRemovalPending(projectId, worktreeId)
+  );
+}
+
 export interface RunProviderDiscoveryOptions {
   cwd: string;
   providerType: AgentProviderType;
   projectId: string;
   worktreeId: string;
   chatId: string;
+  selectedRepoId?: string;
   pluginSelections?: ChatTabPluginSelections;
   /**
    * Applies the global default-plugin overlay during resolution so discovery
-   * surfaces the commands/servers a session would actually get. Chat and
-   * Home discovery set this.
+   * surfaces the commands/servers a session would actually get.
    */
   applyGlobalDefaults?: boolean;
-  /**
-   * `pluginSelections` is a Home draft for a chat not created yet: discovery
-   * resolves it as that chat will (see `ChatPluginOverlayOptions`).
-   */
   draftPluginSelections?: boolean;
   strictEmptyMcpConfig?: boolean;
   safeProjectDiscovery?: boolean;
@@ -156,131 +162,43 @@ export interface RunProviderDiscoveryOptions {
 }
 
 /**
- * Core provider discovery: resolve plugin selections into provider-specific
- * inputs, dispatch to the claude/codex/ollama discovery implementation, and
- * map the result into a {@link WorktreeDiscovery}. Pure — no persistence and
- * no window-event emission; callers own both.
+ * Provider discovery via core-daemon (`core.workspace.worktreeEnvironment.discover`,
+ * CAN-9912). Electron main spawns no provider process and runs no in-process
+ * SDK or Codex discovery.
  */
 export async function runProviderDiscovery(
   options: RunProviderDiscoveryOptions,
 ): Promise<WorktreeDiscovery | null> {
-  const {
-    cwd,
-    providerType,
-    projectId,
-    worktreeId,
-    chatId,
-    pluginSelections,
-    applyGlobalDefaults,
-    draftPluginSelections,
-    strictEmptyMcpConfig,
-    safeProjectDiscovery,
-    signal,
-    canDiscover,
-  } = options;
-
-  const available = async (): Promise<boolean> => {
-    if (signal.aborted || (canDiscover && !(await canDiscover()))) return false;
-    try {
-      await assertWorkingDirectoryAvailable(cwd);
-    } catch {
-      return false;
-    }
-    return !signal.aborted;
-  };
-  if (!(await available())) return null;
-  // Resolve plugin selections into provider-specific discovery inputs. One
-  // overlay pass: effective selections are computed here (with all overlay
-  // IO) and passed straight into resolvePlugins.
-  const pluginContext = await resolveEffectiveChatPluginContext(
-    pluginSelections,
-    { projectId, worktreeId, chatId },
-    applyGlobalDefaults && draftPluginSelections
-      ? { draft: true }
-      : applyGlobalDefaults,
-  );
-  const effectiveSelections = pluginContext.selections;
-  let sdkPlugins: ClaudeModLaunchPluginRequest[] | undefined;
-  let selectedCapabilityRoots: CodexSelectedCapabilityRoot[] | undefined;
-  if (hasAnySelections(effectiveSelections)) {
-    try {
-      const resolved = await resolvePlugins(
-        effectiveSelections,
-        projectId,
-        worktreeId,
-        chatId,
-        {
-          // Discovery only materializes metadata, so HTTP MCP auth falls
-          // back to provider-side handling when no proxy service is present.
-          purpose: providerType === 'codex' ? 'codex-discovery' : 'discovery',
-          cwd,
-          ...(pluginContext.preferences
-            ? { preferences: pluginContext.preferences }
-            : {}),
-        },
-      );
-      if (providerType !== 'codex' && resolved.sdkPlugins.length > 0) {
-        sdkPlugins = resolved.identifiedSdkPlugins ?? resolved.sdkPlugins;
-      }
-      if (
-        providerType === 'codex' &&
-        resolved.selectedCapabilityRoots.length > 0
-      ) {
-        selectedCapabilityRoots = resolved.selectedCapabilityRoots;
-      }
-      for (const warning of resolved.warnings) {
-        // eslint-disable-next-line no-console
-        console.warn('[discovery]', warning);
-      }
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.warn('[discovery] Failed to resolve plugins:', err);
-    }
+  if (
+    options.signal.aborted ||
+    isRetiringTarget(options.projectId, options.worktreeId) ||
+    (options.canDiscover && !(await options.canDiscover()))
+  ) {
+    return null;
   }
-
-  if (!(await available())) return null;
-  const result =
-    providerType === 'codex'
-      ? await discoverCodexWorktreeEnvironment({
-          cwd,
-          projectId,
-          worktreeId,
-          chatId,
-          signal,
-          selectedCapabilityRoots,
-          strictEmptyMcpConfig,
-          safeProjectDiscovery,
-        })
-      : await discoverWorktreeEnvironment(
-          cwd,
-          signal,
-          undefined,
-          sdkPlugins,
-          providerType === 'ollama'
-            ? await resolveClaudeCompatibleInvocation(undefined, {
-                providerType: 'ollama',
-                ensureRunningReason: 'chat',
-              })
-            : undefined,
-          projectId,
-          strictEmptyMcpConfig || safeProjectDiscovery
-            ? {
-                ...(strictEmptyMcpConfig ? { strictEmptyMcpConfig: true } : {}),
-                ...(safeProjectDiscovery ? { safeProjectDiscovery: true } : {}),
-              }
-            : undefined,
-        );
-
-  if (!(await available())) return null;
-  return {
-    slashCommands: result.slashCommands,
-    mcpServers: result.mcpServers,
-    discoveredAt: new Date().toISOString(),
-    providerType,
-    ...('skippedMods' in result && result.skippedMods
-      ? { skippedMods: result.skippedMods }
-      : {}),
-  };
+  await prepareDiscoveryProvider(options.providerType);
+  const result = await discoverWorktreeEnvironmentInDaemon(
+    {
+      workspaceId: options.projectId,
+      worktreeId: options.worktreeId,
+      chatId: options.chatId,
+      providerType: daemonDiscoveryProvider(options.providerType),
+      ...(options.selectedRepoId !== undefined && {
+        selectedRepoId: options.selectedRepoId,
+      }),
+      ...(options.pluginSelections !== undefined && {
+        pluginSelections: options.pluginSelections,
+      }),
+    },
+    options.signal,
+  );
+  if (
+    options.signal.aborted ||
+    (options.canDiscover && !(await options.canDiscover()))
+  ) {
+    return null;
+  }
+  return result.discovery;
 }
 
 async function runDiscovery(
@@ -336,43 +254,41 @@ async function runDiscovery(
   );
 
   try {
-    const cwd = await resolveDiscoveryCwd(
-      projectId,
-      worktreeId,
-      selectedRepoId,
+    if (isRetiringTarget(projectId, worktreeId)) {
+      finishWithoutDiscovery();
+      return;
+    }
+    await prepareDiscoveryProvider(providerType);
+    if (ac.signal.aborted) return;
+    // The signal is aborted by this target's removal (above), which cancels
+    // the daemon request and its provider.
+    const { discovery } = await discoverWorktreeEnvironmentInDaemon(
+      {
+        workspaceId: projectId,
+        worktreeId,
+        ...(chatId !== undefined && { chatId }),
+        providerType: daemonDiscoveryProvider(providerType),
+        ...(selectedRepoId !== undefined && { selectedRepoId }),
+        ...(pluginSelections !== undefined && { pluginSelections }),
+      },
+      ac.signal,
     );
 
-    const discovery = await runProviderDiscovery({
-      cwd,
-      providerType,
-      projectId,
-      worktreeId,
-      chatId: chatId ?? '__discovery__',
-      pluginSelections,
-      applyGlobalDefaults: chatSurfaceUsesGlobalPluginDefaults(projectId),
-      signal: ac.signal,
-      canDiscover: () => isWorktreeReadAvailable(projectId, worktreeId, cwd),
-    });
-
     if (ac.signal.aborted) return;
-    if (
-      !discovery ||
-      !(await isWorktreeReadAvailable(projectId, worktreeId, cwd))
-    ) {
+    if (!discovery || isRetiringTarget(projectId, worktreeId)) {
       finishWithoutDiscovery();
       return;
     }
 
-    // Only persist to the worktrees file for worktree-level discoveries
-    // (no chatId, no repo scoping). Per-tab and repo-scoped discoveries are
-    // transient renderer state — the persisted worktree-level discovery is
-    // always rooted at the workspace.
+    // Only a worktree-level discovery (no chat, no child repo) is saved, in
+    // the worktree's discovery sidecar through the worktree list writer, by
+    // the row's normalized identity; a failed record fails the run. A Mod
+    // forecast is current state; the saved record never keeps it.
     if (
       !chatId &&
       (selectedRepoId === undefined ||
         selectedRepoId === WORKSPACE_ROOT_REPO_ID)
     ) {
-      // A Mod forecast is current state; the saved record never keeps it.
       const { skippedMods: _forecast, ...persistedDiscovery } = discovery;
       void _forecast;
       await recordWorktreeDiscovery({
@@ -382,6 +298,7 @@ async function runDiscovery(
         discovery: persistedDiscovery,
       });
     }
+
     if (ac.signal.aborted || inflight.get(key) !== run) return;
     emit(
       getWindow,

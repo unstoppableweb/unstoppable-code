@@ -1,7 +1,10 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { create } from 'zustand';
 import { LiveShareCommentChangeSchema } from '@canopy/protocol/canopy-core';
-import { mentionsLiveSharePerson } from '@canopy/ui-app/sharing';
+import {
+  mentionsLiveSharePerson,
+  type LiveShareRemoveFromSidebarResult,
+} from '@canopy/ui-app/sharing';
 import { z } from 'zod';
 import type {
   LiveShareKeyedPerson,
@@ -46,6 +49,14 @@ interface LiveShareViewerState {
    * until they open that chat.
    */
   readonly mentioned: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Who is in each chat a share's view has open (CAN-10560), from each
+   * chat's `viewer.here` stream: grant id, then chat id, then person keys.
+   * The viewer's bar shows them.
+   */
+  readonly hereByChat: Readonly<
+    Record<string, Readonly<Record<string, readonly string[]>>>
+  >;
 }
 
 export const useLiveShareViewerStore = create<LiveShareViewerState>(() => ({
@@ -55,7 +66,64 @@ export const useLiveShareViewerStore = create<LiveShareViewerState>(() => ({
   dismissed: new Set(),
   people: {},
   mentioned: {},
+  hereByChat: {},
 }));
+
+/**
+ * How many chat views show each (grant, chat) now. The same chat can sit in
+ * two panes of a followed layout; its entry goes only when the last closes.
+ */
+const hereRetains = new Map<string, number>();
+const hereRetainKey = (grantId: string, chatId: string): string =>
+  `${grantId}\n${chatId}`;
+
+/**
+ * A chat view shows this chat. Returns the release for when it stops, which
+ * says whether it was the last view of the chat (so its stream can close).
+ */
+export function retainLiveShareChatHere(
+  grantId: string,
+  chatId: string,
+): () => boolean {
+  const key = hereRetainKey(grantId, chatId);
+  hereRetains.set(key, (hereRetains.get(key) ?? 0) + 1);
+  let released = false;
+  return (): boolean => {
+    if (released) return false;
+    released = true;
+    const count = (hereRetains.get(key) ?? 1) - 1;
+    if (count > 0) {
+      hereRetains.set(key, count);
+      return false;
+    }
+    hereRetains.delete(key);
+    setLiveShareChatHere(grantId, chatId, null);
+    return true;
+  };
+}
+
+/**
+ * Who is in one open chat now; `null` removes its entry. People for a chat
+ * no view shows are dropped (a frame that arrived after it closed).
+ */
+export function setLiveShareChatHere(
+  grantId: string,
+  chatId: string,
+  keys: readonly string[] | null,
+): void {
+  if (keys !== null && !hereRetains.has(hereRetainKey(grantId, chatId))) return;
+  useLiveShareViewerStore.setState((state) => {
+    const chats = { ...(state.hereByChat[grantId] ?? {}) };
+    if (keys === null) {
+      if (!(chatId in chats)) return state;
+      delete chats[chatId];
+    } else chats[chatId] = keys;
+    const hereByChat = { ...state.hereByChat };
+    if (Object.keys(chats).length === 0) delete hereByChat[grantId];
+    else hereByChat[grantId] = chats;
+    return { hereByChat };
+  });
+}
 
 /** The chats each share shows now, and the reader's name (CAN-10563). */
 const shownChats = new Map<string, Map<string, number>>();
@@ -171,6 +239,7 @@ function apply(event: LiveShareViewerEvent): void {
         dismissed: new Set(),
         people: {},
         mentioned: {},
+        hereByChat: {},
       });
       return;
   }
@@ -215,6 +284,25 @@ export function closeLiveShare(): void {
   // Every navigation calls this: with no share open, notify no subscriber.
   if (useLiveShareViewerStore.getState().openGrantId === null) return;
   useLiveShareViewerStore.setState({ openGrantId: null });
+}
+
+/**
+ * Removes a share from this person's sidebar on the web (CAN-10738): every
+ * one of their desktops stops listing it, and the owner's grant stands.
+ */
+export async function removeLiveShareFromSidebar(
+  grantId: string,
+): Promise<LiveShareRemoveFromSidebarResult> {
+  const result = await window.api.liveShare.viewer({
+    type: 'dismiss',
+    grantId,
+  });
+  if (!result.ok) return { ok: false, message: result.message };
+  useLiveShareViewerStore.setState((state) => ({
+    openGrantId: state.openGrantId === grantId ? null : state.openGrantId,
+    rows: state.rows.filter((row) => row.grantId !== grantId),
+  }));
+  return { ok: true };
 }
 
 export function dismissLiveShare(grantId: string): void {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { z } from 'zod';
 import type {
   ArchiveChatGetResult,
   ArchiveContainerListResult,
@@ -65,6 +66,8 @@ export interface AdvisorRecordsActionHost {
   readonly chatId: string;
   /** The idempotency key of this tool call, for its keyed writes. */
   readonly callKey: string;
+  /** Epoch milliseconds, for `olderThanDays`. */
+  now(): number;
   searchFeed(
     scope: LedgerTaskViewScope,
     params: LedgerEntriesSearchParams,
@@ -97,10 +100,12 @@ export interface AdvisorRecordsActionHost {
     chatId: string,
     limit: number,
   ): Promise<ArchiveChatGetResult>;
+  /** `itemKey` names one consented change of one archive. */
   setArchiveLocked(
     workspaceId: string,
     archiveId: string,
     locked: boolean,
+    itemKey: string,
   ): Promise<ArchiveContainerSummary>;
   restoreArchive(
     workspaceId: string,
@@ -355,60 +360,374 @@ function archiveContainerResult(
   };
 }
 
-async function setArchiveLocked(
-  action: Extract<AdvisorRecordsAction, { type: 'archived.set_locked' }>,
+/** What the card summarised: the stored state a write may still change. */
+function storedState(container: ArchiveContainerSummary): string {
+  return `${container.locked}|${container.lockedAt ?? ''}|${container.archivedAt}`;
+}
+
+/** Newest first, then by id; the list's order and its cursor's. */
+function newestFirst(
+  a: Pick<ArchiveContainerSummary, 'archivedAt' | 'archiveId'>,
+  b: Pick<ArchiveContainerSummary, 'archivedAt' | 'archiveId'>,
+): number {
+  if (a.archivedAt !== b.archivedAt)
+    return a.archivedAt < b.archivedAt ? 1 : -1;
+  if (a.archiveId === b.archiveId) return 0;
+  return a.archiveId < b.archiveId ? -1 : 1;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LIST_DEFAULT_LIMIT = 50;
+/** The most items one call writes; the rest are reported as remaining. */
+const BATCH_MAX = 1000;
+/** Items written per fresh re-read, so a long batch never writes on an old one. */
+const RECHECK_CHUNK = 25;
+/** The most skipped or failed items a batch response lists. */
+const REPORT_MAX = 50;
+
+function cutoffFor(
+  days: number | undefined,
+  host: AdvisorRecordsActionHost,
+): number | null {
+  return days === undefined ? null : host.now() - days * DAY_MS;
+}
+
+function archivedBefore(
+  container: ArchiveContainerSummary,
+  cutoff: number,
+): boolean {
+  return Date.parse(container.archivedAt) < cutoff;
+}
+
+/** The list's keyset position and the filters it was read with. */
+const ListCursorSchema = z.strictObject({
+  archivedAt: z.string(),
+  archiveId: z.string(),
+  cutoff: z.number().nullable(),
+  olderThanDays: z.number().nullable(),
+  locked: z.boolean().nullable(),
+});
+type ListCursor = z.output<typeof ListCursorSchema>;
+
+function readCursor(raw: string): ListCursor | null {
+  try {
+    const parsed = ListCursorSchema.safeParse(
+      JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')),
+    );
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function listArchives(
+  action: Extract<AdvisorRecordsAction, { type: 'archived.list' }>,
   host: AdvisorRecordsActionHost,
 ): Promise<Response> {
-  const container = (
-    await host.listArchive(action.workspaceId)
-  ).containers.find((entry) => entry.archiveId === action.containerId);
-  if (!container)
-    return failure(
-      'not_found',
-      `Archived container ${action.containerId} was not found in project ${action.workspaceId}.`,
-    );
-  if (!action.locked && !container.locked)
-    // Already unlocked: nothing is written, so a lock a person sets after
-    // this listing is never cleared without asking them.
-    return {
-      ok: true,
-      result: {
-        workspaceId: action.workspaceId,
-        containerId: action.containerId,
-        locked: false,
-        lockedAt: null,
-        expiresAt: container.expiresAt,
-      },
-    };
-  if (!action.locked) {
-    // Unlocking lets retention delete it: only a person may do that.
-    const answer = await host.confirm(
-      `Unlock the archived "${container.name}"? It can then be deleted when its retention period ends.`,
-      { confirm: UNLOCK_ARCHIVE, decline: KEEP_ARCHIVE_LOCKED },
-    );
-    if (answer !== 'confirmed')
+  const locked = action.locked ?? null;
+  let cutoff = cutoffFor(action.olderThanDays, host);
+  let after: ListCursor | null = null;
+  if (action.cursor !== undefined) {
+    after = readCursor(action.cursor);
+    // A page continues only the list it came from: same filters, and the
+    // first page's cutoff, so the set never drifts between pages.
+    if (
+      after === null ||
+      after.locked !== locked ||
+      after.olderThanDays !== (action.olderThanDays ?? null)
+    )
       return failure(
-        'authorization_conflict',
-        answer === 'declined'
-          ? 'The archive stays locked.'
-          : 'Only a person can unlock an archive, and nobody confirmed it.',
+        'invalid_payload',
+        'This cursor belongs to another list. List again without it.',
       );
+    cutoff = after.cutoff;
   }
-  const updated = await host.setArchiveLocked(
-    action.workspaceId,
-    action.containerId,
-    action.locked,
+  const matching = (await host.listArchive(action.workspaceId)).containers
+    .filter(
+      (entry) =>
+        (locked === null || entry.locked === locked) &&
+        (cutoff === null || archivedBefore(entry, cutoff)),
+    )
+    .sort(newestFirst);
+  const position = after;
+  const start =
+    position === null
+      ? 0
+      : matching.findIndex((entry) => newestFirst(entry, position) > 0);
+  const from = start < 0 ? matching.length : start;
+  const page = matching.slice(
+    from,
+    from + (action.limit ?? LIST_DEFAULT_LIMIT),
   );
+  const last = page[page.length - 1];
   return {
     ok: true,
     result: {
       workspaceId: action.workspaceId,
-      containerId: action.containerId,
-      locked: updated.locked,
-      lockedAt: updated.lockedAt,
-      // Meaningful when unlocked: the retention window restarted from the
-      // unlock time.
-      expiresAt: updated.expiresAt,
+      summary: {
+        total: matching.length,
+        locked: matching.filter((entry) => entry.locked).length,
+        newestArchivedAt: matching[0]?.archivedAt ?? null,
+        oldestArchivedAt: matching[matching.length - 1]?.archivedAt ?? null,
+      },
+      containers: page.map(archiveContainerResult),
+      nextCursor:
+        last !== undefined && from + page.length < matching.length
+          ? Buffer.from(
+              JSON.stringify({
+                archivedAt: last.archivedAt,
+                archiveId: last.archiveId,
+                cutoff,
+                olderThanDays: action.olderThanDays ?? null,
+                locked,
+              } satisfies ListCursor),
+            ).toString('base64url')
+          : null,
+    },
+  };
+}
+
+type SetLockedAction = Extract<
+  AdvisorRecordsAction,
+  { type: 'archived.set_locked' }
+>;
+
+function unlockQuestion(
+  action: SetLockedAction,
+  targets: readonly ArchiveContainerSummary[],
+  remaining: number,
+): { question: string; confirm: string } {
+  const [only] = targets;
+  if (targets.length === 1 && only !== undefined)
+    return {
+      question: `Unlock the archived "${only.name || 'Untitled'}"? It can then be deleted when its retention period ends.`,
+      confirm: UNLOCK_ARCHIVE,
+    };
+  const which =
+    action.olderThanDays === undefined
+      ? 'that the agent chose'
+      : action.olderThanDays === 0
+        ? 'in this project'
+        : `archived more than ${action.olderThanDays} days ago`;
+  const shown = targets
+    .slice(0, 3)
+    .map((entry) => `"${entry.name || 'Untitled'}"`)
+    .join(', ');
+  const more = targets.length > 3 ? ` and ${targets.length - 3} more` : '';
+  const dates = targets.map((entry) => entry.archivedAt.slice(0, 10)).sort();
+  const left =
+    remaining > 0 ? ` ${remaining} more stay locked for another request.` : '';
+  return {
+    question: `Unlock ${targets.length} archived items ${which} (archived ${dates[0]} to ${dates[dates.length - 1]}): ${shown}${more}? They move to Deleted and are removed when their retention period ends, counted from now.${left}`,
+    confirm: `Unlock ${targets.length}`,
+  };
+}
+
+/** One item's failure: its mapped code, and fixed text. */
+function itemError(error: unknown): AppAdvisorActionError {
+  const mapped = operationFailure(error, '').error;
+  return {
+    code: mapped?.code ?? 'execution_failed',
+    message: 'The archive was not changed.',
+    retryable: mapped?.retryable ?? true,
+  };
+}
+
+type ItemOutcome =
+  | { kind: 'written' | 'unchanged'; container: ArchiveContainerSummary }
+  | { kind: 'gone' }
+  | { kind: 'changed_since' }
+  | { kind: 'failed'; error: AppAdvisorActionError };
+
+/**
+ * Writes each target only while its stored state still equals what the card
+ * summarised, re-reading before every chunk. An item gone or changed since
+ * is skipped; one already in the requested state is left alone.
+ */
+async function applyLocked(
+  action: SetLockedAction,
+  targets: readonly ArchiveContainerSummary[],
+  host: AdvisorRecordsActionHost,
+): Promise<Map<string, ItemOutcome>> {
+  const outcomes = new Map<string, ItemOutcome>();
+  for (let index = 0; index < targets.length; index += RECHECK_CHUNK) {
+    let current: Map<string, ArchiveContainerSummary>;
+    try {
+      current = new Map(
+        (await host.listArchive(action.workspaceId)).containers.map((entry) => [
+          entry.archiveId,
+          entry,
+        ]),
+      );
+    } catch (error) {
+      // Nothing more is written; what was written stays reported.
+      for (const target of targets.slice(index))
+        outcomes.set(target.archiveId, {
+          kind: 'failed',
+          error: itemError(error),
+        });
+      break;
+    }
+    for (const target of targets.slice(index, index + RECHECK_CHUNK)) {
+      const now = current.get(target.archiveId);
+      if (now === undefined) {
+        outcomes.set(target.archiveId, { kind: 'gone' });
+      } else if (now.locked === action.locked) {
+        outcomes.set(target.archiveId, { kind: 'unchanged', container: now });
+      } else if (storedState(now) !== storedState(target)) {
+        outcomes.set(target.archiveId, { kind: 'changed_since' });
+      } else {
+        try {
+          const container = await host.setArchiveLocked(
+            action.workspaceId,
+            target.archiveId,
+            action.locked,
+            // A new consent for a changed item is a new write, never the
+            // replay of an earlier one under the same call key.
+            createHash('sha256')
+              .update(`${target.archiveId}\n${storedState(target)}`)
+              .digest('hex')
+              .slice(0, 32),
+          );
+          outcomes.set(target.archiveId, { kind: 'written', container });
+        } catch (error) {
+          outcomes.set(target.archiveId, {
+            kind: 'failed',
+            error: itemError(error),
+          });
+        }
+      }
+    }
+  }
+  return outcomes;
+}
+
+async function setArchivesLocked(
+  action: SetLockedAction,
+  host: AdvisorRecordsActionHost,
+): Promise<Response> {
+  const selectors = [
+    action.containerId,
+    action.containerIds,
+    action.olderThanDays,
+  ].filter((value) => value !== undefined).length;
+  if (selectors !== 1)
+    return failure(
+      'invalid_payload',
+      'Name exactly one of containerId, containerIds or olderThanDays.',
+    );
+  const snapshot = (await host.listArchive(action.workspaceId)).containers;
+  const byId = new Map(snapshot.map((entry) => [entry.archiveId, entry]));
+  const missing: string[] = [];
+  let selected: ArchiveContainerSummary[] = [];
+  const cutoff = cutoffFor(action.olderThanDays, host);
+  if (cutoff !== null) {
+    selected = snapshot
+      .filter((entry) => archivedBefore(entry, cutoff))
+      .sort((a, b) => newestFirst(b, a));
+  } else {
+    const ids =
+      action.containerIds ??
+      (action.containerId === undefined ? [] : [action.containerId]);
+    for (const id of new Set(ids)) {
+      const entry = byId.get(id);
+      if (entry === undefined) missing.push(id);
+      else selected.push(entry);
+    }
+  }
+  if (action.containerId !== undefined && missing.length > 0)
+    return failure(
+      'not_found',
+      'That archived container was not found in this project.',
+    );
+  // The set is fixed here: re-reads may drop items, never add them.
+  const pending = selected.filter((entry) => entry.locked !== action.locked);
+  const targets = pending.slice(0, BATCH_MAX);
+  if (!action.locked && targets.length > 0) {
+    // Unlocking lets retention delete them: only a person may, once per call.
+    const card = unlockQuestion(
+      action,
+      targets,
+      pending.length - targets.length,
+    );
+    const answer = await host.confirm(card.question, {
+      confirm: card.confirm,
+      decline: KEEP_ARCHIVE_LOCKED,
+    });
+    if (answer !== 'confirmed')
+      return failure(
+        'authorization_conflict',
+        answer === 'declined'
+          ? 'The archives stay locked.'
+          : 'Only a person can unlock an archive, and nobody confirmed it.',
+      );
+  }
+  const outcomes = await applyLocked(action, targets, host);
+  if (action.containerId !== undefined) {
+    const [only] = selected;
+    if (only === undefined)
+      return failure(
+        'not_found',
+        'That archived container was not found in this project.',
+      );
+    const outcome = outcomes.get(only.archiveId) ?? {
+      kind: 'unchanged',
+      container: only,
+    };
+    if (outcome.kind === 'gone')
+      return failure('not_found', 'The archive is no longer there.');
+    if (outcome.kind === 'changed_since')
+      return failure(
+        'authorization_conflict',
+        'The archive changed before it could be written; nothing was written.',
+      );
+    if (outcome.kind === 'failed') return { ok: false, error: outcome.error };
+    return {
+      ok: true,
+      result: {
+        workspaceId: action.workspaceId,
+        containerId: only.archiveId,
+        locked: outcome.container.locked,
+        lockedAt: outcome.container.lockedAt,
+        // Meaningful when unlocked: the retention window restarted from the
+        // unlock time.
+        expiresAt: outcome.container.expiresAt,
+      },
+    };
+  }
+  const skipped = [
+    ...missing.map((id) => ({ containerId: id, reason: 'gone' })),
+    ...[...outcomes].flatMap(([id, outcome]) =>
+      outcome.kind === 'gone' || outcome.kind === 'changed_since'
+        ? [
+            {
+              containerId: id,
+              reason: outcome.kind === 'gone' ? 'gone' : 'changed',
+            },
+          ]
+        : [],
+    ),
+  ];
+  const failed = [...outcomes].flatMap(([id, outcome]) =>
+    outcome.kind === 'failed'
+      ? [{ containerId: id, code: outcome.error.code }]
+      : [],
+  );
+  const count = (kind: ItemOutcome['kind']): number =>
+    [...outcomes.values()].filter((outcome) => outcome.kind === kind).length;
+  return {
+    ok: true,
+    result: {
+      workspaceId: action.workspaceId,
+      locked: action.locked,
+      matched: selected.length,
+      changed: count('written'),
+      unchanged: selected.length - pending.length + count('unchanged'),
+      remaining: pending.length - targets.length,
+      skippedCount: skipped.length,
+      skipped: skipped.slice(0, REPORT_MAX),
+      failedCount: failed.length,
+      failed: failed.slice(0, REPORT_MAX),
     },
   };
 }
@@ -437,16 +756,8 @@ async function run(
     }
     case 'watcher.delete':
       return deleteWatcher(action, host);
-    case 'archived.list': {
-      const listed = await host.listArchive(action.workspaceId);
-      return {
-        ok: true,
-        result: {
-          workspaceId: action.workspaceId,
-          containers: listed.containers.map(archiveContainerResult),
-        },
-      };
-    }
+    case 'archived.list':
+      return listArchives(action, host);
     case 'archived.read_chat': {
       const limit = clampChatHistoryLimit(action.limit);
       const chat = await host.readArchivedChat(
@@ -494,7 +805,7 @@ async function run(
       };
     }
     case 'archived.set_locked':
-      return setArchiveLocked(action, host);
+      return setArchivesLocked(action, host);
   }
 }
 

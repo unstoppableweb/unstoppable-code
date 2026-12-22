@@ -26,6 +26,8 @@ import {
   DAEMON_CHAT_EVENTS_PLATFORMS,
   type DaemonChatEventsSession,
 } from '../daemon-chat-events-route';
+import { registerDaemonCommitMessagesAndBranchNamingRouteSuite } from './daemon-commit-messages-and-branch-naming-route-suite';
+import { registerSharedMultiRepoCreateRouteSuite } from './shared-multi-repo-create-route-suite';
 
 type ChatFrame = CanopyStreamFrame<
   CanopyStreamItem<'core.chat.events'>,
@@ -76,7 +78,10 @@ function makeHarness(): {
     command: jest.fn(),
     subscribe,
   };
-  const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+  const runtime = createDesktopRuntime({
+    getChatStatePort: () => port,
+    chatEventsRoute: { route: () => 'in_process' },
+  });
   const emit = (revision: number): ChatStateChangedEvent => {
     const event: ChatStateChangedEvent = {
       schemaVersion: 1,
@@ -1622,3 +1627,6 @@ describe('chat queue push under the daemon agent host route (CAN-9199 CQ-2a)', (
     }
   });
 });
+
+registerDaemonCommitMessagesAndBranchNamingRouteSuite();
+registerSharedMultiRepoCreateRouteSuite();

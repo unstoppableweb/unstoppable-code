@@ -1,4 +1,5 @@
 import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type {
   WorkspaceRepoData,
   WorkspaceConfigFile,
@@ -358,6 +359,7 @@ import type {
 import type { InstallSharedAutomationBindings } from './lib/automation-install';
 import type { BotProposalsApi, BotsApi } from './lib/bot-proposals';
 import type { BotApprovalsApi } from './lib/bot-approvals';
+import type { BotWorkApi } from './lib/bot-work';
 import type {
   ChatCreationAction,
   ChatSendAction,
@@ -4711,6 +4713,8 @@ export interface CoworkWorkspaceData {
   owner?: WorkspaceOwnerBinding;
   /** Number of live (non-archived) work entries in this workspace. */
   workEntryCount?: number;
+  /** Number of pinned live work entries in this workspace. */
+  pinnedWorkEntryCount?: number;
   /** Latest persisted activity across the workspace's live Work Entries. */
   lastActivityAt?: string;
   /** Number of archived work entries currently visible for this workspace. */
@@ -7582,6 +7586,8 @@ export interface WorktreeDiscardRequest {
 }
 
 export interface CreateWorktreeRequest extends SidebarItemGroupCreationOptions {
+  /** Reuse only when retrying the same window submission after a lost reply. */
+  submissionId?: string;
   projectId: string;
   /**
    * CAN-10087: the agent action relay this create runs for. Main reads the
@@ -8255,15 +8261,16 @@ export function resolvePersistedChatExecutionHarness(
     | 'sdkSessionId'
     | 'transcript'
   >,
+  /** Whether the chat started, when the caller holds that fact but not the transcript. */
+  hasStarted: boolean = Boolean(tab.sdkSessionId) ||
+    (tab.transcript?.messageCount ?? tab.messages.length) > 0,
 ): ModelHarness {
   return (
     tab.executionHarness ??
     inferLegacyExecutionHarness({
       model: tab.model,
       providerType: tab.providerType,
-      hasStarted:
-        Boolean(tab.sdkSessionId) ||
-        (tab.transcript?.messageCount ?? tab.messages.length) > 0,
+      hasStarted,
     }) ??
     (tab.providerType === 'codex' ? 'codex' : 'claude')
   );
@@ -13851,6 +13858,41 @@ export interface ScheduledActivity {
     since: string;
   };
   /**
+   * CAN-5727: a scheduled run of this recurring schedule was refused because
+   * its AI Credits ran out. While it counts (see `creditsHoldIsCurrent`), due
+   * times pass without a run until a balance read finds credits again; the
+   * next due time then runs as usual. `scheduleKey` fingerprints what the
+   * schedule ran when the hold was set: changing its trigger, action or
+   * owner, or switching it off, ends the hold.
+   */
+  creditsHold?: {
+    since: string;
+    /** The wallet the refused run billed, which the hold reads again. */
+    owner: 'personal' | 'organization';
+    /** Set with `owner: 'organization'`. */
+    organizationId?: string;
+    scheduleKey: string;
+    /**
+     * For a schedule that runs a project workflow: the fingerprint of its
+     * definition in the checkout when the hold was set. An edit there ends
+     * the hold at the next due time.
+     */
+    workflowRevision?: string;
+    /** When the refused run that set the hold started; a newer one replaces it. */
+    runStartedAt?: string;
+    /**
+     * The provider whose own sign-in also runs the refused model: signing in
+     * to it ends the hold at the next due time, as credits do.
+     */
+    signInProvider?: 'claude' | 'codex' | 'either';
+  };
+  /**
+   * CAN-5727: when a person last changed or switched this schedule, which
+   * also ended any credits hold. A refusal from a run that started before
+   * then doesn't hold the schedule again.
+   */
+  creditsHoldResetAt?: string;
+  /**
    * CAN-8505: the id of the interrupted run after which startup turned this
    * usage check back on. Set once; a check that has it is never re-armed by a
    * restart again.
@@ -14349,6 +14391,20 @@ export interface AutomationUpdateRequest {
    * Editor only; see {@link AutomationArtifactRepublishRequest}.
    */
   artifactRepublish?: AutomationArtifactRepublishRequest | null;
+  /**
+   * CAN-10514: the `updatedAt` of the record as the screen turning it on
+   * showed it. Main requires it, and refuses a stale one, to turn on a
+   * routine held for review; ignored otherwise. Sent only by screens that
+   * show the routine's prompt.
+   */
+  reviewedRevision?: string;
+  /**
+   * CAN-10697: for a schedule of a workflow, the checksum of the workflow
+   * text the screen turning it on showed (`PipelineInfo.textChecksum`). Main
+   * requires it, and refuses a stale one, to turn on a schedule held for
+   * review; ignored otherwise.
+   */
+  reviewedWorkflowText?: string;
 }
 
 /** Request shape for `automations.delete`. */
@@ -15068,6 +15124,18 @@ export interface WorkerCardData {
   stepId?: string;
   /** "Inspect" navigation target for the card. */
   linkTarget: AgentAuditLinkTarget;
+  /**
+   * `false` when the worker cannot be restarted in place. Daemon-run workers
+   * (CAN-9909 B4) retry only after they settle, as a fresh attempt, so their
+   * live cards offer no "Try again". Omitted means in-place retry works.
+   */
+  restartable?: boolean;
+  /**
+   * `false` when the card cannot attach to the worker's live terminal output
+   * (daemon-run workers use a private terminal supervisor). Omitted means the
+   * card's `terminalId` is attachable once set.
+   */
+  liveOutput?: boolean;
 }
 
 /**
@@ -17149,6 +17217,8 @@ export interface CanopyApi {
   botProposals: BotProposalsApi;
   /** A Bot chat's "Waiting for you" rows (CAN-10159); this computer's windows only. */
   botApprovals: BotApprovalsApi;
+  /** A Bot's Work panel; this computer's windows only. */
+  botWork: BotWorkApi;
   /**
    * Bot registry change events (CAN-8304), the person's New Bot and Bot
    * settings (CAN-7405); this computer's windows only.
@@ -19007,6 +19077,12 @@ export type AppAdvisorAction =
   | {
       type: 'archived.list';
       workspaceId: string;
+      /** Page size, 1-200; 50 when omitted. */
+      limit?: number;
+      /** `nextCursor` from the previous page of the same list. */
+      cursor?: string;
+      locked?: boolean;
+      olderThanDays?: number;
     }
   | {
       type: 'archived.open_overview';
@@ -19040,7 +19116,10 @@ export type AppAdvisorAction =
   | {
       type: 'archived.set_locked';
       workspaceId: string;
-      containerId: string;
+      /** Exactly one of containerId, containerIds and olderThanDays. */
+      containerId?: string;
+      containerIds?: string[];
+      olderThanDays?: number;
       locked: boolean;
     }
   | {
@@ -19532,6 +19611,12 @@ export interface AppAdvisorActionRequest {
    * from the tool request. Only the renderer bridge sets it.
    */
   botModeOrigins?: RoutedBotModeOrigins;
+  /**
+   * Main-only (CAN-10546): the calling Bot turn wasn't the person's, so a
+   * write skips its select, navigate or activate step. Only the renderer
+   * bridge sets it, from main's request; absent means today's behaviour.
+   */
+  presentation?: 'background';
 }
 
 /**
@@ -19616,6 +19701,13 @@ export type AppAdvisorRendererToolRequest =
        * carries out as a send; never from the call's own input.
        */
       botModeOrigins?: RoutedBotModeOrigins;
+      /**
+       * Main-only (CAN-10546): set when the person didn't start the calling
+       * Bot turn (a watcher, a schedule or another chat did). The write still
+       * runs; the renderer skips only its select, navigate or activate step.
+       * Never set from the call's own input.
+       */
+      presentation?: 'background';
       /**
        * CAN-4133: set when the call arrived through the ui.app_advisor.present
        * interface tool. The renderer runs only presentation actions for it.
@@ -20134,6 +20226,9 @@ export interface AppAdvisorBotContextProject {
 /** A Bot settings control an open request may scroll to (CAN-10290). */
 export type BotSettingsFocus = 'workAtOnce';
 
+/** The longest first prompt an open request may carry (CAN-10624). */
+export const BOT_FIRST_PROMPT_MAX_LENGTH = 10_000;
+
 export interface AppAdvisorWindowOpenRequest {
   /**
    * The Bot to show (BOTS-09: one renderer hosts every Bot). A custom Bot
@@ -20250,6 +20345,21 @@ export interface AppAdvisorWindowOpenRequest {
   quickPromptApprovalMode?: ApprovalMode;
   quickPromptInitiationSource?: UsageInitiationSource;
   quickPromptAutomationName?: string;
+  /**
+   * A custom Bot's first message, sent into its Primary chat as the person's
+   * own (CAN-10624). Main admits it only beside a custom `botId`, with no
+   * `chatId` or the Bot's Primary chat, and only these other fields:
+   * `layout`, `focus`, `focusComposer` and `background`. At most
+   * {@link BOT_FIRST_PROMPT_MAX_LENGTH} characters. The default Bot's
+   * equivalent is `quickPrompt`.
+   */
+  firstPrompt?: string;
+  /**
+   * Required with `firstPrompt`: its message ID, minted once per attempt.
+   * Main hands one ID to a Bot window at most once, and never when the
+   * Primary chat already holds it, so a retried open does not send again.
+   */
+  firstPromptUserMessageId?: string;
 }
 
 /**
@@ -20657,6 +20767,18 @@ export type AppAdvisorWindowCommand =
    * Bot the window shows when absent. The window keeps the Bot it shows.
    */
   | { type: 'open_settings'; botId?: BotId; focus?: BotSettingsFocus }
+  /**
+   * Send a custom Bot's first prompt into its Primary chat (CAN-10624). Main
+   * admitted it and hands each message ID over once. Not a selection: it is
+   * never coalesced, and it names its Bot, so it runs on that Bot.
+   */
+  | {
+      type: 'send_bot_first_prompt';
+      botId: BotId;
+      chatId: string;
+      text: string;
+      userMessageId: string;
+    }
   | {
       type: 'send_quick_prompt';
       text: string;
@@ -20804,6 +20926,25 @@ export interface AppAdvisorWorkflowDraftRequest {
 }
 
 /**
+ * CAN-10626: what a chat's create proposal fills in the New Bot setup. Only
+ * these four fields: the project and how the Bot starts stay the person's.
+ */
+export interface NewBotSetupPrefill {
+  name: string | null;
+  glyph: BotGlyph | null;
+  job: string | null;
+  /** Saved project ids. */
+  pins: string[];
+}
+
+/** CAN-10626: open the main window's New Bot setup for a create proposal. */
+export interface NewBotSetupRequest {
+  /** The proposal and the chat showing its card. */
+  proposalRef: { chatId: string; proposalId: string };
+  prefill: NewBotSetupPrefill;
+}
+
+/**
  * Preload bridge surface for the renderer. Mirrors the IPC channels
  * declared under `IPC_CHANNELS.appAdvisor*`.
  */
@@ -20816,6 +20957,15 @@ export interface AppAdvisorApi {
   /** Main window only: a draft the Orchestrator window asked to open. */
   onWorkflowDraftOpen(
     callback: (request: AppAdvisorWorkflowDraftRequest) => void,
+  ): () => void;
+  /**
+   * CAN-10626: a create proposal's Set up opens the New Bot setup in the
+   * main window, prefilled. Main checks the prefill again.
+   */
+  openNewBotSetup(request: NewBotSetupRequest): Promise<void>;
+  /** Main window only: a setup a proposal card asked to open. */
+  onNewBotSetupOpen(
+    callback: (request: NewBotSetupRequest) => void,
   ): () => void;
 
   /** Retrieve the current UI state envelope. */
@@ -22315,6 +22465,11 @@ export const IPC_CHANNELS = {
   fileReadPreview: 'file:read-preview',
   fileReadContent: REMOTE_IPC_CHANNELS.fileReadContent,
   fileReadDocumentBytes: 'file:read-document-bytes',
+  // A paired phone's file downloads, one byte range at a time: a
+  // compatibility projection over `worker.filesystem.documentBytes.read` for
+  // the native mobile controller only. No portable CanopyClient method
+  // reaches it, so it stays out of `REMOTE_IPC_CHANNELS`.
+  fileReadRange: 'file:read-range',
   fileSaveContent: REMOTE_IPC_CHANNELS.fileSaveContent,
   modelRegistryGet: REMOTE_IPC_CHANNELS.modelRegistryGet,
   // Hosted controller read; the portable renderer adapter does not expose it.
@@ -22592,6 +22747,10 @@ export const IPC_CHANNELS = {
   botApprovalsList: 'bots:approvals-list',
   botApprovalsAnswer: 'bots:approvals-answer',
   botApprovalsChanged: 'bots:approvals-changed',
+  botWorkList: 'bots:work:list',
+  botWorkApply: 'bots:work:apply',
+  botWorkOpenPanel: 'bots:work:open-panel',
+  botWorkPanelOpen: 'bots:work:panel-open',
   // CAN-7400: the Bot registry read; Remote Control browsers use it.
   botsList: REMOTE_IPC_CHANNELS.botsList,
   // CAN-8299: Archive and Unarchive a custom Bot over Remote Control.
@@ -22604,6 +22763,9 @@ export const IPC_CHANNELS = {
   // CAN-10512: a custom Bot's schedules, read only, for web Remote Control's
   // Bot settings; the host serves it to browsers only.
   botsSchedulesRead: REMOTE_IPC_CHANNELS.botsSchedulesRead,
+  // Bot work: a Bot's work record, read only, for web Remote Control's Work
+  // panel; the host serves it to browsers only.
+  botWorkRead: REMOTE_IPC_CHANNELS.botWorkRead,
   // CAN-9847: an agent's Slack interest terms, and the removal of one, for
   // its Slack tab; Remote Control browsers use them too.
   slackInterestListTerms: REMOTE_IPC_CHANNELS.slackInterestListTerms,
@@ -22640,6 +22802,9 @@ export const IPC_CHANNELS = {
   // CAN-10030: Fix flagged instruction lines on this computer's helper
   // model. This computer's own app windows only.
   botsShareFixLines: 'bots:share:fix-lines',
+  // CAN-10625: describe a typed New Bot job on this computer's helper model.
+  // This computer's own app windows only.
+  botsSuggestJob: 'bots:suggest-job',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
   experimentsSnapshotChanged: 'experiments:snapshot-changed',
@@ -22855,6 +23020,8 @@ export const IPC_CHANNELS = {
   appAdvisorOpenAgentArtifact: 'app-advisor:open-agent-artifact',
   appAdvisorOpenWorkflowDraft: 'app-advisor:open-workflow-draft',
   appAdvisorWorkflowDraftOpen: 'app-advisor:workflow-draft-open',
+  appAdvisorOpenNewBotSetup: 'app-advisor:open-new-bot-setup',
+  appAdvisorNewBotSetupOpen: 'app-advisor:new-bot-setup-open',
   appAdvisorOpenTurnFile: 'app-advisor:open-turn-file',
   appAdvisorTurnFileClosed: 'app-advisor:turn-file-closed',
   // App Advisor watcher channels.

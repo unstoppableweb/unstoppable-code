@@ -41,3 +41,5 @@ export {
 export { createChannelTranscriptReadClient } from './transcript-reads';
 export type { WireFileTreeRoot } from './wire';
 export { languageForPath } from './projections';
+// The Bots rail's hover card on web reads Bot chat lists (CAN-10656).
+export { APP_ADVISOR_CHATS_MAX_ENTRIES } from './orchestrator';

@@ -73,6 +73,10 @@ jest.mock('../lib/github-poller', () => ({
   isPrHookActiveForRepo: jest.fn(() => false),
   suspendTrackingForE2e: jest.fn(),
 }));
+jest.mock('../lib/main-process-logging', () => ({
+  ...jest.requireActual<object>('../lib/main-process-logging'),
+  logMainProcessWarn: jest.fn(),
+}));
 jest.mock('../lib/github-client', () => ({
   getGitHubClient: jest.fn(() => ({})),
 }));
@@ -93,7 +97,12 @@ import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../canopy-runtime/desktop-runtime';
-import { enqueueFastRefresh, requestRefresh } from '../lib/github-poller';
+import {
+  enqueueFastRefresh,
+  requestRefresh,
+  setForegroundWorktree,
+} from '../lib/github-poller';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
 import { registerPrWatchLedgerRouteSuite } from './pr-watch-ledger-route-suite';
 
@@ -1770,3 +1779,41 @@ registerGitHubRepositoriesRouteSuite({
 });
 // CAN-9912 L6 P0: the poller's refresh ledger goes to core-daemon only.
 registerPrWatchLedgerRouteSuite();
+
+// CAN-9912 L6: the renderer fires github:set-foreground-worktree without
+// awaiting it, so a core-daemon refusal resolves void and logs once per change.
+it('resolves github:set-foreground-worktree when core-daemon refuses, logging once per change', async () => {
+  const handler = mockHandlers.get(IPC_CHANNELS.githubSetForegroundWorktree);
+  if (!handler) throw new Error('github:set-foreground-worktree is missing.');
+  const select = jest.mocked(setForegroundWorktree);
+  const warn = jest.mocked(logMainProcessWarn);
+  warn.mockClear();
+  const request = { projectId: SINGLE, worktreeId: worktreeUuid('focus') };
+  try {
+    select.mockRejectedValue(new Error('daemon latched'));
+    for (let call = 0; call < 3; call += 1) {
+      await expect(handler({}, request)).resolves.toBeUndefined();
+    }
+    await expect(
+      handler({}, { projectId: null, worktreeId: null }),
+    ).resolves.toBeUndefined();
+    expect(select).toHaveBeenCalledWith(SINGLE, request.worktreeId);
+    expect(select).toHaveBeenCalledWith(null, null);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('core-daemon'), {
+      error: 'daemon latched',
+    });
+
+    select.mockRejectedValue(new Error('data root mismatch'));
+    await expect(handler({}, request)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(2);
+
+    select.mockResolvedValue(undefined);
+    await expect(handler({}, request)).resolves.toBeUndefined();
+    select.mockRejectedValue(new Error('data root mismatch'));
+    await expect(handler({}, request)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(3);
+  } finally {
+    select.mockReset();
+  }
+});

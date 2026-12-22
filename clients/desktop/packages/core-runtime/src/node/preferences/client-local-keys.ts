@@ -23,6 +23,8 @@ export const CLIENT_LOCAL_PREFERENCE_KEYS = [
   'sidebarOrchestratorCollapsed',
   'appAdvisorNavCollapsed',
   'sidebarSectionLayout',
+  'sidebarPinnedChatOrder',
+  'sidebarBotOrder',
   'worktreePanelPercent',
   'kanbanWorktreePanelPercent',
   'activityPanelExpanded',

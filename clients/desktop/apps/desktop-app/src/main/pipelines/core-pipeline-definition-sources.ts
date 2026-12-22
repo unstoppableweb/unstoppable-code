@@ -109,6 +109,7 @@ import {
   readPublicPipelineShareRemote,
   removePackageInstall,
 } from './pipeline-package-service';
+import type { PipelinePackageRetirementReplay } from './pipeline-package-install-store';
 import {
   getUserPipelineOwner,
   isLocalUserPipeline,
@@ -857,10 +858,7 @@ export async function installSharedPipeline(
       },
       (effect) => intent.noteReceipt(id, effect),
     );
-    if (write.replaces) {
-      await intent.noteInstallRecord(id, null);
-      await removePackageInstall(id);
-    }
+    if (write.replaces) await intent.removeInstallRecord(id);
     const receiptBoundary = importBoundary?.receipt;
     const commitReceiptCiphertext = receiptBoundary
       ? await sealCommittedImportReceipt(intent.id, {
@@ -1188,9 +1186,17 @@ export async function assertWritableContext(
 }
 
 /** Desktop effects of a saved user definition: an edit drops its stale package install record. */
-export function applyUserPipelineSaveEffects(editedId: string | null): void {
-  if (editedId !== null) dropPackageInstallInBackground(editedId);
-  notifyDesktopInventoryChanged(['pipelines']);
+export async function applyUserPipelineSaveEffects(
+  editedId: string | null,
+  /** CAN-9910: a keyed edit retires only its pre-commit bound row. */
+  replay?: PipelinePackageRetirementReplay,
+): Promise<void> {
+  try {
+    if (editedId !== null)
+      await dropPackageInstallInBackground(editedId, replay);
+  } finally {
+    notifyDesktopInventoryChanged(['pipelines']);
+  }
 }
 
 /**
@@ -1200,6 +1206,8 @@ export function applyUserPipelineSaveEffects(editedId: string | null): void {
  */
 export async function applyUserPipelineDeleteEffects(
   definitionId: string,
+  /** CAN-9910: a keyed delete retires only its pre-commit bound row. */
+  replay?: PipelinePackageRetirementReplay,
 ): Promise<void> {
   // CAN-7347: a start that still holds a copy of it is refused.
   noteDefinitionRemoved(definitionId, 'deleted');
@@ -1207,7 +1215,16 @@ export async function applyUserPipelineDeleteEffects(
   // The subscription ledger names every share this copy came from, even
   // after a local edit dropped its package record.
   recordSharedItemLocalUninstall({ kind: 'pipeline', localId: definitionId });
-  dropPackageInstallInBackground(definitionId);
+  // A detach marker that could not be saved is reported after the other
+  // effects of the delete have run.
+  const detachFailure = await dropPackageInstallInBackground(
+    definitionId,
+    replay,
+  ).then(
+    () => undefined,
+    (error: unknown) =>
+      error instanceof Error ? error : new Error(String(error)),
+  );
   retireDeletedUserWorkflowChatScopesInBackground(definitionId);
   notifyDesktopInventoryChanged(['pipelines']);
   await deletePipelinePluginCollectionPreferences(
@@ -1218,6 +1235,7 @@ export async function applyUserPipelineDeleteEffects(
     },
     'electron_main',
   );
+  if (detachFailure) throw detachFailure;
 }
 
 export async function assertPersonalProjectCopy(
@@ -1624,7 +1642,7 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
       } catch (error) {
         const failures = [errorMessage(error)];
         try {
-          await removePackageInstall(copy.definitionId);
+          await removePackageInstall(copy.definitionId, record);
         } catch (undoError) {
           failures.push(errorMessage(undoError));
         }
@@ -1670,13 +1688,13 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
       const boundary = pipelineUpsertBoundaryContext.getStore();
       if (!boundary) {
         const written = await currentWriter().upsert(write, context);
-        applyUserPipelineSaveEffects(write.definitionId);
+        await applyUserPipelineSaveEffects(write.definitionId);
         return written;
       }
       const targetId = write.definitionId ?? write.createId;
       if (!targetId) {
         const written = await currentWriter().upsert(write, context);
-        applyUserPipelineSaveEffects(write.definitionId);
+        await applyUserPipelineSaveEffects(write.definitionId);
         return written;
       }
       const isCreate = write.definitionId === null;
@@ -1797,7 +1815,7 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
             };
           },
         }).upsert(write, context);
-        applyUserPipelineSaveEffects(write.definitionId);
+        await applyUserPipelineSaveEffects(write.definitionId);
         return written;
       } catch (error) {
         if (intentPrepared && !touchedDisk) {

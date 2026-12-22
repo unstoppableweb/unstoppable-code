@@ -176,12 +176,18 @@ export function createCoreArchiveAdapter(
           'core.archive.container.update',
         );
         if (projection) return answerWorkspaceLifecycleProjection(projection);
+        // The preimage is produced under the archive locks by this host,
+        // never accepted from a dispatcher caller.
+        if (params.prepared !== undefined)
+          throw notServed('prepared', 'Archive preparation is internal.');
         if (params.expectedRevision !== undefined)
           throw notServed(
             'expectedRevision',
             'This desktop keeps no revision per archived container.',
           );
         return updates.run(context, params, async () => {
+          // Keep the direct caller's typed not-found result. The host then
+          // prepares the exact target for the daemon under the archive locks.
           await containerOf(host, params.workspaceId, params.archiveId);
           return {
             container: toArchiveContainerSummary(

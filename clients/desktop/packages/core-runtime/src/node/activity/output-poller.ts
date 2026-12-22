@@ -439,7 +439,12 @@ export function createCoreActivityOutputPollingModule(
             'core.activity.outputPolling.stop'
           ],
       },
-      streams: CORE_ACTIVITY_STREAM_DEFINITIONS,
+      streams: {
+        'core.activity.outputPolling.events':
+          CORE_ACTIVITY_STREAM_DEFINITIONS[
+            'core.activity.outputPolling.events'
+          ],
+      },
     },
     handlers: {
       queries: {},

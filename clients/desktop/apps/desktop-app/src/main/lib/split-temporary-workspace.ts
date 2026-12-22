@@ -534,7 +534,7 @@ export interface SplitTemporaryWorkspaceExecutionHooks {
   /** Consumes approval against the exact locked plan execution will follow. */
   consumeDestructiveApproval?: (
     preview: SplitTemporaryWorkspacePreviewResponse,
-  ) => void;
+  ) => void | Promise<void>;
   liveServices?: WorktreeArchiveLiveServices;
   /**
    * Fired once per split destination worktree after its checkout move lands
@@ -1379,7 +1379,7 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
       analysis,
       destinations,
     );
-    hooks?.consumeDestructiveApproval?.(preparedPreview.response);
+    await hooks?.consumeDestructiveApproval?.(preparedPreview.response);
     const rootAction: 'archive' | 'delete' =
       request.rootAction === 'archive' ? 'archive' : 'delete';
     const rootPresent = preparedPreview.response.root.present;

@@ -1,3 +1,4 @@
+import type * as PackageInstallDaemonRouteHelper from '../helpers/package-install-daemon-route';
 import type * as ArchiveRoute from '../../lib/daemon-automation-run-route';
 import type * as ArchiveReadModule from '@canopy/core-runtime/node/automation/run-list';
 import type * as ArchiveProtocol from '@canopy/protocol/canopy-core';
@@ -27,6 +28,8 @@ import {
   listStoredPipelines,
 } from '@canopy/execution-engine/pipelines/store';
 import type * as C9910CoreClientOutcome from '@canopy/core-client/outcome';
+import type { PipelineAgentAuthor } from '@canopy/execution-engine/types/pipeline';
+import type { SharedArtifactPublisher } from '../../shared-artifacts/publish';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
@@ -35,6 +38,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -87,6 +91,8 @@ import { CanopyClientError } from '@canopy/core-client';
 import * as directoryFlush from '@canopy/core-platform/directory-flush';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import type * as CoreRuntimeStorage from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type * as PipelineDefinitionsLegacyStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
@@ -215,10 +221,12 @@ import type * as PromptBridge from '../../approvals/prompt-bridge';
 import { refusesNativeChatDispatch } from '../../automations/native-chat-dispatch';
 import {
   REVIEW_HOLD_ACTION_MESSAGE,
+  REVIEW_HOLD_CHANGED_MESSAGE,
   REVIEW_HOLD_DELETE_MESSAGE,
   REVIEW_HOLD_MOVE_MESSAGE,
   REVIEW_HOLD_OWN_RUN_MESSAGE,
   REVIEW_HOLD_OWN_TURN_ON_MESSAGE,
+  REVIEW_HOLD_REVIEW_FIRST_MESSAGE,
   REVIEW_HOLD_RUN_MESSAGE,
   REVIEW_HOLD_SAVE_MESSAGE,
   REVIEW_HOLD_TURN_ON_MESSAGE,
@@ -237,6 +245,8 @@ import {
   checkBotTemplateSnapshot,
 } from '@canopy/protocol/bots/bot-templates';
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
+import type * as PipelinePackageInstallStore from '../../pipelines/pipeline-package-install-store';
+import type * as PipelinePackageRoute from '../../lib/daemon-pipeline-package-route';
 import { getBotRegistryStore } from '../../bots/store-runtime';
 import {
   isBotId,
@@ -248,10 +258,12 @@ import {
   getStoredPipelineBySource,
   writeProjectPipelineRemoteMetadata,
 } from '../../pipelines/pipeline-service';
+import { findCapabilityPackageInstallByOwner } from '../../pipelines/pipeline-package-install-store';
 import {
-  findCapabilityPackageInstallByOwner,
   upsertCapabilityPackageInstall,
-} from '../../pipelines/pipeline-package-install-store';
+  removePipelinePackageInstall,
+  upsertPipelinePackageInstall,
+} from '../helpers/package-install-writer';
 import {
   getAutomationsFilePath,
   getPipelineAssetsDir,
@@ -370,6 +382,15 @@ async function pollUntil(done: () => Promise<boolean>): Promise<boolean> {
   return false;
 }
 
+// CAN-9910 (Audit #430): install ledger writes go to the daemon; served
+// here in process by the same locked writer.
+jest.mock('../../lib/daemon-pipeline-package-route', () =>
+  jest
+    .requireActual<
+      typeof PackageInstallDaemonRouteHelper
+    >('../helpers/package-install-daemon-route')
+    .packageInstallRouteInProcess(),
+);
 jest.mock('../../lib/daemon-automation-store-route', () =>
   jest.requireActual<typeof AutomationDaemon>('../helpers/automation-daemon'),
 );
@@ -398,9 +419,26 @@ jest.mock('@canopy/core-runtime/storage', () => {
   >(
     '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage',
   );
+  // CAN-6995: the compiled rows also hand chat storage to core-daemon. The
+  // in-process host these goldens use keeps its chats, so the two chat
+  // writer rows are unlisted too. Lazy: the hosting module reads these rows
+  // while it loads.
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
   return {
     ...actual,
-    STORAGE_OWNERSHIP: legacyPipelineDefinitionRows(actual.STORAGE_OWNERSHIP),
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const chatWriters: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).CHAT_STORAGE_WRITER_NAMESPACES,
+        );
+        inProcess = legacyPipelineDefinitionRows(
+          actual.STORAGE_OWNERSHIP,
+        ).filter((row) => !chatWriters.has(row.id));
+      }
+      return inProcess;
+    },
     assertAdmittedWriter: (
       ...args: Parameters<typeof actual.assertAdmittedWriter>
     ): void => {
@@ -1872,6 +1910,161 @@ describe('agent saves of new-chat plugins', () => {
 });
 
 describe('first ownership of a legacy workflow (CAN-9910 O3b)', () => {
+  it('refuses Duplicate before committing a hidden copy whose schedule inputs cannot be read (O3a-R)', async () => {
+    const { workflowPageDuplicateRefusal, WORKFLOW_DUPLICATE_FAILED } =
+      await import('../../automations/workflow-schedules');
+    const { getUserPipelineOwner } =
+      await import('../../pipelines/pipeline-owner-policy');
+    const path = getPipelineLocalMetadataFilePath();
+    const before = existsSync(path) ? readFileSync(path) : undefined;
+    try {
+      writeFileSync(
+        path,
+        JSON.stringify({
+          version: 1,
+          entries: {
+            [`stored:user:${world.userPipelineId}`]: {
+              owner: 'personal',
+              agentHidden: true,
+              lastScheduleValues: { inputs: { text: 'x'.repeat(70_000) } },
+            },
+          },
+        }),
+      );
+      await expect(getUserPipelineOwner(world.userPipelineId)).resolves.toBe(
+        'personal',
+      );
+      await expect(
+        workflowPageDuplicateRefusal(world.userPipelineId),
+      ).resolves.toBe(WORKFLOW_DUPLICATE_FAILED);
+    } finally {
+      if (before) writeFileSync(path, before);
+      else rmSync(path, { force: true });
+    }
+  });
+
+  it('keeps an unresolved automation marker hidden after interrupted cleanup', async () => {
+    const { agentHiddenOwnedPipelineIds } =
+      await import('../../automations/owned-pipeline');
+    const access = await import('../../lib/app-advisor-project-agent-access');
+    const denied = jest
+      .spyOn(access, 'decideAppAdvisorAccessForCaller')
+      .mockResolvedValue({ allowed: false, reason: 'advisor_access_disabled' });
+    const read = jest
+      .spyOn(
+        jest.requireMock<typeof LocalMetadataClient>(
+          '../../pipelines/pipeline-local-metadata-client',
+        ),
+        'queryUserPipelineMetadata',
+      )
+      .mockResolvedValue({
+        readable: true,
+        entries: { left: { ownerAutomationId: 'deleted' } },
+      });
+    try {
+      await expect(
+        agentHiddenOwnedPipelineIds(['left', 'plain'], {
+          projectId: 'project',
+          worktreeId: 'worktree',
+        }),
+      ).resolves.toEqual(new Set(['left']));
+    } finally {
+      read.mockRestore();
+      denied.mockRestore();
+    }
+  });
+
+  it('refuses pipelines:save and pipelines:execute owner selection when the owner session cannot read metadata', async () => {
+    const route =
+      await import('../../canopy-runtime/daemon-pipeline-definition-route');
+    const actual = jest.requireActual<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const client = jest.requireMock<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const id = await world.saveUserPipeline(
+      GOLDEN_USER_PIPELINE_YAML,
+      'unavailable-owner-read',
+    );
+    const query = jest
+      .fn()
+      .mockRejectedValue(new Error('Daemon disconnected.'));
+    const owner = jest
+      .spyOn(route, 'desktopDefinitionOwnerClient')
+      .mockResolvedValue({
+        query,
+        instruction: jest.fn(),
+        manifest: {
+          has: () => true,
+          operations: new Set(['core.pipeline.definition.metadata.read']),
+          streams: new Set<string>(),
+          events: new Set<string>(),
+          schemaRevisions: new Map([
+            ['core.pipeline.definition.metadata.read', 2],
+          ]),
+        },
+      });
+    const read = jest
+      .spyOn(client, 'queryUserPipelineMetadata')
+      .mockImplementation(actual.queryUserPipelineMetadata);
+    const update = jest.spyOn(client, 'updateUserPipelineMetadata');
+    try {
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE, {
+          id,
+          name: 'Blocked save',
+          description: '',
+          icon: '',
+          content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+        }),
+      ).resolves.toMatchObject({ success: false });
+      expect(query).toHaveBeenCalledWith(
+        'core.pipeline.definition.metadata.read',
+        { definitionIds: [id], projection: 'ownership' },
+      );
+      const { backgroundExecutionDeniedMessage } =
+        await import('@canopy/execution-engine/lib/automation-context-copy');
+      const { resolveExecutionOwnerContext } =
+        await import('../../pipelines/pipeline-owner-policy');
+      const background =
+        await import('../../services/background-execution-context');
+      const enabled = jest
+        .spyOn(background, 'backgroundExecutionContextEnabled')
+        .mockReturnValue(true);
+      try {
+        query.mockClear();
+        await expect(
+          resolveExecutionOwnerContext({
+            explicit: undefined,
+            captured: undefined,
+            scope: 'global',
+            parentExecutionId: undefined,
+            projectId: undefined,
+            worktreeId: undefined,
+            userPipelineId: id,
+            person: { requestedOwner: 'personal' },
+          }),
+        ).resolves.toEqual({
+          refusal: backgroundExecutionDeniedMessage('unknown-provenance'),
+        });
+        expect(query).toHaveBeenCalledWith(
+          'core.pipeline.definition.metadata.read',
+          { definitionIds: [id], projection: 'ownership' },
+        );
+      } finally {
+        enabled.mockRestore();
+      }
+      expect(update).not.toHaveBeenCalled();
+      expect(getStoredPipeline(id).data?.info.revision).toBe(1);
+    } finally {
+      update.mockRestore();
+      read.mockRestore();
+      owner.mockRestore();
+      deleteStoredPipeline(id);
+    }
+  });
+
   it('refuses both first-use paths when the daemon is unavailable, without a local write', async () => {
     const {
       getUserPipelineOwner,
@@ -2132,6 +2325,52 @@ describe('first ownership of a legacy workflow (CAN-9910 O3b)', () => {
       recordUserPipelineOwner(id, 'org:11111111-2222-4333-8444-555555555555');
       expect(readUserPipelineLocalRunOwner(id)).toBe('personal');
     } finally {
+      deleteStoredPipeline(id);
+    }
+  });
+
+  it('reports an unreadable approval during reinstall rollback (O3a-R)', async () => {
+    const { recordInstalledPipelineOwner } =
+      await import('../../pipelines/pipeline-package-service');
+    const id = await world.saveUserPipeline(
+      GOLDEN_USER_PIPELINE_YAML,
+      'rollback-owner-read',
+    );
+    const client = jest.requireMock<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const read = jest
+      .spyOn(client, 'queryUserPipelineMetadata')
+      .mockResolvedValueOnce({
+        readable: true,
+        entries: {
+          [id]: {
+            owner: 'personal',
+            personApprovedDigest: { contentHash: 'approved', revision: 1 },
+          },
+        },
+      })
+      .mockResolvedValue({ readable: false, entries: {} });
+    const rollbacks: Array<(revision: number) => Promise<void>> = [];
+    try {
+      await recordInstalledPipelineOwner(
+        id,
+        false,
+        {
+          check: () => Promise.resolve(),
+          onRollback: jest.fn(),
+          onOwnerRollback: (undo) => {
+            rollbacks.push(undo);
+          },
+        },
+        1,
+      );
+      expect(rollbacks).toHaveLength(1);
+      await expect(rollbacks[0](1)).rejects.toThrow(
+        'The previous workflow metadata could not be confirmed.',
+      );
+    } finally {
+      read.mockRestore();
       deleteStoredPipeline(id);
     }
   });
@@ -3745,6 +3984,58 @@ describe('workflow trigger (CAN-5782)', () => {
   });
 });
 
+/**
+ * CAN-10697: the workflow text checksum the Workflow page's read of
+ * `pipelineId` reports, as the page sends it back.
+ */
+async function shownWorkflowText(
+  pipelineId: string,
+): Promise<string | undefined> {
+  const read = await invokeIpc(PIPELINE_CHANNELS.GET, pipelineId);
+  if (
+    typeof read !== 'object' ||
+    read === null ||
+    !('data' in read) ||
+    typeof read.data !== 'object' ||
+    read.data === null ||
+    !('info' in read.data) ||
+    typeof read.data.info !== 'object' ||
+    read.data.info === null ||
+    !('textChecksum' in read.data.info)
+  )
+    return undefined;
+  const { textChecksum } = read.data.info;
+  return typeof textChecksum === 'string' ? textChecksum : undefined;
+}
+
+/**
+ * CAN-10514: the person's turn-on from the editor, which names the stored
+ * revision it showed. CAN-10697: a workflow's schedule, from its page, also
+ * names the workflow text the page read.
+ */
+async function reviewedTurnOn(id: string): Promise<{
+  id: string;
+  enabled: true;
+  reviewedRevision?: string;
+  reviewedWorkflowText?: string;
+}> {
+  const stored = (await getAutomationsService().allActivities()).find(
+    (entry) => entry.id === id,
+  );
+  const workflowText =
+    stored?.action.type === 'worktree_pipeline'
+      ? await shownWorkflowText(stored.action.pipelineId)
+      : undefined;
+  return {
+    id,
+    enabled: true,
+    reviewedRevision: stored?.updatedAt,
+    ...(workflowText === undefined
+      ? {}
+      : { reviewedWorkflowText: workflowText }),
+  };
+}
+
 describe('workflow schedules (CAN-5782)', () => {
   const SCHEDULED_YAML = [
     'pipeline:',
@@ -4207,6 +4498,1656 @@ describe('workflow schedules (CAN-5782)', () => {
       } finally {
         refused.mockRestore();
         await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    // CAN-9910: an update's package write runs for real (the ledger write
+    // and its release); only the package download and cache are skipped.
+    const digestOf = (letter: string): string => `pp:v1:${letter.repeat(43)}`;
+    const pipelineRow = (
+      localPipelineId: string,
+      letter: string,
+    ): {
+      owner: { kind: 'pipeline'; localPipelineId: string };
+      pipelineContentHash: string;
+      packageDigest: string;
+      installedAt: string;
+    } => ({
+      owner: { kind: 'pipeline', localPipelineId },
+      pipelineContentHash: hashPipelinePackageYaml(sharedYaml(localPipelineId)),
+      packageDigest: digestOf(letter),
+      installedAt: '2026-11-28T00:00:00.000Z',
+    });
+    type LedgerRow = Parameters<typeof upsertCapabilityPackageInstall>[1];
+    type LedgerOwner = Parameters<
+      typeof PipelinePackageInstallStore.findCapabilityPackageInstallByOwner
+    >[1];
+    const ledgerOps = async (): Promise<{
+      route: typeof PipelinePackageRoute;
+      put: (row: LedgerRow) => Promise<void>;
+      get: (owner: LedgerOwner) => Promise<LedgerRow | null>;
+    }> => {
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const route = await import('../../lib/daemon-pipeline-package-route');
+      return {
+        route,
+        put: (row) => upsertCapabilityPackageInstall(installsPath(), row),
+        get: (owner) =>
+          installStore.findCapabilityPackageInstallByOwner(
+            dirname(installsPath()),
+            owner,
+          ),
+      };
+    };
+    /** Runs the update's real package write for the share's digest. */
+    const realPackageWrite = (): jest.SpiedFunction<
+      typeof PipelinePackageService.installAutomationCapabilityPackage
+    > =>
+      jest
+        .spyOn(packageService, 'installAutomationCapabilityPackage')
+        .mockImplementation((input, options) =>
+          packageService.writeAutomationCapabilityPackageInstall(
+            {
+              owner: {
+                kind: 'automation',
+                localAutomationId: input.localAutomationId,
+              },
+              originExternalId: input.remoteId,
+              pipelineContentHash: hashPipelinePackageYaml(
+                sharedYaml('second'),
+              ),
+              packageDigest: input.packageRef.digest,
+              installedAt: '2026-12-17T00:00:00.000Z',
+            },
+            options,
+          ),
+        );
+    /** Installs the copy with an old pin `C` and one workflow linked to it. */
+    const seedOldPin = async (
+      ops: Awaited<ReturnType<typeof ledgerOps>>,
+    ): Promise<{
+      scheduleId: string;
+      pipelineId: string;
+      oldPin: LedgerRow;
+    }> => {
+      const scheduleId = installedId(
+        await install(share('first', '0 9 * * 1-5')),
+      );
+      const pipelineId = bundledId(scheduleId);
+      const oldPin: LedgerRow = {
+        owner: { kind: 'automation', localAutomationId: scheduleId },
+        originExternalId: 'golden-shared-automation',
+        pipelineContentHash: hashPipelinePackageYaml(sharedYaml('first')),
+        packageDigest: digestOf('C'),
+        installedAt: '2026-11-28T00:00:00.000Z',
+      };
+      await ops.put(oldPin);
+      await ops.put(pipelineRow('golden-linked-workflow', 'C'));
+      return { scheduleId, pipelineId, oldPin };
+    };
+    const linkedWorkflow: LedgerOwner = {
+      kind: 'pipeline',
+      localPipelineId: 'golden-linked-workflow',
+    };
+
+    /**
+     * The update's package write (a compare-and-swap) commits and its reply
+     * is lost; `after` runs once it committed.
+     */
+    const lostReplyWrite = (
+      ops: Awaited<ReturnType<typeof ledgerOps>>,
+      after: () => Promise<void> = () => Promise.resolve(),
+    ): jest.SpiedFunction<
+      typeof PipelinePackageRoute.restorePackageInstallInDaemon
+    > => {
+      const swap = ops.route.restorePackageInstallInDaemon;
+      return jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockImplementationOnce(async (owner, expected, replacement) => {
+          expect(await swap(owner, expected, replacement)).toBe(true);
+          await after();
+          throw new Error('The background service is unavailable.');
+        });
+    };
+
+    it("puts the package pin back with the schedule when an update's package write committed but its reply was lost, and keeps the old package's workflows linked (CAN-9910)", async () => {
+      const ops = await ledgerOps();
+      const lostReply = lostReplyWrite(ops);
+      const write = realPackageWrite();
+      let scheduleId = '';
+      let pipelineId = '';
+      try {
+        const seeded = await seedOldPin(ops);
+        ({ scheduleId, pipelineId } = seeded);
+        const scheduleBefore = storedSchedule(scheduleId);
+        expect(
+          await install(share('second', '0 10 * * 1-5', true), scheduleId),
+        ).toMatchObject({
+          ok: false,
+          error: 'The background service is unavailable.',
+        });
+        expect(lostReply).toHaveBeenCalled();
+        expect({
+          ...storedSchedule(scheduleId),
+          updatedAt: scheduleBefore?.updatedAt,
+        }).toEqual(scheduleBefore);
+        expect(await ops.get(seeded.oldPin.owner)).toEqual(seeded.oldPin);
+        // The failed write released nothing: the old package keeps its link.
+        expect(await ops.get(linkedWorkflow)).toEqual(
+          pipelineRow('golden-linked-workflow', 'C'),
+        );
+      } finally {
+        write.mockRestore();
+        lostReply.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it('never overwrites a newer pin a concurrent update wrote when it rolls back, and a refused put-back fails closed (restored: false, CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      let newerPin: LedgerRow | undefined;
+      let newerOwner: LedgerOwner = linkedWorkflow;
+      // The write commits, a concurrent update then pins D, and the reply
+      // is lost: the put-back is refused (restored: false).
+      const raced = lostReplyWrite(ops, async () => {
+        const current = await ops.get(newerOwner);
+        if (!current) throw new Error('The write did not land.');
+        newerPin = {
+          ...current,
+          packageDigest: digestOf('D'),
+          installedAt: '2026-12-17T00:00:01.000Z',
+        } as LedgerRow;
+        await ops.put(newerPin);
+      });
+      const write = realPackageWrite();
+      let scheduleId = '';
+      let pipelineId = '';
+      try {
+        const seeded = await seedOldPin(ops);
+        ({ scheduleId, pipelineId } = seeded);
+        newerOwner = seeded.oldPin.owner;
+        const scheduleBefore = storedSchedule(scheduleId);
+        const failed = await install(
+          share('second', '0 10 * * 1-5', true),
+          scheduleId,
+        );
+        expect(failed).toMatchObject({
+          ok: false,
+          rollbackFailures: expect.arrayContaining([
+            expect.objectContaining({
+              message: expect.stringContaining(
+                'The capability package install was not put back',
+              ) as unknown,
+            }),
+          ]) as unknown,
+        });
+        expect(newerPin).toBeDefined();
+        expect(await ops.get(seeded.oldPin.owner)).toEqual(newerPin);
+        // Not counted as put back: the old schedule is not restored over a
+        // pin it does not name, and the schedule is off.
+        const after = storedSchedule(scheduleId);
+        expect(after?.schedule).not.toEqual(scheduleBefore?.schedule);
+        expect(after?.workflowProvenance).not.toEqual(
+          scheduleBefore?.workflowProvenance,
+        );
+        expect(after?.enabled).toBe(false);
+      } finally {
+        write.mockRestore();
+        raced.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it('never rolls back a competing write after three definitive refusals (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const { scheduleId, pipelineId, oldPin } = await seedOldPin(ops);
+      const swap = ops.route.restorePackageInstallInDaemon;
+      const write = realPackageWrite();
+      let winningPin: LedgerRow | null = null;
+      let attempts = 0;
+      const race = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockImplementation(async (owner, expected, replacement) => {
+          attempts++;
+          if (
+            attempts <= 3 &&
+            replacement &&
+            replacement.distributionMode !== 'definition_only'
+          ) {
+            winningPin =
+              attempts === 3
+                ? replacement
+                : {
+                    ...replacement,
+                    packageDigest: digestOf(attempts === 1 ? 'D' : 'E'),
+                  };
+            await ops.put(winningPin);
+          }
+          return swap(owner, expected, replacement);
+        });
+      try {
+        expect(
+          await install(share('second', '0 10 * * 1-5', true), scheduleId),
+        ).toMatchObject({ ok: false });
+        expect(winningPin).not.toBeNull();
+        expect(await ops.get(oldPin.owner)).toEqual(winningPin);
+        expect(storedSchedule(scheduleId)?.enabled).toBe(false);
+      } finally {
+        race.mockRestore();
+        write.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it('reads the pin it replaces under the ledger lock, so two overlapping updates never make an undo restore the wrong old pin (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const find = installStore.findCapabilityPackageInstallByOwner;
+      let scheduleId = '';
+      let pipelineId = '';
+      let overlapping: LedgerRow | undefined;
+      // Another update pins D just after this update read the automation's
+      // row, and before its own package write lands.
+      const overlap = jest
+        .spyOn(installStore, 'findCapabilityPackageInstallByOwner')
+        .mockImplementation(async (path, owner) => {
+          const read = await find(path, owner);
+          if (
+            overlapping === undefined &&
+            owner.kind === 'automation' &&
+            owner.localAutomationId === scheduleId &&
+            read !== null
+          ) {
+            overlapping = {
+              ...read,
+              packageDigest: digestOf('D'),
+              installedAt: '2026-12-17T00:00:03.000Z',
+            } as LedgerRow;
+            await ops.put(overlapping);
+          }
+          return read;
+        });
+      // The update's later step fails after its package write landed.
+      const write = jest
+        .spyOn(packageService, 'installAutomationCapabilityPackage')
+        .mockImplementation(async (input, options) => {
+          await packageService.writeAutomationCapabilityPackageInstall(
+            {
+              owner: {
+                kind: 'automation',
+                localAutomationId: input.localAutomationId,
+              },
+              originExternalId: input.remoteId,
+              pipelineContentHash: hashPipelinePackageYaml(
+                sharedYaml('second'),
+              ),
+              packageDigest: input.packageRef.digest,
+              installedAt: '2026-12-17T00:00:00.000Z',
+            },
+            options,
+          );
+          throw new Error('A later install step failed.');
+        });
+      try {
+        overlap.mockClear();
+        const seeded = await seedOldPin(ops);
+        ({ scheduleId, pipelineId } = seeded);
+        expect(
+          await install(share('second', '0 10 * * 1-5', true), scheduleId),
+        ).toMatchObject({ ok: false, error: 'A later install step failed.' });
+        expect(overlapping).toBeDefined();
+        // The undo puts back D, the pin its write replaced, not the stale C.
+        expect(await ops.get(seeded.oldPin.owner)).toEqual(overlapping);
+      } finally {
+        write.mockRestore();
+        overlap.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it.each(['unchanged', 'repaired', 'settled'])(
+      'holds the retained workflow off until the disable lands or a repaired revision supersedes it (%s, CAN-9910)',
+      async (scenario) => {
+        const repaired = scenario === 'repaired';
+        const ops = await ledgerOps();
+        const store = await import('../../lib/daemon-automation-store-route');
+        const hold =
+          await import('../../automations/schedule-fail-closed-hold');
+        const commit = store.commitAutomationState;
+        // The write commits and its reply is lost; from then on the
+        // background service is unreachable, for the ledger and the schedule
+        // store alike, until the test brings it back.
+        let unreachable = false;
+        const unavailable = new Error('The background service is unavailable.');
+        const swap = ops.route.restorePackageInstallInDaemon;
+        const ledger = jest
+          .spyOn(ops.route, 'restorePackageInstallInDaemon')
+          .mockImplementation(async (owner, expected, replacement) => {
+            if (unreachable) throw unavailable;
+            expect(await swap(owner, expected, replacement)).toBe(true);
+            unreachable = true;
+            throw unavailable;
+          });
+        const schedules = jest
+          .spyOn(store, 'commitAutomationState')
+          .mockImplementation(async (input, edit) => {
+            if (unreachable) throw unavailable;
+            return commit(input, edit);
+          });
+        const write = realPackageWrite();
+        let scheduleId = '';
+        let pipelineId = '';
+        try {
+          const seeded = await seedOldPin(ops);
+          ({ scheduleId, pipelineId } = seeded);
+          expect(
+            await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+              id: scheduleId,
+              enabled: true,
+            }),
+          ).toMatchObject({ ok: true });
+          const scheduleBefore = storedSchedule(scheduleId);
+          expect(scheduleBefore?.enabled).toBe(true);
+          const failed = await install(
+            share('second', '0 10 * * 1-5', true),
+            scheduleId,
+          );
+          expect(failed).toMatchObject({
+            ok: false,
+            rollbackFailures: expect.arrayContaining([
+              expect.objectContaining({
+                message: expect.stringContaining(
+                  'The capability package install was not put back',
+                ) as unknown,
+              }),
+            ]) as unknown,
+          });
+          // The schedule can't be saved off while the service is away; the
+          // hold here keeps it from running all the same.
+          expect(hold.isScheduleHeldFailClosed(scheduleId)).toBe(true);
+          expect(
+            await getAutomationsService().runNow({ id: scheduleId }),
+          ).toEqual({
+            ok: false,
+            error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          });
+          // The workflow the schedule runs was not reverted under it.
+          expect(
+            readFileSync(
+              getStoredPipelinePath(bundledId(scheduleId)).data ?? '',
+              'utf8',
+            ),
+          ).toContain('echo second');
+          unreachable = false;
+          if (scenario === 'settled') {
+            // An in-flight run can finish while the daemon is reconnecting.
+            // Its timestamp advances, but the schedule and failing pin remain.
+            ledger.mockRestore();
+            await ops.put({
+              ...seeded.oldPin,
+              installedAt: new Date().toISOString(),
+            });
+            const scheduler = getAutomationsService() as unknown as {
+              ensureFile(): Promise<{ activities: ScheduledActivity[] }>;
+              applyRunResult(
+                activity: ScheduledActivity,
+                run: Partial<ScheduledActivityRun>,
+              ): void;
+              persistAndNotify(file: {
+                activities: ScheduledActivity[];
+              }): Promise<void>;
+            };
+            const file = await scheduler.ensureFile();
+            const current = file.activities.find(
+              (item) => item.id === scheduleId,
+            );
+            if (!current) throw new Error('Missing schedule');
+            scheduler.applyRunResult(current, {
+              status: 'success',
+              scheduledFor: current.updatedAt,
+            });
+            await scheduler.persistAndNotify(file);
+          }
+          if (repaired) {
+            ledger.mockRestore();
+            expect(
+              await install(share('third', '0 11 * * 1-5', true), scheduleId),
+            ).toMatchObject({ ok: true });
+            expect(
+              await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+                id: scheduleId,
+                enabled: true,
+              }),
+            ).toMatchObject({ ok: true });
+            expect(hold.isScheduleHeldFailClosed(scheduleId)).toBe(true);
+            expect(storedSchedule(scheduleId)?.enabled).toBe(true);
+          }
+          expect(
+            await pollUntil(async () =>
+              Promise.resolve(!hold.isScheduleHeldFailClosed(scheduleId)),
+            ),
+          ).toBe(true);
+          expect(storedSchedule(scheduleId)?.enabled).toBe(repaired);
+        } finally {
+          unreachable = false;
+          write.mockRestore();
+          ledger.mockRestore();
+          schedules.mockRestore();
+          await ops.route
+            .removePackageInstallInDaemon(linkedWorkflow)
+            .catch(() => undefined);
+          await cleanUp(scheduleId, pipelineId);
+        }
+      },
+    );
+
+    it('refuses runs while the rollback holds file is unreadable, and stops once it reads again (CAN-9910)', async () => {
+      const hold = await import('../../automations/schedule-fail-closed-hold');
+      const { getAutomationRollbackHoldsFilePath } =
+        await import('../../lib/paths');
+      const holdsPath = getAutomationRollbackHoldsFilePath();
+      mkdirSync(dirname(holdsPath), { recursive: true });
+      try {
+        hold.resetRollbackDisabledForTests();
+        writeFileSync(holdsPath, '{ not json');
+        await hold.whenRollbackDisabledLoaded();
+        expect(hold.isRollbackBlocked([], ['holds-read-pipeline'])).toBe(true);
+        // Still unreadable: still refused.
+        await hold.whenRollbackDisabledLoaded();
+        expect(hold.isRollbackBlocked([], ['holds-read-pipeline'])).toBe(true);
+        writeFileSync(
+          holdsPath,
+          `${JSON.stringify({ version: 1, entries: [] })}\n`,
+        );
+        await hold.whenRollbackDisabledLoaded();
+        expect(hold.isRollbackBlocked([], ['holds-read-pipeline'])).toBe(false);
+      } finally {
+        await hold.rollbackDisabledWritesSettledForTests();
+        hold.resetRollbackDisabledForTests();
+        rmSync(holdsPath, { force: true });
+      }
+    });
+
+    it('blocks sibling schedules and manual workflow runs during a rollback hold and disables siblings on failed rollback (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const store = await import('../../lib/daemon-automation-store-route');
+      const hold = await import('../../automations/schedule-fail-closed-hold');
+      const { startPipelineExecutionFromMain } =
+        await import('../../pipelines/pipeline-handlers');
+      const commit = store.commitAutomationState;
+      let unreachable = false;
+      const unavailable = new Error('The background service is unavailable.');
+      const swap = ops.route.restorePackageInstallInDaemon;
+      const ledger = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockImplementation(async (owner, expected, replacement) => {
+          if (unreachable) throw unavailable;
+          expect(await swap(owner, expected, replacement)).toBe(true);
+          unreachable = true;
+          throw unavailable;
+        });
+      const schedules = jest
+        .spyOn(store, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (unreachable) throw unavailable;
+          return commit(input, edit);
+        });
+      const write = realPackageWrite();
+      let scheduleId = '';
+      let siblingId = '';
+      let pipelineId = '';
+      try {
+        const seeded = await seedOldPin(ops);
+        ({ scheduleId, pipelineId } = seeded);
+        expect(
+          await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+            id: scheduleId,
+            enabled: true,
+          }),
+        ).toMatchObject({ ok: true });
+        const ownerSchedule = storedSchedule(scheduleId);
+        if (!ownerSchedule) throw new Error('Missing owner schedule');
+        const createdSibling = (await invokeIpc(
+          IPC_CHANNELS.automationsCreate,
+          {
+            name: 'Sibling schedule',
+            schedule: {
+              kind: 'cron',
+              expression: '0 12 * * 1-5',
+              timezone: 'local',
+            },
+            action: ownerSchedule.action,
+            enabled: true,
+          },
+        )) as { ok: boolean; error?: string; activity?: { id: string } };
+        expect(createdSibling).toMatchObject({ ok: true });
+        siblingId = createdSibling.activity?.id ?? '';
+        expect(siblingId.length).toBeGreaterThan(0);
+
+        const failed = await install(
+          share('second', '0 10 * * 1-5', true),
+          scheduleId,
+        );
+        expect(failed).toMatchObject({ ok: false });
+        expect(hold.isScheduleHeldFailClosed(scheduleId)).toBe(true);
+        expect(hold.isPipelineHeldFailClosed(pipelineId)).toBe(true);
+
+        // While held: sibling schedule Run now and manual workflow run are both blocked.
+        expect(await getAutomationsService().runNow({ id: siblingId })).toEqual(
+          {
+            ok: false,
+            error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          },
+        );
+        const workflowDoc = getStoredPipelineBySource('user', pipelineId).data
+          ?.content;
+        if (!workflowDoc) throw new Error('Missing workflow document');
+        expect(
+          await startPipelineExecutionFromMain({
+            pipeline: workflowDoc,
+            options: {
+              pipelineId,
+              scope: 'global',
+              initiationSource: 'user',
+              executionContext: 'personal',
+            },
+            getWindow: () => null,
+          }),
+        ).toEqual({
+          success: false,
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        });
+
+        // Once daemon recovers, both owner and enabled sibling are saved off.
+        unreachable = false;
+        expect(
+          await pollUntil(async () =>
+            Promise.resolve(!hold.isScheduleHeldFailClosed(scheduleId)),
+          ),
+        ).toBe(true);
+        expect(storedSchedule(scheduleId)?.enabled).toBe(false);
+        expect(storedSchedule(siblingId)?.enabled).toBe(false);
+
+        // Even after the active hold releases, manual Run now on owner/sibling
+        // and manual workflow runs stay refused until the owner is repaired.
+        expect(
+          await getAutomationsService().runNow({ id: scheduleId }),
+        ).toEqual({
+          ok: false,
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        });
+        expect(await getAutomationsService().runNow({ id: siblingId })).toEqual(
+          {
+            ok: false,
+            error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          },
+        );
+        expect(
+          await startPipelineExecutionFromMain({
+            pipeline: workflowDoc,
+            options: {
+              pipelineId,
+              scope: 'global',
+              initiationSource: 'user',
+              executionContext: 'personal',
+            },
+            getWindow: () => null,
+          }),
+        ).toEqual({
+          success: false,
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        });
+
+        // A restart forgets what this process noted; the record on disk
+        // keeps Run now, the sibling and the workflow refused.
+        await hold.rollbackDisabledWritesSettledForTests();
+        hold.resetRollbackDisabledForTests();
+        await hold.whenRollbackDisabledLoaded();
+        expect(
+          await getAutomationsService().runNow({ id: scheduleId }),
+        ).toEqual({
+          ok: false,
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        });
+        hold.resetRollbackDisabledForTests();
+        await hold.whenRollbackDisabledLoaded();
+        expect(await getAutomationsService().runNow({ id: siblingId })).toEqual(
+          {
+            ok: false,
+            error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          },
+        );
+        hold.resetRollbackDisabledForTests();
+        await hold.whenRollbackDisabledLoaded();
+        expect(
+          await startPipelineExecutionFromMain({
+            pipeline: workflowDoc,
+            options: {
+              pipelineId,
+              scope: 'global',
+              initiationSource: 'user',
+              executionContext: 'personal',
+            },
+            getWindow: () => null,
+          }),
+        ).toEqual({
+          success: false,
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        });
+      } finally {
+        unreachable = false;
+        write.mockRestore();
+        ledger.mockRestore();
+        schedules.mockRestore();
+        if (siblingId) {
+          await invokeIpc(IPC_CHANNELS.automationsDelete, {
+            id: siblingId,
+            keepPipeline: true,
+          }).catch(() => undefined);
+        }
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it('keeps the hold until a sibling schedule is saved off when its first save fails after the owner was turned off (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const store = await import('../../lib/daemon-automation-store-route');
+      const hold = await import('../../automations/schedule-fail-closed-hold');
+      const commit = store.commitAutomationState;
+      let unreachable = false;
+      let siblingId = '';
+      let siblingRefusals = 0;
+      const unavailable = new Error('The background service is unavailable.');
+      const swap = ops.route.restorePackageInstallInDaemon;
+      const ledger = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockImplementation(async (owner, expected, replacement) => {
+          if (unreachable) throw unavailable;
+          expect(await swap(owner, expected, replacement)).toBe(true);
+          unreachable = true;
+          throw unavailable;
+        });
+      const schedules = jest
+        .spyOn(store, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (unreachable) throw unavailable;
+          // The owner's save off lands; the sibling's first one does not.
+          if (
+            siblingId &&
+            edit?.kind === 'update' &&
+            edit.activityId === siblingId &&
+            siblingRefusals === 0
+          ) {
+            siblingRefusals += 1;
+            throw unavailable;
+          }
+          return commit(input, edit);
+        });
+      const write = realPackageWrite();
+      let scheduleId = '';
+      let pipelineId = '';
+      try {
+        const seeded = await seedOldPin(ops);
+        ({ scheduleId, pipelineId } = seeded);
+        expect(
+          await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+            id: scheduleId,
+            enabled: true,
+          }),
+        ).toMatchObject({ ok: true });
+        const ownerSchedule = storedSchedule(scheduleId);
+        if (!ownerSchedule) throw new Error('Missing owner schedule');
+        const createdSibling = (await invokeIpc(
+          IPC_CHANNELS.automationsCreate,
+          {
+            name: 'Sibling schedule',
+            schedule: {
+              kind: 'cron',
+              expression: '0 12 * * 1-5',
+              timezone: 'local',
+            },
+            action: ownerSchedule.action,
+            enabled: true,
+          },
+        )) as { ok: boolean; error?: string; activity?: { id: string } };
+        expect(createdSibling).toMatchObject({ ok: true });
+        const createdId = createdSibling.activity?.id ?? '';
+        expect(createdId.length).toBeGreaterThan(0);
+
+        expect(
+          await install(share('second', '0 10 * * 1-5', true), scheduleId),
+        ).toMatchObject({ ok: false });
+        expect(hold.isScheduleHeldFailClosed(scheduleId)).toBe(true);
+
+        siblingId = createdId;
+        unreachable = false;
+        // The first retry turns the owner off, then the sibling's save fails.
+        expect(
+          await pollUntil(() => Promise.resolve(siblingRefusals > 0)),
+        ).toBe(true);
+        expect(
+          await pollUntil(() =>
+            Promise.resolve(storedSchedule(scheduleId)?.enabled === false),
+          ),
+        ).toBe(true);
+        // The owner turned off by this rollback is not an edit by someone
+        // else: the hold stays while the sibling is still on.
+        expect(storedSchedule(siblingId)?.enabled).toBe(true);
+        expect(hold.isScheduleHeldFailClosed(scheduleId)).toBe(true);
+        expect(await getAutomationsService().runNow({ id: siblingId })).toEqual(
+          { ok: false, error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE },
+        );
+        // The next retry saves the sibling off, and only then releases.
+        let released = false;
+        for (let wait = 0; wait < 3 && !released; wait += 1)
+          released = await pollUntil(async () =>
+            Promise.resolve(!hold.isScheduleHeldFailClosed(scheduleId)),
+          );
+        expect(released).toBe(true);
+        expect(storedSchedule(siblingId)?.enabled).toBe(false);
+      } finally {
+        unreachable = false;
+        write.mockRestore();
+        ledger.mockRestore();
+        schedules.mockRestore();
+        if (siblingId) {
+          await invokeIpc(IPC_CHANNELS.automationsDelete, {
+            id: siblingId,
+            keepPipeline: true,
+          }).catch(() => undefined);
+        }
+        await ops.route
+          .removePackageInstallInDaemon(linkedWorkflow)
+          .catch(() => undefined);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    }, 60_000);
+
+    it("releases a package's workflows in one write: all or none, never a link a concurrent install wrote since (CAN-9910)", async () => {
+      const ops = await ledgerOps();
+      const { fixtureLedger } =
+        await import('../helpers/package-install-writer');
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const released = digestOf('E');
+      const ids = ['golden-release-1', 'golden-release-2'];
+      for (const id of ids) await ops.put(pipelineRow(id, 'E'));
+      const linked = async (): Promise<number> =>
+        (
+          await Promise.all(
+            ids.map((id) => ops.get({ kind: 'pipeline', localPipelineId: id })),
+          )
+        ).filter((row) => row !== null).length;
+      // The ledger's second write fails, as a daemon going away mid-release:
+      // one write releases both or neither, never one of them.
+      const actualWrite = fixtureLedger.write;
+      let writes = 0;
+      const flaky = jest
+        .spyOn(fixtureLedger, 'write')
+        .mockImplementation(async (...args) => {
+          writes += 1;
+          if (writes === 2) throw new Error('disk went away');
+          return actualWrite(...args);
+        });
+      try {
+        await packageService
+          .releaseAutomationPackagePipelineInstalls(released)
+          .catch(() => undefined);
+        expect(writes).toBe(1);
+        expect(await linked()).toBe(0);
+      } finally {
+        flaky.mockRestore();
+      }
+      // Both go together once the write holds.
+      await packageService.releaseAutomationPackagePipelineInstalls(released);
+      expect(await linked()).toBe(0);
+
+      // A concurrent install links the workflow to the same package again
+      // after the release read the ledger: that link stays.
+      const stale = pipelineRow('golden-release-1', 'E');
+      await ops.put(stale);
+      const fresh = { ...stale, installedAt: '2026-12-17T00:00:02.000Z' };
+      const actualList = installStore.listCapabilityPackageInstalls;
+      const racing = jest
+        .spyOn(installStore, 'listCapabilityPackageInstalls')
+        .mockImplementationOnce(async (path) => {
+          const snapshot = await actualList(path);
+          await ops.put(fresh);
+          return snapshot;
+        });
+      try {
+        await packageService.releaseAutomationPackagePipelineInstalls(released);
+        expect(
+          await ops.get({
+            kind: 'pipeline',
+            localPipelineId: 'golden-release-1',
+          }),
+        ).toEqual(fresh);
+      } finally {
+        racing.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon({
+            kind: 'pipeline',
+            localPipelineId: 'golden-release-1',
+          })
+          .catch(() => undefined);
+      }
+    });
+
+    it('retries a same-YAML detach after an outage without running the retired package (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const yaml = sharedYaml('unchanged');
+      const id = await world.saveUserPipeline(yaml, 'detach-after-outage');
+      const stale = {
+        ...pipelineRow(id, 'E'),
+        pipelineContentHash: hashPipelinePackageYaml(yaml),
+      };
+      await ops.put(stale);
+      const swap = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockRejectedValueOnce(new Error('Daemon unavailable'));
+      try {
+        await packageService.dropPackageInstallInBackground(id);
+        expect(
+          await pollUntil(() => Promise.resolve(swap.mock.calls.length > 0)),
+        ).toBe(true);
+        await expect(
+          packageService.resolveInstalledPipelinePackageForExecution(id, yaml),
+        ).resolves.toBeUndefined();
+        expect(
+          await pollUntil(async () => (await ops.get(stale.owner)) === null),
+        ).toBe(true);
+      } finally {
+        swap.mockRestore();
+        await ops.route.removePackageInstallInDaemon(stale.owner);
+        deleteStoredPipeline(id);
+      }
+    });
+
+    it('keeps an unchanged-YAML retired workflow package pin detached across desktop restart and drains it on reconcile (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { reconcileDaemonDefinitionOwnerState } =
+        await import('../../pipelines/daemon-definition-owner-requests');
+      const yaml = sharedYaml('unchanged-restart');
+      const id = await world.saveUserPipeline(yaml, 'detach-across-restart');
+      const storedYaml = readFileSync(
+        getStoredPipelinePath(id).data ?? '',
+        'utf8',
+      );
+      const stale = {
+        ...pipelineRow(id, 'E'),
+        pipelineContentHash: hashPipelinePackageYaml(storedYaml),
+      };
+      await ops.put(stale);
+      const swap = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockRejectedValue(new Error('Daemon unavailable'));
+      try {
+        await packageService.dropPackageInstallInBackground(id);
+        // Simulate a desktop restart while the daemon is still down: both
+        // in-memory retiring markers and retry timers are lost.
+        packageService.cancelPendingDetachRetriesForTests();
+        installStore.resetRetiringPipelineDetachesForTests();
+
+        // The durable pending-detach marker keeps the retired pin suppressed
+        // even before startup reconcile runs.
+        await expect(
+          packageService.resolveInstalledPipelinePackageForExecution(
+            id,
+            storedYaml,
+          ),
+        ).resolves.toBeUndefined();
+
+        // Once the daemon is reachable again, startup reconcile drains the
+        // retired pin even though the workflow YAML hash still matches.
+        swap.mockRestore();
+        await reconcileDaemonDefinitionOwnerState(new AbortController().signal);
+        expect(await ops.get(stale.owner)).toBeNull();
+
+        // A replacement pin written by a reinstall after retirement stays intact.
+        await ops.put(stale);
+        const failSecond = jest
+          .spyOn(ops.route, 'restorePackageInstallInDaemon')
+          .mockRejectedValue(new Error('Daemon unavailable'));
+        try {
+          await packageService.dropPackageInstallInBackground(id);
+          packageService.cancelPendingDetachRetriesForTests();
+          installStore.resetRetiringPipelineDetachesForTests();
+        } finally {
+          failSecond.mockRestore();
+        }
+        const replacement = {
+          ...stale,
+          installedAt: '2026-12-18T12:34:56.000Z',
+        };
+        await ops.put(replacement);
+        await reconcileDaemonDefinitionOwnerState(new AbortController().signal);
+        expect(await ops.get(stale.owner)).toEqual(replacement);
+      } finally {
+        swap.mockRestore();
+        packageService.cancelPendingDetachRetriesForTests();
+        installStore.resetRetiringPipelineDetachesForTests();
+        await ops.route.removePackageInstallInDaemon(stale.owner);
+        deleteStoredPipeline(id);
+      }
+    });
+
+    it('never returns a workflow pin retired while the ledger is read (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const fsPromisesActual =
+        jest.requireActual<typeof NodeFs>('node:fs').promises;
+      const root = dirname(installsPath());
+      const retired = pipelineRow('golden-retire-mid-read', 'E');
+      await ops.put(retired);
+      const readFileActual = fsPromisesActual.readFile;
+      let raced = false;
+      // A save of the same YAML retires the row while the reader loads the
+      // ledger; the daemon has not removed it yet.
+      const read = jest
+        .spyOn(fsPromisesActual, 'readFile')
+        .mockImplementation(async (...args) => {
+          const raw = await readFileActual(...args);
+          if (!raced && args[0] === installsPath()) {
+            raced = true;
+            await installStore.recordPendingPipelineDetach(
+              root,
+              'golden-retire-mid-read',
+              'golden-retire-mid-read-key',
+              retired,
+            );
+          }
+          return raw;
+        });
+      try {
+        const listed = await installStore.listPipelinePackageInstalls(root);
+        expect(raced).toBe(true);
+        expect(
+          listed.find(
+            (record) => record.localPipelineId === 'golden-retire-mid-read',
+          ),
+        ).toBeUndefined();
+      } finally {
+        read.mockRestore();
+        await installStore
+          .clearPendingPipelineDetach(root, 'golden-retire-mid-read', retired)
+          .catch(() => undefined);
+        await ops.route
+          .removePackageInstallInDaemon(retired.owner)
+          .catch(() => undefined);
+      }
+    });
+
+    it('reads the ledger again when a retirement starts and ends within one read (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const fsPromisesActual =
+        jest.requireActual<typeof NodeFs>('node:fs').promises;
+      const root = dirname(installsPath());
+      const retired = pipelineRow('golden-retire-within-read', 'E');
+      await ops.put(retired);
+      const readFileActual = fsPromisesActual.readFile;
+      let raced = false;
+      // After the first snapshot, a retirement starts, the daemon removes
+      // the row and the retirement settles, all while the reader holds the
+      // ledger it read: neither snapshot sees that retirement.
+      const read = jest
+        .spyOn(fsPromisesActual, 'readFile')
+        .mockImplementation(async (...args) => {
+          const raw = await readFileActual(...args);
+          if (!raced && args[0] === installsPath()) {
+            raced = true;
+            const detach = installStore.observePipelineDetach(
+              root,
+              'golden-retire-within-read',
+            );
+            await detach.observed;
+            await ops.route.removePackageInstallInDaemon(retired.owner);
+            detach.settled();
+          }
+          return raw;
+        });
+      try {
+        const listed = await installStore.listPipelinePackageInstalls(root);
+        expect(raced).toBe(true);
+        expect(
+          listed.find(
+            (record) => record.localPipelineId === 'golden-retire-within-read',
+          ),
+        ).toBeUndefined();
+      } finally {
+        read.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(retired.owner)
+          .catch(() => undefined);
+      }
+    });
+
+    it('reports an edit whose retired package marker could not be saved, and still keeps the pin retired (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const yaml = sharedYaml('marker-unsaved');
+      const id = await world.saveUserPipeline(yaml, 'detach-marker-unsaved');
+      const storedYaml = readFileSync(
+        getStoredPipelinePath(id).data ?? '',
+        'utf8',
+      );
+      const stale = {
+        ...pipelineRow(id, 'E'),
+        pipelineContentHash: hashPipelinePackageYaml(storedYaml),
+      };
+      await ops.put(stale);
+      const marker = jest
+        .spyOn(installStore, 'recordPendingPipelineDetach')
+        .mockRejectedValue(new Error('disk full'));
+      const swap = jest
+        .spyOn(ops.route, 'restorePackageInstallInDaemon')
+        .mockRejectedValue(new Error('Daemon unavailable'));
+      try {
+        await expect(
+          packageService.dropPackageInstallInBackground(id),
+        ).rejects.toBeInstanceOf(
+          packageService.PendingPackageDetachNotRecordedError,
+        );
+        await expect(
+          packageService.resolveInstalledPipelinePackageForExecution(
+            id,
+            storedYaml,
+          ),
+        ).resolves.toBeUndefined();
+      } finally {
+        marker.mockRestore();
+        swap.mockRestore();
+        packageService.cancelPendingDetachRetriesForTests();
+        installStore.resetRetiringPipelineDetachesForTests();
+        await ops.route.removePackageInstallInDaemon(stale.owner);
+        deleteStoredPipeline(id);
+      }
+    });
+
+    it('never returns a retired workflow pin whose marker is cleared while the ledger is read (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const fsPromisesActual =
+        jest.requireActual<typeof NodeFs>('node:fs').promises;
+      const root = dirname(installsPath());
+      const retired = pipelineRow('golden-reconcile-race', 'E');
+      await ops.put(retired);
+      await installStore.recordPendingPipelineDetach(
+        root,
+        'golden-reconcile-race',
+        'golden-reconcile-race-key',
+        retired,
+      );
+      const readFileActual = fsPromisesActual.readFile;
+      let raced = false;
+      // The reader loads the ledger while it still holds the row; the daemon
+      // then removes it and the marker is cleared before the reader goes on.
+      const read = jest
+        .spyOn(fsPromisesActual, 'readFile')
+        .mockImplementation(async (...args) => {
+          const raw = await readFileActual(...args);
+          if (!raced && args[0] === installsPath()) {
+            raced = true;
+            await installStore.clearPendingPipelineDetach(
+              root,
+              'golden-reconcile-race',
+              retired,
+            );
+          }
+          return raw;
+        });
+      try {
+        const listed = await installStore.listPipelinePackageInstalls(root);
+        expect(raced).toBe(true);
+        expect(
+          listed.find(
+            (record) => record.localPipelineId === 'golden-reconcile-race',
+          ),
+        ).toBeUndefined();
+      } finally {
+        read.mockRestore();
+        await installStore
+          .clearPendingPipelineDetach(root, 'golden-reconcile-race', retired)
+          .catch(() => undefined);
+        await ops.route
+          .removePackageInstallInDaemon(retired.owner)
+          .catch(() => undefined);
+      }
+    });
+
+    it.each(['edit', 'share'] as const)(
+      'keeps a replacement pin when %s cleanup reaches the ledger late (CAN-9910)',
+      async (effect) => {
+        const ops = await ledgerOps();
+        const id = await world.saveUserPipeline(
+          sharedYaml('edited'),
+          'late-cleanup',
+        );
+        const pin = world.publicSharePin(GOLDEN_PUBLIC_SHARE_ID);
+        const owner = { kind: 'pipeline' as const, localPipelineId: id };
+        const stale: LedgerRow = {
+          owner,
+          originExternalId: pin.externalId,
+          distributionMode: 'definition_only',
+          pipelineContentHash: pin.expectedPipelineContentHash,
+          installedAt: '2026-12-17T00:00:00.000Z',
+        };
+        const replacement = {
+          ...stale,
+          originExternalId: 'other-share',
+          installedAt: '2026-12-17T00:00:01.000Z',
+        };
+        await ops.put(stale);
+        const remove = ops.route.removePackageInstallInDaemon;
+        const swap = ops.route.restorePackageInstallInDaemon;
+        let completed = false;
+        const byId = jest
+          .spyOn(ops.route, 'removePackageInstallInDaemon')
+          .mockImplementationOnce(async (...args) => {
+            await ops.put(replacement);
+            await remove(...args);
+            completed = true;
+          });
+        const byRow = jest
+          .spyOn(ops.route, 'restorePackageInstallInDaemon')
+          .mockImplementationOnce(async (...args) => {
+            await ops.put(replacement);
+            const result = await swap(...args);
+            completed = true;
+            return result;
+          });
+        let installed: string | undefined;
+        try {
+          if (effect === 'edit')
+            await packageService.dropPackageInstallInBackground(id);
+          else {
+            const result = await invokeIpc(
+              PIPELINE_CHANNELS.INSTALL_PACKAGE_SHARE,
+              pin,
+            );
+            expect(result).toMatchObject({ success: true });
+            installed = (result as IPCResult<{ localPipelineId: string }>).data
+              ?.localPipelineId;
+          }
+          expect(await pollUntil(() => Promise.resolve(completed))).toBe(true);
+          expect(await ops.get(owner)).toEqual(replacement);
+        } finally {
+          byRow.mockRestore();
+          byId.mockRestore();
+          await remove(owner);
+          deleteStoredPipeline(id);
+          if (installed) {
+            await remove({ kind: 'pipeline', localPipelineId: installed });
+            deleteStoredPipeline(installed);
+          }
+        }
+      },
+    );
+
+    it('binds keyed edit and delete retirements before commit by operation and key, survives restarts, and fails closed when missing (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const root = dirname(installsPath());
+      const id = await world.saveUserPipeline(
+        sharedYaml('bound-retirement'),
+        'bound-retirement',
+      );
+      const owner = { kind: 'pipeline' as const, localPipelineId: id };
+      const stale: LedgerRow = {
+        owner,
+        originExternalId: 'share-old',
+        distributionMode: 'definition_only',
+        pipelineContentHash: hashPipelinePackageYaml(sharedYaml('old')),
+        installedAt: '2026-12-17T00:00:00.000Z',
+      };
+      const replacement: LedgerRow = {
+        ...stale,
+        originExternalId: 'share-new',
+        installedAt: '2026-12-17T00:00:01.000Z',
+      };
+      const sharedKey = 'shared-op-key';
+      const retryKey = 'surviving-retry-key';
+      const missingKey = 'unbound-retry-key';
+      try {
+        // 1. Edit observes no pin; a later reinstall pins `replacement`; a
+        // delete reusing the SAME key binds and retires `replacement` without
+        // colliding with the edit's `null` binding.
+        await packageService.bindPipelinePackageRetirement(id, {
+          op: 'upsert',
+          ownerKey: sharedKey,
+        });
+        await packageService.dropPackageInstallInBackground(id, {
+          op: 'upsert',
+          ownerKey: sharedKey,
+        });
+        await ops.put(replacement);
+        await packageService.bindPipelinePackageRetirement(id, {
+          op: 'delete',
+          ownerKey: sharedKey,
+        });
+        await packageService.dropPackageInstallInBackground(id, {
+          op: 'delete',
+          ownerKey: sharedKey,
+        });
+        expect(
+          await pollUntil(async () => (await ops.get(owner)) === null),
+        ).toBe(true);
+
+        // 2. A retry whose pre-commit binding is missing fails closed and
+        // never falls back to reading or retiring the current ledger row.
+        await ops.put(replacement);
+        await expect(
+          packageService.dropPackageInstallInBackground(id, {
+            op: 'upsert',
+            ownerKey: missingKey,
+          }),
+        ).rejects.toBeInstanceOf(
+          packageService.PendingPackageDetachNotRecordedError,
+        );
+        expect(await ops.get(owner)).toEqual(replacement);
+
+        // 3. A pre-commit binding persists on disk (survives in-memory reset)
+        // and retires only its original pre-commit row via CAS, leaving a
+        // later reinstall's pin intact.
+        await ops.put(stale);
+        await packageService.bindPipelinePackageRetirement(id, {
+          op: 'upsert',
+          ownerKey: retryKey,
+        });
+        await ops.put(replacement);
+        installStore.resetRetiringPipelineDetachesForTests();
+        const swap = jest.spyOn(ops.route, 'restorePackageInstallInDaemon');
+        try {
+          await packageService.dropPackageInstallInBackground(id, {
+            op: 'upsert',
+            ownerKey: retryKey,
+          });
+          expect(
+            await pollUntil(() => Promise.resolve(swap.mock.calls.length > 0)),
+          ).toBe(true);
+        } finally {
+          swap.mockRestore();
+        }
+        expect(await ops.get(owner)).toEqual(replacement);
+      } finally {
+        packageService.cancelPendingDetachRetriesForTests();
+        installStore.resetRetiringPipelineDetachesForTests();
+        await installStore
+          .clearBoundPipelineRetirement(root, {
+            op: 'upsert',
+            ownerKey: sharedKey,
+          })
+          .catch(() => undefined);
+        await installStore
+          .clearBoundPipelineRetirement(root, {
+            op: 'delete',
+            ownerKey: sharedKey,
+          })
+          .catch(() => undefined);
+        await installStore
+          .clearBoundPipelineRetirement(root, {
+            op: 'upsert',
+            ownerKey: retryKey,
+          })
+          .catch(() => undefined);
+        await ops.route
+          .removePackageInstallInDaemon(owner)
+          .catch(() => undefined);
+        deleteStoredPipeline(id);
+      }
+    });
+
+    it("keeps a bound row out of package resolution while its binding is read, and keeps an earlier attempt's binding when a same-key resend is refused (CAN-9910)", async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const { sendRuntimeDefinitionWrite } =
+        await import('../../canopy-runtime/pipeline-definition-dispatch');
+      const { getPipelinePackageInstallStorePath: installsPath } =
+        await import('../../lib/paths');
+      const root = dirname(installsPath());
+      const id = await world.saveUserPipeline(
+        sharedYaml('bound-read-race'),
+        'bound-read-race',
+      );
+      const owner = { kind: 'pipeline' as const, localPipelineId: id };
+      const pinned: LedgerRow = {
+        owner,
+        originExternalId: 'share-bound-read',
+        distributionMode: 'definition_only',
+        pipelineContentHash: hashPipelinePackageYaml(
+          sharedYaml('bound-read-race'),
+        ),
+        installedAt: '2026-12-17T00:00:00.000Z',
+      };
+      const readKey = { op: 'upsert' as const, ownerKey: 'bound-read-key' };
+      const resendKey = 'refused-resend-key';
+      const resend = {
+        op: 'upsert' as const,
+        ownerKey: pipelineDefinitionOwnerKey(
+          'golden-refused-resend',
+          resendKey,
+        ),
+      };
+      const fresh = {
+        op: 'upsert' as const,
+        ownerKey: pipelineDefinitionOwnerKey('golden-refused-resend', 'fresh'),
+      };
+      const unserved = (): Promise<never> =>
+        Promise.reject(new Error('not sent'));
+      const route: PipelineDefinitionWriteRoute = {
+        serves: () => true,
+        clientInstanceId: 'golden-refused-resend',
+        upsert: unserved,
+        delete: unserved,
+        duplicate: unserved,
+        setEnabled: unserved,
+        import: unserved,
+      };
+      const gate = Promise.withResolvers<void>();
+      const reading = Promise.withResolvers<void>();
+      const realRead = installStore.readBoundPipelineRetirement;
+      const read = jest
+        .spyOn(installStore, 'readBoundPipelineRetirement')
+        .mockImplementation(async (...args) => {
+          reading.resolve();
+          await gate.promise;
+          return realRead(...args);
+        });
+      try {
+        // 1. A same-YAML edit's retirement is visible to package resolution
+        // while its bound row is still being read: a run resolving packages
+        // never selects the pin the edit retires.
+        await ops.put(pinned);
+        await packageService.bindPipelinePackageRetirement(id, readKey);
+        const dropped = packageService.dropPackageInstallInBackground(
+          id,
+          readKey,
+        );
+        await reading.promise;
+        let resolved: unknown[] | undefined;
+        const listing = installStore
+          .listPipelinePackageInstalls(root)
+          .then((rows) => {
+            resolved = rows;
+            return rows;
+          });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // It either waits for the read, or leaves the bound row out already.
+        expect(
+          resolved?.some(
+            (row) =>
+              typeof row === 'object' &&
+              row !== null &&
+              Reflect.get(row, 'localPipelineId') === id,
+          ) ?? false,
+        ).toBe(false);
+        gate.resolve();
+        await dropped;
+        const rows = await listing;
+        expect(rows.some((row) => row.localPipelineId === id)).toBe(false);
+        read.mockRestore();
+
+        // 2. An earlier committed attempt of a key left its binding, still
+        // owing its retirement; a resend of that key that expires before it
+        // is sent is refused, and keeps that binding for the next resend.
+        await installStore.recordBoundPipelineRetirement(
+          root,
+          id,
+          resend,
+          pinned,
+        );
+        await expect(
+          sendRuntimeDefinitionWrite(route, 'upsert', resendKey, unserved, {
+            metadata: { deadlineAt: new Date(Date.now() - 1000).toISOString() },
+          }),
+        ).rejects.toMatchObject({
+          payload: { kind: 'deadline_exceeded' },
+        });
+        await expect(
+          installStore.readBoundPipelineRetirement(root, id, resend),
+        ).resolves.toEqual({ found: true, record: pinned });
+
+        // 3. A binding the refused write made itself is cleared; one another
+        // attempt of the key made while this one was answered by the replay
+        // (a conflicting payload) is kept.
+        const refusedAfterBinding =
+          (
+            kind: 'failed_precondition' | 'conflict',
+            code?: `core.${string}.${string}`,
+          ) =>
+          async (): Promise<never> => {
+            await installStore.recordBoundPipelineRetirement(
+              root,
+              id,
+              fresh,
+              null,
+            );
+            const message = 'refused after binding';
+            if (code !== undefined)
+              throw new CanopyClientError({
+                kind,
+                code,
+                message,
+                retry: { kind: 'never' },
+              });
+            throw new CanopyClientError({
+              kind,
+              message,
+              retry: { kind: 'never' },
+            });
+          };
+        await expect(
+          sendRuntimeDefinitionWrite(
+            route,
+            'upsert',
+            'fresh',
+            refusedAfterBinding('conflict'),
+            {},
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+        await expect(
+          installStore.hasBoundPipelineRetirement(root, fresh),
+        ).resolves.toBe(true);
+        await installStore.clearBoundPipelineRetirement(root, fresh);
+        await expect(
+          sendRuntimeDefinitionWrite(
+            route,
+            'upsert',
+            'fresh',
+            refusedAfterBinding(
+              'failed_precondition',
+              'core.pipeline.revisionConflict',
+            ),
+            {},
+          ),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.pipeline.revisionConflict' },
+        });
+        await expect(
+          installStore.hasBoundPipelineRetirement(root, fresh),
+        ).resolves.toBe(false);
+
+        // 4. From the owner effect before an edit commits, its bound row stays
+        // out of package resolution, with no after-commit step yet; once the
+        // binding is released, or has aged out, the row resolves again.
+        const resolves = async (): Promise<boolean> =>
+          (await installStore.listPipelinePackageInstalls(root)).some(
+            (row) => row.localPipelineId === id,
+          );
+        // A reinstall's own row, which no earlier step retires.
+        await ops.put({
+          ...pinned,
+          originExternalId: 'share-precommit',
+          installedAt: '2026-12-17T00:00:02.000Z',
+        });
+        expect(await resolves()).toBe(true);
+        const precommit = { op: 'upsert' as const, ownerKey: 'precommit-key' };
+        await packageService.bindPipelinePackageRetirement(id, precommit);
+        expect(await resolves()).toBe(false);
+        await installStore.clearBoundPipelineRetirement(root, precommit);
+        expect(await resolves()).toBe(true);
+        const clock = jest
+          .spyOn(Date, 'now')
+          .mockReturnValue(Date.now() - 2 * 60 * 60 * 1000);
+        try {
+          await packageService.bindPipelinePackageRetirement(id, precommit);
+        } finally {
+          clock.mockRestore();
+        }
+        expect(await resolves()).toBe(true);
+        await installStore.clearBoundPipelineRetirement(root, precommit);
+      } finally {
+        gate.resolve();
+        read.mockRestore();
+        packageService.cancelPendingDetachRetriesForTests();
+        installStore.resetRetiringPipelineDetachesForTests();
+        for (const replay of [readKey, resend, fresh])
+          await installStore
+            .clearBoundPipelineRetirement(root, replay)
+            .catch(() => undefined);
+        await ops.route
+          .removePackageInstallInDaemon(owner)
+          .catch(() => undefined);
+        deleteStoredPipeline(id);
+      }
+    });
+
+    it('serializes shared updates through the package write when the older download stalls (CAN-9910)', async () => {
+      const ops = await ledgerOps();
+      const { scheduleId, pipelineId, oldPin } = await seedOldPin(ops);
+      const started = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const write = realPackageWrite();
+      const commit = write.getMockImplementation();
+      if (!commit) throw new Error('Missing package writer');
+      write.mockImplementationOnce(async (input, options) => {
+        started.resolve();
+        await resume.promise;
+        return commit(input, options);
+      });
+      try {
+        const first = install(
+          share('second', '0 10 * * 1-5', true),
+          scheduleId,
+        );
+        await started.promise;
+        const newer = share('third', '0 11 * * 1-5', true);
+        const newerDigest = digestOf('B');
+        const read = jest.spyOn(getAutomationsService(), 'list');
+        const second = install(
+          {
+            ...newer,
+            automation: {
+              ...(newer.automation as object),
+              capabilityPackage: { version: 1, digest: newerDigest },
+            },
+          },
+          scheduleId,
+        );
+        // An overlapping reader can finish the newer install before the older one.
+        await new Promise<void>((done) => setImmediate(done));
+        const overlapped = read.mock.calls.length > 0;
+        read.mockRestore();
+        if (overlapped) await second;
+        resume.resolve();
+        expect(await Promise.all([first, second])).toMatchObject([
+          { ok: true },
+          { ok: true },
+        ]);
+        expect(
+          storedSchedule(scheduleId)?.installedFrom?.capabilityPackage?.digest,
+        ).toBe(newerDigest);
+        expect((await ops.get(oldPin.owner))?.packageDigest).toBe(newerDigest);
+        expect(overlapped).toBe(false);
+      } finally {
+        resume.resolve();
+        write.mockRestore();
+        await ops.route.removePackageInstallInDaemon(linkedWorkflow);
+        await cleanUp(scheduleId, pipelineId);
+      }
+    });
+
+    it("drops a stale install row at execution only while it is still the row execution read, never a reinstall's row written meanwhile (CAN-9910)", async () => {
+      const ops = await ledgerOps();
+      const installStore =
+        await import('../../pipelines/pipeline-package-install-store');
+      const owner: LedgerOwner = {
+        kind: 'pipeline',
+        localPipelineId: 'golden-execution-stale',
+      };
+      const stale = pipelineRow('golden-execution-stale', 'F');
+      await ops.put(stale);
+      const reinstalled = {
+        ...pipelineRow('golden-execution-stale', 'G'),
+        installedAt: '2026-12-17T00:00:04.000Z',
+      };
+      const list = installStore.listPipelinePackageInstalls;
+      // A reinstall writes its row after execution read the stale one and
+      // before execution's cleanup reaches the ledger.
+      const racing = jest
+        .spyOn(installStore, 'listPipelinePackageInstalls')
+        .mockImplementationOnce(async (path) => {
+          const snapshot = await list(path);
+          await ops.put(reinstalled);
+          return snapshot;
+        });
+      try {
+        // The admitted document no longer matches the stale row's hash.
+        expect(
+          await packageService.resolveInstalledPipelinePackageForExecution(
+            'golden-execution-stale',
+            sharedYaml('edited by hand'),
+          ),
+        ).toBeUndefined();
+        expect(await ops.get(owner)).toEqual(reinstalled);
+        // With nothing racing, the stale row goes.
+        await ops.put(stale);
+        await packageService.resolveInstalledPipelinePackageForExecution(
+          'golden-execution-stale',
+          sharedYaml('edited by hand'),
+        );
+        expect(await ops.get(owner)).toBeNull();
+      } finally {
+        racing.mockRestore();
+        await ops.route
+          .removePackageInstallInDaemon(owner)
+          .catch(() => undefined);
       }
     });
 
@@ -7425,7 +9366,7 @@ describe('workflow schedules (CAN-5782)', () => {
     const installOf = async (automationId: string): Promise<unknown> =>
       (
         await findCapabilityPackageInstallByOwner(
-          getPipelinePackageInstallStorePath(),
+          dirname(getPipelinePackageInstallStorePath()),
           { kind: 'automation', localAutomationId: automationId },
         )
       )?.packageDigest ?? null;
@@ -8789,88 +10730,51 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
-  it("reads a shared workflow's save impact from the daemon's committed store (CAN-9910)", async () => {
+  it("reads a shared workflow's save impact on core-daemon, never in main (CAN-9910 W623)", async () => {
     const port = await import('../../lib/daemon-automation-store-route');
     const client = await import('../../automations/canopy-server-client');
+    const route = await import('../../automations/daemon-shared-route');
     // PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT, as the workflow editor asks it.
     const impact = (): Promise<unknown> =>
       invokeIpc(
         PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT,
         GOLDEN_SHARED_REMOTE_ID,
       );
-    const read = port.readAutomationState;
-    const pipelineId = await savedId();
-    const id = createdId(
-      await invokeIpc(
-        IPC_CHANNELS.automationsCreate,
-        schedule(pipelineId, { topic: 'save impact' }),
-      ),
-    );
-    expect(id).toBeTruthy();
-    // Only the daemon's committed row (core.automation.state.get, through the
-    // store port) links the schedule to a share; main's own copy never saw
-    // the link.
-    const remote = {
-      remoteId: 'golden-impact-share',
-      contentHash: 'c'.repeat(64),
-      shareScope: 'private',
-    };
-    const reads = jest
-      .spyOn(port, 'readAutomationState')
-      .mockImplementation(async () => {
-        const committed = await read();
-        if (!committed.state) return committed;
-        const activities = committed.state.activities.map((row) =>
-          rowOf(row, 'id', id) ? Object.assign({}, row, { remote }) : row,
-        );
-        return { ...committed, state: { ...committed.state, activities } };
-      });
-    // A share lookup (core.automation.shared.get) that fails can't prove the
-    // schedule unaffected.
-    const shared = jest
-      .spyOn(client, 'getSharedAutomation')
-      .mockRejectedValue(new Error('offline'));
+    // core-daemon answers the whole impact (core.automation.shared.saveImpact):
+    // its committed schedules, each linked share and the selected context.
+    const answer = {
+      automations: [
+        { id: 'golden-installed', name: 'Golden schedule', kind: 'installed' },
+        { id: 'hidden-shared', name: 'Another workflow', kind: 'shared' },
+      ],
+    } as const;
+    const daemon = jest
+      .spyOn(route.sharedAutomationDaemon, 'saveImpact')
+      .mockResolvedValue(answer as never);
+    const reads = jest.spyOn(port, 'readAutomationState');
+    const shared = jest.spyOn(client, 'getSharedAutomation');
     try {
-      expect(await impact()).toEqual({
-        success: true,
-        data: {
-          automations: [{ id, name: 'Golden schedule', kind: 'shared' }],
-        },
-      });
-      expect(shared).toHaveBeenCalledWith(remote.remoteId);
-      // A share that runs this workflow is affected; one that runs another
-      // workflow is not, so its schedule never asks before a save.
-      const linked = (remoteId: string): never =>
-        ({
-          automation: {
-            action: {
-              type: 'worktree_pipeline',
-              pipeline: { source: 'shared', remoteId },
-            },
-          },
-        }) as never;
-      shared.mockResolvedValueOnce(linked(GOLDEN_SHARED_REMOTE_ID));
-      expect(await impact()).toEqual({
-        success: true,
-        data: {
-          automations: [{ id, name: 'Golden schedule', kind: 'shared' }],
-        },
-      });
-      shared.mockResolvedValueOnce(linked('another-shared-workflow'));
-      expect(await impact()).toEqual({
-        success: true,
-        data: { automations: [] },
-      });
-      // An unreadable store leaves the impact unknown: main's copy never
-      // answers for it, so the editor asks before saving.
-      reads.mockRejectedValue(daemonUnavailable());
+      expect(await impact()).toEqual({ success: true, data: answer });
+      expect(daemon).toHaveBeenCalledWith(GOLDEN_SHARED_REMOTE_ID);
+      // Main reads neither the schedules nor a share for it.
+      expect(reads).not.toHaveBeenCalled();
+      expect(shared).not.toHaveBeenCalled();
+      // An unavailable daemon leaves the impact unknown: main never answers
+      // for it, so the editor asks before saving.
+      daemon.mockRejectedValueOnce(daemonUnavailable());
       expect(await impact()).toMatchObject({ success: false });
+      expect(reads).not.toHaveBeenCalled();
+      expect(shared).not.toHaveBeenCalled();
+      // An id main refuses never reaches the daemon.
+      daemon.mockClear();
+      expect(
+        await invokeIpc(PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT, '../escape'),
+      ).toMatchObject({ success: false });
+      expect(daemon).not.toHaveBeenCalled();
     } finally {
-      shared.mockRestore();
+      daemon.mockRestore();
       reads.mockRestore();
-      await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
-      if (pipelineId && getStoredPipeline(pipelineId).success)
-        deleteStoredPipeline(pipelineId);
+      shared.mockRestore();
     }
   });
 
@@ -10215,7 +12119,10 @@ describe('workflow schedules (CAN-5782)', () => {
       // The person turns it on: the hold goes in that write, and the save
       // converts it as any chat routine.
       expect(
-        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+        await invokeIpc(
+          IPC_CHANNELS.automationsUpdate,
+          await reviewedTurnOn(id),
+        ),
       ).toMatchObject({ ok: true });
       const on = await read();
       expect(on?.enabled).toBe(true);
@@ -10223,6 +12130,103 @@ describe('workflow schedules (CAN-5782)', () => {
       expect(on?.sharedBotImport).toEqual(key);
       if (!on) throw new Error('No routine.');
       expect(scheduledUserPipelineId(on)).toBeDefined();
+    } finally {
+      if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+    }
+  });
+
+  // CAN-10514: the person's turn-on names the stored revision their editor
+  // showed. An Update that rewrites the held routine's prompt in between
+  // moves it, so that turn-on is refused and the unreviewed prompt never runs.
+  it('turns on a held routine only with the revision the person reviewed; an Update between review and turn-on refuses it', async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden reviewed copy',
+    });
+    const service = getAutomationsService();
+    const reviewedPrompt = 'Golden reviewed prompt.';
+    const updatedPrompt = 'Golden prompt an Update wrote.';
+    const action = (prompt: string) =>
+      ({ type: 'app_advisor_prompt', botId: bot.botId, prompt }) as const;
+    const created = await service.create(
+      {
+        name: 'Golden reviewed routine',
+        schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+        action: action(reviewedPrompt),
+        enabled: false,
+      },
+      {
+        agentAuthor: null,
+        sharedBotImport: {
+          importKey: 'golden-import-10514',
+          sharedRoutineId: 'r-01',
+        },
+        authorize: () => Promise.resolve(true),
+      },
+    );
+    const id = created.ok ? (created.activity?.id ?? '') : '';
+    const read = async (): Promise<ScheduledActivity | undefined> =>
+      (await service.allActivities()).find((entry) => entry.id === id);
+    const errorOf = (response: unknown): unknown =>
+      (response as { error?: unknown }).error;
+    try {
+      const reviewed = await read();
+      if (!reviewed) throw new Error('No held routine.');
+      expect(reviewed).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+      });
+      // A screen that never showed it names no revision.
+      expect(
+        errorOf(
+          await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+            id,
+            enabled: true,
+          }),
+        ),
+      ).toBe(REVIEW_HOLD_REVIEW_FIRST_MESSAGE);
+      // The shared Bot's Update rewrites the prompt and holds it again, as
+      // `main-bot-update`'s rewrite does, after the person's editor read it.
+      expect(
+        await service.update(
+          { id, action: action(updatedPrompt), enabled: false },
+          undefined,
+          undefined,
+          { sharedBotUpdate: true },
+        ),
+      ).toMatchObject({ ok: true });
+      const rewritten = await read();
+      if (!rewritten) throw new Error('No routine.');
+      expect(rewritten.updatedAt > reviewed.updatedAt).toBe(true);
+      // The turn-on of the revision the person reviewed is refused, and its
+      // copy repeats neither prompt.
+      const stale = errorOf(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id,
+          enabled: true,
+          reviewedRevision: reviewed.updatedAt,
+        }),
+      );
+      expect(stale).toBe(REVIEW_HOLD_CHANGED_MESSAGE);
+      expect(String(stale)).not.toContain(reviewedPrompt);
+      expect(String(stale)).not.toContain(updatedPrompt);
+      expect(await read()).toMatchObject({
+        enabled: false,
+        reviewHold: 'shared-bot',
+        action: { prompt: updatedPrompt },
+        updatedAt: rewritten.updatedAt,
+      });
+      // Reviewed again: the current revision turns it on and clears the hold.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id,
+          enabled: true,
+          reviewedRevision: rewritten.updatedAt,
+        }),
+      ).toMatchObject({ ok: true });
+      const on = await read();
+      expect(on?.enabled).toBe(true);
+      expect(on?.reviewHold).toBeUndefined();
     } finally {
       if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
     }
@@ -10527,6 +12531,21 @@ describe('workflow schedules (CAN-5782)', () => {
           value: pipelineId,
         }),
       ).toMatchObject({ owner: SHARED_WORKFLOW_OWNER, ownerAutomationId: id });
+      // A local marker cannot settle a claim while its owner is unavailable.
+      const { claimSharedWorkflow } =
+        await import('../../bots/share/main-bot-share-import');
+      const unavailable = jest
+        .spyOn(metadataClient, 'queryUserPipelineMetadata')
+        .mockResolvedValue({ readable: false, entries: {} });
+      try {
+        await expect(
+          claimSharedWorkflow([held], held, pipelineId),
+        ).rejects.toThrow(
+          "The routine's claim on its workflow wasn't recorded.",
+        );
+      } finally {
+        unavailable.mockRestore();
+      }
       expect(
         errorOf(await invokeIpc(IPC_CHANNELS.automationsRunNow, { id })),
       ).toBe(REVIEW_HOLD_RUN_MESSAGE);
@@ -10538,7 +12557,10 @@ describe('workflow schedules (CAN-5782)', () => {
       expect(await added()).toHaveLength(1);
       // The person's toggle turns it on and lifts the hold.
       expect(
-        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+        await invokeIpc(
+          IPC_CHANNELS.automationsUpdate,
+          await reviewedTurnOn(id),
+        ),
       ).toMatchObject({ ok: true });
       const [on] = await added();
       expect(on?.enabled).toBe(true);
@@ -10684,7 +12706,10 @@ describe('workflow schedules (CAN-5782)', () => {
       ).toBe(TEMPLATE_HOLD_ACTION_MESSAGE);
       // The person's turn-on clears the hold; a replay leaves it on.
       expect(
-        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+        await invokeIpc(
+          IPC_CHANNELS.automationsUpdate,
+          await reviewedTurnOn(id),
+        ),
       ).toMatchObject({ ok: true });
       await expect(
         create('golden-template-key-1', 'release-coordinator'),
@@ -10841,7 +12866,7 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
   };
   const turnOn = async (id: string): Promise<void> => {
     expect(
-      await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, await reviewedTurnOn(id)),
     ).toMatchObject({ ok: true });
   };
   /** Another schedule the person made of `id`'s workflow, on. */
@@ -11239,6 +13264,47 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
         expect((await installedFrom())?.pendingUpdate).toBeUndefined();
       }
   }, 120_000);
+
+  // CAN-10697: an Update that rewrites only the workflow leaves the person's
+  // own schedule of it, already off and held, as it was. Its turn-on names
+  // the workflow text the page read, so a page read before the rewrite can't
+  // turn on text the person hasn't seen.
+  it("a turn-on from a page read before an Update rewrote only the workflow's text is refused; one that read it again turns on", async () => {
+    const [v1, v2] = [await version(V1), await version(V2)];
+    const v3 = await version([
+      workflow('r1', 'One once more'),
+      workflow('r2', 'Two'),
+      workflow('r4', 'Four'),
+    ]);
+    await copyOf(v1);
+    const mine = await schedule('r1');
+    expect(await update(v2)).toBe('applied');
+    const read = await reviewedTurnOn(mine);
+    expect(read.reviewedWorkflowText).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const held = await byId(mine);
+    expect(held).toMatchObject({ enabled: false, reviewHold: 'shared-bot' });
+    expect(await update(v3)).toBe('applied');
+    expect(storedText('r1')).toBe(textOf('One once more'));
+    // The record didn't move, so its revision alone can't tell.
+    expect(await byId(mine)).toEqual(held);
+    const refusals = [
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, read),
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id: mine,
+        enabled: true,
+        reviewedRevision: read.reviewedRevision,
+      }),
+    ];
+    expect(refusals).toEqual([
+      { ok: false, error: REVIEW_HOLD_CHANGED_MESSAGE },
+      { ok: false, error: REVIEW_HOLD_REVIEW_FIRST_MESSAGE },
+    ]);
+    expect(JSON.stringify(refusals)).not.toContain('once more');
+    expect(await byId(mine)).toEqual(held);
+    await turnOn(mine);
+    expect(await byId(mine)).toMatchObject({ enabled: true });
+    expect((await byId(mine))?.reviewHold).toBeUndefined();
+  });
 
   it("a schedule turned on while Update runs keeps the old text: the Update doesn't finish, and Try again does", async () => {
     const [v1, v2] = [await version(V1), await version(V2)];
@@ -16799,6 +18865,322 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
     }
   });
 
+  it('rechecks the rollback hold at worker admission after workflow preparation (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML);
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const worker = await import('../../pipelines/pipeline-worker-dispatch');
+    const startWorker = worker.startPipelineThroughLocalWorker;
+    let release: (() => void) | undefined;
+    const dispatch = jest
+      .spyOn(worker, 'startPipelineThroughLocalWorker')
+      .mockImplementation((...args) => {
+        release ??= hold.holdScheduleFailClosed(id);
+        return startWorker(...args);
+      });
+    try {
+      const response = await getAutomationsService().runNow({ id });
+      expect(release).toBeDefined();
+      expect(response).toMatchObject({
+        run: {
+          status: 'failure',
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        },
+      });
+    } finally {
+      release?.();
+      dispatch.mockRestore();
+    }
+  });
+
+  it("refuses a retry or start over of a saved run while a rollback holds its workflow, and a child workflow's start (CAN-9910)", async () => {
+    const id = await routine(FAIL_YAML);
+    const run = await start(id);
+    expect(await ended(run.runId)).toMatchObject({ status: 'failure' });
+    const { action } = await activity(id);
+    if (action.type !== 'worktree_pipeline') throw new Error('Not a workflow.');
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const handlers = await import('../../pipelines/pipeline-handlers');
+    const { createElectronExecutionRuntime } =
+      await import('../../pipelines/execution-runtime');
+    const executionRuntime = createElectronExecutionRuntime();
+    const recordedBefore = readdirSync(executionsDir).length;
+    // Another schedule's rollback holds the workflow, not this routine.
+    const release = hold.holdScheduleFailClosed('golden-other-rollback', [
+      action.pipelineId,
+    ]);
+    try {
+      await expect(
+        handlers.retryPipelineExecutionFromMain({
+          executionId: run.exec,
+          getWindow: () => null,
+        }),
+      ).resolves.toMatchObject({
+        success: false,
+        error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+      });
+      // A child run of it is refused as it starts, after every other await.
+      await expect(
+        executionRuntime.assertChildPipelineStart?.(action.pipelineId),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      // Nothing new ran.
+      expect(readdirSync(executionsDir).length).toBe(recordedBefore);
+    } finally {
+      release();
+    }
+    await expect(
+      executionRuntime.assertChildPipelineStart?.(action.pipelineId),
+    ).resolves.toBeUndefined();
+  });
+
+  it('refuses a schedule recorded before its save off, across a restart, while it is still at that revision (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML);
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    expect(
+      await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+    ).toMatchObject({ ok: true });
+    const current = (await getAutomationsService().allActivities()).find(
+      (item) => item.id === id,
+    );
+    if (!current) throw new Error('Missing schedule');
+    expect(current.enabled).toBe(true);
+    try {
+      // The rollback records the hold, then the process stops before the
+      // schedule is saved off.
+      await hold.noteScheduleDisabledByFailedRollback(current, [], {
+        pending: true,
+      });
+      await hold.rollbackDisabledWritesSettledForTests();
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+      expect(await getAutomationsService().runNow({ id })).toEqual({
+        ok: false,
+        error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+      });
+      // The save off lands, then the process stops before the final record:
+      // the pending one still holds the schedule it turned off.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+          id,
+          enabled: false,
+        }),
+      ).toMatchObject({ ok: true });
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+      expect(await getAutomationsService().runNow({ id })).toEqual({
+        ok: false,
+        error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+      });
+    } finally {
+      await hold.clearScheduleDisabledByFailedRollback(id);
+      await hold.rollbackDisabledWritesSettledForTests();
+    }
+  });
+
+  it('fails closed when the automation rollback-holds file cannot be read or parsed, while ENOENT stays clear (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML);
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { getAutomationRollbackHoldsFilePath } =
+      await import('../../lib/paths');
+    const holdsPath = getAutomationRollbackHoldsFilePath();
+    expect(
+      await getAutomationsService().update({ id, enabled: true }),
+    ).toMatchObject({ ok: true });
+    const current = (await getAutomationsService().allActivities()).find(
+      (item) => item.id === id,
+    );
+    if (!current) throw new Error('Missing schedule');
+    try {
+      // ENOENT stays "no holds".
+      rmSync(holdsPath, { recursive: true, force: true });
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+      expect(hold.isRollbackDisabledLoaded()).toBe(true);
+      expect(hold.isRollbackBlocked([id])).toBe(false);
+      expect(hold.hasRollbackDisabledForPipeline('some-pipeline')).toBe(false);
+      expect(hold.isRollbackDisabledActive([current], [id])).toBe(false);
+
+      // Corrupt JSON fails closed and refuses runs without overwriting disk.
+      const corrupt = '{"version":1,"entries":[';
+      writeFileSync(holdsPath, corrupt, 'utf8');
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+      expect(hold.isRollbackDisabledLoaded()).toBe(true);
+      expect(hold.isRollbackBlocked([id])).toBe(true);
+      expect(hold.hasRollbackDisabledForPipeline('any-pipeline')).toBe(true);
+      expect(hold.isRollbackDisabledActive([current], [id])).toBe(true);
+      expect(await getAutomationsService().runNow({ id })).toEqual({
+        ok: false,
+        error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+      });
+      await expect(
+        hold.noteScheduleDisabledByFailedRollback(current, []),
+      ).rejects.toThrow();
+      expect(readFileSync(holdsPath, 'utf8')).toBe(corrupt);
+
+      // Non-ENOENT filesystem error (EISDIR) also fails closed.
+      rmSync(holdsPath, { recursive: true, force: true });
+      mkdirSync(holdsPath);
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+      expect(hold.isRollbackDisabledLoaded()).toBe(true);
+      expect(hold.isRollbackBlocked([id])).toBe(true);
+      expect(hold.isRollbackDisabledActive([current], [id])).toBe(true);
+      expect(await getAutomationsService().runNow({ id })).toEqual({
+        ok: false,
+        error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+      });
+    } finally {
+      rmSync(holdsPath, { recursive: true, force: true });
+      hold.resetRollbackDisabledForTests();
+      await hold.whenRollbackDisabledLoaded();
+    }
+  });
+
+  it('rechecks a failed-rollback record at worker admission after the early checks passed (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML);
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const worker = await import('../../pipelines/pipeline-worker-dispatch');
+    const startWorker = worker.startPipelineThroughLocalWorker;
+    let noted = false;
+    const dispatch = jest
+      .spyOn(worker, 'startPipelineThroughLocalWorker')
+      .mockImplementation(async (...args) => {
+        if (!noted) {
+          noted = true;
+          // A failed rollback saves the schedule off after the start's
+          // early checks; no active hold is left behind.
+          const current = (await getAutomationsService().allActivities()).find(
+            (item) => item.id === id,
+          );
+          if (!current) throw new Error('Missing schedule');
+          await hold.noteScheduleDisabledByFailedRollback({
+            ...current,
+            enabled: false,
+          });
+        }
+        return startWorker(...args);
+      });
+    try {
+      const response = await getAutomationsService().runNow({ id });
+      expect(noted).toBe(true);
+      expect(hold.isScheduleHeldFailClosed(id)).toBe(false);
+      expect(response).toMatchObject({
+        run: {
+          status: 'failure',
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        },
+      });
+    } finally {
+      dispatch.mockRestore();
+      await hold.clearScheduleDisabledByFailedRollback(id);
+      await hold.rollbackDisabledWritesSettledForTests();
+    }
+  });
+
+  it('blocks workflow dispatch when a rollback hold follows authorization (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML);
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const service = getAutomationsService();
+    const target = service as unknown as {
+      startAutomationPipeline: (...args: unknown[]) => Promise<unknown>;
+    };
+    const launch = target.startAutomationPipeline.bind(service);
+    let release: (() => void) | undefined;
+    const pending = jest
+      .spyOn(target, 'startAutomationPipeline')
+      .mockImplementation((...args) => {
+        release ??= hold.holdScheduleFailClosed(id);
+        return launch(...args);
+      });
+    try {
+      const response = await service.runNow({ id });
+      expect(release).toBeDefined();
+      expect(response).toMatchObject({
+        run: {
+          status: 'failure',
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        },
+      });
+    } finally {
+      release?.();
+      pending.mockRestore();
+    }
+  });
+
+  it('checks a rollback hold taken during target validation before launching the If Command (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML, { ifCommand: 'true' });
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const runner = await import('../../automations/if-command-runner');
+    const gate = jest
+      .spyOn(runner, 'runAutomationIfCommand')
+      .mockResolvedValue({ outcome: 'skip', exitCode: 1 });
+    const service = getAutomationsService();
+    const target = service as unknown as {
+      assertTargetCompatibility: (
+        activity: ScheduledActivity,
+        running?: boolean,
+      ) => Promise<void>;
+    };
+    const validate = target.assertTargetCompatibility.bind(service);
+    let release: (() => void) | undefined;
+    const validating = jest
+      .spyOn(target, 'assertTargetCompatibility')
+      .mockImplementation(async (...args) => {
+        await validate(...args);
+        if (args[1]) release ??= hold.holdScheduleFailClosed(id);
+      });
+    try {
+      const response = await service.runNow({ id });
+      expect(release).toBeDefined();
+      expect(gate).not.toHaveBeenCalled();
+      expect(response).toMatchObject({
+        run: {
+          status: 'failure',
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        },
+      });
+    } finally {
+      release?.();
+      validating.mockRestore();
+      gate.mockRestore();
+    }
+  });
+
+  it('blocks If Command launch when a rollback hold arrives during secret-binding setup (CAN-9910)', async () => {
+    const id = await routine(SUCCESS_YAML, { ifCommand: 'true' });
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const secretBindings = await import('../../execution-secrets/bindings');
+    const desktopRuntime = await import('../../canopy-runtime/desktop-runtime');
+    const buildBindings = secretBindings.buildScriptSecretBindings;
+    let release: (() => void) | undefined;
+    const bindingSpy = jest
+      .spyOn(secretBindings, 'buildScriptSecretBindings')
+      .mockImplementation(async (args) => {
+        const built = await buildBindings(args);
+        release ??= hold.holdScheduleFailClosed(id);
+        return built;
+      });
+    const scriptRunSpy = jest.spyOn(
+      desktopRuntime.getActiveDesktopRuntime().scriptRuns,
+      'run',
+    );
+    try {
+      const response = await getAutomationsService().runNow({ id });
+      expect(release).toBeDefined();
+      expect(scriptRunSpy).not.toHaveBeenCalled();
+      expect(response).toMatchObject({
+        run: {
+          status: 'failure',
+          error: hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        },
+      });
+    } finally {
+      release?.();
+      bindingSpy.mockRestore();
+      scriptRunSpy.mockRestore();
+    }
+  });
+
   it('stops a run here when core-daemon refuses its cancellation, answers a typed unavailable with its repair step, keeps no copy and lets the daemon end it (CAN-9910 A2-core)', async () => {
     const id = await routine(SUCCESS_YAML, { ifCommand: 'sleep 5' });
     const service = getAutomationsService();
@@ -19909,7 +22291,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     const mockIntent = {
       noteDefinition: jest.fn((): Promise<void> => Promise.resolve()),
       noteReceipt: jest.fn((): Promise<void> => Promise.resolve()),
-      noteInstallRecord: jest.fn((): Promise<void> => Promise.resolve()),
+      removeInstallRecord: jest.fn((): Promise<void> => Promise.resolve()),
       finish: jest.fn((): Promise<void> => Promise.resolve()),
       rollBack: jest.fn((): Promise<void> => Promise.resolve()),
     };
@@ -20298,17 +22680,23 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     // This file pins the definitions' rows from before the daemon owned them
     // for its in-process cases; the daemon here writes under the rows the
     // tree has, as it did when these cases had their own suite.
-    let c7524Ownership: jest.ReplaceProperty<unknown> | undefined;
+    // The mock serves its rows through a getter (CAN-6995), so the tree's
+    // rows replace them through a getter spy.
+    let c7524Ownership: jest.SpyInstance | undefined;
     beforeAll(() => {
-      c7524Ownership = jest.replaceProperty(
-        jest.requireMock<typeof CoreRuntimeStorage>(
-          '@canopy/core-runtime/storage',
-        ),
-        'STORAGE_OWNERSHIP',
-        jest.requireActual<typeof CoreRuntimeStorage>(
-          '@canopy/core-runtime/storage',
-        ).STORAGE_OWNERSHIP,
-      );
+      c7524Ownership = jest
+        .spyOn(
+          jest.requireMock<typeof CoreRuntimeStorage>(
+            '@canopy/core-runtime/storage',
+          ),
+          'STORAGE_OWNERSHIP',
+          'get',
+        )
+        .mockReturnValue(
+          jest.requireActual<typeof CoreRuntimeStorage>(
+            '@canopy/core-runtime/storage',
+          ).STORAGE_OWNERSHIP,
+        );
       c7524ProviderSpy = jest
         .spyOn(c7524Dispatch, 'setPipelineDefinitionRouteProvider')
         .mockImplementation(() => undefined);
@@ -20344,7 +22732,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     afterAll(() => {
       useGoldenRoute(null);
       c7524ProviderSpy?.mockRestore();
-      c7524Ownership?.restore();
+      c7524Ownership?.mockRestore();
       c7524ReleaseIsolatedMain();
     });
     const { createHash } =
@@ -20421,13 +22809,9 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     const { createPipelineUpsertIntentStore, sha256HexOf } = jest.requireActual<
       typeof C7524PipelinesPipelineUpsertIntents
     >('../../pipelines/pipeline-upsert-intents');
-    const {
-      listPipelinePackageInstalls,
-      removePipelinePackageInstall,
-      upsertPipelinePackageInstall,
-    } = jest.requireActual<typeof C7524PipelinesPipelinePackageInstallStore>(
-      '../../pipelines/pipeline-package-install-store',
-    );
+    const { listPipelinePackageInstalls } = jest.requireActual<
+      typeof C7524PipelinesPipelinePackageInstallStore
+    >('../../pipelines/pipeline-package-install-store');
     const { getPipelinePackageInstallStorePath } =
       jest.requireActual<typeof C7524LibPaths>('../../lib/paths');
     const { hashPipelinePackageYaml } = jest.requireActual<
@@ -20903,7 +23287,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
           const record =
             copyId === undefined
               ? undefined
-              : (await listPipelinePackageInstalls(installs)).find(
+              : (await listPipelinePackageInstalls(dirname(installs))).find(
                   (install) => install.localPipelineId === copyId,
                 );
           return {
@@ -21057,7 +23441,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
       ): Promise<{ pipelineContentHash: string } | undefined> =>
         (
           await listPipelinePackageInstalls(
-            getPipelinePackageInstallStorePath(),
+            dirname(getPipelinePackageInstallStorePath()),
           )
         ).find((install) => install.localPipelineId === id);
       const cleanUp = async (
@@ -21082,7 +23466,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
         const before = (listStoredPipelines().data ?? []).length;
         const installsBefore = (
           await listPipelinePackageInstalls(
-            getPipelinePackageInstallStorePath(),
+            dirname(getPipelinePackageInstallStorePath()),
           )
         ).length;
         // The source moves on once the daemon has attached and its reconcile
@@ -21124,7 +23508,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
           expect(
             (
               await listPipelinePackageInstalls(
-                getPipelinePackageInstallStorePath(),
+                dirname(getPipelinePackageInstallStorePath()),
               )
             ).length,
           ).toBe(installsBefore);
@@ -21339,7 +23723,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
       }
       const recordIds = async (): Promise<Set<string>> =>
         new Set(
-          (await listPipelinePackageInstalls(installs())).map(
+          (await listPipelinePackageInstalls(dirname(installs()))).map(
             (install) => install.localPipelineId,
           ),
         );
@@ -22344,10 +24728,9 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
       jest.requireActual<typeof C7524PipelinesPipelineLocalMetadataStore>(
         '../../pipelines/pipeline-local-metadata-store',
       );
-    const { listPipelinePackageInstalls, upsertPipelinePackageInstall } =
-      jest.requireActual<typeof C7524PipelinesPipelinePackageInstallStore>(
-        '../../pipelines/pipeline-package-install-store',
-      );
+    const { listPipelinePackageInstalls } = jest.requireActual<
+      typeof C7524PipelinesPipelinePackageInstallStore
+    >('../../pipelines/pipeline-package-install-store');
     const { daemonDefinitionStore } = jest.requireActual<
       typeof C7524PipelinesTestsFixturesDaemonStoreDefinitionRoute
     >('../../pipelines/__tests__/fixtures/daemon-store-definition-route');
@@ -22495,7 +24878,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
 
     async function sidecarsOf(id: string): Promise<Sidecars> {
       const installs = await listPipelinePackageInstalls(
-        getPipelinePackageInstallStorePath(),
+        dirname(getPipelinePackageInstallStorePath()),
       );
       const ledger = await readSharedItemSubscriptionLedger();
       return {
@@ -25633,7 +28016,7 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
             success: false,
             error: refuse
               ? 'Pipeline preferences were saved by a newer version. Update to change them.'
-              : retryMessage,
+              : "Couldn't save the workflow's plugin choices because the app's background service isn't available. Try again in a moment.",
           });
           // A definite failure keeps the editor's own "wasn't saved" copy.
           expect(
@@ -25657,11 +28040,648 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
             },
           }),
         ).resolves.toEqual({ success: false, error: anyText });
+        // Reserved keys (exact or padded) are refused before normalization/dispatch.
+        for (const badKey of [
+          '__proto__',
+          ' __proto__',
+          'constructor',
+          ' prototype ',
+        ]) {
+          const badMap = Object.fromEntries([[badKey, on]]);
+          for (const extra of [
+            { preferences: badMap },
+            { preferences: { a: on }, basePreferences: badMap },
+          ])
+            await expect(
+              invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
+                pipelinePreferenceLocator: locator,
+                ...extra,
+              }),
+            ).resolves.toEqual({ success: false, error: anyText });
+        }
         expect(daemon.sends.length).toBe(sent);
         expect(snapshot()).toBe(before);
+        expect(Object.prototype).not.toHaveProperty('disabledDefaultKeys');
       } finally {
         await daemon.dispose();
       }
     });
+
+    it('uses plugin choices copy when unoffered and treats post-rename flush failure as unconfirmed', async () => {
+      const locator = locatorFor('plugin-collections-not-offered');
+      const realFlush = directoryFlush.flushDirectory;
+      let failFlush = false;
+      const flushSpy = jest
+        .spyOn(directoryFlush, 'flushDirectory')
+        .mockImplementation((folder) =>
+          failFlush && folder === world.dataDir
+            ? Promise.reject(new Error('EIO'))
+            : realFlush(folder),
+        );
+      try {
+        for (const offered of [false, true]) {
+          failFlush = offered;
+          const daemon = await standIn({ offered });
+          try {
+            await daemon.sibling();
+            daemon.answerSibling();
+            const res = (await invokeIpc(
+              PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
+              { pipelinePreferenceLocator: locator, preferences: { a: on } },
+            )) as { success: boolean; error?: unknown };
+            const expected = offered
+              ? PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE
+              : "Couldn't save the workflow's plugin choices because the app's background service doesn't offer them. Quit and reopen the app.";
+            expect(res).toEqual({ success: false, error: expected });
+            expect(
+              pluginChoicesSaveFailureMessage(res, EDITOR_SAVE_FAILED),
+            ).toBe(offered ? expected : EDITOR_SAVE_FAILED);
+            if (offered)
+              expect(
+                store().loadPipelinePluginCollectionPreferences(locator),
+              ).toEqual({ a: on });
+            await expect(
+              invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+                pipelinePreferenceLocator: locator,
+                preferences: { m: agent },
+              }),
+            ).resolves.toEqual({
+              success: false,
+              error: offered
+                ? unconfirmedWarning
+                : "Couldn't reach the workflow models because the app's background service doesn't offer them. Quit and reopen the app.",
+            });
+            expect(daemon.sends).toHaveLength(offered ? 2 : 0);
+          } finally {
+            await daemon.dispose();
+          }
+        }
+      } finally {
+        flushSpy.mockRestore();
+      }
+    });
+  });
+});
+
+// CAN-10644: a Bot's own workflow schedule runs in the Bot's home folder and
+// republishes its bound shared artifact from there. Only that Bot's own
+// schedule may target its home; another Bot's, a project agent's and a
+// person's are refused at save and when an update would change the author.
+describe("a Bot's own schedule runs its workflow in the Bot's home (CAN-10644)", () => {
+  const WRITE_YAML = [
+    'pipeline:',
+    '  name: Golden Bot home report',
+    '  on: dispatch',
+    '  jobs:',
+    '    build:',
+    '      steps:',
+    '        - id: write',
+    '          run: printf "<html><head><title>Usage</title></head><body>ok</body></html>" > report.html && pwd > where.txt',
+    '',
+  ].join('\n');
+  const created: string[] = [];
+  const pipelines: string[] = [];
+  let executionsDir: string;
+  let runRuntime: DesktopCanopyDispatcher;
+  let botId: BotId;
+  let otherBotId: BotId;
+  let home: string;
+
+  beforeAll(async () => {
+    // An earlier describe may have shut the process host down.
+    const { resetPipelineProcessHostForTests } =
+      await import('../../pipelines/process-host-runner');
+    resetPipelineProcessHostForTests();
+    runRuntime = createDesktopRuntime({
+      operationAdapter: createCoreOperationAdapter({
+        ledgerPath: (): string =>
+          join(world.root, 'bot-home-ledger', 'operations.sqlite'),
+      }),
+    });
+    setDesktopCanopyRuntime(runRuntime);
+    const { createElectronExecutionRuntime } =
+      await import('../../pipelines/execution-runtime');
+    executionsDir = createElectronExecutionRuntime().executionsDir;
+    getAutomationsService().configure({
+      getMainWindow: () => null,
+      ensureAppAdvisorWindow: () => Promise.reject(new Error('No window.')),
+      sendAppAdvisorWindowCommand: () => undefined,
+    });
+    mockBotsExperiment = true;
+    const { getBotRegistryStore } = await import('../../bots/store-runtime');
+    const store = getBotRegistryStore();
+    await store.load();
+    const make = async (name: string): Promise<BotId> =>
+      (
+        await store.create({
+          name,
+          description: null,
+          glyph: { kind: 'default' },
+          pins: [],
+          showInSidebar: true,
+          pinnedToTop: false,
+        })
+      ).botId;
+    botId = await make('Lens golden');
+    otherBotId = await make('Gauge golden');
+    const { ensureBotTurnHome } =
+      await import('../../bots/bot-services-runtime');
+    home = await ensureBotTurnHome(botId);
+  });
+
+  afterAll(async () => {
+    for (const id of created)
+      await getAutomationsService().delete({ id, keepPipeline: true });
+    for (const id of pipelines) deleteStoredPipeline(id);
+    mockBotsExperiment = undefined;
+    const { shutdownPipelineProcessHost } =
+      await import('../../pipelines/process-host-runner');
+    await shutdownPipelineProcessHost();
+    setDesktopCanopyRuntime(runtime);
+    await runRuntime.shutdown();
+  });
+
+  const authorIn = (projectId: string): PipelineAgentAuthor => ({
+    chat: { projectId, worktreeId: 'home', chatId: 'bot-home-chat' },
+    recordedAt: new Date().toISOString(),
+  });
+
+  async function save(): Promise<string> {
+    const id = await world.saveUserPipeline(
+      WRITE_YAML,
+      `bot-home-${pipelines.length}`,
+    );
+    pipelines.push(id);
+    return id;
+  }
+
+  async function schedule(
+    pipelineId: string,
+    projectId: string,
+    agentAuthor: PipelineAgentAuthor | null,
+    target: { kind: 'project' } | { kind: 'task'; taskId: string } = {
+      kind: 'project',
+    },
+  ): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+    const result = await getAutomationsService().create(
+      {
+        name: 'Usage report',
+        enabled: false,
+        schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+        action: {
+          type: 'worktree_pipeline',
+          workspaceId: projectId,
+          target,
+          pipelineId,
+          pipelineSource: 'user',
+        },
+      },
+      { agentAuthor },
+    );
+    if (!result.ok) return { ok: false, error: result.error };
+    if (!result.activity) throw new Error('Missing schedule');
+    created.push(result.activity.id);
+    return { ok: true, id: result.activity.id };
+  }
+
+  async function ended(runId: string): Promise<ScheduledActivityRun> {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const run = (await getAutomationsService().list()).recentRuns.find(
+        (entry) => entry.id === runId,
+      );
+      if (!run) throw new Error('The run is gone.');
+      if (run.status !== 'running') return run;
+      if (Date.now() > deadline)
+        throw new Error(`Run ${runId} is still running after 30 seconds.`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  it("runs the Bot's own schedule in its home folder", async () => {
+    const botProject = projectIdForBotId(botId);
+    const pipelineId = await save();
+    const saved = await schedule(pipelineId, botProject, authorIn(botProject));
+    if (!saved.ok) throw new Error(saved.error);
+    const response = await getAutomationsService().runNow({ id: saved.id });
+    if (!response.ok || !response.run)
+      throw new Error(response.ok ? 'Missing run' : response.error);
+    const exec = response.run.result?.pipelineExecutionId;
+    if (exec === undefined)
+      throw new Error(response.run.error ?? 'No workflow was started.');
+    expect(await ended(response.run.id)).toMatchObject({
+      status: 'success',
+      result: { projectId: botProject, pipelineExecutionId: exec },
+    });
+    const state = await waitForExecution(executionsDir, exec ?? '');
+    expect(state).toMatchObject({ project_id: botProject });
+    expect(
+      realpathSync(readFileSync(join(home, 'where.txt'), 'utf8').trim()),
+    ).toBe(realpathSync(home));
+    expect(existsSync(join(home, 'report.html'))).toBe(true);
+  });
+
+  it("refuses a schedule that isn't the Bot's own, and runs only while its rules and home hold", async () => {
+    const botProject = projectIdForBotId(botId);
+    const pipelineId = await save();
+    const OWNER =
+      "Only this Bot's own schedules can run a workflow in its home folder.";
+    // Another Bot, an agent in a project, a person: refused at save.
+    for (const author of [
+      authorIn(projectIdForBotId(otherBotId)),
+      authorIn(GOLDEN_WORKSPACE_ID),
+      null,
+    ])
+      expect(await schedule(pipelineId, botProject, author)).toEqual({
+        ok: false,
+        error: OWNER,
+      });
+    // A task in its home, and the Orchestrator's home.
+    expect(
+      await schedule(pipelineId, botProject, authorIn(botProject), {
+        kind: 'task',
+        taskId: 'home',
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      await schedule(pipelineId, 'app-advisor', authorIn('app-advisor')),
+    ).toMatchObject({ ok: false });
+    // Another Bot's later write would make it the author: refused.
+    const saved = await schedule(pipelineId, botProject, authorIn(botProject));
+    if (!saved.ok) throw new Error(saved.error);
+    const service = getAutomationsService();
+    expect(
+      await service.update(
+        { id: saved.id, name: 'Renamed' },
+        undefined,
+        undefined,
+        { agentAuthor: authorIn(projectIdForBotId(otherBotId)) },
+      ),
+    ).toEqual({ ok: false, error: OWNER });
+    // A person's edits in the editor keep the Bot as its author (CAN-5782):
+    // they can rename it and turn it off and on.
+    for (const patch of [
+      { name: 'Renamed by a person' },
+      { enabled: false },
+      { enabled: true },
+      { enabled: false },
+    ])
+      expect(
+        await updateAutomationFromForm({ id: saved.id, ...patch }),
+      ).toMatchObject({ ok: true });
+    const kept = (await service.allActivities()).find(
+      (activity) => activity.id === saved.id,
+    );
+    expect(kept?.agentAuthor?.chat.projectId).toBe(botProject);
+    // A run checks again: with Bots off since the save, it starts nothing.
+    mockBotsExperiment = false;
+    try {
+      const refused = await service.runNow({ id: saved.id });
+      expect(
+        refused.ok
+          ? {
+              status: refused.run?.status,
+              error: refused.run?.error,
+              started: refused.run?.result?.pipelineExecutionId ?? null,
+            }
+          : { error: refused.error, started: null },
+      ).toMatchObject({ error: "Bots aren't available.", started: null });
+    } finally {
+      mockBotsExperiment = true;
+    }
+    // A workflow that runs another workflow doesn't run in a Bot's home yet,
+    // so no child another agent wrote reaches it.
+    const parent = await world.saveUserPipeline(
+      [
+        'pipeline:',
+        '  name: Golden Bot home parent',
+        '  on: dispatch',
+        '  jobs:',
+        '    build:',
+        '      steps:',
+        '        - id: child',
+        '          uses: builtin/run-pipeline',
+        '          with:',
+        `            pipeline: ${pipelineId}`,
+        '',
+      ].join('\n'),
+      `bot-home-parent-${pipelines.length}`,
+    );
+    pipelines.push(parent);
+    expect(await schedule(parent, botProject, authorIn(botProject))).toEqual({
+      ok: false,
+      error:
+        "A workflow that runs other workflows can't run in a Bot's home folder yet.",
+    });
+    // Another Bot's write to the workflow the schedule runs stops it running
+    // in the home; the Bot's own write lets it run again.
+    const rewritten = await save();
+    const own = await schedule(rewritten, botProject, authorIn(botProject));
+    if (!own.ok) throw new Error(own.error);
+    const writeAs = (projectId: string): void => {
+      const revision = getStoredPipelineBySource('user', rewritten).data?.info
+        .revision;
+      if (revision === undefined) throw new Error('No workflow revision.');
+      expect(
+        setUserPipelineAgentAuthorIfCurrent(rewritten, authorIn(projectId), {
+          revision,
+        }),
+      ).toBe('written');
+    };
+    const startedBy = async (): Promise<{
+      error: string | undefined;
+      started: string | null;
+    }> => {
+      const response = await service.runNow({ id: own.id });
+      if (!response.ok) return { error: response.error, started: null };
+      const exec = response.run?.result?.pipelineExecutionId ?? null;
+      if (exec !== null && response.run) await ended(response.run.id);
+      return { error: response.run?.error, started: exec };
+    };
+    writeAs(projectIdForBotId(otherBotId));
+    expect(await startedBy()).toEqual({
+      error:
+        "Another agent last changed this workflow, so it doesn't run in this Bot's home folder. The Bot, or you, can save it again.",
+      started: null,
+    });
+    writeAs(botProject);
+    expect((await startedBy()).started).toEqual(expect.any(String));
+    // A write whose author isn't recorded yet (its marker is pending) is
+    // refused too: its writer is unknown.
+    const metadataPath = getPipelineLocalMetadataFilePath();
+    const markPending = (pending: boolean): void => {
+      const file = JSON.parse(readFileSync(metadataPath, 'utf8')) as {
+        entries: Record<string, Record<string, unknown>>;
+      };
+      const entry = Object.entries(file.entries).find(([key]) =>
+        key.includes(rewritten),
+      )?.[1];
+      if (!entry) throw new Error('Expected the workflow’s record');
+      if (pending) entry.markerWritePending = true;
+      else delete entry.markerWritePending;
+      writeFileSync(metadataPath, JSON.stringify(file));
+    };
+    markPending(true);
+    try {
+      expect(await startedBy()).toEqual({
+        error:
+          'The workflow save could not be confirmed. Save the workflow again before running it.',
+        started: null,
+      });
+    } finally {
+      markPending(false);
+    }
+    // Only a schedule's own run starts in a Bot's home: a person's start of
+    // the same workflow there is refused.
+    const { startPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    const person = await startPipelineExecutionFromMain({
+      pipeline: parsePipelineText(WRITE_YAML),
+      options: {
+        pipelineId,
+        cwd: home,
+        projectId: botProject,
+        scope: 'directory',
+        target: { scope: 'directory', path: home },
+        initiationSource: 'user',
+      },
+      getWindow: () => null,
+    });
+    expect(person).toMatchObject({
+      success: false,
+      error: 'Workflow unavailable (unsupported-target)',
+    });
+    // An automation start must name this Bot's own home schedule of the
+    // workflow: a start naming no such schedule is refused too.
+    const unbound = await startPipelineExecutionFromMain({
+      pipeline: parsePipelineText(WRITE_YAML),
+      options: {
+        pipelineId,
+        cwd: home,
+        projectId: botProject,
+        scope: 'directory',
+        target: { scope: 'directory', path: home },
+        initiationSource: 'automation',
+        initiator: { kind: 'automation', automationId: 'no-such-schedule' },
+        executionContext: 'personal',
+      },
+      getWindow: () => null,
+    });
+    expect(unbound).toMatchObject({
+      success: false,
+      error: 'Workflow unavailable (unsupported-target)',
+    });
+  });
+  it('republishes a file from its home to the bound artifact, keeping its link and audience', async () => {
+    const botProject = projectIdForBotId(botId);
+    const artifactId = '9eed8145-0000-4000-8000-000000000001';
+    const calls: string[] = [];
+    // The hosted client: any call that would move the artifact's link or
+    // audience is recorded, so the binding is seen to make none.
+    const client = new Proxy(
+      {
+        get: ({
+          artifactId: id,
+        }: {
+          artifactId: string;
+        }): Promise<{ artifact: { id: string; title: string } }> => {
+          calls.push(`get:${id}`);
+          return Promise.resolve({
+            artifact: { id, title: 'Canopy usage report' },
+          });
+        },
+        grantCreate: ({
+          artifactId: id,
+          automation,
+        }: {
+          artifactId: string;
+          automation: { id: string; label: string };
+        }): Promise<Record<string, unknown>> => {
+          calls.push(`grant.create:${id}`);
+          return Promise.resolve({
+            id: '99999999-9999-4999-8999-000000010644',
+            artifactId: id,
+            grantedBy: { userId: 'owner', name: 'Owner' },
+            automation,
+            createdAt: '2026-12-20T00:00:00.000Z',
+            lastUsedAt: null,
+            revokedAt: null,
+          });
+        },
+        grantRevoke: ({
+          grantId,
+        }: {
+          grantId: string;
+        }): Promise<{ id: string }> => {
+          calls.push(`grant.revoke:${grantId}`);
+          return Promise.resolve({ id: grantId });
+        },
+      },
+      {
+        get: (target, key: string): unknown =>
+          key in target
+            ? target[key as keyof typeof target]
+            : (): Promise<never> => {
+                calls.push(`unexpected:${key}`);
+                return Promise.reject(new Error(key));
+              },
+      },
+    ) as unknown as SharedArtifactHostedClient;
+    const service = getAutomationsService();
+    service.setArtifactRepublishGrantDeps({
+      ...DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
+      requireAccount: () =>
+        Promise.resolve({
+          accountId: 'golden-account',
+          credentials: { baseUrl: 'https://cloud.test', apiKey: 'key' },
+        }),
+      client: () => client,
+    });
+    let confirm: jest.SpyInstance | undefined;
+    try {
+      const pipelineId = await save();
+      const result = await service.create(
+        {
+          name: 'Usage report',
+          enabled: false,
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * *',
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_pipeline',
+            workspaceId: botProject,
+            target: { kind: 'project' },
+            pipelineId,
+            pipelineSource: 'user',
+          },
+          artifactRepublish: { artifactId },
+        },
+        { agentAuthor: authorIn(botProject), artifactBinder: true },
+      );
+      if (!result.ok || !result.activity)
+        throw new Error(result.ok ? 'Missing schedule' : result.error);
+      created.push(result.activity.id);
+      expect(calls).toEqual([
+        `get:${artifactId}`,
+        `grant.create:${artifactId}`,
+      ]);
+      const response = await service.runNow({ id: result.activity.id });
+      if (!response.ok || !response.run)
+        throw new Error(response.ok ? 'Missing run' : response.error);
+      const exec = response.run.result?.pipelineExecutionId ?? '';
+      expect(await ended(response.run.id)).toMatchObject({ status: 'success' });
+      writeFileSync(join(world.root, 'outside.html'), '<html>no</html>');
+      const published: unknown[] = [];
+      // CAN-10634: each bound republish reports its outcome for the run.
+      const runOutcomes: (string | null)[] = [];
+      // The daemon's content check has no daemon in this world; its confined
+      // read of a Bot's home is pinned in the daemon route suite.
+      const workerSources =
+        await import('../../shared-artifacts/worker-sources');
+      confirm = jest
+        .spyOn(workerSources, 'confirmSharedArtifactSource')
+        .mockResolvedValue(undefined);
+      const { readStoredPipelineExecution } =
+        await import('../../pipelines/pipeline-worker-host');
+      const { resolveArtifactAgentSource } =
+        await import('../../canopy-tools/sharing-runtime');
+      const { createDesktopSharedArtifactsPort } =
+        await import('../../agent-actions/desktop-shared-artifacts-port');
+      const port = createDesktopSharedArtifactsPort({
+        findActivity: (id) =>
+          service.findActivityForBackgroundAuthorization(id),
+        pipelineRun: async (executionId) => {
+          const state = await readStoredPipelineExecution(executionId);
+          if (state === null) return undefined;
+          return {
+            pipelineId: state.pipeline_id,
+            ...(state.initiator?.kind === 'automation'
+              ? { automationId: state.initiator.automationId }
+              : {}),
+          };
+        },
+        signedInAccount: () => Promise.resolve('golden-account'),
+        drivenRemotely: () => false,
+        resolveSource: resolveArtifactAgentSource,
+        publisher: () => ({
+          republish: (
+            request,
+          ): ReturnType<SharedArtifactPublisher['republish']> => {
+            published.push(request.source);
+            return Promise.resolve({
+              status: 'published',
+              artifact: {
+                id: request.artifactId,
+                title: 'Canopy usage report',
+                latestRevision: { revisionNumber: 2 },
+              },
+            } as unknown as Awaited<
+              ReturnType<SharedArtifactPublisher['republish']>
+            >);
+          },
+        }),
+        markRefused: () => Promise.resolve(),
+        recordPublished: () => Promise.resolve(),
+        recordRunRepublish: (_automationId, _executionId, notPublished) => {
+          runOutcomes.push(notPublished);
+          return Promise.resolve();
+        },
+        publishDeps: () => {
+          throw new Error('No publish here.');
+        },
+        audiences: () => Promise.resolve({ options: [], truncated: false }),
+      });
+      // The agent step's own scope, as attemptRouteScope gives it.
+      const step = {
+        projectId: botProject,
+        worktreeId: exec,
+        chatId: `pipeline:${exec}`,
+        cwd: home,
+        pipelineExecutionId: exec,
+      };
+      const republish = (path: string): Promise<unknown> =>
+        port.republish(
+          { source: { type: 'file', path } } as never,
+          `golden-${path}`,
+          { host: { worktreeActionRuntime: step } } as never,
+        );
+      expect(await republish('report.html')).toMatchObject({
+        status: 'published',
+        artifactId,
+      });
+      expect(published).toEqual([
+        expect.objectContaining({
+          type: 'workspaceFile',
+          projectId: botProject,
+          relativePath: 'report.html',
+        }),
+      ]);
+      // A file outside the Bot's home is refused, by a relative or an
+      // absolute path.
+      for (const path of ['../outside.html', join(world.root, 'outside.html')])
+        expect(await republish(path)).toMatchObject({
+          status: 'refused',
+          reason: 'notFound',
+        });
+      expect(published).toHaveLength(1);
+      // The publication cleared the run's outcome; each refusal set one.
+      expect(runOutcomes[0]).toBeNull();
+      expect(runOutcomes.slice(1)).toEqual([
+        expect.any(String),
+        expect.any(String),
+      ]);
+      // Nothing touched the artifact's link or audience.
+      expect(calls.filter((call) => call.startsWith('unexpected:'))).toEqual(
+        [],
+      );
+      expect(confirm).toHaveBeenCalledTimes(1);
+    } finally {
+      confirm?.mockRestore();
+      service.setArtifactRepublishGrantDeps(
+        DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
+      );
+    }
   });
 });

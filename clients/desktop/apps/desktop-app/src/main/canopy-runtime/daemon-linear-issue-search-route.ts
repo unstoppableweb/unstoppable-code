@@ -1,7 +1,7 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { resolveLinearApiEndpoint } from '@canopy/core-runtime/node/linear';
+import { resolveLinearApiEndpoint } from '@canopy/core-runtime/node/linear/search-issues';
 import { parseLinearIdentifier } from '@canopy/desktop-shared/lib/create-from-reference';
 import type { LinearTicketSearchResult } from '@canopy/desktop-shared/types';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
@@ -15,13 +15,10 @@ import {
   LINEAR_ISSUE_IDENTIFIER_PATTERN,
   parseLinearIssueSearchQuery,
 } from '@canopy/protocol/reference-previews';
-import { readStoredLinearTokenWithStatus } from '../lib/linear-auth';
-import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import {
   isDesktopEgressGuarded,
   localOnlyBlockedHost,
 } from '../local-only/egress-policy';
-import { daemonCredentialRoute } from './daemon-credential-route';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -46,9 +43,9 @@ declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
  * - the grant requires `peer && window === null`; when reconnecting to a
  *   surviving daemon that does not yet advertise the query, main runs bounded
  *   owner adoption (`getDaemonOwnerSession({ reprobe: true })`) and re-acquires;
- * - if the daemon mirror is stale, or absent while the current desktop store
- *   holds a token (for example after explicit recovery restores `linear-token.enc`),
- *   main seeds once, rechecks egress, and retries with the same wire `deadlineAt`.
+ * - if the daemon answers `credentialStale` (a save landed between resolve and
+ *   admission), main rechecks egress and retries once with the same wire
+ *   `deadlineAt`.
  *
  * CAN-10582: the saved-token check (`core.integration.linear.credential.check`)
  * takes the same route, shared session, grant and guards. Each check runs
@@ -56,21 +53,22 @@ declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
  * owner, so a check closing its handle (an older daemon lacking the check)
  * never ends a search's or another check's calls on the shared socket.
  *
- * CAN-10593: under owned custody (`LINEAR_TOKEN_OWNED_CUSTODY`) the daemon's
- * vault is the key's only authority, so "nothing saved" is final: main never
- * probes its legacy file to seed and retry, which after a clear would only
- * loop on a stale error; a stale answer retries once, unseeded. The presence
- * read and main's q-10 Linear read take the same session, grant and owner
- * adoption (`runLinearPeerQuery`).
+ * CAN-10593: the daemon's vault is the key's only authority, so "nothing
+ * saved" is final: main never seeds the daemon or reads a Linear file of its
+ * own, and a stale answer retries once, unseeded. The presence read and main's
+ * q-10 Linear read take the same session, grant and owner adoption
+ * (`runLinearPeerOperation`).
  */
 
 const QUERY = 'core.integration.linear.issues.search';
 const CHECK_QUERY = 'core.integration.linear.credential.check';
+const SAVE = 'core.integration.linear.credential.save';
 const PRESENCE_QUERY = 'core.integration.linear.credential.presence';
 const EXECUTION_READ_QUERY = 'core.vault.executionSecret.read';
 type LinearDaemonOperation =
   | typeof QUERY
   | typeof CHECK_QUERY
+  | typeof SAVE
   | typeof PRESENCE_QUERY
   | typeof EXECUTION_READ_QUERY;
 const OWNER_ADOPTION_BOUND_MS = 5_000;
@@ -81,16 +79,24 @@ export const DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS: Readonly<
 > = { darwin: true, linux: true, win32: true };
 
 /**
- * Covers attach, optional owner adoption/seed retry, and both legacy 20 s
+ * Covers attach, optional owner adoption/stale retry, and both legacy 20 s
  * Linear phases (searchIssues + exact-identifier issue_attachments) with headroom.
  */
 export const DAEMON_LINEAR_ISSUE_SEARCH_DEADLINE_MS = 45_000;
 
-/** Covers attach, owner adoption, a seed retry, and one 20 s viewer probe. */
+/** Covers attach, owner adoption, a stale retry, and one 20 s viewer probe. */
 export const DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS = 30_000;
 
 export interface LinearIssueSearchClient {
   readonly query: ElectronDaemonClient['query'];
+  readonly instruction?: (
+    name: typeof SAVE,
+    params: { secret: string },
+    options: {
+      signal: AbortSignal;
+      metadata: { deadlineAt: string; idempotencyKey: string };
+    },
+  ) => Promise<{ configured: boolean }>;
   readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
 }
 
@@ -123,15 +129,6 @@ export interface LinearIssueSearchRoute {
   readonly isGuardedEgress?: () => boolean;
   readonly isEgressBlocked?: (endpoint: string) => Promise<boolean>;
   readonly platform?: () => PlatformOperatingSystem | null;
-  readonly seed?: () => Promise<void>;
-  /**
-   * Checks whether the current desktop store (`linear-token.enc` or legacy
-   * desktop store) holds a Linear token when the daemon mirror reports
-   * `notAuthenticated` (e.g. after explicit recovery restores the credential).
-   */
-  readonly hasCurrentStoredToken?: () => Promise<boolean>;
-  /** Test seam; defaults to `LINEAR_TOKEN_OWNED_CUSTODY`. */
-  readonly ownedCustody?: boolean;
   readonly deadlineMs?: number;
 }
 
@@ -225,11 +222,6 @@ export function resolveDesktopLinearSearchEndpoint(options?: {
 
 async function defaultIsEgressBlocked(endpoint: string): Promise<boolean> {
   return (await localOnlyBlockedHost(endpoint)) !== null;
-}
-
-async function defaultHasCurrentStoredToken(): Promise<boolean> {
-  const read = await readStoredLinearTokenWithStatus();
-  return read.status === 'ok' && Boolean(read.value?.trim());
 }
 
 function extractOperationCode(error: unknown): string | undefined {
@@ -389,7 +381,7 @@ async function connectOffering(
 /**
  * One Linear daemon query with the guards above: platform, endpoint and egress
  * checks before attach, owner adoption when the daemon lacks `operation`, and
- * one seed-and-retry for a stale or unseeded mirror. Throws
+ * one unseeded retry for a stale answer. Throws
  * `LinearDaemonUnreachableError` when it never reached the daemon's handler,
  * and the daemon's error otherwise.
  */
@@ -404,8 +396,6 @@ async function runLinearDaemonQuery<R>(
     target: LinearDaemonTarget,
     options: LinearDaemonQueryOptions,
   ) => Promise<R>,
-  /** A result that reports no saved key, as `notAuthenticated` does for search. */
-  reportsNothingSaved: (result: R) => boolean = (): boolean => false,
 ): Promise<R> {
   const platform = (route.platform ?? hostPlatform)();
   if (platform === null || !DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS[platform]) {
@@ -454,52 +444,22 @@ async function runLinearDaemonQuery<R>(
     );
     const connected = connectedSession.client;
 
-    // Owned custody (CAN-10593) never seeds: the vault holds the only copy,
-    // so a stale answer (a save landed between resolve and admission) just
-    // asks once more, and main never reads its legacy file.
-    const ownedCustody = route.ownedCustody ?? LINEAR_TOKEN_OWNED_CUSTODY;
-    const sendRetryAfterSeed = async (): Promise<R> => {
-      if (!ownedCustody) {
-        const runSeed =
-          route.seed ?? ((): Promise<void> => daemonCredentialRoute.seed());
-        await untilAborted(runSeed(), timeout.signal);
+    try {
+      return await send(connected, target, queryOptions);
+    } catch (firstError) {
+      // The vault holds the only copy (CAN-10593), so a stale answer (a save
+      // landed between resolve and admission) just asks once more.
+      if (
+        extractOperationCode(firstError) !==
+        'core.integration.linear.credentialStale'
+      ) {
+        throw firstError;
       }
       if (await untilAborted(checkEgress(targetEndpoint), timeout.signal)) {
         throw new LinearDaemonUnreachableError();
       }
       return await send(connected, target, queryOptions);
-    };
-
-    // An unseeded mirror while main's store holds a key (for example after
-    // explicit recovery restores `linear-token.enc`) seeds once, as stale does.
-    // Owned custody never asks: the vault's answer is final.
-    const storeHoldsKey = async (): Promise<boolean> =>
-      !ownedCustody &&
-      (await untilAborted(
-        (route.hasCurrentStoredToken ?? defaultHasCurrentStoredToken)(),
-        timeout.signal,
-      ));
-
-    let first: R;
-    try {
-      first = await send(connected, target, queryOptions);
-    } catch (firstError) {
-      const code = extractOperationCode(firstError);
-      if (code === 'core.integration.linear.credentialStale') {
-        return await sendRetryAfterSeed();
-      }
-      if (
-        code === 'core.integration.notAuthenticated' &&
-        (await storeHoldsKey())
-      ) {
-        return await sendRetryAfterSeed();
-      }
-      throw firstError;
     }
-    if (reportsNothingSaved(first) && (await storeHoldsKey())) {
-      return await sendRetryAfterSeed();
-    }
-    return first;
   } finally {
     clearTimeout(timer);
   }
@@ -561,7 +521,6 @@ export async function checkStoredLinearTokenInDaemon(
       route,
       DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS,
       (client, target, options) => client.query(CHECK_QUERY, target, options),
-      (verdict) => !verdict.valid && verdict.errorKind === 'absent',
     );
   } catch {
     return { valid: false, errorKind: 'unreachable' };
@@ -572,16 +531,16 @@ export async function checkStoredLinearTokenInDaemon(
 }
 
 /**
- * CAN-10593: one peer-only Linear vault query (presence or main's q-10
+ * CAN-10593: one peer-only Linear vault call (save, presence or main's q-10
  * read), with the platform and latch checks, the deadline and the owner
  * adoption the search takes, under its own route owner. No endpoint or
- * egress guard: neither query leaves the machine. `cancel`, the caller's
+ * egress guard: no call leaves the machine. `cancel`, the caller's
  * own signal, ends it as the deadline does. Throws
  * `LinearDaemonUnreachableError` when it never reached the daemon's handler,
  * and the daemon's error otherwise.
  */
-export async function runLinearPeerQuery<R>(
-  operation: typeof PRESENCE_QUERY | typeof EXECUTION_READ_QUERY,
+export async function runLinearPeerOperation<R>(
+  operation: typeof SAVE | typeof PRESENCE_QUERY | typeof EXECUTION_READ_QUERY,
   route: LinearIssueSearchRoute,
   defaultDeadlineMs: number,
   send: (

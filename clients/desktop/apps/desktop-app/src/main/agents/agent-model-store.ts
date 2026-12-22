@@ -31,7 +31,6 @@ import {
   isValidSharedAgentModelId,
 } from '@canopy/protocol/agents';
 import type { CoreAgentDefinitionsRemovedProvenance } from '@canopy/protocol/canopy-core';
-import { getAgentModelsFilePath } from '../lib/paths';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { markAgentModelsLoaded } from '../lib/preferences-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
@@ -39,7 +38,6 @@ import {
   recordSharedItemInstall,
   recordSharedItemUninstall,
 } from '../canopy-cloud/shared-item-subscriptions';
-import { readAgentModelsEntries } from '@canopy/core-runtime/node/agent/definitions/store';
 import {
   getDaemonAgentDefinitionsRoute,
   unwrapAgentDefinitionsError,
@@ -48,10 +46,6 @@ import {
   getDaemonAgentSharingRoute,
   unwrapAgentSharingError,
 } from '../canopy-runtime/daemon-agent-sharing-route';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export function assertBaseModel(baseModel: ChatModel): void {
   if (isAgentModel(baseModel)) {
@@ -65,138 +59,6 @@ export function assertBaseModel(baseModel: ChatModel): void {
   ) {
     throw new Error(`Base model "${String(baseModel)}" is not available.`);
   }
-}
-
-function isAgentModelDefinition(value: unknown): value is AgentModelDefinition {
-  if (!isRecord(value)) return false;
-  return (
-    typeof value.id === 'string' &&
-    isAgentModel(value.id) &&
-    typeof value.name === 'string' &&
-    value.name.trim().length > 0 &&
-    typeof value.baseModel === 'string' &&
-    !isAgentModel(value.baseModel) &&
-    typeof value.instructions === 'string' &&
-    typeof value.createdAt === 'string' &&
-    typeof value.updatedAt === 'string' &&
-    (value.remoteId === undefined || typeof value.remoteId === 'string') &&
-    (value.remoteAccountId === undefined ||
-      typeof value.remoteAccountId === 'string') &&
-    (value.importedFromRemoteId === undefined ||
-      typeof value.importedFromRemoteId === 'string') &&
-    (value.importedContentHash === undefined ||
-      typeof value.importedContentHash === 'string') &&
-    (value.contentHash === undefined ||
-      typeof value.contentHash === 'string') &&
-    (value.remoteContentHash === undefined ||
-      typeof value.remoteContentHash === 'string') &&
-    (value.publicShareExternalId === undefined ||
-      typeof value.publicShareExternalId === 'string') &&
-    (value.publicShareContentHash === undefined ||
-      typeof value.publicShareContentHash === 'string')
-  );
-}
-
-function normalizeAgent(value: unknown): AgentModelDefinition | null {
-  if (!isAgentModelDefinition(value)) return null;
-  const pluginSelections = normalizePluginSelections(value.pluginSelections);
-  const importedFromRemoteId = value.importedFromRemoteId;
-  return {
-    id: value.id,
-    name: value.name.trim(),
-    baseModel: value.baseModel,
-    instructions: value.instructions,
-    pluginSelections,
-    createdAt: value.createdAt,
-    updatedAt: value.updatedAt,
-    ...(value.remoteId && !importedFromRemoteId
-      ? { remoteId: value.remoteId }
-      : {}),
-    ...(value.remoteAccountId && !importedFromRemoteId
-      ? { remoteAccountId: value.remoteAccountId }
-      : {}),
-    ...(importedFromRemoteId ? { importedFromRemoteId } : {}),
-    ...(value.importedContentHash
-      ? { importedContentHash: value.importedContentHash }
-      : {}),
-    contentHash:
-      (agentResourceContextEnabled() ? undefined : value.contentHash) ??
-      computeAgentContentHash({
-        id: value.id,
-        name: value.name.trim(),
-        baseModel: value.baseModel,
-        instructions: value.instructions,
-        pluginSelections,
-      }),
-    ...(value.remoteContentHash
-      ? { remoteContentHash: value.remoteContentHash }
-      : {}),
-    ...(value.publicShareExternalId
-      ? { publicShareExternalId: value.publicShareExternalId }
-      : {}),
-    ...(value.publicShareContentHash
-      ? { publicShareContentHash: value.publicShareContentHash }
-      : {}),
-  };
-}
-
-/**
- * Each read row's stored entry. A write puts back the stored entry for every
- * row it did not change, so this writer's normalizer never rewrites another
- * Agent (the daemon's store does the same).
- */
-const storedEntryOf = new WeakMap<object, unknown>();
-
-function readAgentsFromEntries(
-  entries: readonly unknown[],
-): AgentModelDefinition[] {
-  return entries.flatMap((entry) => {
-    const normalized = normalizeAgent(entry);
-    if (!normalized) return [];
-    storedEntryOf.set(normalized, entry);
-    return [normalized];
-  });
-}
-
-/**
- * The file's raw `agents` entries: `[]` when it does not exist, `null` when
- * it can't be read or isn't a version-1 agent list.
- */
-function readRawAgentEntries(): Promise<unknown[] | null> {
-  return readAgentModelsEntries(getAgentModelsFilePath());
-}
-
-const UNREADABLE_AGENT_MODELS_MESSAGE =
-  'agent-models.json could not be read, so it was left unchanged.';
-
-async function readAgentModelsFile(): Promise<AgentModelDefinition[]> {
-  const entries = await readRawAgentEntries();
-  if (entries === null) {
-    // eslint-disable-next-line no-console
-    console.error(UNREADABLE_AGENT_MODELS_MESSAGE);
-    return [];
-  }
-  return readAgentsFromEntries(entries);
-}
-
-function computeAgentContentHash(input: {
-  id: string;
-  name: string;
-  baseModel: ChatModel;
-  instructions: string;
-  pluginSelections: ChatTabPluginSelections;
-}): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        id: input.id,
-        name: input.name,
-        baseModel: input.baseModel,
-        instructions: input.instructions,
-        pluginSelections: input.pluginSelections,
-      }),
-    )
-    .digest('hex');
 }
 
 /**
@@ -260,14 +122,27 @@ export async function listAgentModels(): Promise<AgentModelDefinition[]> {
   }
 }
 
+/**
+ * How a stored Agent's context check treats an imported Agent with no install
+ * receipt yet. By default the check records the missing receipt once the
+ * remote Agent authorizes. A read-only caller (core-daemon's composer facts,
+ * CAN-9911) passes `recordMissingReceipt: false`: the same authorization runs
+ * and nothing is written, so the receipt is recorded by the next check that
+ * may write (a turn, a save).
+ */
+export interface StoredAgentContextCheck {
+  readonly recordMissingReceipt?: boolean;
+}
+
 export async function getAgentModel(
   id: string,
   projectId?: string,
+  check?: StoredAgentContextCheck,
 ): Promise<AgentModelDefinition | null> {
   if (!isValidSharedAgentModelId(id)) {
     // No stored Agent can have this id; answer null as the file read did,
     // after the same context check, instead of the daemon's invalid_argument.
-    await assertStoredAgentContext(id, projectId, undefined);
+    await assertStoredAgentContext(id, projectId, undefined, check);
     return null;
   }
   try {
@@ -279,6 +154,7 @@ export async function getAgentModel(
       id,
       projectId,
       agent?.importedFromRemoteId ?? agent?.remoteId,
+      check,
     );
     return agent;
   } catch (error) {
@@ -433,12 +309,21 @@ export async function uninstallPublicAgent(
 
 /**
  * Every stored Agent, across all contexts, for the one-time install
- * subscription backfill. Reads provenance only.
+ * subscription backfill. Reads provenance only, from core-daemon (the only
+ * writer of agent-models.json, CAN-9909); fails closed when the
+ * daemon can't answer, so the backfill retries instead of recording none.
  */
 export async function listAgentModelsForInstallBackfill(): Promise<
   AgentModelDefinition[]
 > {
-  return readAgentModelsFile();
+  try {
+    const { agents } = await getDaemonAgentDefinitionsRoute().list({
+      resourceContextEnabled: false,
+    });
+    return agents;
+  } catch (error) {
+    unwrapAgentDefinitionsError(error);
+  }
 }
 
 /**
@@ -511,6 +396,7 @@ export async function assertStoredAgentContext(
   localId: string,
   projectId?: string,
   remoteId?: string,
+  check?: StoredAgentContextCheck,
 ): Promise<void> {
   if (!agentResourceContextEnabled()) return;
   const snapshot = await agentContextSnapshot();
@@ -525,6 +411,7 @@ export async function assertStoredAgentContext(
     const detail = await getSharedAgent(remoteId);
     await assertAgentContext({ owner: detail.owner }, projectId);
     await assertAgentContextSnapshot(snapshot);
+    if (check?.recordMissingReceipt === false) return;
     await recordSharedAgentInstall(detail, localId);
     await assertAgentContextSnapshot(snapshot);
     return;

@@ -3977,7 +3977,7 @@ describe('a token after an escape written as text is refused by every check (CAN
   // can check a label one way only. The analyzer holds no other label check;
   // the hosted upload and plugin checks are guarded in their own goldens.
   it.each([
-    '../../../../desktop-shared/src/node/pipelines/package-analyzer.ts',
+    '../../../../execution-engine/src/node/pipelines/package-analyzer.ts',
   ])('%s checks labels only through the one helper', (relative) => {
     const source = readFileSync(join(__dirname, relative), 'utf8');
     expect(source).not.toMatch(/findSharedTextCredentialRule\(/);

@@ -1,5 +1,16 @@
+import { readdirSync, type Dirent } from 'node:fs';
+import * as path from 'node:path';
 import { BRAND } from '@canopy/brand/current';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { ASK_USER_HTTP_TIMEOUT_MS } from '../../../lib/canopy-injected-tool-surfaces';
+import { appendUserOverallPreferencesBlock } from '../../../lib/global-instructions';
+import {
+  ClaudeModUncheckablePluginError,
+  claudeChildHome,
+  effectiveClaudeConfigDir,
+  listClaudeSessionModIds,
+  listClaudeSessionMods,
+} from '../../plugins/claude-mod-admission';
 
 /**
  * The daemon-registered Canopy tool route a plugin-free turn may reach: the
@@ -33,12 +44,21 @@ export interface PluginFreeSdkOptions {
   /** A settings path is never kept: only an object's allowlisted keys are. */
   readonly settings?: unknown;
   readonly mcpServers?: Readonly<Record<string, unknown>>;
+  /** A stored session id (a UUID) to resume or fork. */
+  readonly resume?: unknown;
+  readonly forkSession?: unknown;
 }
 
 /** The flag-tier settings an isolated invocation gets. */
 export type PluginFreeSdkSettings = {
   readonly env: { readonly CLAUDE_CODE_PLUGIN_DIRS: '' };
   readonly autoMemoryEnabled: false;
+  /**
+   * Every `<name>@inline` Mod Claude wrote in a session, off: a resumed
+   * session reloads them, consent or not, unless flag-tier settings turn
+   * them off (as main does while Mods are off).
+   */
+  readonly enabledPlugins?: Readonly<Record<string, false>>;
   readonly ultracode?: boolean;
   readonly permissions?: { readonly deny?: string[]; readonly ask?: string[] };
   readonly useAutoModeDuringPlan?: boolean;
@@ -93,6 +113,9 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'effort',
   'env',
   'extraArgs',
+  // A resume or whole-history fork of the chat's stored session (CAN-9909).
+  // A point-in-time fork (`resumeSessionAt`) stays refused.
+  'forkSession',
   'hooks',
   'managedSettings',
   'maxTurns',
@@ -103,6 +126,7 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
   'permissionMode',
   'plugins',
   'promptSuggestions',
+  'resume',
   'sandbox',
   'settingSources',
   'settings',
@@ -232,11 +256,96 @@ function stringList(value: unknown): string[] | undefined {
     : undefined;
 }
 
+/** The launch's instructions a plugin-free Claude session composes. */
+export interface PluginFreeSessionInstructions {
+  readonly systemPromptAppend: string | null;
+  readonly globalInstructionsBlock: string | null;
+  readonly globalInstructionsSnapshot: string | null;
+}
+
+/**
+ * The system prompt append of a plugin-free Claude session, as main's
+ * session manager composes it: a resumed or forked session keeps the global
+ * instructions it was created with (its snapshot), a new one gets the
+ * current block.
+ */
+export function pluginFreeSystemPromptAppend(
+  instructions: PluginFreeSessionInstructions,
+  resumed: boolean,
+): string | undefined {
+  return appendUserOverallPreferencesBlock(
+    instructions.systemPromptAppend ?? undefined,
+    (resumed
+      ? instructions.globalInstructionsSnapshot
+      : instructions.globalInstructionsBlock) ?? '',
+  );
+}
+
+/** A Claude session id: the only `resume` value a plugin-free turn takes. */
+const CLAUDE_SESSION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The config folders the CLI may read: it gets no `CLAUDE_CONFIG_DIR`, so
+ * `.claude` under the home folder its environment names (as main resolves
+ * the child's home), else the user's own, plus the profile folder (an extra
+ * folder only adds disables).
+ */
+function claudeConfigDirs(env: Readonly<Record<string, string>>): string[] {
+  const home = claudeChildHome(env, hostOperatingSystem() === 'win32');
+  const profile = env.USERPROFILE?.trim() ? env.USERPROFILE : undefined;
+  return Array.from(
+    new Set(
+      [home, ...(profile === undefined ? [] : [profile])].map((each) =>
+        effectiveClaudeConfigDir(undefined, process.cwd(), each),
+      ),
+    ),
+  );
+}
+
+/**
+ * The `@inline` ids of every Mod Claude wrote in a session. The resumed
+ * session's own folder must read, or the attempt fails: a Mod there would
+ * load at its start.
+ */
+function sessionModIds(
+  configDirs: readonly string[],
+  resume: string | undefined,
+): string[] {
+  const ids = new Set<string>();
+  for (const configDir of configDirs) {
+    for (const id of listClaudeSessionModIds(configDir)) ids.add(id);
+    if (resume === undefined) continue;
+    const folder = path.join(configDir, 'dev-mods', resume);
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(folder, { withFileTypes: true });
+    } catch (error) {
+      if (!isRecord(error) || error.code !== 'ENOENT')
+        throw new Error("The resumed session's Mods can't be checked.");
+      continue;
+    }
+    // The Mod listing skips a link (or other special entry), which the CLI
+    // may still follow.
+    if (entries.some((entry) => !entry.isDirectory() && !entry.isFile()))
+      throw new ClaudeModUncheckablePluginError(
+        `Claude can't start: ${folder} holds a link this app can't check. Remove it.`,
+      );
+    for (const mod of listClaudeSessionMods(configDir, resume))
+      for (const id of mod.inlineIds) ids.add(id);
+  }
+  return Array.from(ids).sort();
+}
+
 /**
  * The session's settings, reduced to the keys that can only narrow what the
- * CLI may do (Ultra, native rules, Plan mode); auto-memory is always off.
+ * CLI may do (Ultra, native rules, Plan mode); auto-memory is always off,
+ * and so is every Mod Claude wrote in a session.
  */
-function isolatedSettings(settings: unknown): PluginFreeSdkSettings {
+function isolatedSettings(
+  settings: unknown,
+  modIds: readonly string[],
+): PluginFreeSdkSettings {
   const kept = isRecord(settings) ? settings : {};
   const { ultracode, permissions, useAutoModeDuringPlan } = kept;
   const rules = isRecord(permissions) ? permissions : {};
@@ -245,6 +354,11 @@ function isolatedSettings(settings: unknown): PluginFreeSdkSettings {
   return {
     env: { CLAUDE_CODE_PLUGIN_DIRS: '' },
     autoMemoryEnabled: false,
+    ...(modIds.length > 0 && {
+      enabledPlugins: Object.fromEntries(
+        modIds.map((id): [string, false] => [id, false]),
+      ),
+    }),
     ...(typeof ultracode === 'boolean' && { ultracode }),
     ...((deny || ask) && {
       permissions: { ...(deny && { deny }), ...(ask && { ask }) },
@@ -278,17 +392,30 @@ export const pluginFreeSession: PluginFreeSessionIsolation = {
         if (!ALLOWED_SDK_OPTIONS.has(key))
           throw new Error('Unsupported plugin-free SDK option.');
       }
-      const { env, extraArgs, settings } = options;
+      const { env, extraArgs, settings, resume, forkSession } = options;
+      if (
+        (resume !== undefined &&
+          (typeof resume !== 'string' || !CLAUDE_SESSION_ID.test(resume))) ||
+        (forkSession !== undefined && typeof forkSession !== 'boolean')
+      )
+        throw new Error('Unsupported plugin-free SDK option value.');
+      // Omitting env would let the SDK inherit the daemon's process.env.
+      const isolatedEnv = filterAllowedEnv(env ?? {});
       return {
-        // Omitting env would let the SDK inherit the daemon's process.env.
-        env: filterAllowedEnv(env ?? {}),
+        env: isolatedEnv,
         ...(extraArgs !== undefined
           ? { extraArgs: filterAllowedExtraArgs(extraArgs) }
           : {}),
         settingSources: [],
         strictMcpConfig: true,
         plugins: [],
-        settings: isolatedSettings(settings),
+        settings: isolatedSettings(
+          settings,
+          sessionModIds(
+            claudeConfigDirs(isolatedEnv),
+            typeof resume === 'string' ? resume : undefined,
+          ),
+        ),
         mcpServers: { [BRAND.tools.namespace]: server },
       };
     },

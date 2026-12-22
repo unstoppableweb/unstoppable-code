@@ -211,6 +211,8 @@ interface RegistryCapture {
   afterProbe?: () => Promise<void>;
   lateGoogleRejection?: () => Promise<ModelRegistrySnapshot | undefined>;
   isCurrentGoogleRejection?: () => boolean;
+  /** The providers the host's own list answered, in its order. */
+  listed?: readonly WorkerAgentProviderId[];
 }
 
 const registryCapture = new AsyncLocalStorage<RegistryCapture>();
@@ -221,7 +223,11 @@ export async function runWithModelRegistryCapture<T>(
   recheck = false,
   afterProbe?: () => Promise<void>,
   onLateGoogleRejection?: (snapshot: ModelRegistrySnapshot) => void,
-): Promise<{ value: T; snapshot: ModelRegistrySnapshot | undefined }> {
+): Promise<{
+  value: T;
+  snapshot: ModelRegistrySnapshot | undefined;
+  listed: readonly WorkerAgentProviderId[] | undefined;
+}> {
   const slot: RegistryCapture = {
     snapshot: undefined,
     recheck,
@@ -243,12 +249,17 @@ export async function runWithModelRegistryCapture<T>(
       });
   }
   const snapshot = slot.snapshot;
+  const listed = slot.listed;
   if (
     snapshot?.antigravitySignIn === 'required' &&
     slot.isCurrentGoogleRejection?.() === false
   )
-    return { value, snapshot: { ...snapshot, antigravitySignIn: 'unknown' } };
-  return { value, snapshot };
+    return {
+      value,
+      snapshot: { ...snapshot, antigravitySignIn: 'unknown' },
+      listed,
+    };
+  return { value, snapshot, listed };
 }
 
 function withDeadline<T>(read: Promise<T>, deadlineMs: number): Promise<T> {
@@ -378,8 +389,8 @@ export function createDesktopProviderHost(
       const checkedAt = sources.now().toISOString();
       const project = (
         isBlocked: (modelId: string) => boolean,
-      ): ReturnType<typeof projectProviderInventory> =>
-        projectProviderInventory({
+      ): ReturnType<typeof projectProviderInventory> => {
+        const inventory = projectProviderInventory({
           registry,
           supported,
           authStates,
@@ -388,6 +399,12 @@ export function createDesktopProviderHost(
           isBlocked,
           warn: logMainProcessWarn,
         });
+        if (capture)
+          capture.listed = inventory.providers.map(
+            (provider) => provider.providerId,
+          );
+        return inventory;
+      };
       const blockEverything = (): boolean => true;
       if (!policy) return project(blockEverything);
       try {

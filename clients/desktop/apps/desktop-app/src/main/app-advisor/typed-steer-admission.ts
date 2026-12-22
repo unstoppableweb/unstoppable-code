@@ -6,7 +6,6 @@ import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { PreferencesData } from '@canopy/protocol/preferences';
-import { PERSONAL_WORKSPACE_CONTEXT } from '@canopy/protocol/workspace-context';
 import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 import { readBotTurnPluginSelections } from '../bots/bot-settings';
 import { isBotsExperimentEnabled } from '../bots/gate';
@@ -62,20 +61,13 @@ const HOST_DEPENDENCIES: OrchestratorTypedSteerDependencies = {
     ),
   botModeRefusal: (request, executionHarness) =>
     botModeHarnessRefusal(request, executionHarness, { chatTurn: true }),
-  readEffectiveMode: async (botId) => {
-    const [{ getEffectiveBotMode }, { getWorkspaceScopingContext }] =
-      await Promise.all([
-        import('../bots/bot-mode'),
-        import('../lib/workspace-context-service'),
-      ]);
-    // The context the identity block reads its mode in.
-    const context = getWorkspaceScopingContext() ?? PERSONAL_WORKSPACE_CONTEXT;
-    return (
-      await getEffectiveBotMode(botId, context, undefined, {
-        strictOrgPolicy: true,
-      })
-    ).mode;
-  },
+  readEffectiveMode: async (botId) =>
+    // The context the identity block reads its mode in (CAN-10681).
+    (
+      await (
+        await import('../bots/bot-owner-scope')
+      ).readBotTurnMode(botId, { strictOrgPolicy: true })
+    ).mode,
   readBotPlugins: readBotTurnPluginSelections,
   readCustomBotRevision: async (botId) => {
     const { assertCustomBotHomeAvailable } =

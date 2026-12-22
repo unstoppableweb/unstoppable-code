@@ -68,11 +68,10 @@ import {
   findCoworkWorkspaceTemplateInstall,
   completeDaemonCoworkCreate,
   listCoworkWorkspacesAsChatProjects,
-  setCoworkWorkspaceTemplateInstallMetadata,
+  completeCoworkWorkspaceTemplateInstall,
   clearCoworkWorkspaceTemplateShare,
   setCoworkWorkspaceTemplateShareMetadata,
   setCoworkWorkspaceTemplatePublicationKey,
-  updateCoworkWorkspace,
 } from '../lib/cowork-workspace-crud';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { partlySaved } from '../lib/daemon-workspace-metadata-route';
@@ -94,7 +93,6 @@ import {
   type ListWorkspaceTemplateSharesRequest,
   serializeSharedWorkspaceTemplateForHash,
   validateSharedWorkspaceTemplateDocument,
-  WORKSPACE_TEMPLATE_SHARE_LABEL,
   WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER,
   workspaceTemplateSharePath,
 } from '@canopy/protocol';
@@ -132,12 +130,16 @@ import { resolveCuratedBlueprintSeed } from '../lib/curated-blueprint-seed';
 import { getOrgCoworkCreator } from '../lib/org-cowork-create-deps';
 import { reportShareHandoffEvent } from '../canopy-cloud/share-handoff-events';
 import {
-  analyzeSubjectCapabilityPackage,
-  cancelPackageAnalysis,
-  createSubjectCapabilityPackage,
-  evaluatePipelinePackageRequirements,
-  probePipelinePackageRequirement,
-} from '../pipelines/pipeline-package-service';
+  analyzeSubjectPackageOnDaemon,
+  beginSubjectPackageAnalysis,
+} from '../pipelines/subject-package-analysis';
+import {
+  cancelPackageAnalysisInDaemon,
+  commitPackageAnalysisInDaemon,
+} from '../lib/daemon-package-analysis-route';
+import { packageShareFailure } from '../lib/daemon-package-analysis-error';
+import { reviewTemplatePackagesInDaemon } from '../lib/daemon-pipeline-package-route';
+import { observeTemplatePackageProbes } from '../pipelines/pipeline-package-service';
 import type {
   PipelinePackageAnalysisSummary,
   PipelinePackageReadiness,
@@ -215,6 +217,38 @@ async function requireChatProject(
   if (!project) {
     throw new Error('Chat project not found');
   }
+  return project;
+}
+
+/**
+ * CAN-9908: the empty workspace a template or Blueprint install seeds,
+ * created as chat-project:create creates one: `core.workspace.create` for a
+ * daemon-routable caller, else in process.
+ */
+async function createTemplateCoworkProject(
+  name: string,
+  caller: CanopyCallerDescriptor,
+  admission: CoworkCreateAdmission,
+): Promise<ChatProjectData> {
+  if (admission.signal.aborted) throw coworkCreatesClosedError();
+  const routed = await routeCoworkCreate(
+    name,
+    caller,
+    completeDaemonCoworkCreate,
+    { admission },
+  );
+  if (routed === null && admission.signal.aborted)
+    throw coworkCreatesClosedError();
+  const project =
+    routed?.created ??
+    (await createCoworkWorkspace(
+      name,
+      undefined,
+      undefined,
+      undefined,
+      admission.signal,
+    ));
+  if (admission.signal.aborted) throw coworkCreatesClosedError();
   return project;
 }
 
@@ -695,7 +729,7 @@ export function registerChatProjectHandlers(runtime: {
   registerIpcHandler<
     [CreateChatProjectFromTemplateRequest],
     CreateChatProjectFromTemplateResponse
-  >(IPC_CHANNELS.chatProjectCreateFromTemplate, async (_event, req) => {
+  >(IPC_CHANNELS.chatProjectCreateFromTemplate, async (event, req) => {
     if (
       typeof req.sourceTemplate?.externalId !== 'string' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -734,113 +768,119 @@ export function registerChatProjectHandlers(runtime: {
             : {}),
         }
       : req.sourceTemplate;
-    return serializeChatProjectOperation(async () => {
-      if (req.curated === true || req.seed === 'curated') {
-        const resolved = await resolveCuratedBlueprintSeed(sourceTemplate);
-        const verifiedBlueprint = resolved.blueprint;
-        const project = await createCoworkWorkspaceFromBlueprint(
-          verifiedBlueprint.document,
+    // CAN-9908: the empty workspace is `core.workspace.create` for this
+    // caller, as chat-project:create's; core-daemon then seeds it.
+    const caller = runtime.resolveCaller(event);
+    return admitCoworkCreate((admission) =>
+      serializeChatProjectOperation(async () => {
+        const create = (name: string): Promise<ChatProjectData> =>
+          createTemplateCoworkProject(name, caller, admission);
+        if (req.curated === true || req.seed === 'curated') {
+          const resolved = await resolveCuratedBlueprintSeed(sourceTemplate);
+          const verifiedBlueprint = resolved.blueprint;
+          const project = await createCoworkWorkspaceFromBlueprint(
+            verifiedBlueprint.document,
+            resolved.selections,
+            sourceTemplate,
+            { create, ...(req.name !== undefined ? { name: req.name } : {}) },
+          );
+          recordStandaloneProjectCrudTelemetry({
+            action: 'create',
+            projectId: project.id,
+          });
+          void reportShareHandoffEvent({
+            entity: 'workspace',
+            externalId: verifiedBlueprint.externalId,
+            eventType: 'INSTALLED',
+          });
+          return { project, unresolvedRefs: resolved.unresolvedRefs };
+        }
+        const existingInstall = await findCoworkWorkspaceTemplateInstall(
+          sourceTemplate.externalId,
+        );
+        const hasCapabilityPackages =
+          sourceTemplate.package !== undefined ||
+          (sourceTemplate.skillPackages?.length ?? 0) > 0;
+        if (
+          existingInstall?.installedFromTemplateContentHash !== undefined &&
+          !hasCapabilityPackages
+        ) {
+          return { project: existingInstall, unresolvedRefs: [] };
+        }
+        const resolved = await resolveDesktopWorkspaceTemplate(parsed.document);
+        let project = await createCoworkWorkspaceFromTemplate(
+          parsed.document,
           resolved.selections,
           sourceTemplate,
-          req.name,
+          {
+            create,
+            deferInstallCompletion: hasCapabilityPackages,
+            ...(req.seed === 'shared' && req.name !== undefined
+              ? { name: req.name }
+              : {}),
+          },
         );
+        let unmetPackageRequirements: string[] = [];
+        if (hasCapabilityPackages) {
+          const installedCapabilities =
+            await installDesktopWorkspaceTemplateCapabilityPackages({
+              projectId: project.id,
+              externalId: sourceTemplate.externalId,
+              contentHash: sourceTemplate.contentHash,
+              ...(sourceTemplate.package
+                ? { package: sourceTemplate.package }
+                : {}),
+              ...(sourceTemplate.skillPackages
+                ? { skillPackages: sourceTemplate.skillPackages }
+                : {}),
+            });
+          const selections = {
+            ...resolved.selections,
+            skillRefs: Array.from(
+              new Map(
+                [
+                  ...resolved.selections.skillRefs,
+                  ...installedCapabilities.skillRefs,
+                ].map((ref) => [`${ref.sourceId}/${ref.skillName}`, ref]),
+              ).values(),
+            ),
+            mcpServerRefs: Array.from(
+              new Map(
+                [
+                  ...(resolved.selections.mcpServerRefs ?? []),
+                  ...installedCapabilities.mcpServerRefs,
+                ].map((ref) => [`${ref.serverId}/${ref.configId}`, ref]),
+              ).values(),
+            ),
+          };
+          await completeCoworkWorkspaceTemplateInstall(
+            project.id,
+            sourceTemplate,
+            selections,
+          );
+          project = {
+            ...project,
+            defaultPluginSelections: selections,
+            installedFromTemplateContentHash: sourceTemplate.contentHash,
+          };
+          unmetPackageRequirements =
+            installedCapabilities.unmetRequirements.map(
+              (requirement) => requirement.displayName,
+            );
+        }
         recordStandaloneProjectCrudTelemetry({
           action: 'create',
           projectId: project.id,
         });
-        void reportShareHandoffEvent({
-          entity: 'workspace',
-          externalId: verifiedBlueprint.externalId,
-          eventType: 'INSTALLED',
-        });
-        return { project, unresolvedRefs: resolved.unresolvedRefs };
-      }
-      const existingInstall = await findCoworkWorkspaceTemplateInstall(
-        sourceTemplate.externalId,
-      );
-      const hasCapabilityPackages =
-        sourceTemplate.package !== undefined ||
-        (sourceTemplate.skillPackages?.length ?? 0) > 0;
-      if (
-        existingInstall?.installedFromTemplateContentHash !== undefined &&
-        !hasCapabilityPackages
-      ) {
-        return { project: existingInstall, unresolvedRefs: [] };
-      }
-      const resolved = await resolveDesktopWorkspaceTemplate(parsed.document);
-      let project = await createCoworkWorkspaceFromTemplate(
-        parsed.document,
-        resolved.selections,
-        sourceTemplate,
-        {
-          deferInstallCompletion: hasCapabilityPackages,
-          ...(req.seed === 'shared' && req.name !== undefined
-            ? { name: req.name }
-            : {}),
-        },
-      );
-      let unmetPackageRequirements: string[] = [];
-      if (hasCapabilityPackages) {
-        const installedCapabilities =
-          await installDesktopWorkspaceTemplateCapabilityPackages({
-            projectId: project.id,
-            externalId: sourceTemplate.externalId,
-            contentHash: sourceTemplate.contentHash,
-            ...(sourceTemplate.package
-              ? { package: sourceTemplate.package }
-              : {}),
-            ...(sourceTemplate.skillPackages
-              ? { skillPackages: sourceTemplate.skillPackages }
-              : {}),
-          });
-        const selections = {
-          ...resolved.selections,
-          skillRefs: Array.from(
-            new Map(
-              [
-                ...resolved.selections.skillRefs,
-                ...installedCapabilities.skillRefs,
-              ].map((ref) => [`${ref.sourceId}/${ref.skillName}`, ref]),
-            ).values(),
-          ),
-          mcpServerRefs: Array.from(
-            new Map(
-              [
-                ...(resolved.selections.mcpServerRefs ?? []),
-                ...installedCapabilities.mcpServerRefs,
-              ].map((ref) => [`${ref.serverId}/${ref.configId}`, ref]),
-            ).values(),
-          ),
+        return {
+          project,
+          unresolvedRefs: [
+            ...resolved.unresolvedRefs,
+            ...unmetPackageRequirements,
+          ],
         };
-        await updateCoworkWorkspace({
-          projectId: project.id,
-          defaultPluginSelections: selections,
-        });
-        await setCoworkWorkspaceTemplateInstallMetadata(
-          project.id,
-          sourceTemplate,
-        );
-        project = {
-          ...project,
-          defaultPluginSelections: selections,
-          installedFromTemplateContentHash: sourceTemplate.contentHash,
-        };
-        unmetPackageRequirements = installedCapabilities.unmetRequirements.map(
-          (requirement) => requirement.displayName,
-        );
-      }
-      recordStandaloneProjectCrudTelemetry({
-        action: 'create',
-        projectId: project.id,
-      });
-      return {
-        project,
-        unresolvedRefs: [
-          ...resolved.unresolvedRefs,
-          ...unmetPackageRequirements,
-        ],
-      };
-    });
+      }),
+    );
   });
 
   registerIpcHandler<
@@ -889,24 +929,23 @@ export function registerChatProjectHandlers(runtime: {
     [ChatProjectTemplatePackageAnalyzeRequest],
     PipelinePackageAnalysisSummary
   >(IPC_CHANNELS.chatProjectTemplatePackageAnalyze, async (_event, req) => {
+    const order = beginSubjectPackageAnalysis();
     const project = await requireChatProject(req.projectId);
     const document = validatedTemplateShareRequest({
       projectId: req.projectId,
       document: req.document,
     });
-    return analyzeSubjectCapabilityPackage({
+    return analyzeSubjectPackageOnDaemon({
+      order,
+      subject: { kind: 'blueprint', id: project.id },
+      mode: 'package',
       rawContent: serializeSharedWorkspaceTemplateForHash(document),
-      scopeKey: `blueprint:${project.id}`,
       selections: project.defaultPluginSelections ?? {
         collectionIds: [],
         skillRefs: [],
         pluginRefs: [],
         mcpServerRefs: [],
       },
-      promptTexts: [
-        document.instructions,
-        ...(document.starterPrompts ?? []).map((prompt) => prompt.text),
-      ],
       environmentRequirements: workspaceTemplateModelRequirements(
         project.defaultModel,
       ),
@@ -915,15 +954,26 @@ export function registerChatProjectHandlers(runtime: {
   });
   registerIpcHandler(
     IPC_CHANNELS.chatProjectTemplatePackageCancelAnalysis,
-    (_event, analysisId: string) => cancelPackageAnalysis(analysisId),
+    async (_event, analysisId: string) => {
+      await cancelPackageAnalysisInDaemon({ analysisId });
+    },
   );
   registerIpcHandler(
     IPC_CHANNELS.chatProjectTemplatePackageCommit,
     (_event, req: ChatProjectTemplatePackageCommitRequest) =>
-      toShareOperationResult(
-        () => createSubjectCapabilityPackage(req),
-        'prepare',
-      ),
+      toShareOperationResult(async () => {
+        try {
+          return await commitPackageAnalysisInDaemon({
+            analysisId: req.analysisId,
+            selectedOptionalResourceIds: req.selectedOptionalResourceIds,
+          });
+        } catch (error) {
+          packageShareFailure(
+            error,
+            `Couldn't share the ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER} because the upload was interrupted. Try again.`,
+          );
+        }
+      }, 'prepare'),
   );
   registerIpcHandler<
     [ChatProjectTemplatePackageReadinessRequest],
@@ -934,28 +984,10 @@ export function registerChatProjectHandlers(runtime: {
         `Invalid ${WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER} capability package review`,
       );
     }
-    const requirements = Array.from(
-      new Map(
-        req.packages
-          .flatMap((item) => item.environmentRequirements)
-          .map((requirement) => [
-            `${requirement.kind}:${requirement.id}`,
-            requirement,
-          ]),
-      ).values(),
+    return reviewTemplatePackagesInDaemon(
+      req.packages,
+      observeTemplatePackageProbes,
     );
-    if (requirements.length > 250) {
-      throw new Error(
-        `${WORKSPACE_TEMPLATE_SHARE_LABEL} capability package review is too large`,
-      );
-    }
-    return {
-      ...(await evaluatePipelinePackageRequirements(
-        requirements,
-        probePipelinePackageRequirement,
-      )),
-      distributionMode: 'package',
-    };
   });
 
   registerIpcHandler<[ChatProjectTemplateShareRevokeRequest], void>(

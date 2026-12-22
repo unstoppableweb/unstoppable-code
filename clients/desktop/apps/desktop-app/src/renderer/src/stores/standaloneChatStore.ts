@@ -1,5 +1,6 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { deliverChatDraftText } from '@/lib/chatDraftInbox';
 import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
@@ -284,23 +285,29 @@ function sortChatProjects(projects: ChatProjectData[]): ChatProjectData[] {
 
 function syncCoworkWorkEntryCount(
   workspaceId: string,
-  workEntryCount: number,
+  entries: readonly { readonly pinned?: boolean }[],
 ): void {
   // Scoped/popout test harnesses replace the projects store with a minimal
   // facade because those surfaces do not own the main sidebar.
   if (typeof useProjectsStore.setState !== 'function') return;
+  const workEntryCount = entries.length;
+  const pinnedWorkEntryCount = entries.reduce(
+    (total, entry) => total + (entry.pinned === true ? 1 : 0),
+    0,
+  );
   useProjectsStore.setState((state) => {
     let changed = false;
     const projects = state.projects.map((project) => {
       if (
         project.id !== workspaceId ||
         project.type !== 'cowork' ||
-        project.workEntryCount === workEntryCount
+        (project.workEntryCount === workEntryCount &&
+          project.pinnedWorkEntryCount === pinnedWorkEntryCount)
       ) {
         return project;
       }
       changed = true;
-      return { ...project, workEntryCount };
+      return { ...project, workEntryCount, pinnedWorkEntryCount };
     });
     return changed ? { projects } : state;
   });
@@ -1205,7 +1212,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             entryId = created.entry.id;
           }
 
-          syncCoworkWorkEntryCount(activeProjectId, entries.length);
+          syncCoworkWorkEntryCount(activeProjectId, entries);
 
           if (get().activeChatProjectId !== activeProjectId) {
             set({ activeChatProjectId: activeProjectId });
@@ -1325,7 +1332,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         projectId,
         (workEntrySnapshotRevisions.get(projectId) ?? 0) + 1,
       );
-      syncCoworkWorkEntryCount(projectId, entries.length);
+      syncCoworkWorkEntryCount(projectId, entries);
       set((state) => {
         if (state.activeChatProjectId === projectId) {
           return workEntryMetaListEqual(state.workEntries, entries)
@@ -1365,7 +1372,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           revision !== (workEntrySnapshotRevisions.get(resolvedProjectId) ?? 0)
         )
           return false;
-        syncCoworkWorkEntryCount(resolvedProjectId, response.entries.length);
+        syncCoworkWorkEntryCount(resolvedProjectId, response.entries);
 
         if (generationCommitIf !== undefined && !generationCommitIf()) {
           return true;
@@ -1648,7 +1655,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         entries = [created.entry];
         entryId = created.entry.id;
       }
-      syncCoworkWorkEntryCount(projectId, entries.length);
+      syncCoworkWorkEntryCount(projectId, entries);
 
       const chatStore = useChatStore.getState();
       chatStore.setWorktreeDefaultPlugins(
@@ -2863,6 +2870,66 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         worktreeId: entryId,
         chatId: resolvedChatId,
       };
+      // The prompt shows in its chat at once, as Home's first send does: the
+      // new tab never paints as an empty chat (a Bot's intro card) while its
+      // commit and dispatch are in flight, and its turn keeps one starting
+      // presentation until it runs. The send adopts it by message id, and
+      // still settles the chat on its defaults first. A refusal before
+      // dispatch that returns withdraws it and leaves the prompt's text in
+      // that chat's composer, unsent; a queue takes it over; a failure,
+      // a host refusal included (`throwOnDispatchFailure`, not Home's
+      // `onDispatchRejected`), closes the tab, and the echo with it.
+      const userMessageId = sendOptions?.userMessageId || undefined;
+      const submittedAt = Date.now();
+      const presented =
+        userMessageId !== undefined &&
+        useChatStore.getState().presentProvisionalFirstSend(target, {
+          userMessageId,
+          submittedAt,
+          text: message,
+          ...(config?.fileReferences
+            ? { fileReferences: config.fileReferences }
+            : {}),
+          ...(config?.attachmentPaths
+            ? { attachmentPaths: config.attachmentPaths }
+            : {}),
+        });
+      // Without it, the send works as before: the chat shows the prompt once
+      // its send presents it. A prompt of file references alone never shows
+      // early.
+      if (
+        userMessageId !== undefined &&
+        !presented &&
+        (message.trim() !== '' || (config?.attachmentPaths?.length ?? 0) > 0)
+      )
+        reportClientAppError(
+          new Error("A quick prompt couldn't show in its new chat at once."),
+        );
+      // A refusal that returns, rather than throws, keeps the chat.
+      let refused = false;
+      const onPreDispatchRejected = (): void => {
+        refused = true;
+        if (presented && userMessageId !== undefined)
+          useChatStore
+            .getState()
+            .withdrawProvisionalFirstSend(target, userMessageId);
+      };
+      const presentation =
+        presented && userMessageId !== undefined
+          ? {
+              userMessageId,
+              submittedAt,
+              onPreDispatchRejected,
+              onQueuedWithoutDispatch: (): void => {
+                useChatStore
+                  .getState()
+                  .handOffProvisionalFirstSend(target, userMessageId);
+              },
+            }
+          : {
+              ...(userMessageId !== undefined ? { userMessageId } : {}),
+              onPreDispatchRejected,
+            };
 
       try {
         // A send into the Primary scope names a tab main already holds there
@@ -2887,9 +2954,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             ...(sendOptions?.automationName
               ? { automationName: sendOptions.automationName }
               : {}),
-            ...(sendOptions?.userMessageId
-              ? { userMessageId: sendOptions.userMessageId }
-              : {}),
+            ...presentation,
             ...(sendOptions?.planMode !== undefined
               ? { planMode: sendOptions.planMode }
               : {}),
@@ -2898,6 +2963,18 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               : {}),
             throwOnDispatchFailure: true,
           });
+        // The prompt's text waits in its chat's composer rather than being
+        // lost; its file references and attachments aren't restored.
+        if (
+          refused &&
+          message.trim() !== '' &&
+          !deliverChatDraftText(resolvedChatId, message)
+        )
+          reportClientAppError(
+            new Error(
+              "A refused quick prompt couldn't go back to its composer.",
+            ),
+          );
       } catch (error: unknown) {
         // Roll back the created chat tab (and the entry, when it was freshly
         // created for this send) so a failed send leaves no stale work area.
@@ -3113,7 +3190,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // flight: if this project became active, drop the result and let the
       // derived path own it.
       if (get().activeChatProjectId === projectId) {
-        syncCoworkWorkEntryCount(projectId, response.entries.length);
+        syncCoworkWorkEntryCount(projectId, response.entries);
         return;
       }
       get().applyWorkEntriesSnapshot(projectId, response.entries);

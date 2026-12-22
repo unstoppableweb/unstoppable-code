@@ -131,6 +131,7 @@ interface WorkEntryDeletionRequest {
   workspaceId: string;
   entryId: string;
   lockAfterArchive?: boolean;
+  commitRemoval?: (createdAt: string) => Promise<void>;
 }
 
 async function preflightWorkEntryDeletion({
@@ -326,6 +327,7 @@ export async function deleteWorkEntry({
   workspaceId,
   entryId,
   lockAfterArchive,
+  commitRemoval,
   retirement,
   beforeTeardown,
   confirmBeforeCommit,
@@ -364,6 +366,7 @@ export async function deleteWorkEntry({
           entryId,
           lockAfterArchive,
           retirement: prepared,
+          commitRemoval,
           ...(beforeTeardown ? { beforeTeardown } : {}),
           ...(confirmBeforeCommit ? { confirmBeforeCommit } : {}),
           ...(onArchiveCommitted ? { onArchiveCommitted } : {}),
@@ -477,7 +480,9 @@ export async function deleteWorkEntry({
           modeWriteHoldHeld: true,
         }),
       removeRow: (target) =>
-        removeWorkEntryRow(target.workspaceId, target.entryId),
+        commitRemoval
+          ? commitRemoval(entry.createdAt)
+          : removeWorkEntryRow(target.workspaceId, target.entryId),
       notifyLedger: (target, row, retained) =>
         notifyLedgerOfWorkEntryDeletion(target.workspaceId, row, retained),
       endLiveShare: (target) =>

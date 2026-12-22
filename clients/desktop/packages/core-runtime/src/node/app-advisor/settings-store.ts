@@ -115,6 +115,10 @@ export interface AppAdvisorSettingsStoreOptions {
 export interface AppAdvisorSettingsStore {
   readonly settingsFilePath: string;
   read(): Promise<AppAdvisorWorkspaceSettings>;
+  /** Serialize retention with settings saves so a newer interval cannot overtake the sweep. */
+  load<T>(
+    apply: (current: AppAdvisorWorkspaceSettings) => Promise<T>,
+  ): Promise<T>;
   save(
     patch: AppAdvisorWorkspaceSettingsPatch,
     checkNotEnded?: () => void,
@@ -185,6 +189,7 @@ export function createAppAdvisorSettingsStore(
   return {
     settingsFilePath,
     read: readCurrent,
+    load: (apply) => serialize(async () => apply(await readCurrent())),
 
     save: (patch, checkNotEnded) =>
       serialize(async () => {

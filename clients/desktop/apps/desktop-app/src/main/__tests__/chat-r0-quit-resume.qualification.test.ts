@@ -93,6 +93,8 @@ import type * as ChatStateModule from '../services/chat-state-service';
 import type { ChatStateServiceOptions } from '../services/chat-state-service';
 import type * as RepositoryModule from '../services/chat-state-v2-repository';
 import { ResumeQueueStorage } from '../services/resume-queue-storage';
+import type * as ResumeQueueRouteModule from '../canopy-runtime/daemon-resume-queue-route';
+import type { CoreAgentResumeQueueSnapshot } from '@canopy/protocol/canopy-core';
 import {
   ChatDeltaJournalWriter,
   promoteToDeltaJournal,
@@ -985,7 +987,7 @@ it('R0-F4 quit: each interrupted chat is recorded once as app_shutdown, existing
       },
     ],
   };
-  await new ResumeQueueStorage(queueFile).save(pipelineQueue);
+  await new ResumeQueueStorage().save(pipelineQueue);
   const queueBytes = await readFile(queueFile);
 
   const keyFor = (chatId: string): string =>
@@ -1092,11 +1094,12 @@ describe('CAN-6995 chat writer authority', () => {
           ownershipRows: daemonRows(),
         }),
       ).toEqual(['chat_storage_v2', 'electron_main', 'daemon_owned']);
-      // No chat row (today's compiled table): the daemon is refused.
+      // The compiled table (CAN-6995 Path 2): the chat row is legacy, with
+      // Electron main as a current writer, so the daemon is refused.
       expect(await open({ writerPrincipal: 'daemon' })).toEqual([
         'chat_storage_v2',
         'daemon',
-        'unknown_namespace',
+        'unlisted_writer',
       ]);
       // The same for the entry points that write without a writer.
       await expect(
@@ -1314,3 +1317,285 @@ function writerLockCode(error: unknown): string | undefined {
   }
   return undefined;
 }
+
+describe('CAN-9909 the resume queue on core-daemon', () => {
+  const queueFile = (): string => join(root, 'resume-queue.json');
+  const sampleSnapshot = (revision = 1): CoreAgentResumeQueueSnapshot => ({
+    version: 1,
+    revision,
+    paused: false,
+    entries: [
+      {
+        id: 'queue-entry-1',
+        target: {
+          kind: 'chat',
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: 'chat-daemon-resume-queue',
+        },
+        interruptionId: 'interruption-1',
+        title: 'Interrupted chat',
+        workspaceName: 'Workspace',
+        providers: ['claude'],
+        createdAt: 100,
+        status: 'waiting',
+      },
+    ],
+  });
+  const missing = (path: string): Promise<boolean> =>
+    readFile(path, 'utf8').then(
+      () => false,
+      (error: unknown) =>
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT',
+    );
+
+  it('Electron main never reads or writes resume-queue.json: with the daemon away, save and load reject and touch no file', async () => {
+    const route = jest.requireMock<typeof ResumeQueueRouteModule>(
+      '../canopy-runtime/daemon-resume-queue-route',
+    );
+    const send = jest
+      .spyOn(route, 'sendResumeQueueCall')
+      .mockRejectedValue(new Error('The background service is not running.'));
+    try {
+      const storage = new ResumeQueueStorage();
+      await expect(storage.save(sampleSnapshot())).rejects.toThrow(
+        'The background service is not running.',
+      );
+      expect(await missing(queueFile())).toBe(true);
+
+      const legacyBytes = JSON.stringify(sampleSnapshot(2));
+      await writeFile(queueFile(), legacyBytes);
+      await expect(storage.load()).rejects.toThrow(
+        'The background service is not running.',
+      );
+      expect(await readFile(queueFile(), 'utf8')).toBe(legacyBytes);
+      expect(send.mock.calls.map(([call]) => call.operation)).toEqual([
+        'core.agent.usageLimit.resumeQueue.save',
+        'core.agent.usageLimit.resumeQueue.load',
+      ]);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it('the desktop route enables darwin, linux and win32 and fails closed before any send when unreachable or invalid', async () => {
+    const actual = jest.requireActual<typeof ResumeQueueRouteModule>(
+      '../canopy-runtime/daemon-resume-queue-route',
+    );
+    expect(actual.DAEMON_RESUME_QUEUE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const sent: ResumeQueueRouteModule.ResumeQueueCall[] = [];
+    const offline = actual.createDaemonResumeQueueRoute({
+      platform: 'win32',
+      reachable: () => false,
+      send: (call) => {
+        sent.push(call);
+        return Promise.resolve({});
+      },
+    });
+    await expect(
+      offline({
+        operation: 'core.agent.usageLimit.resumeQueue.load',
+        params: {},
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.agent.usageLimit.unavailable',
+      },
+    });
+    expect(sent).toEqual([]);
+
+    const online = actual.createDaemonResumeQueueRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      send: (call) => {
+        sent.push(call);
+        return Promise.resolve({ snapshot: null });
+      },
+    });
+    await expect(
+      online({
+        operation: 'core.agent.usageLimit.resumeQueue.save',
+        params: {
+          snapshot: {
+            version: 1,
+            revision: -1,
+            paused: false,
+            entries: [],
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    expect(sent).toEqual([]);
+
+    await expect(
+      online({
+        operation: 'core.agent.usageLimit.resumeQueue.load',
+        params: {},
+      }),
+    ).resolves.toEqual({ snapshot: null });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('a version 1 queue Electron main wrote reads back through the daemon, corrupt bytes stay intact, and legacy rows refuse writes', async () => {
+    const { createResumeQueueStore } =
+      await import('@canopy/core-runtime/node/chat/usage-limited-chats-store');
+    const legacy = sampleSnapshot(3);
+    await writeFile(queueFile(), JSON.stringify(legacy));
+
+    const storage = new ResumeQueueStorage();
+    expect(await storage.load()).toEqual(legacy);
+
+    const row = STORAGE_OWNERSHIP.find(
+      (candidate) => candidate.id === 'resume_queue',
+    );
+    expect(row?.transitionOwner).toBe('daemon');
+    expect(row?.currentWriters).toEqual(['daemon']);
+
+    const legacyRows: StorageOwnershipRow[] = [
+      ...STORAGE_OWNERSHIP.filter(
+        (candidate) => candidate.id !== 'resume_queue',
+      ),
+      {
+        id: 'resume_queue',
+        transitionOwner: 'legacy',
+        currentWriters: ['electron_main'],
+        schemaVersion: 1,
+        backupPolicy: 'none',
+      },
+    ];
+    const refused = createResumeQueueStore({
+      dataRoot: root,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      rows: legacyRows,
+    });
+    await expect(refused.save(sampleSnapshot(4))).rejects.toBeInstanceOf(
+      StorageWriteRefusedError,
+    );
+    expect(JSON.parse(await readFile(queueFile(), 'utf8'))).toEqual(legacy);
+
+    const updated = sampleSnapshot(5);
+    await storage.save(updated);
+    expect(await storage.load()).toEqual(updated);
+
+    const corrupt = '{"version":1,"revision":"bad"}';
+    await writeFile(queueFile(), corrupt);
+    await expect(storage.load()).rejects.toThrow(
+      'Resume queue state is unsupported or corrupt.',
+    );
+    expect(await readFile(queueFile(), 'utf8')).toBe(corrupt);
+  });
+
+  it('trims over-long errors and caps >2,000 suppressions on save, and surfaces typed invalid_argument from the route', async () => {
+    const {
+      CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
+      CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+    } = await import('@canopy/protocol/canopy-core');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const { ResumeQueueService } =
+      await import('../services/resume-queue-service');
+    const storage = new ResumeQueueStorage();
+
+    const longError = 'x'.repeat(CORE_AGENT_RESUME_QUEUE_MAX_ERROR + 250);
+    const overSuppressed = Array.from(
+      { length: CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED + 5 },
+      (_, index) => ({
+        targetKey: `chat:project/worktree/chat-${index}`,
+        interruptionId: `int-${index}`,
+      }),
+    );
+    const base = sampleSnapshot(6);
+    await storage.save({
+      ...base,
+      error: longError,
+      suppressedAutomaticResumes: overSuppressed,
+      entries: base.entries.map((item) => ({ ...item, error: longError })),
+    });
+    const loaded = await storage.load();
+    expect(loaded?.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+    expect(loaded?.entries[0]?.error).toHaveLength(
+      CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
+    );
+    expect(loaded?.suppressedAutomaticResumes).toHaveLength(
+      CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+    );
+    expect(loaded?.suppressedAutomaticResumes?.[0]?.interruptionId).toBe(
+      'int-5',
+    );
+    expect(
+      loaded?.suppressedAutomaticResumes?.[
+        CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED - 1
+      ]?.interruptionId,
+    ).toBe(`int-${CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED + 4}`);
+
+    // Invalid shapes bypass any local Zod parse and fail with the route's typed invalid_argument.
+    let invalidError: unknown;
+    try {
+      await storage.save({ ...base, revision: -1 });
+    } catch (error) {
+      invalidError = error;
+    }
+    expect(invalidError).toBeInstanceOf(CanopyOperationError);
+    expect(invalidError).toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+
+    // ResumeQueueService also bounds dispatch errors and suppressions where they are created.
+    await storage.save({
+      ...base,
+      revision: 7,
+      entries: [],
+      suppressedAutomaticResumes: loaded?.suppressedAutomaticResumes,
+    });
+    const service = new ResumeQueueService({
+      load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
+      save: (next): Promise<void> => storage.save(next),
+      dispatch: (): Promise<'resumed' | 'skipped'> =>
+        Promise.reject(new Error(longError)),
+      reconcile: (): Promise<{ status: 'waiting' }> =>
+        Promise.resolve({ status: 'waiting' }),
+      now: (): number => 200,
+      changed: (): void => undefined,
+    });
+    await service.enqueue([
+      {
+        target: {
+          kind: 'chat',
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: 'chat-long-error',
+        },
+        accountProxyConnectionId: 'conn-1',
+        interruptionId: 'int-long-error',
+        title: 'Long error chat',
+        workspaceName: 'Workspace',
+      },
+    ]);
+    await service.tick();
+    const failedEntry = service
+      .snapshot()
+      .entries.find((item) => item.interruptionId === 'int-long-error');
+    expect(failedEntry?.status).toBe('failed');
+    expect(failedEntry?.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+
+    await service.control('stop');
+    const dismissed = await service.control('dismiss');
+    expect(dismissed.suppressedAutomaticResumes).toHaveLength(
+      CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+    );
+    expect(
+      dismissed.suppressedAutomaticResumes?.[
+        CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED - 1
+      ]?.interruptionId,
+    ).toBe('int-long-error');
+  });
+});

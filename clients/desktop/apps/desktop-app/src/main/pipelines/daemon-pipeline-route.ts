@@ -1,3 +1,7 @@
+import {
+  assertScheduleLaunchAllowed,
+  whenRollbackDisabledLoaded,
+} from '../automations/schedule-fail-closed-hold';
 import type { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -1294,6 +1298,7 @@ async function startPipelineRoute(
           )
       : undefined;
     const nativeSurvival = admission && carriedNativeSurvival(admission);
+    let sent = false;
     const send = async (
       target: ElectronDaemonClient,
     ): Promise<WorkerPipelineExecutionResult> => {
@@ -1312,6 +1317,26 @@ async function startPipelineRoute(
         delete legacy.aiCreditsAttribution;
         targetSurvival.nativeRouteEvidence = legacy;
       }
+      // Admission and native setup may have yielded to a rollback. A
+      // refusal before the first send has no daemon run to settle its marker.
+      try {
+        // The failed-rollback records are read before admission checks them.
+        await whenRollbackDisabledLoaded();
+        assertScheduleLaunchAllowed(
+          options.initiator,
+          options.pipelinePreferenceLocator?.type === 'file'
+            ? undefined
+            : options.pipelineId,
+        );
+      } catch (error) {
+        if (commitHooksPending && !sent)
+          await clearDaemonCommitHooksPending(
+            options.runtime.executionsDir,
+            params.executionId,
+          );
+        throw error;
+      }
+      sent = true;
       return target.instruction(
         'worker.pipeline.execution.start',
         paramsWithoutSecrets,
@@ -1680,6 +1705,7 @@ async function sendPipelineControl(
   control: PipelineControlRequest,
   carry: DaemonPipelineControlCarry,
   codexEnvironment: WorkerPipelineHostLaunch['codexEnvironment'],
+  admit?: DaemonPipelineControlAdmit,
 ): Promise<WorkerPipelineControlResult> {
   let session: ElectronDaemonClient;
   try {
@@ -1688,7 +1714,7 @@ async function sendPipelineControl(
     noteDaemonPipelineFallback(error);
     throw answerOf(error);
   }
-  const options = {
+  const sendOptions = {
     metadata: { idempotencyKey: control.params.requestId },
     execution: {
       childEnvironment: {},
@@ -1700,8 +1726,23 @@ async function sendPipelineControl(
       },
     },
   };
+  // CAN-9910: a control held since it was prepared starts nothing; its
+  // record (a variant cancel's) still goes, paused.
+  const heldOptions = {
+    metadata: sendOptions.metadata,
+    execution: {
+      childEnvironment: {},
+      pipelineControl: { secretEnv: {}, holdPaused: true as const },
+    },
+  };
+  // Checked synchronously right before each send, the reconnect resend too,
+  // outside the send's failure handling: a refusal is the app's, never the
+  // daemon's. Nothing awaits between this check and the instruction.
+  const admitted = (): typeof sendOptions | typeof heldOptions =>
+    !carry.holdPaused && admit?.() === 'holdPaused' ? heldOptions : sendOptions;
   const send = (
     target: ElectronDaemonClient,
+    options: typeof sendOptions | typeof heldOptions,
   ): Promise<WorkerPipelineControlResult> => {
     // Each control names its operation, so the route census sees the sender.
     switch (control.operation) {
@@ -1731,8 +1772,9 @@ async function sendPipelineControl(
         );
     }
   };
+  const firstOptions = admitted();
   try {
-    return await send(session);
+    return await send(session, firstOptions);
   } catch (error) {
     const dropped =
       session.signal.aborted && !owner.signal.aborted
@@ -1748,8 +1790,16 @@ async function sendPipelineControl(
     // joined). A daemon that restarted meanwhile no longer holds the run and
     // answers executionNotFound, so the app takes over a run nothing runs.
     // The resend waits for the dropped session to reconnect.
+    let reconnected: ElectronDaemonClient;
     try {
-      return await send(await reconnectedClient());
+      reconnected = await reconnectedClient();
+    } catch (resendError) {
+      noteDaemonPipelineFallback(resendError);
+      throw answerOf(resendError);
+    }
+    const resendOptions = admitted();
+    try {
+      return await send(reconnected, resendOptions);
     } catch (resendError) {
       noteDaemonPipelineFallback(resendError);
       throw answerOf(resendError);
@@ -1768,10 +1818,17 @@ async function sendPipelineControl(
  * the daemon no longer holds the run (it restarted since), so the app may
  * take over a run nothing executes.
  */
+/**
+ * CAN-9910: the synchronous rollback-hold check before each control send.
+ * Throws to refuse it; `holdPaused` sends it held (a variant cancel's record).
+ */
+export type DaemonPipelineControlAdmit = () => 'send' | 'holdPaused';
+
 export async function controlPipelineInDaemon(
   control: PipelineControlRequest,
   carry: DaemonPipelineControlCarry,
   executionsDir: string,
+  admit?: DaemonPipelineControlAdmit,
 ): Promise<{
   readonly outcome: WorkerPipelineControlOutcome;
   readonly state: ExecutionState;
@@ -1860,6 +1917,7 @@ export async function controlPipelineInDaemon(
         mark.modelSteps && stored && !carry.holdPaused
           ? controlCodexEnvironment(stored.project_id)
           : undefined,
+        admit,
       );
     } catch (error) {
       // The daemon lost the run, for one when it restarted since.

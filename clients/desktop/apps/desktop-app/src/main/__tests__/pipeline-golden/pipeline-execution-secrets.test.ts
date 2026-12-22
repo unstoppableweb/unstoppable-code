@@ -64,7 +64,10 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
-jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
+jest.mock('../../canopy-runtime/daemon-linear-token-route', () => ({
+  readLinearCredentialPresenceOnDaemon: jest.fn(),
+  readLinearTokenForExecutionOnDaemon: jest.fn(),
+}));
 // The daemon owns the definitions (CAN-7524): main's reads go out on its
 // route, here to a daemon over the golden world's data root.
 jest.mock('../../canopy-runtime/daemon-pipeline-definition-route', () =>
@@ -83,7 +86,10 @@ jest.mock('../../organization-capabilities/pipeline-gate', () => ({
 
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
-import { resolveLinearToken } from '../../lib/linear-auth';
+import {
+  readLinearCredentialPresenceOnDaemon,
+  readLinearTokenForExecutionOnDaemon,
+} from '../../canopy-runtime/daemon-linear-token-route';
 import { assertOrganizationPipelineAllowed } from '../../organization-capabilities/pipeline-gate';
 import * as daemonRoute from '../../pipelines/daemon-pipeline-route';
 import type * as PipelineHandlers from '../../pipelines/pipeline-handlers';
@@ -284,7 +290,11 @@ beforeAll(async () => {
       Promise.resolve({ data: config, encryptionAvailable: true }),
     );
   jest.mocked(readGitHubPatForExecution).mockReturnValue(canaries[1]);
-  jest.mocked(resolveLinearToken).mockResolvedValue(canaries[2]);
+  jest.mocked(readLinearCredentialPresenceOnDaemon).mockResolvedValue('stored');
+  jest.mocked(readLinearTokenForExecutionOnDaemon).mockResolvedValue({
+    status: 'ok',
+    value: canaries[2],
+  });
   compose();
   const { createElectronExecutionRuntime } =
     await import('../../pipelines/execution-runtime');
@@ -341,7 +351,29 @@ describe('Split PR admission during replay', () => {
     name: 'SplitStartBlockedError',
     blocker: 'running-pipeline',
   };
+  let splitStartSpy: jest.SpyInstance | undefined;
+  let splitExitSpy: jest.SpyInstance | undefined;
   beforeAll(async () => {
+    const splitWorkflowRoute =
+      await import('../../lib/daemon-split-workflow-route');
+    splitStartSpy = jest
+      .spyOn(splitWorkflowRoute, 'startSplitWorkflowInDaemon')
+      .mockResolvedValue({
+        mode: 'review',
+        locked: true,
+        phase: 'ready',
+        executing: false,
+        runId: null,
+        statusMessage: 'Waiting for your plan approval',
+      });
+    splitExitSpy = jest
+      .spyOn(splitWorkflowRoute, 'exitSplitWorkflowInDaemon')
+      .mockResolvedValue({
+        exited: true,
+        releasedLock: true,
+        cancelledExecution: false,
+        settledExecution: false,
+      });
     const { registerGitHubHandlers } = await import('../../ipc/github');
     const poller = await import('../../lib/github-poller');
     const polling = jest
@@ -354,6 +386,10 @@ describe('Split PR admission during replay', () => {
       },
     });
     polling.mockRestore();
+  });
+  afterAll(() => {
+    splitStartSpy?.mockRestore();
+    splitExitSpy?.mockRestore();
   });
 
   it('refuses Split PR after rerun returns but before persistStart installs running', async () => {
@@ -436,6 +472,66 @@ describe('Split PR admission during replay', () => {
       splitLock.releaseSplitLock(target.projectId, target.worktreeId);
       clearSplitPrRuntimeProjection(target.projectId, target.worktreeId);
       writeFileSync(file, original);
+    }
+  });
+  it('github:split-lock-state unions local-only split locks with daemon locks and degrades to the local mirror on daemon failure', async () => {
+    const splitWorkflowRoute =
+      await import('../../lib/daemon-split-workflow-route');
+    const lockStateSpy = jest.spyOn(
+      splitWorkflowRoute,
+      'readSplitLockStateFromDaemon',
+    );
+    const localWorkspaceId = 'ws-temp-split-local';
+    const localWorktreeId = 'wt-temp-split-local';
+    await splitLock.acquireSplitLock(localWorkspaceId, localWorktreeId);
+    try {
+      lockStateSpy.mockResolvedValueOnce({
+        locked: [
+          {
+            workspaceId: 'ws-daemon-only',
+            worktreeId: 'wt-daemon-only',
+            executing: true,
+            runId: 'run-daemon-1',
+            acquisitionId: 'acq-1',
+            executionAcquisitionId: 'acq-2',
+          },
+        ],
+        activeExecutions: [],
+      });
+      await expect(
+        invokeIpc(IPC_CHANNELS.githubSplitLockState),
+      ).resolves.toEqual({
+        locked: [
+          {
+            workspaceId: 'ws-daemon-only',
+            worktreeId: 'wt-daemon-only',
+            executing: true,
+          },
+          {
+            workspaceId: localWorkspaceId,
+            worktreeId: localWorktreeId,
+            executing: false,
+          },
+        ],
+      });
+
+      lockStateSpy.mockRejectedValueOnce(
+        new Error('core-daemon is unreachable.'),
+      );
+      await expect(
+        invokeIpc(IPC_CHANNELS.githubSplitLockState),
+      ).resolves.toEqual({
+        locked: [
+          {
+            workspaceId: localWorkspaceId,
+            worktreeId: localWorktreeId,
+            executing: false,
+          },
+        ],
+      });
+    } finally {
+      lockStateSpy.mockRestore();
+      splitLock.releaseSplitLock(localWorkspaceId, localWorktreeId);
     }
   });
 });

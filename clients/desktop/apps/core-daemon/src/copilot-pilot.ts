@@ -31,6 +31,8 @@ type Selection = CopilotGrantAuthorityOptions['selection'] & {
   prepare(
     identity: CopilotSelectionIdentity,
     expectedGeneration: string | null,
+    /** The nonce P4 minted with a lineage setup intent; absent lets the host mint one. */
+    pinGeneration?: string,
   ): Promise<boolean>;
 };
 export type CopilotProbeFailure = 'network' | 'policy' | 'no-access';
@@ -190,7 +192,22 @@ export function createCopilotVaultPilot(
       const ownedSignal = lifetime.setupSignal(setupIdentity);
       if (!ownedSignal) throw new Error('Copilot setup is unavailable.');
       signal = AbortSignal.any([signal, ownedSignal]);
-      if (!(await options.selection.prepare(setupIdentity, expectedSelection)))
+      const witness = state.setupLineage;
+      const pinGeneration =
+        witness &&
+        (witness.phase === 'creating' || witness.phase === 'cancelling') &&
+        witness.successor.operationId === mutation.operationId &&
+        witness.successor.epoch === mutation.epoch &&
+        witness.successorGeneration !== null
+          ? witness.successorGeneration
+          : undefined;
+      if (
+        !(await options.selection.prepare(
+          setupIdentity,
+          expectedSelection,
+          pinGeneration,
+        ))
+      )
         throw new Error('Copilot setup was superseded.');
       if (
         lifetime.closed() ||

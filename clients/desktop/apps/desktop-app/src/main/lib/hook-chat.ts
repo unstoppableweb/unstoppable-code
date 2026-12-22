@@ -27,7 +27,6 @@ import {
   resolveKnownModel,
   type AgentProviderType,
   type ApprovalMode,
-  type CancelQueuedHookChatResponse,
   type ChatInterfaceMode,
   type ChatModel,
   type ModelHarness,
@@ -100,6 +99,7 @@ import { getHookChatClaims, getHookQueue } from './hook-initiated-work';
 import { revalidateQueuedHookWork } from './hook-recovery';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { registerHookChatPlaceholderReplayer } from './hook-chat-placeholders';
+import { buildHookChatTitle } from './hook-chat-title';
 import {
   QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
   deriveQueuedHookChatApprovalMode,
@@ -470,10 +470,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function buildInitialTitle(prompt: string): string {
-  return prompt.slice(0, 40) + (prompt.length > 40 ? '...' : '');
-}
-
 function buildQueuedPromptPreview(prompt: string): string {
   const normalizedPrompt = prompt.trim();
   return (
@@ -622,7 +618,7 @@ function buildHookChatTab(args: {
       ? {}
       : { executionContext: args.executionContext }),
     id: args.chatId,
-    title: buildInitialTitle(args.prompt),
+    title: buildHookChatTitle(args.prompt),
     messages: buildInitialMessages(
       args.ids,
       args.prompt,
@@ -664,7 +660,7 @@ function buildQueuedHookChatTab(
       ? {}
       : { executionContext: prepared.executionContext }),
     id: prepared.chatId,
-    title: buildInitialTitle(prepared.prompt),
+    title: buildHookChatTitle(prepared.prompt),
     messages: [],
     createdAt: new Date().toISOString(),
     thinkingLevel: prepared.thinkingLevel,
@@ -1062,7 +1058,7 @@ async function startPreparedHookChatWithScopeLease(
         return false;
       }
       // No await may appear between exposing the canonical chat and marking this flag:
-      // cancelQueuedHookChat uses it as the atomic boundary between "still safe to
+      // host.cancel uses it as the atomic boundary between "still safe to
       // cancel the queued launch" and "the normal active-chat lifecycle owns it".
       if (options.queuedEntry) options.queuedEntry.startExposed = true;
 
@@ -1407,10 +1403,11 @@ async function startQueuedHookChat(
       queuedEntry: entry,
     });
   } catch (error) {
-    await finishQueue(entry, error);
+    if (!entry.coreCancelPending) await finishQueue(entry, error);
     throw error;
   }
-  await finishQueue(entry, outcome);
+  if (!(outcome === 'cancelled' && entry.coreCancelPending))
+    await finishQueue(entry, outcome);
   return outcome;
 }
 
@@ -1506,68 +1503,25 @@ function replayQueuedHookChatPlaceholders(window: BrowserWindow | null): void {
 }
 registerHookChatPlaceholderReplayer(replayQueuedHookChatPlaceholders);
 
-export async function cancelQueuedHookChat(
+export async function waitForQueuedHookChatAdmission(
   queueId: string,
-): Promise<CancelQueuedHookChatResponse> {
-  const entryIndex = queuedHookChats.findIndex(
-    (entry) => entry.queueId === queueId,
+): Promise<void> {
+  const entry = queuedHookChats.find(
+    (candidate) => candidate.queueId === queueId,
   );
-  if (entryIndex < 0) {
-    const recovering = recoveringHookChats.get(queueId);
-    if (recovering) {
-      recovering.cancelled = true;
-      recovering.abort.abort();
-      await getHookQueue().finishCancelled(recovering.operationId, queueId);
-      recoveringHookChats.delete(queueId);
-      scheduleDrain();
-      return { cancelled: true };
-    }
-    const startingEntry = startingQueuedHookChats.get(queueId);
-    if (!startingEntry || startingEntry.startExposed) {
-      return { cancelled: false };
-    }
-    startingEntry.cancelled = true;
-    // A queued start may already have written its real tab. Acknowledge the
-    // close only after that start observes cancellation and removes the tab;
-    // otherwise a late canonical upsert can restore the closed tab.
-    try {
-      await startingEntry.startCompletion;
-    } catch {
-      // The start may fail after writing its tab, or while rolling that tab
-      // back. Removal is idempotent and must finish before close is confirmed.
-      // If removal also fails, retain the entry so another close can retry.
-      await rollbackHookChatTab({
-        projectId: startingEntry.prepared.projectId,
-        worktreeId: startingEntry.prepared.worktreeId,
-        chatId: startingEntry.prepared.chatId,
-      });
-    }
-    if (startingEntry.operationId)
-      await getHookQueue().finishCancelled(startingEntry.operationId, queueId);
-    startingQueuedHookChats.delete(queueId);
-    return { cancelled: true };
-  }
+  if (!entry) return;
+  await entry.admission.catch(() => undefined);
+}
 
-  const entry = queuedHookChats[entryIndex];
-  if (!entry) {
-    return { cancelled: false };
-  }
-
-  if (entry.cancelPending) return { cancelled: false };
-  entry.cancelPending = true;
-  try {
-    await entry.admission.catch(() => undefined);
-    if (entry.operationId)
-      await getHookQueue().finishCancelled(entry.operationId, entry.queueId);
-  } catch (error) {
-    entry.cancelPending = false;
-    scheduleDrain();
-    throw error;
-  }
-  entry.cancelled = true;
-  removeQueuedHookChat(entry);
-  scheduleDrain();
-  return { cancelled: true };
+export async function flushPendingQueuedHookChatWrites(args: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+}): Promise<void> {
+  const entry = findQueuedHookChatEntry(args);
+  if (!entry) return;
+  await entry.admission.catch(() => undefined);
+  await entry.writeChain.catch(() => undefined);
 }
 
 export async function forceQueuedHookChat(
@@ -1661,28 +1615,6 @@ export function updateQueuedHookChatThinkingLevel(args: {
     thinkingLevel: args.level,
   };
   persistQueuedHookChat(entry);
-}
-
-/**
- * Applies an interface-mode switch made on a queued hook chat's placeholder.
- * The queued launch decides between the managed Claude Code terminal and a
- * Canopy turn when it starts, and the started tab carries the same mode.
- */
-export function updateQueuedHookChatInterfaceMode(args: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-  interfaceMode: ChatInterfaceMode;
-}): boolean {
-  const entry = findQueuedHookChatEntry(args);
-  if (!entry || entry.prepared.providerType !== 'claude') {
-    return false;
-  }
-
-  entry.prepared.interfaceMode =
-    args.interfaceMode === 'canopy' ? undefined : args.interfaceMode;
-  persistQueuedHookChat(entry);
-  return true;
 }
 
 /**
@@ -2187,7 +2119,47 @@ export function registerHookChatQueueHost(
         throw new OperationCancelRefusedError(
           'This hook chat already started; stop it from the chat.',
         );
-      if (starting) await cancelQueuedHookChat(ref.queueId);
+      if (starting) {
+        starting.cancelled = true;
+        starting.coreCancelPending = true;
+        try {
+          await starting.startCompletion;
+        } catch {
+          await rollbackHookChatTab({
+            projectId: starting.prepared.projectId,
+            worktreeId: starting.prepared.worktreeId,
+            chatId: starting.prepared.chatId,
+          });
+        }
+        startingQueuedHookChats.delete(ref.queueId);
+      }
+    },
+    forceStart(ref): Promise<{ forced: boolean }> {
+      return forceQueuedHookChat(ref.queueId);
+    },
+    syncChatEdit(ref, update): boolean {
+      if (
+        recoveringHookChats.has(ref.queueId) ||
+        startingQueuedHookChats.has(ref.queueId)
+      ) {
+        return false;
+      }
+      const entry = queuedHookChats.find(
+        (candidate) => candidate.queueId === ref.queueId,
+      );
+      if (
+        !entry ||
+        entry.cancelled ||
+        entry.recovering ||
+        entry.cancelPending ||
+        entry.coreCancelPending
+      ) {
+        return false;
+      }
+      if (update.revision < entry.revision) return false;
+      entry.revision = update.revision;
+      entry.prepared.interfaceMode = update.interfaceMode;
+      return true;
     },
   };
   getHookQueue().registerHost('chat', host);

@@ -14,6 +14,7 @@ import {
   type ObservedDaemonFilesRoute,
   type FilesRouteEvidenceSnapshot,
 } from './daemon-files-route';
+import { disposeDesktopDaemonDocumentBytesRoute } from './daemon-document-bytes-route';
 import { isLocalWindowCaller } from './daemon-read-route-guard';
 import { flushTelemetrySyncBeforeDaemonTeardown } from '../lib/daemon-telemetry-sync-route';
 import { isW5DaemonFlipCompiled } from '../lib/w5-flip-gate';
@@ -101,6 +102,7 @@ export async function disposeElectronDaemonFiles(): Promise<void> {
   // dispose after this function).
   await flushTelemetrySyncBeforeDaemonTeardown().catch(() => undefined);
   route?.dispose();
+  disposeDesktopDaemonDocumentBytesRoute();
   if (isW5DaemonFlipCompiled()) disposeElectronDaemonCallerLifetimes();
   else await disposeElectronDaemonConnections();
 }

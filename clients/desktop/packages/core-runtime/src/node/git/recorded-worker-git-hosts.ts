@@ -1,3 +1,4 @@
+import type { WorktreeRemovalCoordinator } from './safe-worktree-removal';
 import { selectGitDefaultBranch } from './default-branch';
 import {
   isGitBranchNameFree,
@@ -172,6 +173,7 @@ export interface RecordedWorkerGitHostsOptions {
    * branch change fails as Git unavailable before any command runs.
    */
   readonly writes?: GitRepositoryWritePort;
+  readonly worktreeRemoval?: WorktreeRemovalCoordinator;
   readonly files?: Partial<WorkerGitRecordFiles>;
   readonly now?: () => Date;
   /** CAN-9912: the daemon's one writer of a branch list's remote default. */
@@ -1619,8 +1621,46 @@ export function createRecordedWorkerGitHosts(
     servesAddRevision: true,
     resolve: async (scope, context, operation) => {
       const record = await readWorkspace(scope);
-      if (operation === 'remove' && scope.worktreeId !== undefined)
-        await readWorktree(record, scope.worktreeId);
+      const cleanup = context.execution?.gitCleanup;
+      let removalHome: string | undefined;
+      if (
+        cleanup &&
+        (operation === 'add' ||
+          !isAbsolute(cleanup.repository) ||
+          (scope.repoId !== undefined &&
+            scope.repoId !== WORKSPACE_ROOT_REPO_ID &&
+            !isValidId(scope.repoId)))
+      )
+        throw unresolved();
+      if (operation === 'remove' && scope.worktreeId !== undefined) {
+        const name = cleanup?.expectedCheckoutName;
+        if (cleanup && !isValidId(name)) throw unresolved();
+        // Rollback may precede the list append. Never infer absence from a
+        // corrupt list, or take another row's checkout by its display name.
+        if (cleanup?.rollbackCreated && name && record.type !== 'cowork') {
+          const list = readWorktreeList(
+            await files.readRecord(join(record.base, 'worktrees.json')),
+            record.workspaceId,
+          );
+          if (
+            list.authority === 'absent' ||
+            (list.authority === 'ok' &&
+              list.complete &&
+              !list.worktrees.some(
+                (row) =>
+                  row.uuid === scope.worktreeId ||
+                  worktreeCheckoutNameOfRow(row) === name,
+              ))
+          )
+            removalHome = join(record.checkoutsRoot, name);
+        }
+        if (!removalHome) {
+          const removed = await readWorktree(record, scope.worktreeId);
+          if (cleanup && worktreeCheckoutNameOfRow(removed.row) !== name)
+            throw unresolved();
+          removalHome = removed.home;
+        }
+      }
       // CAN-9221: an add's checkout is named by its recorded (reserved) row,
       // never by the bare worktree id; with no row it is refused before Git.
       const added =
@@ -1628,7 +1668,10 @@ export function createRecordedWorkerGitHosts(
           ? await readWorktree(record, scope.worktreeId)
           : undefined;
       const addHome = added?.home;
-      const configured = recordedRepository(record, scope);
+      // The admitted source change may have removed the repository binding
+      // already. Only the repository comes from the peer, never a target path.
+      const configured =
+        cleanup?.repository ?? recordedRepository(record, scope);
       const invocation = invocationOf(context);
       // Mutations (including their prerequisite reads) finish once admitted.
       const mutationInvocation = {
@@ -1638,16 +1681,21 @@ export function createRecordedWorkerGitHosts(
       // CAN-9221: a reference add runs where the desktop's does.
       const member =
         scope.repoId !== undefined && scope.repoId !== WORKSPACE_ROOT_REPO_ID;
-      const repository = await (
-        operation === 'add' && !member ? addReferenceRoot : referenceRoot
-      )(configured, record, mutationInvocation);
+      const repository =
+        cleanup?.repository ??
+        (await (
+          operation === 'add' && !member ? addReferenceRoot : referenceRoot
+        )(configured, record, mutationInvocation));
       const commands = writeCommands(repository, mutationInvocation);
       const target =
         scope.worktreeId === undefined
           ? undefined
           : join(
-              record.checkoutsRoot,
-              worktreeCheckoutName(record.workspaceId, scope.worktreeId),
+              removalHome ??
+                join(
+                  record.checkoutsRoot,
+                  worktreeCheckoutName(record.workspaceId, scope.worktreeId),
+                ),
               ...(scope.repoId !== undefined &&
               scope.repoId !== WORKSPACE_ROOT_REPO_ID
                 ? ['repos', scope.repoId]
@@ -1805,6 +1853,48 @@ export function createRecordedWorkerGitHosts(
           );
         },
         remove: async () => {
+          if (cleanup && options.worktreeRemoval) {
+            const checkoutPath = requireTarget();
+            if (
+              !(await lstat(checkoutPath)).isDirectory() ||
+              !(await lstat(join(checkoutPath, '.git'))).isFile() ||
+              (await realpath(checkoutPath)) !== resolve(checkoutPath) ||
+              (await gitCommonDirKey(checkoutPath, files)) !==
+                (await gitCommonDirKey(repository, files))
+            )
+              throw unresolved();
+            let pruneRequired = false;
+            await options.worktreeRemoval.removeWorktreeCheckout({
+              repoPath: repository,
+              checkoutPath,
+              fallbackRemoveOnFailure: true,
+              runWorktreeRemove: async (repo, path, signal) => {
+                try {
+                  const result = await writes.run(
+                    { kind: 'worktree-remove', path },
+                    repo,
+                    mutationInvocation.environment,
+                    signal,
+                  );
+                  pruneRequired = result.exitCode !== 0;
+                  return result;
+                } catch (error) {
+                  pruneRequired = true;
+                  throw error;
+                }
+              },
+            });
+            // The folder is gone but the registration may remain. The source
+            // command owns its detached prune and warning context.
+            if (pruneRequired)
+              throw new CanopyOperationError({
+                kind: 'internal',
+                message: 'Git could not unregister the removed checkout.',
+                details: { checkoutRemoved: true },
+                retry: { kind: 'never' },
+              });
+            return;
+          }
           await commands.succeeded({
             kind: 'worktree-remove',
             path: requireTarget(),

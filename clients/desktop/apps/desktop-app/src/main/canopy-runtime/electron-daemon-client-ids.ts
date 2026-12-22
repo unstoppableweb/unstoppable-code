@@ -56,18 +56,49 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   Record<string, ElectronMainClientEntry>
 > = {
   'electron-main:agent-providers': shared(READS),
+  'electron-main:codex-speed': shared('page-scoped speed decisions'),
+  // CAN-9909: the provider registry's facts are keyed by main's publisher
+  // id, never by the lease, so they ride the shared session.
+  'electron-main:provider-list': shared(),
+  'electron-main:session-snapshot': shared(
+    'session reads and transient stale signals',
+  ),
   // CAN-9912: activity output polling, background tasks, and clone jobs.
   'electron-main:activity-output-polling': shared(),
   'electron-main:activity-output-polling-events': events(),
-  'electron-main:activity-bg-tasks': shared(),
+  'electron-main:activity-bg-tasks': {
+    lane: 'pinned',
+    reason: 'the background task host subscribes and responds by client id',
+  },
   'electron-main:clone-jobs': shared(),
   'electron-main:clone-jobs-events': events(),
+  // CAN-9912 L6: foreign activity carryover ledger and projection stream.
+  'electron-main:foreign-activity': shared(),
+  'electron-main:foreign-activity-events': events(),
+  // CAN-9912 L6: user-only worktree discard describe/execute and project
+  // deletion discard describe, proven desktop peer only.
+  'electron-main:worktree-discard': shared(),
   // CAN-9909: the provider usage snapshot is keyed by main's publisher id,
   // never by the lease, so it rides the shared session.
   'electron-main:provider-usage': shared(),
+  // CAN-9909: Copilot connection attempts are keyed by main's window key and
+  // ticket, never by the lease, so they ride the shared session.
+  'electron-main:copilot-connection': shared(),
+  // CAN-9909: the passive usage-limits snapshot is keyed by main's publisher
+  // id, never by the lease, so it rides the shared session.
+  'electron-main:usage-limits': shared(),
+  'electron-main:usage-lock': shared(
+    'usage probes are keyed by worker-issued tokens',
+  ),
+  'electron-main:bots-gmail': shared(
+    'host replies are keyed by one-time poll tickets',
+  ),
   'electron-main:annotation-reads': shared(),
   'electron-main:app-advisor-file-writes': shared(),
   'electron-main:annotation-writes': shared(),
+  // CAN-9912: archived container lock update and restore; keyed per request.
+  'electron-main:archive-writes': shared(),
+  'electron-main:archive-storage': shared(),
   'electron-main:approval-rules': shared(),
   // CAN-9910: shared automation list and public links.
   'electron-main:automation-shared': shared(),
@@ -77,11 +108,16 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:cloud-endpoint': shared(READS),
   // CAN-9905: candidate Cloud key probes; the daemon stores nothing.
   'electron-main:cloud-key-validate': shared(),
+  // CAN-9905: the sign-in's Cloud requests; the daemon keys its attempts by
+  // random ids it issues and keeps one pending second factor, never by lease.
+  'electron-main:cloud-sign-in': shared(),
   'electron-main:catalog-claude-mods': shared(),
   'electron-main:catalog-plugin-writes': shared(),
   'electron-main:catalog-source-list': shared(READS),
   'electron-main:chat-attachment-preview': shared(READS),
   'electron-main:chat-plugins': shared(),
+  // CAN-9909 Z-ING-b: Electron main's host turn pauses, keyed per pause.
+  'electron-main:chat-ingest': shared(),
   'electron-main:chat-lifecycle': shared(),
   'electron-main:chat-live-turns': shared(),
   'electron-main:chat-messaging': shared(),
@@ -93,6 +129,10 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:chat-sessions': shared(),
   'electron-main:chat-turn-cancel': shared(),
   'electron-main:code-graph': shared(),
+  // CAN-9910: code-review manual generation and open-view polling on core-daemon.
+  'electron-main:review': shared(),
+  // CAN-9910: plan diagram generation routed through core-daemon.
+  'electron-main:plan-diagram': shared(),
   'electron-main:collection-store': shared(),
   'electron-main:collection-shared-read': shared(),
   'electron-main:collection-shared-write': shared(),
@@ -115,11 +155,22 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9905 LG-3a: forwarded Ledger calls and the host channel; nothing
   // keyed by the id or its lease.
   'electron-main:ledger': shared(),
+  // CAN-9911 L5: installed-item uninstall and its host channel; nothing
+  // keyed by the id or its lease (the daemon holds its own slot ticket).
+  'electron-main:installed-items': shared(),
   'electron-main:linear-token-validate': shared(),
+  // CAN-9912 L6 Path C: member multi-repo organization project create.
+  'electron-main:org-member-multi-repo-create': shared(),
   // CAN-9905 LG-2a: the Agent Ledger store calls and journals; nothing
   // keyed by the id or its lease.
   'electron-main:ledger-store': shared(),
   'electron-main:local-repositories': shared(READS),
+  'electron-main:shared-multi-repo-creations': shared(READS),
+  'electron-main:split-temporary-preview': shared(READS),
+  // CAN-9912 L6: temporary-workspace split destructive approval mint & consume,
+  // launching desktop proven peer only.
+  'electron-main:split-temporary-approval': shared(),
+  'electron-main:existing-worktree-join-options': shared(READS),
   'electron-main:mcp-account': shared(),
   'electron-main:mcp-harness-installs': shared(),
   'electron-main:mcp-servers': shared(),
@@ -131,15 +182,37 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:memory-import': shared(),
   'electron-main:memory-reads': shared(READS),
   // CAN-9913: Personal AI gateway per-computer opt-outs; nothing keyed by the id.
+  'electron-main:local-model-gateway': shared(),
   'electron-main:model-gateway-device-use': shared(),
+  // CAN-10598 G-2b: AI gateway key custody calls (the save keyed by a random
+  // idempotency key) and its family change events.
+  'electron-main:model-gateway-custody': shared(),
+  'electron-main:model-gateway-custody-events': events(),
   'electron-main:model-harness-overrides': shared(),
+  // CAN-9905: main publishes its audit changes to the daemon's feed, in order
+  // per publisher id carried in each batch, not keyed by the client id.
+  'electron-main:observability-audit-publish': shared(),
+  'electron-main:observability-audit-events': events(),
   'electron-main:observability-diagnostics': shared(),
   'electron-main:observability-reads': shared(READS),
   'electron-main:opencode': shared(),
   // CAN-9912: the PR watcher refresh ledger; nothing keyed by the id.
   'electron-main:pr-watch-ledger': shared(),
+  'electron-main:pr-foreground': shared(),
   // CAN-9912 row 21: the legacy PR split map read; nothing keyed by the id.
   'electron-main:pr-split-map': shared(READS),
+  // CAN-9912 L6: commit message generation and task branch naming; nothing keyed by the id.
+  'electron-main:commit-messages': shared(),
+  'electron-main:branch-naming': shared(),
+  // CAN-9912 L6: PR split workflow lock & lifecycle coordination; nothing keyed by the id.
+  'electron-main:pr-split-workflow': shared(),
+  // CAN-9912 row 33: account proxy session attribution; nothing keyed by the id.
+  'electron-main:account-proxy-session-accounts': shared(),
+  'electron-main:account-proxy': shared(),
+  // CAN-9912 row 16: live read-only worktree PR status; nothing keyed by the id.
+  'electron-main:pr-worktree-status': shared(READS),
+  // CAN-9912 L6 row 67: read-only worktree removal source admission; nothing keyed by the id.
+  'electron-main:worktree-removal-admission': shared(READS),
   // CAN-9912 L6: the external project imports ledger; nothing keyed by the id.
   'electron-main:external-project-ledger': shared(),
   'electron-main:operation-cancel': shared(),
@@ -161,25 +234,47 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:personal-upgrade-list': shared(READS),
   'electron-main:adhoc-join-options': shared(READS),
   'electron-main:terminal-settings': shared(),
+  // CAN-9905: work entry auto-delete arm and archive-on-merge store; nothing keyed by id.
+  'electron-main:work-entry-auto-delete': shared(),
   'electron-main:workspace-hook-settings': shared(),
   'electron-main:workspace-instruction-reads': shared(READS),
   'electron-main:workspace-instruction-writes': shared(),
   'electron-main:workspace-metadata': shared(),
+  // CAN-9912 L6: core.workspace.cowork.derived.ensure, inherently idempotent.
+  'electron-main:cowork-derived-dir': shared(),
   'electron-main:workspace-plugins': shared(),
   'electron-main:workspace-repo-rules': shared(),
   'electron-main:workspace-scripts': shared(),
+  // CAN-9912: multi-repo source repository initialization, keyed per request.
+  'electron-main:workspace-source-repo-init': shared(),
   'electron-main:workspace-type-convert': shared(),
+  'electron-main:workspace-composition': shared(),
+  // CAN-9912: wire workspace imports, refused on core-daemon as on the desktop host.
+  'electron-main:workspace-import': shared(),
+  // CAN-9912 L6: Cowork (chat project) instructions, template share, and provisioning.
+  'electron-main:cowork-chat-project': shared(),
   'electron-main:worktree-activity': shared(READS),
   // CAN-9912: destructive lifecycle journal inspection over the proven peer.
   'electron-main:destructive-journal-read': shared(READS),
   'electron-main:worktree-branch-rename': shared(),
+  'electron-main:worktree-create': shared(),
   'electron-main:worktree-hook-pauses': shared(),
+  // CAN-9912: multi-repo worktree repo membership add/remove over the proven peer.
+  'electron-main:worktree-repair': shared(),
+  'electron-main:worktree-repo-membership': shared(),
   'electron-main:worktree-settings': shared(),
   // CAN-9912: Work Entry lifecycle writes (create, full update, delete); keyed per request.
   'electron-main:work-entry-lifecycle': shared(),
+  // CAN-9912 L6: personal-to-organization project conversion & status; keyed by operationId.
+  'electron-main:personal-upgrade-conversion': shared(),
+  // CAN-9912: worktree archive recovery operations (list, resolve, finish, setAside).
+  'electron-main:worktree-recovery': shared(),
+  // CAN-9907 L0 D1: the organization project setup's bound workspace creates.
+  'electron-main:workspace-bound-create': shared(),
   // Held PRs (Ruling 21:34-B and follow-ups), reviewed on their heads.
   'electron-main:catalog-selection': shared(), // #13305
   'electron-main:process-pids': shared(), // #13641
+  'electron-main:claude-terminal': shared(), // Per-process peer owns interactive sessions.
   'electron-main:codex-seeds': shared(), // CAN-9909 P4a
   'electron-main:claude-worker-runtime': shared(), // CAN-9909 W-a1'
   'electron-main:command-spools': shared(), // CAN-9909 spools
@@ -193,10 +288,20 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:watcher-control': shared(), // CAN-9910 watcher control & agent ops
   'electron-main:chat-live-turns-reads': shared(READS), // #13662
   'electron-main:cursor-connection': shared(), // #13620
-  'electron-main:collection-entries': shared(), // #13670
+  'electron-main:collection-entries': {
+    lane: 'pinned',
+    reason:
+      'Collection receipt reservations and replies belong to the same lease',
+  },
   'electron-main:pipeline-preferences': shared(), // #12893
   'electron-main:skill-catalog-list': shared(), // #12549
   'electron-main:panel-layout': shared(), // #13219
+  'electron-main:agent-secrets': {
+    lane: 'pinned',
+    reason:
+      'The daemon binds pending secret requests and managed launches to this lease.',
+  },
+  'electron-main:usage-limited-chats': shared(), // CAN-9909
   // CAN-9910: script actions sole writer & scanner unary calls (shared) and
   // push events stream (shared-events).
   'electron-main:script-actions': shared(),
@@ -234,8 +339,16 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:external-provider-presence': shared(READS),
   // CAN-9912 L6: the Create shared project dialog's preview.
   'electron-main:shared-multi-repo-prepare': shared(READS),
+  // CAN-9912 L6: shared multi-repo project creation coordinator.
+  'electron-main:shared-multi-repo-create': shared(
+    'unary create/retry calls; lease-bound, like the other shared peer sessions',
+  ),
   // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.
   'electron-main:github-repositories': shared(READS),
+  // CAN-9907 L0: core.integration.get, list, resource.list and resource.get.
+  'electron-main:integration-connections': shared(
+    'unary reads; lease-bound, like the other shared reads',
+  ),
   // CAN-9910: the Slack interest terms tab list/remove and relevance snapshot.
   'electron-main:slack-interest-terms': shared(
     'unary list, remove and current-terms calls; lease-bound, like the other shared reads',

@@ -1028,16 +1028,16 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
     scope: { workspaceId: 'p', worktreeId: 'a' },
   };
 
-  it('H1, H2b, H3a: advertises revision 4 of hostRequests and 3 of resume, with no new operation', () => {
+  it('H1, H2b, H3a, CAN-9910: advertises revision 5 of hostRequests and 5 of resume', () => {
     expect(daemon.module.schemaRevisions).toEqual({
-      'core.initiatedWork.queue.hostRequests': 4,
-      'core.initiatedWork.queue.resume': 3,
+      'core.initiatedWork.queue.hostRequests': 5,
+      'core.initiatedWork.queue.resume': 5,
     });
     expect(
       CORE_HOOK_QUEUE_STREAM_DEFINITIONS[
         'core.initiatedWork.queue.hostRequests'
       ].version,
-    ).toBe(4);
+    ).toBe(5);
     expect(Object.keys(definitions().streams)).toEqual([
       'core.initiatedWork.queue.hostRequests',
     ]);
@@ -1165,10 +1165,10 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
       items.filter(
         (item) => item.step === 'hookAction' && item.kind === 'terminal',
       );
-    // H2b advertises revision 3 (H3a: 4); an owner still opens below it.
+    // H2b advertises revision 3 (H3a: 4, CAN-9910: 5); an owner still opens below it.
     expect(daemon.module.schemaRevisions).toEqual({
-      'core.initiatedWork.queue.hostRequests': 4,
-      'core.initiatedWork.queue.resume': 3,
+      'core.initiatedWork.queue.hostRequests': 5,
+      'core.initiatedWork.queue.resume': 5,
     });
     expect(daemon.hostActions.available('terminal')).toBe(false);
     await expect(
@@ -1229,7 +1229,7 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
     await expect(terminal).resolves.toEqual(exited);
 
     // Strict contracts: no other revision, kind, command, path or size.
-    for (const revision of [1, 5, 2.5])
+    for (const revision of [1, 6, 2.5])
       expect(
         CoreHookQueueHostRequestsParamsSchema.safeParse({
           ownerRun: 'run-1',

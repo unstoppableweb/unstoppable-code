@@ -1,8 +1,11 @@
 import type { JSX } from 'react';
 import {
+  AvatarStack,
   DISPLAY_AVATAR_GLYPH_SIZE,
   DISPLAY_AVATAR_SIZE_PX,
   DisplayAvatar,
+  PresenceAvatar,
+  type AvatarStackPerson,
   type DisplayAvatarSize,
 } from '@canopy/ui-shared/components';
 import { AgentIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -27,6 +30,22 @@ const INITIAL_NAMES = [
 ] as const;
 
 const SIZES: readonly DisplayAvatarSize[] = ['xs', 'sm', 'md', 'lg', 'xl'];
+
+const PRESENCE_SIZES = ['sm', 'md', 'lg', 'xl'] as const;
+const STACK_SIZES = ['xs', 'sm', 'md'] as const;
+
+const STACK_PEOPLE: readonly AvatarStackPerson[] = [
+  { id: 'ana', name: 'Ana Ruiz', image: PHOTO },
+  { id: 'sam', name: 'Sam Lee' },
+  { id: 'grace', name: 'Grace Hopper', image: PHOTO },
+  { id: 'alan', name: 'Alan Turing' },
+  { id: 'kai', name: 'Kai Mori' },
+];
+const STACK_INITIALS: readonly AvatarStackPerson[] = [
+  { id: 'sam', name: 'Sam Lee' },
+  { id: 'alan', name: 'Alan Turing' },
+  { id: 'kai', name: 'Kai Mori' },
+];
 
 const USES: Readonly<Record<DisplayAvatarSize, string>> = {
   xs: 'menu rows, one initial',
@@ -74,6 +93,41 @@ export function AvatarsSpecimen(): JSX.Element {
         <SpecimenCell label="A photo that fails to load falls back to the initials">
           <DisplayAvatar name="Kai Mori" image="data:," size="lg" />
         </SpecimenCell>
+        {PRESENCE_SIZES.map((size) => (
+          <SpecimenCell
+            key={`presence-${size}`}
+            label={`PresenceAvatar ${size}: here, away, none`}
+          >
+            <PresenceAvatar
+              name="Ana Ruiz"
+              image={PHOTO}
+              size={size}
+              presence="here"
+            />
+            <PresenceAvatar name="Sam Lee" size={size} presence="here" />
+            <PresenceAvatar
+              name="Ana Ruiz"
+              image={PHOTO}
+              size={size}
+              presence="away"
+            />
+            <PresenceAvatar name="Sam Lee" size={size} presence="away" />
+            <PresenceAvatar name="Sam Lee" size={size} presence={null} />
+          </SpecimenCell>
+        ))}
+        {STACK_SIZES.map((size) => (
+          <SpecimenCell
+            key={`stack-${size}`}
+            label={`AvatarStack ${size}: one, two, three, five`}
+            wide
+          >
+            <AvatarStack size={size} people={STACK_PEOPLE.slice(0, 1)} />
+            <AvatarStack size={size} people={STACK_PEOPLE.slice(0, 2)} />
+            <AvatarStack size={size} people={STACK_PEOPLE.slice(0, 3)} />
+            <AvatarStack size={size} people={STACK_PEOPLE} />
+            <AvatarStack size={size} people={STACK_INITIALS} />
+          </SpecimenCell>
+        ))}
       </SpecimenGrid>
     </SpecimenPanel>
   );

@@ -7,8 +7,13 @@ import {
 import {
   CoreAgentClaudeWorkerCancelParamsSchema,
   CoreAgentClaudeWorkerCancelResultSchema,
+  CoreAgentClaudeWorkerEventsItemSchema,
   CoreAgentClaudeWorkerGetParamsSchema,
   CoreAgentClaudeWorkerGetResultSchema,
+  CoreAgentClaudeWorkerListParamsSchema,
+  CoreAgentClaudeWorkerListResultSchema,
+  CoreAgentClaudeWorkerRetryParamsSchema,
+  CoreAgentClaudeWorkerRetryResultSchema,
   CoreAgentClaudeWorkerStageParamsSchema,
   CoreAgentClaudeWorkerStageResultSchema,
   WorkerAgentClaudeWorkerResultParamsSchema,
@@ -17,8 +22,13 @@ import {
   WorkerAgentClaudeWorkerRunResultSchema,
   type CoreAgentClaudeWorkerCancelParams,
   type CoreAgentClaudeWorkerCancelResult,
+  type CoreAgentClaudeWorkerEventsItem,
   type CoreAgentClaudeWorkerGetParams,
   type CoreAgentClaudeWorkerGetResult,
+  type CoreAgentClaudeWorkerListParams,
+  type CoreAgentClaudeWorkerListResult,
+  type CoreAgentClaudeWorkerRetryParams,
+  type CoreAgentClaudeWorkerRetryResult,
   type CoreAgentClaudeWorkerStageParams,
   type CoreAgentClaudeWorkerStageResult,
   type WorkerAgentClaudeWorkerResult,
@@ -45,6 +55,9 @@ import {
 const STAGE = 'core.agent.claudeWorker.stage';
 const CANCEL = 'core.agent.claudeWorker.cancel';
 const GET = 'core.agent.claudeWorker.get';
+const LIST = 'core.agent.claudeWorker.list';
+const RETRY = 'core.agent.claudeWorker.retry';
+const EVENTS = 'core.agent.claudeWorker.events';
 const RUN = 'worker.agent.claudeWorker.run';
 const RESULT = 'worker.agent.claudeWorker.result';
 /** Longest single daemon wait; an abandoned poll holds a waiter this long. */
@@ -104,11 +117,33 @@ export interface DaemonClaudeWorkerRunnerRoute {
     params: CoreAgentClaudeWorkerGetParams,
     options?: { readonly signal?: AbortSignal },
   ): Promise<CoreAgentClaudeWorkerGetResult>;
+  list(
+    params?: CoreAgentClaudeWorkerListParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<CoreAgentClaudeWorkerListResult>;
+  /**
+   * Keyed and not abortable: the owner transport has no request-scoped
+   * cancellation, so a local abort could not stop an admission already in
+   * flight. Replay with the same idempotency key to learn the outcome.
+   */
+  retry(
+    params: CoreAgentClaudeWorkerRetryParams,
+    options?: {
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<CoreAgentClaudeWorkerRetryResult>;
+  subscribeEvents(
+    onItem: (item: CoreAgentClaudeWorkerEventsItem) => void,
+    options?: {
+      readonly onEnd?: () => void;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{ close(): void }>;
 }
 
 export type DaemonClaudeWorkerRunnerClient = Pick<
   ElectronDaemonOwnerClient,
-  'instruction' | 'query'
+  'instruction' | 'query' | 'openStream'
 >;
 
 export interface DaemonClaudeWorkerRunnerRouteOptions {
@@ -251,6 +286,75 @@ export function createDaemonClaudeWorkerRunnerRoute(
         ...(callOptions?.signal && { signal: callOptions.signal }),
       });
       return CoreAgentClaudeWorkerGetResultSchema.parse(raw);
+    },
+
+    async list(
+      params = {},
+      callOptions,
+    ): Promise<CoreAgentClaudeWorkerListResult> {
+      const parsed = CoreAgentClaudeWorkerListParamsSchema.parse(params);
+      const client = await connect();
+      const raw = await client.query(LIST, parsed, {
+        ...(callOptions?.signal && { signal: callOptions.signal }),
+      });
+      return CoreAgentClaudeWorkerListResultSchema.parse(raw);
+    },
+
+    async retry(
+      params,
+      callOptions,
+    ): Promise<CoreAgentClaudeWorkerRetryResult> {
+      const parsed = CoreAgentClaudeWorkerRetryParamsSchema.parse(params);
+      const client = await connect();
+      const raw = await client.instruction(RETRY, parsed, {
+        metadata: {
+          idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),
+        },
+      });
+      return CoreAgentClaudeWorkerRetryResultSchema.parse(raw);
+    },
+
+    async subscribeEvents(onItem, callOptions): Promise<{ close(): void }> {
+      callOptions?.signal?.throwIfAborted();
+      const client = await connect();
+      let closed = false;
+      let ended = false;
+      const notifyEnd = (): void => {
+        if (ended) return;
+        ended = true;
+        callOptions?.onEnd?.();
+      };
+      const stream = await client.openStream(
+        EVENTS,
+        {},
+        {
+          onFrame: (frame) => {
+            if (closed) return;
+            if (frame.kind === 'item') {
+              const parsed = CoreAgentClaudeWorkerEventsItemSchema.safeParse(
+                frame.item,
+              );
+              if (parsed.success) {
+                onItem(parsed.data);
+              }
+              return;
+            }
+            notifyEnd();
+          },
+          ...(callOptions?.signal && { signal: callOptions.signal }),
+        },
+      );
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        callOptions?.signal?.removeEventListener('abort', close);
+        stream.close();
+      };
+      callOptions?.signal?.addEventListener('abort', close, { once: true });
+      if (callOptions?.signal?.aborted) {
+        close();
+      }
+      return { close };
     },
   };
 }

@@ -397,7 +397,7 @@ posix('the daemon memory Explorer CRUD (CAN-9910 M1a)', () => {
     expect(result.files.map((f) => f.fileKey)).toContain('MEMORY.md');
   });
 
-  it('admits Bots from a version-2 registry the real writer produces for an image avatar, and still refuses corrupt and future registries', async () => {
+  it('admits Bots from the version-2 and version-3 registries the real writer produces, and still refuses corrupt and future registries', async () => {
     await admitBots(dataRoot, []);
     const store = createBotRegistryStore({
       filePath: join(dataRoot, 'bots.json'),
@@ -413,34 +413,76 @@ posix('the daemon memory Explorer CRUD (CAN-9910 M1a)', () => {
       glyph: { kind: 'image', mediaType: 'image/png', data: V2_IMAGE_AVATAR },
     });
     const plainBot = await store.create({ name: 'Plain' });
-    const written = await readFile(join(dataRoot, 'bots.json'), 'utf8');
-    const registry = JSON.parse(written) as { version: number };
-    expect(registry.version).toBe(2);
-
-    for (const botId of [imageBot.botId, plainBot.botId]) {
+    const botIds = [imageBot.botId, plainBot.botId];
+    for (const botId of botIds) {
       const botMemDir = join(dataRoot, 'bots', botId, 'memory');
       await mkdir(botMemDir, { recursive: true });
       await writeFile(join(botMemDir, 'MEMORY.md'), `# ${botId}\n`);
-      const listed = (await runtime.dispatcher.query(
-        'core.memory.document.list',
-        { target: { scope: 'bot', botId } },
-        { caller: CALLER },
-      )) as FileList;
-      expect(listed.files.map((f) => f.fileKey)).toContain('MEMORY.md');
     }
+    const expectAdmitted = async (): Promise<void> => {
+      for (const botId of botIds) {
+        const listed = (await runtime.dispatcher.query(
+          'core.memory.document.list',
+          { target: { scope: 'bot', botId } },
+          { caller: CALLER },
+        )) as FileList;
+        expect(listed.files.map((f) => f.fileKey)).toContain('MEMORY.md');
+      }
+    };
+    const readRegistry = async (): Promise<{
+      text: string;
+      registry: { version: number; bots: Array<Record<string, unknown>> };
+    }> => {
+      const text = await readFile(join(dataRoot, 'bots.json'), 'utf8');
+      return {
+        text,
+        registry: JSON.parse(text) as {
+          version: number;
+          bots: Array<Record<string, unknown>>;
+        },
+      };
+    };
 
-    // A future format and a corrupt version-2 file still refuse every Bot.
-    const corrupt = JSON.parse(written) as {
+    const imageFile = await readRegistry();
+    expect(imageFile.registry.version).toBe(2);
+    await expectAdmitted();
+
+    // A stored owner scope makes the writer produce its newest format.
+    await store.update(plainBot.botId, plainBot.revision, {
+      ownerScope: { kind: 'personal', basis: 'created' },
+    });
+    const scopedFile = await readRegistry();
+    expect(scopedFile.registry.version).toBeGreaterThan(
+      imageFile.registry.version,
+    );
+    expect(
+      scopedFile.registry.bots.find((bot) => bot.botId === plainBot.botId),
+    ).toMatchObject({ ownerScope: { kind: 'personal', basis: 'created' } });
+    await expectAdmitted();
+
+    // A format newer than the writer's newest, and a corrupt file of
+    // either written version, still refuse every Bot.
+    const corruptOf = (registry: {
       version: number;
       bots: Array<Record<string, unknown>>;
-    };
-    corrupt.bots.push({ ...corrupt.bots[corrupt.bots.length - 1] });
+    }): string =>
+      JSON.stringify({
+        ...registry,
+        bots: [
+          ...registry.bots,
+          { ...registry.bots[registry.bots.length - 1] },
+        ],
+      });
     for (const refused of [
-      JSON.stringify({ ...registry, version: 3 }),
-      JSON.stringify(corrupt),
+      JSON.stringify({
+        ...scopedFile.registry,
+        version: scopedFile.registry.version + 1,
+      }),
+      corruptOf(imageFile.registry),
+      corruptOf(scopedFile.registry),
     ]) {
       await writeFile(join(dataRoot, 'bots.json'), refused, 'utf8');
-      for (const botId of [imageBot.botId, plainBot.botId]) {
+      for (const botId of botIds) {
         await expect(
           runtime.dispatcher.query(
             'core.memory.document.list',
@@ -2537,6 +2579,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       readMemoryConsolidationStatusInDaemon: jest.fn(() => Promise.resolve({})),
     };
     const mockBridgeSender = jest.fn<string | null, [unknown]>(() => null);
+    const watchScopeSpy = jest.fn();
     let register: typeof LocalMemoryIpc.registerLocalMemoryHandlers;
     let channels: typeof DesktopSharedTypes.IPC_CHANNELS;
     const MOCKED = [
@@ -2592,7 +2635,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           dropBotLocalMemoryWatches: jest.fn(),
           unwatchLocalMemoryScope: jest.fn(),
           watchBotLocalMemoryScope: jest.fn(),
-          watchLocalMemoryScope: jest.fn(),
+          watchLocalMemoryScope: watchScopeSpy,
         }));
         jest.doMock('../main/remote-control/host/bridge-window', () => ({
           resolveRemoteBridgeSender: (sender: unknown): string | null =>
@@ -2802,6 +2845,27 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         ]);
         expect(readUsageSpy).not.toHaveBeenCalled();
       } finally {
+        close();
+      }
+    });
+
+    it('routes local-memory:watch for an account replica through watchLocalMemoryScope (CAN-9910 FU-13721)', async () => {
+      handlers.clear();
+      watchScopeSpy.mockClear();
+      replica = true;
+      const close = register(() => true);
+      try {
+        const handler = handlers.get(channels.localMemoryWatch);
+        if (!handler) throw new Error('Missing local-memory:watch handler');
+        const sender = { id: 7 };
+        await handler({ sender }, { scope: 'user' });
+        expect(watchScopeSpy).toHaveBeenCalledWith(
+          { scope: 'user' },
+          '/nonexistent/memory',
+          sender,
+        );
+      } finally {
+        replica = false;
         close();
       }
     });

@@ -821,3 +821,73 @@ export async function resolveClaudeWorkerLaunchBinaries(
     ...(gitBashPath !== undefined && { gitBashPath }),
   };
 }
+
+/**
+ * Resolves only the bundled `claude` binary across macOS, Linux, and Windows
+ * without requiring `rg`, `rtk`, or the private hook Node interpreter.
+ */
+export async function resolveDaemonClaudeBinaryPath(
+  options: Pick<
+    ResolveClaudeWorkerLaunchBinariesOptions,
+    | 'os'
+    | 'arch'
+    | 'brand'
+    | 'environment'
+    | 'isSea'
+    | 'execPath'
+    | 'argv1'
+    | 'cwd'
+    | 'pathExists'
+    | 'directoryExists'
+    | 'realpath'
+  > & { readonly overridePath?: string },
+): Promise<string> {
+  const platform = toPlatform(options.os);
+  const arch = options.arch ?? process.arch;
+  const isSea = options.isSea ?? nodeIsSea();
+  const execPath = options.execPath ?? process.execPath;
+  const fileExists =
+    options.pathExists ?? ((p: string): boolean => isExecFile(p, platform));
+  const location: PackagedRuntimeLocation = {
+    isSea,
+    execPath,
+    argv1: 'argv1' in options ? options.argv1 : process.argv[1],
+    cwd: options.cwd ?? process.cwd(),
+    platform,
+    arch,
+    ...(options.pathExists && { pathExists: options.pathExists }),
+    ...(options.directoryExists && {
+      directoryExists: options.directoryExists,
+    }),
+    ...(options.realpath && { realpath: options.realpath }),
+  };
+  const layout = await resolvePackagedRuntimeLayout(location);
+  if (layout === null) {
+    throw new ClaudeWorkerLaunchBinaryError(
+      'unsupported_target',
+      `Unsupported Claude runtime target: ${platform}-${arch}.`,
+    );
+  }
+  const packaged = layout.kind === 'packaged';
+  const devResourcesDir = !packaged
+    ? options.brand
+        .envCandidates('BUNDLED_RESOURCES_DIR')
+        .map((k) => readEnv(options.environment, k, platform))
+        .find(
+          (v): v is string =>
+            v !== undefined && isClaudeWorkerAbsolutePath(platform, v),
+        )
+    : undefined;
+  const toolCtx: ToolContext = {
+    platform,
+    packaged,
+    location,
+    layout,
+    brand: options.brand,
+    environment: options.environment,
+    fileExists,
+    customPathExists: options.pathExists,
+    devResourcesDir,
+  };
+  return resolveTool('claude', options.overridePath, toolCtx);
+}

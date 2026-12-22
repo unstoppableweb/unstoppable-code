@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { registerAccountProxySessionAccountsRouteSuite } from './account-proxy-session-accounts-route-suite';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
 import { RemoteControlServiceError } from '../../services/remote-control-service-error';
 import { IdentifierValidationError } from '../../lib/identifier-validation-error';
@@ -7,12 +8,17 @@ import {
   createWorkerFilesystemAdapter,
   WorkerFilesystemAdapterError,
 } from '../worker-filesystem-adapter';
+import { registerDaemonWorktreeRemovalAdmissionRouteSuite } from './daemon-worktree-removal-admission-route-suite';
 import {
   deriveDesktopIpcCaller,
   type DesktopAppWindow,
   type DesktopIpcEvent,
   type DesktopIpcFrame,
 } from '../desktop-ipc-caller';
+import { registerDaemonWorkEntryAutoDeleteRouteSuite } from '../../lib/__tests__/daemon-work-entry-auto-delete-route-suite';
+import { registerWorktreeRepoMembershipAndSourceInitRouteSuite } from './daemon-worktree-repo-membership-and-source-init-route-suite';
+
+registerWorktreeRepoMembershipAndSourceInitRouteSuite();
 
 interface IpcSenderFixture {
   mainFrame: {
@@ -538,3 +544,8 @@ describe('deriveDesktopIpcCaller', () => {
     },
   );
 });
+
+// CAN-9905: L1 work entry auto-delete daemon route and single-writer store goldens.
+registerDaemonWorkEntryAutoDeleteRouteSuite();
+registerAccountProxySessionAccountsRouteSuite();
+registerDaemonWorktreeRemovalAdmissionRouteSuite();

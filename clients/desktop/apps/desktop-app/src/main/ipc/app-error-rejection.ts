@@ -10,6 +10,7 @@ import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
 import { PAIRED_SESSION_REFRESH_RESOURCE } from '@canopy/protocol/remote-control';
 import { SHARED_PLUGIN_PIN_UNAVAILABLE } from '@canopy/desktop-shared/lib/shared-import/port';
+import { ACCOUNT_MCP_SIGN_IN_MESSAGE } from '@canopy/protocol/mcp-servers';
 import {
   AppErrorDetailSchema,
   AppErrorSchema,
@@ -128,6 +129,18 @@ export const MCP_ACCOUNT_UNCERTAIN_WRITE = {
 } as const;
 
 /**
+ * An account MCP probe or tools discovery refused for login (CAN-10372's D1
+ * refusal, by main or the daemon): its code, and the fixed login copy stable
+ * shows for it. The catalog's `external.sign_in_required` copy says the login
+ * expired, but the refusal also covers another account's login. Keyed on the
+ * code, so an older daemon's message never reaches the copy.
+ */
+const MCP_ACCOUNT_SIGN_IN_REQUIRED = {
+  code: 'core.catalog.mcpServer.accountSignInRequired',
+  copy: { title: ACCOUNT_MCP_SIGN_IN_MESSAGE },
+} as const;
+
+/**
  * An Orchestrator (App Advisor) instructions or settings save main sent to
  * core-daemon without a definite answer (CAN-9910): fixed refresh-first copy
  * preserved through stable IPC presentation.
@@ -137,6 +150,32 @@ export const APP_ADVISOR_UNCERTAIN_WRITE = {
   copy: {
     title: 'The change may have completed.',
     description: 'Reload to check before you save again.',
+  },
+} as const;
+
+/**
+ * A worktree create main sent to core-daemon without a definite answer
+ * (CAN-9912): fixed check-first copy preserved through stable IPC presentation
+ * while main retains the submission's daemon idempotency key for replay.
+ */
+export const WORKTREE_CREATE_UNCERTAIN_WRITE = {
+  code: 'core.worktree.create.outcomeUnknown',
+  copy: {
+    title: 'The worktree may have been created.',
+    description: 'Check your worktrees before trying again.',
+  },
+} as const;
+
+/**
+ * A window's worktree repair main sent to core-daemon without a definite
+ * answer (CAN-10428): fixed check-first copy, since the repair may have
+ * landed and main keeps no key to replay it.
+ */
+export const WORKTREE_REPAIR_UNCERTAIN_WRITE = {
+  code: 'core.worktree.repair.outcomeUnknown',
+  copy: {
+    title: 'The worktree may have been repaired.',
+    description: 'Check the worktree before trying again.',
   },
 } as const;
 
@@ -537,6 +576,7 @@ export function toIpcRejection(
     // caller-supplied copy subject to the usual redaction. An Orchestrator
     // (App Advisor) save or an MCP account write lost after its send may
     // have completed: reload or refresh first (CAN-9910, CAN-9913 7.11ap).
+    // An account MCP probe refused for login asks for a login (CAN-10372).
     const stableCopy =
       channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
       thrown instanceof OrchestratorInstructionsConflictError
@@ -550,8 +590,15 @@ export function toIpcRejection(
           ? APP_ADVISOR_UNCERTAIN_WRITE.copy
           : operationFailure?.code === MCP_ACCOUNT_UNCERTAIN_WRITE.code
             ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
-            : (retiredScopeCopy(thrown, error.code) ??
-              getAppErrorDefinition(error.code).copy);
+            : operationFailure?.code === MCP_ACCOUNT_SIGN_IN_REQUIRED.code
+              ? MCP_ACCOUNT_SIGN_IN_REQUIRED.copy
+              : operationFailure?.code === WORKTREE_CREATE_UNCERTAIN_WRITE.code
+                ? WORKTREE_CREATE_UNCERTAIN_WRITE.copy
+                : operationFailure?.code ===
+                    WORKTREE_REPAIR_UNCERTAIN_WRITE.code
+                  ? WORKTREE_REPAIR_UNCERTAIN_WRITE.copy
+                  : (retiredScopeCopy(thrown, error.code) ??
+                    getAppErrorDefinition(error.code).copy);
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

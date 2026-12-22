@@ -1,4 +1,11 @@
-import { basename } from 'node:path';
+import { pluginMutationPeer } from './plugin-mutation-peer';
+import { createHash } from 'node:crypto';
+import type { PluginListResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListResponse';
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { PluginMutationQueue } from '../../../../../core-daemon/src/plugin-mutation';
+import type { PluginMutationRequest } from '@canopy/protocol/canopy-core';
 import { createItemHarnessInstallStore } from '@canopy/core-runtime/node/catalog/plugin-harness-install';
 import {
   createDaemonPluginHarnessInstallHost,
@@ -13,13 +20,17 @@ import { normalizePendingInstalledItemUninstalls } from '@canopy/desktop-shared/
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { createInstalledItemStatusService } from '../../installed-items/installed-item-status-service';
+import { installedItemSelectionRules } from '../../installed-items/installed-item-selection-rules';
+import type * as PluginMutationRoute from '../../lib/daemon-plugin-mutation-route';
 import type * as Mutations from '../plugin-mutation-queue';
+import type * as PluginService from '../plugin-service';
 import type * as Writes from '../../lib/daemon-plugin-write-route';
 import type * as CacheRoute from '../../lib/daemon-catalog-cache-route';
 import type * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import type * as CatalogStore from '../plugin-catalog-store';
 import type * as Handlers from '../plugin-handlers';
 import type * as HarnessRuntime from '../harness-install-runtime';
+import type * as TimersPromises from 'node:timers/promises';
 import type * as Outage from '../plugin-write-outage';
 import type * as Errors from '@canopy/core-runtime/runtime/errors';
 import type * as Classification from '@canopy/protocol/app-errors/classification';
@@ -56,6 +67,45 @@ function forgetDoMock(path: string): void {
   jest.dontMock(path);
 }
 
+function checkedListing(path: string): { listing: PluginListResponse } {
+  return {
+    listing: {
+      marketplaceLoadErrors: [],
+      featuredPluginIds: [],
+      marketplaces: [
+        {
+          name: 'local',
+          path,
+          interface: null,
+          plugins: [
+            {
+              id: 'linear@local',
+              name: 'linear',
+              installed: false,
+              enabled: false,
+              remotePluginId: null,
+              version: '1',
+              localVersion: null,
+              shareContext: null,
+              source: { type: 'local', path },
+              installedAt: null,
+              installPolicy: 'AVAILABLE',
+              installPolicySource: null,
+              mustShowInstallationInterstitial: null,
+              authPolicy: 'ON_USE',
+              availability: 'AVAILABLE',
+              disabledReason: null,
+              eligiblePlanTypes: null,
+              interface: null,
+              keywords: [],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 /**
  * CAN-9913 evict10 R2 + evict13: registered by the watcher authorization golden
  * without a new Jest slot. Drives main's plugins IPC writes for
@@ -63,6 +113,187 @@ function forgetDoMock(path: string): void {
  * add/remove/update/refresh over the real plugin write route.
  */
 export function registerPluginIpcWriteOutageSuite(): void {
+  it('uses the admitted Codex writer on Windows and never replays a lost reply in main', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { withPluginMutationTicket, DAEMON_PLUGIN_MUTATION_PLATFORMS } =
+        jest.requireActual<typeof PluginMutationRoute>(
+          '../../lib/daemon-plugin-mutation-route',
+        );
+      expect(DAEMON_PLUGIN_MUTATION_PLATFORMS.win32).toBe(true);
+      const local = jest.fn(() => {
+        throw new Error('second writer');
+      });
+      jest.doMock('../../codex/runtime-service', () => ({
+        getCodexRuntimeService: local,
+      }));
+      try {
+        const { installCodexPlugin, uninstallCodexPlugin } =
+          await import('../codex-marketplace-service');
+        const calls: PluginMutationRequest[] = [];
+        await withPluginMutationTicket(
+          (params) => {
+            calls.push(params);
+            if (params.action !== 'codex')
+              return Promise.resolve({
+                held: params.action !== 'release',
+                codexHost: true,
+              });
+            if (params.command.kind === 'uninstall')
+              return Promise.reject(new Error('lost reply'));
+            return Promise.resolve({
+              held: true,
+              outcome: { kind: 'answered' },
+            });
+          },
+          async () => {
+            const install = (): ReturnType<typeof installCodexPlugin> =>
+              installCodexPlugin(
+                {
+                  marketplacePath: '/private/plugins/marketplace.json',
+                  pluginName: 'linear',
+                  remoteMarketplaceName: null,
+                },
+                checkedListing('/private/plugins/marketplace.json'),
+              );
+            await expect(install()).resolves.toMatchObject({
+              kind: 'answered',
+            });
+            await expect(uninstallCodexPlugin('linear@local')).rejects.toThrow(
+              'lost reply',
+            );
+            await expect(
+              uninstallCodexPlugin('linear@local', () =>
+                Promise.reject(new Error('stale')),
+              ),
+            ).rejects.toThrow('stale');
+          },
+        );
+        expect(local).not.toHaveBeenCalled();
+        expect(
+          calls.map((p) => (p.action === 'codex' ? p.command.kind : p.action)),
+        ).toEqual(['acquire', 'install', 'uninstall', 'release']);
+        expect(new Set(calls.map((p) => p.ticket)).size).toBe(1);
+        expect(JSON.stringify(calls)).not.toContain('/private/');
+      } finally {
+        jest.dontMock('../../codex/runtime-service');
+      }
+    });
+  });
+  it.each(['win32 drive spelling', 'symlinked root'])(
+    'hashes the manifest actually listed by Codex for a %s',
+    async (kind) => {
+      const root = await mkdtemp(join(tmpdir(), 'codex-listed-'));
+      try {
+        const windows = kind === 'win32 drive spelling';
+        const real = join(root, 'real');
+        const alias = join(root, 'alias');
+        if (!windows) {
+          await mkdir(real);
+          await symlink(real, alias, 'junction');
+        }
+        const listed = windows
+          ? 'c:\\Catalog\\marketplace.json'
+          : join(alias, '.agents', 'plugins', 'api_marketplace.json');
+        const wanted = windows
+          ? 'C:/Catalog/marketplace.json'
+          : join(real, '.agents', 'plugins', 'marketplace.json');
+        await jest.isolateModulesAsync(async () => {
+          const { withPluginMutationTicket } = jest.requireActual<
+            typeof PluginMutationRoute
+          >('../../lib/daemon-plugin-mutation-route');
+          const { installCodexPlugin } =
+            await import('../codex-marketplace-service');
+          const commands: PluginMutationRequest[] = [];
+          await expect(
+            withPluginMutationTicket(
+              (params) => {
+                if (params.action === 'codex') commands.push(params);
+                return Promise.resolve({
+                  held: params.action !== 'release',
+                  codexHost: true,
+                  outcome: { kind: 'answered' },
+                });
+              },
+              () =>
+                installCodexPlugin(
+                  { marketplacePath: wanted, pluginName: 'linear' },
+                  checkedListing(listed),
+                ),
+            ),
+          ).resolves.toMatchObject({ kind: 'answered' });
+          expect(commands).toMatchObject([
+            {
+              command: {
+                kind: 'install',
+                marketplace: createHash('sha256')
+                  .update(JSON.stringify(listed))
+                  .digest('hex'),
+              },
+            },
+          ]);
+          expect(JSON.stringify(commands)).not.toContain('marketplace.json');
+        });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+  it('returns unknown promptly but keeps the ticket and main guard until settle replies', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { withPluginMutationTicket } = jest.requireActual<
+        typeof PluginMutationRoute
+      >('../../lib/daemon-plugin-mutation-route');
+      const notified = jest.fn();
+      jest.doMock('../../installed-items/installed-item-events', () => ({
+        notifyInstalledItemsChanged: notified,
+      }));
+      jest.doMock('../plugin-catalog-store', () => ({
+        notePluginCatalogEffects: jest.fn(),
+      }));
+      const settle = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      try {
+        const { installCodexPlugin, codexPluginInstallConflict } =
+          await import('../codex-marketplace-service');
+        const calls: string[] = [];
+        const manifest = join(tmpdir(), 'marketplace.json');
+        const result = await withPluginMutationTicket(
+          async (params) => {
+            if (params.action !== 'codex') {
+              calls.push(params.action);
+              if (params.action === 'release') released.resolve();
+              return { held: params.action !== 'release', codexHost: true };
+            }
+            calls.push(params.command.kind);
+            if (params.command.kind === 'settle') {
+              await settle.promise;
+              return { held: true, outcome: { kind: 'answered' } };
+            }
+            return { held: true, outcome: { kind: 'unknown', pending: true } };
+          },
+          () =>
+            installCodexPlugin(
+              { marketplacePath: manifest, pluginName: 'linear' },
+              checkedListing(manifest),
+            ),
+        );
+        expect(result).toMatchObject({ kind: 'unknown' });
+        expect(calls).toEqual(['acquire', 'install', 'settle']);
+        expect(codexPluginInstallConflict('LINEAR')).not.toBeNull();
+        expect(notified).not.toHaveBeenCalled();
+        settle.resolve();
+        await released.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(calls.at(-1)).toBe('release');
+        expect(codexPluginInstallConflict('linear')).toBeNull();
+        expect(notified).toHaveBeenCalledTimes(1);
+      } finally {
+        settle.resolve();
+        jest.dontMock('../plugin-catalog-store');
+        jest.dontMock('../../installed-items/installed-item-events');
+      }
+    });
+  });
   describe('CAN-9913 evict10/evict13: plugins IPC writes fail closed for this computer’s windows', () => {
     const handlers = new Map<string, Handler>();
     let main: typeof Handlers;
@@ -106,6 +337,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
       '../invocable-inventory-service',
       '../../lib/confirm-set-up-harnesses',
       '../../installed-items/installed-item-events',
+      '../../lib/daemon-plugin-mutation-route',
     ];
 
     beforeAll(() => {
@@ -119,6 +351,26 @@ export function registerPluginIpcWriteOutageSuite(): void {
         const { markUnreachable } = jest.requireActual<{
           markUnreachable: (error: unknown, reason: string) => Error;
         }>('../../canopy-runtime/electron-daemon-connection');
+        jest.doMock(modules[1], () => ({
+          ...jest.requireActual<object>(modules[1]),
+          isRemoteBridgeSender: (sender: { id: number }): boolean =>
+            sender.id === BRIDGE.sender.id,
+          resolveRemoteBridgeSender: (sender: { id: number }): string | null =>
+            sender.id === BRIDGE.sender.id ? 'phone-1' : null,
+          listGoneRemoteBridgeIds: (): number[] => [],
+        }));
+        // Only the hold is overridden: whether a restart is needed to reconnect.
+        jest.doMock(modules[5], () => {
+          const actual = jest.requireActual<typeof DaemonHealth>(modules[5]);
+          const realHealth = actual.getElectronDaemonHealth();
+          return {
+            ...actual,
+            getElectronDaemonHealth: (): object => ({
+              ...realHealth,
+              getHold: (): string => state.hold,
+            }),
+          };
+        });
         const writes = jest.requireActual<typeof Writes>(
           '../../lib/daemon-plugin-write-route',
         );
@@ -243,14 +495,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
             handlers.set(channel, handler);
           },
         }));
-        jest.doMock(modules[1], () => ({
-          ...jest.requireActual<object>(modules[1]),
-          isRemoteBridgeSender: (sender: { id: number }): boolean =>
-            sender.id === BRIDGE.sender.id,
-          resolveRemoteBridgeSender: (sender: { id: number }): string | null =>
-            sender.id === BRIDGE.sender.id ? 'phone-1' : null,
-          listGoneRemoteBridgeIds: (): number[] => [],
-        }));
         jest.doMock(modules[2], () => ({
           ...writes,
           daemonPluginWriteRoute: route,
@@ -302,18 +546,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
             return Promise.resolve();
           },
         }));
-        // Only the hold is overridden: whether a restart is needed to reconnect.
-        jest.doMock(modules[5], () => {
-          const actual = jest.requireActual<typeof DaemonHealth>(modules[5]);
-          const realHealth = actual.getElectronDaemonHealth();
-          return {
-            ...actual,
-            getElectronDaemonHealth: (): object => ({
-              ...realHealth,
-              getHold: (): string => state.hold,
-            }),
-          };
-        });
         jest.doMock(modules[6], () => ({
           ...jest.requireActual<object>(modules[6]),
           restoreForRetry: (
@@ -344,6 +576,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         jest.doMock(modules[9], () => ({
           notifyInstalledItemsChanged: (): void => undefined,
         }));
+        jest.doMock(modules[10], pluginMutationPeer);
         mutations = jest.requireActual<typeof Mutations>(
           '../plugin-mutation-queue',
         );
@@ -716,6 +949,230 @@ export function registerPluginIpcWriteOutageSuite(): void {
       expect(harnessRuntime.harnessForgetQueued(skill)).toBe(false);
     });
 
+    it('keeps nested writes in one daemon slot and defers detached work past a failed parent', async () => {
+      const events: string[] = [];
+      let detached: Promise<void> | undefined;
+      await expect(
+        mutations.runSerializedPluginMutation(async () => {
+          detached = mutations.enqueueDetachedPluginMutation(() => {
+            events.push('detached');
+            return Promise.resolve();
+          });
+          mutations.afterPluginMutationSettled(() => events.push('settled'));
+          await mutations.runSerializedPluginMutation(() => {
+            events.push('nested');
+            return Promise.resolve();
+          });
+          throw new Error('failed owner');
+        }),
+      ).rejects.toThrow('failed owner');
+      await detached;
+      expect(events).toEqual(['nested', 'settled', 'detached']);
+    });
+
+    it('never enters a plugin writer on missing or expired daemon admission', async () => {
+      const { withPluginMutationTicket } = jest.requireActual<
+        typeof PluginMutationRoute
+      >('../../lib/daemon-plugin-mutation-route');
+      const write = jest.fn();
+      for (const grant of [false, true]) {
+        await expect(
+          withPluginMutationTicket(
+            ({ action }) =>
+              Promise.resolve({ held: action === 'acquire' && grant }),
+            async (confirm) => {
+              await confirm();
+              write();
+            },
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.catalog.plugin.mutation.ticketLost',
+            retry: { kind: 'after_refresh' },
+          },
+        });
+      }
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it('retries a transient plugin renewal until the daemon reports the ticket lost', async () => {
+      const { withPluginMutationTicket } = jest.requireActual<
+        typeof PluginMutationRoute
+      >('../../lib/daemon-plugin-mutation-route');
+      jest.useFakeTimers();
+      const calls: string[] = [];
+      let renewals = 0;
+      try {
+        await withPluginMutationTicket(
+          ({ action }) => {
+            calls.push(action);
+            if (action === 'renew' && ++renewals === 1)
+              return Promise.reject(new Error('call deadline'));
+            return Promise.resolve({ held: renewals < 3 });
+          },
+          async () => {
+            await jest.advanceTimersByTimeAsync(80_000);
+          },
+        );
+        await jest.advanceTimersByTimeAsync(20_000);
+        expect(calls).toEqual([
+          'acquire',
+          'renew',
+          'renew',
+          'renew',
+          'release',
+        ]);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('distinguishes a full plugin queue from a waiter past its deadline', async () => {
+      jest.useFakeTimers();
+      const queue = new PluginMutationQueue();
+      const signal = new AbortController().signal;
+      const acquire = (ticket: string): Promise<{ held: boolean }> =>
+        queue.request('desktop', { action: 'acquire', ticket }, signal);
+      try {
+        await acquire('owner');
+        const waiting = Promise.allSettled(
+          Array.from({ length: 64 }, (_, i) => acquire(String(i))),
+        );
+        await expect(acquire('overflow')).rejects.toMatchObject({
+          payload: {
+            kind: 'resource_exhausted',
+            code: 'core.catalog.plugin.mutation.waiterCap',
+            retry: { kind: 'same_request' },
+          },
+        });
+        jest.setSystemTime(Date.now() + 600_001);
+        await queue.request(
+          'desktop',
+          { action: 'release', ticket: 'owner' },
+          signal,
+        );
+        for (const result of await waiting) {
+          expect(result).toMatchObject({
+            status: 'rejected',
+            reason: {
+              payload: {
+                kind: 'deadline_exceeded',
+                code: 'core.catalog.plugin.mutation.waitTimeout',
+                retry: { kind: 'same_request' },
+              },
+            },
+          });
+        }
+      } finally {
+        queue.close();
+        jest.useRealTimers();
+      }
+    });
+
+    it('refuses a direct installed-item write when the daemon cannot be reached', async () => {
+      const access = '../../canopy-runtime/electron-daemon-access';
+      const route = '../../lib/daemon-plugin-mutation-route';
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.dontMock(route);
+          jest.doMock(access, () => ({
+            ...jest.requireActual<object>(access),
+            getElectronDaemonFilesContext: (): Promise<never> =>
+              Promise.reject(new Error('offline')),
+          }));
+          const service =
+            jest.requireActual<typeof PluginService>('../plugin-service');
+          const validate = jest.fn();
+          await expect(
+            service.setClaudeInstalledItemEnabled('demo', true, validate),
+          ).rejects.toMatchObject({
+            payload: {
+              code: 'core.catalog.plugin.mutation.daemonUnreachable',
+              retry: { kind: 'after_refresh' },
+            },
+          });
+          expect(validate).not.toHaveBeenCalled();
+        });
+      } finally {
+        forgetDoMock(access);
+        jest.doMock(route, pluginMutationPeer);
+      }
+    });
+
+    it('reconfirms admission inside the owner lock across a daemon restart', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'plugin-mutation-'));
+      const access = '../../canopy-runtime/electron-daemon-access';
+      const paths = '../../lib/paths';
+      const signal = new AbortController().signal;
+      const calls: string[] = [];
+      let queue = new PluginMutationQueue();
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.doMock(paths, () => ({
+            getDataDir: (): string => root,
+            isSameDataRoot: (a: string, b: string): Promise<boolean> =>
+              Promise.resolve(a === b),
+          }));
+          jest.doMock(access, () => ({
+            getElectronDaemonFilesContext: (): Promise<object> =>
+              Promise.resolve({
+                canonicalDataRoot: root,
+                authorityId: 'root',
+              }),
+            getElectronDaemonConnections: (): object => ({
+              get: (): Promise<object> => {
+                const session = queue;
+                return Promise.resolve({
+                  client: {
+                    signal,
+                    instruction: (
+                      name: string,
+                      params: PluginMutationRequest,
+                    ): Promise<{ held: boolean }> => {
+                      expect(name).toBe('core.catalog.plugin.mutation');
+                      calls.push(params.action);
+                      return session.request('desktop', params, signal);
+                    },
+                  },
+                });
+              },
+            }),
+          }));
+          const { runDaemonPluginMutation } = jest.requireActual<
+            typeof PluginMutationRoute
+          >('../../lib/daemon-plugin-mutation-route');
+          const overlap = jest.fn(() => Promise.resolve('overlap'));
+          await runDaemonPluginMutation(async () => {
+            queue.close();
+            queue = new PluginMutationQueue();
+            await expect(runDaemonPluginMutation(overlap)).rejects.toThrow(
+              'previous plugin mutation',
+            );
+            expect(overlap).not.toHaveBeenCalled();
+          });
+          await expect(
+            runDaemonPluginMutation(() => Promise.resolve('next')),
+          ).resolves.toBe('next');
+          expect(calls).toEqual([
+            'acquire',
+            'renew',
+            'acquire',
+            'release',
+            'release',
+            'acquire',
+            'renew',
+            'release',
+          ]);
+        });
+      } finally {
+        queue.close();
+        forgetDoMock(access);
+        forgetDoMock(paths);
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     describe('harness interleaving matrix', () => {
       const item = { kind: 'plugin' as const, ...target };
       const add = (): Promise<unknown> =>
@@ -737,6 +1194,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         const unused = (): Promise<never> =>
           Promise.reject(new Error('unexpected provider call'));
         return createInstalledItemStatusService({
+          selectionRules: installedItemSelectionRules,
           serialize: mutations.runSerializedPluginMutation,
           readPreferences: () => Promise.resolve(preferences),
           updatePreferences: async (
@@ -1178,6 +1636,78 @@ export function registerPluginIpcWriteOutageSuite(): void {
       });
     });
 
+    /**
+     * Holds the wall clock (Date only; promise turns and real timers keep
+     * running) and the monotonic clock (`performance.now()`), and routes
+     * production's forget barrier `delay` through `onWait`. Each barrier wait
+     * moves the monotonic clock by its 1 ms and the wall clock only as
+     * `onWait` does, so no clock moves by load or luck.
+     */
+    const withHeldClock = async (
+      onWait: () => void,
+      run: (
+        barrierWaits: { at: number; dispatched: boolean }[],
+      ) => Promise<void>,
+    ): Promise<void> => {
+      const timers = jest.requireActual<typeof TimersPromises>(
+        'node:timers/promises',
+      );
+      const barrierWaits: { at: number; dispatched: boolean }[] = [];
+      let monotonic = performance.now();
+      const monotonicClock = jest
+        .spyOn(performance, 'now')
+        .mockImplementation(() => monotonic);
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: [
+          'hrtime',
+          'nextTick',
+          'performance',
+          'queueMicrotask',
+          'requestAnimationFrame',
+          'cancelAnimationFrame',
+          'requestIdleCallback',
+          'cancelIdleCallback',
+          'setImmediate',
+          'clearImmediate',
+          'setInterval',
+          'clearInterval',
+          'setTimeout',
+          'clearTimeout',
+        ],
+      });
+      const wait = jest
+        .spyOn(timers, 'setTimeout')
+        .mockImplementation(async (ms?: number): Promise<undefined> => {
+          monotonic += ms ?? 0;
+          barrierWaits.push({
+            at: Date.now(),
+            dispatched: state.operations.includes(
+              'core.catalog.plugin.installForHarnesses',
+            ),
+          });
+          onWait();
+          // A real turn, so a reinstall the barrier failed to hold could run.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return undefined;
+        });
+      try {
+        await run(barrierWaits);
+      } finally {
+        wait.mockRestore();
+        monotonicClock.mockRestore();
+        jest.useRealTimers();
+      }
+    };
+
+    const sentStartedAts = (): string[] =>
+      state.params.flatMap((params) =>
+        typeof params === 'object' && params !== null && 'startedAt' in params
+          ? [String(params.startedAt)]
+          : [],
+      );
+    const sentStartedAt = (): string => sentStartedAts()[0] ?? '';
+
     it('orders a reinstall behind the same item’s delayed forget reply', async () => {
       const item = {
         kind: 'skill' as const,
@@ -1185,40 +1715,200 @@ export function registerPluginIpcWriteOutageSuite(): void {
         skillName: 'reinstall',
       };
       state.mode = 'served';
-      const sent = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      let forgottenAt = '';
-      state.duringFlush = async (): Promise<void> => {
-        sent.resolve();
-        await release.promise;
-        state.installed = false;
-        forgottenAt = new Date().toISOString();
+      // The clock advances only through production's forget barrier, one
+      // millisecond per wait, so the ordering below never rests on luck.
+      await withHeldClock(
+        () => jest.setSystemTime(Date.now() + 1),
+        async (barrierWaits) => {
+          const sent = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          let forgottenAt = '';
+          state.duringFlush = async (): Promise<void> => {
+            sent.resolve();
+            await release.promise;
+            state.installed = false;
+            forgottenAt = new Date().toISOString();
+          };
+          const removal = harnessRuntime.forgetItemHarnessInstalls(item);
+          await sent.promise;
+          const add = invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+            item,
+            harnesses: ['claude'],
+          });
+          // Give a racing Add a turn to reach the daemon before cleanup lands.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const beforeReply = [...state.operations];
+          // The forget lands in a later millisecond than the Add was invoked.
+          const releaseMs = Date.now() + 5;
+          jest.setSystemTime(releaseMs);
+          release.resolve();
+          await removal;
+          await expect(add).resolves.toMatchObject({
+            harnesses: { claude: { status: 'installed' } },
+          });
+          expect(state.installed).toBe(true);
+          expect(beforeReply).toEqual([
+            'core.catalog.plugin.harnessRecords.update',
+          ]);
+          expect(forgottenAt).toBe(new Date(releaseMs).toISOString());
+          // The reinstall stayed held while the clock sat on the release
+          // millisecond and went through once it ticked over.
+          expect(barrierWaits[0]).toEqual({ at: releaseMs, dispatched: false });
+          expect(sentStartedAt()).toBe(new Date(releaseMs + 1).toISOString());
+          expect(sentStartedAt() > forgottenAt).toBe(true);
+        },
+      );
+    });
+
+    it('never holds the plugin queue on a stalled or backwards clock and still stamps a reinstall after the forget', async () => {
+      const item = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'reinstall-stalled-clock',
       };
-      const removal = harnessRuntime.forgetItemHarnessInstalls(item);
-      await sent.promise;
-      const add = invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
-        item,
-        harnesses: ['claude'],
-      });
-      // Give a racing Add a turn to reach the daemon before cleanup lands.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const beforeReply = [...state.operations];
-      release.resolve();
-      await removal;
-      await expect(add).resolves.toMatchObject({
-        harnesses: { claude: { status: 'installed' } },
-      });
-      expect(state.installed).toBe(true);
-      expect(beforeReply).toEqual([
-        'core.catalog.plugin.harnessRecords.update',
-      ]);
-      const request = state.params[1];
-      expect(
-        request &&
-          typeof request === 'object' &&
-          'startedAt' in request &&
-          String(request.startedAt) > forgottenAt,
-      ).toBe(true);
+      state.mode = 'served';
+      let steppedBack = false;
+      // The clock steps back 50 ms on the barrier's first wait, then stalls.
+      await withHeldClock(
+        () => {
+          if (steppedBack) return;
+          steppedBack = true;
+          jest.setSystemTime(Date.now() - 50);
+        },
+        async (barrierWaits) => {
+          let forgottenAt = '';
+          state.duringFlush = (): Promise<void> => {
+            state.installed = false;
+            forgottenAt = new Date().toISOString();
+            return Promise.resolve();
+          };
+          const forgetThenReinstall = async (): Promise<unknown> => {
+            await harnessRuntime.forgetItemHarnessInstalls(item);
+            return invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+              item,
+              harnesses: ['claude'],
+            });
+          };
+          // A real-timer guard over the forget and the reinstall, so a
+          // barrier that never lets go fails here rather than as a timeout.
+          let guard: ReturnType<typeof setTimeout> | undefined;
+          const outcome = await Promise.race([
+            forgetThenReinstall().then(
+              () => 'settled' as const,
+              () => 'settled' as const,
+            ),
+            new Promise<'held'>((resolve) => {
+              guard = setTimeout(() => resolve('held'), 2_000);
+            }),
+          ]);
+          clearTimeout(guard);
+          expect(outcome).toBe('settled');
+          // The barrier kept waiting while the wall clock was stuck, then
+          // its 50 ms monotonic cap let go: 50 waits of 1 ms.
+          expect(barrierWaits).toHaveLength(50);
+          expect(Date.now()).toBeLessThan(Date.parse(forgottenAt));
+          // The stamp floor keeps the reinstall after the forget anyway.
+          expect(sentStartedAt()).toBe(
+            new Date(Date.parse(forgottenAt) + 1).toISOString(),
+          );
+          expect(sentStartedAt() > forgottenAt).toBe(true);
+        },
+      );
+    }, 10_000);
+
+    it('keeps a forget’s stamp floor after a reinstall, so a clock rollback cannot tie the next Add with the forget', async () => {
+      const item = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'reinstall-rollback',
+      };
+      state.mode = 'served';
+      await withHeldClock(
+        () => jest.setSystemTime(Date.now() + 1),
+        async () => {
+          let forgottenAt = '';
+          state.duringFlush = (): Promise<void> => {
+            state.installed = false;
+            forgottenAt = new Date().toISOString();
+            return Promise.resolve();
+          };
+          await harnessRuntime.forgetItemHarnessInstalls(item);
+          const reinstall = (): Promise<unknown> =>
+            Promise.resolve(
+              invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+                item,
+                harnesses: ['claude'],
+              }),
+            );
+          // The first reinstall goes through a millisecond after the forget.
+          await reinstall();
+          // Then the wall clock steps back onto the forget's millisecond.
+          jest.setSystemTime(Date.parse(forgottenAt));
+          await reinstall();
+          const after = new Date(Date.parse(forgottenAt) + 1).toISOString();
+          expect(sentStartedAts()).toEqual([after, after]);
+        },
+      );
+    });
+
+    it('keeps a companion copy’s writes on the unadjusted admission time, so a copy uninstalled during setup is not overridden by the item’s forget floor', async () => {
+      const parent = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'parent-rollback',
+      };
+      const copy = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'copy-rollback',
+      };
+      state.mode = 'served';
+      await withHeldClock(
+        () => jest.setSystemTime(Date.now() + 1),
+        async () => {
+          const stamps: string[] = [];
+          state.duringFlush = (): Promise<void> => {
+            stamps.push(new Date().toISOString());
+            return Promise.resolve();
+          };
+          // The item's forget lands at T; its floor is T.
+          await harnessRuntime.forgetItemHarnessInstalls(parent);
+          const parentForgottenAt = stamps[0] ?? '';
+          const forgotAt = Date.parse(parentForgottenAt);
+          // The clock rolls back 50 ms before the item's Add is admitted.
+          jest.setSystemTime(forgotAt - 50);
+          let copyForgottenAt = '';
+          const handed: { startedAt: string; admittedAt: string }[] = [];
+          await harnessRuntime.runHarnessAdd(
+            parent,
+            async () => {
+              // During setup, 30 ms after admission, the copy is uninstalled.
+              jest.setSystemTime(forgotAt - 20);
+              state.duringFlush = (): Promise<void> => {
+                copyForgottenAt = new Date().toISOString();
+                return Promise.resolve();
+              };
+              await harnessRuntime.forgetItemHarnessInstalls(copy);
+            },
+            (_prepared, startedAt, admittedAt) => {
+              handed.push({ startedAt, admittedAt });
+              return Promise.resolve(null);
+            },
+          );
+          expect(copyForgottenAt).toBe(new Date(forgotAt - 20).toISOString());
+          // The item's own writes stay after its forget (the floor) ...
+          expect(handed).toEqual([
+            {
+              startedAt: new Date(forgotAt + 1).toISOString(),
+              admittedAt: new Date(forgotAt - 50).toISOString(),
+            },
+          ]);
+          // ... while the copy's writes keep the admission time, before the
+          // copy's own uninstall, so that uninstall still wins over the Add.
+          expect(handed[0]?.admittedAt < copyForgottenAt).toBe(true);
+          expect(handed[0]?.startedAt > parentForgottenAt).toBe(true);
+        },
+      );
     });
 
     it('blocks a reinstall until journal recovery clears the affected record', async () => {
@@ -1324,9 +2014,17 @@ export function registerPluginIpcWriteOutageSuite(): void {
         OUTAGES.map((mode) => [op, mode, call] as const),
       ),
     )(
-      'a Remote Control bridge’s %s keeps its in-process path on a %s outage',
+      'a Remote Control bridge’s %s respects the daemon admission boundary on %s',
       async (op, mode, call) => {
         state.mode = mode;
+        if (mode !== 'latched') {
+          await expect(Promise.resolve(call(BRIDGE))).rejects.toMatchObject({
+            payload: { kind: 'unavailable', details: { reason: mode } },
+          });
+          expect(state.ran).toEqual([]);
+          expect(state.sent).toBe(mode === 'lease_lapsed' ? 1 : 0);
+          return;
+        }
         await expect(Promise.resolve(call(BRIDGE))).resolves.toMatchObject({
           success: false,
         });
@@ -1585,9 +2283,30 @@ export function registerPluginIpcWriteOutageSuite(): void {
     });
 
     it.each(OUTAGES)(
-      'a share or Bot import with no caller keeps its in-process install on a %s outage',
+      'a share or Bot import with no caller checks the session before installing (%s)',
       async (mode) => {
         state.mode = mode;
+        if (mode !== 'latched') {
+          const refusal = {
+            payload: { kind: 'unavailable', details: { reason: mode } },
+          };
+          await expect(
+            main.installPluginForImport({
+              ...target,
+              sourceUrl: 'https://github.com/acme/demo.git',
+              remote: false,
+            }),
+          ).rejects.toMatchObject(refusal);
+          await expect(
+            main.installBuiltInPluginForImport({
+              ...target,
+              providers: ['claude'],
+            }),
+          ).rejects.toMatchObject(refusal);
+          expect(state.ran).toEqual([]);
+          expect(state.sent).toBe(mode === 'lease_lapsed' ? 2 : 0);
+          return;
+        }
         await expect(
           main.installPluginForImport({
             ...target,
@@ -1602,8 +2321,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
           }),
         ).resolves.toEqual({ success: false, error: MAIN_RAN });
         expect(state.ran).toEqual(['installExternal', 'installBuiltIn']);
-        // A lapsed lease is the daemon's refusal of both sends.
-        expect(state.sent).toBe(mode === 'lease_lapsed' ? 2 : 0);
+        expect(state.sent).toBe(0);
       },
     );
 
@@ -1922,9 +2640,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
           '../../lib/daemon-catalog-cache-route',
           '../../lib/preferences-store',
           '../../lib/daemon-plugin-write-route',
+          '../../lib/daemon-plugin-mutation-route',
         ];
         try {
           await jest.isolateModulesAsync(async () => {
+            // Admit the writer first. Only the cache session below is down.
+            jest.doMock(isolatedModules[6], pluginMutationPeer);
             // CAN-9911 A2: a daemon before the add's revision 3 leaves the
             // share's add to main, which records the ref first.
             jest.doMock(isolatedModules[5], () => {

@@ -5,13 +5,6 @@
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
 import type { OrchestratorSettingsTab } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
-import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
-import { openBotModeImpactSchedule } from '@/lib/bots/bot-mode-schedule-impact';
-import {
-  useDesktopBotMode,
-  useDesktopBotModesEnabled,
-} from '@/lib/bots/desktop-bot-mode';
-import { DesktopBotModeImpact } from './DesktopBotModeReviewHost';
 import {
   useCallback,
   useEffect,
@@ -23,11 +16,8 @@ import {
 } from 'react';
 import {
   BotsWriteRefusedError,
-  type BotsClient,
   type BotsWriteFailureReason,
 } from '@canopy/app-core';
-import type { BotGmailTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
-import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   useBotSettingsDialog,
@@ -36,29 +26,15 @@ import {
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
-  BOT_TRIGGERS_COPY,
   BotPluginsSaveFailure,
   BotSettingsDialog,
   BotResumeAfterUsageLimitsSetting,
-  BotSchedulesPanel,
-  BotTriggersPanel,
+  NEW_BOT_COPY,
   BotWorkAtOnceSetting,
-  linearConnectionPort,
-  SIGNED_OUT_LINEAR_CONNECTION,
-  useBotGmailStatus,
-  useBotTelegramTrigger,
-  useLinearTriggerConnection,
   type BotDeleteStopSharing,
-  type BotGmailStatusHost,
-  type BotGmailTrigger,
-  type BotTelegramTrigger,
-  type BotTriggersPinProject,
   type BotWorkAtOnceValue,
-  type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
-import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
-import { settingsRouteToPath } from '@canopy/protocol/settings';
-import { useMessagingThisComputer } from '@canopy/ui-app/settings/messaging';
+import { DesktopBotPausedNotice } from './DesktopBotPausedNotice';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { BotSettingsFocusRequest } from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -68,8 +44,8 @@ import {
 } from '@canopy/ui-shared/lib';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
-import { useBotPinProject } from '@/components/bots/useBotPinProject';
-import { WorkspaceDropdown } from '@/components/shared/WorkspaceDropdown';
+import { useDesktopBotsScope } from '@/components/bots/useDesktopBotsScope';
+import { DesktopBotScopeField } from '@/components/bots/DesktopBotScopeField';
 import {
   readShareRecord,
   useBotShareRead,
@@ -77,25 +53,17 @@ import {
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import {
   generateDesktopBotAvatar,
+  saveDesktopBotCheckInSetting,
   saveDesktopBotPluginSelections,
   saveDesktopBotResumeAfterUsageLimits,
   saveDesktopBotWorkAtOnce,
 } from '@/lib/bots/desktop-bots-client';
+import { DesktopBotStartTab } from './DesktopBotStartTab';
+import { useDesktopBotWorkEnabled } from './DesktopBotWork';
 import {
-  useDesktopBotTriggers,
-  useDesktopBotTriggersEnabled,
-} from '@/lib/bots/desktop-bot-triggers';
-import { useDesktopBotSchedules } from '@/lib/bots/desktop-bot-schedules';
-import { useDesktopBotWebhook } from '@/lib/bots/desktop-bot-webhook';
-import { useDesktopBotComputerSetup } from '@/lib/bots/desktop-bot-computer-setup';
-import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
-import { useRemoteControlSubscription } from '@/hooks/useRemoteControlSubscription';
-import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
-import { DesktopMessagingAppsProvider } from '@/components/settings/hosted/DesktopMessagingAppsSettings';
-import {
-  getRemoteControlApi,
-  useRemoteControlStore,
-} from '@/stores/remoteControlStore';
+  BotCheckInSettings,
+  type BotCheckInSettingsValue,
+} from '@canopy/ui-app/bots/work';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -239,6 +207,94 @@ function BotWorkAtOncePicker({
 }
 
 /**
+ * A custom Bot's Check-ins, Active hours and Suggestions, read from and
+ * saved to its settings at once, as Work at once is. After a failed save it
+ * reads the stored values again, so an unknown outcome shows what main holds.
+ */
+function BotCheckInSettingsPicker({
+  botId,
+}: {
+  readonly botId: string;
+}): JSX.Element {
+  const [value, setValue] = useState<BotCheckInSettingsValue | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setLoadFailed(false);
+    void window.api.bots
+      .loadSettings({ botId })
+      .then((settings) => {
+        if (!cancelled)
+          setValue({
+            checkIns: settings.checkIns.enabled,
+            activeHours: settings.activeHours,
+            suggestionsPerDay: settings.suggestionsPerDay,
+          });
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        if (!cancelled) setLoadFailed(true);
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [botId, loadAttempt]);
+  const save = (
+    request: Parameters<typeof saveDesktopBotCheckInSetting>[0],
+    next: BotCheckInSettingsValue,
+  ): void => {
+    setSaving(true);
+    setFailure(null);
+    void saveDesktopBotCheckInSetting(request)
+      .then(() => setValue(next))
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        setFailure(
+          error instanceof BotsWriteRefusedError
+            ? error.reason
+            : 'storage_failed',
+        );
+        setValue(null);
+        setLoadAttempt((attempt) => attempt + 1);
+      })
+      .finally(() => setSaving(false));
+  };
+  return (
+    <BotCheckInSettings
+      value={value}
+      saving={saving}
+      failure={failure}
+      loadFailed={loadFailed}
+      onRetry={(): void => setLoadAttempt((attempt) => attempt + 1)}
+      onCheckInsChange={(enabled): void => {
+        if (value !== null)
+          save(
+            { botId, kind: 'checkIns', enabled, surface: 'settings' },
+            { ...value, checkIns: enabled },
+          );
+      }}
+      onActiveHoursChange={(activeHours): void => {
+        if (value !== null)
+          save(
+            { botId, kind: 'activeHours', activeHours },
+            { ...value, activeHours },
+          );
+      }}
+      onSuggestionsChange={(suggestionsPerDay): void => {
+        if (value !== null)
+          save(
+            { botId, kind: 'suggestionsPerDay', suggestionsPerDay },
+            { ...value, suggestionsPerDay },
+          );
+      }}
+    />
+  );
+}
+
+/**
  * CAN-10174: the Bot's Resume after usage limits, read from and saved to its
  * settings right away, as Work at once is. After a failed save it reads the
  * stored value again, so an unknown outcome shows what main holds.
@@ -295,229 +351,6 @@ function BotResumeAfterUsageLimitsPicker({
       }}
     />
   );
-}
-
-/**
- * CAN-10216: a custom Bot's Triggers tab, read from and saved to its
- * settings at once. GitHub events come from the pinned projects; a source
- * not set up shows what the Bot's template suggests (CAN-10493). Mounted
- * keyed by the Bot, so nothing carries over to another Bot.
- */
-function BotTriggersTab({
-  botId,
-  botName,
-  hasPinnedProjects,
-  repositories,
-  slack,
-  pinProject,
-}: {
-  readonly botId: string;
-  readonly botName: string;
-  readonly hasPinnedProjects: boolean;
-  /** Turn on's inline project picker for a tab that needs a pin. */
-  readonly pinProject?: BotTriggersPinProject;
-  readonly repositories: readonly string[];
-  /** The Bot's Slack settings, Triggers' first tab (CAN-10305). */
-  readonly slack: ReactNode | null;
-}): JSX.Element {
-  const state = useDesktopBotTriggers(botId);
-  const thisComputer = useDesktopBotComputerSetup();
-  const webhook = useDesktopBotWebhook(
-    botId,
-    state.triggers?.webhook?.webhookId ?? null,
-    state.change,
-  );
-  const canopy = useOptionalCanopyClient();
-  const gmail = useDesktopGmailTrigger(
-    canopy?.capabilities.bots === true ? canopy.bots : undefined,
-    state.triggers?.gmail,
-  );
-  const accountId = useCanopyCloudAccountId();
-  const client =
-    canopy?.capabilities.accountOrganizationSettings === true
-      ? (canopy.settings ?? null)
-      : null;
-  // This computer's relay device id, which names it among the person's
-  // computers: undefined until main's remote access state has loaded (the
-  // tab waits), null when it has none (Remote Control never used here).
-  useRemoteControlSubscription();
-  const deviceId = useRemoteControlStore(
-    (store) => store.state.thisDevice?.deviceId ?? null,
-  );
-  const hydrated = useRemoteControlStore((store) => store.hydrated);
-  const thisDeviceId =
-    hydrated || getRemoteControlApi() === null ? deviceId : undefined;
-  const panel = (
-    linear: LinearTriggerConnection,
-    telegram?: BotTelegramTrigger,
-  ): JSX.Element => (
-    <BotTriggersPanel
-      botId={botId}
-      botName={botName}
-      triggers={state.triggers}
-      loadFailed={state.loadFailed}
-      failure={state.failure}
-      onRetry={state.retry}
-      onChange={state.change}
-      hasPinnedProjects={hasPinnedProjects}
-      {...(pinProject === undefined ? {} : { pinProject })}
-      repositories={repositories}
-      linear={linear}
-      webhook={webhook}
-      thisComputer={thisComputer}
-      slack={slack}
-      {...(telegram === undefined ? {} : { telegram })}
-      gmail={gmail}
-      createdFromTemplate={state.createdFromTemplate}
-      testIdPrefix="bot-settings"
-    />
-  );
-  if (client === null || accountId === null || accountId === '')
-    return panel(SIGNED_OUT_LINEAR_CONNECTION);
-  // Keyed by the account, so nothing read for one account shows for another.
-  return (
-    <DesktopMessagingAppsProvider key={accountId}>
-      <DesktopLinearConnection
-        client={client}
-        thisDeviceId={thisDeviceId}
-        render={(linear): JSX.Element => (
-          <DesktopTelegramTrigger
-            client={client}
-            thisDeviceId={thisDeviceId}
-            answers={state.answersTelegram}
-            onAnswersChange={state.setAnswersTelegram}
-            render={(telegram): JSX.Element => panel(linear, telegram)}
-          />
-        )}
-      />
-    </DesktopMessagingAppsProvider>
-  );
-}
-
-const GMAIL_UNAVAILABLE: Promise<GmailTriggerStatusReply> = Promise.resolve({
-  state: 'unavailable',
-});
-
-/**
- * The Gmail tab for this computer (CAN-10507): the computer's Gmail poller
- * status, read again whenever this Bot's Gmail is set up, removed or turned
- * on or off; Check again; and Connect Gmail in Claude, which opens
- * claude.ai's connectors page through the Plugins page's own channel.
- */
-function useDesktopGmailTrigger(
-  bots: BotsClient | undefined,
-  settings: BotGmailTriggerSettings | null | undefined,
-): BotGmailTrigger {
-  const host = useMemo<BotGmailStatusHost>(
-    () => ({
-      read: (): Promise<GmailTriggerStatusReply> =>
-        bots?.gmailTriggerStatus?.() ?? GMAIL_UNAVAILABLE,
-      check: (): Promise<GmailTriggerStatusReply> =>
-        bots?.checkGmailTriggers?.() ?? GMAIL_UNAVAILABLE,
-    }),
-    [bots],
-  );
-  const revision =
-    settings === null || settings === undefined
-      ? 'none'
-      : String(settings.events.new_mail);
-  const { status, check } = useBotGmailStatus(host, revision);
-  return {
-    status,
-    check,
-    onConnect: (): void => {
-      window.mcpServers
-        .openProviderConnectorSettings({ provider: 'claude' })
-        .catch(reportClientAppError);
-    },
-  };
-}
-
-/**
- * Settings → Connections, where Telegram is connected, moved and paused. Bot
- * settings show in the Bot page's own window, which has no Settings, so it
- * opens on the web, signed in.
- */
-const CONNECTIONS_PATH = settingsRouteToPath({
-  scope: 'account',
-  page: 'integrations',
-});
-
-function openConnectionsOnWeb(): void {
-  openAuthenticatedCloudPage(CONNECTIONS_PATH);
-}
-
-/**
- * The Telegram tab for this computer (CAN-10499): the person's Telegram link
- * as Connections reads it, compared with this computer's relay device, and
- * whether this computer listens for Telegram, which Turn on changes.
- */
-function DesktopTelegramTrigger({
-  client,
-  thisDeviceId,
-  answers,
-  onAnswersChange,
-  render,
-}: {
-  readonly client: AccountOrganizationSettingsClient;
-  readonly thisDeviceId: string | null | undefined;
-  readonly answers: boolean | null;
-  readonly onAnswersChange: (answers: boolean) => void;
-  readonly render: (telegram: BotTelegramTrigger) => JSX.Element;
-}): JSX.Element {
-  const here = useMessagingThisComputer();
-  const { setListening } = here;
-  const telegram = useBotTelegramTrigger({
-    readLinks: () => client.read('account.telegram.link.read', {}),
-    deviceId: thisDeviceId,
-    here: 'this_computer',
-    listening: here.listening('telegram'),
-    answers,
-    onAnswersChange,
-    onOpenConnections: openConnectionsOnWeb,
-    // Connect Telegram and Send Telegram here run the Connections row's
-    // own writes in the tab (CAN-10612).
-    startLink: (remoteId) =>
-      client.write('account.telegram.link.start', { remoteId }),
-    moveLink: (linkId, remoteId) =>
-      client.write('account.telegram.link.move', { linkId, remoteId }),
-    openUrl: openTelegramInBrowser,
-    ...(setListening === undefined
-      ? {}
-      : {
-          setListening: (listening: boolean): Promise<void> =>
-            setListening('telegram', listening),
-        }),
-  });
-  return render(telegram);
-}
-
-/** Telegram's one-time deep link opens in the person's browser. */
-function openTelegramInBrowser(url: string): void {
-  void window.api.browser.openExternal({ url });
-}
-
-/** Linear sign-in opens in the person's browser. */
-function openLinearInBrowser(url: string): void {
-  void window.api.browser.openExternal({ url });
-}
-
-function DesktopLinearConnection({
-  client,
-  thisDeviceId,
-  render,
-}: {
-  readonly client: AccountOrganizationSettingsClient;
-  readonly thisDeviceId: string | null | undefined;
-  readonly render: (linear: LinearTriggerConnection) => JSX.Element;
-}): JSX.Element {
-  const port = useMemo(() => linearConnectionPort(client), [client]);
-  const linear = useLinearTriggerConnection({
-    client: port,
-    thisDeviceId,
-    openExternal: openLinearInBrowser,
-  });
-  return render(linear);
 }
 
 /**
@@ -630,50 +463,6 @@ function useDeleteSharing(dialog: BotSettingsDialogControls): {
   };
 }
 
-/**
- * CAN-10513: a custom Bot's Schedules tab, from the automations store. Edit
- * and New close Settings and open the Workflows editor.
- */
-function BotSchedulesTab({
-  botId,
-  onClose,
-}: {
-  readonly botId: string;
-  readonly onClose: () => void;
-}): JSX.Element {
-  const state = useDesktopBotSchedules(botId, onClose);
-  const mode = useDesktopBotMode(botId, useDesktopBotModesEnabled());
-  return (
-    <div className="flex flex-col gap-3">
-      {/* CAN-10162 R5: the routines this Bot's mode keeps from running on
-          their own, wherever they run, and the way to its mode. */}
-      <DesktopBotModeImpact
-        botId={botId}
-        mode={mode.view?.effective.mode ?? null}
-        onReview={(): void => {
-          onClose();
-          requestBotModeReview({ botId });
-        }}
-        onOpenSchedule={(id): void => {
-          onClose();
-          openBotModeImpactSchedule(id);
-        }}
-      />
-      <BotSchedulesPanel
-        mode="edit"
-        schedules={state.schedules}
-        timeZone={state.timeZone}
-        now={state.now}
-        onRetry={state.retry}
-        actions={state.actions}
-        pendingIds={state.pendingIds}
-        failure={state.failure}
-        testIdPrefix="bot-settings"
-      />
-    </div>
-  );
-}
-
 export function DesktopBotSettingsModal({
   botId,
   onClose,
@@ -683,7 +472,17 @@ export function DesktopBotSettingsModal({
 }: DesktopBotSettingsModalProps): JSX.Element | null {
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
-  const snapshot = useSharedBotsSnapshot();
+  const raw = useSharedBotsSnapshot();
+  // CAN-10683: the form, its diff and Triggers read the Bot's pins in its
+  // scope, so a save that leaves pins alone sends none; the pins outside it
+  // come from the raw record, to name the ones a pin change drops.
+  const botsScope = useDesktopBotsScope(raw);
+  const { snapshot } = botsScope;
+  const rawBot =
+    raw.status === 'ready'
+      ? raw.bots.find((candidate) => candidate.botId === botId)
+      : undefined;
+  const view = rawBot === undefined ? null : botsScope.viewOf(rawBot);
   const { dialog, stopSharing } = useDeleteSharing(
     useBotSettingsDialog(bots, snapshot, botId, { onDeleted }),
   );
@@ -692,56 +491,48 @@ export function DesktopBotSettingsModal({
     [bots, botId],
   );
   // The Bot window and the docked Bot page never load the sidebar list.
-  const {
-    offered: projects,
-    all: allProjects,
-    offeredItems,
-  } = useBotPinProjects();
-  const close = useCallback((): void => onClose(), [onClose]);
-  const triggersEnabled = useDesktopBotTriggersEnabled();
-  const bot = dialog.bot;
-  const pin = useBotPinProject(bots, bot);
-  // CAN-10616 P7: Home's project picker, over what General offers.
-  const pinProject = useMemo(
-    (): BotTriggersPinProject | undefined =>
-      pin === null || offeredItems.length === 0
-        ? undefined
-        : {
-            pin,
-            renderPicker: (picked, onPick): JSX.Element => (
-              <WorkspaceDropdown
-                workspaces={[...offeredItems]}
-                selectedWorkspaceId={picked}
-                allowUnset
-                placeholder={BOT_TRIGGERS_COPY.pickProject}
-                onSelect={onPick}
-                testIdPrefix="bot-settings-triggers-project"
-              />
-            ),
-          },
-    [offeredItems, pin],
+  const { offered: projects, all: allProjects } = useBotPinProjects(
+    view?.scope ?? null,
   );
-  // The Bot's saved pins, whichever context the sidebar shows. Their names
-  // only when every pin has one, so a partial list never reads as complete.
-  const repositories = useMemo(() => {
-    if (bot === null) return [];
-    const names = bot.pins.flatMap((pin) => {
+  const pinsNote = useMemo((): string | undefined => {
+    if (view === null || view.scope === null || view.droppedPins.length === 0)
+      return undefined;
+    const names = view.droppedPins.flatMap((pin) => {
       const name = allProjects.find(
         (project) => project.id === pin.projectId,
       )?.name;
       return name === undefined ? [] : [name];
     });
-    return names.length === bot.pins.length ? names : [];
-  }, [bot, allProjects]);
+    return names.length === 0
+      ? undefined
+      : NEW_BOT_COPY.pinsOutOfScope(
+          botsScope.scopeLabel(view.scope),
+          names.join(', '),
+        );
+  }, [allProjects, botsScope, view]);
+  const close = useCallback((): void => onClose(), [onClose]);
+  const botWorkEnabled = useDesktopBotWorkEnabled();
+  const bot = dialog.bot;
   return (
     <BotSettingsDialog
       dialog={dialog}
       {...(initialTab === undefined ? {} : { initialTab })}
       {...(settingsClient === undefined ? {} : { settingsClient })}
       projects={projects}
+      {...(dialog.editable
+        ? { notice: <DesktopBotPausedNotice botId={botId} /> }
+        : {})}
+      {...(pinsNote === undefined ? {} : { pinsNote })}
       plugins={
         dialog.editable ? (
           <>
+            {rawBot === undefined ? null : (
+              <DesktopBotScopeField
+                bot={rawBot}
+                scope={botsScope}
+                bots={bots}
+              />
+            )}
             <BotWorkAtOncePicker
               botId={botId}
               focusRequest={
@@ -749,29 +540,22 @@ export function DesktopBotSettingsModal({
               }
             />
             <BotResumeAfterUsageLimitsPicker botId={botId} />
+            {botWorkEnabled ? <BotCheckInSettingsPicker botId={botId} /> : null}
             <BotPluginsPicker botId={botId} />
           </>
         ) : null
       }
-      {...(triggersEnabled && dialog.editable && bot !== null
-        ? {
-            triggers: (slack: ReactNode | null): JSX.Element => (
-              <BotTriggersTab
-                key={botId}
-                botId={botId}
-                botName={bot.name}
-                hasPinnedProjects={bot.pins.length > 0}
-                {...(pinProject === undefined ? {} : { pinProject })}
-                repositories={repositories}
-                slack={slack}
-              />
-            ),
-          }
-        : {})}
       {...(dialog.editable && bot !== null
         ? {
-            schedules: (): JSX.Element => (
-              <BotSchedulesTab key={botId} botId={botId} onClose={close} />
+            triggers: (slack: ReactNode | null): JSX.Element => (
+              <DesktopBotStartTab
+                key={botId}
+                bot={bot}
+                bots={bots}
+                pinScope={view?.scope ?? null}
+                slack={slack}
+                onClose={close}
+              />
             ),
           }
         : {})}

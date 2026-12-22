@@ -44,6 +44,15 @@ export const CHATS_ROW_SELECTOR = `[data-testid^="sidebar-work-entry-"], [${CHAT
  * wrongly. The at-rest sync clears it for the same reason.
  */
 export const CHATS_HEADER_STUCK_ATTR = 'data-sidebar-chats-stuck';
+/**
+ * Published on the header by the rail's layout pass while the user's section
+ * order puts Chats after Projects: the bottom of the header's seat under the
+ * Projects band, in px from the viewport's top (CAN-10648's seat,
+ * `deriveStickyStackSeats`). The way back needs it: the top of the rail is
+ * the far end of the Projects list from there. Written with the seat itself,
+ * so the two cannot disagree. A host without a sticky rail never publishes it.
+ */
+export const CHATS_HEADER_SEAT_BOTTOM_ATTR = 'data-sidebar-chats-seat-bottom';
 
 export interface ChatsOcclusionMetrics {
   /** Bottom edge of the chat rows' wrapper. */
@@ -105,28 +114,43 @@ export function chatsContentHasRows(content: HTMLElement): boolean {
 /**
  * Scrolls back to the chat list when the header is stuck over it. Returns
  * whether it did, so the caller knows whether to fall through to the
- * collapse. Measured live from the DOM rather than read off the published
- * attribute: this decides what a click does, so it should not depend on a
- * sync having run.
+ * collapse. Whether to act is measured live from the DOM rather than read off
+ * the published stuck mark: this decides what a click does, so it should not
+ * depend on a scroll sync having run. Where to scroll takes one input from
+ * the layout pass, the seat it publishes with the header's `top`.
  */
 export function revealOccludedChats(header: HTMLElement): boolean {
   const viewport = header.closest<HTMLElement>(SIDEBAR_VIEWPORT_SELECTOR);
   const content = viewport?.querySelector<HTMLElement>(CHATS_CONTENT_SELECTOR);
   if (!viewport || !content) return false;
+  const contentRect = content.getBoundingClientRect();
   if (
     !isChatsContentOccluded({
-      contentBottom: content.getBoundingClientRect().bottom,
+      contentBottom: contentRect.bottom,
       headerBottom: chatsOcclusionBottom(header),
     }) ||
     !chatsContentHasRows(content)
   ) {
     return false;
   }
-  // Only the nav rows sit above Chats, so the top of the rail brings the
-  // whole list back with them. The Projects stand-in has to compute its
-  // target because its band sits mid-flow; this one does not.
+  // Ordered above Projects, only the nav rows and the sections ordered above
+  // Chats sit over it, so the top of the rail brings the whole list back.
+  // Ordered after Projects, the rows' top is brought up to the bottom of the
+  // header's seat under the band (CAN-10701). The seat, not the header's live
+  // rect: a section after Chats can be pushing the header up out of its seat
+  // when it is clicked. The header's own seat, not the selected chat's copy
+  // under it: the copy steps aside once its row is back in view.
+  const seatBottom = Number(header.getAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR));
+  const top =
+    header.hasAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR) &&
+    Number.isFinite(seatBottom)
+      ? viewport.scrollTop +
+        contentRect.top -
+        (viewport.getBoundingClientRect().top + viewport.clientTop) -
+        seatBottom
+      : 0;
   viewport.scrollTo({
-    top: 0,
+    top,
     behavior: prefersReducedMotion() ? 'auto' : 'smooth',
   });
   return true;

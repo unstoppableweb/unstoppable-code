@@ -196,6 +196,19 @@ export async function listQueuedPipelineExecutionsInDaemon(
   );
 }
 
+/**
+ * CAN-9910 W623: `pipelines:list-queued-executions` on core-daemon, which
+ * writes the hook queue and lists only the entries its ledger still holds as
+ * queued. Fail closed: an unserved session is a typed refusal, never a list
+ * read from main.
+ */
+export async function listQueuedPipelineExecutions(): Promise<
+  CorePipelineExecutionQueuedListResult['entries']
+> {
+  return requirePipelineRead(await listQueuedPipelineExecutionsInDaemon({}))
+    .entries;
+}
+
 export async function getPipelineHistoryInDaemon(
   params: CorePipelineHistoryGetParams,
 ): Promise<

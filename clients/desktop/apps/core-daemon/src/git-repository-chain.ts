@@ -164,6 +164,26 @@ export function createGitRepositoryChain(): GitRepositoryChain {
   };
 }
 
+export async function admitCreationDirectory(
+  chain: GitRepositoryChain,
+  directory: string,
+  signal: AbortSignal,
+  assertReady: () => void,
+): Promise<() => void> {
+  const release = await chain.acquire(
+    [join(await realpath(directory), '.git')],
+    signal,
+  );
+  try {
+    signal.throwIfAborted();
+    assertReady();
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
   if (typeof params !== 'object' || params === null || !('scope' in params))
     return undefined;
@@ -224,6 +244,8 @@ export function createSerializedGitWriteGuard(options: {
   readonly repositoryKey: (
     scope: WorkerGitRecordedRepositoryScope,
   ) => Promise<string>;
+  /** A source change may already have unpublished the member. */
+  readonly cleanupKey?: (repository: string) => Promise<string>;
   readonly ceilingMs?: number;
   readonly onHeldPastCeiling?: (held: GitWriteHeldPastCeiling) => void;
   /** Optional Git action cancellation registry wired to `worker.git.action.cancel` (CAN-9912). */
@@ -289,7 +311,11 @@ export function createSerializedGitWriteGuard(options: {
     }
     let key: string;
     try {
-      key = await options.repositoryKey({ ...scope, workspaceId });
+      const cleanup = context.execution?.gitCleanup;
+      key =
+        cleanup && options.cleanupKey
+          ? await options.cleanupKey(cleanup.repository)
+          : await options.repositoryKey({ ...scope, workspaceId });
     } catch (error) {
       trackedAction?.release();
       throw unresolvedRepository(error);

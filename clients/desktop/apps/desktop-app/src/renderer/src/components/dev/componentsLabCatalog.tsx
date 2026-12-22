@@ -20,6 +20,7 @@ import {
 import { GAP_ROOT_3C_LAB_ENTRIES } from './componentsLabEntriesGapRoot3C';
 import { GAP_ROOT_3A_LAB_ENTRIES } from './componentsLabEntriesGapRoot3A';
 import { GAP_ROOT_3D_LAB_ENTRIES } from './componentsLabEntriesGapRoot3D';
+import { BOT_HOVER_CARD_LAB_ENTRIES } from './componentsLabEntriesBotHoverCard';
 import { GAP_ROOT_3B_LAB_ENTRIES } from './componentsLabEntriesGapRoot3B';
 import { AGENT_ACTIVITY_LAB_ENTRIES } from './componentsLabAgentActivity';
 import { CHAT_MARKERS_LAB_ENTRIES } from './componentsLabChatMarkers';
@@ -58,6 +59,7 @@ import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
+import { BotShareVersionsSpecimen } from './componentsLabBotShareVersions';
 import { BotEmptyStateSpecimen } from './componentsLabBotEmptyState';
 import { BotSetupChatSpecimen } from './componentsLabBotSetupChat';
 import { BotTargetSpecimen } from './componentsLabBotTarget';
@@ -68,6 +70,7 @@ import { WorktreeRowTrailingSpecimen } from './componentsLabWorktreeRowTrailing'
 import { BotHeldTaskSpecimen } from './componentsLabBotHeldTask';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
 import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
+import { BotWorkLineSpecimen } from './componentsLabBotWorkLine';
 import {
   BotModeIntroSpecimen,
   BotModeNudgeSpecimen,
@@ -530,6 +533,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: BotDecisionLineSpecimen,
   },
   {
+    id: 'bot-work-line',
+    name: 'Bot work rows',
+    group: 'Unified',
+    note: 'The Tracking and Updated lines for a TrackWork call, with and without Open and with a long title; the check-in card offered, with Any time, saving and after a failed save; and the Suggestion label.',
+    source: 'packages/ui-shared/src/components/bots/BotWorkLine.tsx',
+    prs: [],
+    View: BotWorkLineSpecimen,
+  },
+  {
     id: 'bot-approval-line',
     name: 'Bot Waiting for you row',
     group: 'Unified',
@@ -618,6 +630,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotCreatorMark.tsx',
     prs: [11314],
     View: BotCreatorMarkSpecimen,
+  },
+  {
+    id: 'bot-share-versions',
+    name: 'Bot share versions',
+    group: 'Unified',
+    note: "Share a Bot (CAN-10655): the version row (up to date, unpublished, publishing, published, refused, unknown), Publish update's review of what changed, the footer with Stop sharing as a quiet action, and a copy's update and share-gone notices.",
+    source: 'packages/ui-app/src/sharing/SharePublicationCard.tsx',
+    prs: [],
+    View: BotShareVersionsSpecimen,
   },
   {
     id: 'bot-empty-state',
@@ -1000,7 +1021,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'avatars',
     name: 'Avatars',
     group: 'Unified',
-    note: 'DisplayAvatar: a circle for people and a rounded square for groups, grey initials or a photo with a hairline edge, an actor glyph in the same shell; five steps from 16 to 40px.',
+    note: 'DisplayAvatar: a circle for people and a rounded square for groups, grey initials or a photo with a hairline edge, an actor glyph in the same shell; five steps from 16 to 40px. PresenceAvatar adds a presence dot cut into its corner; AvatarStack overlaps up to three, then +N.',
     source: 'packages/ui-shared/src/primitives/DisplayAvatar.tsx',
     prs: [7359, 7363, 7367],
     View: AvatarsSpecimen,
@@ -1008,6 +1029,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   ...GAP_ROOT_3C_LAB_ENTRIES,
   ...GAP_ROOT_3A_LAB_ENTRIES,
   ...GAP_ROOT_3D_LAB_ENTRIES,
+  ...BOT_HOVER_CARD_LAB_ENTRIES,
   ...GAP_ROOT_3B_LAB_ENTRIES,
   ...REGROUPED_LAB_ENTRIES,
   ...CHAT_MARKERS_LAB_ENTRIES,

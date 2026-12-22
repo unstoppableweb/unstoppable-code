@@ -10,11 +10,11 @@ import {
  * `./webhooks` and `./package.json`, and `.` is a single 2.4 MB bundle that
  * inlines graphql 15 and a client class with every API method, so deep imports
  * and tree shaking have nothing to cut. Loading it cost main 2.4 MB parsed and
- * about 7.8 MB resident at startup, for the five operations below: `viewer`
+ * about 7.8 MB resident at startup, for the operations below: `viewer`
  * (key validation), `searchIssues` and `issue_attachments` (ticket search),
- * `referencePreviewIssue` and `referencePreviewTeams` (transcript
- * previews), and `assignedIssues` (the Slack interest profile, CAN-9803). Builtin Linear actions keep the SDK; they run in the pipeline
- * utility process, not in main.
+ * and `assignedIssues` (the Slack interest profile, CAN-9803). The transcript
+ * previews read Linear on core-daemon (CAN-9907 L0). Builtin Linear actions
+ * keep the SDK; they run in the pipeline utility process, not in main.
  *
  * Safety: documents are fixed constants and data travels only in variables;
  * inputs are checked before any request; the key goes only in `Authorization`;
@@ -30,10 +30,6 @@ const LINEAR_GRAPHQL_ENDPOINT = 'https://api.linear.app/graphql';
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const ATTACHMENT_PAGE_SIZE = 50;
-const TEAM_PAGE_SIZE = 250;
-// 5,000 teams; a larger catalog fails closed rather than publishing a prefix.
-const MAX_TEAM_PAGES = 20;
-const MAX_CURSOR_LENGTH = 512;
 
 // Field and argument names follow the current Linear GraphQL schema:
 // https://studio.apollographql.com/public/Linear-API/variant/current/home
@@ -52,31 +48,6 @@ const ISSUE_ATTACHMENTS_QUERY = `query issue_attachments($id: String!, $first: I
       nodes { url sourceType title }
       pageInfo { hasNextPage }
     }
-  }
-}`;
-
-// Keep these preview selections byte-for-byte aligned with the reference-preview contract.
-// Field and argument names follow the current Linear GraphQL schema:
-// https://studio.apollographql.com/public/Linear-API/variant/current/home
-const ISSUE_PREVIEW_QUERY = `query referencePreviewIssue($id: String!) {
-  issue(id: $id) {
-    identifier
-    title
-    description
-    url
-    updatedAt
-    state { name type }
-    assignee { displayName name avatarUrl }
-    project { name }
-  }
-}`;
-
-// Cursor pagination uses Linear's first/after/pageInfo convention:
-// https://linear.app/developers/pagination
-const TEAM_KEYS_QUERY = `query referencePreviewTeams($first: Int!, $after: String) {
-  teams(first: $first, after: $after) {
-    nodes { key }
-    pageInfo { hasNextPage endCursor }
   }
 }`;
 
@@ -99,14 +70,10 @@ const ISSUE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 // `application/json`, or a `+json` type, with optional parameters such as charset.
 const JSON_CONTENT_TYPE_PATTERN =
   /^application\/(?:[\w.+-]+\+)?json\s*(?:;|$)/i;
-// eslint-disable-next-line no-control-regex -- cursors containing controls are rejected.
-const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 
 export type LinearApiOperation =
   | 'searchIssues'
   | 'issue_attachments'
-  | 'referencePreviewIssue'
-  | 'referencePreviewTeams'
   | 'assignedIssues';
 
 export type LinearApiErrorType =
@@ -178,24 +145,6 @@ export interface LinearIssueAttachments {
   readonly attachments: readonly LinearIssueAttachment[];
   /** True only for an explicitly final page with no more than 50 returned nodes. */
   readonly complete: boolean;
-}
-
-export interface LinearIssuePreviewNode {
-  readonly identifier: string | null;
-  readonly title: string | null;
-  readonly description: string | null;
-  readonly url: string | null;
-  readonly updatedAt: string | null;
-  readonly state: {
-    readonly name: string | null;
-    readonly type: string | null;
-  } | null;
-  readonly assignee: {
-    readonly displayName: string | null;
-    readonly name: string | null;
-    readonly avatarUrl: string | null;
-  } | null;
-  readonly project: { readonly name: string | null } | null;
 }
 
 export interface LinearRequestOptions {
@@ -564,40 +513,6 @@ function operationResultError(
   return unknownResponse(operation, response.status, response.retryAfterMs);
 }
 
-function readNullableString(value: unknown): string | null {
-  return typeof value === 'string' ? value : null;
-}
-
-function readPreviewNode(value: unknown): LinearIssuePreviewNode | null {
-  if (!isRecord(value)) return null;
-  const state = isRecord(value.state)
-    ? {
-        name: readNullableString(value.state.name),
-        type: readNullableString(value.state.type),
-      }
-    : null;
-  const assignee = isRecord(value.assignee)
-    ? {
-        displayName: readNullableString(value.assignee.displayName),
-        name: readNullableString(value.assignee.name),
-        avatarUrl: readNullableString(value.assignee.avatarUrl),
-      }
-    : null;
-  const project = isRecord(value.project)
-    ? { name: readNullableString(value.project.name) }
-    : null;
-  return {
-    identifier: readNullableString(value.identifier),
-    title: readNullableString(value.title),
-    description: readNullableString(value.description),
-    url: readNullableString(value.url),
-    updatedAt: readNullableString(value.updatedAt),
-    state,
-    assignee,
-    project,
-  };
-}
-
 export interface LinearAssignedIssue {
   readonly identifier: string;
   readonly title: string;
@@ -760,87 +675,4 @@ export async function readLinearIssueAttachments(
       pageInfo.hasNextPage === false &&
       rawNodes.length <= ATTACHMENT_PAGE_SIZE,
   };
-}
-
-export async function readLinearIssuePreview(
-  apiKey: string,
-  identifier: string,
-  options?: LinearRequestOptions,
-): Promise<LinearIssuePreviewNode | null> {
-  const operation: LinearApiOperation = 'referencePreviewIssue';
-  if (!isValidApiKey(apiKey) || !isValidIssueIdentifier(identifier)) {
-    throw invalidInput(operation);
-  }
-  const response = await request({
-    operation,
-    apiKey,
-    query: ISSUE_PREVIEW_QUERY,
-    variables: { id: identifier },
-    signal: options?.signal,
-  });
-  const issue = isRecord(response.data) ? response.data.issue : null;
-  return readPreviewNode(issue);
-}
-
-interface TeamPage {
-  readonly keys: string[];
-  readonly next: string | null;
-}
-
-function readTeamPage(data: unknown): TeamPage | null {
-  const teams = isRecord(data) ? data.teams : null;
-  if (!isRecord(teams) || !Array.isArray(teams.nodes)) return null;
-  const pageInfo = teams.pageInfo;
-  if (!isRecord(pageInfo) || typeof pageInfo.hasNextPage !== 'boolean') {
-    return null;
-  }
-  let next: string | null = null;
-  if (pageInfo.hasNextPage) {
-    const cursor: unknown = pageInfo.endCursor;
-    if (
-      typeof cursor !== 'string' ||
-      cursor.length === 0 ||
-      cursor.length > MAX_CURSOR_LENGTH ||
-      CONTROL_CHARACTER_PATTERN.test(cursor)
-    ) {
-      return null;
-    }
-    next = cursor;
-  }
-  const keys: string[] = [];
-  const nodes: unknown[] = teams.nodes;
-  for (const node of nodes) {
-    const key: unknown = isRecord(node) ? node.key : null;
-    if (typeof key === 'string') keys.push(key);
-  }
-  return { keys, next };
-}
-
-export async function readLinearTeamKeys(
-  apiKey: string,
-  options?: LinearRequestOptions,
-): Promise<string[]> {
-  const operation: LinearApiOperation = 'referencePreviewTeams';
-  if (!isValidApiKey(apiKey)) throw invalidInput(operation);
-  const keys: string[] = [];
-  let after: string | null = null;
-  let status = 200;
-  let retryAfterMs: number | null = null;
-  for (let page = 0; page < MAX_TEAM_PAGES; page += 1) {
-    const response = await request({
-      operation,
-      apiKey,
-      query: TEAM_KEYS_QUERY,
-      variables: { first: TEAM_PAGE_SIZE, after },
-      signal: options?.signal,
-    });
-    status = response.status;
-    retryAfterMs = response.retryAfterMs;
-    const parsed = readTeamPage(response.data);
-    if (!parsed) throw operationResultError(operation, response);
-    keys.push(...parsed.keys);
-    if (parsed.next === null) return keys;
-    after = parsed.next;
-  }
-  throw unknownResponse(operation, status, retryAfterMs);
 }

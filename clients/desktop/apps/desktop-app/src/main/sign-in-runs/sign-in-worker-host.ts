@@ -10,15 +10,27 @@ import {
   type SignInExecutionWorker,
 } from '@canopy/core-runtime/node/agent/sign-in';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { runInSignInWorker } from './sign-in-worker-context';
+import { recordSignInStartRefusal } from './daemon-sign-in-hooks';
 
 export interface SignInLaunchOutcome {
   status: 'succeeded' | 'failed' | 'cancelled';
   exitCode: number | null;
   signal: string | null;
+  /**
+   * `required` when the account still needs the daemon's check (Codex,
+   * CAN-9909 codex-login flip): the provider step ended, whatever its status.
+   */
+  verification?: 'none' | 'required';
 }
+// Only a terminal launch gets this port. Terminal bytes stay behind apply.
+export type SignInTerminalControl = (
+  request: { length: number } | { cols: number; rows: number },
+  stillOwned: () => boolean,
+  apply: () => void,
+) => Promise<void>;
 export type SignInLaunch = (
   signal: AbortSignal,
+  control?: SignInTerminalControl,
 ) => Promise<SignInLaunchOutcome>;
 
 interface StagedLaunch {
@@ -73,7 +85,10 @@ function result(
 export const desktopSignInWorker: SignInExecutionWorker = {
   run: async (params, signal): Promise<WorkerAgentSignInRunResult> => {
     const staged = stagedLaunches.get(params.signInRunId);
-    if (!staged) throw signInLaunchUnavailableError();
+    if (!staged) {
+      recordSignInStartRefusal(params.signInRunId, { step: 'not-staged' });
+      throw signInLaunchUnavailableError();
+    }
     stagedLaunches.delete(params.signInRunId);
     const os = hostOperatingSystem();
     const notLaunched = { exitCode: null, signal: null };
@@ -82,17 +97,10 @@ export const desktopSignInWorker: SignInExecutionWorker = {
     const effects = providerCredentialEffects(params.provider, os);
     if (signal.aborted)
       return result(params, effects, { status: 'cancelled', ...notLaunched });
-    staged.redeemed();
-    let outcome: SignInLaunchOutcome;
-    try {
-      outcome = await runInSignInWorker(
-        { signInRunId: params.signInRunId, provider: params.provider },
-        () => staged.launch(signal),
-      );
-    } catch {
-      outcome = { status: 'failed', ...notLaunched };
-    }
-    if (signal.aborted) outcome = { ...outcome, status: 'cancelled' };
-    return result(params, effects, outcome);
+    // CAN-9909 codex-login and auth-terminal flip: core-daemon owns every
+    // provider's sign-in attempt and redeems this launch over its sign-in
+    // host channel; it fails closed with no in-process fallback.
+    const route = await import('./daemon-sign-in-route');
+    return route.runSignInOnDaemon(params, signal, staged);
   },
 };

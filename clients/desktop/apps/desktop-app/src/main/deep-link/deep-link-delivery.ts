@@ -9,11 +9,13 @@ import type {
   OrgProjectDeepLinkOpenEvent,
 } from '@canopy/protocol';
 import type { ShareHandoffEventInput } from '../canopy-cloud/share-handoff-events';
+import type { NewBotSetupRequest } from '@canopy/desktop-shared/types';
 import { buildShareHandoffAppOpenedEvent } from './share-handoff-app-opened';
 
 export type DesktopNavigationDeepLink =
   | DesktopDeepLink
-  | { destination: 'workflow-draft'; botId: string };
+  | { destination: 'workflow-draft'; botId: string }
+  | { destination: 'new-bot-setup'; request: NewBotSetupRequest };
 
 export type PrivacyOptInDeepLinkPayload = NonNullable<
   DesktopSettingsDeepLink['optIn']
@@ -54,6 +56,10 @@ export interface DeepLinkDeliveryDeps<
   sendWorkflowDraftOpen: (
     webContents: TWebContents,
     payload: { botId: string },
+  ) => void;
+  sendNewBotSetupOpen: (
+    webContents: TWebContents,
+    request: NewBotSetupRequest,
   ) => void;
   sendPrivacyOptInOpen: (
     webContents: TWebContents,
@@ -137,6 +143,12 @@ export function deliverDeepLink<
     if (!deps.isMainWindowRendererReady() || window.webContents.isDestroyed())
       return false;
     deps.sendWorkflowDraftOpen(window.webContents, { botId: link.botId });
+    return true;
+  }
+  if (link.destination === 'new-bot-setup') {
+    if (!deps.isMainWindowRendererReady() || window.webContents.isDestroyed())
+      return false;
+    deps.sendNewBotSetupOpen(window.webContents, link.request);
     return true;
   }
   if (link.destination === 'settings') {

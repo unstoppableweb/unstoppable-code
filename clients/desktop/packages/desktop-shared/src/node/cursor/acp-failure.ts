@@ -31,3 +31,28 @@ export function isTransientAcpFailure(error: unknown): boolean {
     error.code === 'timeout' || error.code === 'closed' || error.code === 'busy'
   );
 }
+
+/** The copy for an expired Cursor login, shared by chats and the picker. */
+export const CURSOR_LOGIN_EXPIRED_MESSAGE =
+  'Cursor login expired. Reconnect Cursor in Settings.';
+
+/** JSON-RPC invalid params: how the pinned CLI refuses a stored login. */
+const CURSOR_LOGIN_REFUSAL_RPC_CODE = -32602;
+
+/**
+ * True when the Cursor agent itself refused ACP `authenticate` (CAN-9418).
+ * The pinned CLI answers a stored login it can't use by trying to open a
+ * browser, which managed launches forbid, and rejects with `Invalid params`
+ * and a login message. Only that signature qualifies: a timeout, a closed
+ * connection or the SDK's own error for a malformed reply says nothing about
+ * the sign-in, and must not revoke state every chat shares.
+ */
+export function isCursorLoginRefusal(error: unknown): boolean {
+  return (
+    error instanceof AcpClientError &&
+    error.code === 'provider' &&
+    error.method === 'authenticate' &&
+    error.rpcCode === CURSOR_LOGIN_REFUSAL_RPC_CODE &&
+    /\blog ?in\b/i.test(error.providerDetails ?? '')
+  );
+}

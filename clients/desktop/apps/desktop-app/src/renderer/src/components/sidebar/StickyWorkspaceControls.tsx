@@ -37,7 +37,7 @@ export function StickyWorkspaceControls({
     <div
       className="sidebar-sticky-workspace-controls sticky z-30"
       style={{
-        top: 'calc(1px + var(--sidebar-more-height, 0px) + var(--sidebar-chats-header-height, 0px))',
+        top: 'calc(1px + var(--sidebar-sticky-stack-height, 0px))',
       }}
       data-testid="sidebar-more-sticky-container"
     >

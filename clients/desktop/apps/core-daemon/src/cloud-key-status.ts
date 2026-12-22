@@ -26,10 +26,11 @@ type Verdict = CoreIntegrationCredentialValidateResult;
  * Reads a body up to the cap, cancelling the stream past it or once `signal`
  * aborts, whether or not the transport itself watches the signal.
  */
-async function readBounded(
+export async function readBoundedCredentialResponse(
   response: Response,
   tooLarge: string,
   signal: AbortSignal,
+  maxBytes: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -52,7 +53,7 @@ async function readBounded(
     const { done, value } = chunk;
     if (done) break;
     size += value.byteLength;
-    if (size > CLOUD_KEY_STATUS_MAX_BODY_BYTES) {
+    if (size > maxBytes) {
       signal.removeEventListener('abort', cancel);
       void reader.cancel().catch(() => undefined);
       throw new Error(tooLarge);
@@ -154,7 +155,12 @@ async function fetchWithDeadline(
       redirect: 'error',
     });
     // Fetch resolves at headers: keep the deadline through the body.
-    const body = await readBounded(response, tooLarge, combined);
+    const body = await readBoundedCredentialResponse(
+      response,
+      tooLarge,
+      combined,
+      CLOUD_KEY_STATUS_MAX_BODY_BYTES,
+    );
     return new Response(body.byteLength === 0 ? null : body, {
       status: response.status,
       statusText: response.statusText,

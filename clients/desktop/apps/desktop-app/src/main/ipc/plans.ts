@@ -40,6 +40,7 @@ import {
 } from '../services/plans-service';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { withTrackedPlansIpcProjection } from '../canopy-runtime/plan-update-publisher';
+import { servePlanDiagramOwnerRequests } from '../lib/daemon-plan-diagram-route';
 import {
   legacyError,
   planCreateParams,
@@ -501,6 +502,7 @@ export function registerPlansHandlers(
         request,
       ),
   );
+  servePlanDiagramOwnerRequests();
 
   registerIpcHandler<
     [ShareTrackedPlanRequest],

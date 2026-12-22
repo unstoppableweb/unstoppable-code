@@ -114,10 +114,7 @@ import {
   pluginSelectionsEqual,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
-import {
-  backgroundTaskCount,
-  summaryTurnActive,
-} from '@canopy/agent-transcript/lib/background-work';
+import { summaryTurnActive } from '@canopy/agent-transcript/lib/background-work';
 import {
   narrowApprovalMode,
   narrowSessionApprovalRules,
@@ -131,7 +128,15 @@ import {
   assertTurnAuthDependencies,
   type TurnAuthPreflightTarget,
 } from '../lib/auth-preflight';
-import { resolveSendBillingRefusal } from '../lib/send-billing-refusal';
+import {
+  noteSendCreditsRefusal,
+  resolveSendBillingRefusal,
+  SendCreditsRefusedError,
+} from '../lib/send-billing-refusal';
+import type { ConcreteModelCreditsRefusal } from '../lib/default-model-lane-resolver';
+import { AI_CREDITS_REFUSED_INPUTS_MAX } from '@canopy/agent-transcript/types';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { waitForWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { TurnDispatchTiming } from '../lib/turn-dispatch-timing';
 import {
@@ -147,6 +152,15 @@ import {
 } from '../lib/chat-tabs-reader';
 import { readChatArchivesFile } from '../lib/chat-archives';
 import { chatLastMessageRole } from '../lib/chat-last-message-role';
+import {
+  daemonChatQueue,
+  daemonChatTurnActive,
+  readSessionChatScope,
+  sessionChatBackgroundTasks,
+  sessionChatTurnFromState,
+  type SessionDaemonChatScope,
+} from './session-chat-scope-reads';
+import { isChatStateConstructionAdmitted } from './chat-state-construction-gate';
 import { retryableAcceptance } from '../lib/chat-trusted-user-prompt';
 import {
   isTerminalBackedClaudeTab,
@@ -239,6 +253,7 @@ import {
   TerminalDeliveryRefusedError,
   type AuthorizedChatDispatch,
   type ChatPairingCheck,
+  type ChatSendBeforeCommitCheck,
 } from './chat-dispatch-authorization';
 import { getStoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import { assertChatScopeAcceptsTurns } from '../lib/retired-chat-scope-guard';
@@ -277,6 +292,8 @@ export interface ChatServiceOptions {
   queueDispatch?: { authorization?: AuthorizedChatDispatch; dequeued?: true };
   /** Host-only live pairing check for remote sends; never a DTO or persisted. */
   canCommit?: ChatPairingCheck;
+  /** Host-only local source commit guard (for example an automation hold). */
+  beforeCommit?: ChatSendBeforeCommitCheck;
   /** Host-only: the queue chose terminal delivery from its own tab read. */
   expectTerminalDelivery?: true;
   /** Host-only: the queue's Stop state, checked right before a terminal send. */
@@ -917,8 +934,16 @@ async function dispatchLocalWorktreeChatMessageNow(
     await assertWatcherDeliveryIngress(request);
   const canCommit =
     options.canCommit ?? options.queueDispatch?.authorization?.canDispatch;
+  const beforeCommit =
+    options.beforeCommit ?? options.queueDispatch?.authorization?.beforeCommit;
   assertChatPairingAuthorized(canCommit);
-  await getChatStateService().ensureChatForTrustedSend(request, canCommit);
+  beforeCommit?.();
+  await getChatStateService().ensureChatForTrustedSend(
+    request,
+    canCommit,
+    undefined,
+    beforeCommit,
+  );
   persistentPromptProof(request)?.(request);
   // A guarded send writes its prompt only with `:accepted` (one transaction),
   // so a revoked send leaves nothing and `:accepted` never lacks its prompt.
@@ -989,6 +1014,7 @@ async function dispatchLocalWorktreeChatMessageNow(
       stagedUserPrompt = userPromptEvent;
       if (shouldEmitUserPrompt) announceStagedPrompt = announceUserPrompt;
     } else {
+      const verifyPrompt = persistentPromptProof(request);
       const committed = await turnDispatchTiming.measure('prompt_commit', () =>
         getChatStateService().ingestProviderEvent({
           projectId: request.projectId,
@@ -996,7 +1022,13 @@ async function dispatchLocalWorktreeChatMessageNow(
           chatId: request.chatId,
           mutationId: `${request.chatId}:${request.userMessageId}:user-prompt`,
           data: userPromptEvent,
-          beforePublish: persistentPromptProof(request),
+          beforePublish:
+            verifyPrompt || beforeCommit
+              ? (): void => {
+                  beforeCommit?.();
+                  verifyPrompt?.();
+                }
+              : undefined,
           ...(request.providerType
             ? { providerType: request.providerType }
             : {}),
@@ -1440,7 +1472,12 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       ? (immediateSendPairingGuards.get(request) ??
         remoteControlOptions?.canCommit)
       : undefined);
+  const beforeCommit =
+    queueOptions.beforeCommit ??
+    authorization?.beforeCommit ??
+    (!fromQueue ? remoteControlOptions?.beforeCommit : undefined);
   assertChatPairingAuthorized(canCommit);
+  beforeCommit?.();
   if (fromQueue) {
     const cancelledAutomaticRetry = cancelTransientRetryForChat(
       request,
@@ -1715,6 +1752,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     )
   ) {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     // A Stop since the queue took this row: settle it as stopped, untyped.
     if (queueOptions.isStopped?.()) throw new AutoModelRoutingInProgressError();
     await sendWorktreeChatMessage(dispatchRequest, {
@@ -1722,6 +1760,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       preserveActiveTab: true,
       appAdvisorSurfaces: queuedAppAdvisorSurfaces,
       ...(canCommit ? { canCommit } : {}),
+      ...(beforeCommit ? { beforeCommit } : {}),
       // Only a queued send has a row to drain again; an immediate one that
       // finds the chat no longer terminal is delivered natively below it.
       ...(fromQueue ? { expectTerminalDelivery: true as const } : {}),
@@ -1875,6 +1914,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
 
   if (specialNativeTarget) {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     if (!specialNativeChatDispatcher)
       throw new Error('Native chat dispatch is unavailable');
     await withAgentSenderAuthority(
@@ -1897,10 +1937,12 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     return;
   }
   assertChatPairingAuthorized(canCommit);
+  beforeCommit?.();
   // A pipeline override's model holds over a change made while it was queued.
   await getChatStateService().commitTurnOverrideModelFor(
     dispatchRequest,
     canCommit,
+    beforeCommit,
   );
   // The queue admitted this send: its dispatchers must not submit it again.
   const queueDispatch = {
@@ -1913,6 +1955,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       onTurnAccepted,
       queueDispatch,
       ...(canCommit ? { canCommit } : {}),
+      ...(beforeCommit ? { beforeCommit } : {}),
       ...(automationExecutionContext !== undefined
         ? { executionContext: automationExecutionContext }
         : {}),
@@ -1942,6 +1985,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       : {}),
     queueDispatch,
     ...(canCommit ? { canCommit } : {}),
+    ...(beforeCommit ? { beforeCommit } : {}),
     ...(queueOptions.acceptanceReceipt
       ? { acceptanceReceipt: queueOptions.acceptanceReceipt }
       : {}),
@@ -2293,6 +2337,7 @@ type TrustedWorktreeChatSendRequest = WorktreeChatSendRequest & {
   agentSent?: AgentSentInfo;
   autoResume?: AutoResumeMetadata;
   nativeAutomationRunInputId?: string;
+  nativeAutomationScheduleId?: string;
 };
 
 function normalizeRemoteControlChatModelConfig(
@@ -2663,6 +2708,11 @@ function chatSummaryEntity(input: {
     RemoteControlChatScheduledMessages
   >;
   scheduledMessageChatKey?: (identity: ScheduledMessageChatIdentity) => string;
+  /**
+   * CAN-9908: the scope's turn and queue facts when core-daemon served it.
+   * Main's chat state and queue are never built then.
+   */
+  daemon?: SessionDaemonChatScope;
 }): RemoteControlChatSummaryEntity {
   const surface = input.surface;
   const inputSession = getInputSession(
@@ -2671,9 +2721,11 @@ function chatSummaryEntity(input: {
     input.tab.id,
   );
   const steeringCapabilities = inputSession?.getSteeringCapabilities?.();
-  const queueSnapshot = getChatQueueService()
-    .getWorktreeSnapshots(input.workspaceId, input.worktreeId)
-    .find((snapshot) => snapshot.chatId === input.tab.id);
+  const queueSnapshot = input.daemon
+    ? daemonChatQueue(input.daemon, input.tab.id)
+    : getChatQueueService()
+        .getWorktreeSnapshots(input.workspaceId, input.worktreeId)
+        .find((snapshot) => snapshot.chatId === input.tab.id);
   const queuedMessages =
     queueSnapshot?.queue.map((message) => ({
       id: message.id,
@@ -2716,20 +2768,27 @@ function chatSummaryEntity(input: {
   ).find((session) => session.chatId === input.tab.id && session.turnActive);
   // The canonical turn decides (turn-state phase 41a): background work is
   // not a running turn, and a wake is one with no dispatched session turn.
-  const chatState = getChatStateService();
-  const canonicalTurn = chatState.getTurnState({
-    projectId: input.workspaceId,
-    worktreeId: input.worktreeId,
-    chatId: input.tab.id,
-  });
+  // CAN-9908: a daemon-served scope's canonical turn is the daemon's
+  // (`runtimeByChatId[id].turn`); main holds no turn state there.
+  const canonicalTurn = input.daemon
+    ? input.daemon.turnByChatId[input.tab.id]
+    : sessionChatTurnFromState(
+        getChatStateService().getTurnState({
+          projectId: input.workspaceId,
+          worktreeId: input.worktreeId,
+          chatId: input.tab.id,
+        }),
+      );
   const turnActive = summaryTurnActive(
-    activeTurnSession !== undefined,
+    activeTurnSession !== undefined ||
+      (input.daemon !== undefined &&
+        daemonChatTurnActive(input.daemon, input.tab.id)),
     canonicalTurn?.phase,
   );
   const turnStartedAt =
     activeTurnSession?.turnStartedAt ??
     (canonicalTurn?.phase === 'foreground'
-      ? canonicalTurn.current?.startedAtMs
+      ? canonicalTurn.startedAtMs
       : undefined);
   const turnElapsedMs = !turnActive
     ? undefined
@@ -2739,10 +2798,7 @@ function chatSummaryEntity(input: {
         : undefined));
   // Sent whenever canonical state exists, zero included, so a delta clears it.
   const backgroundTasks = canonicalTurn
-    ? backgroundTaskCount(
-        canonicalTurn.background.managed,
-        canonicalTurn.background.native,
-      )
+    ? sessionChatBackgroundTasks(canonicalTurn)
     : undefined;
   const lastMessageAt = input.tab.transcript
     ? input.tab.transcript.lastMessageAt
@@ -2812,6 +2868,11 @@ function chatSummaryEntity(input: {
     ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
     ...(canonicalTurn
       ? {
+          // Main's open approvals. CAN-9908: a daemon-launched turn raises
+          // none yet (its turn harness denies every ask but the bound
+          // AskUserQuestion), so this stays accurate on the daemon route
+          // until daemon turns can wait on an approval; then it must read the
+          // daemon's approvals instead (see PR #15256 known differences).
           awaitingApproval: hasPendingApprovalForChat({
             projectId: input.workspaceId,
             worktreeId: input.worktreeId,
@@ -2835,8 +2896,8 @@ function chatSummaryEntity(input: {
     ...(canonicalTurn
       ? {
           backgroundDelegations:
-            canonicalTurn.background.managed.live +
-            canonicalTurn.background.managed.queued,
+            canonicalTurn.background.delegations.live +
+            canonicalTurn.background.delegations.queued,
         }
       : {}),
     ...(usageLimit ? { usageLimit } : {}),
@@ -2897,14 +2958,20 @@ function chatSummaryEntity(input: {
     // reconcile against desktop-side flips.
     planMode: input.tab.planMode,
     forkContext: input.tab.forkedFrom?.modelContext ?? null,
+    // The close guard's own state, so a controller's close count matches it.
+    // Always sent, so a delta clears it when the plan exit resolves.
+    planExitPending: input.tab.pendingPlanExit != null,
+    // CAN-9908: the revision wait is main's in-memory proposal state. A
+    // daemon-served scope has none in main: the daemon's tab fields decide.
     planReview: projectRemoteControlPlanReview(
       surface,
       input.tab,
-      getChatStateService().isProposalRevisionPending(
-        { projectId: input.workspaceId, worktreeId: input.worktreeId },
-        input.tab.id,
-        input.tab.pendingPlanExitRequestId,
-      ),
+      input.daemon === undefined &&
+        getChatStateService().isProposalRevisionPending(
+          { projectId: input.workspaceId, worktreeId: input.worktreeId },
+          input.tab.id,
+          input.tab.pendingPlanExitRequestId,
+        ),
     ),
 
     // Modern canonical field first: settings patches update
@@ -3280,13 +3347,88 @@ async function withSendModelPin(
   };
 }
 
+/** The refused-input record's wallet, from the preflight's credits read. */
+function refusedInputOwner(owner: WorkOwner | undefined): {
+  billingOwner?: string;
+} {
+  return owner === undefined
+    ? {}
+    : { billingOwner: serializeWorkspaceContext(owner) };
+}
+
+/**
+ * CAN-5727: a send its billing preflight refused for credits. The workflow
+ * step that chose the input's ID reads the refusal back, whatever layer
+ * turned the error into a plain refusal. A queued input refused as the queue
+ * drains is restored to the queue and never starts a turn, so the chat also
+ * records it among its refused inputs, where a reply wait watching it sees
+ * the refusal. Recording is best effort: the refusal itself still throws.
+ */
+export async function noteCreditsRefusedSend(
+  request: TrustedWorktreeChatSendRequest,
+  chatId: string,
+  model: ChatModel,
+  refusal: { credits: ConcreteModelCreditsRefusal; dequeued: boolean },
+): Promise<void> {
+  const userMessageId = request.userMessageId;
+  if (!userMessageId) return;
+  noteSendCreditsRefusal(userMessageId, refusal.credits);
+  if (!refusal.dequeued) return;
+  const { billingOwner } = refusal.credits;
+  // A concrete model's sign-in names its own provider, never `either`.
+  const signInProvider =
+    refusal.credits.signInProvider === 'either'
+      ? undefined
+      : refusal.credits.signInProvider;
+  const provider =
+    signInProvider ??
+    (getProviderForModel(model) === 'codex' ? 'codex' : 'claude');
+  const detectedAt = Date.now();
+  await getChatStateService()
+    .updateCompatibilityTab(
+      { projectId: request.projectId, worktreeId: request.worktreeId },
+      chatId,
+      (tab) =>
+        (tab.aiCreditsRefusedInputs ?? []).some(
+          (entry) => entry.userMessageId === userMessageId,
+        )
+          ? null
+          : {
+              ...tab,
+              aiCreditsRefusedInputs: [
+                ...(tab.aiCreditsRefusedInputs ?? []),
+                {
+                  userMessageId,
+                  provider,
+                  detectedAt,
+                  ...(signInProvider === undefined
+                    ? {}
+                    : { signInResolves: true as const }),
+                  ...refusedInputOwner(billingOwner),
+                },
+              ].slice(-AI_CREDITS_REFUSED_INPUTS_MAX),
+            },
+      undefined,
+      { metadataOnly: true },
+    )
+    .catch((error: unknown) => {
+      logMainProcessWarn(
+        '[chat] Could not record a queued input refused for credits:',
+        error,
+      );
+    });
+}
+
 async function sendWorktreeChatMessageNow(
   request: TrustedWorktreeChatSendRequest,
   options: ChatServiceOptions,
 ): Promise<{ ok: true; chatId: string }> {
   const canCommit =
     options.canCommit ?? options.queueDispatch?.authorization?.canDispatch;
+  const beforeCommit =
+    options.beforeCommit ?? options.queueDispatch?.authorization?.beforeCommit;
   assertChatPairingAuthorized(canCommit);
+  beforeCommit?.();
   const turnDispatchTiming = new TurnDispatchTiming();
   if (
     'watcherFired' in request &&
@@ -3707,7 +3849,12 @@ async function sendWorktreeChatMessageNow(
           },
         }),
     );
-    if (billingRefusal !== null) throw new Error(billingRefusal);
+    if (billingRefusal instanceof SendCreditsRefusedError)
+      await noteCreditsRefusedSend(request, chatId, billingJudgedModel, {
+        credits: billingRefusal.credits,
+        dequeued: options.queueDispatch?.dequeued === true,
+      });
+    if (billingRefusal !== null) throw billingRefusal;
   }
 
   // Same placement rule as the model-policy gate directly above, for the same
@@ -3836,6 +3983,7 @@ async function sendWorktreeChatMessageNow(
       await getChatStateService().retainTrustedTerminalInput(
         trustedAgentRequest,
         canCommit,
+        beforeCommit,
       );
     }
     // A terminal chat's prompt is typed by the App Advisor window's terminal,
@@ -3922,12 +4070,14 @@ async function sendWorktreeChatMessageNow(
       !(await getChatStateService().retainNativeAutomationTerminalInput(
         trustedAgentRequest ?? { ...request, ...target, userMessageId },
         canCommit,
+        beforeCommit,
       ))
     )
       return { ok: true, chatId };
     let transportStarted = false;
     const deliver = (): ReturnType<typeof sendToWindowDetailed> => {
       assertChatPairingAuthorized(canCommit);
+      beforeCommit?.();
       // A Stop during window setup: the queue settles the row as stopped.
       if (options.isStopped?.()) throw new AutoModelRoutingInProgressError();
       if (!trustedAgentRequest)
@@ -4417,10 +4567,13 @@ async function sendWorktreeChatMessageNow(
         approvalMode,
       },
       canCommit,
+      undefined,
+      beforeCommit,
     );
   }
   if (!authorizedRemoteControlDispatch) {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     const { getChatQueueService } = await import('./chat-queue-service');
     remoteControlQueueOptions.set(queuedRequest, options);
     const queue = getChatQueueService();
@@ -4429,10 +4582,15 @@ async function sendWorktreeChatMessageNow(
         requiredAccountProxyConnectionId:
           options.requiredAccountProxyConnectionId,
         ...(canCommit ? { canCommit } : {}),
+        ...(beforeCommit ? { beforeCommit } : {}),
       });
-    } else if (canCommit) {
-      // A queued row keeps the sender's pairing check (CAN-7877).
-      await queue.submit(queuedRequest, 'portal', undefined, { canCommit });
+    } else if (canCommit || beforeCommit) {
+      // A queued row keeps the sender's pairing check (CAN-7877) and local
+      // source commit guard without marking a local send remote.
+      await queue.submit(queuedRequest, 'portal', undefined, {
+        ...(canCommit ? { canCommit } : {}),
+        ...(beforeCommit ? { beforeCommit } : {}),
+      });
     } else {
       await queue.submit(queuedRequest, 'portal');
     }
@@ -4504,10 +4662,11 @@ async function sendWorktreeChatMessageNow(
         tabs: compatibilityTabs,
         activeTabId,
       },
-      canCommit || verifyPrompt
+      canCommit || beforeCommit || verifyPrompt
         ? {
             beforePublish: (): void => {
               assertChatPairingAuthorized(canCommit);
+              beforeCommit?.();
               verifyPrompt?.();
             },
           }
@@ -4519,7 +4678,13 @@ async function sendWorktreeChatMessageNow(
         worktreeId: request.worktreeId,
         chatId,
         data: portalUserPromptData,
-        beforePublish: verifyPrompt,
+        beforePublish:
+          verifyPrompt || beforeCommit
+            ? (): void => {
+                beforeCommit?.();
+                verifyPrompt?.();
+              }
+            : undefined,
         ...(request.providerType ? { providerType: request.providerType } : {}),
         turnUserMessageId: userMessageId,
       });
@@ -4596,6 +4761,7 @@ async function sendWorktreeChatMessageNow(
         ...(options.queueDispatch?.authorization
           ? { authorization: options.queueDispatch.authorization }
           : {}),
+        ...(beforeCommit ? { beforeCommit } : {}),
       },
     );
     const acceptedTarget = {
@@ -5087,10 +5253,17 @@ export async function listWorktreeChatSummaries(input: {
 }): Promise<RemoteControlChatSummaryEntity[]> {
   validateId(input.workspaceId, 'workspaceId');
   validateId(input.worktreeId, 'worktreeId');
-  const tabsFile = await remoteControlChatTabsCache.read(
-    input.workspaceId,
-    input.worktreeId,
-  );
+  // CAN-9908: on a daemon-owned build the scope and its live facts come
+  // from core-daemon; main only renders them.
+  const { tabsFile, daemon } = isChatStateConstructionAdmitted()
+    ? {
+        tabsFile: await remoteControlChatTabsCache.read(
+          input.workspaceId,
+          input.worktreeId,
+        ),
+        daemon: undefined,
+      }
+    : await readSessionChatScope(input.workspaceId, input.worktreeId);
   const chatTabs = tabsFile.tabs.filter(
     (tab) => (tab.kind ?? 'chat') === 'chat',
   );
@@ -5125,6 +5298,7 @@ export async function listWorktreeChatSummaries(input: {
       pendingQuestions: tabsFile.pendingQuestions ?? [],
       surface: 'worktree',
       ...scheduledMessageContext,
+      ...(daemon ? { daemon } : {}),
     });
     return {
       ...summary,
@@ -5148,11 +5322,14 @@ export async function listWorktreeChatSummaries(input: {
           )),
         agentDefaultModel,
       }),
-      lastMessageRole: await readChatLastMessageRole(
-        input.workspaceId,
-        input.worktreeId,
-        tab,
-      ),
+      // A daemon-served tab carries no transcript preview for main to read.
+      lastMessageRole: daemon
+        ? chatLastMessageRole(tab)
+        : await readChatLastMessageRole(
+            input.workspaceId,
+            input.worktreeId,
+            tab,
+          ),
     };
   });
 }

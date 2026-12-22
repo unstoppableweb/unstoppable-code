@@ -1,4 +1,9 @@
+import {
+  provenDesktop,
+  type CollectionReceiptChannel,
+} from './collection-receipt-channel';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -23,12 +28,23 @@ import {
 import { CatalogMutationRuns } from '@canopy/core-runtime/node/catalog/mutation-runs';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon-services';
+import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
+import type { McpServerDiskRepository } from '@canopy/core-runtime/node/catalog/mcp-servers';
+import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
+import type { PipelinePackageInstallWriter } from '@canopy/core-runtime/node/pipeline/store/daemon';
 import { ResourceContextRefusal } from '@canopy/core-runtime/node/workspace/resource-context-guard';
+import {
+  RESOURCE_INSTALL_RECEIPTS_FILE_NAME,
+  findLocalInstallReceipt,
+} from '@canopy/core-runtime/node/resource-install-receipts-read';
+import { workspaceContextStoreOf } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import { isSameWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   CATALOG_COLLECTION_ERROR_CODES,
   CATALOG_COLLECTION_STORE_GRANT,
   CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   CatalogCollectionRevisionSchema,
   collectionEntryId,
@@ -38,6 +54,12 @@ import {
   type CatalogSelectionRefs,
 } from '@canopy/protocol/canopy-core';
 import { isLocalCollectionConfig } from '@canopy/protocol/collections';
+import {
+  createDaemonCollectionPackageService,
+  type CapturedCollectionContextFence,
+  type DaemonCollectionContextFence,
+  type DaemonSkillCollectionPort,
+} from './catalog-collection-package-install';
 import { createDaemonCollectionResourceContextGuard } from './resource-context-ports';
 
 /*
@@ -65,7 +87,11 @@ import { createDaemonCollectionResourceContextGuard } from './resource-context-p
 const DELETE = 'core.catalog.entry.delete' as const;
 const GET = 'core.catalog.entry.get' as const;
 const UPSERT = 'core.catalog.entry.upsert' as const;
+const IMPORT = 'core.catalog.entry.import' as const;
 const DUPLICATE = 'core.catalog.collection.duplicate' as const;
+const PACKAGE_INSTALL = 'core.catalog.collection.package.install' as const;
+const APPLY_SHARED_UPDATE =
+  'core.catalog.collection.sharedUpdate.apply' as const;
 /** A stored config that can't be read, never confused with a revision. */
 const UNREADABLE = Symbol('unreadable');
 
@@ -274,6 +300,7 @@ function storeHost(store: CollectionStore): Pick<
 }
 
 export function createDaemonCatalogCollectionEntries(options: {
+  receipts?: CollectionReceiptChannel;
   /** The daemon's one Collection store (T02), never a second queue. */
   store: CollectionStore;
   /** The daemon's operation ledger, which main's own catalog runs share. */
@@ -281,11 +308,165 @@ export function createDaemonCatalogCollectionEntries(options: {
   /** CAN-9911 R1: what the daemon's resource context guard reads. */
   workspaceContext?: RuntimeModule;
   cloudAccount?: DaemonCloudAccountServices;
+  cloud?: DaemonCloudEndpoint;
+  fetch?: typeof globalThis.fetch;
   dataRoot?: string;
   /** S-E2: the daemon's catalog reads, which entry members resolve against. */
   pluginReads?: RuntimeModule;
+  /** CAN-9911 L5: Collection package install and shared-update ports. */
+  mcpServerRepository?: McpServerDiskRepository;
+  skillPort?: DaemonSkillCollectionPort;
+  packageInstallWriter?: PipelinePackageInstallWriter;
+  pluginWriteHost?: Partial<CoreCatalogPluginWriteHost>;
+  canInstallBuiltInPlugin?: (request: {
+    readonly marketplaceId: string;
+    readonly pluginName: string;
+    readonly providers: readonly ('claude' | 'codex')[];
+  }) => Promise<boolean>;
+  environment?: Readonly<Record<string, string | undefined>>;
+  githubToken?: () => Promise<string | null>;
 }): RuntimeModule {
   const guard = createDaemonCollectionResourceContextGuard(options);
+  const wsStore = options.workspaceContext
+    ? workspaceContextStoreOf(options.workspaceContext)
+    : undefined;
+  const contextFence: DaemonCollectionContextFence | undefined =
+    wsStore && guard
+      ? {
+          capture: async (signal, captureOpts) => {
+            const before = await wsStore.get();
+            if (before.accountEpoch === 0) {
+              notHere();
+            }
+            const syncedAccountId = wsStore.accountId();
+            const enforced = guard.enforced();
+            let priorSource: CapturedCollectionContextFence['priorSource'];
+            if (captureOpts?.localId !== undefined) {
+              // CAN-9911 I-R3.1: use the receipt-aware management guard (which
+              // authorizes both receipted and unreceipted Collections without
+              // blindly declining every installed Collection back to main).
+              await guard.assertLocalCollectionManagement(
+                captureOpts.localId,
+                signal,
+              );
+              if (enforced && options.dataRoot) {
+                const found = await findLocalInstallReceipt(
+                  join(options.dataRoot, RESOURCE_INSTALL_RECEIPTS_FILE_NAME),
+                  'collections',
+                  captureOpts.localId,
+                );
+                if (found)
+                  priorSource = {
+                    remoteId: found.receipt.remoteId,
+                    fromPublicShare:
+                      found.receipt.sourceKind === 'public-share',
+                  };
+              }
+            }
+            const assertCurrent = async (): Promise<void> => {
+              const after = await wsStore.get();
+              if (after.accountEpoch !== before.accountEpoch) {
+                throw new ResourceContextRefusal('access-removed', true);
+              }
+              // The policy plane turned on or off: the receipt decision moved.
+              if (guard.enforced() !== enforced) {
+                throw new ResourceContextRefusal('context-mismatch', false);
+              }
+              if (
+                after.revision !== before.revision ||
+                !isSameWorkspaceContext(after.context, before.context)
+              ) {
+                throw new ResourceContextRefusal('context-mismatch', false);
+              }
+            };
+            return {
+              key: JSON.stringify([
+                before.accountEpoch,
+                before.revision,
+                before.context,
+              ]),
+              enforced,
+              syncedAccountId,
+              assertCurrent,
+              assertRemoteOwner: async (owner, opSignal) => {
+                await guard.assertRemoteOwner(owner, before, opSignal);
+              },
+              priorSource,
+              context: before.context,
+              assertStoredSkill: async (localId, readRemoteOwner, opSignal) => {
+                await guard.assertStoredSkill(
+                  localId,
+                  readRemoteOwner,
+                  before,
+                  opSignal,
+                );
+              },
+              onInvalidate: (listener) => {
+                const offWs = wsStore.subscribe((event) => {
+                  if (
+                    event.accountEpoch !== before.accountEpoch ||
+                    event.revision !== before.revision ||
+                    !isSameWorkspaceContext(event.context, before.context)
+                  ) {
+                    listener();
+                  }
+                });
+                const offAccount =
+                  options.cloudAccount?.authority.onAccountChanged?.(() =>
+                    listener(),
+                  );
+                const offCustody =
+                  options.cloudAccount?.authority.onCustodyInvalidated?.(() =>
+                    listener(),
+                  );
+                return (): void => {
+                  offWs();
+                  offAccount?.();
+                  offCustody?.();
+                };
+              },
+            };
+          },
+        }
+      : options.cloud
+        ? {
+            // SEC C1: fail closed in hosted mode if context guard dependencies are absent.
+            capture: (): Promise<never> =>
+              Promise.reject(
+                refuse(
+                  'capability_unavailable',
+                  'This Collection operation runs in the desktop app.',
+                ),
+              ),
+          }
+        : undefined;
+  const packageService = options.dataRoot
+    ? createDaemonCollectionPackageService({
+        receipts: options.receipts,
+        store: options.store,
+        dataRoot: options.dataRoot,
+        ...(options.cloudAccount && { cloudAccount: options.cloudAccount }),
+        ...(options.cloud && { cloud: options.cloud }),
+        ...(options.fetch && { fetch: options.fetch }),
+        ...(options.mcpServerRepository && {
+          mcpServerRepository: options.mcpServerRepository,
+        }),
+        ...(options.skillPort && { skillPort: options.skillPort }),
+        ...(options.packageInstallWriter && {
+          packageInstallWriter: options.packageInstallWriter,
+        }),
+        ...(options.pluginReads && { pluginReads: options.pluginReads }),
+        ...(options.pluginWriteHost && {
+          pluginWriteHost: options.pluginWriteHost,
+        }),
+        ...(options.canInstallBuiltInPlugin && {
+          canInstallBuiltInPlugin: options.canInstallBuiltInPlugin,
+        }),
+        ...(options.environment && { environment: options.environment }),
+        ...(options.githubToken && { githubToken: options.githubToken }),
+        ...(contextFence && { contextFence }),
+      })
+    : undefined;
   const storeIdOf = (entryId: string): string =>
     entryId.slice(collectionEntryId('').length);
   // A refusal is the op's own entryUnreadable; a policy denial is
@@ -409,7 +590,9 @@ export function createDaemonCatalogCollectionEntries(options: {
       instructions: {
         [DELETE]: CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[DELETE],
         [UPSERT]: CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[UPSERT],
+        [IMPORT]: CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[IMPORT],
         ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+        ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
       },
       streams: {},
     },
@@ -516,6 +699,119 @@ export function createDaemonCatalogCollectionEntries(options: {
             { kind: 'absent' },
             context.signal,
           );
+        },
+        [IMPORT]: async (params, context) => {
+          assertPeer(context);
+          // CAN-9911 L5: `mode: 'install'` runs on core-daemon; `analyze` and
+          // `commit` share main's in-process analysis map until #14977 lands.
+          if (params.mode !== 'install') return notHere();
+          if (!packageService) return notHere();
+          // 1. Check existing receipts first so retries replay without extra
+          // Cloud reads.
+          const receiptState = await runs.receiptState({
+            kind: IMPORT,
+            context,
+            params,
+          });
+          // 2. For a fresh key, validate the local target BEFORE Cloud reads
+          // and complete capability preflight BEFORE admitting any receipt so
+          // transient read failures or desktop hand-offs never poison the
+          // shared ledger (CAN-9911 I-R2.3).
+          let prefetched:
+            | Awaited<ReturnType<typeof packageService.preflightInstallEntry>>
+            | undefined;
+          if (receiptState === 'none') {
+            let targetLocalId: string | undefined;
+            if ('entryId' in params.target) {
+              const id = storeIdOf(params.target.entryId);
+              const existing = await readStored(options.store, id);
+              if (existing === null) {
+                throw new CanopyOperationError({
+                  kind: 'not_found',
+                  code: CATALOG_COLLECTION_ERROR_CODES.entryNotFound,
+                  message: 'Collection not found.',
+                  retry: { kind: 'never' },
+                });
+              }
+              if (existing === UNREADABLE) {
+                throw new CanopyOperationError({
+                  kind: 'failed_precondition',
+                  code: CATALOG_COLLECTION_ERROR_CODES.entryUnreadable,
+                  message: "This collection's stored copy can't be read.",
+                  retry: { kind: 'never' },
+                });
+              }
+              if (existing.revision !== params.target.expectedRevision) {
+                throw new CanopyOperationError({
+                  kind: 'conflict',
+                  code: CATALOG_COLLECTION_ERROR_CODES.revisionConflict,
+                  message: 'Collection changed. Reload it before installing.',
+                  details: { currentRevision: existing.revision },
+                  retry: { kind: 'never' },
+                });
+              }
+              targetLocalId = id;
+            }
+            prefetched = await packageService.preflightInstallEntry(
+              {
+                remoteId: params.remoteId,
+                fromPublicShare: params.fromPublicShare,
+                expectedContentHash: params.expectedContentHash,
+                package: params.package,
+                ...(targetLocalId !== undefined ? { targetLocalId } : {}),
+              },
+              context,
+            );
+          }
+          const importHandlers = createCoreCollectionEntryHandlers({
+            host: {
+              ...base,
+              read: async (id) => {
+                const stored = await readStored(options.store, id);
+                if (stored === null) return { status: 'missing' };
+                if (stored === UNREADABLE) return { status: 'unreadable' };
+                const entry = projected(stored);
+                return entry === null
+                  ? { status: 'unreadable' }
+                  : { status: 'found', entry };
+              },
+              install: (request) => {
+                if (!prefetched) {
+                  throw new CanopyOperationError({
+                    kind: 'unavailable',
+                    code: CATALOG_COLLECTION_ERROR_CODES.remoteUnavailable,
+                    message:
+                      'Collection entry import preflight did not complete.',
+                    retry: { kind: 'same_idempotency_key' },
+                  });
+                }
+                return packageService.installEntry(
+                  request,
+                  context,
+                  prefetched,
+                );
+              },
+            },
+            runs,
+            installed: () => installed(context),
+          });
+          return importHandlers.instructions[IMPORT](params, context);
+        },
+        'core.catalog.skill.package.install': async (params, context) => {
+          if (!context.lease || !provenDesktop(context))
+            throw refuse('permission_denied', 'Skill install unavailable');
+          if (!packageService) return notHere();
+          return packageService.installSkillPackage(params, context);
+        },
+        [PACKAGE_INSTALL]: async (params, context) => {
+          assertPeer(context);
+          if (!packageService) return notHere();
+          return packageService.installPackage(params, context);
+        },
+        [APPLY_SHARED_UPDATE]: async (params, context) => {
+          assertPeer(context);
+          if (!packageService) return notHere();
+          return packageService.applySharedUpdate(params, context);
         },
       },
       streams: {},

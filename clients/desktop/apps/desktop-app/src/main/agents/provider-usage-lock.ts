@@ -1,50 +1,11 @@
-// One app-wide usage-limit lock per provider (CAN-9814).
-//
-// The latch in `ai-credits-quota-state.ts` stays the only record of whether a
-// provider is limited. This module owns what happens while it is set: one
-// usage check at the reported reset (plus a small jitter), then one every five
-// minutes until the limit clears, with at most one check in flight per
-// provider across the whole app. Every other caller (banner resume gates,
-// scheduled resumes, later Bot routines and chats) reads the lock's latest
-// result instead of making its own usage read.
-//
-// Every state change of the lock, and every latch write it makes, goes
-// through `transition`. Rules:
-// - 1, one clock: every reply, saved entry and joined check is judged by when
-//   its read started, through the latch's `acceptsObservation`: the newest
-//   limit and the last verified recovery refuse an older one. The lock keeps
-//   no clock of its own. A native account switch reaches it as the latch's
-//   `cleared` change. A routing or account change is not a barrier here
-//   (CAN-9837 owns it).
-// - 3, one surface: a check sets or extends Claude's limit only from Claude
-//   Code windows, the scope of the limit it locks.
-// - G: `gate` is the only place a check starts, so the automatic-read policy
-//   and the one `nextCheckAt` apply to timer, restart and reader
-//   checks alike, including readers queued behind an older check.
-// - W: a waiter looks again by `wakeBy` (just after the next check settles)
-//   or on `provider-clear`, never after a fixed sleep.
-// - A release is `verified` only through the latch's `reconciled` change (the
-//   canonical recovery check passed). Anything else, and every provider
-//   without such a read (Codex), releases unverified at the reset (or five
-//   minutes after the limit), so one waiting item tries first.
-// - A check that finds a later reset extends the latch's `resetsAt` too.
-//
-// A release emits one `provider-clear` event. The schedule is saved so a
-// restart resumes it without a burst of checks.
-
 import { readFile } from 'node:fs/promises';
 import { classifySubscriptionUsage } from '@canopy/desktop-shared/lib/subscription-usage';
 import type { ProviderUsageSummary } from '@canopy/desktop-shared/types';
+import type { UsageLockReply } from '@canopy/protocol/canopy-core';
 import {
-  acceptsObservation,
-  clearProviderQuotaReached,
-  isProviderQuotaReached,
-  markProviderQuotaReached,
-  peekProviderQuotaReached,
-  seedProviderQuotaRecovery,
-  startQuotaObservation,
-  subscribeProviderQuotaChanges,
-  type ProviderQuotaChange,
+  usageSnapshot,
+  observeUsageLock,
+  requestUsageLock,
   type QuotaObservation,
 } from './ai-credits-quota-state';
 import { peekNativeAccountKey } from './native-account-change';
@@ -63,10 +24,7 @@ const PROVIDERS: readonly UsageLockProvider[] = ['claude', 'codex'];
 export const USAGE_LOCK_CHECK_INTERVAL_MS = 5 * 60_000;
 /** How long a check's result answers every caller without another read. */
 export const USAGE_LOCK_RESULT_FRESH_MS = 5 * 60_000;
-/** A check at a reported reset waits 5–35 s past it. */
-const RESET_JITTER_MIN_MS = 5_000;
-const RESET_JITTER_SPAN_MS = 30_000;
-/** A check without a reply by then is an unknown outcome. */
+/** Bound the native read even if its underlying transport stalls. */
 const CHECK_TIMEOUT_MS = 30_000;
 /** A waiter looks again this long after a check starts: it has settled. */
 const CHECK_SETTLE_MS = CHECK_TIMEOUT_MS + 5_000;
@@ -166,43 +124,6 @@ export interface ProviderUsageLockDependencies {
   log: (message: string, context?: unknown) => void;
 }
 
-interface CheckResult {
-  /** When the read behind it started (rule 1). */
-  observed: QuotaObservation;
-  /**
-   * Whether the read behind it published the summary readers then see. An
-   * `unknown` reply, or one without its own read, speaks from the check's
-   * start, so it vouches for no summary's age (rule F).
-   */
-  published: boolean;
-  completedAt: number;
-  kind: UsageLockProbeResult['kind'];
-}
-
-type GateReason = 'scheduled' | 'read';
-
-interface Slot {
-  held: boolean;
-  reachedAt?: number;
-  resetsAt?: number;
-  /** The account the held limit was seen on, when known. */
-  account?: string;
-  nextCheckAt?: number;
-  timer?: ReturnType<typeof setTimeout>;
-  inFlight?: { check: QuotaObservation; promise: Promise<void> };
-  queued?: Promise<void>;
-  queuedRead?: boolean;
-  lastResult?: CheckResult;
-}
-
-/** Everything that can change a provider's lock; see `transition`. */
-type LockEvent =
-  | { type: 'restore'; saved: SavedProviderLock; known?: KnownAccount }
-  | { type: 'latch'; change: ProviderQuotaChange }
-  | { type: 'check-started'; startedAt: number }
-  | { type: 'result'; result: UsageLockProbeResult; check: QuotaObservation }
-  | { type: 'no-read' };
-
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
@@ -235,35 +156,45 @@ function parseSaved(value: unknown): SavedLocks {
   return saved;
 }
 
+// Only the native reader, timers and existing v2 schedule file live here.
+// The worker grants checks, judges observations and reports release events.
 export class ProviderUsageLock {
-  private readonly slots = new Map<UsageLockProvider, Slot>();
+  private readonly timers = new Map<
+    UsageLockProvider,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly probes = new Map<UsageLockProvider, Promise<void>>();
   private readonly clearListeners = new Set<
     (event: ProviderClearEvent) => void
   >();
-  private unsubscribeLatch: (() => void) | undefined;
-  private saveChain: Promise<void> = Promise.resolve();
+  private saveChain = Promise.resolve();
+  private unsubscribe: (() => void) | undefined;
   private stopped = false;
-
-  constructor(private readonly deps: ProviderUsageLockDependencies) {
-    for (const provider of PROVIDERS) this.slots.set(provider, { held: false });
-  }
-
-  /**
-   * Follow the latch, adopt a limit already recorded this session, then pick
-   * up the saved schedule. A limit recorded live wins over a saved one.
-   */
+  private loaded = false;
+  private saved = '';
+  constructor(private readonly deps: ProviderUsageLockDependencies) {}
   async start(): Promise<void> {
     this.stopped = false;
-    this.unsubscribeLatch ??= subscribeProviderQuotaChanges(
-      (provider, change) => {
-        if (provider === 'claude' || provider === 'codex')
-          this.transition(provider, { type: 'latch', change });
-      },
-    );
-    for (const provider of PROVIDERS) {
-      if (peekProviderQuotaReached(provider))
-        this.transition(provider, { type: 'latch', change: 'marked' });
-    }
+    this.unsubscribe ??= observeUsageLock((provider, reply) => {
+      if (provider !== 'claude' && provider !== 'codex') return;
+      this.arm(provider);
+      if (this.loaded) this.persist();
+      if (reply.released)
+        for (const listener of this.clearListeners) {
+          try {
+            listener({ provider, ...reply.released });
+          } catch (error) {
+            this.deps.log(
+              'usage-limit lock: provider-clear listener failed',
+              error,
+            );
+          }
+        }
+    });
+    await this.restore();
+  }
+  async restore(): Promise<void> {
+    await this.saveChain;
     const [saved, known] = await Promise.all([
       this.deps.load().catch((error: unknown): SavedLocks => {
         this.deps.log('usage-limit lock: saved schedule unreadable', error);
@@ -271,64 +202,52 @@ export class ProviderUsageLock {
       }),
       this.deps.loadAccounts().catch((): KnownAccounts => ({})),
     ]);
-    if (this.stopped) return;
-    let restored = false;
     for (const provider of PROVIDERS) {
-      // The durable barriers, whether or not the account tracking's own
-      // startup seed has read them yet (rule 1: restore after a recovery or
-      // an account change recorded before the restart).
-      const record = known[provider];
-      if (record) seedProviderQuotaRecovery(provider, record);
-      const entry = saved[provider];
-      if (!entry || this.slot(provider).held) continue;
-      this.transition(provider, {
-        type: 'restore',
-        saved: entry,
-        known: known[provider],
-      });
-      restored = true;
+      if (this.stopped) return;
+      await requestUsageLock(
+        provider,
+        {
+          kind: 'restore',
+          saved: this.loaded ? usageSnapshot(provider)?.held : saved[provider],
+          known: known[provider],
+        },
+        this.deps.currentAccount(provider),
+      );
     }
-    if (restored) this.persist();
+    if (this.stopped) return;
+    this.loaded = true;
+    this.persist();
   }
-
   stop(): void {
     this.stopped = true;
-    this.unsubscribeLatch?.();
-    this.unsubscribeLatch = undefined;
-    for (const slot of this.slots.values()) {
-      if (slot.timer) clearTimeout(slot.timer);
-      slot.timer = undefined;
-    }
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
   }
-
   getState(provider: UsageLockProvider): ProviderUsageLockState {
-    const slot = this.slot(provider);
+    const snapshot = usageSnapshot(provider);
+    const held = snapshot?.held;
     return {
       provider,
-      locked: slot.held || this.latchActive(provider),
-      ...(slot.held && slot.resetsAt !== undefined
-        ? { resetsAt: slot.resetsAt }
+      locked: held !== undefined,
+      checking: snapshot?.checking ?? false,
+      ...(held?.resetsAt !== undefined ? { resetsAt: held.resetsAt } : {}),
+      ...(snapshot?.lastCheckedAt !== undefined
+        ? { lastCheckedAt: snapshot.lastCheckedAt }
         : {}),
-      ...(slot.held && slot.nextCheckAt !== undefined
-        ? { nextCheckAt: slot.nextCheckAt }
-        : {}),
-      checking: slot.inFlight !== undefined,
-      ...(slot.lastResult
-        ? { lastCheckedAt: slot.lastResult.completedAt }
-        : {}),
-      ...(slot.held
+      ...(held
         ? {
+            nextCheckAt: held.nextCheckAt,
             wakeBy:
               Math.max(
                 this.deps.now(),
-                slot.inFlight ? 0 : (slot.nextCheckAt ?? 0),
+                snapshot?.checking ? 0 : held.nextCheckAt,
               ) + CHECK_SETTLE_MS,
           }
         : {}),
     };
   }
-
-  /** One event per release. Subscribers must be idempotent. */
   subscribeProviderClear(
     listener: (event: ProviderClearEvent) => void,
   ): () => void {
@@ -337,379 +256,86 @@ export class ProviderUsageLock {
       this.clearListeners.delete(listener);
     };
   }
-
-  /**
-   * Whether the latest check still answers for this provider: under five
-   * minutes old, and its read is still accepted for what it found (rule 1):
-   * a limit found after the last recovery, anything else after the newest
-   * limit. With `maxAgeMs` (rule F), it must also have published the
-   * summary from a read that started less than that long ago, so the summary
-   * is at least that fresh.
-   */
   isResultFresh(provider: UsageLockProvider, maxAgeMs?: number): boolean {
-    const result = this.slot(provider).lastResult;
+    const state = usageSnapshot(provider);
     const now = this.deps.now();
     return (
-      result !== undefined &&
-      now - result.completedAt < USAGE_LOCK_RESULT_FRESH_MS &&
+      state?.freshUntil !== undefined &&
+      now < state.freshUntil &&
       (maxAgeMs === undefined ||
-        (result.published && now - result.observed.startedAt < maxAgeMs)) &&
-      acceptsObservation(
-        provider,
-        result.kind === 'limited' ? 'set' : 'release',
-        result.observed,
-      )
+        (state.publishedAt !== undefined && now - state.publishedAt < maxAgeMs))
     );
   }
-
-  /**
-   * A caller that needs the provider's usage: reuse the fresh result, else
-   * pass the gate (rule G). While the lock is held that joins the current
-   * check or runs the scheduled one once it is due, and otherwise returns
-   * at once with the latest result; the caller looks again by `wakeBy`. The
-   * read updates the observability summary the caller then reads.
-   *
-   * Rule F: the caller owns freshness. A caller that judges the summary
-   * against its own window passes it as `maxAgeMs`; an older result then
-   * goes through the gate too, which joins a check in flight rather than
-   * starting a second read.
-   */
-  async readThroughLock(
+  readThroughLock(
     provider: UsageLockProvider,
     options: ReadThroughLockOptions = {},
   ): Promise<void> {
-    if (this.isResultFresh(provider, options.maxAgeMs)) return;
-    await this.gate(provider, 'read');
+    return this.gate(provider, false, options.maxAgeMs);
   }
-
-  /**
-   * The latch's limit without evicting an expired one: `getState` has no side
-   * effects.
-   */
-  private latchActive(provider: UsageLockProvider): boolean {
-    const latch = peekProviderQuotaReached(provider);
-    return (
-      latch !== undefined &&
-      (latch.resetsAt === undefined || this.deps.now() < latch.resetsAt)
-    );
-  }
-
-  private slot(provider: UsageLockProvider): Slot {
-    let slot = this.slots.get(provider);
-    if (!slot) {
-      slot = { held: false };
-      this.slots.set(provider, slot);
-    }
-    return slot;
-  }
-
-  private jitter(): number {
-    return (
-      RESET_JITTER_MIN_MS +
-      Math.floor(this.deps.random() * RESET_JITTER_SPAN_MS)
-    );
-  }
-
-  /** When a lock with no verifying read may release unverified. */
-  private noReadReleaseAt(slot: Slot, now: number): number {
-    return (
-      slot.resetsAt ?? (slot.reachedAt ?? now) + USAGE_LOCK_CHECK_INTERVAL_MS
-    );
-  }
-
-  /**
-   * The lock's only state transition. Latch writes the lock makes happen
-   * here too, each judged by the latch (rule 1).
-   */
-  private transition(provider: UsageLockProvider, event: LockEvent): void {
-    const slot = this.slot(provider);
-    const now = this.deps.now();
-    switch (event.type) {
-      case 'restore': {
-        const { saved, known } = event;
-        const account = this.deps.currentAccount(provider) ?? known?.accountKey;
-        // A saved limit from another account, one seen at or before the
-        // recorded account change (as the pipeline reason replay checks), or
-        // one that started before the last verified recovery (rule 1), is
-        // not restored.
-        if (
-          (saved.account !== undefined &&
-            account !== undefined &&
-            saved.account !== account) ||
-          (known?.changedAt !== undefined &&
-            saved.reachedAt <= known.changedAt) ||
-          !acceptsObservation(
-            provider,
-            'set',
-            startQuotaObservation(saved.reachedAt),
-          )
-        ) {
-          this.deps.log(
-            `usage-limit lock: ${provider} dropped a saved limit from another account, before an account change or before a recovery`,
+  private arm(provider: UsageLockProvider, retry = false): void {
+    clearTimeout(this.timers.get(provider));
+    const snapshot = usageSnapshot(provider);
+    if (!snapshot?.held || this.stopped) return;
+    const delay =
+      retry || snapshot.checking
+        ? CHECK_SETTLE_MS
+        : Math.min(
+            MAX_TIMER_MS,
+            Math.max(0, snapshot.held.nextCheckAt - this.deps.now()),
           );
-          return;
-        }
-        slot.held = true;
-        slot.reachedAt = saved.reachedAt;
-        slot.resetsAt = saved.resetsAt;
-        slot.account = saved.account;
-        // A due check waits a jitter past startup, so a restart makes one
-        // check per provider, not one per waiting item.
-        slot.nextCheckAt = Math.max(saved.nextCheckAt, now + this.jitter());
-        if (saved.resetsAt === undefined || saved.resetsAt > now)
-          markProviderQuotaReached(
-            provider,
-            saved.resetsAt,
-            startQuotaObservation(saved.reachedAt),
-          );
-        this.arm(provider);
-        this.deps.log(`usage-limit lock: ${provider} restored`, {
-          resetsAt: saved.resetsAt,
-          nextCheckAt: slot.nextCheckAt,
-        });
-        return;
-      }
-      case 'latch':
-        switch (event.change) {
-          case 'marked': {
-            const latch = peekProviderQuotaReached(provider);
-            if (!latch) return;
-            const wasHeld = slot.held;
-            const resetChanged = slot.resetsAt !== latch.resetsAt;
-            // A new limit: reads started before it no longer answer, by the
-            // latch's newest-limit barrier.
-            if (!wasHeld || slot.reachedAt !== latch.reachedAt)
-              slot.account =
-                this.deps.currentAccount(provider) ??
-                (wasHeld ? slot.account : undefined);
-            slot.held = true;
-            slot.reachedAt = latch.reachedAt;
-            slot.resetsAt = latch.resetsAt;
-            if (wasHeld && !resetChanged && slot.nextCheckAt !== undefined) {
-              this.persist();
-              return;
-            }
-            this.plan(
-              provider,
-              latch.resetsAt !== undefined
-                ? Math.max(latch.resetsAt, now) + this.jitter()
-                : now + USAGE_LOCK_CHECK_INTERVAL_MS,
-            );
-            return;
-          }
-          case 'reconciled':
-            // The canonical recovery check passed for a read that started
-            // after the newest limit (rule 1).
-            this.release(provider, true);
-            return;
-          case 'cleared':
-            // An explicit invalidation: a native account switch releases the
-            // lock, with or without a latch entry left to clear.
-            this.release(provider, false);
-            return;
-          case 'expired':
-            // The reset passed. The planned check at the reset confirms it
-            // before waiting work wakes.
-            return;
-        }
-        return;
-      case 'check-started':
-        // The default next step; the check's result may move it.
-        if (slot.held)
-          this.plan(provider, event.startedAt + USAGE_LOCK_CHECK_INTERVAL_MS);
-        return;
-      case 'no-read': {
-        if (!slot.held) return;
-        const releaseAt = this.noReadReleaseAt(slot, now);
-        if (now >= releaseAt) {
-          this.deps.log(
-            `usage-limit lock: ${provider} automatic usage reads are off; releasing at the reset`,
-          );
-          this.releaseUnverified(provider);
-        } else this.plan(provider, releaseAt);
-        return;
-      }
-      case 'result':
-        this.applyResult(provider, event, now);
-        return;
-    }
-  }
-
-  private applyResult(
-    provider: UsageLockProvider,
-    event: Extract<LockEvent, { type: 'result' }>,
-    now: number,
-  ): void {
-    const slot = this.slot(provider);
-    const { result } = event;
-    const observed =
-      result.kind === 'unknown'
-        ? event.check
-        : (result.observed ?? event.check);
-    // Rule 1: a reply whose read started before a barrier for what it found
-    // changes nothing; the newer limit or the recovery already planned the
-    // next step.
-    if (
-      !acceptsObservation(
-        provider,
-        result.kind === 'limited' ? 'set' : 'release',
-        observed,
-      )
-    ) {
-      this.deps.log(
-        `usage-limit lock: ${provider} ignored a reply from before a newer limit or a recovery`,
-      );
-      return;
-    }
-    this.deps.log(`usage-limit lock: ${provider} check found ${result.kind}`);
-    const published =
-      result.kind !== 'unknown' && result.observed !== undefined;
-    const record = (): void => {
-      slot.lastResult = {
-        observed,
-        published,
-        completedAt: now,
-        kind: result.kind,
-      };
-    };
-    if (!slot.held) {
-      record();
-      return;
-    }
-    // Evicts an entry whose reset has passed.
-    const latch = isProviderQuotaReached(provider)
-      ? peekProviderQuotaReached(provider)
-      : undefined;
-    let releaseNow = false;
-    switch (result.kind) {
-      case 'limited': {
-        const resetsAt =
-          result.resetsAt !== undefined && result.resetsAt > now
-            ? result.resetsAt
-            : undefined;
-        // Set the latch again past its reset, and extend it when the read
-        // found a later reset, so routing and the lock agree.
-        if (
-          !latch ||
-          (resetsAt !== undefined &&
-            (latch.resetsAt === undefined || resetsAt > latch.resetsAt))
-        )
-          markProviderQuotaReached(provider, resetsAt, observed);
-        break;
-      }
-      case 'unknown':
-        break;
-      case 'available':
-      case 'unverifiable':
-        // Not verified: a verified recovery already released the lock through
-        // `reconciled`. Only at the reset, or five minutes after a limit
-        // without one: a check never releases early on no evidence.
-        releaseNow = now >= this.noReadReleaseAt(slot, now);
-        break;
-    }
-    // After any latch extension, so the result answers for the limit it saw.
-    record();
-    if (releaseNow) {
-      this.releaseUnverified(provider);
-      return;
-    }
-    // Before a known reset, the next check is at the reset.
-    if (slot.held && slot.resetsAt !== undefined && slot.resetsAt > now)
-      this.plan(provider, slot.resetsAt + this.jitter());
-  }
-
-  private plan(provider: UsageLockProvider, at: number): void {
-    const slot = this.slot(provider);
-    slot.nextCheckAt = at;
-    this.arm(provider);
-    this.persist();
-  }
-
-  private arm(provider: UsageLockProvider): void {
-    const slot = this.slot(provider);
-    if (slot.timer) clearTimeout(slot.timer);
-    slot.timer = undefined;
-    if (!slot.held || slot.nextCheckAt === undefined || this.stopped) return;
-    const delay = Math.min(
-      Math.max(0, slot.nextCheckAt - this.deps.now()),
-      MAX_TIMER_MS,
-    );
-    slot.timer = setTimeout(() => {
-      slot.timer = undefined;
-      void this.gate(provider, 'scheduled');
+    const timer = setTimeout(() => {
+      void this.gate(provider, true);
     }, delay);
-    slot.timer.unref?.();
+    timer.unref?.();
+    this.timers.set(provider, timer);
   }
-
-  /**
-   * Rule G: the only place a check starts. A check in flight that started
-   * after the newest limit is joined; an older one is
-   * waited out (rule 1), then every
-   * caller that arrived meanwhile comes back through here once. While the
-   * lock is held a check starts only when `nextCheckAt` is due, and reads
-   * only when the automatic-call policy allows. While it is not, a reader's
-   * on-demand read keeps its earlier behaviour.
-   */
-  private gate(provider: UsageLockProvider, reason: GateReason): Promise<void> {
-    const slot = this.slot(provider);
-    if (this.stopped) return Promise.resolve();
-    const inFlight = slot.inFlight;
-    if (inFlight) {
-      // Rule 1: a check started after the newest limit answers for now; an
-      // older one is waited out.
-      if (acceptsObservation(provider, 'release', inFlight.check))
-        return inFlight.promise;
-      slot.queuedRead ||= reason === 'read';
-      slot.queued ??= inFlight.promise.then(() => {
-        const queuedReason: GateReason = slot.queuedRead ? 'read' : reason;
-        slot.queued = undefined;
-        slot.queuedRead = false;
-        return this.gate(provider, queuedReason);
-      });
-      return slot.queued;
-    }
-    if (!slot.held)
-      return reason === 'read'
-        ? this.startCheck(provider, reason)
-        : Promise.resolve();
-    if (slot.nextCheckAt === undefined) return Promise.resolve();
-    if (this.deps.now() < slot.nextCheckAt) {
-      this.arm(provider);
-      return Promise.resolve();
-    }
-    if (!this.deps.allowsAutomaticRead()) {
-      this.transition(provider, { type: 'no-read' });
-      return Promise.resolve();
-    }
-    return this.startCheck(provider, reason);
-  }
-
-  /** Starts one check; only `gate` calls this. */
-  private startCheck(
+  private async gate(
     provider: UsageLockProvider,
-    reason: GateReason,
+    scheduled: boolean,
+    maxAgeMs?: number,
   ): Promise<void> {
-    const slot = this.slot(provider);
-    const check = startQuotaObservation(this.deps.now());
-    this.deps.log(`usage-limit lock: ${provider} check (${reason})`);
-    this.transition(provider, {
-      type: 'check-started',
+    if (this.stopped) return;
+    try {
+      const reply = await requestUsageLock(provider, {
+        kind: 'check',
+        scheduled,
+        maxAgeMs,
+        automatic: this.deps.allowsAutomaticRead(),
+      });
+      if (reply.check) {
+        const probe = this.probe(provider, reply.check);
+        this.probes.set(provider, probe);
+        try {
+          await probe;
+        } finally {
+          if (this.probes.get(provider) === probe) this.probes.delete(provider);
+        }
+      } else if (reply.checking) {
+        const prior = this.probes.get(provider);
+        if (prior) {
+          await prior;
+          if (reply.retryAfterCheck)
+            await this.gate(provider, scheduled, maxAgeMs);
+        }
+      }
+    } catch (error) {
+      this.deps.log('usage-limit lock: check failed', error);
+      this.arm(provider, true);
+    }
+  }
+  private async probe(
+    provider: UsageLockProvider,
+    check: NonNullable<UsageLockReply['check']>,
+  ): Promise<void> {
+    const result = await this.runProbe(provider, {
       startedAt: check.startedAt,
     });
-    const promise = this.runProbe(provider, check)
-      .then((result) => {
-        this.transition(provider, { type: 'result', result, check });
-      })
-      .catch((error: unknown) => {
-        this.deps.log(`usage-limit lock: ${provider} check failed`, error);
-      })
-      .finally(() => {
-        if (slot.inFlight?.promise === promise) slot.inFlight = undefined;
-      });
-    slot.inFlight = { check, promise };
-    return promise;
+    await requestUsageLock(
+      provider,
+      { kind: 'settle', token: check.token, result },
+      this.deps.currentAccount(provider),
+    );
   }
-
   private async runProbe(
     provider: UsageLockProvider,
     check: QuotaObservation,
@@ -734,69 +360,22 @@ export class ProviderUsageLock {
     }
   }
 
-  /**
-   * Release without a verifying read. The latch clears first, so a
-   * `provider-clear` listener already routes to the provider.
-   */
-  private releaseUnverified(provider: UsageLockProvider): void {
-    clearProviderQuotaReached(provider);
-    this.release(provider, false);
-  }
-
-  private release(provider: UsageLockProvider, verified: boolean): void {
-    const slot = this.slot(provider);
-    if (!slot.held) return;
-    slot.held = false;
-    if (slot.timer) clearTimeout(slot.timer);
-    slot.timer = undefined;
-    slot.nextCheckAt = undefined;
-    slot.resetsAt = undefined;
-    slot.reachedAt = undefined;
-    slot.account = undefined;
-    this.persist();
-    const event: ProviderClearEvent = {
-      provider,
-      releasedAt: this.deps.now(),
-      verified,
-    };
-    this.deps.log(`usage-limit lock: ${provider} released`, { verified });
-    for (const listener of [...this.clearListeners]) {
-      try {
-        listener(event);
-      } catch (error) {
-        this.deps.log(
-          'usage-limit lock: provider-clear listener failed',
-          error,
-        );
-      }
-    }
-  }
-
   private persist(): void {
     const locks: SavedLocks = {};
     for (const provider of PROVIDERS) {
-      const slot = this.slot(provider);
-      if (
-        !slot.held ||
-        slot.reachedAt === undefined ||
-        slot.nextCheckAt === undefined
-      )
-        continue;
-      locks[provider] = {
-        reachedAt: slot.reachedAt,
-        nextCheckAt: slot.nextCheckAt,
-        ...(slot.resetsAt !== undefined ? { resetsAt: slot.resetsAt } : {}),
-        ...(slot.account !== undefined ? { account: slot.account } : {}),
-      };
+      const held = usageSnapshot(provider)?.held;
+      if (held) locks[provider] = held;
     }
+    const key = JSON.stringify(locks);
+    if (key === this.saved) return;
+    this.saved = key;
     this.saveChain = this.saveChain
       .then(() => this.deps.save(locks))
       .catch((error: unknown) => {
+        this.saved = '';
         this.deps.log('usage-limit lock: saving the schedule failed', error);
       });
   }
-
-  /** Test seam: wait for queued saves. */
   whenSaved(): Promise<void> {
     return this.saveChain;
   }
@@ -946,10 +525,27 @@ export function getProviderUsageLock(): ProviderUsageLock {
 /** Start the app's lock (main startup). Returns its disposer. */
 export function startProviderUsageLock(): () => void {
   const current = getProviderUsageLock();
-  started = current.start().catch((error: unknown) => {
-    logMainProcessWarn('usage-limit lock: start failed', error);
-  });
-  return () => current.stop();
+  let disposed = false;
+  let unsubscribe: (() => void) | undefined;
+  const reportFailure = (error: unknown): void => {
+    logMainProcessWarn('usage-limit lock: restore failed', error);
+  };
+  started = import('./daemon-usage-lock-route')
+    .then(({ onUsageLockLease }) => {
+      if (disposed) return;
+      // A replacement daemon starts cold. Re-present the confirmed schedule and
+      // account barriers. Repeated restores on the same daemon are idempotent.
+      unsubscribe = onUsageLockLease(() => {
+        started = started?.then(() => current.restore()).catch(reportFailure);
+      });
+      return current.start();
+    })
+    .catch(reportFailure);
+  return () => {
+    disposed = true;
+    unsubscribe?.();
+    current.stop();
+  };
 }
 
 /**

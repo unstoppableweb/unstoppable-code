@@ -1,3 +1,9 @@
+import type * as GitProvisioningFixture from './fixtures/git-provisioning';
+jest.mock('../canopy-runtime/daemon-git-provisioning-route', () =>
+  jest.requireActual<typeof GitProvisioningFixture>(
+    './fixtures/git-provisioning',
+  ),
+);
 // CAN-4096 Capture (CAN-7937): create and import on the unchanged handlers,
 // before they move into core. Real data root, W5 commit log (Electron-main
 // rows), Git and clone-job registry; IPC registration, observability and
@@ -439,6 +445,7 @@ function installDaemonLedgerSpy(): {
                 manifest: {
                   has: (_kind: string, name: string): boolean =>
                     name === 'core.workspace.externalProjectLedger.read' ||
+                    name === 'core.workspace.externalProjectLedger.import' ||
                     name === 'core.workspace.externalProjectLedger.mutate',
                 },
                 query: (
@@ -599,7 +606,7 @@ beforeEach(() => {
 // CAN-9252: the window's archive lock reaches its owner through
 // `core.archive.container.update`, as restore does (W7b-2a). The IPC answer,
 // the manifest bytes and main's effects stay what the direct call gives.
-describe('archived container lock through core.archive.container.update (CAN-9252)', () => {
+describe('archived container lock through core.archive.container.update and core.archive.container.setLocked (CAN-9252)', () => {
   type ArchivedContainerManifestV1 =
     LockSharedTypes.ArchivedContainerManifestV1;
   const { registerArchivedContainerHandlers } = jest.requireActual<
@@ -1463,6 +1470,93 @@ test('script detection is notified after each code-project create, never for a C
   ]);
 });
 
+test('temporary selection skips live and journaled cloud project IDs and never falls back to a local create', async () => {
+  const service = await import('../lib/workspace-service');
+  const route = await import('../lib/daemon-worktree-settings-route');
+  const name = 'Cloud hold selection';
+  const live = await service.holdAvailableWorkspaceId(name);
+  const journal = service.registerWorkspaceIdentityHolder(() =>
+    Promise.resolve([live.workspaceId + '-2']),
+  );
+  const instruction = jest.fn().mockRejectedValue(new Error('lost answer'));
+  const unregister = route.registerDaemonWorktreeSettingsRoute(
+    route.createDaemonWorktreeSettingsRoute({
+      platform: 'win32',
+      session: () =>
+        Promise.resolve({
+          instruction,
+          signal: new AbortController().signal,
+          manifest: { has: (): boolean => true },
+        }),
+      unreachableReason: () => null,
+      readWorktreeRevision: () => Promise.resolve(null),
+    }),
+  );
+  try {
+    const repos = [{ name, path: dir }];
+    const before = indexIds();
+    await expect(
+      ipc(IPC_CHANNELS.workspaceCreateTemporaryFromRepos, { repos }),
+    ).rejects.toBeDefined();
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(instruction.mock.calls[0]).toMatchObject([
+      'core.workspace.create',
+      {
+        name,
+        temporary: true,
+        source: { kind: 'local_repository', workspaceKind: 'multi_repo' },
+      },
+      {
+        metadata: {
+          temporaryRepositorySelection: {
+            proposedId: live.workspaceId + '-3',
+            repos,
+          },
+        },
+      },
+    ]);
+    expect(indexIds()).toEqual(before);
+  } finally {
+    unregister();
+    live.release();
+    journal();
+  }
+});
+
+test('the ad hoc join IPC uses core.workspace.adhocMultiRepoJoinOptions.list even when there are no local candidates', async () => {
+  const access =
+    await import('../canopy-runtime/electron-daemon-adhoc-join-access');
+  const options = [
+    {
+      id: 'saved',
+      name: 'Saved',
+      color: 'blue',
+      isMultiRepo: true,
+      repoCount: 2,
+      temporary: false,
+    },
+  ];
+  const query = jest
+    .spyOn(access, 'queryDaemonAdhocMultiRepoJoinOptions')
+    .mockResolvedValue({ options });
+  try {
+    await expect(
+      ipc(IPC_CHANNELS.workspaceListAdhocMultiRepoJoinOptions, {
+        sourceWorkspaceId: 'source',
+      }),
+    ).resolves.toEqual({ options });
+    expect(query).toHaveBeenCalledWith('source');
+    query.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      ipc(IPC_CHANNELS.workspaceListAdhocMultiRepoJoinOptions, {
+        sourceWorkspaceId: 'source',
+      }),
+    ).rejects.toThrow('offline');
+  } finally {
+    query.mockRestore();
+  }
+});
+
 test('CAN-8697: a symlink, trailing-slash or `..` form of a tracked repository is already tracked, and adding it again creates nothing', async () => {
   const repository = (name: string): string => {
     const path = join(dir, 'aliases', name);
@@ -1802,6 +1896,53 @@ function writeRollout(codexHome: string, id: string, cwd: string): string {
   writeFileSync(file, records.map((r) => `${JSON.stringify(r)}\n`).join(''));
   return file;
 }
+
+test('external import refuses an unanswered selection before registration and sends only scan facts through the import instruction', async () => {
+  const { calls } = installDaemonLedgerSpy();
+  registerExternalProjectHandlers();
+  const folder = realpathSync(
+    mkdtempSync(join(homedir(), '.canopy-import-route-')),
+  );
+  try {
+    const scan = await discoverExternalProjects({
+      providers: [],
+      customRoots: [folder],
+    });
+    const candidate = scan.candidates.find((item) => item.rootPath === folder);
+    if (!candidate) throw new Error('Missing selected project');
+    const request = {
+      scanId: scan.scanId,
+      selections: [{ candidateId: candidate.id, importChats: false }],
+    };
+    const before = indexIds();
+    ledgerInstructionHook = (): Promise<never> =>
+      Promise.reject(new Error('Disconnected'));
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsImport, request),
+    ).resolves.toMatchObject({
+      results: [{ status: 'failed', retryable: true }],
+    });
+    expect(indexIds()).toEqual(before);
+    ledgerInstructionHook = undefined;
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsImport, request),
+    ).resolves.toMatchObject({
+      results: [{ status: 'imported', workspaceType: 'cowork' }],
+    });
+    const steps = calls.filter(
+      (entry) => entry.name === 'core.workspace.externalProjectLedger.import',
+    );
+    expect(steps.map(({ params }) => params)).toMatchObject([
+      { action: { kind: 'select', candidateId: candidate.id } },
+      { action: { kind: 'select', candidateId: candidate.id } },
+      { action: { kind: 'recordImport', workspaceType: 'cowork' } },
+    ]);
+    expect(JSON.stringify(steps)).not.toContain(folder);
+  } finally {
+    ledgerInstructionHook = undefined;
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
 
 // Chosen folders live outside the OS-temp roots discovery excludes.
 test('external import registers a Git folder without a manifest and a plain folder as Cowork, keeps the new worktree and rolls back the empty Work Entry', async () => {
@@ -3267,15 +3408,16 @@ describe('external chat import destination and ledger room (CAN-9912 L6)', () =>
       ]);
     };
     const ledgerModule = await import('../external-projects/ledger');
-    const realRecord = ledgerModule.recordExternalProjectImport;
+    const realRecord = ledgerModule.runExternalProjectImportStep;
     let startRecord = (): void => undefined;
     const recordStarted = new Promise<void>((resolve) => {
       startRecord = resolve;
     });
     const recordSpy = jest
-      .spyOn(ledgerModule, 'recordExternalProjectImport')
+      .spyOn(ledgerModule, 'runExternalProjectImportStep')
       .mockImplementation((args) => {
-        if (args.candidateId === latecomerId) startRecord();
+        if (args.kind === 'recordImport' && args.candidateId === latecomerId)
+          startRecord();
         return realRecord(args);
       });
     let held: ExternalProjectImportItemResult | undefined;
@@ -3423,6 +3565,82 @@ describe('external chat import destination and ledger room (CAN-9912 L6)', () =>
     ];
     expect(Object.keys(recorded?.sessions ?? {})).toHaveLength(1);
   });
+
+  test.each(['empty', 'destination', 'session'] as const)(
+    're-adding a removed project imports chats only with an empty prior record (%s)',
+    async (prior) => {
+      const folder = project(`readded-${prior}`);
+      // Import uses the provider's name, while Add from folder uses the
+      // basename. With the same name both can reuse the deleted project's ID.
+      writeFileSync(
+        join(fixture, 'codex', '.codex-global-state.json'),
+        JSON.stringify({
+          'local-projects': {
+            original: { name: `original-${prior}`, rootPaths: [folder] },
+          },
+        }),
+      );
+      const { candidateId, result } = await importOnce(folder, false);
+      expect(result.status).toBe('imported');
+      if (prior === 'destination')
+        await store.mutate({
+          kind: 'recordChatDestination',
+          candidateId,
+          worktreeId: 'old-entry',
+          at: '2026-12-20T01:00:00.000Z',
+        });
+      if (prior === 'session')
+        await store.mutate({
+          kind: 'recordSessionImports',
+          candidateId,
+          sessions: [
+            { sessionId: 'old', chatId: 'chat', worktreeId: 'old-entry' },
+          ],
+        });
+      await ipc(IPC_CHANNELS.workspaceDelete, {
+        workspaceId: result.workspaceId,
+      });
+      expect(indexIds()).not.toContain(result.workspaceId);
+      const added = await ipc(IPC_CHANNELS.workspaceAddFromFolder, {
+        repoPath: folder,
+      });
+      if (!isRecord(added) || typeof added.id !== 'string')
+        throw new Error('Expected a re-added project');
+      expect(added.id).not.toBe(result.workspaceId);
+      const before = (await readExternalProjectImportLedger()).imports[
+        candidateId
+      ];
+      expect(before?.workspaceId).toBe(result.workspaceId);
+
+      const imported = await importOnce(folder);
+      const entry = (await readExternalProjectImportLedger()).imports[
+        candidateId
+      ];
+      expect(imported.result.workspaceId).toBe(added.id);
+      if (prior !== 'empty') {
+        expect(imported.result).toMatchObject({
+          chatsImported: 0,
+          chatsSkipped: 1,
+          retryable: false,
+        });
+        expect(imported.result.message).toContain('another project');
+        expect(entry).toEqual(before);
+        return;
+      }
+      expect(imported.result).toMatchObject({
+        chatsImported: 1,
+        retryable: false,
+      });
+      expect(entry?.workspaceId).toBe(added.id);
+      const destination = entry?.chatWorktreeId ?? '';
+      expect(await listWorkEntryIds(added.id)).toContain(destination);
+      const { tabs } = await readChatTabsFile(added.id, destination);
+      expect(tabs).toHaveLength(1);
+      expect(Object.values(entry?.sessions ?? {})).toMatchObject([
+        { chatId: tabs[0].id, worktreeId: destination },
+      ]);
+    },
+  );
 
   test('an already-tracked project keeps its provisional entry when a rollback keeps the recorded Work Entry, so a Retry lands there', async () => {
     const constructionGate =

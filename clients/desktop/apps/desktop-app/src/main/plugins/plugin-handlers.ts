@@ -183,7 +183,10 @@ import {
   parseRoutedSharedPluginPublicShare,
   routeSharedPluginLane,
 } from './routed-plugin-result';
-import { analyzeSubjectCapabilityPackage } from '../pipelines/pipeline-package-service';
+import {
+  analyzeSubjectPackageOnDaemon,
+  beginSubjectPackageAnalysis,
+} from '../pipelines/subject-package-analysis';
 import type { PipelinePackageAnalysisSummary } from '@canopy/execution-engine/types/pipeline';
 import {
   failClosedForSender,
@@ -972,8 +975,10 @@ async function installCompanions(
   mode: InstallItemForHarnessesRequest['mode'],
   remote: boolean,
   origin: PluginWriteOrigin,
-  /** When the item's Add began (CAN-9911). */
+  /** When the item's Add was admitted, unadjusted: the copies' own writes (CAN-9911). */
   startedAt: string,
+  /** The item's own `startedAt`, floored past its last forget: its link writes. */
+  itemStartedAt: string,
 ): Promise<CompanionInstallResult> {
   const inFlight: string[] = [];
   // Every selected copy reports once; anything not settled below failed.
@@ -991,6 +996,7 @@ async function installCompanions(
       remote,
       origin,
       startedAt,
+      itemStartedAt,
       inFlight,
       outcomes,
     );
@@ -1020,6 +1026,7 @@ async function installAndLinkCompanions(
   remote: boolean,
   origin: PluginWriteOrigin,
   startedAt: string,
+  itemStartedAt: string,
   /** The copies this Add marked in flight; the caller ends them. */
   inFlight: string[],
   /** Each selected copy's outcome by key, `failed` until settled here. */
@@ -1189,7 +1196,7 @@ async function installAndLinkCompanions(
   let record =
     linking.length === 0
       ? undefined
-      : await linkItemCompanions(item, linking, startedAt).catch(
+      : await linkItemCompanions(item, linking, itemStartedAt).catch(
           (): undefined => {
             logMainProcessWarn(
               '[harness-installs]',
@@ -1252,7 +1259,7 @@ export async function addItemForHarnesses(
       decision: await companionDecision(request.item),
       confirmed: await withConfirmedSetUp(request),
     }),
-    async ({ decision, confirmed }, startedAt) => {
+    async ({ decision, confirmed }, startedAt, admittedAt) => {
       const copyServed =
         decision?.served ?? new Set<HarnessCompatibilityHarness>();
       const own = await installForHarnessesOnDaemon(
@@ -1295,12 +1302,16 @@ export async function addItemForHarnesses(
           const harnesses = companion.harnesses.filter(handed);
           return harnesses.length === 0 ? [] : [{ ...companion, harnesses }];
         });
+        // A copy is its own item: its writes keep the unadjusted admission
+        // time, so the item's forget floor never overrides the copy's own
+        // uninstall during setup.
         const result = await installCompanions(
           request.item,
           companions,
           request.mode,
           remote,
           origin,
+          admittedAt,
           startedAt,
         );
         record = result.record ?? own;
@@ -1414,6 +1425,7 @@ export function registerPluginHandlers(
       _event,
       request: AnalyzeSharedPluginReferenceRequest,
     ): Promise<IPCResult<PipelinePackageAnalysisSummary>> => {
+      const order = beginSubjectPackageAnalysis();
       try {
         if (!request || !isShareablePluginRef(request.ref)) {
           throw new Error('Portable plugin reference is invalid.');
@@ -1441,11 +1453,16 @@ export function registerPluginHandlers(
             });
           }
         }
+        // CAN-9911: analyzed and registered by core-daemon.
         return {
           success: true,
-          data: await analyzeSubjectCapabilityPackage({
+          data: await analyzeSubjectPackageOnDaemon({
+            subject: {
+              kind: 'plugin-reference',
+              id: getShareablePluginRefKey(request.ref),
+            },
+            order,
             rawContent: JSON.stringify(request.ref),
-            scopeKey: `plugin-reference:${getShareablePluginRefKey(request.ref)}`,
             selections,
             mode: 'reference',
           }),

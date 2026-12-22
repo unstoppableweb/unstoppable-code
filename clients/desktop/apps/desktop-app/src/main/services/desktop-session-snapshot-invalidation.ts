@@ -52,6 +52,7 @@ const STALE_REQUEST_KEYS = {
   'archived-containers': 'request.archived-containers',
   'sidebar-item-groups': 'request.sidebar-item-groups',
   'org-project': 'request.org-project',
+  'daemon.retry': 'request.daemon.retry',
   'renderer.invalidate': 'request.renderer.invalidate',
   'worktree-setup.begin': 'request.worktree-setup.begin',
   'worktree-setup.end': 'request.worktree-setup.end',
@@ -71,20 +72,35 @@ export type StructuralStaleSource = Extract<
 const staleListeners = new Set<() => void>();
 let staleTimer: ReturnType<typeof setTimeout> | null = null;
 
+let retryScheduled = false;
+
+// Reuse the burst timer so a new producer can always preempt a delayed retry.
+export function cancelDesktopSessionSnapshotRetry(): void {
+  if (retryScheduled && staleTimer !== null) {
+    clearTimeout(staleTimer);
+    staleTimer = null;
+  }
+  retryScheduled = false;
+}
+
 export function requestDesktopSessionSnapshotInvalidation(
   source: StaleSignalSource,
+  delayMs = INVALIDATION_DELAY_MS,
 ): void {
   recordStaleWork(STALE_REQUEST_KEYS[source]);
+  if (source !== 'daemon.retry') cancelDesktopSessionSnapshotRetry();
   if (staleTimer !== null) {
     return;
   }
+  retryScheduled = source === 'daemon.retry';
   staleTimer = setTimeout((): void => {
+    retryScheduled = false;
     staleTimer = null;
     recordStaleWork('broadcast');
     staleListeners.forEach((listener): void => {
       listener();
     });
-  }, INVALIDATION_DELAY_MS);
+  }, delayMs);
 }
 
 /**
@@ -111,6 +127,7 @@ export function cancelDesktopSessionSnapshotInvalidation(): void {
     clearTimeout(staleTimer);
     staleTimer = null;
   }
+  retryScheduled = false;
   staleListeners.clear();
 }
 

@@ -290,14 +290,6 @@ export function createDaemonCursorConnection(
     });
   };
 
-  const readStatus = async (): Promise<CoreCursorConnectionStatus> => {
-    const preferences = await options.preferences.read();
-    return {
-      enabled: preferences.cursorEnabled === true,
-      setupActive: slot !== undefined,
-    };
-  };
-
   const readRuntimeStatus = async (): Promise<CoreCursorRuntimeStatus> => {
     const [preferences, runtime] = await Promise.all([
       options.preferences.read(),
@@ -660,7 +652,6 @@ export function createDaemonCursorConnection(
     },
     handlers: {
       queries: {
-        'core.cursor.connection.status.get': () => run(readStatus),
         'core.cursor.connection.runtimeStatus.get': () =>
           run(readRuntimeStatus),
         'core.cursor.connection.account.get': (_params, context) =>

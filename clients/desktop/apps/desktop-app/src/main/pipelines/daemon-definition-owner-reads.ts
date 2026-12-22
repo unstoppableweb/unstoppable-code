@@ -12,11 +12,10 @@ import {
   curatedPort,
   projectPort,
   sharedPort,
-  storedOwner,
 } from './core-pipeline-definition-sources';
 import { presentOwnerReads } from './pipeline-definition-presentation';
 import { filterStoredPipelineContexts } from './pipeline-install-context';
-import { isPipelineLocalMetadataReadable } from './pipeline-local-metadata-store';
+import { readUserPipelineMetadataEntries } from './pipeline-local-metadata-store';
 import { pipelineResourceContextEnabled } from './resource-lanes';
 
 /*
@@ -136,8 +135,13 @@ async function answerSources(
 async function answerVisibility(
   action: Extract<ReadAction, { action: 'owner.definition.visibility' }>,
 ): Promise<{ definitionId: string; owner: string | null }[]> {
-  const unattributable =
-    pipelineResourceContextEnabled() && !isPipelineLocalMetadataReadable();
+  const metadata = await readUserPipelineMetadataEntries(
+    action.definitions.flatMap((entry) =>
+      entry.source === 'user' ? [entry.definitionId] : [],
+    ),
+    'ownership',
+  );
+  const unattributable = pipelineResourceContextEnabled() && !metadata;
   const candidates = action.definitions.filter(
     (entry) => !(unattributable && entry.source === 'user'),
   );
@@ -153,7 +157,10 @@ async function answerVisibility(
     .filter((entry) => visible.has(entry.definitionId))
     .map((entry) => ({
       definitionId: entry.definitionId,
-      owner: entry.source === 'user' ? storedOwner(entry.definitionId) : null,
+      owner:
+        entry.source === 'user'
+          ? (metadata?.get(entry.definitionId)?.owner ?? null)
+          : null,
     }));
 }
 

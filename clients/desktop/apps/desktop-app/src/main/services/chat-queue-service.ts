@@ -7,9 +7,16 @@ import {
 } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 import {
   ChatDispatchOutcomeError,
+  ChatSendCommitRefusedError,
   type AuthorizedChatDispatch,
   type ChatDispatchOutcome,
+  type ChatSendBeforeCommitCheck,
 } from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
+import {
+  isWorkflowRunHeldNow,
+  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+  whenRollbackDisabledLoaded,
+} from '../automations/schedule-fail-closed-hold';
 import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { BrowserWindow } from 'electron';
@@ -517,8 +524,61 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   },
 };
 
+function persistedAutomationHoldTarget(
+  request: ChatSendMessageRequest,
+): { scheduleId?: string; pipelineId?: string } | undefined {
+  // A native automation send names its schedule (CAN-9910).
+  if (request.nativeAutomationScheduleId !== undefined)
+    return { scheduleId: request.nativeAutomationScheduleId };
+  const sender = request.agentSenderProvenance?.sender;
+  if (sender?.kind !== 'pipeline') return undefined;
+  const scheduleId = 'automationId' in sender ? sender.automationId : undefined;
+  const pipelineId = 'pipelineId' in sender ? sender.pipelineId : undefined;
+  if (scheduleId === undefined && pipelineId === undefined) return undefined;
+  return { scheduleId, pipelineId };
+}
+
+/** Exported for the chat-state golden (CAN-9910). */
+export function hasPersistedAutomationHoldGuard(
+  request: ChatSendMessageRequest,
+): boolean {
+  return (
+    request.nativeAutomationRunInputId !== undefined ||
+    persistedAutomationHoldTarget(request) !== undefined
+  );
+}
+
+/**
+ * The rollback hold check a recovered queued automation row is delivered
+ * under. A native automation row whose hold scope wasn't kept, such as one an
+ * older build queued, can't be checked, so it is refused (CAN-9910).
+ */
+export async function resolvePersistedAutomationHoldGuard(
+  request: ChatSendMessageRequest,
+): Promise<ChatSendBeforeCommitCheck | undefined> {
+  const target = persistedAutomationHoldTarget(request);
+  if (!target) {
+    if (request.nativeAutomationRunInputId === undefined) return undefined;
+    return (): void => {
+      throw new ChatSendCommitRefusedError(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+    };
+  }
+  await whenRollbackDisabledLoaded();
+  const initiator =
+    target.scheduleId !== undefined
+      ? ({ kind: 'automation', automationId: target.scheduleId } as const)
+      : undefined;
+  return (): void => {
+    if (isWorkflowRunHeldNow(target.pipelineId, initiator)) {
+      throw new ChatSendCommitRefusedError(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+    }
+  };
+}
+
 const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
   ...IMPLICIT_DESKTOP_DEPENDENCIES,
+  hasBeforeCommitGuard: hasPersistedAutomationHoldGuard,
+  resolveBeforeCommit: resolvePersistedAutomationHoldGuard,
   checkWatcherIngress: checkWatcherDeliveryIngress,
   steerGenerated: async (
     request,

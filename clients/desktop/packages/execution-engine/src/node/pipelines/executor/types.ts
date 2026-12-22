@@ -599,6 +599,27 @@ export interface ExecutionRuntime {
     request: ChildPipelineAdmissionRequest,
   ) => ChildPipelineAdmission | Promise<ChildPipelineAdmission>;
   /**
+   * Checked last before a `run-pipeline` child starts or resumes in this
+   * runtime's executor, after every other await, with the resolved child
+   * workflow ID; throws to refuse it. The desktop refuses a child a rollback
+   * holds (CAN-9910).
+   */
+  assertChildPipelineStart?: (
+    pipelineId: string,
+    preferenceLocator?: PipelinePreferenceLocator,
+  ) => Promise<void>;
+  /**
+   * The synchronous last check of a `run-pipeline` child, run inside the
+   * executor right before the child's start or resume commits (its state is
+   * saved), after its scope, sandbox and stored state are prepared; throws to
+   * refuse it. `preferenceLocator` names a saved child referenced by file,
+   * whose `pipelineId` is only its basename (CAN-9910).
+   */
+  assertChildPipelineStartNow?: (
+    pipelineId: string,
+    preferenceLocator?: PipelinePreferenceLocator,
+  ) => void;
+  /**
    * Runs each variant of an `isolation: read_only` job in a sandbox of its
    * own (CAN-6892). Only the pipeline host of a cloud runner supplies it;
    * without it such a job runs here like any other.
@@ -879,6 +900,17 @@ export type PipelineHostActionResult =
       error: string;
       outputs: Record<string, string>;
       chatSend?: PipelineChatSendRecord;
+      /**
+       * CAN-5727: on a `no_credits` reply wait, the wallet the watched chat
+       * bills (`personal` / `org:<id>`); on a send its billing preflight
+       * refused, the wallet that preflight read. Not an output, so no step reads it;
+       * the engine records it as the step's `credits_refusal`.
+       */
+      creditsRefusal?: {
+        billingOwner: string;
+        /** The provider whose own sign-in also runs the refused model. */
+        signInProvider?: 'claude' | 'codex' | 'either';
+      };
     };
 
 /** In-process execution controls; not a portable DTO or IPC contract. */
@@ -1307,6 +1339,12 @@ export interface ExecutionOptions {
    * events.
    */
   beforeStart?: (state: ExecutionState) => void | Promise<void>;
+  /**
+   * Checked synchronously before commit and re-checked under the execution
+   * write lock immediately before each atomic state-file install attempt;
+   * throws to refuse the start, resume, retry, or rerun (CAN-9910).
+   */
+  admitStart?: () => void;
   onEvent?: (event: ExecutionEvent) => void;
   onStepOutput?: (event: StepOutputEvent) => void;
   parentExecutionId?: string;
@@ -1543,7 +1581,10 @@ export interface ExecutionHandle {
     portalCommandId?: string,
     authorization?: Pick<
       ExecutionOptions,
-      'executionContext' | 'childPipelineAuthorizations' | 'secretEnv'
+      | 'executionContext'
+      | 'childPipelineAuthorizations'
+      | 'secretEnv'
+      | 'admitStart'
     >,
   ): Promise<ExecutionState>;
   /** Abort and settle exactly one physical matrix variant. */

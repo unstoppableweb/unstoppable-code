@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import {
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
+import { getAutomationChatRunModeLabel } from '@canopy/desktop-shared/lib/automations';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import type { PipelineInputTaskPlace } from '@canopy/execution-engine/pipelines/input-pickers';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
@@ -42,6 +44,23 @@ export async function workEntryTaskChoices(
     id: entry.id,
     name: entry.title || entry.id,
   }));
+}
+
+/**
+ * A Bot's tasks with its Primary chat first (CAN-10659): a schedule's send
+ * step takes the Bot's {@link BOT_PRIMARY_SCOPE_ID} scope as its task and
+ * posts into the current Primary, so that value reads as "Primary chat".
+ */
+export function withBotPrimaryTaskChoice(
+  choices: readonly PipelineTaskChoice[],
+): PipelineTaskChoice[] {
+  return [
+    {
+      id: BOT_PRIMARY_SCOPE_ID,
+      name: getAutomationChatRunModeLabel('primary_chat'),
+    },
+    ...choices.filter((choice) => choice.id !== BOT_PRIMARY_SCOPE_ID),
+  ];
 }
 
 /**

@@ -1,13 +1,49 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  PipelineDefinitionMetadataPatch,
-  PipelineDefinitionMetadataUpdateResult,
+import {
+  CORE_PIPELINE_DEFINITION_METADATA_PROJECTION_REVISION,
+  type PipelineDefinitionMetadataPatch,
+  type PipelineDefinitionMetadataReadParams,
+  type PipelineDefinitionMetadataReadResult,
+  type PipelineDefinitionMetadataUpdateResult,
 } from '@canopy/protocol/canopy-core';
 import {
   pipelineLocalMetadataCodec,
   type PipelineLocalMetadata,
 } from './pipeline-local-metadata-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+
+/**
+ * Owner-only, like the update below. An unavailable session cannot establish
+ * that a definition is unowned. Never fall back to main's copy of the file.
+ */
+export async function queryUserPipelineMetadata(
+  definitionIds?: readonly string[],
+  projection?: PipelineDefinitionMetadataReadParams['projection'],
+): Promise<PipelineDefinitionMetadataReadResult> {
+  try {
+    const { desktopDefinitionOwnerClient } =
+      await import('../canopy-runtime/daemon-pipeline-definition-owner-client');
+    const client = await desktopDefinitionOwnerClient();
+    // Revision 1 rejects unknown fields. It still serves the original
+    // complete entries over this same owner session during a handoff.
+    const revision =
+      client.manifest?.schemaRevisions?.get(
+        'core.pipeline.definition.metadata.read',
+      ) ?? 1;
+    return await client.query('core.pipeline.definition.metadata.read', {
+      ...(definitionIds && { definitionIds: [...definitionIds] }),
+      ...(projection &&
+        revision >= CORE_PIPELINE_DEFINITION_METADATA_PROJECTION_REVISION && {
+          projection,
+        }),
+    });
+  } catch (error) {
+    logMainProcessWarn('[pipeline-local-metadata] daemon read failed', {
+      errorType: error instanceof Error ? error.name : typeof error,
+    });
+    return { readable: false, entries: {} };
+  }
+}
 
 export type UserPipelineMetadataUpdate = Omit<
   PipelineDefinitionMetadataUpdateResult,

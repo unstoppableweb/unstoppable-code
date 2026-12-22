@@ -236,7 +236,7 @@ async function readStore(): Promise<StoredGatewayCredentialFile> {
       encode: (file) => reencryptFile(storage, file),
       storeKind: 'model-gateway',
       beforeWrite: async () => {
-        await mkdir(dirname(currentPath), { recursive: true });
+        await mkdir(dirname(currentPath), { recursive: true, mode: 0o700 });
         storage.assertCanWrite();
       },
       writeOptions: { encoding: 'utf8', mode: 0o600 },
@@ -279,7 +279,7 @@ async function writeStore(
   requiresWrite = false,
 ): Promise<void> {
   const path = getModelGatewayCredentialStorePath();
-  await mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   if (requiresWrite) availableStorage().assertCanWrite();
   await writeFileAtomically(path, JSON.stringify(file, null, 2), {
     encoding: 'utf8',
@@ -608,7 +608,7 @@ function queueMutation(
       // Runtime rejection metadata cannot authorize recovery of ownerless data.
       if (!replaceOwnerlessLegacy) return;
       const path = getModelGatewayCredentialStorePath();
-      await mkdir(dirname(path), { recursive: true });
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       if (requiresWrite) availableStorage().assertCanWrite();
       // Publish a complete, private recovery copy before replacing any source.
       // A unique, exclusive destination never overwrites an earlier backup;

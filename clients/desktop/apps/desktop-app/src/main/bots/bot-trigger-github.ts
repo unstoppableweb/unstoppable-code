@@ -203,15 +203,17 @@ async function listeningBots(
   projectId: string,
   kinds: readonly GitHubKind[],
 ): Promise<{ botId: BotId; kinds: GitHubKind[] }[]> {
-  const { readVisibleBots } = await import('./bot-services-runtime');
+  const { readBotPinsInScope, readVisibleBots } =
+    await import('./bot-services-runtime');
   const { readBotSettingsForArchive } = await import('./bot-settings');
   const listening: { botId: BotId; kinds: GitHubKind[] }[] = [];
   for (const bot of await readVisibleBots()) {
-    if (
-      bot.kind !== 'custom' ||
-      !bot.pins.some((pin) => pin.projectId === projectId)
-    )
-      continue;
+    // CAN-10646: the default Bot listens too, on its own pinned projects.
+    if (!bot.pins.some((pin) => pin.projectId === projectId)) continue;
+    // CAN-10694: a pin outside the Bot's scope wakes nothing. A scope that
+    // can't be read keeps the pin, as an unknown owner does.
+    const pins = await readBotPinsInScope(bot).catch(() => bot.pins);
+    if (!pins.some((pin) => pin.projectId === projectId)) continue;
     const triggers = await readBotSettingsForArchive(bot.botId, {
       strictRead: true,
     }).then(

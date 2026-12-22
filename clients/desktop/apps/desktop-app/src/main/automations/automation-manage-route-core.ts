@@ -2,17 +2,29 @@ import { randomUUID } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   AutomationManageAnswerSchema,
+  AutomationManageApproveSharedPipelineReviewParamsSchema,
   AutomationManageCreateParamsSchema,
+  AutomationManageInstallCapabilityPackageParamsSchema,
+  AutomationManageInstallSharedParamsSchema,
   AutomationManageMoveScheduleParamsSchema,
+  type AutomationManageApproveSharedPipelineReviewParams,
   type AutomationManageDeleteParams,
+  type AutomationManageInstallCapabilityPackageParams,
+  type AutomationManageInstallSharedParams,
   type AutomationManageMoveScheduleParams,
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
 import type {
+  ApproveAutomationSharedPipelineReviewRequest,
   AutomationDeleteRequest,
   AutomationMutationResponse,
   AutomationScheduleMoveResponse,
   AutomationsListResponse,
+  InstallAutomationCapabilityPackageRequest,
+  InstallAutomationPipelinesResponse,
+  InstallSharedAutomationRequest,
+  InstallSharedAutomationResponse,
+  PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
 import { isRecord } from '../lib/type-guards';
 import type { SharedAutomationInstaller } from './shared-automation-install';
@@ -75,12 +87,16 @@ export function automationManageOwnerFailure(
 // ------------------------------------------------------------ caller tickets
 
 /**
- * Who asked for a create or delete stays in main: the daemon carries only a
- * single-use ticket for it, which the owner side takes back while the call
- * is open. A ticket names its operation, so one minted for a create never
- * authors a delete.
+ * Who asked for a create, delete, shared install or review approval stays
+ * in main: the daemon carries only a single-use ticket for it, which the
+ * owner side takes back while the call is open. A ticket names its
+ * operation, so one minted for a create never authors a delete.
  */
-export type AutomationManageTicketOp = 'create' | 'delete';
+export type AutomationManageTicketOp =
+  | 'create'
+  | 'delete'
+  | 'installShared'
+  | 'approveSharedPipelineReview';
 const tickets = new Map<
   string,
   {
@@ -153,6 +169,72 @@ export function automationManageMoveParams(request: {
     ...(destination !== undefined && { destination }),
     ...(models !== undefined && { models }),
   };
+}
+
+/**
+ * CAN-9910 (W622): a shared install's wire params: the dialog's request as
+ * JSON, the installed copy it updates (for the daemon's store check), and
+ * its ticket.
+ */
+export function automationManageInstallSharedParams(
+  request: InstallSharedAutomationRequest,
+  callerTicket: string,
+): Omit<AutomationManageInstallSharedParams, '_meta'> {
+  return {
+    request: AutomationManageInstallSharedParamsSchema.shape.request.parse(
+      asJson(request),
+    ),
+    ...(request.existingAutomationId !== undefined && {
+      existingAutomationId: request.existingAutomationId,
+    }),
+    callerTicket,
+  };
+}
+
+/** A capability package install stage's wire params, as JSON. */
+export function automationManageInstallCapabilityPackageParams(
+  request: InstallAutomationCapabilityPackageRequest,
+): Omit<AutomationManageInstallCapabilityPackageParams, '_meta'> {
+  return {
+    request:
+      AutomationManageInstallCapabilityPackageParamsSchema.shape.request.parse(
+        asJson(request),
+      ),
+  };
+}
+
+/** A review approval's wire params: its pin as JSON, and its ticket. */
+export function automationManageApproveParams(
+  request: ApproveAutomationSharedPipelineReviewRequest,
+  callerTicket: string,
+): Omit<AutomationManageApproveSharedPipelineReviewParams, '_meta'> {
+  return {
+    id: request.id,
+    installPin:
+      AutomationManageApproveSharedPipelineReviewParamsSchema.shape.installPin.parse(
+        request.installPin,
+      ),
+    ...(request.runNow !== undefined && { runNow: request.runNow }),
+    callerTicket,
+  };
+}
+
+/**
+ * The key a capability package install answers its stage's result under:
+ * absent for Stage B and a removal, which answer nothing.
+ */
+const CAPABILITY_PACKAGE_RESULT = 'result';
+
+/** Main's answer to a capability package install stage. */
+export function toAutomationCapabilityPackageAnswer(
+  result:
+    | InstallAutomationPipelinesResponse
+    | PreviewAutomationPipelinesResponse
+    | undefined,
+): Record<string, CanopyJsonValue> {
+  return toAutomationManageAnswer(
+    result === undefined ? {} : { [CAPABILITY_PACKAGE_RESULT]: result },
+  );
 }
 
 // --------------------------------------------------------- response checks
@@ -247,6 +329,79 @@ export function readAutomationManageMutation(
   throwOwnerFailure(response);
   if (!isMutationResponse(response)) throw unexpected();
   return response;
+}
+
+function isInstallSharedResponse(
+  value: unknown,
+): value is InstallSharedAutomationResponse {
+  if (!isRecord(value)) return false;
+  if (value.ok === true)
+    return (
+      typeof value.automationId === 'string' &&
+      (value.outcome === 'installed' || value.outcome === 'updated') &&
+      isOptional(
+        value.leftOff,
+        (leftOff) =>
+          isRecord(leftOff) &&
+          Array.isArray(leftOff.missingPlugins) &&
+          leftOff.missingPlugins.every(isRecord) &&
+          typeof leftOff.missingCount === 'number',
+      )
+    );
+  return (
+    value.ok === false &&
+    typeof value.error === 'string' &&
+    isOptional(value.enableRefused, (v) => v === true) &&
+    isOptional(
+      value.rollbackFailures,
+      (v) => Array.isArray(v) && v.every(isRecord),
+    )
+  );
+}
+
+function isPipelinesResponse(
+  value: unknown,
+): value is
+  | InstallAutomationPipelinesResponse
+  | PreviewAutomationPipelinesResponse {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.pipelines) &&
+    value.pipelines.every(
+      (pipeline) =>
+        isRecord(pipeline) &&
+        typeof pipeline.key === 'string' &&
+        typeof pipeline.pipelineContentHash === 'string',
+    )
+  );
+}
+
+/** A shared install's answer, or its refusal: never another shape. */
+export function readAutomationManageInstallShared(
+  response: unknown,
+): InstallSharedAutomationResponse {
+  throwOwnerFailure(response);
+  if (!isInstallSharedResponse(response)) throw unexpected();
+  return response;
+}
+
+/**
+ * A capability package install stage's answer: Stage A's pipelines (or
+ * their preview), or nothing for Stage B and a removal. A failed step
+ * throws its message, as the IPC always did.
+ */
+export function readAutomationManageCapabilityPackage(
+  response: unknown,
+):
+  | InstallAutomationPipelinesResponse
+  | PreviewAutomationPipelinesResponse
+  | undefined {
+  throwOwnerFailure(response);
+  if (!isRecord(response)) throw unexpected();
+  const result = response[CAPABILITY_PACKAGE_RESULT];
+  if (result === undefined) return undefined;
+  if (!isPipelinesResponse(result)) throw unexpected();
+  return result;
 }
 
 /** A move's answer, including the choices it asks for. */

@@ -26,10 +26,6 @@ import {
   type CoreIntegrationSourceRepositoryStarParams,
   type CoreIntegrationSourceRepositoryStarResult,
 } from '@canopy/protocol/canopy-core';
-import type {
-  LinearIssuePreviewResult,
-  LinearTeamKeysResult,
-} from '@canopy/protocol/reference-previews';
 import { parseGitHubRepositoryUrl } from '@canopy/protocol/settings/github-repository-url';
 import type {
   CanopyHandlerContext,
@@ -37,16 +33,15 @@ import type {
   CanopyQueryOptions,
 } from '@canopy/core-runtime';
 import {
-  createCoreIntegrationHandlers,
   createCoreIntegrationInstructionHandlers,
   type CoreIntegrationHandlers,
-  type CoreIntegrationHost,
   type CloudAccountCredentialPort,
   type CoreIntegrationInstructionHandlers,
+  type CredentialValidateHost,
   type GitHubRepositoryTarget,
-  type LinearIntegrationPort,
   type ModelGatewayCredentialPort,
-} from '@canopy/core-runtime/node/github';
+  type SourceRepositoryStarHost,
+} from '@canopy/core-runtime/node/github/core-integration';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -54,10 +49,13 @@ import {
 } from '@canopy/core-runtime';
 import { BRAND } from '@canopy/brand/current';
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
-import { desktopGitHubRequestHandle } from '../github/request-handle';
-import { observeGitHubCli } from '../lib/github-auth';
-import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import {
+  getIntegrationOnDaemon,
+  getIntegrationResourceOnDaemon,
+  listIntegrationResourcesOnDaemon,
+  listIntegrationsOnDaemon,
+} from './daemon-integration-connections-route';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -68,8 +66,7 @@ import {
   DAEMON_DOMAIN_IDS,
 } from './electron-daemon-runtime-client';
 import { starSourceRepositoryOnDaemon } from './daemon-source-repository-star-route';
-import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
-import { validateCanopyCloudApiKeyInDaemon } from '../canopy-cloud/daemon-cloud-endpoint-route';
+import { validateCanopyCloudApiKeyInDaemon } from '../canopy-cloud/daemon-cloud-key-validate-route';
 import type { IntegrationCredentialDaemonRoute } from '../lib/daemon-integration-credential-seam-route';
 
 /** The dispatcher surface the `core.integration.*` projections use. */
@@ -106,10 +103,8 @@ export interface CoreIntegrationDispatcher {
   ): Promise<CoreIntegrationCredentialValidateResult>;
 }
 
-/** One projected call's capture of the legacy Linear result its read made. */
+/** One projected validation's capture of the legacy Linear status it made. */
 interface LinearCapture {
-  issue?: LinearIssuePreviewResult;
-  teams?: LinearTeamKeysResult;
   validation?: LinearStatus;
 }
 
@@ -204,49 +199,12 @@ export async function validateLinearTokenOnDaemon(
 }
 
 /**
- * The machine's Linear connection over the reference-preview reader the
- * preview IPC shares, and the viewer probe, each loaded on first use so
- * startup pays nothing for them. Inside a projection it captures the legacy
- * result its read made.
+ * The machine's Linear token validation for `core.integration.credential
+ * .validate`, which core-daemon probes. Inside a projection it captures the
+ * legacy status the probe made. The connection, team-key and issue reads run
+ * on core-daemon (CAN-9907 L0).
  */
-const desktopLinearIntegrationPort: LinearIntegrationPort = {
-  readCredentialState: async () => {
-    // CAN-10593: under owned custody the daemon's vault is the only copy.
-    if (LINEAR_TOKEN_OWNED_CUSTODY) {
-      const { readLinearCredentialPresenceOnDaemon } =
-        await import('./daemon-linear-token-route');
-      return readLinearCredentialPresenceOnDaemon();
-    }
-    const { readStoredLinearTokenWithStatus } =
-      await import('../lib/linear-auth');
-    const read = await readStoredLinearTokenWithStatus();
-    if (read.status !== 'ok') return 'unreadable';
-    return read.value?.trim() ? 'stored' : 'absent';
-  },
-  readCurrentScope: async () => {
-    const { sharedLinearReferencePreviewReader } =
-      await import('../lib/linear-reference-preview');
-    return (await sharedLinearReferencePreviewReader().readScope()).scope;
-  },
-  // The reader coalesces reads across windows and caches the catalog for
-  // five minutes, so one caller's signal must not abort them.
-  readTeamKeys: async () => {
-    const { sharedLinearReferencePreviewReader } =
-      await import('../lib/linear-reference-preview');
-    const result = await sharedLinearReferencePreviewReader().readTeamKeys();
-    const capture = linearCapture.getStore();
-    if (capture) capture.teams = result;
-    return result;
-  },
-  readIssue: async (request) => {
-    const { sharedLinearReferencePreviewReader } =
-      await import('../lib/linear-reference-preview');
-    const result =
-      await sharedLinearReferencePreviewReader().readIssue(request);
-    const capture = linearCapture.getStore();
-    if (capture) capture.issue = result;
-    return result;
-  },
+const desktopLinearValidatePort: CredentialValidateHost['linear'] = {
   validate: async (secret, { signal }) => {
     const capture = linearCapture.getStore();
     const result = await validateLinearTokenOnDaemon(secret, { signal });
@@ -276,43 +234,46 @@ interface CredentialCapture {
 const credentialCapture = new AsyncLocalStorage<CredentialCapture>();
 
 /*
- * The Cloud and gateway probes behind `core.integration.credential.validate`,
- * each loaded on first use. The Settings owners keep the probes; inside a
- * projection each port captures the legacy value its probe made. A cancelled
- * call captures nothing: an aborted gateway probe reads as unreachable, and
- * the legacy channel must keep answering a shutdown with its cancellation.
+ * The Cloud and gateway checks behind `core.integration.credential.validate`,
+ * each loaded on first use. Inside a projection each port captures the legacy
+ * value its check made. A cancelled call captures nothing: an aborted gateway
+ * probe reads as unreachable, and the legacy channel must keep answering a
+ * shutdown with its cancellation.
+ *
+ * CAN-9905: core-daemon probes every Cloud key, a candidate or the stored
+ * one. Main only resolves which key (its account store is the app's own
+ * record) and answers what needs no request; when the daemon cannot answer,
+ * the check reports itself unavailable and main never probes in its place.
  */
 const desktopCloudAccountCredentialPort: CloudAccountCredentialPort = {
-  // The probe keeps its own request deadline, as the legacy channel did.
   validate: async (secret, { signal }) => {
-    const { probeCanopyCloudApiKey } = await import('../ipc/settings');
-    // CAN-9905: a candidate key goes to core-daemon when its Cloud is main's.
-    if (secret) {
-      let expected: string | null = null;
-      try {
-        expected = getCanopyCloudBaseUrl();
-      } catch {
-        // No Cloud: main's probe answers, as before.
-      }
-      const answer = await validateCanopyCloudApiKeyInDaemon(
-        expected,
-        secret,
-        signal,
-      );
-      signal.throwIfAborted();
-      if (answer) {
-        const { cloudStatus, ...verdict } = answer;
-        const capture = credentialCapture.getStore();
-        if (capture)
-          capture.canopyCloud = legacyCloudStatus(verdict, cloudStatus);
-        return { kind: 'verdict', verdict };
-      }
-    }
-    const { legacy, outcome } = await probeCanopyCloudApiKey(secret, signal);
+    const {
+      resolveCanopyCloudKeyForDaemonProbe,
+      canopyCloudKeyCheckUnavailableStatus,
+    } = await import('../ipc/settings');
+    const resolved = await resolveCanopyCloudKeyForDaemonProbe(secret);
     signal.throwIfAborted();
     const capture = credentialCapture.getStore();
-    if (capture) capture.canopyCloud = legacy;
-    return outcome;
+    if (resolved.kind === 'answer') {
+      if (capture) capture.canopyCloud = resolved.legacy;
+      return resolved.outcome;
+    }
+    const answer = await validateCanopyCloudApiKeyInDaemon(
+      resolved.expected,
+      resolved.apiKey,
+      signal,
+    );
+    signal.throwIfAborted();
+    if ('unavailable' in answer) {
+      if (capture) capture.canopyCloud = canopyCloudKeyCheckUnavailableStatus();
+      return {
+        kind: 'verdict',
+        verdict: { valid: false, errorKind: 'unreachable' },
+      };
+    }
+    const { cloudStatus, ...verdict } = answer;
+    if (capture) capture.canopyCloud = legacyCloudStatus(verdict, cloudStatus);
+    return { kind: 'verdict', verdict };
   },
 };
 
@@ -382,21 +343,10 @@ export function legacyCloudStatus(
 }
 
 const desktopModelGatewayCredentialPort: ModelGatewayCredentialPort = {
-  validate: async (
-    { organizationId, baseUrl, secret, gatewayId },
-    { signal },
-  ) => {
-    const { probeModelGatewayCredentialOutcome } =
-      await import('../ipc/settings');
-    const { legacy, outcome } = await probeModelGatewayCredentialOutcome(
-      {
-        organizationId,
-        baseUrl,
-        apiKey: secret,
-        ...(gatewayId ? { gatewayId } : {}),
-      },
-      signal,
-    );
+  validate: async (input, { signal }) => {
+    const { validateGatewayOnDaemon } =
+      await import('./daemon-gateway-validation-route');
+    const { legacy, outcome } = await validateGatewayOnDaemon(input, signal);
     signal.throwIfAborted();
     const capture = credentialCapture.getStore();
     if (capture && legacy) capture.modelGateway = legacy;
@@ -421,28 +371,73 @@ export function resolveBrandSourceRepository(
 }
 
 /**
- * The desktop host for `core.integration.*`: Canopy's credential through the
- * results-only request handle, the bundled GitHub CLI's own status, and the
- * source repository star, which the core daemon runs.
+ * The desktop host for the `core.integration.*` instructions: the source
+ * repository star, which the core daemon runs, and the credential probes.
  */
-export const desktopCoreIntegrationHost: CoreIntegrationHost = {
-  // No enrolled targets: any explicit target is refused.
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  github: desktopGitHubRequestHandle,
-  observeGitHubCli: ({ signal }) => observeGitHubCli(signal),
+export const desktopCoreIntegrationHost: SourceRepositoryStarHost &
+  CredentialValidateHost = {
   sourceRepository: resolveBrandSourceRepository(
     brand.web.marketing?.sourceRepository?.url,
   ),
   // CAN-9907: the daemon runs `gh`; main never does for the star.
   starRepository: starSourceRepositoryOnDaemon,
-  linear: desktopLinearIntegrationPort,
+  linear: desktopLinearValidatePort,
   cloudAccount: desktopCloudAccountCredentialPort,
   modelGateway: desktopModelGatewayCredentialPort,
 };
 
-/** `core.integration.*` handlers over the desktop host. */
+/**
+ * The scope main answers for: the local desktop and no target, as before the
+ * flip. The daemon serves its own authority, so the forwarded query carries
+ * no scope and its list cursors bind to none.
+ */
+function assertLocalScope(
+  scope: CoreIntegrationListParams['scope'] | undefined,
+): void {
+  if (
+    (scope?.authorityId !== undefined &&
+      scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID) ||
+    scope?.targetId !== undefined
+  )
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'The selected integration authority or target is unavailable.',
+      retry: { kind: 'never' },
+    });
+}
+
+/**
+ * CAN-9907 L0: the four `core.integration.*` reads, forwarded to core-daemon
+ * (daemon-integration-connections-route.ts). Main reads no GitHub
+ * credential, GitHub CLI, Linear token or Linear API for them.
+ */
+export function createDaemonCoreIntegrationQueries(): CoreIntegrationHandlers {
+  return {
+    'core.integration.get': ({ scope, integrationId }, { signal }) => {
+      assertLocalScope(scope);
+      return getIntegrationOnDaemon({ integrationId }, signal);
+    },
+    'core.integration.list': ({ scope, pageSize, cursor }, { signal }) => {
+      assertLocalScope(scope);
+      return listIntegrationsOnDaemon(
+        {
+          ...(pageSize === undefined ? {} : { pageSize }),
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        signal,
+      );
+    },
+    'core.integration.resource.list': (params, { signal }) =>
+      listIntegrationResourcesOnDaemon(params, signal),
+    'core.integration.resource.get': (params, { signal }) =>
+      getIntegrationResourceOnDaemon(params, signal),
+  };
+}
+
+/** `core.integration.*` handlers: the reads on core-daemon, the rest here. */
 export function createCoreIntegrationAdapter(
-  host: CoreIntegrationHost = desktopCoreIntegrationHost,
+  host: SourceRepositoryStarHost &
+    CredentialValidateHost = desktopCoreIntegrationHost,
 ): {
   queries: CoreIntegrationHandlers;
   instructions: CoreIntegrationInstructionHandlers & {
@@ -457,7 +452,7 @@ export function createCoreIntegrationAdapter(
   };
 } {
   return {
-    queries: createCoreIntegrationHandlers(host),
+    queries: createDaemonCoreIntegrationQueries(),
     instructions: {
       ...createCoreIntegrationInstructionHandlers(host),
       'core.integration.credential.set': async (params, context) => {
@@ -498,10 +493,10 @@ export function createCoreIntegrationAdapter(
 }
 
 /**
- * Runs one Linear projection's dispatch and returns the legacy result the
- * host captured, for the IPC channel to return byte for byte. As with the
- * GitHub CLI status, once the host has read Linear a canonical mapping,
- * typed failure or validation failure still answers the captured result.
+ * Runs one Linear validation projection's dispatch and returns the legacy
+ * status the host captured, for the IPC channel to return byte for byte. Once
+ * the host has probed, a canonical mapping, typed failure or validation
+ * failure still answers the captured status.
  */
 export async function captureLinearForLegacyIpc<
   Key extends keyof LinearCapture,

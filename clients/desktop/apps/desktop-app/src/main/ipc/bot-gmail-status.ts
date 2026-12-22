@@ -2,7 +2,8 @@
  * The Gmail poller's status for this computer's own windows (CAN-10506,
  * Gmail Bots G5): `bots:gmail-status:read` reads the last poll's outcome and
  * `bots:gmail-status:check` runs check now (one poll at most, joined with
- * any poll under way), then reads it.
+ * any poll under way), then reads it. Both calls reach the daemon's
+ * core.bots.gmail module through the desktop adapter.
  *
  * - Only the live main frame of one of this computer's app windows, with
  *   Bots on, and an empty request (none, or `{}`). Anything else answers

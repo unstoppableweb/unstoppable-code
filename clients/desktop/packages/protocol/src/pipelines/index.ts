@@ -313,6 +313,13 @@ export interface PipelineInfo extends PipelineIndexEntry {
    * known. Never read from a request. Desktop-local.
    */
   changedBy?: WorkflowChangedByRow;
+  /**
+   * CAN-10697: the checksum (`sha256:` hex) of the text of the user
+   * pipeline this row was read or saved with. A turn-on of a schedule held
+   * for review sends it back, so main can refuse it when the text has
+   * changed since. Absent on other sources and on list rows. Desktop-local.
+   */
+  textChecksum?: string;
 }
 
 /** Mirrors the web `OrganizationRole` enum: the caller's role in an org. */

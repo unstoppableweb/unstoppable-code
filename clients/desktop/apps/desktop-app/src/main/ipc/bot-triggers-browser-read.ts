@@ -1,23 +1,26 @@
 /**
- * A custom Bot's triggers for web Remote Control's read-only Bot settings
+ * A Bot's triggers for web Remote Control's read-only Bot settings
  * (CAN-10466): `bots:triggers:read`, a thin projection over
- * `core.bots.settings.get` on its daemon route.
+ * `core.bots.triggers.get` on its daemon route, the one read of any Bot's
+ * triggers, the default Bot's included (CAN-10646).
  *
  * - Only a browser controller's bridge is served, as the host admits only
  *   browsers to the channel (`controller-profile.ts`). This computer's own
  *   windows read triggers through Bot settings.
  * - The reply names each source's stored events and Linear label, only
  *   whether the webhook has a URL (its URL, token and id stay here), and the
- *   Bot's Answer Telegram messages switch (CAN-10499).
+ *   Bot's Answer Telegram messages switch (CAN-10499), which the default Bot
+ *   doesn't have: its read leaves it out, and so does the reply.
  * - CAN-10506: Gmail's events and filter (never `since`), and the Gmail
  *   poller's status while the Bot listens for new mail. Read only: the
  *   browser has no route to check now.
  * - It never throws, so no error text leaves: `off` while Bots or Bot
- *   triggers are off, `unreadable` for anything else.
+ *   triggers are off (checked again after the read), `unreadable` for
+ *   anything else.
  */
 import type { BotTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
 import type { GmailTriggerStatus } from '@canopy/protocol/bots/gmail-trigger-status';
-import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   RemoteBotTriggersReadRequestSchema,
   remoteBotTriggerSettings,
@@ -43,14 +46,14 @@ export interface BotTriggersBrowserReadDependencies {
   readonly isBotsEnabled: () => boolean;
   readonly isTriggersEnabled: () => boolean;
   readonly readSettings: (botId: BotId) => Promise<BotTriggersBrowserSettings>;
-  /** CAN-10506: the Gmail poller's status (G5's main read). */
+  /** CAN-10506: the Gmail poller's status (core.bots.gmail.status on the daemon). */
   readonly readGmailStatus: () => Promise<GmailTriggerStatus>;
 }
 
-/** The stored settings the read projects. */
+/** The stored settings the read projects; no switch for the default Bot. */
 export interface BotTriggersBrowserSettings {
   readonly triggers: BotTriggerSettings;
-  readonly answersTelegram: boolean;
+  readonly answersTelegram?: boolean;
 }
 
 const UNREADABLE: RemoteBotTriggersReadReply = { status: 'unreadable' };
@@ -64,17 +67,19 @@ const READ_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read],
 };
 
-/** The stored settings, through `core.bots.settings.get`'s daemon route. */
+/** The stored settings, through `core.bots.triggers.get`'s daemon route. */
 export function readBotTriggersThrough(
   runtime: () => DesktopCanopyDispatcher,
 ): (botId: BotId) => Promise<BotTriggersBrowserSettings> {
   return async (botId) => {
     const { triggers, answersTelegram } = await runtime().query(
-      'core.bots.settings.get',
+      'core.bots.triggers.get',
       { botId },
       { caller: READ_CALLER },
     );
-    return { triggers, answersTelegram };
+    return answersTelegram === undefined
+      ? { triggers }
+      : { triggers, answersTelegram };
   };
 }
 
@@ -84,23 +89,27 @@ export function createBotTriggersBrowserRead(
   return async (event, request) => {
     if (!dependencies.isBrowserBridge(event)) return UNREADABLE;
     const parsed = RemoteBotTriggersReadRequestSchema.safeParse(request);
-    if (!parsed.success || parsed.data.botId === APP_ADVISOR_BOT_ID)
-      return UNREADABLE;
-    if (!dependencies.isBotsEnabled() || !dependencies.isTriggersEnabled())
-      return { status: 'off' };
+    if (!parsed.success) return UNREADABLE;
+    const off = (): boolean =>
+      !dependencies.isBotsEnabled() || !dependencies.isTriggersEnabled();
+    if (off()) return { status: 'off' };
     try {
       const { triggers, answersTelegram } = await dependencies.readSettings(
         parsed.data.botId,
       );
       // As the poller counts a listening Bot: New email on.
       const listens = triggers.gmail?.events.new_mail === true;
+      const gmailStatus = listens
+        ? await dependencies.readGmailStatus()
+        : undefined;
+      // Bots or triggers may have turned off (a sign-out, an account switch,
+      // a flag flip) while the read ran: nothing read leaves.
+      if (off()) return { status: 'off' };
       return {
         status: 'ok',
         triggers: remoteBotTriggerSettings(triggers),
-        answersTelegram,
-        ...(listens
-          ? { gmailStatus: await dependencies.readGmailStatus() }
-          : {}),
+        ...(answersTelegram === undefined ? {} : { answersTelegram }),
+        ...(gmailStatus === undefined ? {} : { gmailStatus }),
       };
     } catch {
       return UNREADABLE;

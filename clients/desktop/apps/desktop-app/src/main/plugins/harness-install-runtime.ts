@@ -567,7 +567,14 @@ export async function runHarnessAdd<T>(
   prepare: () => Promise<T>,
   commit: (
     prepared: T,
+    /** This item's own writes: never at or before its last forget. */
     startedAt: string,
+    /**
+     * When the Add was admitted, before any forget floor. Writes for other
+     * items (its companion copies) use this, so a copy's own uninstall
+     * during setup still wins over the Add.
+     */
+    admittedAt: string,
   ) => Promise<ItemHarnessInstalls | null>,
   repair?: () => Promise<void>,
 ): Promise<ItemHarnessInstalls | null> {
@@ -577,7 +584,7 @@ export async function runHarnessAdd<T>(
     await assertHarnessAddAllowed(item);
     return {
       generation: itemUninstallGeneration(key),
-      startedAt: new Date().toISOString(),
+      ...harnessAddStamps(key),
     };
   });
   await flushPendingHarnessWrites();
@@ -598,8 +605,68 @@ export async function runHarnessAdd<T>(
   const prepared = await prepare();
   return runHarnessMutation(key, async () => {
     if (!(await stillAllowed())) return null;
-    return commit(prepared, admission.startedAt);
+    return commit(prepared, admission.startedAt, admission.admittedAt);
   });
+}
+
+/** Longest a confirmed forget waits for the wall clock to tick over. */
+const FORGET_CLOCK_TICK_WAIT_MS = 50;
+
+/**
+ * How long a forget's stamp floor is kept once both clocks have moved past
+ * it. The daemon remembers each item's last uninstall for its lifetime, so a
+ * floor is only dropped when a rollback this large is out of scope.
+ */
+const FORGET_STAMP_FLOOR_RETENTION_MS = 10 * 60 * 1000;
+
+/**
+ * Per item, like its uninstall generation: the wall-clock millisecond
+ * its last confirmed forget reply arrived in, and the monotonic time that was
+ * recorded. An Add for that item never stamps `startedAt` at or before it,
+ * even when the clock stalls or steps back. Admission never drops a floor;
+ * only {@link pruneForgetStampFloors} does, for any item, once expired.
+ */
+const forgetStampFloors = new Map<
+  string,
+  { readonly repliedAt: number; readonly recordedAt: number }
+>();
+
+function pruneForgetStampFloors(now: number, monotonicNow: number): void {
+  for (const [itemKey, floor] of forgetStampFloors) {
+    if (
+      now - floor.repliedAt > FORGET_STAMP_FLOOR_RETENTION_MS &&
+      monotonicNow - floor.recordedAt > FORGET_STAMP_FLOOR_RETENTION_MS
+    )
+      forgetStampFloors.delete(itemKey);
+  }
+}
+
+function recordForgetStampFloor(itemKey: string, repliedAt: number): void {
+  const recordedAt = performance.now();
+  pruneForgetStampFloors(repliedAt, recordedAt);
+  const floor = forgetStampFloors.get(itemKey);
+  if (floor === undefined || repliedAt >= floor.repliedAt)
+    forgetStampFloors.set(itemKey, { repliedAt, recordedAt });
+}
+
+/**
+ * An Add's stamps: `startedAt` for the item's own writes, floored past its
+ * last forget, and `admittedAt`, the unadjusted admission time, for writes
+ * to other items (its companion copies), which the floor must not move.
+ */
+function harnessAddStamps(itemKey: string): {
+  readonly startedAt: string;
+  readonly admittedAt: string;
+} {
+  const now = Date.now();
+  pruneForgetStampFloors(now, performance.now());
+  const floor = forgetStampFloors.get(itemKey)?.repliedAt;
+  return {
+    startedAt: new Date(
+      floor === undefined || now > floor ? now : floor + 1,
+    ).toISOString(),
+    admittedAt: new Date(now).toISOString(),
+  };
 }
 
 async function sendForget(
@@ -613,8 +680,17 @@ async function sendForget(
   );
   if (result.removed !== true) return false;
   // The daemon cancels Adds stamped in the same millisecond as a forget.
-  // Keep the barrier until the next clock tick before admitting a reinstall.
-  await delay(1);
+  // Hold the barrier until the wall clock has moved past the millisecond the
+  // reply arrived in before admitting a reinstall: a 1 ms timer alone can
+  // fire before the clock ticks over. A monotonic cap keeps a stalled or
+  // backwards clock from holding the mutation queue, and the stamp floor
+  // keeps the next Add for this item after the forget either way.
+  const repliedAt = Date.now();
+  recordForgetStampFloor(harnessInstallItemKey(item), repliedAt);
+  const waitUntil = performance.now() + FORGET_CLOCK_TICK_WAIT_MS;
+  do {
+    await delay(1);
+  } while (Date.now() <= repliedAt && performance.now() < waitUntil);
   return true;
 }
 
@@ -1082,11 +1158,14 @@ function claimedSince(key: string, since: CompanionOwnershipSnapshot): boolean {
 }
 
 /**
- * Uninstalls copies an Add fetched but could not link (its rollback), through
- * the installed-item service, queued behind that Add (and any mutation
- * already waiting), never inside its slot. Inside the queued slot, a copy the
- * user has since added on its own, an Add has claimed again, or any item
- * links is left as it is. Never throws; a copy that stays shows as installed.
+ * Uninstalls copies an Add fetched but could not link (its rollback), queued
+ * behind that Add (and any mutation already waiting), then OUTSIDE main's
+ * slot: the core daemon owns the uninstall and its slot (CAN-9911 L5 R3), so
+ * a call from inside main's slot would wait for itself. Inside its own slot
+ * the daemon asks main again (`rollbackAdmitCompanionRemoval`) whether the
+ * user has since added a copy on its own, an Add has claimed it again, or any
+ * item links it; such a copy is left as it is. Never throws; a copy that
+ * stays shows as installed.
  */
 export function uninstallItemCompanions(
   companions: readonly ItemHarnessCompanion[],
@@ -1101,38 +1180,25 @@ export function uninstallItemCompanions(
       key,
       (pendingCompanionRemovals.get(key) ?? 0) + 1,
     );
-  void enqueueDetachedPluginMutation(async (): Promise<void> => {
-    try {
-      const { installedItemService } =
-        await import('../installed-items/installed-item-service');
-      // A copy another item still links stays (`companionKeysLinkedElsewhere`,
-      // the rule the uninstall confirmation and Works with apply too).
-      // Unreadable records keep every copy.
-      const records = await itemHarnessInstallStore
-        .read()
-        .catch((): undefined => undefined);
-      if (records === undefined) return;
-      const stillLinked = companionKeysLinkedElsewhere(
-        undefined,
-        companionLinksOf(records),
-      );
+  const snapshotId = randomUUID();
+  rollbackSnapshots.set(snapshotId, { since, keys: new Set(keys) });
+  // Behind the Add that holds the slot now; the slot is let go again first.
+  void enqueueDetachedPluginMutation(() => Promise.resolve())
+    .then(async (): Promise<void> => {
+      const { uninstallInstalledItemOnDaemon } =
+        await import('../lib/daemon-installed-item-uninstall-route');
       for (const companion of companions) {
-        const key = harnessInstallItemKey(companion.item);
-        // A copy another Add is still adopting is that Add's to link, or
-        // to remove if it fails.
-        if (
-          claimedSince(key, since) ||
-          stillLinked.has(key) ||
-          companionInstallInFlight(key)
-        )
-          continue;
         try {
-          await installedItemService.uninstall({
-            target: {
-              kind: 'plugin',
-              marketplaceId: companion.item.marketplaceId,
-              pluginName: companion.item.pluginName,
+          await uninstallInstalledItemOnDaemon({
+            request: {
+              target: {
+                kind: 'plugin',
+                marketplaceId: companion.item.marketplaceId,
+                pluginName: companion.item.pluginName,
+              },
             },
+            initiator: 'main',
+            rollbackSnapshotId: snapshotId,
           });
         } catch (error) {
           logMainProcessWarn(
@@ -1141,14 +1207,59 @@ export function uninstallItemCompanions(
           );
         }
       }
-    } finally {
+    })
+    .catch((error: unknown) => {
+      logMainProcessWarn(
+        '[harness-installs]',
+        `Could not start companion cleanup: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    })
+    .finally(() => {
+      rollbackSnapshots.delete(snapshotId);
       for (const key of keys) {
         const left = (pendingCompanionRemovals.get(key) ?? 1) - 1;
         if (left > 0) pendingCompanionRemovals.set(key, left);
         else pendingCompanionRemovals.delete(key);
       }
-    }
-  });
+    });
+}
+
+// Each pending Add rollback's ownership snapshot, by the id the daemon asks
+// with (R3).
+const rollbackSnapshots = new Map<
+  string,
+  { readonly since: CompanionOwnershipSnapshot; readonly keys: Set<string> }
+>();
+
+/**
+ * The daemon's in-slot check for one copy of an Add's rollback (R3): the
+ * three ownership checks this rollback ran in main's slot before. False
+ * (keep the copy) for an unknown snapshot or unreadable records.
+ */
+export async function rollbackAdmitCompanionRemoval(
+  snapshotId: string,
+  copy: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
+): Promise<boolean> {
+  const rollback = rollbackSnapshots.get(snapshotId);
+  // Only a copy this rollback listed (security m4).
+  if (rollback === undefined || !rollback.keys.has(harnessInstallItemKey(copy)))
+    return false;
+  const { since } = rollback;
+  const records = await itemHarnessInstallStore
+    .read()
+    .catch((): undefined => undefined);
+  if (records === undefined) return false;
+  const key = harnessInstallItemKey(copy);
+  // A copy another item still links stays (`companionKeysLinkedElsewhere`,
+  // the rule the uninstall confirmation and Works with apply too). A copy
+  // another Add is still adopting is that Add's to link, or to remove.
+  return !(
+    claimedSince(key, since) ||
+    companionKeysLinkedElsewhere(undefined, companionLinksOf(records)).has(
+      key,
+    ) ||
+    companionInstallInFlight(key)
+  );
 }
 
 /**
@@ -1192,4 +1303,56 @@ export async function releasePluginCompanionLinks(
   // another Add is writing right now is released too. One it can't take is
   // applied here and sent again before the next write.
   await releaseCompanionLinksOnDaemon(item);
+}
+
+// ---------------------------------------------------------------------------
+// CAN-9911 L5 (design P): the core daemon runs an uninstall's record forget
+// and companion cascade in its own slot. What main's Add keeps in memory it
+// asks here (`companionState`); nothing here reads or writes a disk.
+// TODO(CAN-9832): main keeps its own cascade for its Add until Add moves.
+// ---------------------------------------------------------------------------
+
+// Each daemon forget's ownership snapshot, by the id it asks with.
+const daemonForgetSnapshots = new Map<string, CompanionOwnershipSnapshot>();
+
+/** A daemon forget begins: as main's own did, before reading the record. */
+export function beginDaemonItemForget(item: HarnessInstallItemRef): string {
+  const key = harnessInstallItemKey(item);
+  noteItemUninstalled(key);
+  forgettingItems.add(key);
+  const snapshotId = randomUUID();
+  daemonForgetSnapshots.set(snapshotId, snapshotCompanionOwnership());
+  return snapshotId;
+}
+
+/**
+ * Whether the daemon may remove `copy` with its parent: not claimed by an
+ * Add since the forget began, and no Add still adopting it. False for an
+ * unknown snapshot.
+ */
+export function admitDaemonCompanionRemoval(
+  snapshotId: string,
+  copy: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
+): boolean {
+  const since = daemonForgetSnapshots.get(snapshotId);
+  if (since === undefined) return false;
+  const key = harnessInstallItemKey(copy);
+  return !(claimedSince(key, since) || companionInstallInFlight(key));
+}
+
+/** The daemon took the record off its disk: the next Add stamps after it. */
+export function noteDaemonItemForgotten(
+  item: HarnessInstallItemRef,
+  repliedAt: number,
+): void {
+  recordForgetStampFloor(harnessInstallItemKey(item), repliedAt);
+}
+
+/** A daemon forget ended, however it ended. */
+export function endDaemonItemForget(
+  snapshotId: string,
+  item: HarnessInstallItemRef,
+): void {
+  forgettingItems.delete(harnessInstallItemKey(item));
+  daemonForgetSnapshots.delete(snapshotId);
 }

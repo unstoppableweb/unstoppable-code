@@ -33,8 +33,6 @@ import type {
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import {
-  getAuthorizedFileRoots,
-  openAuthorizedRegularFile,
   openRegularFileForRead,
   readUpTo,
   type AuthorizedRegularFile,
@@ -80,6 +78,7 @@ import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime'
 import { toLegacyFileSaveError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
 import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
 import { legacyFilesReadUnavailable } from '../canopy-runtime/daemon-files-route';
+import { legacyDocumentBytesReadUnavailable } from '../canopy-runtime/daemon-document-bytes-route';
 import { canonicalFileContent } from '@canopy/desktop-shared/file-content-projection';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
@@ -91,9 +90,16 @@ import {
 import {
   secretSafeView,
   secretViewFileHoldsSecrets,
+  SecretViewHiddenError,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
 import { guardBotEntry, guardStoredBotPath } from '../bots/bot-entry-guard';
+import { AGENT_SECRET_VALUE_MAX_LENGTH } from '@canopy/protocol/agent-secrets';
+import {
+  REMOTE_CONTROL_FILE_READ_RANGE_MAX_FILE_BYTES,
+  RemoteControlFileReadRangeRequestSchema,
+  type RemoteControlFileReadRangeReply,
+} from '@canopy/protocol/remote-control/file-read-range';
 
 type FileContentKind = FilePreviewResponse['kind'];
 
@@ -345,23 +351,6 @@ async function resolveFileReference(
     { sender: event.sender },
   );
   return legacyResult;
-}
-
-async function openWorkspaceDocumentFile(
-  request: FileDocumentBytesRequest,
-): Promise<{
-  absolutePath: string;
-  fileHandle: FileHandle;
-  fileStat: Stats;
-}> {
-  validateAbsolutePath(request.absolutePath, 'absolutePath');
-  const target = request.workspaceTarget;
-  if (!target)
-    throw new Error('A project target is required for a scoped file read');
-  validateId(target.projectId, 'projectId');
-  validateId(target.worktreeId, 'worktreeId');
-  const roots = await getAuthorizedFileRoots(target);
-  return openAuthorizedRegularFile(request.absolutePath, roots);
 }
 
 async function openCodexGeneratedImage(
@@ -641,7 +630,9 @@ async function readTextContent(
 
 /** The legacy text of a canonical read failure: its runtime cause, as before. */
 export function rethrowLegacyFileReadError(error: unknown): never {
-  const outage = legacyFilesReadUnavailable(error);
+  const outage =
+    legacyFilesReadUnavailable(error) ??
+    legacyDocumentBytesReadUnavailable(error);
   if (outage) throw outage;
   if (error instanceof CanopyOperationError) {
     if (error.runtimeCause instanceof Error) throw error.runtimeCause;
@@ -654,6 +645,8 @@ type FilePreviewDispatcher = Pick<
   DesktopCanopyDispatcher,
   | 'query'
   | 'queryFileContentForLegacyIpc'
+  | 'queryDocumentBytesForLegacyIpc'
+  | 'queryDocumentBytesChunkForLegacyIpc'
   | 'queryLinkResolveForLegacyIpc'
   | 'saveTextFileForLegacyIpc'
   | 'queryChatTranscriptBlocksForLegacyIpc'
@@ -707,6 +700,115 @@ async function readScopedFileContent(
   } catch (error) {
     return rethrowLegacyFileReadError(error);
   }
+}
+
+/**
+ * Bytes read on each side of a range for the secret screen only: the longest
+ * encoded form of an agent secret value (percent-encoding, nine bytes for
+ * each UTF-16 unit of a value at its longest). A value crossing the range in
+ * any form then lies whole inside what is screened. That holds for a Base64
+ * or hex form wrapped across lines too, unless its lines are shorter than
+ * eight characters: the longest wrapped form, hex of a value at its longest
+ * broken by an escaped CRLF every eight characters, is 147,456 bytes. So a
+ * download read range by range is refused wherever a whole-file text or byte
+ * view would be. The cost is about 1.3 MiB screened for each 1 MiB returned,
+ * and about 100 round trips for a 100 MiB file.
+ */
+const RANGE_SECRET_SCREEN_MARGIN_BYTES = 9 * AGENT_SECRET_VALUE_MAX_LENGTH;
+
+/**
+ * `file:read-range`: one byte range of a scoped worktree file for a paired
+ * phone's download, over `worker.filesystem.documentBytes.read`. Any regular
+ * file inside the worktree's roots, up to 100 MiB, whatever its type.
+ */
+async function readScopedFileRange(
+  dispatcher: FilePreviewDispatcher,
+  resolveCaller: DesktopIpcCallerResolver,
+  event: IpcMainInvokeEvent,
+  input: unknown,
+): Promise<RemoteControlFileReadRangeReply> {
+  const parsed = RemoteControlFileReadRangeRequestSchema.safeParse(input);
+  if (!parsed.success) throw new Error('Invalid file range request');
+  const request = parsed.data;
+  const target = request.workspaceTarget;
+  validateAbsolutePath(request.absolutePath, 'absolutePath');
+  validateId(target.projectId, 'projectId');
+  validateId(target.worktreeId, 'worktreeId');
+  // CAN-8244 phase 01f2: workflow assistant storage is never read here,
+  // except a provider home for its scope's pinned owner.
+  await assertWorkflowDataPathReadable(
+    await realpath(request.absolutePath).catch(() => request.absolutePath),
+  );
+  const windowStart = Math.max(
+    0,
+    request.offset - RANGE_SECRET_SCREEN_MARGIN_BYTES,
+  );
+  const lead = request.offset - windowStart;
+  let outcome;
+  try {
+    outcome = await dispatcher.queryDocumentBytesChunkForLegacyIpc(
+      {
+        scope: {
+          workspaceId: target.projectId,
+          worktreeId: target.worktreeId,
+        },
+        absolutePath: request.absolutePath,
+        offset: windowStart,
+        maxChunkBytes: lead + request.length + RANGE_SECRET_SCREEN_MARGIN_BYTES,
+        maxFileBytes: REMOTE_CONTROL_FILE_READ_RANGE_MAX_FILE_BYTES,
+        ...(request.version !== undefined && {
+          expectedVersion: request.version,
+        }),
+      },
+      { caller: resolveCaller(event) },
+      { sender: event.sender },
+    );
+  } catch (error) {
+    return rethrowLegacyFileReadError(error);
+  }
+  if (outcome.status === 'missing') return { kind: 'missing' };
+  if (outcome.status === 'changed') return { kind: 'changed' };
+  if (outcome.status === 'too-large')
+    return { kind: 'too-large', maxBytes: outcome.maxBytes };
+  const { result } = outcome;
+  const window = Buffer.from(result.data, 'base64');
+  if (result.offset !== windowStart || window.byteLength !== result.bytesRead)
+    throw new Error('The file range read returned an unexpected chunk');
+  if (request.offset > result.sizeBytes)
+    throw new Error('Invalid offset: past the end of the file');
+  const paths = [
+    ...new Set(
+      [outcome.canonicalPath, request.absolutePath].filter(
+        (candidate): candidate is string => candidate !== undefined,
+      ),
+    ),
+  ];
+  // The byte screen finds each value's forms as they are; the text screen
+  // also finds a Base64 form wrapped across lines (CAN-9638), as the file's
+  // text view does. A value either finds withholds the range.
+  try {
+    await secretSafeView({ kind: 'bytes', bytes: window, paths });
+    const text = window.toString('utf8');
+    const screened = await secretSafeView({
+      kind: 'text',
+      text,
+      cut: false,
+      paths,
+    });
+    if (screened.text !== text) return { kind: 'hidden' };
+  } catch (error) {
+    if (error instanceof SecretViewHiddenError) return { kind: 'hidden' };
+    throw error;
+  }
+  const range = window.subarray(lead, lead + request.length);
+  return {
+    kind: 'bytes',
+    content: range.toString('base64'),
+    offset: request.offset,
+    returnedBytes: range.byteLength,
+    sizeBytes: result.sizeBytes,
+    version: result.version,
+  };
 }
 
 /** `fileReadContent`'s read of a plain absolute path, for callers in main. */
@@ -1025,73 +1127,60 @@ export function registerFilePreviewHandlers(
           modifiedAtMs: 0,
         };
       }
+      validateAbsolutePath(request.absolutePath, 'absolutePath');
+      const target = request.workspaceTarget;
+      if (!target)
+        throw new Error('A project target is required for a scoped file read');
+      validateId(target.projectId, 'projectId');
+      validateId(target.worktreeId, 'worktreeId');
+      // CAN-8244 phase 01f2: workflow assistant storage is never read here,
+      // except a provider home for its scope's pinned owner.
+      await assertWorkflowDataPathReadable(
+        await realpath(request.absolutePath).catch(() => request.absolutePath),
+      );
       const maxBytes = documentPreviewMaxBytes(request.absolutePath);
-      let fileHandle: FileHandle | undefined;
+      let outcome;
       try {
-        const opened = await openWorkspaceDocumentFile(request);
-        fileHandle = opened.fileHandle;
-        const { absolutePath, fileStat } = opened;
-        if (fileStat.size > maxBytes) {
-          return {
-            status: 'too-large',
-            maxBytes,
-            sizeBytes: fileStat.size,
-          };
-        }
-        const chunks: Uint8Array[] = [];
-        let sizeBytes = 0;
-        while (sizeBytes <= maxBytes) {
-          const buffer = Buffer.allocUnsafe(
-            Math.min(64 * 1024, maxBytes + 1 - sizeBytes),
-          );
-          const { bytesRead } = await fileHandle.read(
-            buffer,
-            0,
-            buffer.byteLength,
-            sizeBytes,
-          );
-          if (bytesRead === 0) break;
-          sizeBytes += bytesRead;
-          if (sizeBytes > maxBytes) {
-            // This is the observed lower bound, not the stale stat size.
-            return {
-              status: 'too-large',
-              maxBytes,
-              sizeBytes,
-            };
-          }
-          // Trim short reads so retained capacity is bounded by bytes read,
-          // even when a growing file repeatedly yields tiny chunks.
-          chunks.push(
-            bytesRead === buffer.byteLength
-              ? buffer
-              : new Uint8Array(buffer.subarray(0, bytesRead)),
-          );
-        }
-        // Exact backing-store size; never expose unused pooled Buffer bytes.
-        const bytes = new Uint8Array(sizeBytes);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        // A document view holding an agent secret value can't be redacted,
-        // so it is refused.
-        await secretSafeView({ kind: 'bytes', bytes, paths: [absolutePath] });
-        return {
-          status: 'ready',
-          bytes,
-          filename: basename(absolutePath),
-          sizeBytes,
-          modifiedAtMs: fileStat.mtimeMs,
-        };
+        outcome = await dispatcher.queryDocumentBytesForLegacyIpc(
+          {
+            scope: {
+              workspaceId: target.projectId,
+              worktreeId: target.worktreeId,
+            },
+            absolutePath: request.absolutePath,
+            maxFileBytes: maxBytes,
+          },
+          { caller: resolveCaller(event) },
+          { sender: event.sender },
+        );
       } catch (error) {
-        if (getErrorCode(error) === 'ENOENT') return { status: 'missing' };
-        throw error;
-      } finally {
-        await fileHandle?.close();
+        return rethrowLegacyFileReadError(error);
       }
+      if (outcome.status !== 'ready') return outcome;
+      const paths = [
+        ...new Set(
+          [outcome.canonicalPath, request.absolutePath].filter(
+            (candidate): candidate is string => candidate !== undefined,
+          ),
+        ),
+      ];
+      // A document view holding an agent secret value can't be redacted,
+      // so it is refused.
+      await secretSafeView({ kind: 'bytes', bytes: outcome.bytes, paths });
+      return {
+        status: 'ready',
+        bytes: outcome.bytes,
+        filename: outcome.filename,
+        sizeBytes: outcome.sizeBytes,
+        modifiedAtMs: outcome.modifiedAtMs,
+      };
     },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.fileReadRange,
+    (event, request: unknown): Promise<RemoteControlFileReadRangeReply> =>
+      readScopedFileRange(dispatcher, resolveCaller, event, request),
   );
 
   registerIpcHandler(

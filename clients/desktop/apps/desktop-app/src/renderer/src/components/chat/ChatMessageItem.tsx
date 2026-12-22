@@ -279,7 +279,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         // descendants still receive their own events through the shared guard.
         {...contextMenuTarget}
       >
-        <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full has-[[data-transcript-card]]:w-full gap-1">
+        <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=live-share-message]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full has-[[data-transcript-card]]:w-full gap-1">
           {/* A blank block mounts nothing, so it takes no gap in this
               column (the work card stack relies on the same rule). */}
           {message.blocks.map((block, i) =>

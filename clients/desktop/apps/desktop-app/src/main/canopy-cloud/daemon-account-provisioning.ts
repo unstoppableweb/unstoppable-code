@@ -15,7 +15,9 @@ import {
 import {
   createDaemonCloudAccountRoute,
   followAppCloudAccount,
+  type ClientCloudAccountEntry,
   type DaemonCloudAccountClient,
+  type DaemonCloudAccountCustodyBinding,
   type DaemonCloudAccountSession,
 } from './daemon-account-route';
 
@@ -67,6 +69,17 @@ export function isDaemonCloudAccountSignedOutConfirmed(
   client?: DaemonCloudAccountClient,
 ): boolean {
   return daemonCloudAccountRoute.signedOutConfirmed(client);
+}
+
+/**
+ * Resolves live custody state on `client`'s daemon instance (`runtimeId` +
+ * `daemonEpoch`) matching `entry` for bound connector-read requests (CAN-9909).
+ */
+export function resolveDaemonCloudAccountCustodyBinding(
+  client: DaemonCloudAccountClient,
+  entry: ClientCloudAccountEntry,
+): Promise<DaemonCloudAccountCustodyBinding | undefined> {
+  return daemonCloudAccountRoute.currentCustodyBinding(client, entry);
 }
 
 /**

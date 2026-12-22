@@ -7,18 +7,17 @@ import {
   worktreeCheckoutNameOfRow,
   worktreeIdOfRow,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   createWorkerGitWorktreeWriteHandlers,
   isRecordedId,
   WorkerGitScopeError,
   type WorkerGitWorktreeAddMode,
+  type WorkerGitWorktreeAdded,
   type WorkerGitWorktreeScope,
   type WorkerGitWorktreeWritePort,
 } from '@canopy/core-runtime/node/git';
 import {
   WORKER_GIT_GRANTS,
-  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
   type CanopyCallerDescriptor,
   type WorkerGitCheckoutScope,
   type WorkerGitWorktreeAddParams,
@@ -27,8 +26,6 @@ import {
   createWorktree,
   createWorktreeForExistingBranch,
   createWorktreeFromStartPoint,
-  removeWorktree,
-  pruneWorktrees,
 } from '../lib/git';
 import {
   getWorkspaceWorktreesRootDir,
@@ -46,6 +43,10 @@ import { validateId } from '../lib/validation';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { activeLocalGitMutationDispatcher } from './worker-git-local-mutations-dispatch';
+import {
+  sendWorktreeRemove,
+  sendWorktreePrune,
+} from './daemon-git-provisioning-route';
 import { routeWorktreeCreateAdd } from './worktree-create-add-route';
 
 /** An add's options; a mode dispatches as revision 2 (CAN-4097 L5-1). */
@@ -73,6 +74,7 @@ interface Projection {
   scope: Scope;
   repoPath: string;
   worktreePath?: string;
+  rollbackCreated?: boolean;
   active: boolean;
 }
 const projections = new AsyncLocalStorage<Projection>();
@@ -95,9 +97,11 @@ function checkoutNameOf(
     : undefined;
 }
 function port(
+  scope: Scope,
   repoPath: string,
   worktreePath?: string,
   checkoutName?: string,
+  { rollbackCreated }: Pick<Projection, 'rollbackCreated'> = {},
 ): WorkerGitWorktreeWritePort {
   const target = (): string => {
     if (!worktreePath)
@@ -111,42 +115,77 @@ function port(
     ...(checkoutName !== undefined && { checkoutName }),
     add: (branch, backgroundPriority, mode) =>
       addWorktree(repoPath, target(), branch, backgroundPriority, mode),
-    remove: () => removeWorktree(repoPath, target()),
-    prune: () => pruneWorktrees(repoPath),
+    remove: () => {
+      if (!scope.worktreeId || !checkoutName)
+        throw new WorkerGitScopeError(
+          'unsupported',
+          'A worktree target is required.',
+        );
+      return sendWorktreeRemove(
+        { ...scope, worktreeId: scope.worktreeId },
+        repoPath,
+        checkoutName,
+        { rollbackCreated },
+      );
+    },
+    prune: () => sendWorktreePrune(scope, repoPath),
   };
 }
-/** Each mode runs the `createWorktree*` helper worktree create runs for it. */
-function addWorktree(
+/**
+ * Each mode runs the `createWorktree*` helper worktree create runs for it,
+ * and says whether the add made its branch (CAN-10536 revision 4).
+ */
+async function addWorktree(
   repoPath: string,
   worktreePath: string,
   branch: string,
   backgroundPriority: boolean | undefined,
   mode: WorkerGitWorktreeAddMode | undefined,
-): Promise<string> {
-  if (mode === undefined)
-    return createWorktree(repoPath, worktreePath, branch, {
+): Promise<WorkerGitWorktreeAdded> {
+  // A helper that never tells (a test double) made nothing this add knows of.
+  let made = false;
+  const onAdded = (added: WorkerGitWorktreeAdded): void => {
+    made = added.created;
+  };
+  if (mode === undefined) {
+    const added = await createWorktree(repoPath, worktreePath, branch, {
       backgroundPriority,
+      onAdded,
     });
+    return { branch: added, created: made };
+  }
   // As worktree create passes them: its priority options or none.
   const priority =
     backgroundPriority === undefined ? {} : { backgroundPriority };
-  if (mode.kind === 'existingBranch')
-    return createWorktreeForExistingBranch(repoPath, worktreePath, branch, {
-      ...priority,
-      ...(mode.namespace === undefined ? {} : { namespace: mode.namespace }),
-    });
-  return createWorktreeFromStartPoint(
-    repoPath,
-    worktreePath,
-    branch,
-    mode.startPoint,
-    {
-      ...priority,
-      ...(mode.trackingRef === undefined
-        ? {}
-        : { trackingRef: mode.trackingRef }),
-    },
-  );
+  if (mode.kind === 'existingBranch') {
+    const added = await createWorktreeForExistingBranch(
+      repoPath,
+      worktreePath,
+      branch,
+      {
+        ...priority,
+        ...(mode.namespace === undefined ? {} : { namespace: mode.namespace }),
+        onAdded,
+      },
+    );
+    return { branch: added, created: made };
+  }
+  // `worktree add -b`: Git refuses a branch that exists, so the add made it.
+  return {
+    branch: await createWorktreeFromStartPoint(
+      repoPath,
+      worktreePath,
+      branch,
+      mode.startPoint,
+      {
+        ...priority,
+        ...(mode.trackingRef === undefined
+          ? {}
+          : { trackingRef: mode.trackingRef }),
+      },
+    ),
+    created: true,
+  };
 }
 export function createDesktopWorktreeGitAdapter(): ReturnType<
   typeof createWorkerGitWorktreeWriteHandlers
@@ -172,7 +211,7 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
           validateId(scope.worktreeId, 'worktreeId');
       });
       // W5 additions/removals can precede record publication. Only the admitted
-      // command's trusted projection bridges that gap; paths never cross the wire.
+      // command's trusted projection bridges that gap; only the peer forwards host execution data.
       // Its repository id names no path: worktree create admits a historical
       // member id outside the id charset, as its direct add did.
       const captured = projections.getStore();
@@ -183,28 +222,21 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
         scope.repoId === captured.scope.repoId
       )
         return port(
+          scope,
           captured.repoPath,
           captured.worktreePath,
           checkoutNameOf(scope.workspaceId, captured.worktreePath),
+          { rollbackCreated: captured.rollbackCreated },
+        );
+      if (operation !== 'add')
+        throw new WorkerGitScopeError(
+          'unsupported',
+          'Cleanup requires an admitted source change.',
         );
       validate(() => {
         if (scope.repoId !== undefined && scope.repoId !== '__workspace_root__')
           validateId(scope.repoId, 'repoId');
       });
-      const scopedWorktreeId = scope.worktreeId;
-      if (
-        operation === 'remove' &&
-        scopedWorktreeId !== undefined &&
-        !(
-          await readWorkspaceWorktrees(scope.workspaceId, {
-            persistRemovalCleanup: false,
-          })
-        ).some((row) => isSavedReferenceOfWorktreeRow(row, scopedWorktreeId))
-      )
-        throw new WorkerGitScopeError(
-          'unsupported',
-          'The worktree is not recorded.',
-        );
       const config = await readWorkspaceConfig(scope.workspaceId);
       const member =
         scope.repoId !== undefined && scope.repoId !== '__workspace_root__';
@@ -235,6 +267,7 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
                 scope.worktreeId,
               );
       return port(
+        scope,
         repoPath,
         worktreePath,
         checkoutNameOf(scope.workspaceId, worktreePath),
@@ -304,7 +337,9 @@ function addParams(
 }
 /**
  * The routed add's params: revision 3 with the checkout name create computed,
- * which the daemon checks against its own records (CAN-9221).
+ * which the daemon checks against its own records (CAN-9221). Revision 3, not
+ * the current 4: desktop create's cancel follows the archive rule (CAN-9065)
+ * and reads no `created` (CAN-10536 is daemon-only).
  */
 function routedAddParams(
   checkout: CreatedWorktreeCheckout,
@@ -318,7 +353,7 @@ function routedAddParams(
   return {
     ...addParams(checkout.scope, branch, add),
     ...(expectedCheckoutName !== undefined && {
-      revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+      revision: 3,
       expectedCheckoutName,
     }),
   };
@@ -436,6 +471,10 @@ export function sourceChangeGit(
   caller: CanopyCallerDescriptor,
 ): SourceChangeGit {
   const repositories = new Map<string, Scope>();
+  const created = new Map<
+    string,
+    { scope: WorkerGitCheckoutScope; repoPath: string }
+  >();
   // The checkout directory is named after the worktree's display name, not
   // its ID, so the first path segment is resolved to the worktree ID (the
   // row's UUID) the worker's scope carries.
@@ -479,22 +518,33 @@ export function sourceChangeGit(
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
       });
-      return runProjected({ scope, repoPath, worktreePath }, () =>
-        dispatchAdd(dispatcher, caller, scope, branch, add),
+      const branchName = await runProjected(
+        { scope, repoPath, worktreePath },
+        () => dispatchAdd(dispatcher, caller, scope, branch, add),
       );
+      // A failed list append can unwind after the captured keys have expired.
+      created.set(worktreePath, { scope, repoPath });
+      return branchName;
     },
     removeWorktree: async (repoPath, worktreePath) => {
-      const scope = await scopeFor(worktreePath);
+      const added = created.get(worktreePath);
+      const rollbackCreated = added?.repoPath === repoPath;
+      const scope = rollbackCreated
+        ? added.scope
+        : await scopeFor(worktreePath);
+      created.delete(worktreePath);
       repositories.set(repoPath, {
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
       });
-      await runProjected({ scope, repoPath, worktreePath }, () =>
-        dispatcher.instruction(
-          'worker.git.worktree.remove',
-          { scope },
-          options,
-        ),
+      await runProjected(
+        { scope, repoPath, worktreePath, rollbackCreated },
+        () =>
+          dispatcher.instruction(
+            'worker.git.worktree.remove',
+            { scope },
+            options,
+          ),
       );
     },
     bestEffortPruneWorktrees: (repoPath, context) => {

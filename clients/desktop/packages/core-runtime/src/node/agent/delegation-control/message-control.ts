@@ -62,6 +62,13 @@ export interface DelegationMessageControlOptions {
    * is stored, when nothing can reach its live runner (no desktop owner).
    */
   readonly refuseWithoutBroker?: () => Error | undefined;
+  /**
+   * A typed refusal returned before creating a pending receipt when neither
+   * the daemon nor the connected desktop host can deliver live messages.
+   */
+  readonly refuseUndeliverable?: () =>
+    | StoredManagedDelegationMessageResult
+    | undefined;
   readonly deliverToLiveBroker: (
     request: {
       readonly projectId: string;
@@ -308,7 +315,7 @@ export class DelegationMessageController {
     const admitted = this.withLock(lockKey, async () => {
       let existing: StoredManagedDelegationMessageReceipt | undefined;
       try {
-        existing = await receiptStorage.load(operationId);
+        existing = await receiptStorage.loadReadOnly(operationId);
       } catch (error) {
         if (error instanceof ManagedMessageReceiptDecodeError) {
           return userMessageError(
@@ -337,12 +344,17 @@ export class DelegationMessageController {
                 'The delegation message receipt is invalid.',
               );
         }
-        return completeReceipt(
-          receiptStorage,
-          existing,
-          pendingManagedMessageResult(),
-        );
+        const pending = pendingManagedMessageResult();
+        if (this.options.refuseUndeliverable?.()) return pending;
+        return completeReceipt(receiptStorage, existing, pending);
       }
+
+      // Neither host can deliver live messages (e.g. delegation_records is
+      // daemon-owned before daemon live delegation exists): refuse every fresh
+      // send after receipt replay and scope validation, before any receipt
+      // write or host request.
+      const undeliverable = this.options.refuseUndeliverable?.();
+      if (undeliverable) return undeliverable;
 
       const runsStorage = new FileDelegationStorage(join(baseDir, 'runs'));
       let streamCodec = false;

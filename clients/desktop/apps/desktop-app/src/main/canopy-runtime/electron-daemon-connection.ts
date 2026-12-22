@@ -14,6 +14,7 @@ import {
 import { isCanopyInvalidResult } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
   CanopyCallerDescriptorSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
@@ -2006,6 +2007,15 @@ export interface ElectronDaemonRouteSessionOptions<
   readonly isAnotherBuild: (identity: C['identity']) => boolean;
   readonly handoverBoundMs?: number;
   readonly rpcTimeoutMs?: number;
+  /**
+   * Operations whose wire contract declares `core.runtime.outcomeUnknown`:
+   * gives the daemon a bounded reply grace after `deadlineAt` and reports an
+   * unanswered post-dispatch timeout, disconnect, or lease loss as
+   * non-retryable `core.runtime.outcomeUnknown` instead of retryable
+   * `unavailable`.
+   */
+  readonly outcomeUnknownOperations?: readonly string[];
+  readonly deadlineReplyGraceMs?: number;
 }
 
 export interface ElectronDaemonRouteSessions<C extends RouteSessionClient> {
@@ -2042,14 +2052,27 @@ function routeErrorPayload(error: unknown): CanopyErrorPayload | undefined {
 const LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 const LEASE_EXPIRED_MESSAGE = 'The client lease expired.';
+const LEASE_RELEASED_MESSAGE = 'The client lease was released.';
+const LEASE_MOVED_MESSAGE = 'The client lease moved to another connection.';
 
 function isLeaseRefusal(error: unknown): boolean {
   const payload = routeErrorPayload(error);
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
+  if (!payload || payload.code !== undefined) return false;
+  if (
+    payload.kind === 'not_found' &&
     (payload.message === LEASE_REQUIRED_MESSAGE ||
       payload.message === LEASE_EXPIRED_MESSAGE)
+  ) {
+    return true;
+  }
+  if (
+    payload.kind === 'failed_precondition' &&
+    payload.message === LEASE_MOVED_MESSAGE
+  ) {
+    return true;
+  }
+  return (
+    payload.kind === 'cancelled' && payload.message === LEASE_RELEASED_MESSAGE
   );
 }
 
@@ -2075,6 +2098,10 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
 ): ElectronDaemonRouteSessions<C> {
   const defaultHandoverBoundMs = options.handoverBoundMs ?? 5_000;
   const defaultRpcTimeoutMs = options.rpcTimeoutMs ?? 10_000;
+  const outcomeUnknownOperations = new Set(
+    options.outcomeUnknownOperations ?? [],
+  );
+  const defaultDeadlineReplyGraceMs = options.deadlineReplyGraceMs ?? 250;
   const { unavailable, health } = options;
   let owner = new AbortController();
   let handoverBoundMs = defaultHandoverBoundMs;
@@ -2106,8 +2133,11 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
   }
 
   function isTransientCancelled(error: unknown): boolean {
+    const payload = routeErrorPayload(error);
     return (
-      !owner.signal.aborted && routeErrorPayload(error)?.kind === 'cancelled'
+      !owner.signal.aborted &&
+      payload?.kind === 'cancelled' &&
+      payload.code === undefined
     );
   }
 
@@ -2635,7 +2665,10 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       clearTimeout(acquireTimer);
       unlinkAcquireOwner();
     }
+    const tracksOutcomeUnknown = outcomeUnknownOperations.has(operation);
+    const replyGraceMs = tracksOutcomeUnknown ? defaultDeadlineReplyGraceMs : 0;
     const deadlineAtMs = Date.now() + rpcTimeoutMs;
+    const localAbortAtMs = deadlineAtMs + replyGraceMs;
     const deadlineAt = new Date(deadlineAtMs).toISOString();
     const callController = new AbortController();
     let timedOut = false;
@@ -2655,14 +2688,27 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         once: true,
       });
     }
-    // Fire strictly after Date.now() >= deadlineAtMs on the shared host clock
-    // so when a wedged daemon write times out, core-daemon's synchronous
-    // deadlineAt check before rename() is guaranteed to refuse publishing it.
+    const outcomeUnknownError = (cause?: unknown): CanopyOperationError =>
+      new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message: 'The outcome is unknown.',
+          code: CANOPY_OUTCOME_UNKNOWN_CODE,
+          retry: { kind: 'never' },
+        },
+        cause,
+      );
+    // Fire strictly after Date.now() >= localAbortAtMs on the shared host clock
+    // so when a daemon write times out, core-daemon's synchronous deadlineAt
+    // check before rename() has already fired and (for outcome-unknown
+    // operations) had a bounded reply grace window to deliver its verdict.
     const scheduleDeadline = (): void => {
-      const remaining = deadlineAtMs - Date.now();
+      const remaining = localAbortAtMs - Date.now();
       if (remaining <= 0) {
         timedOut = true;
-        callController.abort(unavailable());
+        callController.abort(
+          tracksOutcomeUnknown ? outcomeUnknownError() : unavailable(),
+        );
         return;
       }
       deadlineTimer = setTimeout(
@@ -2686,14 +2732,53 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       return await Promise.race([rpcPromise, abortPromise]);
     } catch (error) {
       const payload = routeErrorPayload(error);
+      if (
+        payload?.kind === 'unavailable' &&
+        payload.code === CANOPY_OUTCOME_UNKNOWN_CODE
+      ) {
+        throw new CanopyOperationError(payload, error);
+      }
+      if (
+        tracksOutcomeUnknown &&
+        !timedOut &&
+        payload?.kind === 'deadline_exceeded'
+      ) {
+        if (!owner.signal.aborted) {
+          await waitUntilClockAtLeast(deadlineAtMs);
+        }
+        // The daemon's own pre-submit verdict: nothing was written, so keep
+        // its retry directive rather than inferring an unknown outcome.
+        throw new CanopyOperationError(
+          {
+            kind: 'deadline_exceeded',
+            message: payload.message,
+            retry: payload.retry,
+          },
+          error,
+        );
+      }
       if (timedOut || payload?.kind === 'deadline_exceeded') {
         if (!owner.signal.aborted) {
           await waitUntilClockAtLeast(deadlineAtMs);
         }
+        if (tracksOutcomeUnknown) {
+          throw outcomeUnknownError(error);
+        }
+        sawRetryableFailureSinceLeaseReady = true;
+        throw unavailable();
+      }
+      if (!session.signal.aborted && isLeaseRefusal(error)) {
+        // A daemon-confirmed lease refusal on an open socket is an
+        // authoritative pre-submit answer (post-submit lease loss on
+        // outcome-unknown operations arrives as `core.runtime.outcomeUnknown`
+        // above), so it stays retryable instead of turning into unknown outcome.
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }
       if (isTransientCancelled(error)) {
+        if (tracksOutcomeUnknown) {
+          throw outcomeUnknownError(error);
+        }
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }
@@ -2704,10 +2789,17 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       const reason = daemonUnreachableReason(wrapped);
       if (reason !== null) {
         health.noteFallback(reason);
+        if (tracksOutcomeUnknown) {
+          throw outcomeUnknownError(wrapped);
+        }
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }
       if (isLeaseRefusal(wrapped)) {
+        // A lease refusal is the daemon's authoritative pre-admission answer:
+        // the call never reached dispatch, so it stays retryable. Lease loss
+        // after a write was submitted arrives as the daemon's own
+        // `core.runtime.outcomeUnknown` and is rethrown above.
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }

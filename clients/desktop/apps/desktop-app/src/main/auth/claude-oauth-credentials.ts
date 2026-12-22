@@ -1,4 +1,8 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import {
+  claudeCodeCredentialsKeychainService,
+  claudeCodeWindowsCredentialTargetName,
+} from '@canopy/core-runtime/node/agent/provider-auth';
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -60,8 +64,6 @@ export type ClaudeOauthCredentialsReadResult =
       source?: ClaudeOauthCredentialsReadFailureSource;
       planMetadata: ClaudeOauthPlanMetadata;
     };
-
-const CLAUDE_CODE_CREDENTIALS_SERVICE = 'Claude Code-credentials';
 
 interface ExecFileOutput {
   stdout: string;
@@ -174,16 +176,6 @@ function currentOsUsername(): string | null {
   }
 }
 
-/**
- * keytar stores generic Windows credentials under `service/account`, unlike
- * macOS Keychain where service and account remain separate lookup fields.
- */
-export function buildWindowsClaudeCredentialTargetName(
-  username: string,
-): string {
-  return `${CLAUDE_CODE_CREDENTIALS_SERVICE}/${username}`;
-}
-
 export function getClaudeCredentialsFilePath(): string {
   const configuredDirectory = process.env.CLAUDE_CONFIG_DIR?.trim();
   const credentialsDirectory =
@@ -291,7 +283,7 @@ async function readWindowsCredentialManagerClaudeOauthCredentials(): Promise<Cla
   }
 
   const command = buildWindowsCredentialReadCommand(
-    buildWindowsClaudeCredentialTargetName(username),
+    claudeCodeWindowsCredentialTargetName(username),
   );
   const encodedCommand = Buffer.from(command, 'utf16le').toString('base64');
 
@@ -431,6 +423,9 @@ export async function readClaudeOauthCredentialsResult(): Promise<ClaudeOauthCre
 
   let keychainResult: ClaudeOauthCredentialsReadResult;
   try {
+    // The same environment the `claude auth status` probe runs with, so the
+    // service matches the CLI's `CLAUDE_CONFIG_DIR`.
+    const env = getEnhancedEnv({ environment: false });
     const { stdout } = await runExecFile(
       'security',
       [
@@ -438,13 +433,10 @@ export async function readClaudeOauthCredentialsResult(): Promise<ClaudeOauthCre
         '-a',
         username,
         '-s',
-        CLAUDE_CODE_CREDENTIALS_SERVICE,
+        claudeCodeCredentialsKeychainService(env),
         '-w',
       ],
-      {
-        timeout: 10_000,
-        env: getEnhancedEnv({ environment: false }),
-      },
+      { timeout: 10_000, env },
     );
     keychainResult = parseClaudeOauthCredentialsJson(
       stdout,

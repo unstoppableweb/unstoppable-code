@@ -62,6 +62,7 @@ export function cloudAccountCustodyView(
     return {
       endpointAuthority,
       state: read.kind === 'inactive' ? 'inactive' : 'unavailable',
+      ...(read.kind === 'unavailable' && { unavailableReason: read.reason }),
       credentialGeneration: null,
       credentialDigest: null,
       sessionExpired: false,

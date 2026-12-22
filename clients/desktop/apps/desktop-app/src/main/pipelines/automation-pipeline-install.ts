@@ -33,10 +33,7 @@ import {
   type PipelinePackageManifestV1,
   type PipelinePackageResource,
 } from '@canopy/protocol/pipelines';
-import {
-  getPipelinePackageInstallStorePath,
-  getPipelinePackagesDir,
-} from '../lib/paths';
+import { getPipelinePackagesDir } from '../lib/paths';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { validateId } from '../lib/validation';
 import { assertStoredPipelineContext } from './pipeline-install-context';
@@ -49,7 +46,8 @@ import {
   installPipelineAssets,
   previewPipelineAssetChanges,
 } from './pipeline-asset-install';
-import { upsertPipelinePackageInstall } from './pipeline-package-install-store';
+import { pipelineInstallAsCapabilityRecord } from './pipeline-package-install-store';
+import { upsertPackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
 import {
   cacheAutomationCapabilityPackage,
   downloadAutomationCapabilityPackage,
@@ -562,9 +560,8 @@ export async function readPackagedPipelineRemote(
         installedAt: new Date().toISOString(),
       };
       await intent.noteInstallRecord(localPipelineId, record);
-      await upsertPipelinePackageInstall(
-        getPipelinePackageInstallStorePath(),
-        record,
+      await upsertPackageInstallInDaemon(
+        pipelineInstallAsCapabilityRecord(record),
       );
       if (written) {
         session.committed.push({

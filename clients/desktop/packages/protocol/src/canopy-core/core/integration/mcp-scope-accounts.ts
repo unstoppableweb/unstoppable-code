@@ -12,6 +12,9 @@ import type { McpAccountSelectionRef } from '../../../mcp-servers/account-select
 // The operation that saves a claim is web only: `./mcp-scope-claims`.
 // ---------------------------------------------------------------------------
 
+/** Most projects one claim may leave out. */
+export const MCP_SCOPE_CLAIM_EXCLUSIONS_MAX = 1000;
+
 /** Lower case, as Postgres returns ids, so stored and sent ones compare. */
 const UuidSchema = z
   .string()

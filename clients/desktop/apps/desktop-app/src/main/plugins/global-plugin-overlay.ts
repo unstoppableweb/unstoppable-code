@@ -33,10 +33,7 @@ import {
   resolveConnectorScope,
 } from './connector-scope';
 import { withOnlyAllowedOrganizationRefs } from '@canopy/desktop-shared/lib/organization-capabilities';
-import {
-  organizationLayerForWorkspace,
-  type OrganizationLayer,
-} from '../organization-capabilities/service';
+import { organizationLayerForWorkspace } from '../organization-capabilities/service';
 
 export interface ChatPluginOverlayTarget {
   projectId: string;
@@ -126,12 +123,6 @@ export async function resolveEffectiveChatPluginContext(
   localSelections: ChatTabPluginSelections | undefined,
   target: ChatPluginOverlayTarget,
   overlay: ChatPluginOverlayOptions,
-  statusRead?: {
-    preferences: PreferencesData;
-    global: ChatTabPluginSelections;
-    workspaceScope: ConnectorScope;
-    organization: OrganizationLayer | undefined;
-  },
 ): Promise<EffectiveChatPluginContext> {
   const local = await normalizeAccountMcpSelections(
     normalizePluginSelections(localSelections),
@@ -140,14 +131,12 @@ export async function resolveEffectiveChatPluginContext(
   // Preferences are best-effort for the overlay, matching the workspace and
   // chat tombstone reads below. A transient/corrupt preference read must not
   // prevent an otherwise-local chat from starting.
-  const preferences =
-    statusRead?.preferences ??
-    (await readPreferencesFile().catch(() => DEFAULT_PREFERENCES));
-  const global =
-    statusRead?.global ??
-    (await normalizeAccountMcpSelections(
-      normalizePluginSelections(preferences.globalPluginSelections),
-    ));
+  const preferences = await readPreferencesFile().catch(
+    () => DEFAULT_PREFERENCES,
+  );
+  const global = await normalizeAccountMcpSelections(
+    normalizePluginSelections(preferences.globalPluginSelections),
+  );
   const projectLayer = await readProjectPluginDefaults(
     pluginDefaultsWorkspaceId(target),
   ).catch(() => undefined);
@@ -160,17 +149,13 @@ export async function resolveEffectiveChatPluginContext(
   // The organization's shared set for this workspace (CAN-6237), and the
   // organization refs a chat here may use (CAN-6240); none outside one.
   // One read of the workspace's owner serves both organization rules.
-  const workspaceScope =
-    statusRead?.workspaceScope ??
-    (chatSurfaceUsesGlobalPluginDefaults(target.projectId)
-      ? await resolveCachedConnectorScope(target)
-      : undefined);
-  const organization = statusRead
-    ? statusRead.organization
-    : await organizationLayerForWorkspace(
-        pluginDefaultsWorkspaceId(target),
-        workspaceScope,
-      ).catch(() => undefined);
+  const workspaceScope = chatSurfaceUsesGlobalPluginDefaults(target.projectId)
+    ? await resolveCachedConnectorScope(target)
+    : undefined;
+  const organization = await organizationLayerForWorkspace(
+    pluginDefaultsWorkspaceId(target),
+    workspaceScope,
+  ).catch(() => undefined);
   if (
     !hasAnySelections(global) &&
     !hasAnySelections(projectDefaults) &&

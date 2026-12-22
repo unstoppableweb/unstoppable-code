@@ -15,6 +15,7 @@ import {
 } from '@canopy/protocol/ledger-sync';
 import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol/llm-gateway';
 import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
+import { SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER } from '@canopy/protocol/workspace-templates';
 
 /**
  * Daemon cloud-account custody, consumer side (CAN-6997).
@@ -170,6 +171,13 @@ export interface CloudAccountRequest {
    * retries.
    */
   readonly keepRefusalStatusOnBodyError?: boolean;
+  /**
+   * When true, non-2xx error bodies (including 401 under `requireValidated401`)
+   * are parsed only when the response's media type is `application/json`
+   * (matching Electron main's `client.ts`), keeping vendor/problem media types
+   * such as `application/problem+json` unvalidated (`body: null`).
+   */
+  readonly requireApplicationJsonErrors?: boolean;
 }
 
 export interface CloudAccountResponse {
@@ -257,6 +265,11 @@ const EXTRA_HEADERS: ReadonlyMap<string, RegExp> = new Map([
   [LEDGER_MIRROR_CAPABILITIES_HEADER.toLowerCase(), /^operations$/],
   // The capability package version a shared-skill read speaks (CAN-9911 S2).
   [PIPELINE_PACKAGE_VERSION_HEADER.toLowerCase(), /^[1-9][0-9]{0,2}$/],
+  // The workspace template reader version for authenticated pin reads (CAN-10044 U2 / CAN-9912).
+  [
+    SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER.toLowerCase(),
+    /^[1-9][0-9]{0,2}$/,
+  ],
   // Turn feedback work-owner attribution (CAN-9905 / CAN-4171): `personal` or `org:<uuid>`.
   [
     AI_CREDITS_WORK_OWNER_HEADER.toLowerCase(),
@@ -495,6 +508,7 @@ interface Snapshot {
   readonly signal: AbortSignal | undefined;
   readonly requireValidated401: boolean;
   readonly keepRefusalStatusOnBodyError: boolean;
+  readonly requireApplicationJsonErrors: boolean;
 }
 
 function snapshot(
@@ -519,6 +533,7 @@ function snapshot(
     signal,
     requireValidated401 = false,
     keepRefusalStatusOnBodyError = false,
+    requireApplicationJsonErrors = false,
   } = input;
   if (!validAudience(audience)) return refused('audience');
   if (!validPath(path)) return refused('path');
@@ -528,6 +543,7 @@ function snapshot(
   if (
     typeof requireValidated401 !== 'boolean' ||
     typeof keepRefusalStatusOnBodyError !== 'boolean' ||
+    typeof requireApplicationJsonErrors !== 'boolean' ||
     (keepRefusalStatusOnBodyError && !requireValidated401)
   )
     return refused('invalid_request');
@@ -596,7 +612,18 @@ function snapshot(
     signal,
     requireValidated401,
     keepRefusalStatusOnBodyError,
+    requireApplicationJsonErrors,
   };
+}
+
+function isJsonErrorContentType(
+  header: string | null,
+  requireApplicationJson: boolean,
+): boolean {
+  const lower = (header ?? '').toLowerCase();
+  if (!requireApplicationJson) return lower.includes('json');
+  const mediaType = lower.split(';', 1)[0]?.trim() ?? '';
+  return mediaType === 'application/json';
 }
 
 function hasNonEmptyStringField(
@@ -894,9 +921,10 @@ export function createCloudAccountRequestPort(options: {
           await evict401();
           return refused('rejected');
         }
-        const json401 = (response.headers.get('content-type') ?? '')
-          .toLowerCase()
-          .includes('json');
+        const json401 = isJsonErrorContentType(
+          response.headers.get('content-type'),
+          request.requireApplicationJsonErrors,
+        );
         let parsed401: unknown = null;
         if (json401 && !read401.truncated && read401.text.trim().length > 0) {
           try {
@@ -998,9 +1026,10 @@ export function createCloudAccountRequestPort(options: {
       const unusable = (): CloudAccountRequestRefusal =>
         refused('invalid_response');
       if (read.echoed || echoes(read.text, held.apiKey)) return unusable();
-      const json = (response.headers.get('content-type') ?? '')
-        .toLowerCase()
-        .includes('json');
+      const json = isJsonErrorContentType(
+        response.headers.get('content-type'),
+        request.requireApplicationJsonErrors,
+      );
       let parsed: unknown = null;
       if (!read.truncated && read.text.trim().length > 0) {
         try {

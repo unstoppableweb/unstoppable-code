@@ -2990,3 +2990,1850 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
     expect(inProcessReads()).toBe(1);
   });
 });
+
+import type * as ReviewOwnerMod from '../pipelines/daemon-pipeline-owner';
+import type * as ReviewRouteMod from '../lib/daemon-review-route';
+import type * as ReviewProtocolMod from '@canopy/protocol/canopy-core';
+import type * as ReviewHostMod from '../canopy-runtime/electron-daemon-host';
+import type * as ReviewDaemonOwnerMod from '../canopy-runtime/electron-daemon-owner';
+import type { CanopyFramedConnection } from '@canopy/core-transport/types';
+import type {
+  CanopyErrorPayload,
+  CanopyJsonRpcMessage,
+  CanopyJsonValue,
+  CanopyRetryDirective,
+} from '@canopy/protocol/canopy-core';
+
+describe('code-review:generate and code-review:modal-open daemon route (CAN-9910)', () => {
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const controlScope = {
+    projectId: WORKSPACE_ID,
+    worktreeId: 'daemon-control-wt',
+  };
+  const UNAVAILABLE = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+
+  let health: typeof FailClosedHealth;
+  let access: typeof FailClosedAccess;
+  let markUnreachable: (typeof FailClosedConnection)['markUnreachable'];
+  let platform: typeof FailClosedPlatform;
+  let remoteBridgeCaller: (typeof FailClosedIpcCaller)['remoteBridgeCaller'];
+  let CanopyClientError: (typeof FailClosedCoreClient)['CanopyClientError'];
+  let createCanopyClient: (typeof FailClosedCoreClient)['createCanopyClient'];
+  let protocolMod: typeof ReviewProtocolMod;
+  let hostMod: typeof ReviewHostMod;
+  let daemonOwnerMod: typeof ReviewDaemonOwnerMod;
+  let pipelineOwner: typeof ReviewOwnerMod;
+  let reviewRoute: typeof ReviewRouteMod;
+
+  type ConnectionSession = Awaited<
+    ReturnType<
+      ReturnType<
+        (typeof FailClosedAccess)['getElectronDaemonConnections']
+      >['get']
+    >
+  >;
+  type DaemonStatusListener = Parameters<
+    ReturnType<
+      (typeof FailClosedHealth)['getElectronDaemonHealth']
+    >['onStatusChanged']
+  >[0];
+  type StatusEvent = Parameters<DaemonStatusListener>[0];
+
+  let latched = false;
+  let host: 'darwin' | 'linux' | 'win32' = 'linux';
+  const noteFallback = jest.fn();
+  const filesContext = jest.fn<
+    Promise<{ authorityId: string; canonicalDataRoot: string }>,
+    []
+  >();
+  const connect = jest.fn<
+    Promise<ConnectionSession>,
+    Parameters<
+      ReturnType<
+        (typeof FailClosedAccess)['getElectronDaemonConnections']
+      >['get']
+    >
+  >();
+  const ensureOwner = jest.fn<Promise<void>, []>();
+  const statusListeners = new Set<DaemonStatusListener>();
+  const ownerOpenListeners = new Set<() => void>();
+  const ownerCloseListeners = new Set<() => void>();
+  const spies: jest.SpyInstance[] = [];
+  const openSessions: ConnectionSession[] = [];
+
+  beforeAll(async () => {
+    health = await import('../canopy-runtime/electron-daemon-health');
+    access = await import('../canopy-runtime/electron-daemon-access');
+    ({ markUnreachable } =
+      await import('../canopy-runtime/electron-daemon-connection'));
+    platform = await import('@canopy/core-platform');
+    ({ remoteBridgeCaller } =
+      await import('../canopy-runtime/desktop-ipc-caller'));
+    ({ CanopyClientError, createCanopyClient } =
+      await import('@canopy/core-client'));
+    protocolMod = await import('@canopy/protocol/canopy-core');
+    hostMod = await import('../canopy-runtime/electron-daemon-host');
+    daemonOwnerMod = await import('../canopy-runtime/electron-daemon-owner');
+    pipelineOwner = await import('../pipelines/daemon-pipeline-owner');
+    reviewRoute = await import('../lib/daemon-review-route');
+  });
+
+  beforeEach(() => {
+    reviewRoute.resetDaemonReviewControlRouteForTests();
+    latched = false;
+    host = 'linux';
+    ipcCaller = WINDOW;
+    noteFallback.mockReset();
+    filesContext
+      .mockReset()
+      .mockResolvedValue({ authorityId: 'local', canonicalDataRoot: '/tmp' });
+    connect.mockReset();
+    ensureOwner.mockReset().mockResolvedValue(undefined);
+    statusListeners.clear();
+    ownerOpenListeners.clear();
+    ownerCloseListeners.clear();
+    jest.mocked(logMainProcessWarn).mockClear();
+    const daemonHealth = health.getElectronDaemonHealth();
+    const daemonConnections = access.getElectronDaemonConnections();
+    spies.push(
+      jest
+        .spyOn(daemonHealth, 'setConsumerEnabled')
+        .mockImplementation((): void => undefined),
+      jest
+        .spyOn(daemonHealth, 'isLatched')
+        .mockImplementation((): boolean => latched),
+      jest
+        .spyOn(daemonHealth, 'noteFallback')
+        .mockImplementation((...args): void => {
+          noteFallback(...args);
+        }),
+      jest
+        .spyOn(daemonHealth, 'onStatusChanged')
+        .mockImplementation((listener): (() => void) => {
+          statusListeners.add(listener);
+          return (): void => {
+            statusListeners.delete(listener);
+          };
+        }),
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(() => filesContext()),
+      jest
+        .spyOn(daemonConnections, 'get')
+        .mockImplementation((caller, ownerSignal, options) =>
+          connect(caller, ownerSignal, options),
+        ),
+      jest
+        .spyOn(platform, 'hostPlatformOperatingSystem')
+        .mockImplementation(() => host),
+      jest
+        .spyOn(pipelineOwner, 'ensureDaemonPipelineOwnerSettlement')
+        .mockImplementation(() => ensureOwner()),
+      jest
+        .spyOn(pipelineOwner, 'onDaemonPipelineOwnerOpened')
+        .mockImplementation((listener) => {
+          ownerOpenListeners.add(listener);
+          return (): void => {
+            ownerOpenListeners.delete(listener);
+          };
+        }),
+      jest
+        .spyOn(pipelineOwner, 'onDaemonPipelineOwnerClosed')
+        .mockImplementation((listener) => {
+          ownerCloseListeners.add(listener);
+          return (): void => {
+            ownerCloseListeners.delete(listener);
+          };
+        }),
+    );
+  });
+
+  afterEach(async () => {
+    for (const session of openSessions.splice(0)) {
+      await session.close();
+    }
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    reviewRoute.resetDaemonReviewControlRouteForTests();
+    ipcCaller = RENDERER;
+  });
+
+  async function makeSession(
+    answer: (
+      op: string,
+      params: unknown,
+      opts: { metadata: unknown },
+    ) => Promise<CanopyJsonValue>,
+    options: { advertised?: boolean; closeAfterOpen?: boolean } = {},
+  ): Promise<{
+    calls: Array<{ op: string; params: unknown; metadata: unknown }>;
+    session: ConnectionSession;
+  }> {
+    const calls: Array<{ op: string; params: unknown; metadata: unknown }> = [];
+    const controller = new AbortController();
+    const inbox: CanopyJsonRpcMessage[] = [];
+    const waiters: Array<{
+      resolve: (msg: CanopyJsonRpcMessage) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    const push = (msg: CanopyJsonRpcMessage): void => {
+      const waiter = waiters.shift();
+      if (waiter) waiter.resolve(msg);
+      else inbox.push(msg);
+    };
+    const closeConnection = (): void => {
+      if (controller.signal.aborted) return;
+      const err = new CanopyClientError({
+        kind: 'cancelled',
+        message: 'closed',
+        retry: { kind: 'never' },
+      });
+      controller.abort(err);
+      for (const waiter of waiters.splice(0)) waiter.reject(err);
+    };
+    const connection: CanopyFramedConnection = {
+      connectionId: 'test-review-conn',
+      signal: controller.signal,
+      async send(message): Promise<void> {
+        if (controller.signal.aborted) {
+          throw new CanopyClientError({
+            kind: 'cancelled',
+            message: 'closed',
+            retry: { kind: 'never' },
+          });
+        }
+        if (!('method' in message) || !('id' in message)) return;
+        if (message.method === 'core.runtime.initialize') {
+          push({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              runtime: {
+                runtimeId: 'test-runtime',
+                hostId: 'test-host',
+                authorityId: 'local',
+                profile: 'core+worker',
+                daemonEpoch: 'epoch-1',
+                protocolVersions: [1],
+                state: 'ready',
+                buildVersion: '1.0.0',
+              },
+              selectedProtocolVersion: 1,
+              capabilities: {
+                operations:
+                  options.advertised === false
+                    ? []
+                    : [
+                        'core.review.create',
+                        'core.review.view.setOpen',
+                        'core.review.arm',
+                        'core.review.comment.upsert',
+                        'core.review.comment.reply',
+                      ],
+                events: [],
+                streams: [],
+              },
+              limits: {},
+              authentication: { required: false, methods: [] },
+            },
+          });
+          return;
+        }
+        const rawParams =
+          typeof message.params === 'object' && message.params !== null
+            ? message.params
+            : {};
+        const metadata = Reflect.get(rawParams, '_meta');
+        const cleanParams: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rawParams)) {
+          if (k !== '_meta') cleanParams[k] = v;
+        }
+        calls.push({ op: message.method, params: cleanParams, metadata });
+        try {
+          const result = await answer(message.method, cleanParams, {
+            metadata,
+          });
+          push({ jsonrpc: '2.0', id: message.id, result });
+        } catch (error) {
+          if (error instanceof CanopyClientError) {
+            push({
+              jsonrpc: '2.0',
+              id: message.id,
+              error: {
+                code: protocolMod.CANOPY_JSON_RPC_ERROR_CODES[
+                  error.payload.kind
+                ],
+                message: error.payload.message,
+                data: error.payload,
+              },
+            });
+            return;
+          }
+          push({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: {
+              code: protocolMod.CANOPY_JSON_RPC_ERROR_CODES.internal,
+              message: 'internal',
+              data: {
+                kind: 'internal',
+                message: 'internal',
+                retry: { kind: 'never' },
+              },
+            },
+          });
+        }
+      },
+      receive(): Promise<CanopyJsonRpcMessage> {
+        const next = inbox.shift();
+        if (next) return Promise.resolve(next);
+        if (controller.signal.aborted) {
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'cancelled',
+              message: 'closed',
+              retry: { kind: 'never' },
+            }),
+          );
+        }
+        return new Promise<CanopyJsonRpcMessage>((resolve, reject) => {
+          waiters.push({ resolve, reject });
+        });
+      },
+      openChannel(): Promise<never> {
+        return Promise.reject(new Error('unused'));
+      },
+      onChannel(): () => void {
+        return (): void => undefined;
+      },
+      close: closeConnection,
+    };
+
+    const client = await createCanopyClient({
+      connection,
+      clientName: 'desktop-test',
+      clientVersion: '1.0.0',
+      definitions: hostMod.ELECTRON_DAEMON_DEFINITIONS,
+    });
+    if (options.closeAfterOpen) await client.close();
+    const session: ConnectionSession = {
+      signal: client.signal,
+      client,
+      lease: {
+        state: 'active',
+        lease: null,
+        register: (): (() => void) => (): void => undefined,
+      },
+      close: () => client.close(),
+    };
+    openSessions.push(session);
+    return { calls, session };
+  }
+
+  const refused =
+    (
+      payload: Omit<CanopyErrorPayload, 'message' | 'retry'> & {
+        message?: string;
+        retry?: CanopyRetryDirective;
+      },
+    ) =>
+    (): Promise<never> =>
+      Promise.reject(
+        new CanopyClientError({
+          message: 'refused',
+          retry: { kind: 'never' },
+          ...payload,
+        }),
+      );
+
+  const okStatus = (): StatusEvent => ({
+    ...health.getElectronDaemonHealth().getStatus(),
+    state: 'ok',
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'routes code-review:generate to core.review.create on %s and opens owner settlement first',
+    async (os) => {
+      host = os;
+      const order: string[] = [];
+      ensureOwner.mockImplementation(() => {
+        order.push('owner');
+        return Promise.resolve();
+      });
+      const sess = await makeSession(() => {
+        order.push('instruction');
+        return Promise.resolve({ status: 'generated' });
+      });
+      connect.mockResolvedValue(sess.session);
+
+      const result = await invoke<CodeReviewGenerationResult>(
+        IPC_CHANNELS.codeReviewGenerate,
+        scope,
+      );
+      expect(result).toEqual({ status: 'generated' });
+      expect(order).toEqual(['owner', 'instruction']);
+      expect(sess.calls).toHaveLength(1);
+      const firstCall = sess.calls[0];
+      expect(firstCall?.op).toBe('core.review.create');
+      expect(firstCall?.params).toEqual({ scope });
+      const idempotencyKey: unknown =
+        typeof firstCall?.metadata === 'object' && firstCall.metadata !== null
+          ? Reflect.get(firstCall.metadata, 'idempotencyKey')
+          : undefined;
+      expect(
+        typeof idempotencyKey === 'string' && idempotencyKey.length > 0,
+      ).toBe(true);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'fails closed on %s for code-review:generate and code-review:modal-open while latched and cleans up leaseGenerations',
+    async (os) => {
+      host = os;
+      latched = true;
+      await expect(
+        invoke(IPC_CHANNELS.codeReviewGenerate, scope),
+      ).rejects.toMatchObject(UNAVAILABLE);
+      await expect(
+        invoke(IPC_CHANNELS.codeReviewModalOpen, { ...scope, open: true }),
+      ).rejects.toMatchObject(UNAVAILABLE);
+      expect(connect).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+      expect(reviewRoute.getDaemonReviewControlRouteStateForTests()).toEqual({
+        leaseGenerations: 0,
+        activeOpenLeases: 0,
+        pendingCloseLeases: 0,
+        leasesNeedingResync: 0,
+      });
+    },
+  );
+
+  it('fails closed on unreachable daemon, closed session, or generic owner-channel outage without in-process fallback', async () => {
+    connect.mockRejectedValueOnce(
+      markUnreachable(new Error('spawn failed'), 'start_failed'),
+    );
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewGenerate, scope),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(noteFallback).toHaveBeenCalledWith('review_reads', 'start_failed');
+
+    const closedSess = await makeSession(refused({ kind: 'cancelled' }), {
+      closeAfterOpen: true,
+    });
+    connect.mockResolvedValueOnce(closedSess.session);
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewGenerate, scope),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(noteFallback).toHaveBeenCalledWith(
+      'review_reads',
+      'connection_lost',
+    );
+
+    // A non-live probe in electron-daemon-owner throws generic failed_precondition
+    // ownerUnavailable without unauthenticated/claim-refusal proof: must fail closed.
+    const liveSess = await makeSession(() =>
+      Promise.resolve({ status: 'generated' }),
+    );
+    connect.mockResolvedValueOnce(liveSess.session);
+    ensureOwner.mockRejectedValueOnce(
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        message: "This app is not the background service's owner.",
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewGenerate, controlScope),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(calls).toEqual([]);
+  });
+
+  it('falls back in process on confirmed non-owner or unsupported owner claim refusal, and fails closed on retryable claim refusals', async () => {
+    const liveSess = await makeSession(() =>
+      Promise.resolve({ status: 'generated' }),
+    );
+    connect.mockResolvedValueOnce(liveSess.session);
+    const refusedSpy = jest
+      .spyOn(daemonOwnerMod, 'isDaemonOwnerRefusedForGood')
+      .mockReturnValueOnce(true);
+    try {
+      ensureOwner.mockRejectedValueOnce(
+        markUnreachable(
+          new CanopyClientError({
+            kind: 'unauthenticated',
+            message: 'owner proof refused',
+            retry: { kind: 'never' },
+          }),
+          'start_failed',
+        ),
+      );
+      const res = await invoke<CodeReviewGenerationResult>(
+        IPC_CHANNELS.codeReviewGenerate,
+        controlScope,
+      );
+      expect(['fresh', 'empty', 'generated', 'queued', 'error']).toContain(
+        res.status,
+      );
+      expect(logMainProcessWarn).toHaveBeenCalledWith(
+        '[review-control] ran in process',
+        { operation: 'create', reason: 'capability_unavailable' },
+      );
+    } finally {
+      refusedSpy.mockRestore();
+    }
+
+    connect.mockResolvedValueOnce(liveSess.session);
+    const unsupportedSpy = jest
+      .spyOn(daemonOwnerMod, 'isDaemonOwnerClaimUnsupported')
+      .mockReturnValueOnce(true);
+    try {
+      ensureOwner.mockRejectedValueOnce(
+        markUnreachable(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            message: 'claimOwner unsupported',
+            retry: { kind: 'never' },
+          }),
+          'start_failed',
+        ),
+      );
+      const resUnsupported = await invoke<CodeReviewGenerationResult>(
+        IPC_CHANNELS.codeReviewGenerate,
+        controlScope,
+      );
+      expect(['fresh', 'empty', 'generated', 'queued', 'error']).toContain(
+        resUnsupported.status,
+      );
+    } finally {
+      unsupportedSpy.mockRestore();
+    }
+
+    // peerRefused and invalidState are retryable (electron-daemon-owner.ts),
+    // so both fail closed as unavailable and never fall back in process.
+    for (const retryableCode of [
+      protocolMod.CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused,
+      protocolMod.CORE_RUNTIME_CLAIM_OWNER_CODES.invalidState,
+    ]) {
+      calls.length = 0;
+      connect.mockResolvedValueOnce(liveSess.session);
+      ensureOwner.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind: 'failed_precondition',
+          code: retryableCode,
+          message: 'retryable claim refusal',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(
+        invoke(IPC_CHANNELS.codeReviewGenerate, controlScope),
+      ).rejects.toMatchObject(UNAVAILABLE);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('projects core.review.damagedState back into CodeReviewStateAdmissionError without host paths', async () => {
+    const sess = await makeSession(
+      refused({
+        kind: 'failed_precondition',
+        code: 'core.review.damagedState',
+        details: { reason: 'DAMAGED_STATE', stateFailure: 'invalid_json' },
+      }),
+    );
+    connect.mockResolvedValue(sess.session);
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewGenerate, scope),
+    ).rejects.toMatchObject({
+      code: 'code_review_state_unavailable',
+      reason: 'invalid_json',
+      filePath: '',
+    });
+  });
+
+  it('falls back in process when daemon does not advertise core.review.create or refuses capability_unavailable', async () => {
+    const unadvertised = await makeSession(
+      () => Promise.resolve({ status: 'generated' }),
+      { advertised: false },
+    );
+    connect.mockResolvedValueOnce(unadvertised.session);
+    const res1 = await invoke<CodeReviewGenerationResult>(
+      IPC_CHANNELS.codeReviewGenerate,
+      controlScope,
+    );
+    expect(['fresh', 'empty', 'generated', 'queued', 'error']).toContain(
+      res1.status,
+    );
+    expect(logMainProcessWarn).toHaveBeenCalledWith(
+      '[review-control] ran in process',
+      { operation: 'create', reason: 'capability_unavailable' },
+    );
+
+    const refusedCap = await makeSession(
+      refused({ kind: 'capability_unavailable' }),
+    );
+    connect.mockResolvedValueOnce(refusedCap.session);
+    const res2 = await invoke<CodeReviewGenerationResult>(
+      IPC_CHANNELS.codeReviewGenerate,
+      controlScope,
+    );
+    expect(['fresh', 'empty', 'generated', 'queued', 'error']).toContain(
+      res2.status,
+    );
+
+    // Compatibility open/close pairs clean up leaseGenerations, and a close
+    // for an in-process-served open always closes in process even if the
+    // daemon later advertises core.review.view.setOpen or is latched.
+    const coreSchedulerMod =
+      await import('../canopy-runtime/core-review-scheduler');
+    const setOpenSpy = jest.spyOn(coreSchedulerMod, 'setCodeReviewModalOpen');
+    try {
+      connect.mockResolvedValueOnce(unadvertised.session);
+      await invoke(IPC_CHANNELS.codeReviewModalOpen, {
+        ...controlScope,
+        open: true,
+        consumerId: 'compat-1',
+      });
+      expect(setOpenSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectId: controlScope.projectId,
+          worktreeId: controlScope.worktreeId,
+          open: true,
+        }),
+        true,
+        expect.any(Function),
+        'compat-1',
+      );
+      // Even when daemon is now latched (or upgraded to serve view.setOpen),
+      // the matching close runs in process so the worktree is never left polled.
+      latched = true;
+      await invoke(IPC_CHANNELS.codeReviewModalOpen, {
+        ...controlScope,
+        open: false,
+        consumerId: 'compat-1',
+      });
+      expect(setOpenSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectId: controlScope.projectId,
+          worktreeId: controlScope.worktreeId,
+          open: false,
+        }),
+        false,
+        expect.any(Function),
+        'compat-1',
+      );
+      latched = false;
+      expect(reviewRoute.getDaemonReviewControlRouteStateForTests()).toEqual({
+        leaseGenerations: 0,
+        activeOpenLeases: 0,
+        pendingCloseLeases: 0,
+        leasesNeedingResync: 0,
+      });
+    } finally {
+      setOpenSpy.mockRestore();
+    }
+  });
+
+  it('records a pending close when a daemon modal-open reaches the daemon and the session then drops (m1)', async () => {
+    const droppedSess = await makeSession(() => {
+      void droppedSess.session.close();
+      return Promise.reject(
+        new CanopyClientError({
+          kind: 'cancelled',
+          message: 'dropped mid-open',
+          retry: { kind: 'never' },
+        }),
+      );
+    });
+    connect.mockResolvedValueOnce(droppedSess.session);
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewModalOpen, {
+        ...controlScope,
+        open: true,
+        consumerId: 'drop-after-send',
+      }),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(
+      reviewRoute.getDaemonReviewControlRouteStateForTests().pendingCloseLeases,
+    ).toBe(1);
+
+    const recoveredOps: Array<{ open: boolean; consumerId?: unknown }> = [];
+    const recoveredSess = await makeSession((op, params) => {
+      expect(op).toBe('core.review.view.setOpen');
+      recoveredOps.push({
+        open:
+          typeof params === 'object' &&
+          params !== null &&
+          Reflect.get(params, 'open') === true,
+        consumerId:
+          typeof params === 'object' && params !== null
+            ? Reflect.get(params, 'consumerId')
+            : undefined,
+      });
+      return Promise.resolve({ openConsumers: 0 });
+    });
+    connect.mockResolvedValue(recoveredSess.session);
+    for (const cb of statusListeners) cb(okStatus());
+    await new Promise((r) => setTimeout(r, 15));
+    expect(recoveredOps).toEqual([
+      { open: false, consumerId: 'drop-after-send' },
+    ]);
+    expect(reviewRoute.getDaemonReviewControlRouteStateForTests()).toEqual({
+      leaseGenerations: 0,
+      activeOpenLeases: 0,
+      pendingCloseLeases: 0,
+      leasesNeedingResync: 0,
+    });
+  });
+
+  it('keeps Remote Control bridge callers in process without contacting the daemon', async () => {
+    latched = true;
+    ipcCaller = remoteBridgeCaller(
+      { controllerDeviceId: 'phone-1', bridgeId: 1 },
+      [],
+    );
+    const res = await invoke<CodeReviewGenerationResult>(
+      IPC_CHANNELS.codeReviewGenerate,
+      controlScope,
+    );
+    expect(['fresh', 'empty', 'generated', 'queued', 'error']).toContain(
+      res.status,
+    );
+    await invoke(IPC_CHANNELS.codeReviewModalOpen, {
+      ...controlScope,
+      open: true,
+      consumerId: 'rc-1',
+    });
+    await invoke(IPC_CHANNELS.codeReviewModalOpen, {
+      ...controlScope,
+      open: false,
+      consumerId: 'rc-1',
+    });
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('serializes open->destroyed teardown, replays on owner open without global health transitions, and retains failed replays and closes for retry', async () => {
+    host = 'win32';
+    const openGate = gate();
+    const seen: boolean[] = [];
+    let failNextOpen = false;
+    let failNextClose = false;
+    const sess = await makeSession(async (op, params) => {
+      expect(op).toBe('core.review.view.setOpen');
+      const isOpen =
+        typeof params === 'object' &&
+        params !== null &&
+        Reflect.get(params, 'open') === true;
+      if (isOpen && seen.length === 0) await openGate.promise;
+      if (isOpen && failNextOpen) {
+        failNextOpen = false;
+        throw new CanopyClientError({
+          kind: 'unavailable',
+          message: 'transient',
+          retry: { kind: 'same_request' },
+        });
+      }
+      if (!isOpen && failNextClose) {
+        failNextClose = false;
+        throw new CanopyClientError({
+          kind: 'not_found',
+          message: 'lapsed lease',
+          retry: { kind: 'never' },
+        });
+      }
+      seen.push(isOpen);
+      return { openConsumers: isOpen ? 1 : 0 };
+    });
+    connect.mockResolvedValue(sess.session);
+
+    let onDestroyed: (() => void) | undefined;
+    const sender = {
+      id: 1,
+      once: (event: string, listener: () => void): void => {
+        if (event === 'destroyed') onDestroyed = listener;
+      },
+      on: (): void => undefined,
+    };
+    const handler = handlers.get(IPC_CHANNELS.codeReviewModalOpen);
+    if (!handler) throw new Error('missing modal-open handler');
+
+    const opening = Promise.resolve(
+      handler({ sender }, { ...scope, open: true, consumerId: 'modal-win' }),
+    );
+    // Destroy fires while open:true is still in flight; open:false MUST wait.
+    onDestroyed?.();
+    await Promise.resolve();
+    expect(seen).toEqual([]);
+    openGate.release();
+    await opening;
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seen).toEqual([true, false]);
+
+    // Open again, simulate owner disconnect + owner reopen while global health
+    // stays 'ok' (no status event!). First replay fails -> retained in
+    // leasesNeedingResync; second owner open succeeds.
+    await Promise.resolve(
+      handler({ sender }, { ...scope, open: true, consumerId: 'modal-keep' }),
+    );
+    for (const cb of ownerCloseListeners) cb();
+    failNextOpen = true;
+    for (const cb of ownerOpenListeners) cb();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(
+      reviewRoute.getDaemonReviewControlRouteStateForTests()
+        .leasesNeedingResync,
+    ).toBe(1);
+    for (const cb of ownerOpenListeners) cb();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seen).toEqual([true, false, true, true]);
+    expect(
+      reviewRoute.getDaemonReviewControlRouteStateForTests()
+        .leasesNeedingResync,
+    ).toBe(0);
+
+    // Failed close (lapsed review session lease while owner stream stays live)
+    // retains pendingCloseLeases and window cleanup until acknowledged.
+    failNextClose = true;
+    await expect(
+      Promise.resolve(
+        handler(
+          { sender },
+          { ...scope, open: false, consumerId: 'modal-keep' },
+        ),
+      ),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(
+      reviewRoute.getDaemonReviewControlRouteStateForTests().pendingCloseLeases,
+    ).toBe(1);
+    // Health ok flushes the pending close and clears bookkeeping.
+    for (const cb of statusListeners) cb(okStatus());
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seen).toEqual([true, false, true, true, false]);
+    expect(reviewRoute.getDaemonReviewControlRouteStateForTests()).toEqual({
+      leaseGenerations: 0,
+      activeOpenLeases: 0,
+      pendingCloseLeases: 0,
+      leasesNeedingResync: 0,
+    });
+  });
+
+  it('serves owner.review.refresh and owner.review.pollTick with fixed public errors and withdrawal cancellation', async () => {
+    type ScopeHandler = NonNullable<
+      Parameters<typeof pipelineOwner.setDaemonPipelineOwnerScopeHandler>[1]
+    >;
+    let registered: ScopeHandler | undefined;
+    const setSpy = jest
+      .spyOn(pipelineOwner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation((ownerScope, fn) => {
+        if (ownerScope === 'core:review' && fn) {
+          registered = fn;
+        }
+      });
+    try {
+      const refreshMock = jest.fn<
+        Promise<CodeReviewGenerationResult>,
+        [typeof scope, AbortSignal]
+      >();
+      const noteActivityMock = jest.fn<void, [typeof scope]>();
+      reviewRoute.serveCodeReviewOwnerRequests({
+        refresh: refreshMock,
+        noteActivity: noteActivityMock,
+      });
+      expect(registered).toBeDefined();
+      const baseRequest = {
+        requestId: 'req-1',
+        executionId: 'core:review',
+        jobId: '_refresh',
+        stepId: '_refresh',
+        childExecutionId: null,
+        attempt: 0,
+        iteration: 0,
+        owner: null,
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      const sig = new AbortController().signal;
+
+      refreshMock.mockResolvedValueOnce({ status: 'generated' });
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.refresh', scope },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.refresh',
+            outcome: 'result',
+            status: 'generated',
+          },
+        },
+      });
+
+      // Raw provider/path error strings stay local and never cross the wire.
+      refreshMock.mockResolvedValueOnce({
+        status: 'error',
+        error: 'Provider failure at /Users/secret/worktree/src/app.ts: 401 key',
+      });
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.refresh', scope },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.refresh',
+            outcome: 'result',
+            status: 'error',
+            error: 'Unable to generate diagrams.',
+          },
+        },
+      });
+
+      // Withdrawal aborts the signal passed to handlers.refresh and suppresses
+      // publishing a stale result back over the owner channel.
+      const cancelController = new AbortController();
+      let receivedSignal: AbortSignal | undefined;
+      refreshMock.mockImplementationOnce((_s, s) => {
+        receivedSignal = s;
+        cancelController.abort();
+        return Promise.resolve({ status: 'generated' });
+      });
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.refresh', scope },
+          },
+          cancelController.signal,
+        ),
+      ).toEqual({
+        result: {
+          status: 'failure',
+          failureReason: null,
+          message: 'Code review refresh cancelled.',
+          outputs: {},
+        },
+      });
+      expect(receivedSignal).toBe(cancelController.signal);
+      expect(receivedSignal?.aborted).toBe(true);
+
+      // Scheduler refresh honors AbortSignal before starting AND mid-run
+      // after 'generating' placeholders are saved: spinner always clears.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const { requestManualCodeReviewRefresh } =
+        await import('../canopy-runtime/core-review-scheduler');
+      expect(
+        await requestManualCodeReviewRefresh(
+          controlScope,
+          () => null,
+          preAborted.signal,
+        ),
+      ).toEqual({ status: 'stopped' });
+
+      // Mid-run cancel with NO previous artifacts: placeholders settle to error.
+      const freshCancelScope = {
+        projectId: WORKSPACE_ID,
+        worktreeId: 'mid-cancel-fresh-wt',
+      };
+      const prevFp = diff.fingerprint;
+      diff.fingerprint = 'fp-mid-cancel-1';
+      calls.length = 0;
+      hold = gate();
+      const midCancelFresh = new AbortController();
+      try {
+        const running = requestManualCodeReviewRefresh(
+          freshCancelScope,
+          () => null,
+          midCancelFresh.signal,
+        );
+        await waitFor(
+          () => calls.length > 0,
+          'fresh mid-cancel run to reach generators',
+        );
+        const midState = await persistence.readCodeReviewState(
+          freshCancelScope.projectId,
+          freshCancelScope.worktreeId,
+        );
+        expect(midState.annotations?.status).toBe('generating');
+        expect(midState.diagrams.logicDiff?.status).toBe('generating');
+
+        midCancelFresh.abort();
+        hold.release();
+        hold = null;
+        expect(await running).toEqual({ status: 'stopped' });
+
+        const afterFresh = await persistence.readCodeReviewState(
+          freshCancelScope.projectId,
+          freshCancelScope.worktreeId,
+        );
+        expect(afterFresh.annotations?.status).toBe('error');
+        expect(afterFresh.diagrams.logicDiff?.status).toBe('error');
+
+        // Seed ready artifacts, then cancel mid-refresh -> restores prior ready
+        // artifacts so the spinner clears without losing the previous review.
+        const readyCancelScope = {
+          projectId: WORKSPACE_ID,
+          worktreeId: 'mid-cancel-ready-wt',
+        };
+        diff.fingerprint = 'fp-mid-cancel-ready-1';
+        expect(
+          await requestManualCodeReviewRefresh(readyCancelScope, () => null),
+        ).toEqual({ status: 'generated' });
+        const beforeCancel = await persistence.readCodeReviewState(
+          readyCancelScope.projectId,
+          readyCancelScope.worktreeId,
+        );
+        expect(beforeCancel.annotations?.status).toBe('ready');
+        expect(beforeCancel.diagrams.logicDiff?.status).toBe('ready');
+
+        diff.fingerprint = 'fp-mid-cancel-ready-2';
+        calls.length = 0;
+        hold = gate();
+        const midCancelReady = new AbortController();
+        const runningReady = requestManualCodeReviewRefresh(
+          readyCancelScope,
+          () => null,
+          midCancelReady.signal,
+        );
+        await waitFor(
+          () => calls.length > 0,
+          'ready mid-cancel run to reach generators',
+        );
+        const midReadyState = await persistence.readCodeReviewState(
+          readyCancelScope.projectId,
+          readyCancelScope.worktreeId,
+        );
+        expect(midReadyState.annotations?.status).toBe('generating');
+        expect(midReadyState.diagrams.logicDiff?.status).toBe('generating');
+
+        midCancelReady.abort();
+        hold.release();
+        hold = null;
+        expect(await runningReady).toEqual({ status: 'stopped' });
+
+        const afterReady = await persistence.readCodeReviewState(
+          readyCancelScope.projectId,
+          readyCancelScope.worktreeId,
+        );
+        expect(afterReady.annotations).toEqual(beforeCancel.annotations);
+        expect(afterReady.diagrams.logicDiff).toEqual(
+          beforeCancel.diagrams.logicDiff,
+        );
+      } finally {
+        hold?.release();
+        hold = null;
+        diff.fingerprint = prevFp;
+      }
+
+      refreshMock.mockRejectedValueOnce(
+        new persistence.CodeReviewStateAdmissionError(
+          scope.projectId,
+          scope.worktreeId,
+          '/secret/path/code-review.json',
+          'lossy_state',
+        ),
+      );
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.refresh', scope },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.refresh',
+            outcome: 'refused',
+            reason: 'DAMAGED_STATE',
+            stateFailure: 'lossy_state',
+          },
+        },
+      });
+
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.pollTick', scopes: [scope] },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: { kind: 'review.pollTick', acknowledged: 1 },
+        },
+      });
+      expect(noteActivityMock).toHaveBeenCalledWith(scope);
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'routes core.review.arm, comment.upsert and comment.reply through core-daemon on %s with owner settlement and caller-scoped keys',
+    async (os) => {
+      host = os;
+      const sampleThread = {
+        id: 'dt-1',
+        status: 'open' as const,
+        createdAt: '2026-12-19T20:00:00.000Z',
+        anchor: {
+          source: 'code' as const,
+          quote: 'one',
+          filePath: 'src/a.ts',
+          lineStart: 1,
+          lineEnd: 1,
+        },
+        anchorState: 'matched' as const,
+        comments: [
+          {
+            id: 'dc-1',
+            author: 'user' as const,
+            body: 'Check?',
+            createdAt: '2026-12-19T20:00:00.000Z',
+          },
+        ],
+      };
+      const daemonReview = {
+        version: 1 as const,
+        armed: true,
+        commentThreads: [sampleThread],
+        diagrams: {},
+      };
+      const order: string[] = [];
+      ensureOwner.mockImplementation(() => {
+        order.push('owner');
+        return Promise.resolve();
+      });
+      const sess = await makeSession((op) => {
+        order.push(op);
+        if (op === 'core.review.arm')
+          return Promise.resolve({ status: 'generated' });
+        return Promise.resolve({ review: daemonReview });
+      });
+      connect.mockResolvedValue(sess.session);
+
+      // Local window IPC -> core.review.arm & core.review.comment.upsert
+      const armRes = await invoke<CodeReviewGenerationResult>(
+        IPC_CHANNELS.codeReviewArm,
+        controlScope,
+      );
+      expect(armRes).toEqual({ status: 'generated' });
+      const saveRes = await invoke<CodeReviewFile>(
+        IPC_CHANNELS.codeReviewSaveComments,
+        {
+          ...controlScope,
+          commentThreads: [sampleThread],
+          baseCommentThreadIds: ['dt-1'],
+        },
+      );
+      expect(saveRes.commentThreads).toHaveLength(1);
+
+      // Local renderer-relay caller -> core.review.comment.reply
+      const relayCallerA: CanopyCallerDescriptor = {
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:1',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: ['core.review.write'],
+      };
+      const relayCallerB: CanopyCallerDescriptor = {
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:2',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: ['core.review.write'],
+      };
+      const sharedKey = `shared-key-${os}`;
+      const replyResA = await dispatcher.instruction(
+        'core.review.comment.reply',
+        { scope: controlScope, threadId: 'dt-1', body: 'Ack', resolve: true },
+        { caller: relayCallerA, metadata: { idempotencyKey: sharedKey } },
+      );
+      expect(replyResA).toEqual({ review: daemonReview });
+      await dispatcher.instruction(
+        'core.review.comment.reply',
+        { scope: controlScope, threadId: 'dt-1', body: 'Ack', resolve: true },
+        { caller: relayCallerB, metadata: { idempotencyKey: sharedKey } },
+      );
+
+      expect(order).toEqual([
+        'owner',
+        'core.review.arm',
+        'owner',
+        'core.review.comment.upsert',
+        'owner',
+        'core.review.comment.reply',
+        'owner',
+        'core.review.comment.reply',
+      ]);
+      // Caller-scoped forwarded keys prevent collisions across callers sharing electron-main:review.
+      const replyKeyA: unknown = Reflect.get(
+        sess.calls[2]?.metadata as object,
+        'idempotencyKey',
+      );
+      const replyKeyB: unknown = Reflect.get(
+        sess.calls[3]?.metadata as object,
+        'idempotencyKey',
+      );
+      expect(replyKeyA).toBe(
+        reviewRoute.forwardedReviewKey(
+          'core.review.comment.reply',
+          relayCallerA,
+          sharedKey,
+        ),
+      );
+      expect(replyKeyB).toBe(
+        reviewRoute.forwardedReviewKey(
+          'core.review.comment.reply',
+          relayCallerB,
+          sharedKey,
+        ),
+      );
+      expect(replyKeyA).not.toBe(replyKeyB);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it('fails closed on daemon outages for arm/upsert/reply, falls back only on capability_unavailable, projects typed errors, and keeps non-window callers in process', async () => {
+    const relayCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-renderer:main',
+      clientInstanceId: 'renderer-relay:7',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.review.write'],
+    };
+    const sampleThread = {
+      id: 'fc-1',
+      status: 'open' as const,
+      createdAt: '2026-12-19T20:00:00.000Z',
+      anchor: {
+        source: 'code' as const,
+        quote: 'one',
+        filePath: 'src/a.ts',
+        lineStart: 1,
+        lineEnd: 1,
+      },
+      anchorState: 'matched' as const,
+      comments: [
+        {
+          id: 'fc-c1',
+          author: 'user' as const,
+          body: 'Note',
+          createdAt: '2026-12-19T20:00:00.000Z',
+        },
+      ],
+    };
+
+    // Latched daemon -> fail closed on win32 with zero connect attempts.
+    const KEYED_UNAVAILABLE = {
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    };
+    host = 'win32';
+    latched = true;
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewArm, controlScope),
+    ).rejects.toMatchObject(KEYED_UNAVAILABLE);
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewSaveComments, {
+        ...controlScope,
+        commentThreads: [sampleThread],
+      }),
+    ).rejects.toMatchObject(KEYED_UNAVAILABLE);
+    await expect(
+      dispatcher.instruction(
+        'core.review.comment.reply',
+        { scope: controlScope, threadId: 'fc-1', body: 'Hi' },
+        { caller: relayCaller, metadata: { idempotencyKey: 'fc-latched' } },
+      ),
+    ).rejects.toMatchObject(KEYED_UNAVAILABLE);
+    expect(connect).not.toHaveBeenCalled();
+
+    // Remote Control bridge and desktop-review-comment-tools stay in process even when latched.
+    ipcCaller = remoteBridgeCaller(
+      { controllerDeviceId: 'phone-1', bridgeId: 2 },
+      [],
+    );
+    const rcSaved = await invoke<CodeReviewFile>(
+      IPC_CHANNELS.codeReviewSaveComments,
+      { ...controlScope, commentThreads: [sampleThread] },
+    );
+    expect(rcSaved.commentThreads.map((t) => t.id)).toEqual(['fc-1']);
+    const { agentCoreOperations } =
+      await import('../canopy-tools/agent-core-operations');
+    const reviewToolsClient =
+      await import('../canopy-tools/review-comment-core-client');
+    const agentReply = await reviewToolsClient.replyToReviewCommentThread(
+      { ...controlScope, threadId: 'fc-1', body: 'Agent reply' },
+      agentCoreOperations('review', dispatcher),
+    );
+    expect(agentReply.ok).toBe(true);
+    expect(connect).not.toHaveBeenCalled();
+
+    // Unlatch and restore local window caller for typed error projection tests.
+    latched = false;
+    ipcCaller = WINDOW;
+
+    const damagedSess = await makeSession(
+      refused({
+        kind: 'failed_precondition',
+        code: 'core.review.damagedState',
+        details: { reason: 'DAMAGED_STATE', stateFailure: 'lossy_state' },
+      }),
+    );
+    connect.mockResolvedValueOnce(damagedSess.session);
+    await expect(
+      invoke(IPC_CHANNELS.codeReviewArm, controlScope),
+    ).rejects.toMatchObject({
+      code: 'code_review_state_unavailable',
+      reason: 'lossy_state',
+      filePath: '',
+    });
+    connect.mockResolvedValueOnce(damagedSess.session);
+    await expect(
+      dispatcher.instruction(
+        'core.review.comment.upsert',
+        { scope: controlScope, commentThreads: [sampleThread] },
+        { caller: relayCaller, metadata: { idempotencyKey: 'fc-damaged' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.review.damagedState',
+        details: { reason: 'DAMAGED_STATE', stateFailure: 'lossy_state' },
+      },
+    });
+
+    const missingSess = await makeSession(
+      refused({
+        kind: 'not_found',
+        code: 'core.review.threadNotFound',
+        details: { reason: 'THREAD_NOT_FOUND' },
+      }),
+    );
+    connect.mockResolvedValueOnce(missingSess.session);
+    await expect(
+      dispatcher.instruction(
+        'core.review.comment.reply',
+        { scope: controlScope, threadId: 'absent', body: 'Hello' },
+        { caller: relayCaller, metadata: { idempotencyKey: 'fc-missing' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.review.threadNotFound',
+        details: { reason: 'THREAD_NOT_FOUND' },
+      },
+    });
+
+    // Unadvertised daemon -> exact capability_unavailable fallback runs in process.
+    const unadvertised = await makeSession(() => Promise.resolve({}), {
+      advertised: false,
+    });
+    connect.mockResolvedValueOnce(unadvertised.session);
+    const fallbackReply = await dispatcher.instruction(
+      'core.review.comment.reply',
+      { scope: controlScope, threadId: 'fc-1', body: 'Fallback reply' },
+      { caller: relayCaller, metadata: { idempotencyKey: 'fc-fallback' } },
+    );
+    expect(fallbackReply.review.commentThreads[0]?.comments).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ body: 'Fallback reply' }),
+      ]),
+    );
+    expect(logMainProcessWarn).toHaveBeenCalledWith(
+      '[review-control] ran in process',
+      { operation: 'comment_reply', reason: 'capability_unavailable' },
+    );
+  });
+
+  it('serves owner.review.arm, owner.review.comment.upsert and owner.review.comment.reply over main single-writer persistence', async () => {
+    type ScopeHandler = NonNullable<
+      Parameters<typeof pipelineOwner.setDaemonPipelineOwnerScopeHandler>[1]
+    >;
+    let registered: ScopeHandler | undefined;
+    const setSpy = jest
+      .spyOn(pipelineOwner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation((ownerScope, fn) => {
+        if (ownerScope === 'core:review' && fn) registered = fn;
+      });
+    try {
+      const ownerScope = {
+        projectId: WORKSPACE_ID,
+        worktreeId: 'owner-state-wt',
+      };
+      const threadOne = {
+        id: 'own-1',
+        status: 'open' as const,
+        createdAt: '2026-12-19T20:00:00.000Z',
+        anchor: {
+          source: 'code' as const,
+          quote: 'one',
+          filePath: 'src/a.ts',
+          lineStart: 1,
+          lineEnd: 1,
+        },
+        anchorState: 'matched' as const,
+        comments: [
+          {
+            id: 'own-c1',
+            author: 'user' as const,
+            body: 'Question?',
+            createdAt: '2026-12-19T20:00:00.000Z',
+          },
+        ],
+      };
+      const published: Array<{ scope: typeof ownerScope }> = [];
+      let stopped = false;
+      const armMock = jest.fn<
+        Promise<CodeReviewGenerationResult>,
+        [typeof ownerScope, AbortSignal]
+      >();
+      reviewRoute.serveCodeReviewOwnerRequests({
+        refresh: () => Promise.resolve({ status: 'fresh' }),
+        noteActivity: () => undefined,
+        arm: armMock,
+        isStopped: () => stopped,
+        publish: (change) => {
+          published.push({ scope: change.scope });
+          return Promise.resolve();
+        },
+      });
+      expect(registered).toBeDefined();
+      const baseRequest = {
+        requestId: 'req-state-1',
+        executionId: 'core:review',
+        jobId: '_state',
+        stepId: '_state',
+        childExecutionId: null,
+        attempt: 0,
+        iteration: 0,
+        owner: null,
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      const sig = new AbortController().signal;
+
+      // owner.review.arm sanitizes error string and maps CodeReviewStateAdmissionError.
+      armMock.mockResolvedValueOnce({
+        status: 'error',
+        error: 'raw /secret/path error',
+      });
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.arm', scope: ownerScope },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.arm',
+            outcome: 'result',
+            status: 'error',
+            error: 'Unable to generate diagrams.',
+          },
+        },
+      });
+
+      armMock.mockRejectedValueOnce(
+        new persistence.CodeReviewStateAdmissionError(
+          ownerScope.projectId,
+          ownerScope.worktreeId,
+          '/secret/code-review.json',
+          'read_failed',
+        ),
+      );
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: { action: 'owner.review.arm', scope: ownerScope },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.arm',
+            outcome: 'refused',
+            reason: 'DAMAGED_STATE',
+            stateFailure: 'read_failed',
+          },
+        },
+      });
+
+      // Pre-aborted arm honors AbortSignal cleanly.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const { armCodeReview } =
+        await import('../canopy-runtime/core-review-scheduler');
+      expect(
+        await armCodeReview(ownerScope, () => null, preAborted.signal),
+      ).toEqual({ status: 'stopped' });
+
+      // owner.review.comment.upsert writes via real main single-writer persistence and publishes.
+      const upsertAnswer = await registered?.(
+        {
+          ...baseRequest,
+          request: {
+            action: 'owner.review.comment.upsert',
+            scope: ownerScope,
+            commentThreads: [threadOne],
+          },
+        },
+        sig,
+      );
+      expect(upsertAnswer?.result.status).toBe('owner');
+      const upsertValue =
+        upsertAnswer?.result.status === 'owner'
+          ? upsertAnswer.result.value
+          : null;
+      expect(upsertValue?.kind).toBe('review.comment.upsert');
+      expect(
+        upsertValue?.kind === 'review.comment.upsert' &&
+          upsertValue.outcome === 'result' &&
+          typeof upsertValue.reviewJson === 'string',
+      ).toBe(true);
+      expect(published).toEqual([{ scope: ownerScope }]);
+
+      // owner.review.comment.reply appends under main's single-writer lock and publishes.
+      const replyAnswer = await registered?.(
+        {
+          ...baseRequest,
+          request: {
+            action: 'owner.review.comment.reply',
+            scope: ownerScope,
+            threadId: 'own-1',
+            body: 'Answered.',
+            resolve: true,
+          },
+        },
+        sig,
+      );
+      expect(replyAnswer?.result.status).toBe('owner');
+      const replyValue =
+        replyAnswer?.result.status === 'owner'
+          ? replyAnswer.result.value
+          : null;
+      expect(replyValue?.kind).toBe('review.comment.reply');
+      expect(
+        replyValue?.kind === 'review.comment.reply' &&
+          replyValue.outcome === 'result' &&
+          typeof replyValue.reviewJson === 'string',
+      ).toBe(true);
+      expect(published).toHaveLength(2);
+      const storedAfterReply = await persistence.readCodeReviewState(
+        ownerScope.projectId,
+        ownerScope.worktreeId,
+      );
+      expect(storedAfterReply.commentThreads[0]?.status).toBe('resolved');
+      expect(storedAfterReply.commentThreads[0]?.comments).toHaveLength(2);
+
+      // Missing thread -> THREAD_NOT_FOUND.
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: {
+              action: 'owner.review.comment.reply',
+              scope: ownerScope,
+              threadId: 'missing-thread',
+              body: 'Hi',
+            },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.comment.reply',
+            outcome: 'refused',
+            reason: 'THREAD_NOT_FOUND',
+          },
+        },
+      });
+
+      // Stopped scope -> STOPPED before persistence write.
+      stopped = true;
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: {
+              action: 'owner.review.comment.upsert',
+              scope: ownerScope,
+              commentThreads: [threadOne],
+            },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.comment.upsert',
+            outcome: 'refused',
+            reason: 'STOPPED',
+          },
+        },
+      });
+      expect(
+        await registered?.(
+          {
+            ...baseRequest,
+            request: {
+              action: 'owner.review.comment.reply',
+              scope: ownerScope,
+              threadId: 'own-1',
+              body: 'Late',
+            },
+          },
+          sig,
+        ),
+      ).toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'review.comment.reply',
+            outcome: 'refused',
+            reason: 'STOPPED',
+          },
+        },
+      });
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
+
+  it('awaits default lazy review scheduler on owner.review.pollTick and turns load/scheduler failures into failed owner answers', async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    const events: string[] = [];
+    const responses = new Map<string, unknown>();
+    const responseWaiters = new Map<string, (result: unknown) => void>();
+    const waitForResponse = (requestId: string): Promise<unknown> => {
+      if (responses.has(requestId)) {
+        return Promise.resolve(responses.get(requestId));
+      }
+      return new Promise((resolve) => {
+        responseWaiters.set(requestId, resolve);
+      });
+    };
+
+    type HostFrame =
+      | { kind: 'item'; cursor: string; item: unknown }
+      | { kind: 'end' };
+    let onFrame: ((frame: HostFrame) => void) | undefined;
+
+    const fakeOwnerClient = {
+      signal: new AbortController().signal,
+      openStream: (
+        _name: string,
+        _params: unknown,
+        options: { onFrame: (frame: HostFrame) => void },
+      ): Promise<{ close: () => void }> => {
+        onFrame = options.onFrame;
+        return Promise.resolve({ close: (): void => undefined });
+      },
+      instruction: (
+        name: string,
+        params: { requestId?: string; result?: unknown },
+      ): Promise<{ status: string }> => {
+        if (
+          name === 'worker.pipeline.hostRequest.respond' &&
+          typeof params.requestId === 'string'
+        ) {
+          events.push(`respond:${params.requestId}`);
+          responses.set(params.requestId, params.result);
+          const waiter = responseWaiters.get(params.requestId);
+          if (waiter) {
+            responseWaiters.delete(params.requestId);
+            waiter(params.result);
+          }
+        }
+        return Promise.resolve({ status: 'settled' });
+      },
+    };
+
+    const realSchedulerNoteCalls: Array<[string, string]> = [];
+    let realSchedulerThrow: Error | null = null;
+
+    let isolatedOwner: typeof ReviewOwnerMod | undefined;
+    let isolatedRoute: typeof ReviewRouteMod | undefined;
+    const consoleErrorSpy = jest
+      .spyOn(console, 'error')
+      .mockImplementation((): void => undefined);
+
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../canopy-runtime/electron-daemon-owner', () => ({
+          getDaemonPipelineOwnerClient: (): Promise<typeof fakeOwnerClient> =>
+            Promise.resolve(fakeOwnerClient),
+          disposeDaemonPipelineOwner: (): Promise<void> => Promise.resolve(),
+          ensureDaemonAgentOwnerSettlement: (): Promise<void> =>
+            Promise.resolve(),
+          isDaemonOwnerUnavailable: (): boolean => false,
+        }));
+        jest.doMock('../canopy-runtime/core-review-scheduler', () => ({
+          armCodeReview: (): Promise<CodeReviewGenerationResult> =>
+            Promise.resolve({ status: 'generated' }),
+          requestManualCodeReviewRefresh:
+            (): Promise<CodeReviewGenerationResult> =>
+              Promise.resolve({ status: 'generated' }),
+          noteWorktreeActivityForCodeReview: (
+            projectId: string,
+            worktreeId: string,
+          ): void => {
+            realSchedulerNoteCalls.push([projectId, worktreeId]);
+            if (realSchedulerThrow) throw realSchedulerThrow;
+          },
+        }));
+
+        isolatedOwner = await import('../pipelines/daemon-pipeline-owner');
+        isolatedRoute = await import('../lib/daemon-review-route');
+
+        // Register default owner handlers (no custom handlers injected).
+        isolatedRoute.serveCodeReviewOwnerRequests();
+        await isolatedOwner.ensureDaemonPipelineOwnerSettlement();
+        expect(onFrame).toBeDefined();
+
+        const scopeA = { projectId: WORKSPACE_ID, worktreeId: 'poll-wt-a' };
+        const scopeB = { projectId: WORKSPACE_ID, worktreeId: 'poll-wt-b' };
+        const sendPollTick = (
+          requestId: string,
+          scopes: Array<{ projectId: string; worktreeId: string }>,
+        ): void => {
+          onFrame?.({
+            kind: 'item',
+            cursor: requestId,
+            item: {
+              requestId,
+              executionId: 'core:review',
+              jobId: '_poll',
+              stepId: '_poll',
+              childExecutionId: null,
+              attempt: 0,
+              iteration: 0,
+              owner: null,
+              deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+              request: { action: 'owner.review.pollTick', scopes },
+            },
+          });
+        };
+
+        // 1) Delayed lazy loader: pollTick is acked only after the loader
+        // resolves and noteWorktreeActivityForCodeReview runs for each scope.
+        const loadGate = gate();
+        const delayedNoteCalls: Array<[string, string]> = [];
+        isolatedRoute.setReviewSchedulerLoaderForTests(async () => {
+          await loadGate.promise;
+          return {
+            armCodeReview: (): Promise<CodeReviewGenerationResult> =>
+              Promise.resolve({ status: 'generated' }),
+            requestManualCodeReviewRefresh:
+              (): Promise<CodeReviewGenerationResult> =>
+                Promise.resolve({ status: 'generated' }),
+            noteWorktreeActivityForCodeReview: (
+              projectId: string,
+              worktreeId: string,
+            ): void => {
+              delayedNoteCalls.push([projectId, worktreeId]);
+              events.push(`note:${worktreeId}`);
+            },
+          };
+        });
+
+        sendPollTick('poll-delayed', [scopeA, scopeB]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(responses.has('poll-delayed')).toBe(false);
+        expect(delayedNoteCalls).toEqual([]);
+
+        loadGate.release();
+        expect(await waitForResponse('poll-delayed')).toEqual({
+          status: 'owner',
+          value: { kind: 'review.pollTick', acknowledged: 2 },
+        });
+        expect(delayedNoteCalls).toEqual([
+          [scopeA.projectId, scopeA.worktreeId],
+          [scopeB.projectId, scopeB.worktreeId],
+        ]);
+        expect(events).toEqual([
+          'note:poll-wt-a',
+          'note:poll-wt-b',
+          'respond:poll-delayed',
+        ]);
+
+        // 2) Loader rejection: propagates to daemon-pipeline-owner and yields
+        // a failed answer (never acked), with no unhandled rejection.
+        isolatedRoute.setReviewSchedulerLoaderForTests(() =>
+          Promise.reject(new Error('review scheduler load failed')),
+        );
+        sendPollTick('poll-load-fail', [scopeA]);
+        expect(await waitForResponse('poll-load-fail')).toEqual({
+          status: 'failure',
+          failureReason: null,
+          message: 'The host step failed unexpectedly.',
+          outputs: {},
+        });
+
+        // 3) Sync throw inside noteWorktreeActivityForCodeReview through the
+        // real default lazy import: propagates to daemon-pipeline-owner as a
+        // failed answer with no unhandled rejection and stops before scopeB.
+        isolatedRoute.setReviewSchedulerLoaderForTests(null);
+        realSchedulerThrow = new Error('sync noteActivity boom');
+        sendPollTick('poll-sync-throw', [scopeA, scopeB]);
+        expect(await waitForResponse('poll-sync-throw')).toEqual({
+          status: 'failure',
+          failureReason: null,
+          message: 'The host step failed unexpectedly.',
+          outputs: {},
+        });
+        expect(realSchedulerNoteCalls).toEqual([
+          [scopeA.projectId, scopeA.worktreeId],
+        ]);
+
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(unhandledRejections).toEqual([]);
+      });
+    } finally {
+      consoleErrorSpy.mockRestore();
+      isolatedOwner?.stopDaemonPipelineOwnerSettlement();
+      isolatedRoute?.resetDaemonReviewControlRouteForTests();
+      jest.dontMock('../canopy-runtime/electron-daemon-owner');
+      jest.dontMock('../canopy-runtime/core-review-scheduler');
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  });
+});

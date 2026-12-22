@@ -33,6 +33,11 @@ import {
   type TrackedPrWorktree,
   type PrRateLimitNotice,
 } from '@canopy/core-runtime/node/github';
+import { join } from 'node:path';
+import { ACTIVE_CI_SWEEP_INTERVAL } from '@canopy/core-runtime/node/github/pr-poller-scheduler';
+import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
+import { w5WorktreesImagePath } from '@canopy/core-runtime/node/w5/record-image-repositories';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import type { InitiatedWorkAcceptance } from '@canopy/core-runtime/node/initiated-work';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
 import {
@@ -47,6 +52,7 @@ import {
   CorePullRequestPollerEventV2Schema as CorePullRequestPollerEventSchema,
   CorePullRequestRepoStatusSchema,
   CorePullRequestWorktreeStatusSchema,
+  isHookKeyPaused,
   type CoreHookAction,
   type CorePullRequestPollerEventV2 as CorePullRequestPollerEvent,
   type CorePullRequestWorktreeStatus,
@@ -59,9 +65,9 @@ import {
  * desktop's proven peer. The host carries what core-daemon does not own
  * yet: W5 rows and listings, Git reads, hook resolution and the hook
  * source, the PR state store, the read identity and the batch sweep (S3e).
- * Until the S4 cutover composes one, the daemon passes no host and every
- * operation refuses as unavailable: nothing is tracked or advanced, and
- * Electron main stays the only writer of `github_pr_state`.
+ * Foreground selection reads the W5 list independently until S4. It does
+ * not run a sweep or advance a snapshot. Electron main stays the only
+ * writer of `github_pr_state`.
  */
 
 /** Only the launching desktop's proven peer gets it (`connectionCaller`). */
@@ -187,8 +193,10 @@ export interface DaemonPrPollerSweepContext<I extends PrReadIdentity> {
 }
 
 export type DaemonPrPollerOptions<I extends PrReadIdentity> = {
-  /** Null until the S4 cutover: every operation refuses as unavailable. */
+  /** Null until the full sweep and snapshot host moves. */
   readonly host: DaemonPrPollerHost<I> | null;
+  /** Enables just the foreground control on the daemon's canonical root. */
+  readonly foregroundDataRoot?: string;
   readonly now?: () => number;
 } & (
   | { readonly setTimer?: never; readonly clearTimer?: never }
@@ -509,7 +517,7 @@ function prAdvancedEvent(
     // outgrow the event, and the watchers are told about these alone.
     pausedHookKeys: triggers
       .map((triggerName) => prHookRef(target, triggerName).hookKey)
-      .filter((hookKey) => dispatch.pausedHookKeys.has(hookKey)),
+      .filter((hookKey) => isHookKeyPaused(dispatch.pausedHookKeys, hookKey)),
     timeoutSeconds: dispatch.timeoutSeconds,
     // Only configured triggers have a ledger outcome; the rest still reach
     // the hook watchers through `triggers`.
@@ -769,7 +777,7 @@ function composePoller<I extends PrReadIdentity>(
 
 /**
  * `core.pullRequest.poller.*` (CAN-9912 S3f). Grants and the peer check
- * admit only the launching desktop's proven peer; with no host (until S4)
+ * admit only the launching desktop's proven peer. Without either host
  * every operation refuses as unavailable.
  */
 export function createDaemonGitHubPrPoller<I extends PrReadIdentity>(
@@ -777,6 +785,7 @@ export function createDaemonGitHubPrPoller<I extends PrReadIdentity>(
 ): DaemonPrPoller {
   const { host } = options;
   const poller = host ? composePoller(host, options) : null;
+  let stopped = false;
   /** Peer first, then an ended call, then the host: nothing starts work before. */
   const admit = (context: CanopyHandlerContext): void => {
     refuseUnlessDesktopPeer(context.caller);
@@ -900,16 +909,58 @@ export function createDaemonGitHubPrPoller<I extends PrReadIdentity>(
             throw unavailable(error, 'never');
           }
         },
-        'core.pullRequest.poller.foreground.set': (params, context) => {
-          const { scheduler } = ready(context);
+        'core.pullRequest.poller.foreground.set': async (params, context) => {
+          admit(context);
+          if (stopped || (!poller && !options.foregroundDataRoot))
+            throw unavailable();
           if ((params.projectId === null) !== (params.worktreeId === null))
             throw invalid('Set both ids, or clear both.');
           if (params.projectId !== null && params.worktreeId !== null)
             admitIds(params.projectId, params.worktreeId);
-          scheduler.setForegroundWorktree(params.projectId, params.worktreeId);
-          return Promise.resolve({
-            tracked: scheduler.getForegroundWorktreeKey() !== null,
-          });
+          if (poller) {
+            poller.scheduler.setForegroundWorktree(
+              params.projectId,
+              params.worktreeId,
+            );
+            return {
+              tracked: poller.scheduler.getForegroundWorktreeKey() !== null,
+            };
+          }
+
+          // The timer is still in main. Only a canonical W5 row can grant
+          // its focused cadence, never a renderer-supplied path or timestamp.
+          const { projectId, worktreeId } = params;
+          if (projectId === null || worktreeId === null)
+            return { tracked: false };
+          const root = options.foregroundDataRoot;
+          if (!root) throw unavailable();
+          let list: ReturnType<typeof readWorktreeList>;
+          try {
+            const file = w5WorktreesImagePath(
+              join(root, 'workspaces'),
+              projectId,
+            );
+            list = readWorktreeList(await readNodeW5File(file), projectId);
+          } catch (error) {
+            throw unavailable(error);
+          }
+          if (context.signal.aborted) throw canopyCancelledError();
+          if (stopped || list.authority === 'unreadable') throw unavailable();
+          if (list.authority === 'absent') return { tracked: false };
+          const row = list.worktrees.find((item) => item.uuid === worktreeId);
+          if (!row) {
+            if (!list.complete) throw unavailable();
+            return { tracked: false };
+          }
+          return {
+            tracked: true,
+            foreground: {
+              projectId,
+              worktreeId,
+              createdAt: row.createdAt,
+              focusedIntervalMs: ACTIVE_CI_SWEEP_INTERVAL,
+            },
+          };
         },
         'core.pullRequest.poller.tracked.sync': (params, context) => {
           const { scheduler, recheckGuards } = ready(context);
@@ -981,5 +1032,11 @@ export function createDaemonGitHubPrPoller<I extends PrReadIdentity>(
     },
   });
 
-  return { module, stop: () => poller?.stop() };
+  return {
+    module,
+    stop: () => {
+      stopped = true;
+      poller?.stop();
+    },
+  };
 }

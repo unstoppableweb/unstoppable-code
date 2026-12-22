@@ -14,7 +14,7 @@ import type {
   PipelinePackageAnalysisBlocker,
 } from '@canopy/execution-engine/types/pipeline';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { getPipelinePackageInstallStorePath } from '../lib/paths';
+import { getDataDir } from '../lib/paths';
 import { listPipelinePackageInstalls } from './pipeline-package-install-store';
 import * as localPipelineService from './pipeline-service';
 import { discoverProjectPipelines } from './project-pipeline-discovery';
@@ -35,7 +35,7 @@ export async function buildAutomationPipelineInventory(input: {
   repoPath?: string;
 }): Promise<AutomationPipelineInventoryEntry[]> {
   const packagedPipelineIds = new Set(
-    (await listPipelinePackageInstalls(getPipelinePackageInstallStorePath()))
+    (await listPipelinePackageInstalls(getDataDir()))
       .filter((record) => record.distributionMode !== 'definition_only')
       .map((record) => record.localPipelineId),
   );

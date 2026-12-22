@@ -1,3 +1,7 @@
+import type {
+  CodexSpeedRead,
+  CodexSpeedReadPlan,
+} from '@canopy/protocol/canopy-core';
 import {
   CodexSpeedUnsupportedError,
   type CodexSpeed,
@@ -859,6 +863,76 @@ async function readNativeCatalog(force: boolean): Promise<CodexSpeedCatalog> {
           : null;
     if (pending) await pending;
     if (requestedGeneration === generation) return buildSnapshot();
+  }
+  return buildSnapshot();
+}
+
+/**
+ * The runtime retains the fetch handles and sign-in fence. Only timestamps
+ * and pending flags leave this process. Never apply a plan across a sign-in
+ * or a change to the proxy serving the selected route.
+ */
+export async function readSelectorCatalog(
+  options: ReadCodexSpeedCatalogOptions = {},
+  decide: (observation: CodexSpeedRead) => Promise<CodexSpeedReadPlan>,
+): Promise<CodexSpeedCatalog> {
+  ensureRuntimeReplacementSubscription();
+  const proxy =
+    options.route === 'account-proxy' ? accountProxyCatalog : undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const account = generation;
+    const pending = inFlight?.generation === account ? inFlight.promise : null;
+    const cached = currentEntry();
+    const failure = currentFailure();
+    const key = proxy && routeKey(proxy);
+    const epoch = proxy?.epoch;
+    const revision = proxy?.revision;
+    const routePending = proxy?.inFlight;
+    const plan = await decide({
+      force: options.force === true && attempt === 0,
+      native: {
+        pending: !!pending,
+        expiresAt: cached?.expiresAt ?? null,
+        retryAt: failure?.retryAt ?? null,
+      },
+      ...(proxy && {
+        proxy: {
+          pending: !!routePending,
+          expiresAt: currentRouteEntry(proxy)?.expiresAt ?? null,
+          retryAt: currentRouteFailure(proxy)?.retryAt ?? null,
+        },
+      }),
+    });
+    if (
+      account !== generation ||
+      (proxy && (key !== routeKey(proxy) || epoch !== proxy.epoch))
+    )
+      continue;
+    // A concurrent completion already satisfied this read. Never force a
+    // second lookup merely because the round trip outlasted the first.
+    const native =
+      plan.native === 'refresh' &&
+      currentEntry() === cached &&
+      currentFailure() === failure
+        ? startFetch()
+        : plan.native === 'join'
+          ? pending
+          : null;
+    let route: Promise<void> | null = null;
+    if (proxy) {
+      const first = !proxy.requested;
+      proxy.requested = true;
+      if (plan.proxy === 'refresh' && revision === proxy.revision)
+        route = startRouteFetch(proxy);
+      else if (plan.proxy === 'join') route = routePending ?? null;
+      if (first && !route) scheduleRefresh();
+    }
+    await Promise.all([native, route]);
+    if (
+      account === generation &&
+      (!proxy || (key === routeKey(proxy) && epoch === proxy.epoch))
+    )
+      return buildSnapshot();
   }
   return buildSnapshot();
 }

@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { BotsNewBotRequest } from '@canopy/app-core';
 import {
   startClientOperation,
   succeedClientOperation,
@@ -7,7 +9,6 @@ import {
   type BotTemplate,
   type BotTemplateRef,
 } from '@canopy/protocol/bots/bot-templates';
-import { useDesktopBotTriggersEnabled } from './desktop-bot-triggers';
 
 const TEMPLATE_BOT_CREATE = 'canopy.bots_template_bot_create';
 
@@ -25,23 +26,38 @@ function recordTemplateBotCreate(template: BotTemplateRef): void {
 }
 
 /**
- * What this window passes to the shared New Bot dialog, the New Bot setup
- * and their hooks: the templates offered, the template count, and whether
- * "Comes with" lists suggested triggers (only where Bot settings shows the
- * Triggers tab).
+ * Counts the template of each created Bot once. Call it with a create's
+ * request when the host first answers that the Bot exists: a replay of the
+ * same key (after an unknown outcome or an unfinished setup) is the same
+ * Bot, so it counts nothing more. A Bot with no template counts nothing.
+ */
+export function templateBotCreateCounter(
+  record: (template: BotTemplateRef) => void = recordTemplateBotCreate,
+): (request: Pick<BotsNewBotRequest, 'idempotencyKey' | 'template'>) => void {
+  const counted = new Set<string>();
+  return (request): void => {
+    const { template } = request;
+    if (template === undefined || counted.has(request.idempotencyKey)) return;
+    counted.add(request.idempotencyKey);
+    record(template);
+  };
+}
+
+/**
+ * What this window passes to the New Bot setup: the templates offered, and
+ * the count of a Bot created from one (CAN-10611 B7: the setup's create
+ * success is the only place it is sent).
  *
- * The templates are the bundled list the dialog shows. A create names one
+ * The templates are the bundled list the setup shows. A create names one
  * by id and version only, and main resolves it from the verified curated
  * catalog first (CAN-10571), so the window never sends template text.
  */
 export function useDesktopNewBotTemplates(): {
   readonly templates: readonly BotTemplate[];
-  readonly onCreatedFromTemplate: (template: BotTemplateRef) => void;
-  readonly showSuggestedTriggers: boolean;
+  readonly countCreated: (
+    request: Pick<BotsNewBotRequest, 'idempotencyKey' | 'template'>,
+  ) => void;
 } {
-  return {
-    templates: BOT_TEMPLATES,
-    onCreatedFromTemplate: recordTemplateBotCreate,
-    showSuggestedTriggers: useDesktopBotTriggersEnabled(),
-  };
+  const [countCreated] = useState(() => templateBotCreateCounter());
+  return { templates: BOT_TEMPLATES, countCreated };
 }

@@ -10,8 +10,10 @@ import {
 /**
  * The namespaces the daemon agent host writes, which the chat-rows switch-on
  * (CAN-7085) hands to the daemon in one commit. The legacy chat inputs stay
- * with the in-app host, and the usage-limit and resume-queue rows flip in a
- * later commit (CAN-4707, CAN-4708), so neither set is listed here.
+ * with the in-app host, so they are not listed here. The usage-limit and
+ * resume-queue rows (CAN-4707, CAN-4708) joined as Proposal S early-flip
+ * agent host rows once core-daemon became their sole writer (CAN-9909,
+ * #15006 and #15032).
  */
 export const AGENT_HOST_NAMESPACES = Object.freeze([
   'chat_storage_v2',
@@ -27,6 +29,15 @@ export const AGENT_HOST_NAMESPACES = Object.freeze([
   'codex_reconstruction_seeds',
   'claude_worker_runtime',
   'delegation_transcript_spools',
+  // CAN-6995 (boss ruling 2b): legacy standalone archives, migrated by the
+  // daemon on first read (history-archive-migration.ts).
+  'chat_history_legacy',
+  // CAN-6995 (boss ruling 2a-3): the project bundle staging area
+  // (bundle-staging.ts).
+  'chat_bundle_staging',
+  'usage_limited_chats',
+  'usage_limit_resume_authorizations',
+  'resume_queue',
 ] as const);
 
 /**

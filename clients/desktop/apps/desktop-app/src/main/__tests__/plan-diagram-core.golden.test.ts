@@ -21,8 +21,14 @@ import {
   type PlanDiagramArtifact,
   type TrackedPlanData,
 } from '@canopy/desktop-shared/types';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  CanopyOperationError,
+  createRuntimeProfileGraph,
+} from '@canopy/core-runtime';
+import type {
+  CanopyCallerDescriptor,
+  PlanFileCheckParams,
+} from '@canopy/protocol/canopy-core';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type * as ChatTabsReader from '../lib/chat-tabs-reader';
 import type * as Host from '../canopy-runtime/plan-diagram-host';
@@ -39,20 +45,74 @@ import type * as InProcessPlanWrites from './helpers/in-process-plan-writes';
 
 // No daemon process here: tracked-plans writes run the daemon's own writer in
 // process (CAN-9910).
-jest.mock('../lib/daemon-plan-write-route', () =>
-  jest
+// Each daemon plan operation main reaches, in order (CAN-9910).
+const daemonOps: string[] = [];
+jest.mock('../lib/daemon-plan-write-route', () => {
+  const route = jest
     .requireActual<
       typeof InProcessPlanWrites
     >('./helpers/in-process-plan-writes')
-    .inProcessPlanWriteRoute(),
-);
+    .inProcessPlanWriteRoute();
+  return {
+    ...route,
+    updatePlanOnDaemon: (
+      params: Parameters<typeof route.updatePlanOnDaemon>[0],
+    ): ReturnType<typeof route.updatePlanOnDaemon> => {
+      daemonOps.push('core.plan.update');
+      return route.updatePlanOnDaemon(params);
+    },
+  };
+});
 
 jest.setTimeout(60_000);
 
 type Handler = (event: unknown, request: unknown) => unknown;
 const handlers = new Map<string, Handler>();
 // No daemon in this test: tracked plan reads run in process.
+let fileRuntime: ReturnType<typeof createRuntimeProfileGraph>;
+let fileDecision: { started: Gate; resume: Gate } | undefined;
 jest.mock('../lib/daemon-plan-read-route', () => ({
+  checkPlanFileOnDaemon: async (
+    params: PlanFileCheckParams,
+  ): Promise<unknown> => {
+    daemonOps.push('core.plan.file.check');
+    const answer = await fileRuntime.dispatcher.query(
+      'core.plan.file.check',
+      params,
+      { caller: as('local-desktop-user', ['core.plan.read']) },
+    );
+    if (fileDecision && params.phase === 'refresh') {
+      fileDecision.started.release();
+      await fileDecision.resume.promise;
+    }
+    return answer;
+  },
+  // The visible plan's leased stream on the plan file runtime.
+  watchPlanFileOnDaemon: (
+    params: {
+      scope: { projectId: string; worktreeId: string };
+      planId: string;
+    },
+    check: () => void,
+  ): (() => void) => {
+    daemonOps.push('core.plan.file.visibility');
+    let stopped = false;
+    let close = (): void => {
+      stopped = true;
+    };
+    void fileRuntime.dispatcher
+      .openStream('core.plan.file.visibility', params, {
+        caller: as('local-desktop-user', ['core.plan.read']),
+        onFrame: (frame) => {
+          if (frame.kind === 'item') check();
+        },
+      })
+      .then((stream) => {
+        if (stopped) stream.close();
+        else close = (): void => stream.close();
+      });
+    return (): void => close();
+  },
   listPlansInDaemon: (
     scope: unknown,
     inProcess: () => Promise<unknown>,
@@ -260,6 +320,20 @@ beforeAll(async () => {
   registry.registerWorkspaceTypes(new Map([[WORKSPACE_ID, 'single-repo']]));
   const { createDesktopRuntime } =
     await import('../canopy-runtime/desktop-runtime');
+  const { createCorePlanReadModule } =
+    await import('@canopy/core-runtime/node/plans/daemon-plan-reads');
+  fileRuntime = createRuntimeProfileGraph({
+    profile: 'core+worker',
+    identity: {
+      runtimeId: 'plan-files',
+      hostId: 'test',
+      authorityId: 'local-desktop',
+    },
+    modules: [createCorePlanReadModule({ dataRoot: dataDir })],
+    phaseDeadlineMs: 5000,
+    shutdownTimeoutMs: 2000,
+  });
+  await fileRuntime.start();
   dispatcher = createDesktopRuntime({ shutdownTimeoutMs: 25 });
   host = await import('../canopy-runtime/plan-diagram-host');
   const { registerPlansHandlers } = await import('../ipc/plans');
@@ -277,6 +351,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await fileRuntime.shutdown('test');
   await dispatcher.shutdown();
   // Plan writes record usage through the real observability service; settle
   // its flush timer before this file's data root goes (CAN-6501 pattern).
@@ -870,6 +945,109 @@ describe('core.plan.diagram.generate on the desktop dispatcher (CAN-4167 PR 3b)'
 // materializes plan.md (CAN-9417). The build checks the pairing again right
 // before each write, after any wait on the plan's lock (CAN-9406).
 describe('plan file materialization stops writing once its caller may not (CAN-9406)', () => {
+  it('discards an idle decision overtaken by a turn and rechecks after the last live lease', async () => {
+    const { PlanFileSyncService } = await import('../lib/plan-file-sync');
+    const sync = new PlanFileSyncService();
+    const own = await persistence.createTrackedPlan({
+      ...scope,
+      source: 'imported',
+      content: '# Original',
+    });
+    const ref = { ...scope, planId: own.id };
+    const first = await sync.materializePlanFile(ref, { flush: false });
+    if (!first) throw new Error('expected the plan file');
+    const read = (): ReturnType<typeof persistence.getTrackedPlan> =>
+      persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id);
+    writeFileSync(first.filePath, '# Before enqueue');
+    const pending = { started: gate(), resume: gate() };
+    fileDecision = pending;
+    const flush = sync.materializePlanFile(ref, { flush: true });
+    await pending.started.promise;
+    const initial = sync.beginTurn('chat', scope);
+    const replacement = sync.beginTurn('chat', scope);
+    const terminal = sync.beginTurn('terminal', scope);
+    try {
+      writeFileSync(first.filePath, '# Partial');
+      initial.end();
+      pending.resume.release();
+      fileDecision = undefined;
+      await flush;
+      expect((await read())?.latestRevisionNumber).toBe(1);
+      terminal.end();
+      await sync.materializePlanFile(ref, { flush: true });
+      expect((await read())?.latestRevisionNumber).toBe(1);
+      writeFileSync(first.filePath, '# Finished');
+    } finally {
+      fileDecision = undefined;
+      pending.resume.release();
+      terminal.end();
+      replacement.end();
+    }
+    for (let i = 0; i < 100 && (await read())?.latestRevisionNumber === 1; i++)
+      await sleep(30);
+    expect(await read()).toMatchObject({
+      content: '# Finished',
+      latestRevisionNumber: 2,
+    });
+    sync.forgetScope(scope);
+  });
+
+  it('tracked-plans:file-visibility opens core.plan.file.visibility, whose check runs core.plan.file.check and saves the edit through core.plan.update', async () => {
+    expect(IPC_CHANNELS.trackedPlansFileVisibility).toBe(
+      'tracked-plans:file-visibility',
+    );
+    const { registerPlanFileVisibilityHandlers } =
+      await import('../ipc/plan-file-visibility');
+    const { getPlanFileSyncService } = await import('../lib/plan-file-sync');
+    registerPlanFileVisibilityHandlers();
+    const visibility = handlers.get('tracked-plans:file-visibility');
+    if (!visibility) throw new Error('expected the visibility handler');
+    const own = await persistence.createTrackedPlan({
+      ...scope,
+      source: 'imported',
+      content: '# Visible',
+    });
+    const ref = { ...scope, planId: own.id };
+    const sync = getPlanFileSyncService();
+    const file = await sync.materializePlanFile(ref, { flush: false });
+    if (!file) throw new Error('expected the plan file');
+    writeFileSync(file.filePath, '# Edited while visible');
+    daemonOps.length = 0;
+    const sender = {
+      id: 7,
+      once: (): unknown => sender,
+      on: (): unknown => sender,
+    };
+    const request = {
+      projectId: WORKSPACE_ID,
+      worktreeId: WORKTREE_ID,
+      planId: own.id,
+      consumerId: 'document',
+      visible: true,
+    };
+    const read = (): ReturnType<typeof persistence.getTrackedPlan> =>
+      persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id);
+    await visibility({ sender }, request);
+    try {
+      for (
+        let i = 0;
+        i < 200 && (await read())?.latestRevisionNumber === 1;
+        i++
+      )
+        await sleep(30);
+    } finally {
+      await visibility({ sender }, { ...request, visible: false });
+    }
+    expect(await read()).toMatchObject({
+      content: '# Edited while visible',
+      latestRevisionNumber: 2,
+    });
+    expect(daemonOps[0]).toBe('core.plan.file.visibility');
+    expect(daemonOps.indexOf('core.plan.file.check')).toBeGreaterThan(0);
+    expect(daemonOps.at(-1)).toBe('core.plan.update');
+    sync.forgetScope(scope);
+  });
+
   it('neither saves an edited plan file nor rewrites a stale one when the guard has closed', async () => {
     const { PlanFileSyncService } = await import('../lib/plan-file-sync');
     const own = await persistence.createTrackedPlan({
@@ -1183,5 +1361,401 @@ describe('a plan implementation runs only the approved bytes (CAN-9449)', () => 
       (await persistence.getTrackedPlan(WORKSPACE_ID, WORKTREE_ID, own.id))
         ?.latestRevisionNumber,
     ).toBe(own.revisionNumber);
+  });
+});
+
+describe('core.plan.diagram.generate daemon route (CAN-9910)', () => {
+  it('routes local desktop window requests on darwin, linux and win32, fails closed on outages, falls back only on capability_unavailable, and serves core:plan owner requests', async () => {
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const platform = await import('@canopy/core-platform');
+    const daemonAccess =
+      await import('../canopy-runtime/electron-daemon-access');
+    const daemonHealth =
+      await import('../canopy-runtime/electron-daemon-health');
+    const pipelineOwner = await import('../pipelines/daemon-pipeline-owner');
+    const route = await import('../lib/daemon-plan-diagram-route');
+
+    expect(route.DAEMON_PLAN_DIAGRAM_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+
+    const windowCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.plan.write'],
+    };
+    const remoteCaller: CanopyCallerDescriptor = {
+      ...windowCaller,
+      principalId: 'remote-device:phone-1',
+    };
+    const agentCaller: CanopyCallerDescriptor = {
+      ...windowCaller,
+      principalId: 'agent:turn-1',
+    };
+
+    for (const os of ['darwin', 'linux', 'win32'] as const) {
+      expect(route.selectDaemonPlanDiagramGenerate(windowCaller, os)).toBe(
+        true,
+      );
+      expect(route.selectDaemonPlanDiagramGenerate(remoteCaller, os)).toBe(
+        false,
+      );
+      expect(route.selectDaemonPlanDiagramGenerate(agentCaller, os)).toBe(
+        false,
+      );
+    }
+
+    const osSpy = jest.spyOn(platform, 'hostPlatformOperatingSystem');
+    const filesSpy = jest.spyOn(daemonAccess, 'getElectronDaemonFilesContext');
+    const connsSpy = jest.spyOn(daemonAccess, 'getElectronDaemonConnections');
+    const settlementSpy = jest.spyOn(
+      pipelineOwner,
+      'ensureDaemonPipelineOwnerSettlement',
+    );
+    const scopeHandlerSpy = jest.spyOn(
+      pipelineOwner,
+      'setDaemonPipelineOwnerScopeHandler',
+    );
+
+    const health = daemonHealth.getElectronDaemonHealth();
+    const latchedSpy = jest.spyOn(health, 'isLatched');
+    const noteFallbackSpy = jest
+      .spyOn(health, 'noteFallback')
+      .mockImplementation(() => undefined);
+
+    const makeContext = (
+      caller: CanopyCallerDescriptor,
+      idempotencyKey = 'k-1',
+      signal = new AbortController().signal,
+    ): {
+      requestId: string;
+      caller: CanopyCallerDescriptor;
+      metadata: { idempotencyKey: string };
+      signal: AbortSignal;
+    } => ({
+      requestId: `req-${idempotencyKey}`,
+      caller,
+      metadata: { idempotencyKey },
+      signal,
+    });
+
+    try {
+      for (const os of ['darwin', 'linux', 'win32'] as const) {
+        route.resetDaemonPlanDiagramRouteForTests();
+        osSpy.mockReturnValue(os);
+        latchedSpy.mockReturnValue(false);
+        filesSpy.mockResolvedValue({
+          authorityId: 'daemon-auth',
+          canonicalDataRoot: dataDir,
+          socketPath: '/tmp/canopy-daemon.sock',
+          transport: 'unix',
+        } as Awaited<
+          ReturnType<typeof daemonAccess.getElectronDaemonFilesContext>
+        >);
+        settlementSpy.mockResolvedValue(undefined);
+        const instruction = jest
+          .fn()
+          .mockResolvedValue({ status: 'started', revision: 1 });
+        const sessionController = new AbortController();
+        connsSpy.mockReturnValue({
+          get: jest.fn().mockResolvedValue({
+            client: {
+              manifest: {
+                has: (kind: string, op: string) =>
+                  kind === 'operations' && op === 'core.plan.diagram.generate',
+              },
+              signal: sessionController.signal,
+              instruction,
+            },
+          }),
+        } as unknown as ReturnType<
+          typeof daemonAccess.getElectronDaemonConnections
+        >);
+
+        const inProcess = jest
+          .fn()
+          .mockResolvedValue({ status: 'queued', revision: 1 });
+        const result = await route.generatePlanDiagramsInDaemon(
+          { scope, planId: plan.id },
+          makeContext(windowCaller, `win-${os}`),
+          inProcess,
+        );
+        expect(result).toEqual({ status: 'started', revision: 1 });
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(settlementSpy).toHaveBeenCalled();
+        expect(instruction).toHaveBeenCalledWith(
+          'core.plan.diagram.generate',
+          { scope, planId: plan.id },
+          expect.objectContaining({
+            metadata: {
+              idempotencyKey: route.forwardedPlanDiagramKey(
+                windowCaller,
+                `win-${os}`,
+              ),
+            },
+          }),
+        );
+      }
+
+      // Non-window callers stay on in-process handler.
+      const nonWindowFallback = jest
+        .fn()
+        .mockResolvedValue({ status: 'started', revision: 1 });
+      await expect(
+        route.generatePlanDiagramsInDaemon(
+          { scope, planId: plan.id },
+          makeContext(agentCaller, 'agent-k'),
+          nonWindowFallback,
+        ),
+      ).resolves.toEqual({ status: 'started', revision: 1 });
+      expect(nonWindowFallback).toHaveBeenCalledTimes(1);
+
+      // Latched daemon fails closed with unavailable, never runs inProcess.
+      osSpy.mockReturnValue('darwin');
+      latchedSpy.mockReturnValue(true);
+      const latchedFallback = jest.fn();
+      await expect(
+        route.generatePlanDiagramsInDaemon(
+          { scope, planId: plan.id },
+          makeContext(windowCaller, 'latched-k'),
+          latchedFallback,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(latchedFallback).not.toHaveBeenCalled();
+
+      // Unadvertised operation -> exact capability_unavailable falls back in process.
+      latchedSpy.mockReturnValue(false);
+      connsSpy.mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: {
+            manifest: { has: () => false },
+            signal: new AbortController().signal,
+            instruction: jest.fn(),
+          },
+        }),
+      } as unknown as ReturnType<
+        typeof daemonAccess.getElectronDaemonConnections
+      >);
+      const capFallback = jest
+        .fn()
+        .mockResolvedValue({ status: 'started', revision: 1 });
+      await expect(
+        route.generatePlanDiagramsInDaemon(
+          { scope, planId: plan.id },
+          makeContext(windowCaller, 'cap-k'),
+          capFallback,
+        ),
+      ).resolves.toEqual({ status: 'started', revision: 1 });
+      expect(capFallback).toHaveBeenCalledTimes(1);
+
+      // Typed daemon error projection (DIAGRAM_MODEL_UNAVAILABLE).
+      connsSpy.mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: {
+            manifest: { has: () => true },
+            signal: new AbortController().signal,
+            instruction: jest.fn().mockRejectedValue(
+              new CanopyClientError({
+                kind: 'failed_precondition',
+                code: 'core.plan.diagramModelUnavailable',
+                message:
+                  'No execution harness is available for diagram model "bad".',
+                details: { reason: 'DIAGRAM_MODEL_UNAVAILABLE' },
+                retry: { kind: 'never' },
+              }),
+            ),
+          },
+        }),
+      } as unknown as ReturnType<
+        typeof daemonAccess.getElectronDaemonConnections
+      >);
+      await expect(
+        route.generatePlanDiagramsInDaemon(
+          { scope, planId: plan.id },
+          makeContext(windowCaller, 'model-k'),
+          jest.fn(),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.plan.diagramModelUnavailable',
+        },
+      });
+
+      // core:plan owner handler exercises started, missing, DIAGRAM_MODEL_UNAVAILABLE, and abort.
+      type ScopeHandler = NonNullable<
+        Parameters<typeof pipelineOwner.setDaemonPipelineOwnerScopeHandler>[1]
+      >;
+      const captured: { fn: ScopeHandler | null } = { fn: null };
+      scopeHandlerSpy.mockImplementation((ownerScope, fn) => {
+        if (ownerScope === 'core:plan') captured.fn = fn;
+      });
+      const ownerGetPlan = jest.fn<Promise<TrackedPlanData | null>, []>();
+      const ownerModelUnavailable = jest.fn<Promise<string | null>, []>();
+      const ownerRequest = jest.fn<Promise<'started' | 'queued'>, []>();
+      route.servePlanDiagramOwnerRequests({
+        getPlan: ownerGetPlan,
+        modelUnavailable: ownerModelUnavailable,
+        request: ownerRequest,
+      });
+      if (!captured.fn) throw new Error('expected core:plan owner handler');
+      const invokeOwner: ScopeHandler = captured.fn;
+
+      ownerModelUnavailable.mockResolvedValueOnce(null);
+      ownerGetPlan.mockResolvedValueOnce(plan);
+      ownerRequest.mockResolvedValueOnce('started');
+      await expect(
+        invokeOwner(
+          {
+            requestId: 'r-1',
+            executionId: 'core:plan',
+            jobId: '_diagram',
+            stepId: '_diagram',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            request: {
+              action: 'owner.plan.diagram.generate',
+              scope,
+              planId: plan.id,
+              expectedRevision: plan.latestRevisionNumber,
+              attended: true,
+            },
+          },
+          new AbortController().signal,
+        ),
+      ).resolves.toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'plan.diagram.generate',
+            outcome: 'result',
+            status: 'started',
+            revision: plan.latestRevisionNumber,
+          },
+        },
+      });
+
+      ownerModelUnavailable.mockResolvedValueOnce(
+        'No execution harness is available for diagram model "bad".',
+      );
+      await expect(
+        invokeOwner(
+          {
+            requestId: 'r-2',
+            executionId: 'core:plan',
+            jobId: '_diagram',
+            stepId: '_diagram',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            request: {
+              action: 'owner.plan.diagram.generate',
+              scope,
+              planId: plan.id,
+              expectedRevision: plan.latestRevisionNumber,
+              attended: false,
+            },
+          },
+          new AbortController().signal,
+        ),
+      ).resolves.toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'plan.diagram.generate',
+            outcome: 'refused',
+            reason: 'DIAGRAM_MODEL_UNAVAILABLE',
+            message:
+              'No execution harness is available for diagram model "bad".',
+          },
+        },
+      });
+
+      ownerModelUnavailable.mockResolvedValueOnce(null);
+      ownerGetPlan.mockResolvedValueOnce(null);
+      await expect(
+        invokeOwner(
+          {
+            requestId: 'r-3',
+            executionId: 'core:plan',
+            jobId: '_diagram',
+            stepId: '_diagram',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            request: {
+              action: 'owner.plan.diagram.generate',
+              scope,
+              planId: 'missing-plan',
+              expectedRevision: 1,
+              attended: true,
+            },
+          },
+          new AbortController().signal,
+        ),
+      ).resolves.toEqual({
+        result: {
+          status: 'owner',
+          value: {
+            kind: 'plan.diagram.generate',
+            outcome: 'result',
+            status: 'missing',
+          },
+        },
+      });
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(
+        invokeOwner(
+          {
+            requestId: 'r-4',
+            executionId: 'core:plan',
+            jobId: '_diagram',
+            stepId: '_diagram',
+            childExecutionId: null,
+            attempt: 0,
+            iteration: 0,
+            owner: null,
+            deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            request: {
+              action: 'owner.plan.diagram.generate',
+              scope,
+              planId: plan.id,
+              expectedRevision: 1,
+              attended: true,
+            },
+          },
+          aborted.signal,
+        ),
+      ).resolves.toMatchObject({
+        result: { status: 'failure' },
+      });
+    } finally {
+      route.resetDaemonPlanDiagramRouteForTests();
+      osSpy.mockRestore();
+      filesSpy.mockRestore();
+      connsSpy.mockRestore();
+      settlementSpy.mockRestore();
+      scopeHandlerSpy.mockRestore();
+      latchedSpy.mockRestore();
+      noteFallbackSpy.mockRestore();
+    }
   });
 });

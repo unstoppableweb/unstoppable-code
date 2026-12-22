@@ -10,12 +10,18 @@ import {
   type AutomationManageResult,
 } from '@canopy/protocol/canopy-core';
 import type {
+  ApproveAutomationSharedPipelineReviewRequest,
   AutomationCreateRequest,
   AutomationDeleteRequest,
   AutomationMutationResponse,
   AutomationRunNowRequest,
   AutomationScheduleMoveResponse,
   AutomationsListResponse,
+  InstallAutomationCapabilityPackageRequest,
+  InstallAutomationPipelinesResponse,
+  InstallSharedAutomationRequest,
+  InstallSharedAutomationResponse,
+  PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
 import {
   getElectronDaemonConnections,
@@ -25,8 +31,13 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { ensureDaemonPipelineOwnerSettlement } from '../pipelines/daemon-pipeline-owner';
 import {
+  automationManageApproveParams,
   automationManageDeleteParams,
+  automationManageInstallCapabilityPackageParams,
+  automationManageInstallSharedParams,
   automationManageMoveParams,
+  readAutomationManageCapabilityPackage,
+  readAutomationManageInstallShared,
   readAutomationManageList,
   readAutomationManageMove,
   readAutomationManageMutation,
@@ -37,7 +48,9 @@ import type { SharedAutomationInstaller } from './shared-automation-install';
 
 /*
  * CAN-9910 (W611): the Automations page's list, create, delete, Run now and
- * Run in go to core-daemon on every platform (`core.automation.manage.*`).
+ * Run in go to core-daemon on every platform (`core.automation.manage.*`),
+ * as do (W622) the install dialog's shared install, a capability package's
+ * install stages and a shared workflow review's approval.
  * The daemon reads each request against its automation store and answers
  * an unknown schedule itself; main's AutomationsService answers the rest as
  * the store's owner host (`owner.automation.manage`), after reloading a
@@ -165,6 +178,58 @@ export const automationManageDaemon = {
           automationManageMoveParams(request),
         ),
       ),
+    );
+  },
+  installShared(
+    request: InstallSharedAutomationRequest,
+    caller: SharedAutomationInstaller,
+  ): Promise<InstallSharedAutomationResponse> {
+    return withAutomationManageTicket(
+      'installShared',
+      caller,
+      async (callerTicket) =>
+        readAutomationManageInstallShared(
+          await send((client) =>
+            client.instruction(
+              'core.automation.manage.installShared',
+              automationManageInstallSharedParams(request, callerTicket),
+            ),
+          ),
+        ),
+    );
+  },
+  async installCapabilityPackage(
+    request: InstallAutomationCapabilityPackageRequest,
+  ): Promise<
+    | InstallAutomationPipelinesResponse
+    | PreviewAutomationPipelinesResponse
+    | undefined
+  > {
+    return readAutomationManageCapabilityPackage(
+      await send((client) =>
+        client.instruction(
+          'core.automation.manage.installCapabilityPackage',
+          automationManageInstallCapabilityPackageParams(request),
+        ),
+      ),
+    );
+  },
+  approveSharedPipelineReview(
+    request: ApproveAutomationSharedPipelineReviewRequest,
+    caller: SharedAutomationInstaller,
+  ): Promise<AutomationMutationResponse> {
+    return withAutomationManageTicket(
+      'approveSharedPipelineReview',
+      caller,
+      async (callerTicket) =>
+        readAutomationManageMutation(
+          await send((client) =>
+            client.instruction(
+              'core.automation.manage.approveSharedPipelineReview',
+              automationManageApproveParams(request, callerTicket),
+            ),
+          ),
+        ),
     );
   },
 };

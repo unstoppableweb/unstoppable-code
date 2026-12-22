@@ -2,8 +2,8 @@
 // the real `model-gateway:validate-credential` handler through the real IPC
 // wrapper, the desktop runtime's `core.integration.credential.validate`
 // registration and host, and the real gateway and account stores on the
-// isolated test data root. Only the OS cipher and HTTP are replaced (see the
-// harness). Probe counts are today's: a change is a behavior change.
+// isolated test data root. The route runs against the daemon port with the test account and
+// device stores. The harness replaces the socket, OS cipher and HTTP. Probe counts are today's: a change is a behavior change.
 //
 // CAN-8794 adds the gateway key save: the typed internal outcome of
 // `core.integration.modelGatewayCredential.save` beside the legacy value or
@@ -35,6 +35,7 @@ import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import type { saveModelGatewayCredentialInOrder } from '../ipc/settings';
 import type { ModelGatewayCredentialSaveRun } from '../lib/model-gateway-credential-save-outcome';
 import { getModelGatewayCredentialStorePath } from '../lib/paths';
+import { getLocalModelGatewayStorePath } from '../lib/paths';
 import { getSafeStorageStatus } from '../lib/safe-storage';
 import {
   DESKTOP_IPC_CALLER,
@@ -61,8 +62,101 @@ import {
 } from './helpers/model-gateway-credential-harness';
 import { secretPaths } from './helpers/secret-evidence';
 import * as gatewayCredentialStore from '../lib/model-gateway-credential-store';
+import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
+import { readCloudAccountRecord } from '@canopy/core-runtime/node/cloud-account/daemon';
+import {
+  applyLocalModelGatewaySave,
+  applyLocalModelGatewayUpdate,
+  emptyLocalModelGatewayDocument,
+  encodeLocalModelGatewayDocument,
+  localModelGatewayCredentialFor,
+  localModelGatewayRevision,
+  parseLocalModelGatewayDocument,
+  projectLocalModelGatewayConfig,
+  applyModelGatewayClaimLegacy,
+  applyModelGatewayClear,
+  applyModelGatewayClearForRemovedGateway,
+  applyModelGatewayRejection,
+  applyModelGatewaySave,
+  configuredModelGatewayBaseUrl,
+  emptyModelGatewayDocument,
+  listModelGatewayIds,
+  modelGatewayOwnerFields,
+  modelGatewayRecordGatewayId,
+  pickModelGatewayRecord,
+  resolveModelGatewayCredentialOwner,
+  type ModelGatewayDocument,
+  type ModelGatewayOwnerFields,
+  type ModelGatewayRecord,
+} from '@canopy/core-runtime/node/vault';
 import * as localModelGatewayStore from '../lib/local-model-gateway-store';
 import { createSettingsWriteFollowUps } from '../services/account-organization-settings-orchestration';
+import { registerModelGatewayCustodyAccessSuite } from './model-gateway-custody-access-suite';
+
+import { CanopyClientError } from '@canopy/core-client';
+import { createCredentialValidateHandler } from '@canopy/core-runtime/node/github';
+import { GATEWAY_VALIDATE_REVISION } from '@canopy/protocol/model-gateway/discovery';
+import { createGatewayValidationPort } from '../../../../core-daemon/src/gateway-credential-validation';
+import * as accountStore from '../lib/canopy-cloud-account-store';
+import * as gatewayRoute from '../canopy-runtime/daemon-gateway-validation-route';
+
+const connectGateway = jest.fn<
+  ReturnType<
+    NonNullable<Parameters<typeof gatewayRoute.validateGatewayOnDaemon>[2]>
+  >,
+  []
+>();
+const forwardGateway = gatewayRoute.validateGatewayOnDaemon;
+
+function installGatewaySession(): void {
+  connectGateway.mockResolvedValue({
+    revision: GATEWAY_VALIDATE_REVISION,
+    validate: async (params, signal): Promise<unknown> => {
+      const port = createGatewayValidationPort(
+        {
+          readAccount: async () => {
+            const read = await accountStore.readCanopyCloudAccountWithStatus();
+            if (read.status !== 'ok') throw new Error('Locked');
+            return {
+              kind: 'ok',
+              record: readCloudAccountRecord(read.entry),
+              credentialGeneration: 1,
+              sessionExpired: false,
+            };
+          },
+          readDevice: async () => ({
+            version: 1,
+            organizationId:
+              await localModelGatewayStore.getLocalModelGatewayOrganizationId(),
+          }),
+          isBlocked: () => Promise.resolve(false),
+          send: globalThis.fetch,
+        },
+        params.provisionalDeviceOrganizationId,
+      );
+      try {
+        return await createCredentialValidateHandler({ modelGateway: port })(
+          params,
+          {
+            caller: DESKTOP_IPC_CALLER,
+            signal,
+            requestId: 'gateway',
+            metadata: {},
+          },
+        );
+      } catch (error) {
+        if (error instanceof CanopyOperationError)
+          throw new CanopyClientError(error.payload);
+        throw error;
+      }
+    },
+  });
+  jest
+    .spyOn(gatewayRoute, 'validateGatewayOnDaemon')
+    .mockImplementation((input, signal) =>
+      forwardGateway(input, signal, connectGateway),
+    );
+}
 
 jest.setTimeout(30_000);
 
@@ -232,6 +326,7 @@ const POLICY_REJECTION =
 
 beforeAll(async () => {
   harness = installModelGatewayHarness();
+  installGatewaySession();
   jest.spyOn(ipcMain, 'removeHandler').mockImplementation(() => undefined);
   jest.spyOn(ipcMain, 'handle').mockImplementation((channel, handler) => {
     handlers.set(channel, handler as Handler);
@@ -633,10 +728,10 @@ describe('gateway authorization', () => {
     expect(harness.modelRequests()).toBe(0);
   });
 
-  it('reports a device gateway file-read failure without secure-storage metadata as internal', async () => {
+  it('reports a device gateway file-read failure as storage unavailable', async () => {
     const organizationId = await harness.useTarget('device');
     const deviceRead = jest
-      .spyOn(localModelGatewayStore, 'isLocalModelGatewayOrganizationId')
+      .spyOn(localModelGatewayStore, 'getLocalModelGatewayOrganizationId')
       .mockRejectedValue(
         Object.assign(
           new Error("EACCES: permission denied, open 'model-gateway.json'"),
@@ -660,15 +755,10 @@ describe('gateway authorization', () => {
     expect(runtime.validations.map((record) => record.settled)).toEqual([
       {
         error: {
-          kind: 'internal',
-          message: 'The operation failed.',
+          kind: 'unavailable',
+          code: 'core.integration.credential.storageUnavailable',
+          message: 'Secure storage is unavailable for this credential.',
           retry: { kind: 'never' },
-          details: {
-            diagnostic: {
-              name: 'GatewayCredentialStorageUnavailableError',
-              frames: expect.any(Array) as unknown,
-            },
-          },
         },
         runtimeCause:
           'GatewayCredentialStorageUnavailableError: Secure storage unavailable',
@@ -743,12 +833,11 @@ describe('gateway cancellation', () => {
           probing.push(started);
           return started;
         });
-      const authorizeTarget =
-        gatewayCredentialStore.authorizeModelGatewayCredential;
+      const readAccount = accountStore.readCanopyCloudAccountWithStatus;
       const authorize = jest
-        .spyOn(gatewayCredentialStore, 'authorizeModelGatewayCredential')
+        .spyOn(accountStore, 'readCanopyCloudAccountWithStatus')
         .mockImplementation((...args) => {
-          const pending = authorizeTarget(...args);
+          const pending = readAccount(...args);
           if (modelRequests === 0) controller.abort();
           return pending;
         });
@@ -870,49 +959,58 @@ describe('a host without the gateway port', () => {
 });
 
 describe('gateway input outside the params', () => {
-  it('keeps the legacy path, its probe and its raw errors, without dispatching', async () => {
+  it('fails closed without dispatching or probing malformed and oversized candidates', async () => {
     const organizationId = await harness.useTarget('personal');
-    const rows = [
-      await validate({
-        organizationId: '',
-        baseUrl: GATEWAY_URL,
-        apiKey: SECRET,
-      }),
-      await validate({
-        organizationId: 'x'.repeat(513),
-        baseUrl: GATEWAY_URL,
-        apiKey: SECRET,
-      }),
-      await validate({
-        organizationId,
-        baseUrl: `${GATEWAY_URL}/${'p'.repeat(2048)}`,
-        apiKey: SECRET,
-      }),
-      await validate({ organizationId, baseUrl: GATEWAY_URL, apiKey: 7 }),
-    ];
-    const missing = await validate(undefined);
-    const overCapRequests = harness.modelRequests();
-    const overCap = await validate({
-      organizationId,
-      baseUrl: GATEWAY_URL,
-      apiKey: 'k'.repeat(16385),
-    });
-    expect(rows).toEqual([
-      { rejected: 'Error: AI gateway authorization is unavailable' },
-      { rejected: 'Error: AI gateway authorization is unavailable' },
-      {
-        resolved: { valid: false, error: 'The gateway URL is invalid.' },
-      },
-      { rejected: 'TypeError: input.apiKey.trim is not a function' },
-    ]);
-    expect(JSON.stringify(missing)).toMatch(
-      /^\{"rejected":"TypeError: Cannot read properties of undefined/,
-    );
-    expect(overCapRequests).toBe(0);
-    // A key over the cap still reaches the gateway, as before.
-    expect(overCap).toEqual({ resolved: { valid: true, error: null } });
-    expect(harness.modelRequests()).toBe(1);
+    const candidate = { organizationId, baseUrl: GATEWAY_URL, apiKey: SECRET };
+    for (const input of [
+      undefined,
+      { ...candidate, organizationId: '' },
+      { ...candidate, organizationId: 'x'.repeat(513) },
+      { ...candidate, baseUrl: GATEWAY_URL + '/'.repeat(2048) },
+      { ...candidate, apiKey: 7 },
+      { ...candidate, apiKey: 'k'.repeat(16385) },
+    ]) {
+      expect(await validate(input)).toEqual({
+        resolved: { valid: false, error: 'Unable to reach the AI gateway.' },
+      });
+    }
+    expect(harness.modelRequests()).toBe(0);
     expect(runtime.validations).toEqual([]);
+  });
+
+  it('does not retry in main or expose transport text on a lost or malformed gateway reply', async () => {
+    const organizationId = await harness.useTarget('personal');
+    const send = jest.fn().mockRejectedValue(new Error(SECRET));
+    connectGateway
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ revision: 2, validate: send })
+      .mockResolvedValueOnce({
+        revision: GATEWAY_VALIDATE_REVISION,
+        validate: send,
+      })
+      .mockResolvedValueOnce({
+        revision: GATEWAY_VALIDATE_REVISION,
+        validate: () => Promise.resolve({ valid: true, displayName: SECRET }),
+      });
+    for (let index = 0; index < 4; index++) {
+      expect(
+        await validate({
+          organizationId,
+          baseUrl: GATEWAY_URL,
+          apiKey: SECRET,
+        }),
+      ).toEqual({
+        resolved: { valid: false, error: 'Unable to reach the AI gateway.' },
+      });
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(harness.modelRequests()).toBe(0);
+    expect(
+      secretPaths(
+        [runtime.validations, runtime.rejections, ipcRejections, mockReports],
+        SECRET,
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -2944,6 +3042,617 @@ describe('gateway key rejection from a turn', () => {
   });
 });
 
+// CAN-10597 (G-1): the daemon's gateway custody ports main's slot model into
+// core-runtime unchanged in meaning. The same steps run on main's store and
+// on the ported model's document, with the owner read from the same account
+// entry, and after each the two hold the same slots, the same key per
+// gateway and the same rejections. G-2 retires main's copy.
+describe('the ported gateway slot model (CAN-10597)', () => {
+  const KEYS = {
+    bob: 'gw_equiv_bob_0001',
+    litellm: 'gw_equiv_litellm_0001',
+    litellm2: 'gw_equiv_litellm2_0001',
+    litellm2Again: 'gw_equiv_litellm2_0002',
+    staged: 'gw_equiv_staged_0001',
+  };
+  const STAGED_URL = 'https://staged.example.test';
+
+  async function owner(): Promise<ModelGatewayOwnerFields | null> {
+    const read = await readCanopyCloudAccountWithStatus();
+    if (read.status !== 'ok' || !read.entry) return null;
+    const record = readCloudAccountRecord(
+      JSON.parse(JSON.stringify(read.entry)),
+    );
+    return record ? modelGatewayOwnerFields(record) : null;
+  }
+
+  /** Main's file as slots: each key's owner, gateway, URL and rejection. */
+  async function mainSlots(): Promise<unknown> {
+    const file = z
+      .object({
+        records: z.record(
+          z.string(),
+          z.object({
+            accountId: z.string(),
+            organizationId: z.string(),
+            baseUrlAtSave: z.string(),
+            gatewayId: z.string().optional(),
+            lastError: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(
+        JSON.parse(
+          await readFile(getModelGatewayCredentialStorePath(), 'utf8'),
+        ),
+      );
+    return Object.fromEntries(
+      Object.entries(file.records).map(([key, record]) => [
+        key,
+        {
+          accountId: record.accountId,
+          organizationId: record.organizationId,
+          baseUrlAtSave: record.baseUrlAtSave,
+          gatewayId: record.gatewayId,
+          rejected: record.lastError !== undefined,
+        },
+      ]),
+    );
+  }
+  function portedSlots(document: ModelGatewayDocument): unknown {
+    return Object.fromEntries(
+      Object.entries(document.records).map(([key, record]) => [
+        key,
+        {
+          accountId: record.accountId,
+          organizationId: record.organizationId,
+          baseUrlAtSave: record.baseUrlAtSave,
+          gatewayId: record.gatewayId,
+          rejected: record.lastError !== undefined,
+        },
+      ]),
+    );
+  }
+  /** Each gateway's key as main's load and the ported pick select it. */
+  async function keysBothWays(
+    document: ModelGatewayDocument,
+    organizationId: string,
+  ): Promise<{ main: unknown; ported: unknown }> {
+    const fields = await owner();
+    const main: Record<string, string | null> = {};
+    const ported: Record<string, string | null> = {};
+    for (const gatewayId of [
+      undefined,
+      BOB_GATEWAY_ID,
+      LITELLM_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+    ]) {
+      const name = gatewayId ?? 'default';
+      main[name] =
+        (
+          await gatewayCredentialStore.loadModelGatewayCredential(
+            organizationId,
+            undefined,
+            gatewayId,
+          )
+        )?.apiKey ?? null;
+      const slot = resolveModelGatewayCredentialOwner(
+        fields,
+        organizationId,
+        undefined,
+        gatewayId,
+      );
+      const endpoint = configuredModelGatewayBaseUrl(
+        fields,
+        organizationId,
+        gatewayId,
+      );
+      ported[name] = slot
+        ? (pickModelGatewayRecord(
+            document,
+            organizationId,
+            slot,
+            endpoint ?? null,
+          )?.record.apiKey ?? null)
+        : null;
+    }
+    return { main, ported };
+  }
+
+  it('holds the same slots and keys as main through several gateways at one URL, a default change, a rejection, claim-legacy and a removal', async () => {
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const document = emptyModelGatewayDocument();
+    const organizationId = await harness.useGatewayList([
+      LITELLM_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+      BOB_GATEWAY_ID,
+    ]);
+    async function save(
+      gatewayId: string,
+      baseUrlAtSave: string,
+      apiKey: string,
+    ): Promise<void> {
+      await gatewayCredentialStore.saveModelGatewayCredential({
+        organizationId,
+        gatewayId,
+        baseUrlAtSave,
+        apiKey,
+        validated: true,
+      });
+      const slot = resolveModelGatewayCredentialOwner(
+        await owner(),
+        organizationId,
+        baseUrlAtSave,
+        gatewayId,
+      );
+      if (!slot) throw new Error('The ported owner check refused the save');
+      applyModelGatewaySave(
+        document,
+        slot,
+        { organizationId, apiKey, baseUrlAtSave, validated: true },
+        new Date(),
+      );
+    }
+    const same = async (): Promise<void> => {
+      expect(portedSlots(document)).toEqual(await mainSlots());
+      const keys = await keysBothWays(document, organizationId);
+      expect(keys.ported).toEqual(keys.main);
+    };
+
+    await save(LITELLM_GATEWAY_ID, GATEWAY_URL, KEYS.litellm);
+    await save(LITELLM_2_GATEWAY_ID, GATEWAY_URL, KEYS.litellm2);
+    await save(BOB_GATEWAY_ID, SELF_HOSTED_BOB_URL, KEYS.bob);
+    await same();
+    expect((await keysBothWays(document, organizationId)).main).toEqual({
+      default: KEYS.litellm,
+      [BOB_GATEWAY_ID]: KEYS.bob,
+      [LITELLM_GATEWAY_ID]: KEYS.litellm,
+      [LITELLM_2_GATEWAY_ID]: KEYS.litellm2,
+    });
+
+    // A 401 for the second LiteLLM marks only its key, both ways.
+    const mainVersion = (
+      await gatewayCredentialStore.loadModelGatewayCredential(
+        organizationId,
+        undefined,
+        LITELLM_2_GATEWAY_ID,
+      )
+    )?.updatedAt;
+    await gatewayCredentialStore.markModelGatewayCredentialRejected(
+      organizationId,
+      'Gateway returned HTTP 401.',
+      mainVersion,
+      HARNESS_ACCOUNT_ID,
+      LITELLM_2_GATEWAY_ID,
+    );
+    const fields = await owner();
+    const slot = resolveModelGatewayCredentialOwner(
+      fields,
+      organizationId,
+      undefined,
+      LITELLM_2_GATEWAY_ID,
+    );
+    const picked = slot
+      ? pickModelGatewayRecord(document, organizationId, slot, GATEWAY_URL)
+      : undefined;
+    if (!picked) throw new Error('No ported key to reject');
+    expect(
+      applyModelGatewayRejection(
+        document.records,
+        {
+          accountId: HARNESS_ACCOUNT_ID,
+          organizationId,
+          gatewayId: modelGatewayRecordGatewayId(picked.key, picked.record),
+          endpoint: GATEWAY_URL,
+          credentialVersion: picked.record.updatedAt,
+        },
+        new Date(),
+      ),
+    ).toBe(true);
+    expect(portedSlots(document)).toEqual(await mainSlots());
+
+    // The second LiteLLM becomes the default. Claim-legacy, run before any
+    // other save, moves the old default's key to its own slot and the new
+    // default's into the legacy slot, the same way on both sides.
+    await harness.useGatewayList([
+      LITELLM_2_GATEWAY_ID,
+      LITELLM_GATEWAY_ID,
+      BOB_GATEWAY_ID,
+    ]);
+    const claim = async (): Promise<boolean> => {
+      const claimedFields = await owner();
+      const current = await readCanopyCloudAccountWithStatus();
+      await gatewayCredentialStore.claimLegacyModelGatewayCredentials(
+        current.status === 'ok' ? current.entry : null,
+      );
+      return applyModelGatewayClaimLegacy(document, claimedFields);
+    };
+    expect(await claim()).toBe(true);
+    await same();
+    const legacySlot = JSON.stringify([HARNESS_ACCOUNT_ID, organizationId]);
+    const ownSlot = (gatewayId: string): string =>
+      JSON.stringify([
+        HARNESS_ACCOUNT_ID,
+        organizationId,
+        'gateway',
+        gatewayId,
+      ]);
+    const slotGateways = z
+      .record(
+        z.string(),
+        z.object({ gatewayId: z.string().optional(), rejected: z.boolean() }),
+      )
+      .parse(await mainSlots());
+    expect(slotGateways).toEqual({
+      [legacySlot]: { gatewayId: LITELLM_2_GATEWAY_ID, rejected: true },
+      [ownSlot(LITELLM_GATEWAY_ID)]: {
+        gatewayId: LITELLM_GATEWAY_ID,
+        rejected: false,
+      },
+      [ownSlot(BOB_GATEWAY_ID)]: { gatewayId: BOB_GATEWAY_ID, rejected: false },
+    });
+    // Both moved keys still resolve for their own gateways, both ways.
+    expect(await keysBothWays(document, organizationId)).toEqual({
+      main: {
+        default: KEYS.litellm2,
+        [BOB_GATEWAY_ID]: KEYS.bob,
+        [LITELLM_GATEWAY_ID]: KEYS.litellm,
+        [LITELLM_2_GATEWAY_ID]: KEYS.litellm2,
+      },
+      ported: {
+        default: KEYS.litellm2,
+        [BOB_GATEWAY_ID]: KEYS.bob,
+        [LITELLM_GATEWAY_ID]: KEYS.litellm,
+        [LITELLM_2_GATEWAY_ID]: KEYS.litellm2,
+      },
+    });
+    // The new default's next key replaces its legacy-slot key.
+    await save(LITELLM_2_GATEWAY_ID, GATEWAY_URL, KEYS.litellm2Again);
+    await same();
+
+    // Claim-legacy changes nothing once every legacy key names its gateway.
+    expect(await claim()).toBe(false);
+    await same();
+    expect(
+      listModelGatewayIds(document, HARNESS_ACCOUNT_ID, organizationId),
+    ).toEqual(
+      expect.arrayContaining(
+        await gatewayCredentialStore.listModelGatewayCredentialGatewayIds(
+          HARNESS_ACCOUNT_ID,
+          organizationId,
+        ),
+      ),
+    );
+
+    // Bob is removed from the organization: only its keys go.
+    await harness.useGatewayList([LITELLM_2_GATEWAY_ID, LITELLM_GATEWAY_ID]);
+    await expect(
+      gatewayCredentialStore.clearModelGatewayCredentialsForRemovedGateway({
+        accountId: HARNESS_ACCOUNT_ID,
+        organizationId,
+        gatewayId: BOB_GATEWAY_ID,
+      }),
+    ).resolves.toBe(true);
+    expect(
+      applyModelGatewayClearForRemovedGateway(document, await owner(), {
+        accountId: HARNESS_ACCOUNT_ID,
+        organizationId,
+        gatewayId: BOB_GATEWAY_ID,
+      }),
+    ).toBe(true);
+    await same();
+
+    // One gateway's clear leaves the other's key.
+    await expect(
+      gatewayCredentialStore.clearModelGatewayCredential(
+        organizationId,
+        HARNESS_ACCOUNT_ID,
+        LITELLM_GATEWAY_ID,
+      ),
+    ).resolves.toBe('cleared');
+    const clearOwner = resolveModelGatewayCredentialOwner(
+      await owner(),
+      organizationId,
+    );
+    if (!clearOwner)
+      throw new Error('The ported owner check refused the clear');
+    expect(
+      applyModelGatewayClear(
+        document,
+        clearOwner,
+        organizationId,
+        LITELLM_GATEWAY_ID,
+      ),
+    ).toBe(true);
+    await same();
+  });
+
+  it("computes the device gateway's revision and config as main does, so either's revision fences the other's update", async () => {
+    await harness.useTarget('device');
+    const organizationId =
+      await localModelGatewayStore.getLocalModelGatewayOrganizationId();
+    const existing = await localModelGatewayStore.readLocalModelGateway();
+    const document = emptyLocalModelGatewayDocument(organizationId);
+    // Start the ported copy where main's is: an earlier case may have saved one.
+    if (existing)
+      applyLocalModelGatewayUpdate(document, {
+        expectedOrganizationId: organizationId,
+        expectedRevision: 'absent',
+        displayName: existing.displayName,
+        baseUrl: existing.baseUrl,
+        kind: await localModelGatewayStore.readLocalModelGatewayKind(),
+        models: existing.models,
+        enabled: existing.enabled,
+        onlyThisGateway: existing.onlyThisGateway,
+        promptCachePassthrough: existing.promptCachePassthrough,
+      });
+    expect(projectLocalModelGatewayConfig(document)).toEqual(existing);
+    for (const patch of [
+      { baseUrl: SELF_HOSTED_BOB_URL, kind: 'ibm-bob' as const },
+      { displayName: '  Device gateway  ' },
+      { baseUrl: GATEWAY_URL },
+      { promptCachePassthrough: false, onlyThisGateway: true },
+    ]) {
+      const revision =
+        (await localModelGatewayStore.readLocalModelGateway())?.revision ??
+        'absent';
+      const main = await localModelGatewayStore.updateLocalModelGateway({
+        expectedOrganizationId: organizationId,
+        expectedRevision: revision,
+        ...patch,
+      });
+      const ported = applyLocalModelGatewayUpdate(document, {
+        expectedOrganizationId: organizationId,
+        expectedRevision: revision,
+        ...patch,
+      });
+      expect(ported).toEqual(main);
+    }
+  });
+
+  it('stages a key for a new endpoint beside the active one, as main does', async () => {
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const document = emptyModelGatewayDocument();
+    // An admin may save a key for a URL its policy doesn't name yet.
+    const organizationId = await harness.useTarget('organization', {
+      role: 'ADMIN',
+    });
+    for (const [baseUrlAtSave, apiKey] of [
+      [GATEWAY_URL, KEYS.litellm],
+      [STAGED_URL, KEYS.staged],
+      [GATEWAY_URL, KEYS.litellm2],
+    ] as const) {
+      await gatewayCredentialStore.saveModelGatewayCredential({
+        organizationId,
+        baseUrlAtSave,
+        apiKey,
+      });
+      const slot = resolveModelGatewayCredentialOwner(
+        await owner(),
+        organizationId,
+        baseUrlAtSave,
+      );
+      if (!slot) throw new Error('The ported owner check refused the save');
+      applyModelGatewaySave(
+        document,
+        slot,
+        { organizationId, apiKey, baseUrlAtSave },
+        new Date(),
+      );
+      expect(portedSlots(document)).toEqual(await mainSlots());
+    }
+    expect(Object.keys(document.records)).toHaveLength(2);
+    const slot = resolveModelGatewayCredentialOwner(
+      await owner(),
+      organizationId,
+      STAGED_URL,
+    );
+    expect(
+      slot &&
+        pickModelGatewayRecord(document, organizationId, slot, STAGED_URL)
+          ?.record.apiKey,
+    ).toBe(
+      (
+        await gatewayCredentialStore.loadModelGatewayCredential(
+          organizationId,
+          STAGED_URL,
+        )
+      )?.apiKey,
+    );
+  });
+
+  it("orders each slot's saves as main does, so another slot's save never moves the time adoption compares (CAN-10670)", async () => {
+    await rm(getModelGatewayCredentialStorePath(), { force: true });
+    gatewayCredentialStore.resetModelGatewayCredentialStoreForTests();
+    const document = emptyModelGatewayDocument();
+    const organizationId = await harness.useGatewayList([
+      LITELLM_GATEWAY_ID,
+      LITELLM_2_GATEWAY_ID,
+    ]);
+    const start = Date.parse('2026-12-20T12:00:00.000Z');
+    /** Main's save time for the gateway's key, read from its file. */
+    async function mainSavedAt(gatewayId: string): Promise<string | undefined> {
+      const file = z
+        .object({
+          records: z.record(
+            z.string(),
+            z.object({
+              updatedAt: z.string(),
+              gatewayId: z.string().optional(),
+            }),
+          ),
+        })
+        .parse(
+          JSON.parse(
+            await readFile(getModelGatewayCredentialStorePath(), 'utf8'),
+          ),
+        );
+      return Object.values(file.records).find(
+        (record) => record.gatewayId === gatewayId,
+      )?.updatedAt;
+    }
+    async function saveAt(
+      at: number,
+      gatewayId: string,
+      apiKey: string,
+    ): Promise<void> {
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(at);
+      try {
+        await gatewayCredentialStore.saveModelGatewayCredential({
+          organizationId,
+          gatewayId,
+          baseUrlAtSave: GATEWAY_URL,
+          apiKey,
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      const slot = resolveModelGatewayCredentialOwner(
+        await owner(),
+        organizationId,
+        GATEWAY_URL,
+        gatewayId,
+      );
+      if (!slot) throw new Error('The ported owner check refused the save');
+      applyModelGatewaySave(
+        document,
+        slot,
+        { organizationId, apiKey, baseUrlAtSave: GATEWAY_URL },
+        new Date(at),
+      );
+    }
+    const portedRecord = (gatewayId: string): ModelGatewayRecord | undefined =>
+      Object.values(document.records).find(
+        (record) => record.gatewayId === gatewayId,
+      );
+
+    // One gateway's key saved while the clock ran an hour ahead, then the
+    // other's back on time, then the first's again.
+    await saveAt(start + 3_600_000, LITELLM_GATEWAY_ID, KEYS.litellm);
+    await saveAt(start + 60_000, LITELLM_2_GATEWAY_ID, KEYS.litellm2);
+    const second = portedRecord(LITELLM_2_GATEWAY_ID);
+    // The ported credential version comes after every version the document
+    // held; the save time is main's, the slot's own.
+    expect(Date.parse(second?.updatedAt ?? '')).toBeGreaterThan(
+      start + 3_600_000,
+    );
+    expect(second?.savedAt).toBe(await mainSavedAt(LITELLM_2_GATEWAY_ID));
+    expect(second?.savedAt).toBe(new Date(start + 60_000).toISOString());
+    await saveAt(start + 120_000, LITELLM_GATEWAY_ID, KEYS.litellm2Again);
+    expect(portedRecord(LITELLM_GATEWAY_ID)?.savedAt).toBe(
+      await mainSavedAt(LITELLM_GATEWAY_ID),
+    );
+    expect(portedSlots(document)).toEqual(await mainSlots());
+  });
+
+  it("stamps a device key with main's save time, never the version mark a cleared key left (CAN-10670)", async () => {
+    await harness.useTarget('device');
+    const document = emptyLocalModelGatewayDocument(
+      await localModelGatewayStore.getLocalModelGatewayOrganizationId(),
+    );
+    const start = Date.parse('2026-12-20T12:00:00.000Z');
+    async function saveAt(at: number, apiKey: string): Promise<void> {
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(at);
+      try {
+        await localModelGatewayStore.saveLocalModelGatewayCredential({
+          apiKey,
+          baseUrlAtSave: GATEWAY_URL,
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      applyLocalModelGatewaySave(
+        document,
+        { apiKey, baseUrlAtSave: GATEWAY_URL },
+        new Date(at),
+      );
+    }
+    // A key saved while the clock ran an hour ahead, cleared, then another
+    // back on time.
+    await saveAt(start, '');
+    await saveAt(start + 3_600_000, KEYS.litellm);
+    await saveAt(start + 3_600_000, '');
+    await saveAt(start + 60_000, KEYS.litellm2);
+    const main =
+      await localModelGatewayStore.readLocalModelGatewayCredentialCiphertext(
+        GATEWAY_URL,
+      );
+    const ported = localModelGatewayCredentialFor(document, GATEWAY_URL);
+    expect(ported?.record.savedAt).toBe(main?.updatedAt);
+    expect(ported?.record.savedAt).toBe(new Date(start + 60_000).toISOString());
+    // Its credential version stays after the cleared key's.
+    expect(Date.parse(ported?.record.updatedAt ?? '')).toBeGreaterThan(
+      start + 3_600_000,
+    );
+  });
+
+  it('writes a device URL with repeated /v1 segments as main does and reads it as written: the same update, the same key endpoint, neither normalized again (CAN-10670)', async () => {
+    await harness.useTarget('device');
+    const organizationId =
+      await localModelGatewayStore.getLocalModelGatewayOrganizationId();
+    const document = emptyLocalModelGatewayDocument(organizationId);
+    const typed = `${GATEWAY_URL}/v1/v1/v1`;
+    // Every field set, so either copy's earlier state leaves no trace.
+    const patch = {
+      expectedOrganizationId: organizationId,
+      baseUrl: typed,
+      kind: null,
+      displayName: null,
+      models: [],
+      enabled: false,
+      onlyThisGateway: false,
+      promptCachePassthrough: true,
+    };
+    const main = await localModelGatewayStore.updateLocalModelGateway({
+      ...patch,
+      expectedRevision:
+        (await localModelGatewayStore.readLocalModelGateway())?.revision ??
+        'absent',
+    });
+    const ported = applyLocalModelGatewayUpdate(document, {
+      ...patch,
+      expectedRevision: localModelGatewayRevision(document),
+    });
+    expect(ported).toEqual(main);
+    // Main's IPC normalizes the typed URL once before its store does.
+    const baseUrlAtSave = `${GATEWAY_URL}/v1/v1`;
+    await localModelGatewayStore.saveLocalModelGatewayCredential({
+      apiKey: KEYS.litellm,
+      baseUrlAtSave,
+    });
+    applyLocalModelGatewaySave(
+      document,
+      { apiKey: KEYS.litellm, baseUrlAtSave },
+      new Date(),
+    );
+    const file = z
+      .object({
+        config: z.unknown(),
+        credentials: z.record(
+          z.string(),
+          z.object({ baseUrlAtSave: z.string() }),
+        ),
+      })
+      .parse(
+        JSON.parse(await readFile(getLocalModelGatewayStorePath(), 'utf8')),
+      );
+    // The daemon reads its record as written, as main holds its own until a
+    // restart, whose read strips one more /v1 (a deliberate divergence).
+    const read = parseLocalModelGatewayDocument(
+      encodeLocalModelGatewayDocument(document),
+    );
+    expect(read?.config).toEqual(file.config);
+    const endpoint = main.baseUrl ?? '';
+    expect(localModelGatewayCredentialFor(read ?? document)).toMatchObject({
+      endpoint,
+      record: { baseUrlAtSave: file.credentials[endpoint]?.baseUrlAtSave },
+    });
+    expect(file.credentials[endpoint]?.baseUrlAtSave).toBe(endpoint);
+  });
+});
+
 describe('gateway key read (CAN-10596)', () => {
   it.each<GatewayTarget>(['personal', 'organization', 'device'])(
     'answers a saved %s key as status and a mask, never the key',
@@ -2988,3 +3697,6 @@ describe('gateway key read (CAN-10596)', () => {
     expect(JSON.stringify(saved)).not.toContain(apiKey);
   });
 });
+
+// CAN-10598 (G-2b): main's custody access module and its seed readers.
+registerModelGatewayCustodyAccessSuite();

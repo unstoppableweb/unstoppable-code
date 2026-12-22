@@ -67,7 +67,6 @@ import {
   getPipelineAssetsDir,
   getPipelineAssetsManifestPath,
   getPipelineInstallIntentsDir,
-  getPipelinePackageInstallStorePath,
 } from '../lib/paths';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
 import {
@@ -79,11 +78,8 @@ import {
   definitionRemoval,
   noteDefinitionRemoved,
 } from './removed-definitions';
-import {
-  findCapabilityPackageInstallByOwner,
-  removeCapabilityPackageInstall,
-  upsertCapabilityPackageInstall,
-} from './pipeline-package-install-store';
+import { findCapabilityPackageInstallByOwner } from './pipeline-package-install-store';
+import { restorePackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
 import * as localPipelineService from './pipeline-service';
 
 // Loaded on use: the dispatch imports this module and the definition
@@ -472,21 +468,9 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
   finalizeCommittedImportReceipt: (commitReceiptCiphertext, context) =>
     finalizeDesktopCommittedImportReceipt(commitReceiptCiphertext, context),
   installRecords: {
-    find: (owner) =>
-      findCapabilityPackageInstallByOwner(
-        getPipelinePackageInstallStorePath(),
-        owner,
-      ),
-    upsert: (record) =>
-      upsertCapabilityPackageInstall(
-        getPipelinePackageInstallStorePath(),
-        record,
-      ),
-    remove: (owner) =>
-      removeCapabilityPackageInstall(
-        getPipelinePackageInstallStorePath(),
-        owner,
-      ),
+    find: (owner) => findCapabilityPackageInstallByOwner(getDataDir(), owner),
+    restore: (owner, expected, replacement) =>
+      restorePackageInstallInDaemon(owner, expected, replacement),
   },
   installReceipts: (accountId) => createResourceInstallReceiptsStore(accountId),
   isInstallReceipt: (value) => isInstallReceipt(value),

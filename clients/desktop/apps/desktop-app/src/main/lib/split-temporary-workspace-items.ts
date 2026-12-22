@@ -248,7 +248,7 @@ async function readSplitTrackedPlans(
   return file.plans;
 }
 
-async function flushSplitChatState(
+export async function flushSplitChatState(
   workspaceId: string,
   worktreeId: string,
 ): Promise<void> {

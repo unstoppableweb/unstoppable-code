@@ -98,6 +98,7 @@ import {
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
 import { access } from 'node:fs/promises';
+import type * as ArchiveStorage from '../daemon-archive-storage-route';
 import type * as ArchiveIoRunner from '../../archive/archive-io-runner';
 import type * as ArchiveIoEngine from '../../archive/archive-io-engine';
 import * as liveCleanup from '../worktree-live-cleanup';
@@ -170,6 +171,7 @@ import {
   disarmWorkEntryAutoDeleteByUser,
   listWorkEntryAutoDeleteSnapshots,
   setWorkEntryAutoDeleteFromAgent,
+  startWorkEntryAutoDeleteScheduler,
 } from '../work-entry-auto-delete';
 import * as archiveOnMergeStore from '../work-entry-auto-delete/archive-on-merge';
 import { readArms } from '../work-entry-auto-delete/store';
@@ -193,7 +195,12 @@ async function freePort(): Promise<number> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return typeof address === 'object' && address ? address.port : 0;
 }
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { createWorktreeDiscardService } from '@canopy/core-runtime/node/worktree/discard';
+import { createDaemonWorktreeDiscardGitPort } from '../../../../../core-daemon/src/worktree-discard';
+import * as discardRoute from '../daemon-worktree-discard-route';
 import * as preferencesStore from '../preferences-store';
+import * as mainProcessLogging from '../main-process-logging';
 import { updatePreferencesFile } from '../preferences-store';
 
 const TEST_TIMEOUT_MS = 60_000;
@@ -384,6 +391,30 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       scripts: { teardown: 'echo down' },
     });
     closeW5Store = await installRoutedW5GoldenStore();
+    // The W5 fixture owns the root. Bind the real daemon inspector and Git
+    // probes here without opening a second commit-log host on that root.
+    const osName = hostPlatformOperatingSystem();
+    const inspector = createWorktreeDiscardService({
+      dataRoot: process.env.CANOPY_DATA_DIR,
+      os: osName,
+      git: createDaemonWorktreeDiscardGitPort({ os: osName }),
+    });
+    spies.push(
+      jest
+        .spyOn(discardRoute, 'describeWorktreeDiscardThroughDaemon')
+        .mockImplementation((workspaceId, worktreeId, options) =>
+          inspector.describeWorktreeDiscard({
+            workspaceId,
+            worktreeId,
+            ...options,
+          }),
+        ),
+      jest
+        .spyOn(discardRoute, 'discardWorktreeThroughDaemon')
+        .mockImplementation((request, execute) =>
+          inspector.discardWorktree(request, execute),
+        ),
+    );
     handlers.clear();
     spies.push(
       jest.spyOn(ipcMain, 'handle').mockImplementation((channel, handler) => {
@@ -1341,6 +1372,17 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       async () => {
         const archived = await createWorktree('removal/app-archive');
         const deleted = await createWorktree('removal/wire-delete');
+        const storage = jest.requireMock<typeof ArchiveStorage>(
+          '../daemon-archive-storage-route',
+        );
+        const publish = storage.publishArchiveInDaemon;
+        const commits = jest
+          .spyOn(storage, 'publishArchiveInDaemon')
+          .mockImplementationOnce(async (request) => {
+            await publish(request);
+            throw new Error('Lost reply after archive publication');
+          });
+        spies.push(commits);
 
         await invoke(IPC_CHANNELS.worktreeArchive, {
           projectId: PROJECT_ID,
@@ -1352,6 +1394,9 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         effects.length = 0;
         await deleteOnTheWire(deleted);
         const deleteEffects = [...effects];
+        expect(
+          commits.mock.calls.map(([request]) => request.operation),
+        ).toEqual(['core.worktree.archive', 'core.worktree.delete']);
 
         expect({ archive: archiveEffects, delete: deleteEffects }).toEqual({
           archive: ['drain live state'],
@@ -6104,11 +6149,55 @@ describe('CAN-4098 worktree discard and archive revision', () => {
 
         await rm(stray);
         expect(await refresh(row)).toBe(true);
+        // CAN-10677: a merge deletes with retention (restorable from Deleted),
+        // never a locked archive; keeping one stays a person's choice.
         expect(await readArms(PROJECT_ID)).toMatchObject([
-          { targetId: row.uuid, mode: 'archive', mergedHead: headOf(row) },
+          { targetId: row.uuid, mode: 'delete', mergedHead: headOf(row) },
         ]);
+        expect(
+          (await listWorkEntryAutoDeleteSnapshots()).find(
+            (snapshot) => snapshot.workspaceId === PROJECT_ID,
+          )?.targets[row.uuid],
+        ).toMatchObject({ mode: 'delete', origin: 'archive-on-merge' });
         expect(await refresh(row)).toBe(false);
         expect(await exists(checkoutOf(row))).toBe(true);
+
+        // The scheduler removes it into Deleted: an unlocked archive that
+        // retention purges. Only the scheduler's own waits are skipped.
+        const realSetTimeout = global.setTimeout;
+        const realDateNow = Date.now.bind(Date);
+        let offsetMs = 0;
+        spies.push(
+          jest
+            .spyOn(Date, 'now')
+            .mockImplementation(() => realDateNow() + offsetMs),
+          jest
+            .spyOn(global, 'setTimeout')
+            .mockImplementation((handler, timeout, ...args) => {
+              if (
+                typeof handler === 'function' &&
+                handler.name === 'run' &&
+                typeof timeout === 'number'
+              ) {
+                offsetMs += timeout + 5;
+                return realSetTimeout(handler, 1, ...args);
+              }
+              return realSetTimeout(handler, timeout, ...args);
+            }),
+        );
+        const scheduler = startWorkEntryAutoDeleteScheduler();
+        try {
+          while ((await readArms(PROJECT_ID)).length > 0)
+            await new Promise((resolve) => realSetTimeout(resolve, 100));
+        } finally {
+          await scheduler.stop();
+        }
+        expect(await exists(checkoutOf(row))).toBe(false);
+        const archived = (
+          await listArchivedContainerManifests(PROJECT_ID)
+        ).filter((manifest) => manifest.originalWorktree?.uuid === row.uuid);
+        expect(archived).toHaveLength(1);
+        expect(archived[0]?.lockedAt).toBeUndefined();
       },
       TEST_TIMEOUT_MS,
     );
@@ -6154,29 +6243,254 @@ describe('CAN-4098 worktree discard and archive revision', () => {
     );
 
     it(
-      'records nothing when the setting is unreadable, and arms on the next refresh',
+      'records nothing when the setting is unreadable, surfaces ArmPersistenceError on cutoff RPC failure, and arms on the next refresh',
       async () => {
         const row = await createWorktree('merge/setting-unreadable');
-        let unreadable = true;
-        const readPreferences = preferencesStore.readPreferencesFile;
+        const cutoffSpy = jest
+          .spyOn(archiveOnMergeStore, 'readArchiveOnMerge')
+          .mockRejectedValueOnce(new Error('daemon unavailable'));
+        await expect(refresh(row)).rejects.toMatchObject({
+          name: 'ArmPersistenceError',
+        });
+        cutoffSpy.mockRestore();
+
+        let mode: 'reject' | 'unreadable' | 'ok' = 'reject';
+        // Resolved by the first preferences read the scheduler makes, so the
+        // test awaits that read instead of polling for it.
+        let schedulerStarted = false;
+        let signalSchedulerRead: () => void = () => {};
+        const schedulerRead = new Promise<void>((resolve) => {
+          signalSchedulerRead = resolve;
+        });
+        const readPreferences = preferencesStore.readPreferencesFileDetailed;
         spies.push(
           jest
-            .spyOn(preferencesStore, 'readPreferencesFile')
-            .mockImplementation(() =>
-              unreadable
-                ? Promise.reject(new Error('preferences unavailable'))
-                : readPreferences(),
-            ),
+            .spyOn(preferencesStore, 'readPreferencesFileDetailed')
+            .mockImplementation(() => {
+              if (schedulerStarted) signalSchedulerRead();
+              if (mode === 'reject')
+                return Promise.reject(new Error('preferences unavailable'));
+              if (mode === 'unreadable')
+                return Promise.resolve({
+                  authority: 'unreadable',
+                  preferences: {
+                    ...preferencesStore.DEFAULT_PREFERENCES,
+                    archiveOnMerge: false,
+                  },
+                });
+              return readPreferences();
+            }),
         );
 
         expect(await refresh(row)).toBe(false);
+        mode = 'unreadable';
+        expect(await refresh(row)).toBe(false);
         expect(await readArms(PROJECT_ID)).toEqual([]);
 
-        unreadable = false;
+        mode = 'ok';
         expect(await refresh(row)).toBe(true);
         expect(await readArms(PROJECT_ID)).toMatchObject([
           { targetId: row.uuid, mergedHead: headOf(row) },
         ]);
+
+        // Unreadable preferences during removal evaluation must never disarm.
+        mode = 'unreadable';
+        const realSetTimeout = global.setTimeout;
+        const realDateNow = Date.now.bind(Date);
+        let offsetMs = 0;
+        const functionName = (value: unknown): string | undefined =>
+          typeof value === 'function' ? value.name : undefined;
+        spies.push(
+          jest
+            .spyOn(Date, 'now')
+            .mockImplementation(() => realDateNow() + offsetMs),
+          // Skip only the scheduler's own wait (its settle window and read
+          // backoff, both scheduled as `run`). Daemon read deadlines keep real
+          // time: compressing those made every sidebar read time out under CI
+          // load, so evaluation stayed degraded and never read the setting.
+          jest
+            .spyOn(global, 'setTimeout')
+            .mockImplementation((handler, timeout, ...args) => {
+              if (
+                functionName(handler) === 'run' &&
+                typeof timeout === 'number'
+              ) {
+                offsetMs += timeout + 5;
+                return realSetTimeout(handler, 1, ...args);
+              }
+              return realSetTimeout(handler, timeout, ...args);
+            }),
+        );
+        schedulerStarted = true;
+        const scheduler = startWorkEntryAutoDeleteScheduler();
+        try {
+          // The setting is read only on the second pass, after the settle
+          // window; the test's own timeout bounds a missing read.
+          await schedulerRead;
+          expect(await readArms(PROJECT_ID)).toMatchObject([
+            { targetId: row.uuid, mergedHead: headOf(row) },
+          ]);
+        } finally {
+          await scheduler.stop();
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    /** Runs the scheduler until `done`, skipping only its own waits. */
+    const runSchedulerUntil = async (
+      done: () => Promise<boolean>,
+    ): Promise<void> => {
+      const realSetTimeout = global.setTimeout;
+      const realSetInterval = global.setInterval;
+      const realDateNow = Date.now.bind(Date);
+      let offsetMs = 0;
+      const isRun = (handler: unknown): boolean =>
+        typeof handler === 'function' && handler.name === 'run';
+      const timers = [
+        jest
+          .spyOn(Date, 'now')
+          .mockImplementation(() => realDateNow() + offsetMs),
+        jest
+          .spyOn(global, 'setTimeout')
+          .mockImplementation((handler, timeout, ...args) => {
+            if (isRun(handler) && typeof timeout === 'number') {
+              offsetMs += timeout + 5;
+              return realSetTimeout(handler, 1, ...args);
+            }
+            return realSetTimeout(handler, timeout, ...args);
+          }),
+        // The minute tick, which tries a busy arm again.
+        jest
+          .spyOn(global, 'setInterval')
+          .mockImplementation((handler, timeout, ...args) =>
+            realSetInterval(handler, isRun(handler) ? 250 : timeout, ...args),
+          ),
+      ];
+      const scheduler = startWorkEntryAutoDeleteScheduler();
+      try {
+        while (!(await done()))
+          await new Promise((resolve) => realSetTimeout(resolve, 100));
+      } finally {
+        await scheduler.stop();
+        for (const timer of timers) timer.mockRestore();
+      }
+    };
+
+    it(
+      'keeps a merge arm whose check cannot be read, logs it once, and deletes once it reads (CAN-10420)',
+      async () => {
+        const row = await createWorktree('merge/unknown');
+        expect(await refresh(row)).toBe(true);
+        const checkout = checkoutOf(row);
+        const mergedHead = headOf(row);
+        // Each phase fails one read the check makes, as a spawn error, a lock
+        // timeout or a degraded daemon read surfaces in production.
+        let failing: 'head' | 'status' | 'setting' | undefined = 'head';
+        const failed = { head: 0, status: 0, setting: 0 };
+        const gitRead = gitModule.runGitStatusCoalesced;
+        const readPreferences = preferencesStore.readPreferencesFileDetailed;
+        const warn = jest.spyOn(mainProcessLogging, 'logMainProcessWarn');
+        spies.push(
+          warn,
+          jest
+            .spyOn(gitModule, 'runGitStatusCoalesced')
+            .mockImplementation((args, cwd, options) => {
+              const read = args[0] === 'rev-parse' ? 'head' : 'status';
+              if (cwd === checkout && failing === read) {
+                failed[read] += 1;
+                return Promise.reject(new Error('git timed out'));
+              }
+              return gitRead(args, cwd, options);
+            }),
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFileDetailed')
+            .mockImplementation(() => {
+              if (failing !== 'setting') return readPreferences();
+              failed.setting += 1;
+              return Promise.resolve({
+                authority: 'unreadable',
+                preferences: {
+                  ...preferencesStore.DEFAULT_PREFERENCES,
+                  archiveOnMerge: false,
+                },
+              });
+            }),
+        );
+        const kept = async (): Promise<void> => {
+          expect(await readArms(PROJECT_ID)).toMatchObject([
+            { targetId: row.uuid, mergedHead },
+          ]);
+          expect(await exists(checkout)).toBe(true);
+        };
+
+        // Logged once per reason, not on every try.
+        const logged = (reason: string): number =>
+          warn.mock.calls.filter(([message]) => message.includes(reason))
+            .length;
+        const reasons = {
+          head: 'Git could not read the checkout',
+          status: 'Git could not read the checkout',
+          setting: 'the Delete on merge setting could not be read',
+        };
+        // Three more failed reads once the check has logged its reason (other
+        // modules read preferences too): every try keeps the arm.
+        for (const phase of ['head', 'status', 'setting'] as const) {
+          failing = phase;
+          let loggedAt: number | undefined;
+          await runSchedulerUntil(async () => {
+            if ((await readArms(PROJECT_ID)).length === 0) return true;
+            if (loggedAt === undefined && logged(reasons[phase]) > 0)
+              loggedAt = failed[phase];
+            return loggedAt !== undefined && failed[phase] >= loggedAt + 3;
+          });
+          await kept();
+        }
+        failing = undefined;
+        await runSchedulerUntil(
+          async () => (await readArms(PROJECT_ID)).length === 0,
+        );
+        expect(await exists(checkout)).toBe(false);
+        expect(
+          (await listArchivedContainerManifests(PROJECT_ID)).filter(
+            (manifest) => manifest.originalWorktree?.uuid === row.uuid,
+          ),
+        ).toHaveLength(1);
+        expect(logged('Git could not read the checkout')).toBe(1);
+        expect(logged('the Delete on merge setting could not be read')).toBe(1);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'drops a merge arm when HEAD moved or the setting is off, and deletes nothing (CAN-10420)',
+      async () => {
+        const moved = await createWorktree('merge/moved');
+        expect(await refresh(moved)).toBe(true);
+        git(checkoutOf(moved), ['commit', '-q', '--allow-empty', '-m', 'next']);
+        await runSchedulerUntil(
+          async () => (await readArms(PROJECT_ID)).length === 0,
+        );
+        expect(await exists(checkoutOf(moved))).toBe(true);
+
+        const off = await createWorktree('merge/off');
+        expect(await refresh(off)).toBe(true);
+        await updatePreferencesFile((prefs) => ({
+          ...prefs,
+          archiveOnMerge: false,
+        }));
+        try {
+          await runSchedulerUntil(
+            async () => (await readArms(PROJECT_ID)).length === 0,
+          );
+          expect(await exists(checkoutOf(off))).toBe(true);
+        } finally {
+          // Preferences outlive the test; later ones expect the setting on.
+          await updatePreferencesFile((prefs) => ({
+            ...prefs,
+            archiveOnMerge: true,
+          }));
+        }
       },
       TEST_TIMEOUT_MS,
     );
@@ -6194,6 +6508,38 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         expect(restarted?.handled).toEqual([]);
         // The merge predates the restarted cutoff, so it stays unarmed.
         expect(await refresh(row, { mergedAt })).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'repeats a lost record-and-arm reply with the same merge key and arms once',
+      async () => {
+        const row = await createWorktree('merge/lost-reply');
+        const record = archiveOnMergeStore.recordMergeAndArm;
+        const keys: string[] = [];
+        spies.push(
+          jest
+            .spyOn(archiveOnMergeStore, 'recordMergeAndArm')
+            .mockImplementation(async (request) => {
+              keys.push(request.mergeKey);
+              const result = await record(request);
+              // The first reply is lost after the daemon committed.
+              if (keys.length === 1) throw new Error('reply lost');
+              return result;
+            }),
+        );
+
+        expect(await refresh(row)).toBe(true);
+        expect(keys).toHaveLength(2);
+        expect(new Set(keys).size).toBe(1);
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, mergedHead: headOf(row) },
+        ]);
+        expect(
+          (await archiveOnMergeStore.readArchiveOnMerge())?.handled,
+        ).toEqual(keys.slice(0, 1));
+        expect(await refresh(row)).toBe(false);
       },
       TEST_TIMEOUT_MS,
     );

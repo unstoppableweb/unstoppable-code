@@ -80,7 +80,7 @@ export function locateBundledGh(location: BundledGhLocation): string | null {
  * (CAN-9911: also the provider CLIs `claude` and `codex`).
  */
 export function locateBundledExecutable(
-  name: 'gh' | 'claude' | 'codex',
+  name: 'gh' | 'claude' | 'codex' | 'rg',
   location: BundledGhLocation,
 ): string | null {
   const target = bundledTarget(location.platform, location.arch);

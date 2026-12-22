@@ -7,6 +7,8 @@ export const IPC_PRIVATE_CHANNELS = new Set<string>([
   IPC_CHANNELS.botsGenerateAvatar,
   // The Share dialog's problems table shows its own spinner while it fixes.
   IPC_CHANNELS.botsShareFixLines,
+  // The New Bot setup shows its own status while it describes a typed job.
+  IPC_CHANNELS.botsSuggestJob,
   // Even a decision count would disclose that a private relationship exists.
   IPC_CHANNELS.orgProjectLinksList,
   IPC_CHANNELS.orgProjectLinksDecide,

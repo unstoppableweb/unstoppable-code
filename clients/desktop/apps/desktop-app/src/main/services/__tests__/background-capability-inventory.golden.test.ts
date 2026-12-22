@@ -113,6 +113,7 @@ import {
   CATALOG_COLLECTION_STORE_GRANT,
   CATALOG_GRANTS,
   CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
@@ -224,15 +225,91 @@ describe('a watcher authorization inventory that is not ready (CAN-6900)', () =>
     ).resolves.toEqual(notReady);
   });
 
-  it('an agent models file not written yet, or read mid-write, is retried', async () => {
-    const resolve = createBackgroundCapabilityResolver(grant);
-    await expect(resolve({ model: 'agent_model_a' })).resolves.toEqual(
-      notReady,
+  it('an Agent core-daemon cannot read yet is retried, and its answer, never agent-models.json, decides (CAN-9909)', async () => {
+    const routeModule =
+      await import('../../canopy-runtime/daemon-agent-definitions-route');
+    const get = jest.fn(
+      (): Promise<{ agent: object | null }> =>
+        Promise.reject(new Error('The Agent service is unavailable.')),
     );
-    writeData('agent-models.json', '{"version":1,"agents":[');
-    await expect(
-      createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
-    ).resolves.toEqual(notReady);
+    routeModule.setDaemonAgentDefinitionsRouteForTests({
+      get,
+      subscribeEvents: () => (): void => undefined,
+      close: (): void => undefined,
+    } as unknown as Parameters<
+      typeof routeModule.setDaemonAgentDefinitionsRouteForTests
+    >[0]);
+    try {
+      // A daemon that can't answer (down, or its file unreadable) is retried.
+      await expect(
+        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
+      ).resolves.toEqual(notReady);
+      expect(get).toHaveBeenCalledWith({
+        id: 'agent_model_a',
+        resourceContextEnabled: false,
+      });
+
+      // Main never reads the file itself: a torn local file changes nothing
+      // once the daemon answers.
+      writeData('agent-models.json', '{"version":1,"agents":[');
+      get.mockResolvedValueOnce({ agent: null });
+      await expect(
+        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
+      ).resolves.toEqual({ allow: false, reason: 'missing-dependency' });
+
+      get.mockResolvedValueOnce({
+        agent: {
+          id: 'agent_model_a',
+          name: 'A',
+          baseModel: 'default',
+          instructions: '',
+          pluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+          createdAt: '2026-12-19T00:00:00.000Z',
+          updatedAt: '2026-12-19T00:00:00.000Z',
+        },
+      });
+      await expect(
+        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
+      ).resolves.toEqual({ allow: true });
+    } finally {
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
+    }
+  });
+
+  it('an agent models file core-daemon cannot read is retried, never read as a missing Agent (CAN-9909)', async () => {
+    const routeModule =
+      await import('../../canopy-runtime/daemon-agent-definitions-route');
+    const { createAgentDefinitionsStore } =
+      await import('@canopy/core-runtime/node/agent/definitions');
+    const daemonStore = createAgentDefinitionsStore({ dataRoot: getDataDir() });
+    routeModule.setDaemonAgentDefinitionsRouteForTests({
+      get: async (params: {
+        id: string;
+        resourceContextEnabled?: boolean;
+      }) => ({
+        agent: await daemonStore.get(params.id, params),
+      }),
+      subscribeEvents: () => (): void => undefined,
+      close: (): void => undefined,
+    } as unknown as Parameters<
+      typeof routeModule.setDaemonAgentDefinitionsRouteForTests
+    >[0]);
+    try {
+      writeData('agent-models.json', '{"version":1,"agents":[');
+      await expect(
+        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
+      ).resolves.toEqual(notReady);
+      writeData('agent-models.json', '{"version":1,"agents":[]}');
+      await expect(
+        createBackgroundCapabilityResolver(grant)({ model: 'agent_model_a' }),
+      ).resolves.toEqual({ allow: false, reason: 'missing-dependency' });
+    } finally {
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
+    }
   });
 
   it('reaches the watcher as a transient refusal, not a final unknown provenance', async () => {
@@ -1301,7 +1378,12 @@ describe('CAN-9911 R1: core.catalog.entry runs the daemon guard before any effec
             CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
               'core.catalog.entry.upsert'
             ],
+          'core.catalog.entry.import':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.import'
+            ],
           ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+          ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
         },
         streams: {},
       },
@@ -1791,7 +1873,12 @@ describe('CAN-9911 S-E2: core.catalog.entry read and upsert on the daemon under 
             CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
               'core.catalog.entry.upsert'
             ],
+          'core.catalog.entry.import':
+            CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+              'core.catalog.entry.import'
+            ],
           ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+          ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
         },
         streams: {},
       },
@@ -2116,12 +2203,21 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
   const mockInProcess = jest.fn();
   const mockReadSource = jest.fn();
   const mockNoteDelete = jest.fn();
+  const mockRefreshInventory = jest.fn();
   let mockLatched = false;
   let mockSameRoot = true;
   let mockAdvertised = true;
   let mockContext: () => Promise<object>;
   let mockDial: () => Promise<object>;
-  let mockAnswer: () => Promise<unknown>;
+  let mockAnswer: (
+    op?: string,
+    params?: unknown,
+    options?: { signal?: AbortSignal; markDispatched?: () => void },
+  ) => Promise<unknown>;
+  let mockResourceContextEnabled = false;
+  const mockRecordResourceInstall = jest.fn<Promise<void>, unknown[]>();
+  const mockGetSharedCollection = jest.fn<Promise<object>, [string]>();
+  const mockRecordSubscription = jest.fn();
   let ClientError: typeof CanopyClientError;
   let markUnreachable: (error: Error, reason: 'connect_timeout') => Error;
   let translate: (definition: never, error: unknown) => { payload: object };
@@ -2141,6 +2237,32 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
       readCollectionSharedSource: mockReadSource,
       noteCollectionEntryDeleteInDaemon: mockNoteDelete,
       noteCollectionEntryWriteInDaemon: jest.fn(),
+    }));
+    jest.doMock('../../plugins/invocable-inventory-service', () => ({
+      refreshInvocableInventoryAfterMutation: mockRefreshInventory,
+    }));
+    jest.doMock('../../lib/resource-context', () => ({
+      resourceContextEnabled: (): boolean => mockResourceContextEnabled,
+      resourceContextSnapshot: (): Promise<string> => Promise.resolve('epoch'),
+      assertResourceContextSnapshot: (): Promise<void> => Promise.resolve(),
+    }));
+    jest.doMock('../../lib/workspace-context-service', () => ({
+      getWorkspaceContextService: (): object => ({
+        getState: (): object => ({ context: ORG }),
+      }),
+    }));
+    jest.doMock('../../lib/resource-install-context', () => ({
+      recordResourceInstall: (...args: unknown[]): Promise<void> =>
+        mockRecordResourceInstall(...args),
+    }));
+    jest.doMock('../../collections/canopy-server-client', () => ({
+      getSharedCollection: (id: string): Promise<object> =>
+        mockGetSharedCollection(id),
+    }));
+    jest.doMock('../../canopy-cloud/shared-item-subscriptions', () => ({
+      recordSharedItemInstall: (...args: unknown[]): void => {
+        mockRecordSubscription(...args);
+      },
     }));
     jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
       selectDaemonMcpCurated: (): boolean => !mockLatched,
@@ -2185,14 +2307,34 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
 
   const client = (): object => ({
     manifest: { has: (): boolean => mockAdvertised },
+    openStream: () =>
+      Promise.resolve({
+        onFrame: () => () => undefined,
+        close: jest.fn(),
+      }),
     signal: new AbortController().signal,
-    query: (): Promise<unknown> => mockAnswer(),
-    instruction: (): Promise<unknown> => mockAnswer(),
+    query: (op: string, params: unknown): Promise<unknown> =>
+      mockAnswer(op, params),
+    instruction: (
+      op: string,
+      params: unknown,
+      options?: { signal?: AbortSignal; markDispatched?: () => void },
+    ): Promise<unknown> => mockAnswer(op, params, options),
   });
   beforeEach(() => {
     mockInProcess.mockReset().mockResolvedValue({ inProcess: true });
     mockReadSource.mockReset().mockResolvedValue(null);
     mockNoteDelete.mockReset();
+    mockRefreshInventory.mockReset();
+    mockRecordSubscription.mockReset();
+    mockResourceContextEnabled = false;
+    mockRecordResourceInstall.mockReset().mockResolvedValue(undefined);
+    mockGetSharedCollection.mockReset().mockResolvedValue({
+      id: 'remote-1',
+      contentHash: 'a'.repeat(64),
+      owner: { type: 'organization', id: 'org-a', name: 'Org A' },
+      shareScope: 'organization',
+    });
     mockLatched = false;
     mockSameRoot = true;
     mockAdvertised = true;
@@ -2471,4 +2613,584 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
       expect(mockInProcess).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('I3: cancelling core.catalog.entry.import during session acquisition aborts with cancelled and never sends or falls back', async () => {
+    let dialStartedResolve: (() => void) | null = null;
+    const dialStarted = new Promise<void>((resolve) => {
+      dialStartedResolve = resolve;
+    });
+    mockDial = (): Promise<object> => {
+      dialStartedResolve?.();
+      return new Promise<object>(() => undefined);
+    };
+    const instructionCalled = jest.fn();
+    mockAnswer = (): Promise<unknown> => {
+      instructionCalled();
+      return Promise.resolve({ served: true });
+    };
+    const controller = new AbortController();
+    const markDispatched = jest.fn();
+    const pending = route.withDaemonCollectionEntryImport(mockInProcess)(
+      {
+        kind: 'collection',
+        mode: 'install',
+        remoteId: 'share-1',
+        fromPublicShare: false,
+        expectedContentHash: 'a'.repeat(64),
+        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
+        target: { create: { name: 'Kit', description: '' } },
+        _meta: { idempotencyKey: 'c'.repeat(32) },
+      } as never,
+      {
+        caller: callers.window,
+        signal: controller.signal,
+        markDispatched,
+      } as never,
+    );
+    await dialStarted;
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({
+      payload: { kind: 'cancelled' },
+    });
+    expect(markDispatched).not.toHaveBeenCalled();
+    expect(instructionCalled).not.toHaveBeenCalled();
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+
+  it('I3: cancelling core.catalog.entry.import after dispatch forwards signal + markDispatched and reports outcome unknown', async () => {
+    const controller = new AbortController();
+    const markDispatched = jest.fn();
+    let forwardedSignal: AbortSignal | undefined;
+    mockAnswer = (_op, _params, options): Promise<unknown> => {
+      forwardedSignal = options?.signal;
+      options?.markDispatched?.();
+      return new Promise<unknown>((_resolve, reject) => {
+        options?.signal?.addEventListener(
+          'abort',
+          () =>
+            reject(
+              new ClientError({
+                kind: 'cancelled',
+                message: 'Cancelled',
+                retry: { kind: 'never' },
+              }),
+            ),
+          { once: true },
+        );
+      });
+    };
+    const pending = route.withDaemonCollectionEntryImport(mockInProcess)(
+      {
+        kind: 'collection',
+        mode: 'install',
+        remoteId: 'share-1',
+        fromPublicShare: false,
+        expectedContentHash: 'a'.repeat(64),
+        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
+        target: { create: { name: 'Kit', description: '' } },
+        _meta: { idempotencyKey: 'd'.repeat(32) },
+      } as never,
+      {
+        caller: callers.window,
+        signal: controller.signal,
+        markDispatched,
+      } as never,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        message: 'The outcome is unknown.',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(forwardedSignal).toBe(controller.signal);
+    expect(markDispatched).toHaveBeenCalledTimes(1);
+    expect(mockInProcess).not.toHaveBeenCalled();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mockRefreshInventory).toHaveBeenCalledWith(
+      'core.catalog.entry.import',
+    );
+  });
+
+  it('I5: refreshes desktop invocable inventory after daemon sharedUpdate.apply success and on partial-effect failures, not on pre-write hand-off', async () => {
+    const request = {
+      collectionId: ID,
+      expectedRevision: 'rev-1',
+    };
+    mockAnswer = (): Promise<unknown> =>
+      Promise.resolve({
+        collection: {
+          id: ID,
+          revision: 'rev-2',
+          name: 'Kit',
+          description: '',
+          skills: [{ sourceId: 'custom:app', skillName: 'new-slash' }],
+          plugins: [],
+          mcpServers: [],
+          createdAt: '2026-12-20T00:00:00.000Z',
+          updatedAt: '2026-12-20T00:00:00.000Z',
+        },
+        preservedLegacyMcpRefs: false,
+      });
+
+    await route.applyCollectionSharedUpdateOnDaemon(
+      request,
+      mockInProcess,
+      (code, message) => new Error(`${code}: ${message}`),
+      { failClosed: true },
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mockRefreshInventory).toHaveBeenCalledWith(
+      'collections:apply-shared-update',
+    );
+
+    mockRefreshInventory.mockClear();
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'failed_precondition',
+          code: 'core.catalog.collection.sharedUpdate.executionFailed',
+          message: 'Plugin member failed after raw skill write.',
+          details: {
+            updateCode: 'execution_failed',
+            partialResourceEffects: ['Custom skill "new-slash"'],
+          },
+          retry: { kind: 'never' },
+        }),
+      );
+    await expect(
+      route.applyCollectionSharedUpdateOnDaemon(
+        request,
+        mockInProcess,
+        (code, message, partial) =>
+          new Error(`${code}: ${message} [${(partial ?? []).join(',')}]`),
+        { failClosed: true },
+      ),
+    ).rejects.toThrow(/Custom skill "new-slash"/);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mockRefreshInventory).toHaveBeenCalledWith(
+      'collections:apply-shared-update',
+    );
+
+    // Pre-write capability_unavailable hand-off must NOT trigger a premature refresh.
+    mockRefreshInventory.mockClear();
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'Runs in desktop app.',
+          retry: { kind: 'never' },
+        }),
+      );
+    await expect(
+      route.applyCollectionSharedUpdateOnDaemon(
+        request,
+        mockInProcess,
+        (code, message) => new Error(`${code}: ${message}`),
+        { failClosed: true },
+      ),
+    ).resolves.toEqual({ inProcess: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mockRefreshInventory).not.toHaveBeenCalled();
+  });
+
+  it('answers on the installing client only after main validates the selected context and records the reserved ID', async () => {
+    mockResourceContextEnabled = true;
+    const revision = '00112233-4455-4677-8899-aabbccddeeff';
+    const binding = {
+      accountId: 'acct-1',
+      localId: ID,
+      remoteId: 'remote-1',
+      hash: 'a'.repeat(64),
+      context: ORG,
+      ownerContext: ORG,
+      shareScope: 'organization',
+      fromPublicShare: false,
+    };
+    const responses: unknown[] = [];
+    let emit: ((frame: object) => void) | undefined;
+    const peer = {
+      ...client(),
+      openStream: (): Promise<object> =>
+        Promise.resolve({
+          onFrame: (receive: (frame: object) => void): void => {
+            emit = receive;
+          },
+          close: jest.fn(),
+        }),
+    };
+    mockDial = (): Promise<object> => Promise.resolve({ client: peer });
+    mockAnswer = (op, params): Promise<unknown> => {
+      if (op === 'core.catalog.collection.receipt.respond') {
+        responses.push(params);
+        return Promise.resolve({});
+      }
+      for (const [requestId, context] of [
+        ['stale', { kind: 'personal' }],
+        ['current', ORG],
+      ]) {
+        emit?.({
+          kind: 'item',
+          item: {
+            requestId,
+            revision,
+            deadlineAtMs: Date.now() + 15000,
+            binding: { ...binding, context },
+          },
+        });
+      }
+      return Promise.resolve({ collection: { id: ID } });
+    };
+    await route.applyCollectionSharedUpdateOnDaemon(
+      { collectionId: ID, expectedRevision: 'rev-1' },
+      mockInProcess,
+      (code, message) => new Error(code + message),
+      { failClosed: true },
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(responses).toMatchObject([
+      { requestId: 'stale', revision, ok: false },
+      { requestId: 'current', revision, ok: true },
+    ]);
+    expect(mockRecordResourceInstall).toHaveBeenCalledTimes(1);
+    expect(mockRecordResourceInstall).toHaveBeenCalledWith(
+      'collections',
+      {
+        id: binding.remoteId,
+        owner: { type: 'organization', id: ORG_A, name: null },
+        contentHash: binding.hash,
+        shareScope: 'organization',
+      },
+      [ID],
+      undefined,
+      undefined,
+      expect.any(Function),
+      { revision, localId: ID, accountId: binding.accountId },
+    );
+  });
+
+  it('sends skills:package-install on the receipt lease and never retries a refused install in main', async () => {
+    const request = {
+      remoteId: 'remote-1',
+      skillName: 'demo',
+      primaryRootName: 'demo',
+      packageRef: { version: 1, digest: 'pp:v1:' + 'a'.repeat(43) },
+    } as const;
+    const sent: string[] = [];
+    const subscribed: string[] = [];
+    const peer = {
+      ...client(),
+      openStream: (op: string): Promise<object> => {
+        subscribed.push(op);
+        return Promise.resolve({ onFrame: jest.fn(), close: jest.fn() });
+      },
+    };
+    mockDial = (): Promise<object> => Promise.resolve({ client: peer });
+    mockAnswer = (op, params): Promise<never> => {
+      expect(params).toEqual(request);
+      sent.push(String(op));
+      return Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'unavailable',
+          retry: { kind: 'never' },
+        }),
+      );
+    };
+    await expect(
+      route.installSkillPackageInDaemon(request),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    mockAdvertised = false;
+    await expect(
+      route.installSkillPackageInDaemon(request),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(subscribed).toEqual(['core.catalog.collection.receipt.requests']);
+    expect(sent).toEqual(['core.catalog.skill.package.install']);
+  });
+
+  it('drops a lost skill bind, recovers a publishing group on attach and releases both aliases', async () => {
+    const { createResourceInstallReceiptsStore, settleCollectionReceipt } =
+      await import('../../lib/resource-install-receipts');
+    const root = await mkdtemp(join(tmpdir(), 'skill-receipts-'));
+    try {
+      const store = createResourceInstallReceiptsStore('acct-1', root);
+      const primary = 'custom:app/primary',
+        dependency = 'custom:app/dep';
+      const receipt = {
+        family: 'skills',
+        remoteId: 'remote-1',
+        shareScope: 'organization' as const,
+        ownerContext: ORG,
+        authorizedAt: new Date().toISOString(),
+        hash: 'a'.repeat(64),
+        localResourceIds: [primary, dependency],
+        localContentHashes: {
+          [primary]: 'a'.repeat(64),
+          [dependency]: 'b'.repeat(64),
+        },
+        localResourceRoles: {
+          [primary]: 'primary' as const,
+          [dependency]: 'dependency' as const,
+        },
+      };
+      const reservation = {
+        revision: '00112233-4455-4677-8899-aabbccddeeff',
+        skills: true as const,
+      };
+      await store.record(receipt, undefined, reservation);
+      await expect(
+        store.findLocal('skills', dependency),
+      ).resolves.toBeUndefined();
+      await settleCollectionReceipt(undefined, root);
+      await expect(
+        store.find('skills', receipt.remoteId),
+      ).resolves.toBeUndefined();
+      await store.record(receipt, undefined, reservation);
+      await settleCollectionReceipt(reservation.revision, root, 'publish', () =>
+        Promise.resolve(),
+      );
+      await expect(
+        store.findLocal('skills', dependency),
+      ).resolves.toMatchObject({ receipt });
+      await expect(store.record(receipt)).rejects.toThrow(
+        'awaiting publication',
+      );
+      await settleCollectionReceipt(undefined, root);
+      await expect(store.record(receipt)).resolves.toBeUndefined();
+      await expect(store.findLocal('skills', primary)).resolves.toMatchObject({
+        receipt,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers the exact Collection publication across a lost acknowledgement and drops abandoned reservations without losing older aliases', async () => {
+    const { createResourceInstallReceiptsStore, settleCollectionReceipt } =
+      await import('../../lib/resource-install-receipts');
+    const root = await mkdtemp(join(tmpdir(), 'receipt-port-'));
+    try {
+      const account = 'acct-1';
+      const revision = '00112233-4455-4677-8899-aabbccddeeff';
+      const store = createResourceInstallReceiptsStore(account, root);
+      const old = {
+        family: 'collections',
+        remoteId: 'remote-1',
+        shareScope: 'organization' as const,
+        ownerContext: ORG,
+        authorizedAt: new Date().toISOString(),
+        hash: 'b'.repeat(64),
+        localResourceIds: ['other'],
+      };
+      await store.record(old);
+      const candidate = {
+        ...old,
+        localResourceIds: [ID],
+        hash: 'a'.repeat(64),
+      };
+      await store.record(candidate, undefined, { revision, localId: ID });
+      await expect(store.findLocal('collections', ID)).resolves.toBeUndefined();
+      await settleCollectionReceipt(revision, root);
+      await expect(store.find('collections', 'remote-1')).resolves.toEqual(old);
+      await store.record(candidate, undefined, { revision, localId: ID });
+      await mkdir(join(root, 'collections'));
+      const path = join(root, 'collections', `collection-${ID}.json`);
+      await writeFile(
+        path,
+        JSON.stringify({ version: 2, collection: { id: ID, revision } }),
+      );
+      const recovered = createResourceInstallReceiptsStore(account, root);
+      await expect(
+        recovered.findLocal('collections', ID),
+      ).resolves.toMatchObject({
+        accountId: account,
+        receipt: { ...candidate, localResourceIds: ['other', ID] },
+      });
+      await settleCollectionReceipt(undefined, root);
+      await settleCollectionReceipt(revision, root);
+      await rm(path);
+      await expect(
+        recovered.findLocal('collections', ID),
+      ).resolves.toMatchObject({
+        accountId: account,
+        receipt: { hash: candidate.hash },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('Receipt port (SEC-I1 + I-R4.1): under enforcement all three installs reach the daemon; off it the route makes no receipt write or Cloud read, and records the subscription once with the effect, never on a keyed replay, after a delete or for a changed source', async () => {
+    const sends: string[] = [];
+    const source = {
+      remoteId: 'remote-1',
+      fetchedAt: '2026-12-20T00:00:00.000Z',
+      fromPublicShare: false,
+      contentHash: 'a'.repeat(64),
+    };
+    const collection = {
+      id: ID,
+      revision: 'rev-1',
+      name: 'Org Kit',
+      description: '',
+      skills: [],
+      plugins: [],
+      mcpServers: [],
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      sharedSource: source,
+    };
+    mockAnswer = (op): Promise<unknown> => {
+      sends.push(op ?? '');
+      if (op === 'core.catalog.entry.import')
+        return Promise.resolve({
+          kind: 'collection',
+          mode: 'install',
+          entry: { entryId: `collection:${ID}`, sharedSource: source },
+          installedSkills: [],
+          unmetRequirements: [],
+          uninstalledResourceLabels: [],
+          keptLocalFiles: [],
+        });
+      if (op === 'core.catalog.collection.sharedUpdate.apply')
+        return Promise.resolve({ collection, preservedLegacyMcpRefs: false });
+      return Promise.resolve({
+        collection,
+        supportingFileCount: 0,
+        installedSkills: [],
+        mcpServerRefs: [],
+        unmetRequirements: [],
+        uninstalledResourceLabels: [],
+        keptLocalFiles: [],
+        keptLocalFilesTruncated: false,
+      });
+    };
+    const createRequest = {
+      collectionId: 'remote-1',
+      createCollection: {
+        name: 'Org Kit',
+        description: '',
+        sharedSource: {
+          remoteId: 'remote-1',
+          fetchedAt: '2026-12-20T00:00:00.000Z',
+          fromPublicShare: false,
+        },
+      },
+      packageRef: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
+      fromPublicShare: false,
+    };
+    const importParams = (
+      idempotencyKey: string,
+      target: object = { create: { name: 'Kit', description: '' } },
+    ): never =>
+      ({
+        kind: 'collection',
+        mode: 'install',
+        remoteId: 'remote-1',
+        fromPublicShare: false,
+        expectedContentHash: 'a'.repeat(64),
+        package: { version: 1, digest: `pp:v1:${'a'.repeat(43)}` },
+        target,
+        _meta: { idempotencyKey },
+      }) as never;
+    const importOnDaemon = route.withDaemonCollectionEntryImport(mockInProcess);
+    const refusal = (code: string, message: string): Error =>
+      new Error(`${code}: ${message}`);
+
+    // Hosted installs now use the same proven peer for the receipt and install.
+    mockResourceContextEnabled = true;
+    await route.installCollectionPackageOnDaemon(createRequest, mockInProcess, {
+      failClosed: true,
+    });
+    await route.applyCollectionSharedUpdateOnDaemon(
+      { collectionId: ID, expectedRevision: 'rev-1' },
+      mockInProcess,
+      refusal,
+      { failClosed: true },
+    );
+    await importOnDaemon(importParams('a'.repeat(32)), ctx(callers.window));
+    await importOnDaemon(
+      importParams('b'.repeat(32), {
+        entryId: `collection:${ID}`,
+        expectedRevision: 'rev-1',
+      }),
+      ctx(callers.window),
+    );
+    expect(sends).toEqual([
+      'core.catalog.collection.package.install',
+      'core.catalog.collection.sharedUpdate.apply',
+      'core.catalog.entry.import',
+      'core.catalog.entry.import',
+    ]);
+    expect(mockInProcess).not.toHaveBeenCalled();
+    sends.length = 0;
+    // An unshared local target saves no shared source: still the daemon's.
+    mockReadSource.mockResolvedValueOnce(null);
+    await importOnDaemon(
+      importParams('c'.repeat(32), {
+        entryId: `collection:${ID}`,
+        expectedRevision: 'rev-1',
+      }),
+      ctx(callers.window),
+    );
+    expect(sends).toEqual(['core.catalog.entry.import']);
+
+    // 2. Policy plane off: a refused receipt store and a 503 detail read can
+    //    no longer fail a committed install, because the route calls neither.
+    mockResourceContextEnabled = false;
+    sends.length = 0;
+    mockInProcess.mockClear();
+    mockRecordSubscription.mockClear();
+    mockRecordResourceInstall.mockRejectedValue(
+      new Error('receipt store rejected'),
+    );
+    mockGetSharedCollection.mockRejectedValue(
+      Object.assign(new Error('Service Unavailable'), { status: 503 }),
+    );
+    mockReadSource.mockResolvedValue(source);
+    await expect(
+      route.installCollectionPackageOnDaemon(createRequest, mockInProcess, {
+        failClosed: true,
+      }),
+    ).resolves.toMatchObject({ collection: { id: ID } });
+    await expect(
+      route.applyCollectionSharedUpdateOnDaemon(
+        { collectionId: ID, expectedRevision: 'rev-1' },
+        mockInProcess,
+        refusal,
+        { failClosed: true },
+      ),
+    ).resolves.toMatchObject({ collection: { id: ID } });
+    expect(mockRecordResourceInstall).not.toHaveBeenCalled();
+    expect(mockGetSharedCollection).not.toHaveBeenCalled();
+    expect(mockInProcess).not.toHaveBeenCalled();
+    expect(mockRecordSubscription).toHaveBeenCalledTimes(2);
+    expect(mockRecordSubscription).toHaveBeenLastCalledWith({
+      kind: 'collection',
+      remoteId: 'remote-1',
+      sourceKind: 'shared',
+      contentHash: 'a'.repeat(64),
+      localId: ID,
+    });
+
+    // 3. A keyed import records it once; the same key's replay records
+    //    nothing, nor does a replay once the copy is deleted or updated.
+    mockRecordSubscription.mockClear();
+    const keyed = 'd'.repeat(32);
+    await importOnDaemon(importParams(keyed), ctx(callers.window));
+    await importOnDaemon(importParams(keyed), ctx(callers.window));
+    expect(mockRecordSubscription).toHaveBeenCalledTimes(1);
+    mockReadSource.mockResolvedValue(null);
+    await importOnDaemon(importParams('e'.repeat(32)), ctx(callers.window));
+    mockReadSource.mockResolvedValue({
+      ...source,
+      contentHash: 'b'.repeat(64),
+    });
+    await importOnDaemon(importParams('f'.repeat(32)), ctx(callers.window));
+    expect(mockRecordSubscription).toHaveBeenCalledTimes(1);
+    expect(mockRecordResourceInstall).not.toHaveBeenCalled();
+    expect(mockGetSharedCollection).not.toHaveBeenCalled();
+  });
 });

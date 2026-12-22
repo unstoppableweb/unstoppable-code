@@ -15,8 +15,8 @@ import { runPortableHelper } from '../lib/daemon-helper-request-route';
  * generator, `automation_if_command_generation` is in `HELPER_DAEMON_KINDS`:
  * core-daemon runs the model call from one plain-data
  * `worker.agent.helper.request`, and main checks the answer. The shell
- * guidance names this computer's platform, which is also the daemon's. On a
- * route whose loopback env stays in main the shared route runs it in main.
+ * guidance names this computer's platform, which is also the daemon's. Proxy
+ * routes lease the selected loopback endpoint for this request.
  * Main keeps the observed task with its route and usage, but no transcript.
  */
 

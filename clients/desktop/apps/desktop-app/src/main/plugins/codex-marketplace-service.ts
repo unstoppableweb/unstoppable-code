@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { codexInstallRoute } from './codex-install-route';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getCodexRuntimeService } from '../codex/runtime-service';
@@ -376,9 +378,10 @@ export async function listCodexPlugins(
 }
 
 /** The list, and the Codex process that answered it. */
-export async function checkCodexPlugins(
-  cwds?: string[],
-): Promise<{ listing: PluginListResponse; codexProcess: number | undefined }> {
+export async function checkCodexPlugins(cwds?: string[]): Promise<{
+  listing: PluginListResponse;
+  codexProcess: CheckedProcess | undefined;
+}> {
   let codexProcess: number | undefined;
   const recordProcess = (processNumber: number): void => {
     codexProcess = processNumber;
@@ -397,13 +400,25 @@ export async function checkCodexPlugins(
       } satisfies PluginListParams),
     ),
   );
-  return { listing, codexProcess };
+  return {
+    listing,
+    codexProcess:
+      codexInstallRoute() && codexProcess !== undefined
+        ? { listing }
+        : codexProcess,
+  };
 }
+
+// A desktop process number is meaningful only on the desktop connection.
+// For a daemon write bind the actual checked row to the daemon's own check.
+type CheckedProcess = number | { listing: PluginListResponse };
+const digest = (value: unknown): string =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export type CodexPluginInstallOutcome =
   /** Never sent, and never will be. */
   | { kind: 'dropped'; error: Error }
-  | { kind: 'answered'; response: PluginInstallResponse }
+  | { kind: 'answered'; response?: PluginInstallResponse }
   /** Codex's own error, in time. */
   | { kind: 'failed'; error: CodexAppServerJsonRpcError }
   /** Sent, and Codex may still finish it. */
@@ -455,6 +470,142 @@ async function announceLateInstallEnd(): Promise<void> {
   notifyInstalledItemsChanged();
 }
 
+// Codex can list a different manifest in the same checkout, or spell a
+// symlinked root differently. Only its listed identity goes over the wire.
+async function sameMarketplace(
+  market: PluginMarketplaceEntry,
+  params: PluginInstallParams,
+): Promise<boolean> {
+  const requested = params.marketplacePath;
+  if (!requested)
+    return market.path === null && market.name === params.remoteMarketplaceName;
+  if (typeof market.path !== 'string' || !market.path) return false;
+  if (market.path === requested) return true;
+  if (
+    /^[A-Za-z]:[\\/]/.test(requested) &&
+    path.win32.relative(requested, market.path) === ''
+  )
+    return true;
+  const listedRoot = codexMarketplaceRootFromPath(market.path);
+  const requestedRoot = codexMarketplaceRootFromPath(requested);
+  if (
+    !listedRoot ||
+    !requestedRoot ||
+    !path.isAbsolute(listedRoot) ||
+    !path.isAbsolute(requestedRoot)
+  )
+    return false;
+  const [listed, wanted] = await Promise.all(
+    [listedRoot, requestedRoot].map((root) =>
+      fs.promises.realpath(root).catch(() => undefined),
+    ),
+  );
+  return !!listed && !!wanted && path.relative(listed, wanted) === '';
+}
+
+async function checkedInstallTarget(
+  params: PluginInstallParams,
+  checked: CheckedProcess,
+): Promise<{ marketplace: string; listing: string } | undefined> {
+  // marketplace/add supplies a process number but no listing.
+  const source =
+    typeof checked === 'number' ? await listCodexPlugins() : checked.listing;
+  let match: { marketplace: string; listing: string } | undefined;
+  for (const market of source.marketplaces) {
+    if (!market || !Array.isArray(market.plugins)) continue;
+    const rows = market.plugins.filter(
+      (row) => row?.name === params.pluginName,
+    );
+    if (!rows.length || !(await sameMarketplace(market, params))) continue;
+    if (match || rows.length !== 1) return;
+    match = {
+      marketplace: digest(market.path ?? market.name),
+      listing: digest([market.name, rows[0]]),
+    };
+  }
+  return match;
+}
+
+async function installOnDaemon(
+  route: NonNullable<ReturnType<typeof codexInstallRoute>>,
+  params: PluginInstallParams,
+  checked: CheckedProcess | undefined,
+  validateCurrent?: () => Promise<void>,
+): Promise<CodexPluginInstallOutcome> {
+  const name = params.pluginName.toLowerCase();
+  const attemptId = randomUUID();
+  const sendBefore = Date.now() + MARKETPLACE_OPERATION_TIMEOUT_MS;
+  const dropped = (error: Error): CodexPluginInstallOutcome => ({
+    kind: 'dropped',
+    error,
+  });
+  const stale = new Error("Codex restarted, so this wasn't added. Try again.");
+  if (checked === undefined) return dropped(stale);
+  let target: Awaited<ReturnType<typeof checkedInstallTarget>>;
+  try {
+    target = await withTimeout(
+      checkedInstallTarget(params, checked).then(async (identity) => {
+        if (identity) await validateCurrent?.();
+        return identity;
+      }),
+      MARKETPLACE_OPERATION_TIMEOUT_MS,
+      'Codex marketplace operation',
+    );
+  } catch (error) {
+    return dropped(new Error(errorMessage(error)));
+  }
+  if (!target) return dropped(stale);
+  const conflict = codexPluginInstallConflict(name);
+  if (conflict || Date.now() >= sendBefore) return dropped(conflict ?? stale);
+  installsInFlight.add(name);
+  const unknown = new Error('Codex may still be adding this plugin.');
+  let pending = false;
+  try {
+    const result = await route({
+      kind: 'install',
+      pluginName: params.pluginName,
+      ...target,
+      attemptId,
+      sendBefore,
+    });
+    if (result.kind === 'answered') return result;
+    if (result.kind === 'dropped')
+      return dropped(
+        result.reason === 'busy'
+          ? new Error(
+              'Codex is still adding this plugin. Try again in a moment.',
+            )
+          : stale,
+      );
+    if (result.kind === 'failed')
+      return {
+        kind: 'failed',
+        error: new CodexAppServerJsonRpcError(
+          'plugin/install',
+          'Codex refused the request.',
+          result.code,
+          undefined,
+        ),
+      };
+    pending = result.pending;
+  } catch {
+    // A lost reply is not evidence that the daemon didn't send the write.
+    pending = true;
+  } finally {
+    if (!pending) installsInFlight.delete(name);
+  }
+  if (pending) {
+    void route({ kind: 'settle', attemptId })
+      .catch(() => undefined)
+      .then(async () => {
+        installsInFlight.delete(name);
+        await announceLateInstallEnd();
+      })
+      .catch(() => undefined);
+  }
+  return { kind: 'unknown', error: unknown };
+}
+
 /**
  * Owns one `plugin/install` until it is over (CAN-7546). It is sent only while
  * the caller still waits for it, and only to `checkedProcess`, the process that
@@ -464,12 +615,15 @@ async function announceLateInstallEnd(): Promise<void> {
  */
 export function installCodexPlugin(
   params: PluginInstallParams,
-  checkedProcess: number | undefined,
+  checkedProcess: CheckedProcess | undefined,
   validateCurrent?: () => Promise<void>,
 ): Promise<CodexPluginInstallOutcome> {
   const name = params.pluginName.toLowerCase();
   const conflict = codexPluginInstallConflict(name);
   if (conflict) return Promise.resolve({ kind: 'dropped', error: conflict });
+  const route = codexInstallRoute();
+  if (route)
+    return installOnDaemon(route, params, checkedProcess, validateCurrent);
   return new Promise((resolve) => {
     let state: 'waiting' | 'sent' | 'unanswered' | 'over' = 'waiting';
     const unanswered: CodexPluginInstallOutcome = {
@@ -687,6 +841,20 @@ export async function uninstallCodexPlugin(
   pluginId: string,
   validateCurrent?: () => Promise<void>,
 ): Promise<void> {
+  const route = codexInstallRoute();
+  if (route) {
+    const sendBefore = Date.now() + MARKETPLACE_OPERATION_TIMEOUT_MS;
+    await validateCurrent?.();
+    const outcome = await route({
+      kind: 'uninstall',
+      pluginId,
+      attemptId: randomUUID(),
+      sendBefore,
+    });
+    if (outcome.kind !== 'answered')
+      throw new Error('Codex did not confirm the plugin removal.');
+    return;
+  }
   await withConnection(async (connection) => {
     await validateCurrent?.();
     return connection.request('plugin/uninstall', { pluginId });

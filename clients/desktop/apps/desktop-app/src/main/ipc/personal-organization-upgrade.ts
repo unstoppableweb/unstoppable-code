@@ -14,8 +14,14 @@ import {
   type OrganizationOperationRefusal,
 } from '@canopy/protocol/organizations';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
+import {
+  convertPersonalProjectsOnDaemon,
+  getPersonalUpgradeStatusOnDaemon,
+  unavailablePersonalUpgradeError,
+} from '../lib/daemon-personal-upgrade-conversion-route';
 import { registerIpcHandler } from './register';
 import type { PersonalOrganizationUpgradeService } from '../services/personal-organization-upgrade';
+
 const getService = async (): Promise<PersonalOrganizationUpgradeService> =>
   (
     await import('../services/personal-organization-upgrade-host')
@@ -91,24 +97,24 @@ export function registerPersonalOrganizationUpgradeHandlers(): void {
   );
   registerIpcHandler(
     IPC_CHANNELS.personalOrganizationUpgradeConvert,
-    async (_event, value: unknown) =>
-      PersonalProjectOperationSchema.parse(
-        await (
-          await getService()
-        ).convert(PersonalProjectConversionRequestSchema.parse(value)),
-      ),
+    async (_event, value: unknown) => {
+      const request = PersonalProjectConversionRequestSchema.parse(value);
+      const reply = await convertPersonalProjectsOnDaemon({ request });
+      if (reply === null) throw unavailablePersonalUpgradeError();
+      return PersonalProjectOperationSchema.parse(reply.operation);
+    },
   );
   registerIpcHandler(
     IPC_CHANNELS.personalOrganizationUpgradeStatus,
     async (_event, value: unknown) => {
       const { operationId, acknowledgeTerminal } =
         PersonalProjectStatusRequestSchema.parse(value);
-      const service = await getService();
-      return PersonalProjectOperationSchema.nullable().parse(
-        await (acknowledgeTerminal
-          ? service.status(operationId, undefined, true)
-          : service.status(operationId)),
-      );
+      const reply = await getPersonalUpgradeStatusOnDaemon({
+        operationId,
+        ...(acknowledgeTerminal ? { acknowledgeTerminal } : {}),
+      });
+      if (reply === null) throw unavailablePersonalUpgradeError();
+      return PersonalProjectOperationSchema.nullable().parse(reply.operation);
     },
   );
 }

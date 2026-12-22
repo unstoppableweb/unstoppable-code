@@ -155,6 +155,14 @@ export interface BotProposalServiceDependencies {
   /** IDs for outcome notices owed to the chat (CAN-8133). */
   newNoticeId?: () => string;
   /**
+   * CAN-10626: the Bot the registry saved under this proposal's New Bot
+   * setup key (`botProposalSetUpRegistryKey`), or null. Absent, a set-up
+   * answer is refused.
+   */
+  botCreatedForSetUp?: (
+    proposalId: string,
+  ) => Promise<BotRecord['botId'] | null>;
+  /**
    * The Bot instructions I/O of the settings editor (CAN-8696). Absent,
    * proposals that change instructions are refused.
    */
@@ -299,6 +307,15 @@ export interface BotProposalService {
   ): Promise<BotProposalAcceptResult>;
   /** The person's Not now. Never reachable by an agent. */
   decline(proposalId: string): Promise<void>;
+  /**
+   * CAN-10626: the person set an open create proposal up in the New Bot
+   * setup. Closes it as accepted by the person with the Bot the registry
+   * saved under the proposal's own create key (`botCreatedForSetUp`), never
+   * one the caller names, writing nothing else: no Bot write, notice or
+   * brief. A proposal closed already does nothing; one with no Bot under its
+   * key is refused `unknown_bot` and stays open. Never reachable by an agent.
+   */
+  setUp(proposalId: string): Promise<void>;
   /**
    * CAN-9953: the person's Undo on a change that applied without a card, or
    * on the saved part of one they then closed (CAN-9969).
@@ -864,12 +881,20 @@ export function createBotProposalService(
           { caller, metadata },
         ),
       ));
+      // CAN-10694: the registry drops pins outside the Bot's scope. Undo
+      // records what it kept, and brings back only what this proposal
+      // removed, never a pin the registry dropped.
+      const kept = bot.pins.map((pin) => pin.projectId);
       await landed(
         ['pins'],
         undoOf(
           bot,
-          current.pins.map((pin) => pin.projectId),
-          projectIds,
+          current.pins
+            .map((pin) => pin.projectId)
+            .filter(
+              (projectId) => remove.has(projectId) || kept.includes(projectId),
+            ),
+          kept,
         ),
       );
     }
@@ -1462,6 +1487,47 @@ export function createBotProposalService(
       });
     },
 
+    async setUp(proposalId) {
+      requireEnabled();
+      await dependencies.store.run(async (tx) => {
+        const earlier = tx.records.find(
+          (candidate) => candidate.proposalId === proposalId,
+        );
+        // Closed already (a retry after a lost reply, or Apply): the view
+        // names its Bot.
+        if (earlier?.change.kind === 'create' && earlier.state === 'accepted')
+          return;
+        const record = requireOpen(tx.records, proposalId);
+        if (record.change.kind !== 'create')
+          throw new BotProposalError('invalid_input');
+        if (record.acceptStartedAt !== null)
+          throw new BotProposalError('accept_in_progress');
+        // The one Bot of this proposal is what the registry saved under its
+        // key (R-B6b), never what a caller remembers.
+        const botId =
+          (await dependencies.botCreatedForSetUp?.(proposalId)) ?? null;
+        if (botId === null) throw new BotProposalError('unknown_bot');
+        const { bot } = await dependencies
+          .runtime()
+          .query('core.bots.get', { botId }, { caller });
+        if (botArchiveLifecycle(bot) !== 'active')
+          throw new BotProposalError('unknown_bot');
+        await tx.write(
+          replaced(tx.records, {
+            ...record,
+            state: 'accepted',
+            closedAt: tx.now.toISOString(),
+            acceptWrite: null,
+            acceptBase: null,
+            saved: undefined,
+            result: { botId: bot.botId, revision: bot.revision },
+            lastRefusal: null,
+            acceptedBy: 'person',
+          }),
+        );
+      });
+    },
+
     async undo(proposalId) {
       requireEnabled();
       // Serialized with every accept, so none interleaves with its writes.
@@ -1591,7 +1657,7 @@ export function newBotProposalNoticeId(): string {
  * The daemon and Electron's fallback both answer through this.
  */
 export async function runBotProposalAnswer(
-  service: Pick<BotProposalService, 'accept' | 'decline' | 'undo'>,
+  service: Pick<BotProposalService, 'accept' | 'decline' | 'setUp' | 'undo'>,
   params: Exclude<BotProposalAnswerParams, { answer: 'set_always_allow' }>,
 ): Promise<BotProposalAnswerResult['error']> {
   try {
@@ -1603,6 +1669,9 @@ export async function runBotProposalAnswer(
         break;
       case 'decline':
         await service.decline(params.proposalId);
+        break;
+      case 'set_up':
+        await service.setUp(params.proposalId);
         break;
       case 'undo':
         await service.undo(params.proposalId);

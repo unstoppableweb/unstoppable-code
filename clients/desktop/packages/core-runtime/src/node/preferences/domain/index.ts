@@ -1,3 +1,4 @@
+export { decideBotStartModel } from './bot-start-model';
 export {
   DEFAULT_CLOSE_TO_TRAY,
   DEFAULT_DOMAIN_PREFERENCES,

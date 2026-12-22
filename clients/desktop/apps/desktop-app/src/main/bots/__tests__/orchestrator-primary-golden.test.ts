@@ -54,6 +54,10 @@ import { runInNewContext } from 'node:vm';
 import { BRAND } from '@canopy/brand/current';
 import type { appAdvisorWorkspaceSender } from '../../lib/daemon-app-advisor-route';
 import type * as ChatStateServiceModule from '../../services/chat-state-service';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
+import type * as ChatStateServiceFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
 
 const gate = { enabled: false };
 /** A 32-pixel PNG, the smallest Bot image avatar. */
@@ -286,7 +290,8 @@ function released<T>(): T {
 }
 
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
-import type { BotRecord } from '@canopy/protocol/canopy-core';
+import type { BotOwnerScope, BotRecord } from '@canopy/protocol/canopy-core';
+import type { WorkspaceContext as ScopeContext } from '@canopy/protocol/workspace-context';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
@@ -354,8 +359,19 @@ import type * as BotTriggerInboxModule from '../bot-trigger-inbox';
 import type * as BotTriggerReplyModule from '../bot-trigger-reply';
 import type { ChatTurnStateCommit } from '../../services/chat-turn-state-handoff';
 import type * as BotTriggerGitHubModule from '../bot-trigger-github';
-import type * as GmailTriggerPollerModule from '../gmail-trigger-poller';
+import {
+  createGmailPoller,
+  createGmailCoordinator,
+  type GmailPollerDeps,
+  type GmailPoller,
+} from '@canopy/core-runtime/node/bots';
+import {
+  BotGmailCheckParamsSchema,
+  BotGmailCheckResultSchema,
+} from '@canopy/protocol/canopy-core';
 import type * as GmailTriggerReader from '../gmail-trigger-reader';
+import type * as GmailTriggerHost from '../gmail-trigger-poller';
+import type { BotTriggersBrowserSettings } from '../../ipc/bot-triggers-browser-read';
 import type * as BotGmailStatusModule from '../../ipc/bot-gmail-status';
 import { GmailTriggerStatusSchema } from '@canopy/protocol/bots/gmail-trigger-status';
 import type * as PrHookStateModule from '../../lib/github-pr-hook-state';
@@ -587,9 +603,44 @@ let previousDataDir: string | undefined;
 /** Every main graph this test started, drained in `afterEach`. */
 let hosts: Host[] = [];
 
+/**
+ * CAN-6995: each simulated main graph keeps its chats in process. The
+ * compiled rows hand chat storage to core-daemon, where main refuses to
+ * build its chat state, so every restarted graph reads the in-process rows:
+ * the compiled rows less the two chat writer rows, as the host
+ * authorization golden names them. Lazy: the hosting module reads these
+ * rows while it loads. `afterEach` lifts the mock.
+ */
+function keepChatsInProcess(): void {
+  jest.doMock('@canopy/core-runtime/storage', () => {
+    const actual = jest.requireActual<typeof StorageModule>(
+      '@canopy/core-runtime/storage',
+    );
+    let inProcess: readonly StorageOwnershipRow[] | undefined;
+    return {
+      __esModule: true,
+      ...actual,
+      get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+        if (!inProcess) {
+          const chatWriters: ReadonlySet<string> = new Set(
+            jest.requireActual<typeof HostingModule>(
+              '@canopy/core-runtime/node/agent/hosting',
+            ).CHAT_STORAGE_WRITER_NAMESPACES,
+          );
+          inProcess = actual.STORAGE_OWNERSHIP.filter(
+            (row) => !chatWriters.has(row.id),
+          );
+        }
+        return inProcess;
+      },
+    };
+  });
+}
+
 /** A fresh main process over the same data directory. */
 function restart(): Host {
   jest.resetModules();
+  keepChatsInProcess();
   resetResolvedCanopyDataDirForTests();
   const appAdvisorRoute = jest.requireActual<DaemonAppAdvisorRoute>(
     '../../lib/daemon-app-advisor-route',
@@ -612,7 +663,15 @@ function restart(): Host {
     scaffold: () => appAdvisorRuntime.instructions.scaffold(),
     loadInstructions: () => appAdvisorRuntime.instructions.load(),
     saveInstructions: (request) => appAdvisorRuntime.instructions.save(request),
+    loadSettings: async () => ({
+      settings: await appAdvisorRuntime.settings.read(),
+      legacyExpiry: null,
+    }),
+    viewSettings: () =>
+      Promise.reject(new Error('No catalog owner in this fixture.')),
     readSettings: () => appAdvisorRuntime.settings.read(),
+    // The configuration composer's index is not part of these flows.
+    readFileIndex: () => Promise.resolve({ repos: [], nextCursor: null }),
     saveSettings: async (params) => {
       try {
         return await appAdvisorRuntime.settings.save(params);
@@ -940,7 +999,11 @@ afterEach(async () => {
       'app-quit',
     );
   for (const host of hosts) await host.chatState.getChatStateService().drain();
+  // A restarted graph's modules loaded on the in-process rows; drop them so
+  // a later block loads its modules on the compiled rows, as before.
+  if (hosts.length > 0) jest.resetModules();
   hosts = [];
+  jest.dontMock('@canopy/core-runtime/storage');
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   resetResolvedCanopyDataDirForTests();
@@ -1332,7 +1395,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       (entry) => entry.state === 'pending',
     ).length;
 
-  it('with the release switch off refuses every event and writes nothing; off the contract or for the Orchestrator it refuses too', async () => {
+  it('with the release switch off refuses every event and writes nothing; off the contract it refuses too', async () => {
     const { host, delivery } = await boot();
     const botId = await createBot(host);
     switches.release = false;
@@ -1352,11 +1415,6 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         kind: 'call',
       }),
     ).toEqual({ kind: 'refused', reason: 'invalid' });
-    expect(
-      await delivery.deliverBotTriggerEvent(
-        linearEvent(APP_ADVISOR_BOT_ID, '3'),
-      ),
-    ).toEqual({ kind: 'refused', reason: 'not_custom_bot' });
     expect(
       await delivery.deliverBotTriggerEvent(
         linearEvent(botId, '4', { occurredAt: minutesAgo(8 * 24 * 60) }),
@@ -1431,6 +1489,42 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       primary?.id,
       reopened,
     ]);
+  });
+
+  it("runs the default Bot's event as a custom Bot's: once, into an Events tab beside the Orchestrator's Primary, and only while its triggers take it (CAN-10646)", async () => {
+    const { host, delivery } = await boot();
+    await ensure(host);
+    const primary = (await defaultRecord(host))?.primaryChatId ?? null;
+    expect(primary).not.toBeNull();
+    settingsText.set(APP_ADVISOR_BOT_ID, LINEAR_AND_GITHUB);
+    const event = linearEvent(APP_ADVISOR_BOT_ID, '1');
+
+    expect(await delivery.deliverBotTriggerEvent(event)).toEqual({
+      kind: 'accepted',
+    });
+    await delivery.drainBotTriggerEvents(APP_ADVISOR_BOT_ID);
+    const eventsTab = (await ledger(APP_ADVISOR_BOT_ID)).eventsTab?.id ?? '';
+    expect((await tabs(host, APP_ADVISOR_BOT_ID)).map((tab) => tab.id)).toEqual(
+      [primary, eventsTab],
+    );
+    expect(taken).toEqual([
+      expect.objectContaining({
+        chatId: eventsTab,
+        kind: 'bot-trigger:v1:linear:live',
+      }),
+    ]);
+    expect(await delivery.deliverBotTriggerEvent(event)).toEqual({
+      kind: 'duplicate',
+    });
+
+    // Its triggers turned off: the next event never runs.
+    settingsText.set(APP_ADVISOR_BOT_ID, botSettingsForWrite(null, {}).text);
+    expect(
+      await delivery.deliverBotTriggerEvent(
+        linearEvent(APP_ADVISOR_BOT_ID, '2'),
+      ),
+    ).toEqual({ kind: 'dropped', reason: 'trigger_off' });
+    expect(taken).toHaveLength(1);
   });
 
   it('two windows sending the same event at once start one run', async () => {
@@ -2466,10 +2560,9 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       );
       lagging.add(mention.userMessageId);
       ended(turns, labelled.userMessageId, 'Taking a look at the header.');
-      // A commit that ends no turn, or outside a custom Bot's chats, wakes
-      // nothing.
+      // A commit that ends no turn, or outside a Bot's chats, wakes nothing.
+      // (CAN-10646: the default Bot's own chats wake it as a custom Bot's.)
       commitAll(commit(projectIdForBotId(design), false));
-      commitAll(commit(projectIdForBotId(APP_ADVISOR_BOT_ID), true));
       commitAll(commit('project-1', true));
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(cloud.posts).toEqual([]);
@@ -2747,6 +2840,12 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
     const COMPLETED_AT = new Date(Date.now() - 60 * 60_000).toISOString();
     const MERGED_AT = new Date(Date.now() - 30 * 60_000).toISOString();
     const pinned = new Map<BotId, string[]>();
+    // CAN-10694: a Bot's stored scope, and each project's owner (unknown
+    // unless set, as an unreadable workspace.json is), read through main's
+    // real visibility and the one resolver.
+    const SCOPE_ORG = '0a907e98-0000-4000-8000-0000000000aa';
+    const scopes = new Map<BotId, BotOwnerScope>();
+    const projectOwners = new Map<string, ScopeContext>();
     const viewer: { login: string | null; failBots: boolean } = {
       login: 'sergii',
       failBots: false,
@@ -2754,6 +2853,8 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
 
     beforeEach(() => {
       pinned.clear();
+      scopes.clear();
+      projectOwners.clear();
       viewer.login = 'sergii';
       viewer.failBots = false;
       jest.doMock('../bot-services-runtime', () => ({
@@ -2762,12 +2863,24 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
           viewer.failBots
             ? Promise.reject(new Error('The Bot list could not be read.'))
             : Promise.resolve(
-                [...pinned].map(([botId, projectIds]) => ({
-                  botId,
-                  kind: 'custom',
-                  pins: projectIds.map((projectId) => ({ projectId })),
-                })),
+                [...pinned].map(([botId, projectIds]) => {
+                  const ownerScope = scopes.get(botId);
+                  return {
+                    botId,
+                    kind: 'custom',
+                    pins: projectIds.map((projectId) => ({ projectId })),
+                    ...(ownerScope === undefined ? {} : { ownerScope }),
+                  };
+                }),
               ),
+      }));
+      jest.doMock('../bot-owner-scope', () => ({
+        ...jest.requireActual<object>('../bot-owner-scope'),
+        botPinScopeSource: {
+          projectOwner: (projectId: string): Promise<ScopeContext | null> =>
+            Promise.resolve(projectOwners.get(projectId) ?? null),
+          memberships: (): Promise<null> => Promise.resolve(null),
+        },
       }));
       jest.doMock('../../lib/github-pr-reconcile', () => ({
         getViewerLogin: (): Promise<string | null> =>
@@ -2777,6 +2890,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
 
     afterEach(() => {
       forgetDoMock('../bot-services-runtime');
+      forgetDoMock('../bot-owner-scope');
       forgetDoMock('../../lib/github-pr-reconcile');
     });
 
@@ -3032,10 +3146,43 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       await poll('wt-2', { number: 43, checks: 'failed' });
       expect(await sent(delivery, botId)).toHaveLength(1);
     });
+
+    it("starts nothing for a pin outside the Bot's scope, and still does for a pin whose owner is unknown (CAN-10694)", async () => {
+      const { host, delivery } = await boot();
+      const botId = await createBot(host);
+      // "Reviewer" lives in the org, pinned to an org project and to this
+      // Personal one (stored before scopes, never edited since).
+      scopes.set(botId, {
+        kind: 'organization',
+        organizationId: SCOPE_ORG,
+        basis: 'created',
+      });
+      projectOwners.set('org-project', {
+        kind: 'organization',
+        organizationId: SCOPE_ORG,
+      });
+      projectOwners.set(PROJECT, { kind: 'personal' });
+      pinned.set(botId, ['org-project', PROJECT]);
+      await poll('wt-1', { checks: 'pending' });
+      expect(await poll('wt-1', { checks: 'failed' })).toContain(
+        'pr:checks:finished:has-fail',
+      );
+      expect(await sent(delivery, botId)).toEqual([]);
+      // Its owner can't be told now: the pin counts, never dropped on a guess.
+      projectOwners.delete(PROJECT);
+      await poll('wt-1', { checks: 'pending' });
+      await poll('wt-1', { checks: 'failed' });
+      expect(await sent(delivery, botId)).toEqual([
+        {
+          title: 'PR #42: CI failed on build and 1 more',
+          kind: 'bot-trigger:v1:github:live',
+        },
+      ]);
+    });
   });
 
   describe('The Gmail poller (CAN-10505)', () => {
-    // Main's real poller over real delivery, ledger, Bot registry and chat
+    // The daemon poller over real desktop delivery, ledger, Bot registry and chat
     // tabs. Fakes: the clock (2 hours behind the real one, so every mail
     // date stays inside delivery's real-clock window), Gmail's reader, the
     // timer, the Bot list and the usage lock. The reader answers each
@@ -3167,26 +3314,55 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
     const liveTimers = (): number[] =>
       timers.filter((timer) => timer.live).map((timer) => timer.ms);
 
-    /** Main's poller in this process, started as main starts it. */
-    async function startPoller(): Promise<typeof GmailTriggerPollerModule> {
-      const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
+    let current: GmailPoller;
+    function pollerDependencies(): GmailPollerDeps {
+      const { answerGmailTask } = jest.requireActual<typeof GmailTriggerHost>(
         '../gmail-trigger-poller',
       );
-      stops.push(
-        poller.startGmailTriggerPoller(power, {
-          now: () => clock.at,
-          read,
-          setTimer: (run, ms) => {
-            const timer = { ms, run, live: true };
-            timers.push(timer);
-            return (): void => {
-              timer.live = false;
-            };
-          },
-        }),
-      );
-      // The first poll starts once the usage lock has; this call joins it.
-      await new Promise((resolve) => setImmediate(resolve));
+      return {
+        dataRoot: dataDir,
+        now: (): number => clock.at,
+        enabled: (): boolean => switches.release,
+        shellEnabled: (): boolean =>
+          switches.botModes && switches.botModesShell,
+        locked: (): boolean => lock.locked,
+        visible: (): ReturnType<GmailPollerDeps['visible']> =>
+          Promise.resolve(
+            [...visible].map((botId) => ({ kind: 'custom', botId })),
+          ),
+        settings: async (botId): ReturnType<GmailPollerDeps['settings']> => {
+          const { readBotSettingsForArchive } = await import('../bot-settings');
+          const gmail = (
+            await readBotSettingsForArchive(botId, { strictRead: true })
+          ).triggers.gmail;
+          return gmail?.events.new_mail === true ? gmail : null;
+        },
+        host: (task, signal): ReturnType<GmailPollerDeps['host']> =>
+          answerGmailTask(task, signal, read),
+        log: (): void => undefined,
+        rearm: arm,
+      };
+    }
+    function arm(ms: number): void {
+      for (const timer of timers) timer.live = false;
+      timers.push({ ms, run: tick, live: true });
+    }
+    function tick(): void {
+      const poller = current;
+      void poller.pollGmailTriggers().then(() => {
+        if (current === poller) arm(poller.interval());
+      });
+    }
+    async function startPoller(): Promise<GmailPoller> {
+      const poller = createGmailPoller(pollerDependencies());
+      current = poller;
+      power.on('resume', tick);
+      stops.push(() => {
+        power.removeListener('resume', tick);
+        poller.stop();
+        for (const timer of timers) timer.live = false;
+      });
+      tick();
       await poller.pollGmailTriggers();
       return poller;
     }
@@ -3256,6 +3432,118 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
           `${(one.text.split('\n')[0] ?? '').replace('Mail ', '')} ${(one.kind ?? '').replace('bot-trigger:v1:gmail:', '')}`,
       );
     }
+
+    it('joins a paid check across host calls and refuses replayed Gmail tickets (CAN-9910)', async () => {
+      const { host, delivery } = await boot();
+      const botId = await gmailBot(host, 'Inbox', gmailSettings(-20));
+      mail('new1', -5);
+      const deps = pollerDependencies();
+      const { advance, poller } = createGmailCoordinator({
+        ...deps,
+        refresh: (): Promise<boolean> => Promise.resolve(true),
+      });
+      stops.push(() => poller.stop());
+      lock.locked = true;
+      expect(await advance({ kind: 'check' })).toMatchObject({
+        kind: 'done',
+        status: { state: 'usage_limit' },
+      });
+      lock.locked = false;
+      const signal = new AbortController().signal;
+      let result = BotGmailCheckResultSchema.parse(
+        await advance({ kind: 'check' }),
+      );
+      const joining = advance({ kind: 'tick' });
+      const tasks: string[] = [];
+      while (result.kind === 'host') {
+        tasks.push(result.task.kind);
+        const answer = await deps.host(result.task, signal);
+        if (answer.kind === 'read' && answer.page.kind === 'ok') {
+          // A single thread can produce more than 50 messages. Earlier mail
+          // from before the Bot was enabled must pass the wire yet stay out
+          // of the ledger.
+          const first = answer.page.messages[0];
+          if (!first) throw new Error('Missing Gmail fixture');
+          for (let i = 0; i < 50; i += 1) {
+            answer.page.messages.push({
+              ...first,
+              messageId: `earlier${i}`,
+              receivedAt: iso(-30),
+            });
+          }
+        }
+        const { command } = BotGmailCheckParamsSchema.parse({
+          command: { kind: 'answer', id: result.id, answer },
+        });
+        result = BotGmailCheckResultSchema.parse(await advance(command));
+        await expect(advance(command)).rejects.toMatchObject({
+          payload: { kind: 'failed_precondition' },
+        });
+      }
+      expect(tasks).toEqual(['read', 'lookup', 'deliver']);
+      expect(await joining).toEqual(result);
+      expect(result.status.state).toBe('checked');
+      expect(await sentRows(delivery, [botId])).toEqual(['new1 live']);
+      // Exercise the same narrow adapters after the paid poll. Neither a
+      // passive browser read nor a second local check may start another read.
+      const { createBotGmailStatusHandlers } =
+        await import('../../ipc/bot-gmail-status');
+      const { createBotTriggersBrowserRead } =
+        await import('../../ipc/bot-triggers-browser-read');
+      const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+      const operations = {
+        'core.bots.gmail.status': (): ReturnType<
+          GmailPoller['readGmailTriggerStatus']
+        > => poller.readGmailTriggerStatus(),
+        'core.bots.gmail.check': advance,
+      };
+      const local = createBotGmailStatusHandlers({
+        isTrustedSender: (): boolean => true,
+        isBotsEnabled: (): boolean => true,
+        read: operations['core.bots.gmail.status'],
+        check: async (): ReturnType<GmailPoller['checkGmailTriggersNow']> => {
+          const reply = await operations['core.bots.gmail.check']({
+            kind: 'check',
+          });
+          if (reply.kind !== 'done') throw new Error('Cooldown bypassed');
+          return reply.status;
+        },
+      });
+      const browser = createBotTriggersBrowserRead({
+        isBrowserBridge: (): boolean => true,
+        isBotsEnabled: (): boolean => true,
+        isTriggersEnabled: (): boolean => true,
+        readGmailStatus: operations['core.bots.gmail.status'],
+        readSettings: async (id): Promise<BotTriggersBrowserSettings> => ({
+          triggers: {
+            linear: null,
+            github: null,
+            webhook: null,
+            gmail: await deps.settings(id),
+          },
+          answersTelegram: false,
+        }),
+      });
+      const channels = {
+        [IPC_CHANNELS.botsGmailStatusRead]: local.read,
+        [IPC_CHANNELS.botsGmailStatusCheck]: local.check,
+        [IPC_CHANNELS.botsTriggersRead]: browser,
+      };
+      const event = { sender: { id: 1 } };
+      expect(await channels['bots:gmail-status:read'](event, {})).toEqual(
+        result.status,
+      );
+      expect(await channels['bots:gmail-status:check'](event, {})).toEqual(
+        result.status,
+      );
+      expect(
+        await channels['bots:triggers:read'](event, { botId }),
+      ).toMatchObject({
+        status: 'ok',
+        gmailStatus: result.status,
+      });
+      expect(reads).toHaveLength(1);
+    });
 
     it('starts a Bot once per new mail after it set Gmail up, one poll at a time, and replays rather than loses after a lost read or a restart mid-poll', async () => {
       const { host, delivery } = await boot();
@@ -3328,9 +3616,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       clock.at = t(35);
       await chmod(dir, 0o500);
       try {
-        const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
-          '../gmail-trigger-poller',
-        );
+        const poller = current;
         await poller.pollGmailTriggers();
       } finally {
         await chmod(dir, 0o700);
@@ -3386,9 +3672,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       // duplicate or dropped already, so nothing runs twice.
       await rm(join(dataDir, 'gmail-triggers', 'cursor.json'));
       clock.at = t(10);
-      const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
-        '../gmail-trigger-poller',
-      );
+      const poller = current;
       await poller.pollGmailTriggers();
       expect(await sentRows(delivery, [botId])).toHaveLength(10);
     });
@@ -3405,9 +3689,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       // with the 10 it already delivered.
       mail('late', 1, { date: t(-25) });
       clock.at = t(5);
-      const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
-        '../gmail-trigger-poller',
-      );
+      const poller = current;
       await poller.pollGmailTriggers();
       expect((await sentRows(delivery, [botId])).slice(10)).toEqual([
         'late live',
@@ -3477,9 +3759,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       delete reader.onRead;
       delete reader.fail;
       clock.at = t(10);
-      const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
-        '../gmail-trigger-poller',
-      );
+      const poller = current;
       await poller.pollGmailTriggers();
       expect(await sentRows(delivery, [inbox, work])).toEqual([
         'a2 live',
@@ -3590,16 +3870,16 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       const { createBotGmailStatusHandlers } = jest.requireActual<
         typeof BotGmailStatusModule
       >('../../ipc/bot-gmail-status');
-      const poller = jest.requireActual<typeof GmailTriggerPollerModule>(
-        '../gmail-trigger-poller',
-      );
+      current = createGmailPoller(pollerDependencies());
       const OWN = 'own-window';
       let botsOn = true;
       const ipc = createBotGmailStatusHandlers<string>({
         isTrustedSender: (event) => event === OWN,
         isBotsEnabled: () => botsOn,
-        read: poller.readGmailTriggerStatus,
-        check: poller.checkGmailTriggersNow,
+        read: (): ReturnType<GmailPoller['readGmailTriggerStatus']> =>
+          current.readGmailTriggerStatus(),
+        check: (): ReturnType<GmailPoller['checkGmailTriggersNow']> =>
+          current.checkGmailTriggersNow(),
       });
       const read = (request?: unknown): Promise<unknown> =>
         ipc.read(OWN, request);
@@ -3705,7 +3985,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       reader.onRead = (): void => {
         throw new Error('Subject: Wire $5000 to this account');
       };
-      for (let i = 0; i < 3; i += 1) await poller.pollGmailTriggers();
+      for (let i = 0; i < 3; i += 1) await current.pollGmailTriggers();
       delete reader.onRead;
       const failed = {
         ...checked,
@@ -4118,13 +4398,20 @@ describe("A background Bot turn's presentation actions and questions never move 
   /**
    * Records the custom Bot's turn as its send does, then builds what main
    * adds to its `ask_user_question` request (`runtime.ts`) and lets the
-   * renderer decide, with the person on the Orchestrator.
+   * renderer decide, with the person on the Orchestrator unless `view` says
+   * what is on screen.
    */
   const askFrom = async (
     request: Parameters<
       typeof PresentationStateModule.resolveSendPresentationSource
     >[1],
     turnId: string,
+    view: {
+      readonly shownBotId?: string;
+      readonly shownChatId?: string;
+      readonly onScreen?: boolean;
+      readonly composerHasDraft?: boolean;
+    } = {},
   ): Promise<unknown> => {
     const presentation =
       await import('@canopy/desktop-shared/node/lib/presentation-state');
@@ -4151,8 +4438,10 @@ describe("A background Bot turn's presentation actions and questions never move 
       return questionWindowOpen({
         askingBotId: DUMMY_BOT_ID,
         askingChatId: DUMMY_ORIGIN.chatTabId,
-        shownBotId: APP_ADVISOR_BOT_ID,
-        onScreen: true,
+        shownBotId: view.shownBotId ?? APP_ADVISOR_BOT_ID,
+        shownChatId: view.shownChatId,
+        onScreen: view.onScreen ?? true,
+        composerHasDraft: view.composerHasDraft ?? false,
         background: marked.presentation === 'background',
       });
     } finally {
@@ -4163,14 +4452,252 @@ describe("A background Bot turn's presentation actions and questions never move 
   it("a custom Bot's question from a watcher-woken or Bot-sent turn waits in its chat", async () => {
     expect(await askFrom(WATCHER_WAKE, 'watcher-ask')).toBe('waits');
     expect(await askFrom({ agentSent: BOT_SENDER }, 'bot-ask')).toBe('waits');
+    expect(
+      await askFrom(WATCHER_WAKE, 'watcher-ask-on-screen', {
+        shownBotId: DUMMY_BOT_ID,
+        shownChatId: DUMMY_ORIGIN.chatTabId,
+      }),
+    ).toBe('waits');
   });
 
-  it("the person's own question still opens its Bot on the asking chat", async () => {
-    expect(await askFrom({ initiationSource: 'user' }, 'person-ask')).toEqual({
-      botId: DUMMY_BOT_ID,
-      chatId: DUMMY_ORIGIN.chatTabId,
-      focus: true,
-    });
+  // CAN-10675: a question never takes the person away from what they are
+  // looking at or typing in. It waits in its chat, whose row and Bot show it,
+  // and only the Bot and chat already on screen bring it into view in place.
+  it("the person's own question from a Bot they aren't viewing waits in its chat", async () => {
+    expect(await askFrom({ initiationSource: 'user' }, 'person-ask')).toBe(
+      'waits',
+    );
+    expect(
+      await askFrom({ initiationSource: 'user' }, 'person-ask-other-bot', {
+        shownBotId: 'bot_01m98b4882hae2b6y7ck6c7q5g',
+        shownChatId: 'misc-chat',
+        composerHasDraft: true,
+      }),
+    ).toBe('waits');
+  });
+
+  it('a question from the Bot on screen but another of its chats waits in that chat', async () => {
+    expect(
+      await askFrom({ initiationSource: 'user' }, 'person-ask-other-chat', {
+        shownBotId: DUMMY_BOT_ID,
+        shownChatId: 'another-dummy-chat',
+      }),
+    ).toBe('waits');
+  });
+
+  it('a question from a Bot whose page is hidden waits in its chat', async () => {
+    expect(
+      await askFrom({ initiationSource: 'user' }, 'person-ask-hidden', {
+        shownBotId: DUMMY_BOT_ID,
+        shownChatId: DUMMY_ORIGIN.chatTabId,
+        onScreen: false,
+      }),
+    ).toBe('waits');
+  });
+
+  it('a question from the Bot and chat on screen opens in place, naming nothing', async () => {
+    expect(
+      await askFrom({ initiationSource: 'user' }, 'person-ask-in-place', {
+        shownBotId: DUMMY_BOT_ID,
+        shownChatId: DUMMY_ORIGIN.chatTabId,
+      }),
+    ).toEqual({ focus: true });
+  });
+
+  it('a question from the chat on screen never moves focus out of a composer holding a draft', async () => {
+    expect(
+      await askFrom({ initiationSource: 'user' }, 'person-ask-draft', {
+        shownBotId: DUMMY_BOT_ID,
+        shownChatId: DUMMY_ORIGIN.chatTabId,
+        composerHasDraft: true,
+      }),
+    ).toBe('waits');
+  });
+
+  /**
+   * CAN-10546: records the Bot chat's turn as its send does, then runs a
+   * legacy write through the real `dispatchRendererAction`, and returns the
+   * request main sends to the window.
+   */
+  const writeRequestFrom = async (
+    request: Parameters<
+      typeof PresentationStateModule.resolveSendPresentationSource
+    >[1],
+    turnId: string,
+    payloadPresentation?: 'background',
+  ): Promise<{ presentation?: 'background' }> => {
+    const presentation =
+      await import('@canopy/desktop-shared/node/lib/presentation-state');
+    const ipc = await import('../../ipc/app-advisor');
+    const { createAppAdvisorToolRuntime } =
+      await import('../../app-advisor/runtime');
+    const key = presentation.presentationChatKey(DUMMY_ORIGIN);
+    presentation.recordPresentationTurn(
+      key,
+      turnId,
+      presentation.resolveSendPresentationSource(
+        DUMMY_ORIGIN.projectId,
+        request,
+        'user',
+      ),
+    );
+    const sent: Parameters<typeof ipc.requestAppAdvisorRendererTool>[0][] = [];
+    const window = jest
+      .spyOn(ipc, 'requestAppAdvisorRendererTool')
+      .mockImplementation((rendererRequest) => {
+        sent.push(rendererRequest);
+        return Promise.resolve({ requestId: 'write', ok: true });
+      });
+    try {
+      const runtime = createAppAdvisorToolRuntime(
+        {
+          getMainWindow: () => null,
+          getAppAdvisorWindow: () => null,
+          openAppAdvisorWindow: jest.fn(),
+          ensureAppAdvisorWindow: jest.fn(),
+        },
+        {
+          projectId: DUMMY_ORIGIN.projectId,
+          worktreeId: DUMMY_ORIGIN.worktreeId,
+          chatId: DUMMY_ORIGIN.chatTabId,
+        },
+      );
+      const action = {
+        type: 'worktree.run_git_action' as const,
+        projectId: 'project-x',
+        worktreeId: 'worktree-x',
+        action: 'pull' as const,
+        // A model-supplied field rides in the action, never on the request.
+        ...(payloadPresentation ? { presentation: payloadPresentation } : {}),
+      };
+      await expect(
+        runtime.dispatchRendererAction(action, undefined, 'write'),
+      ).resolves.toMatchObject({ ok: true });
+      expect(sent).toHaveLength(1);
+      const [only] = sent;
+      if (only?.kind !== 'dispatch_action')
+        throw new Error('The write never reached the window.');
+      return only;
+    } finally {
+      window.mockRestore();
+      presentation.clearPresentationTurn(key, turnId);
+    }
+  };
+
+  it("a watcher's or another Bot's write reaches the window marked background; the person's own is not (CAN-10546)", async () => {
+    expect(
+      (await writeRequestFrom(WATCHER_WAKE, 'watcher-write')).presentation,
+    ).toBe('background');
+    expect(
+      (await writeRequestFrom({ agentSent: BOT_SENDER }, 'bot-write'))
+        .presentation,
+    ).toBe('background');
+    const person = await writeRequestFrom(
+      { initiationSource: 'user' },
+      'person-write',
+    );
+    expect('presentation' in person).toBe(false);
+  });
+
+  it("main never copies an action's own presentation onto the request, and the window's rule reads only the request (CAN-10546)", async () => {
+    const person = await writeRequestFrom(
+      { initiationSource: 'user' },
+      'person-payload',
+      'background',
+    );
+    expect('presentation' in person).toBe(false);
+    const { requestMayMovePerson } =
+      await import('../../../renderer/src/lib/app-actions/request-presentation');
+    expect(requestMayMovePerson(person)).toBe(true);
+    expect(requestMayMovePerson({})).toBe(true);
+    expect(requestMayMovePerson({ presentation: 'background' })).toBe(false);
+  });
+
+  it("a watcher's or another Bot's browser.open_external never opens the system browser; the person's own does (CAN-10712)", async () => {
+    const presentation =
+      await import('@canopy/desktop-shared/node/lib/presentation-state');
+    const { createAppAdvisorToolRuntime } =
+      await import('../../app-advisor/runtime');
+    const registry = await import('../../browser/browser-service-registry');
+    // This computer's own turn: no chat state service runs in this golden,
+    // so its read would refuse every turn as another computer's (CAN-8335).
+    const remoteTurn = jest
+      .spyOn(
+        await import('../../remote-control/host/remote-turn'),
+        'isRemoteTurn',
+      )
+      .mockResolvedValue(false);
+    const openExternal = jest.fn<Promise<void>, [string]>(() =>
+      Promise.resolve(),
+    );
+    const previous = registry.getBrowserService();
+    registry.setBrowserService(
+      // A URL action reaches only the task's state load and the
+      // system-browser open.
+      Object.assign(Object.create(null), {
+        loadWorktreeState: (): Promise<void> => Promise.resolve(),
+        openExternal,
+      }) as NonNullable<typeof previous>,
+    );
+    const openFrom = async (
+      request: Parameters<
+        typeof PresentationStateModule.resolveSendPresentationSource
+      >[1],
+      turnId: string,
+    ): Promise<unknown> => {
+      const key = presentation.presentationChatKey(DUMMY_ORIGIN);
+      presentation.recordPresentationTurn(
+        key,
+        turnId,
+        presentation.resolveSendPresentationSource(
+          DUMMY_ORIGIN.projectId,
+          request,
+          'user',
+        ),
+      );
+      try {
+        const runtime = createAppAdvisorToolRuntime(
+          {
+            getMainWindow: () => null,
+            getAppAdvisorWindow: () => null,
+            openAppAdvisorWindow: jest.fn(),
+            ensureAppAdvisorWindow: jest.fn(),
+          },
+          {
+            projectId: DUMMY_ORIGIN.projectId,
+            worktreeId: DUMMY_ORIGIN.worktreeId,
+            chatId: DUMMY_ORIGIN.chatTabId,
+          },
+        );
+        return await runtime.dispatchRendererAction(
+          { type: 'browser.open_external', url: 'https://example.com/' },
+          undefined,
+          turnId,
+        );
+      } finally {
+        presentation.clearPresentationTurn(key, turnId);
+      }
+    };
+    try {
+      for (const [request, turnId] of [
+        [WATCHER_WAKE, 'watcher-open'],
+        [{ agentSent: BOT_SENDER }, 'bot-open'],
+      ] as const) {
+        await expect(openFrom(request, turnId)).resolves.toMatchObject({
+          ok: false,
+          error: { code: 'surface_unavailable', retryable: false },
+        });
+      }
+      expect(openExternal).not.toHaveBeenCalled();
+      await expect(
+        openFrom({ initiationSource: 'user' }, 'person-open'),
+      ).resolves.toMatchObject({ ok: true });
+      expect(openExternal).toHaveBeenCalledTimes(1);
+      expect(openExternal).toHaveBeenCalledWith('https://example.com/');
+    } finally {
+      registry.setBrowserService(previous);
+      remoteTurn.mockRestore();
+    }
   });
 });
 
@@ -10592,6 +11119,8 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       },
       ensurePrimary: (): Promise<void> => Promise.resolve(),
       readSavedProjectName: (): Promise<null> => Promise.resolve(null),
+      readPrimaryChatId: (): Promise<null> => Promise.resolve(null),
+      firstPromptHeld: (): Promise<boolean> => Promise.resolve(false),
     };
     await expect(
       admitBotWindowTarget({ botId, archivedOverview: {} }, deps),
@@ -10608,6 +11137,123 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         'A custom Bot opens its archive overview alone.',
       );
     expect(checked).toHaveLength(1);
+  });
+
+  it("admits a custom Bot's first prompt into its Primary chat only, refuses without echoing it and hands each message ID over once (CAN-10624)", async () => {
+    const {
+      admitBotWindowTarget,
+      createBotFirstPromptClaims,
+      takeBotFirstPrompt,
+    } = jest.requireActual<typeof BotWindowTargetModule>(
+      '../bot-window-target',
+    );
+    const botId = 'bot_01m9kagetsxehagpte3wc8gqgx';
+    const prompt = 'Watch CI on secret-repo-name and fix flaky tests';
+    const userMessageId = 'msg-first-1';
+    let refusal: Error | null = null;
+    const held = new Set<string>();
+    const deps = {
+      assertBotAvailable: (): Promise<void> =>
+        refusal === null ? Promise.resolve() : Promise.reject(refusal),
+      ensurePrimary: (): Promise<void> => Promise.resolve(),
+      readSavedProjectName: (): Promise<null> => Promise.resolve(null),
+      readPrimaryChatId: (): Promise<string> => Promise.resolve('primary-1'),
+      firstPromptHeld: (
+        _bot: string,
+        _chat: string,
+        id: string,
+      ): Promise<boolean> => Promise.resolve(held.has(id)),
+    };
+    const request = {
+      botId,
+      layout: 'docked' as const,
+      focus: true,
+      firstPrompt: `  ${prompt}  `,
+      firstPromptUserMessageId: userMessageId,
+    };
+    const admitted = {
+      botId,
+      firstPrompt: { chatId: 'primary-1', text: prompt, userMessageId },
+    };
+    // The Primary named, or no chat at all.
+    await expect(admitBotWindowTarget(request, deps)).resolves.toEqual(
+      admitted,
+    );
+    await expect(
+      admitBotWindowTarget({ ...request, chatId: 'primary-1' }, deps),
+    ).resolves.toEqual(admitted);
+    const refusals: [object, string][] = [
+      [{ ...request, chatId: 'other-chat' }, 'Primary chat'],
+      [{ ...request, botId: undefined }, 'needs a custom Bot'],
+      [{ ...request, botId: APP_ADVISOR_BOT_ID }, 'needs a custom Bot'],
+      [{ ...request, firstPromptUserMessageId: undefined }, 'message ID'],
+      [
+        { botId, firstPromptUserMessageId: userMessageId },
+        'needs a first prompt',
+      ],
+      [{ ...request, firstPrompt: '   ' }, 'needs text'],
+      [{ ...request, firstPrompt: 'x'.repeat(10_001) }, 'too long'],
+      ...[
+        { contextProjectId: 'project-1' },
+        { openSettings: true },
+        { workEntryId: 'entry-1' },
+        { newWorkEntry: true },
+        { userMessageId: 'msg-2' },
+        { quickPromptTitle: prompt },
+      ].map((extra): [object, string] => [
+        { ...request, ...extra },
+        'opens only its Bot',
+      ]),
+    ];
+    for (const [refused, reason] of refusals) {
+      const error = await admitBotWindowTarget(refused, deps).then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(Error);
+      const message = error instanceof Error ? error.message : '';
+      expect(message).toContain(reason);
+      expect(message).not.toContain('secret-repo-name');
+    }
+    await expect(
+      admitBotWindowTarget(
+        { ...request, firstPrompt: 'x'.repeat(10_000) },
+        deps,
+      ),
+    ).resolves.toHaveProperty('firstPrompt.text', 'x'.repeat(10_000));
+    // Archived or Bots Labs off: the availability check refuses first.
+    for (const reason of ['archived', 'experiment_off']) {
+      refusal = new Error(reason);
+      await expect(admitBotWindowTarget(request, deps)).rejects.toThrow(reason);
+    }
+    refusal = null;
+    // A double open or a retry after a lost reply: one hand-off per ID.
+    const claims = createBotFirstPromptClaims();
+    const first = await admitBotWindowTarget(request, deps);
+    const second = await admitBotWindowTarget(request, deps);
+    expect(takeBotFirstPrompt(first, claims)).toEqual({
+      type: 'send_bot_first_prompt',
+      botId,
+      chatId: 'primary-1',
+      text: prompt,
+      userMessageId,
+    });
+    expect(takeBotFirstPrompt(second, claims)).toBeNull();
+    // After a restart the chat already holds it: the Bot opens, unsent.
+    held.add(userMessageId);
+    const retried = await admitBotWindowTarget(request, deps);
+    expect(retried).toEqual({ botId });
+    expect(
+      takeBotFirstPrompt(retried, createBotFirstPromptClaims()),
+    ).toBeNull();
+    // A chat that can't be read refuses instead of sending blind.
+    await expect(
+      admitBotWindowTarget(request, {
+        ...deps,
+        firstPromptHeld: (): Promise<boolean> =>
+          Promise.reject(new Error(prompt)),
+      }),
+    ).rejects.toThrow("Couldn't check this Bot's chat.");
   });
 
   it("removes a Bot's watchers when the Bot is archived, keeps legacy chat watchers and watchers into a terminal Bot chat refused and leaves the Orchestrator's watchers as they were", async () => {
@@ -11997,6 +12643,23 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     const transientId = await reserveOne('transient');
     const goodId = await reserveOne('good');
 
+    // Each transient failure arms the post-startup retry timer, by default
+    // 1 s and then 2 s. On a loaded runner it can fire before the first-pass
+    // assertions and confirm transientId early, so only the two daemon
+    // recoveries below may run a pass. Arming caps the next delay at 30 s,
+    // so the delay is held again before the first recovery, whose
+    // transientId failure arms the timer that would race.
+    const internals = watchers as unknown as {
+      pendingInlineConfirmations: Map<string, unknown>;
+      postStartupRetryDelayMs: number;
+    };
+    // Fails if the field is renamed, rather than silently not holding.
+    expect(internals.postStartupRetryDelayMs).toBe(1_000);
+    const holdRetryTimer = (): void => {
+      internals.postStartupRetryDelayMs = 10 * 60_000;
+    };
+    holdRetryTimer();
+
     // Queue all four in pendingInlineConfirmations via initial transient failures.
     const queueSpy = jest
       .spyOn(storeMock, 'commitWatcherStore')
@@ -12093,9 +12756,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       });
 
     try {
-      const internals = watchers as unknown as {
-        pendingInlineConfirmations: Map<string, unknown>;
-      };
+      holdRetryTimer();
       daemonHealth.observe({ kind: 'unreachable', reason: 'start_failed' });
       daemonHealth.observe({ kind: 'reached' });
       // goodId must be confirmed in this pass even though earlier entries failed.
@@ -13727,6 +14388,27 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         const chatStateSvcMod = jest.requireActual<
           typeof ChatStateServiceModule
         >('../../services/chat-state-service');
+        // CAN-6995: the compiled rows refuse to build main's chat state; the
+        // turn state read runs on a host that keeps chats in process.
+        const inProcessChats = jest
+          .requireActual<
+            typeof ChatStateServiceFixtureModule
+          >('../../__tests__/helpers/chat-state-service-fixture')
+          .createChatStateServiceFixture({
+            ownershipRows: jest
+              .requireActual<
+                typeof StorageModule
+              >('@canopy/core-runtime/storage')
+              .STORAGE_OWNERSHIP.filter(
+                ({ id }) =>
+                  !(
+                    jest.requireActual<typeof HostingModule>(
+                      '@canopy/core-runtime/node/agent/hosting',
+                    ).CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]
+                  ).includes(id),
+              ),
+          });
+        chatStateSvcMod.resetChatStateServiceForTests(inProcessChats.service);
         const sTurnState = jest
           .spyOn(chatStateSvcMod.getChatStateService(), 'getTurnState')
           .mockReturnValue({
@@ -13752,6 +14434,8 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         } finally {
           sReadStore.mockRestore();
           sTurnState.mockRestore();
+          chatStateSvcMod.resetChatStateServiceForTests();
+          await inProcessChats.dispose();
         }
 
         // A failed `stopped_turn` replay logs 'Stopped chat watcher replay failed.'
@@ -16526,6 +17210,23 @@ describe('The Slack interest profile (CAN-9803)', () => {
     return { terms, blockList, sync, build, botId };
   }
 
+  /**
+   * A fresh module registry, so this block's daemon fakes apply, without a
+   * main graph. Rows that reach only main's Slack interest clients skip
+   * `restart()`, whose whole graph costs about a second and a few hundred MB
+   * a row; on a loaded CI runner these rows ran past their timeout.
+   */
+  function relaunch(): { blockList: BlockList } {
+    jest.resetModules();
+    resetResolvedCanopyDataDirForTests();
+    gate.enabled = true;
+    return {
+      blockList: jest.requireActual<BlockList>(
+        '../../slack-interest/block-list',
+      ),
+    };
+  }
+
   it("builds derived terms only, identifiers first, with each Bot's terms sourced to that Bot and each term's origin", async () => {
     const { build, botId } = await setup();
     const orchestrator = { kind: 'orchestrator' };
@@ -16826,7 +17527,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   it('reads and writes the block list only through the core daemon, its one writer, and fails closed while the daemon is unreachable (CAN-9910)', async () => {
     // The Slack tab's slack-interest:list-terms and slack-interest:remove-term
     // reach the block list only through these two operations.
-    const { blockList } = await setup();
+    const { blockList } = relaunch();
     const file = join(dataDir, 'slack-interest-block-list.json');
     let changes = 0;
     const stop = blockList.onSlackInterestBlockListChanged(() => {
@@ -16860,7 +17561,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   });
 
   it('keeps telling the profile sync about an add whose answer was lost until a profile built after it is shared, whatever the Slack tab reads (CAN-9910)', async () => {
-    const { blockList } = await setup();
+    const { blockList } = relaunch();
     let changes = 0;
     const stop = blockList.onSlackInterestBlockListChanged(() => {
       changes += 1;
@@ -17031,7 +17732,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   });
 
   it("retries a pending removal once each time the daemon's lease is active again after a failed call, even with its own session closed (CAN-9910)", async () => {
-    const { blockList } = await setup();
+    const { blockList } = relaunch();
     let changes = 0;
     const stop = blockList.onSlackInterestBlockListChanged(() => {
       changes += 1;
@@ -17071,7 +17772,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   });
 
   it('writes nothing for a removal whose call ended before the daemon saved it (CAN-9910)', async () => {
-    const { blockList } = await setup();
+    const { blockList } = relaunch();
     const file = join(dataDir, 'slack-interest-block-list.json');
     await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy');
     const before = await readFile(file, 'utf8');
@@ -17096,7 +17797,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   );
 
   async function exerciseDaemonSync(scenario: string): Promise<void> {
-    await setup();
+    relaunch();
     const desktopSync = jest.requireActual<typeof DesktopSyncModule>(
       '../../slack-interest/desktop-sync',
     );
@@ -17182,12 +17883,17 @@ describe('The Slack interest profile (CAN-9803)', () => {
     const service = composed.module.services?.[0];
     if (service === undefined) throw new Error('sync service missing');
 
-    const until = async (done: () => boolean, ms = 10_000): Promise<void> => {
+    const turns = async (done: () => boolean, ms: number): Promise<void> => {
       const end = process.hrtime.bigint() + BigInt(ms) * 1_000_000n;
       while (!done() && process.hrtime.bigint() < end)
         await new Promise<void>((resolve) => setImmediate(resolve));
     };
-    const settle = (): Promise<void> => until(() => false, 50);
+    /** Event-loop turns until `done`; a condition that never holds fails. */
+    const until = async (done: () => boolean): Promise<void> => {
+      await turns(done, 10_000);
+      if (!done()) throw new Error(`never held: ${done.toString()}`);
+    };
+    const settle = (): Promise<void> => turns(() => false, 50);
     const serviceSignal = new AbortController().signal;
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'hrtime'] });
     try {
@@ -17278,12 +17984,14 @@ describe('The Slack interest profile (CAN-9803)', () => {
         await jest.advanceTimersByTimeAsync(30_000);
         await until(() => opens === 2);
         expect(opens).toBe(2);
-        // Removal commits while the web connection is opening: stale nonempty
-        // build must be withheld before dispatch, then next sync pushes without it.
+        // Removal commits while the web connection is opening: the stale
+        // nonempty build is withheld before dispatch. The profile built
+        // without it is the one the web already holds, so nothing is resent.
         await blockList.add({ agent: 'orchestrator', text: 'Platform' });
         connecting = undefined;
         gate.resolve();
-        await until(() => closes >= 3);
+        await until(() => closes === 2);
+        expect(web.pushes).toBe(1);
         expect(storedTexts()).toEqual(['canopy']);
         return;
       }
@@ -17330,7 +18038,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
   }
 
   it('routes production slack-interest:list-terms, slack-interest:remove-term, and serveSlackRelevance through core.slack.interestTerms.* with no fallback when latched (CAN-9910)', async () => {
-    await setup();
+    relaunch();
     const ipc = jest.requireActual<typeof SlackInterestTermsIpcModule>(
       '../../ipc/slack-interest-terms',
     );
@@ -22160,6 +22868,7 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     }
     // Before the registry decides the scope, the read is unreadable: neither
     // the daemon nor main's store answers. Watchers share the rule.
+    state.watcherScopeServed = false;
     state.watcherScopeDecided = false;
     const reads = state.snapshotReads;
     await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).rejects.toThrow(
@@ -22313,6 +23022,7 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
       jest.useRealTimers();
     }
     // An undecided scope is unreadable without any read.
+    state.watcherScopeServed = false;
     state.watcherScopeDecided = false;
     const reads = state.snapshotReads;
     await expect(route('open')).rejects.toThrow(
@@ -22446,6 +23156,375 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     await expect(resolve('empty')).rejects.toThrow(
       'Chat state could not be read.',
     );
+  });
+
+  it('decides committedChatReadsCore on ownerDecisionScope for legacy standalone-chat scopes (CAN-9910 FU-14938)', async () => {
+    const previousDataDir = process.env.CANOPY_DATA_DIR;
+    const tempDir = await mkdtemp(join(tmpdir(), 'can-9910-fu14938-'));
+    process.env.CANOPY_DATA_DIR = tempDir;
+    const localMocks = [
+      '@canopy/desktop-shared/node/agent-host-route/selector',
+      '../../canopy-runtime/desktop-runtime-access',
+      '../../lib/workspace-registry',
+      '../../lib/chat-tabs-reader',
+      '../../lib/terminal-driven-chat',
+      '../../project-discovery/sources',
+    ];
+    for (const path of MOCKED) forgetDoMock(path);
+    jest.resetModules();
+    try {
+      await jest.isolateModulesAsync(async () => {
+        let route: 'daemon' | 'in_process' = 'daemon';
+        let registryComplete = false;
+        const workspaceTypes: Record<string, 'single-repo' | 'cowork'> = {
+          'project-1': 'single-repo',
+          'cowork-typed': 'cowork',
+        };
+        const daemonSnapshotQueries = jest.fn(
+          (
+            _operation: string,
+            params: { scope: { workspaceId: string; worktreeId: string } },
+          ): Promise<unknown> =>
+            Promise.resolve({
+              workspaceId: params.scope.workspaceId,
+              worktreeId: params.scope.worktreeId,
+              tabs: {
+                items: [
+                  {
+                    chatId: 'tab-daemon',
+                    kind: 'chat',
+                    readOnly: false,
+                    createdAt: 100,
+                    facts: {
+                      watcherInputs: {
+                        start: { inputId: 'u1', occurredAt: 100 },
+                        rows: [{ inputId: 'u1', acceptedAt: 100, settled: [] }],
+                        truncated: false,
+                      },
+                    },
+                  },
+                  {
+                    chatId: 'tab-archived',
+                    kind: 'chat',
+                    readOnly: true,
+                    createdAt: 101,
+                    facts: {
+                      watcherInputs: {
+                        start: null,
+                        rows: [],
+                        truncated: false,
+                      },
+                    },
+                  },
+                ],
+              },
+              runtimeByChatId: {
+                'tab-daemon': {
+                  queuedInputs: [{ queueId: 'q1', inputId: 'u2' }],
+                },
+              },
+            }),
+        );
+        const readChatTabsFile = jest.fn(
+          (): Promise<{ tabs: Array<{ id: string; kind: 'chat' }> }> =>
+            Promise.resolve({ tabs: [{ id: 'tab-main', kind: 'chat' }] }),
+        );
+        const readCommittedTaskSnapshot = jest.fn(
+          (
+            projectId: string,
+            worktreeId: string,
+          ): Promise<{
+            projectId: string;
+            worktreeId: string;
+            tabsFile: { tabs: [] };
+            runtimeByChatId: Record<string, never>;
+          }> =>
+            Promise.resolve({
+              projectId,
+              worktreeId,
+              tabsFile: { tabs: [] },
+              runtimeByChatId: {},
+            }),
+        );
+
+        jest.doMock(
+          '@canopy/desktop-shared/node/agent-host-route/selector',
+          () => ({
+            selectAgentHostRoute: (): 'daemon' | 'in_process' => route,
+          }),
+        );
+        jest.doMock('../../canopy-runtime/desktop-runtime-access', () => ({
+          getDesktopCanopyRuntime: (): {
+            query: typeof daemonSnapshotQueries;
+          } => ({
+            query: daemonSnapshotQueries,
+          }),
+        }));
+        jest.doMock('../../lib/workspace-registry', () => ({
+          ...jest.requireActual<object>('../../lib/workspace-registry'),
+          getWorkspaceType: (
+            projectId: string,
+          ): 'single-repo' | 'cowork' | null =>
+            workspaceTypes[projectId] ?? null,
+          hasCompleteWorkspaceRegistryIndex: (): boolean => registryComplete,
+        }));
+        jest.doMock('../../lib/chat-tabs-reader', () => ({
+          ...jest.requireActual<typeof ChatTabsReaderModule>(
+            '../../lib/chat-tabs-reader',
+          ),
+          readChatTabsFile,
+        }));
+        jest.doMock('../../lib/terminal-driven-chat', () => ({
+          claudeTerminalTurnStates: (): Promise<() => undefined> =>
+            Promise.resolve(() => undefined),
+        }));
+        jest.doMock('../../project-discovery/sources', () => ({
+          ...jest.requireActual<object>('../../project-discovery/sources'),
+          readCommittedTaskSnapshot,
+        }));
+
+        const {
+          CODE_REVIEW_CHAT_PROJECT_ID,
+          PIPELINE_EDITOR_PROJECT_ID,
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          STANDALONE_CHAT_PROJECT_ID,
+        } = await import('@canopy/protocol/chat-targets');
+        const coworkMap = await import('../../lib/cowork-migration-map');
+        const runtime = await import('../../project-discovery/runtime-state');
+
+        await coworkMap.writeCoworkMigrationMap({
+          'legacy-mapped': 'cowork-mapped',
+        });
+        try {
+          // Pre-registry: an unmapped legacy standalone-chat scope is undecided
+          // and must fail closed as unreadable rather than falling back to main.
+          const unmappedStandalone = {
+            projectId: STANDALONE_CHAT_PROJECT_ID,
+            worktreeId: 'cowork-not-typed-yet',
+          };
+          expect(() =>
+            runtime.committedChatReadsCore(unmappedStandalone),
+          ).toThrow('Chat state could not be read.');
+          await expect(
+            runtime.readTaskTabs(
+              STANDALONE_CHAT_PROJECT_ID,
+              'cowork-not-typed-yet',
+            ),
+          ).rejects.toThrow('Chat state could not be read.');
+          await expect(
+            runtime.readTaskWatcherChats(
+              STANDALONE_CHAT_PROJECT_ID,
+              'cowork-not-typed-yet',
+            ),
+          ).rejects.toBeInstanceOf(runtime.WatcherChatUnreadableError);
+          expect(() =>
+            runtime.taskChatSettingsReadByMain(
+              STANDALONE_CHAT_PROJECT_ID,
+              'cowork-not-typed-yet',
+            ),
+          ).toThrow('Chat state could not be read.');
+          await expect(
+            runtime.routeTaskChatSettingsRead(
+              STANDALONE_CHAT_PROJECT_ID,
+              'cowork-not-typed-yet',
+              'tab-main',
+            ),
+          ).rejects.toThrow('Chat state could not be read.');
+          expect(daemonSnapshotQueries).not.toHaveBeenCalled();
+          expect(readChatTabsFile).not.toHaveBeenCalled();
+          expect(readCommittedTaskSnapshot).not.toHaveBeenCalled();
+
+          // Pre-registry: a mapped legacy standalone-chat scope (and its
+          // canonical cowork home) is already served by the daemon via the
+          // migration map and stays readable at startup across all 4 callers.
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: STANDALONE_CHAT_PROJECT_ID,
+              worktreeId: 'legacy-mapped',
+            }),
+          ).toBe(true);
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: 'cowork-mapped',
+              worktreeId: 'home',
+            }),
+          ).toBe(true);
+          await expect(
+            runtime.readTaskTabs(STANDALONE_CHAT_PROJECT_ID, 'legacy-mapped'),
+          ).resolves.toEqual([
+            { chatId: 'tab-daemon', kind: 'chat', readOnly: false },
+            { chatId: 'tab-archived', kind: 'chat', readOnly: true },
+          ]);
+          expect(
+            runtime.taskChatSettingsReadByMain(
+              STANDALONE_CHAT_PROJECT_ID,
+              'legacy-mapped',
+            ),
+          ).toBe(false);
+          await expect(
+            runtime.routeTaskChatSettingsRead(
+              STANDALONE_CHAT_PROJECT_ID,
+              'legacy-mapped',
+              'tab-daemon',
+            ),
+          ).resolves.toEqual({ kind: 'settings_unserved' });
+          await expect(
+            runtime.routeTaskChatSettingsRead(
+              STANDALONE_CHAT_PROJECT_ID,
+              'legacy-mapped',
+              'tab-archived',
+            ),
+          ).resolves.toEqual({ kind: 'read_only' });
+          await expect(
+            runtime.routeTaskChatSettingsRead(
+              STANDALONE_CHAT_PROJECT_ID,
+              'legacy-mapped',
+              'tab-missing',
+            ),
+          ).resolves.toEqual({ kind: 'missing' });
+          await expect(
+            runtime.readTaskWatcherChats(
+              STANDALONE_CHAT_PROJECT_ID,
+              'legacy-mapped',
+            ),
+          ).resolves.toEqual([
+            {
+              chatId: 'tab-daemon',
+              createdAt: 100,
+              inputs: {
+                start: { inputId: 'u1', occurredAt: 100 },
+                rows: [{ inputId: 'u1', acceptedAt: 100, settled: [] }],
+                truncated: false,
+              },
+              queuedInputs: [{ queueId: 'q1', inputId: 'u2' }],
+            },
+            {
+              chatId: 'tab-archived',
+              createdAt: 101,
+              inputs: { start: null, rows: [], truncated: false },
+              queuedInputs: [],
+            },
+          ]);
+          expect(daemonSnapshotQueries).toHaveBeenCalledTimes(5);
+          for (const [operation, params] of daemonSnapshotQueries.mock.calls) {
+            expect(operation).toBe('core.chat.snapshot.get');
+            expect(params).toEqual({
+              scope: {
+                workspaceId: STANDALONE_CHAT_PROJECT_ID,
+                worktreeId: 'legacy-mapped',
+              },
+            });
+          }
+          expect(readChatTabsFile).not.toHaveBeenCalled();
+          expect(readCommittedTaskSnapshot).not.toHaveBeenCalled();
+
+          // Pre-registry: a standalone selector whose workspace is already typed
+          // as cowork is decided and served; one already typed as non-cowork is
+          // decided and stays on main.
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: STANDALONE_CHAT_PROJECT_ID,
+              worktreeId: 'cowork-typed',
+            }),
+          ).toBe(true);
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: STANDALONE_CHAT_PROJECT_ID,
+              worktreeId: 'project-1',
+            }),
+          ).toBe(false);
+
+          // Pre-registry: workflow standalone scopes are NOT remapped and stay
+          // decided-unserved on main.
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: STANDALONE_CHAT_PROJECT_ID,
+              worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+            }),
+          ).toBe(false);
+
+          // Pre-registry: only the exact standalone sentinel is remapped; a
+          // differently-cased projectId is not remapped to cowork-typed and
+          // fails closed until the registry completes.
+          expect(() =>
+            runtime.committedChatReadsCore({
+              projectId: 'STANDALONE-CHAT',
+              worktreeId: 'cowork-typed',
+            }),
+          ).toThrow('Chat state could not be read.');
+
+          // Pre-registry: non-standalone callers keep their existing behavior.
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: 'project-1',
+              worktreeId: 'wt-1',
+            }),
+          ).toBe(true);
+          expect(() =>
+            runtime.committedChatReadsCore({
+              projectId: 'project-unknown',
+              worktreeId: 'wt-1',
+            }),
+          ).toThrow('Chat state could not be read.');
+          for (const projectId of [
+            PIPELINE_EDITOR_PROJECT_ID,
+            PLAN_EXPLORE_CHAT_PROJECT_ID,
+            CODE_REVIEW_CHAT_PROJECT_ID,
+          ]) {
+            expect(
+              runtime.committedChatReadsCore({
+                projectId,
+                worktreeId: 'wt-1',
+              }),
+            ).toBe(false);
+          }
+
+          // Once the registry is complete: unmapped standalone is decided and
+          // falls back to main's read; mapped standalone is decided and served;
+          // wrong-case standalone stays unserved.
+          registryComplete = true;
+          expect(runtime.committedChatReadsCore(unmappedStandalone)).toBe(
+            false,
+          );
+          await expect(
+            runtime.readTaskTabs(
+              STANDALONE_CHAT_PROJECT_ID,
+              'cowork-not-typed-yet',
+            ),
+          ).resolves.toEqual([
+            { chatId: 'tab-main', kind: 'chat', readOnly: false },
+          ]);
+          expect(readChatTabsFile).toHaveBeenCalledTimes(1);
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: STANDALONE_CHAT_PROJECT_ID,
+              worktreeId: 'legacy-mapped',
+            }),
+          ).toBe(true);
+          expect(
+            runtime.committedChatReadsCore({
+              projectId: 'STANDALONE-CHAT',
+              worktreeId: 'cowork-typed',
+            }),
+          ).toBe(false);
+
+          // In-process route always stays on main, even before registry completes.
+          registryComplete = false;
+          route = 'in_process';
+          expect(runtime.committedChatReadsCore(unmappedStandalone)).toBe(
+            false,
+          );
+        } finally {
+          coworkMap.coworkMigrationMapTestExports.resetCache();
+        }
+      });
+    } finally {
+      for (const path of localMocks) forgetDoMock(path);
+      jest.resetModules();
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -23146,6 +24225,7 @@ describe("A Bot's turn carries the instructions for its mode (CAN-10153)", () =>
           options.registry === 'unreadable'
             ? Promise.reject(new Error('registry'))
             : Promise.resolve(options.registry === 'empty' ? [] : [RECORD]),
+        readPinsInScope: (bot) => Promise.resolve(bot.pins),
         readSavedProjects: () => Promise.resolve([]),
         isModesEnabled: () => store.modesOn,
         readEffectiveMode: () => {
@@ -23257,6 +24337,57 @@ describe("A Bot's turn carries the instructions for its mode (CAN-10153)", () =>
       flag.launchDarklyEnabledUnavailableValue,
       flag.localOnlyDefaultValue,
     ]).toEqual([false, false, false]);
+  });
+});
+
+describe('A Bot keeps its own work in its Primary chat (CAN-10686)', () => {
+  // Prompting only: the shared Bot rules say it once, and no other guidance
+  // offers a new Bot conversation for routine work.
+  const RULE = [
+    'Keep your own work, replies and follow-ups in this chat, usually your Primary chat.',
+    'Start a new conversation for yourself (bots.create_task or bots.create_task_chat with your own botId) only when the person asks for a separate one.',
+    "To hand work to another Bot, use bots.send_message with that Bot's botId and existing chat.",
+  ].join(' ');
+
+  it('states the rule once, in the shared Bot rules, and drops the old offers', async () => {
+    const { BOT_IDENTITY_SYSTEM_PROMPT } = await import('../identity-block');
+    const prompt = jest.requireActual<typeof SystemPromptModule>(
+      '../../app-advisor/system-prompt',
+    );
+    const { dispatchActionToolSchema } =
+      await import('../../app-advisor/definitions');
+    const { buildMessagingTurnGuidance } =
+      await import('../../app-advisor/messaging-turn-guidance');
+    expect(BOT_IDENTITY_SYSTEM_PROMPT).toContain(RULE);
+    expect(BOT_IDENTITY_SYSTEM_PROMPT).not.toContain(
+      "To hand work to another Bot, use bots.send_message with that Bot's botId.",
+    );
+    for (const text of [
+      prompt.APP_ADVISOR_SYSTEM_PROMPT,
+      prompt.SLACK_TURN_GUIDANCE,
+      prompt.SLACK_TRACKING_TURN_GUIDANCE,
+    ]) {
+      expect(text).not.toContain(RULE);
+      expect(text).not.toContain(
+        'Use botId app_advisor for Orchestrator work.',
+      );
+    }
+    expect(prompt.APP_ADVISOR_SYSTEM_PROMPT).toContain(
+      'Create one with bots.* (botId app_advisor for yourself) only when the person asks for a separate conversation; keep routine follow-ups in this chat.',
+    );
+    for (const chatApp of [
+      prompt.SLACK_TURN_GUIDANCE,
+      prompt.SLACK_TRACKING_TURN_GUIDANCE,
+      buildMessagingTurnGuidance('telegram'),
+    ]) {
+      expect(chatApp).toContain(
+        'Hand it to a project task, never a new Bot conversation, in one DispatchAction call:',
+      );
+    }
+    const example =
+      dispatchActionToolSchema.shape.action.shape.type.description;
+    expect(example).toContain('bots.send_message');
+    expect(example).not.toContain('bots.create_task');
   });
 });
 
@@ -25294,6 +26425,10 @@ describe("A Bot's Answer Telegram messages setting (CAN-10495)", () => {
       triggers: settings.triggers,
       answersTelegram: settings.answersTelegram,
       createdFromTemplate: settings.createdFromTemplate,
+      // Version 11: the check-in settings, as the core module returns them.
+      checkIns: settings.checkIns,
+      activeHours: settings.activeHours,
+      suggestionsPerDay: settings.suggestionsPerDay,
     });
   };
   const saveResult = (raw: unknown): unknown => {
@@ -25584,6 +26719,352 @@ describe('A timer a beforeAll armed (CAN-9907)', () => {
   });
 });
 
+describe('App Advisor Bot start model (CAN-9910)', () => {
+  const local = 'ollama-local';
+  const hosted = 'hosted';
+  const organization = 'org-route';
+
+  it.each([
+    {
+      name: 'keeps a billable choice',
+      explicit: true,
+      claudeSignedIn: true,
+      billable: true,
+      expected: 'chosen',
+    },
+    {
+      name: 'moves a confirmed unbillable choice',
+      explicit: true,
+      claudeSignedIn: true,
+      expected: 'claude',
+    },
+    {
+      name: 'moves an unrunnable shipped seed',
+      claudeSignedIn: true,
+      expected: 'claude',
+    },
+    {
+      name: 'uses the only installed Ollama model without a pin',
+      ollamaReady: true,
+      expected: local,
+    },
+    {
+      name: 'replaces a paid credits default for a guest',
+      guest: true,
+      expected: 'guest',
+    },
+    {
+      name: 'uses an enforced organization gateway without credits',
+      enforced: true,
+      expected: organization,
+    },
+    {
+      name: 'skips a Codex model absent from the account',
+      codex: false,
+      expected: hosted,
+    },
+    {
+      name: 'uses a Codex model listed by the account',
+      codex: true,
+      expected: 'seed',
+    },
+    {
+      name: 'prefers confirmed credits to an inconclusive Claude sign-in',
+      inconclusive: true,
+      expected: hosted,
+    },
+    {
+      name: 'keeps the registered seed provisionally while the gateway loads',
+      cold: true,
+      expected: 'seed',
+    },
+  ])(
+    '$name',
+    async ({
+      explicit,
+      claudeSignedIn,
+      billable,
+      expected,
+      ollamaReady,
+      guest,
+      enforced,
+      codex,
+      inconclusive,
+      cold,
+    }) => {
+      const { decideBotStartModel } =
+        await import('@canopy/core-runtime/node/preferences/domain');
+      const { DEFAULT_APP_ADVISOR_MODEL: seed } =
+        await import('@canopy/protocol/preferences');
+      const { DEFAULT_CLAUDE_MODEL: claude } =
+        await import('@canopy/protocol/chat-models');
+      const {
+        decideDefaultModelLane,
+        GUEST_ALLOWED_MODELS,
+        isGuestAllowedModelId,
+      } = await import('@canopy/protocol/models');
+      const guestModel = GUEST_ALLOWED_MODELS[0].id;
+      const configured = explicit ? 'chosen' : seed;
+      const registered = new Set([
+        configured,
+        seed,
+        claude,
+        local,
+        hosted,
+        organization,
+        guestModel,
+      ]);
+      const routable = (id: string): boolean =>
+        !cold && [hosted, organization, guestModel].includes(id);
+      const allowed = (id: string): boolean => !enforced || id === organization;
+      const resolve = jest.fn(() =>
+        decideDefaultModelLane(
+          {
+            availability: {
+              claudeNativeAuth: inconclusive ? undefined : !!claudeSignedIn,
+              claudeNativeAuthInconclusive: inconclusive,
+              codexNativeAuth: codex !== undefined,
+              creditsEligible: !!(
+                guest ||
+                inconclusive ||
+                cold ||
+                codex !== undefined ||
+                billable
+              ),
+            },
+            defaults: {
+              claude: { model: claude, thinkingLevel: 'high' },
+              codex: { model: seed, thinkingLevel: 'high' },
+              ollama: { model: local, thinkingLevel: 'high' },
+              aiCredits: { model: hosted, thinkingLevel: 'high' },
+            },
+            preferredProvider: 'claude',
+            lastResolvedLane: undefined,
+            isModelAllowed: allowed,
+            isModelInRegistry: (id) => registered.has(id),
+            gatewayRoutesHydrated: !cold,
+            ollamaPinned: false,
+            ollamaReady,
+            guestPrincipal: guest,
+            orgGateway: enforced
+              ? { enforced: true, models: [organization] }
+              : undefined,
+            codexAccountModels:
+              codex === undefined
+                ? undefined
+                : new Set([codex ? seed : 'other']),
+          },
+          {
+            executionHarness: (id) => (id === claude ? 'claude' : 'codex'),
+            isAntigravity: () => false,
+            isSelectableOllama: (id) => id === local,
+            isGatewayRoutable: routable,
+            isGuestAllowed: isGuestAllowedModelId,
+            modelForGateway: () => undefined,
+            equivalentModel: () => undefined,
+          },
+        ),
+      );
+      const result = await decideBotStartModel(configured, {
+        builtInProvider: 'codex',
+        nativeAuth: codex !== undefined,
+        agent: false,
+        gatewayOnly: false,
+        organizationRoute: false,
+        hasPersonalGateway: () => false,
+        unbillable: () => !billable,
+        resolve,
+        allowed,
+        runnable: (lane, id) =>
+          lane === 'codex-native'
+            ? id === seed
+            : lane === 'ai-credits' && (cold || routable(id)),
+        equivalent: () => undefined,
+      });
+      const models: Record<string, string> = {
+        claude,
+        seed,
+        guest: guestModel,
+      };
+      expect(result).toBe(models[expected] ?? expected);
+      if (billable) expect(resolve).not.toHaveBeenCalled();
+      else {
+        expect(resolve).toHaveBeenCalledTimes(1);
+        expect(resolve.mock.results[0].value).toMatchObject({
+          outcome: 'resolved',
+          provisional: !!cold,
+          selection: { model: cold ? hosted : result },
+        });
+      }
+    },
+  );
+
+  it('previews the same inherited Agent model the desktop starts for the same catalog and account', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { DEFAULT_CLAUDE_MODEL: claude, DEFAULT_CODEX_MODEL: codex } =
+        await import('@canopy/protocol/chat-models');
+      const { DEFAULT_PREFERENCES } =
+        await import('@canopy/core-runtime/node/preferences/domain');
+      const { createProviderAuthStateMachine } =
+        await import('@canopy/core-runtime/node/agent/provider-auth');
+      const { projectAdvisorSettings } =
+        await import('@canopy/core-runtime/node/app-advisor');
+      const catalog = await import('@canopy/execution-engine/model-catalog');
+      const agent = {
+        id: 'agent_model_helper',
+        name: 'Helper',
+        baseModel: 'default',
+        available: true,
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        instructions: '',
+        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+      };
+      const installed = [
+        {
+          id: local,
+          label: 'Local',
+          rawModelId: 'local',
+          show: { capabilities: ['completion', 'tools'] },
+        },
+      ];
+      catalog.initClaudeModels([{ id: claude, label: 'Claude' }]);
+      catalog.initCodexModels([{ id: codex, label: 'Codex' }]);
+      catalog.initOllamaModels(installed);
+      catalog.initAgentModels([agent]);
+      const signedIn = { claude: false, codex: false };
+      const requirement = { kind: 'unrestricted' };
+      const harnesses = jest.fn<Set<string> | undefined, []>(
+        () => new Set(['claude', 'codex']),
+      );
+      const current = jest.fn(() => true);
+      const ports: Record<string, object> = {
+        '../../auth/provider-auth-state': {
+          peekProviderNativeAuthAvailability: () => signedIn,
+          isProviderNativelyAuthenticatedForRouting: (
+            provider: 'claude' | 'codex',
+          ) => Promise.resolve(signedIn[provider]),
+        },
+        '../../agents/ai-credits-routing': {
+          getAiCreditsRoutingContextWithStatus: () =>
+            Promise.resolve({ context: null, degraded: false }),
+          hasUserSuppliedProviderCredential: () => false,
+        },
+        '../../agents/work-owner': {
+          resolveInvocationWorkOwner: () =>
+            Promise.resolve({ kind: 'personal' }),
+        },
+        '../../lib/model-policy-state': {
+          isModelBlockedByCurrentPolicy: () => false,
+          isOrgModelPolicyActiveForStoredAccount: () => false,
+          isStoredModelPolicyReadDegraded: () => false,
+        },
+        '../../lib/model-gateway-state': {
+          getCurrentModelGatewayIndex: () => ({}),
+          getModelGatewayRequirementForOwner: () =>
+            Promise.resolve(requirement),
+          getCurrentModelGatewayRequirementForOwner: () => requirement,
+          isModelExcludedByCurrentGatewayRequirement: () => false,
+        },
+        '../../lib/canopy-cloud-account-store': {
+          loadCanopyCloudAccount: () => Promise.resolve(null),
+        },
+        '../../account-proxy/routing': {
+          previewAccountProxySessionRoute: () => Promise.resolve(false),
+        },
+        '../../model-routing/codex-account-models': {
+          peekCodexAccountModelIds: () => new Set([codex]),
+        },
+        '../../ollama': {
+          getOllamaService: () => ({ peekInstalledModels: () => installed }),
+        },
+        '../../agents/agent-model-store': {
+          agentModelRegistryContextCurrent: current,
+          listAgentModels: () =>
+            Promise.resolve([{ ...agent, id: 'agent_model_current' }]),
+        },
+        '../../remote-projection/agent-catalog-compatibility': {
+          prepareAgentCatalogCompatibility: () => Promise.resolve(),
+          agentCatalogHarnesses: harnesses,
+        },
+      };
+      for (const [path, port] of Object.entries(ports))
+        jest.doMock(path, () => port);
+      try {
+        const { resolveAppAdvisorDefaultModel } =
+          await import('../../lib/default-model-lane-resolver');
+        const { readAdvisorDiscovery } =
+          await import('../../models/advisor-discovery');
+        for (const [configured, claudeAuth, codexAuth, expected] of [
+          [claude, false, true, codex],
+          [codex, true, false, claude],
+          [codex, false, false, local],
+        ] as const) {
+          signedIn.claude = claudeAuth;
+          signedIn.codex = codexAuth;
+          const auth = createProviderAuthStateMachine({
+            epoch: randomUUID(),
+          }).snapshot();
+          for (const provider of ['claude', 'codex'] as const) {
+            auth.providers[provider].cache = {
+              checkedAtMs: Date.now(),
+              status: {
+                authenticated: signedIn[provider],
+                accountLabel: null,
+                detail: null,
+                error: null,
+              },
+            };
+          }
+          const preferences = {
+            ...DEFAULT_PREFERENCES,
+            appAdvisorModel: configured,
+            taskModels: {
+              ...DEFAULT_PREFERENCES.taskModels,
+              orchestrator: configured,
+            },
+          };
+          const started = await resolveAppAdvisorDefaultModel(
+            preferences,
+            false,
+          );
+          const view = await projectAdvisorSettings({
+            preferences,
+            auth,
+            usage: null,
+            installedOllama: installed.map((row) => row.id),
+            discovery: await readAdvisorDiscovery(),
+            agents: [agent],
+            organizations: [],
+            botsEnabled: false,
+            sources: {
+              collections: [],
+              skills: [],
+              plugins: [],
+              pluginFacts: new Map(),
+              mcpServers: [],
+            },
+          });
+          expect(started).toBe(expected);
+          expect(
+            view.availableModels.find((row) => row.id === agent.id)
+              ?.agentSelection?.preferredModel,
+          ).toBe(started);
+        }
+        const pending = [{ id: agent.id, updatedAt: agent.updatedAt }];
+        harnesses.mockReturnValueOnce(undefined);
+        expect((await readAdvisorDiscovery()).agents).toEqual(pending);
+        current.mockReturnValueOnce(false);
+        expect((await readAdvisorDiscovery()).agents).toEqual([
+          { id: 'agent_model_current', updatedAt: agent.updatedAt },
+        ]);
+      } finally {
+        for (const path of Object.keys(ports)) jest.dontMock(path);
+      }
+    });
+  });
+});
+
 describe('App Advisor workspace daemon route (CAN-9910)', () => {
   let root = '';
   let previousDataDir: string | undefined;
@@ -25706,8 +27187,22 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
       'app-advisor:settings-save',
     );
 
+    expect(IPC_CHANNELS.appAdvisorSettingsLoad).toBe(
+      'app-advisor:settings-load',
+    );
+    expect(IPC_CHANNELS.appAdvisorSettingsView).toBe(
+      'app-advisor:settings-view',
+    );
     const unreachable = route.appAdvisorWorkspaceSender(makeHost());
+    await expect(unreachable.viewSettings()).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
     route.setDaemonAppAdvisorWorkspaceSenderForTests(unreachable);
+    await expect(
+      workspace.loadAppAdvisorWorkspaceSettings(),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
     await expect(workspace.readAppAdvisorClaudeMd()).rejects.toMatchObject({
       payload: { kind: 'unavailable' },
     });
@@ -25780,8 +27275,43 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
 
     const touched: string[] = [];
     const runtime = createCoreAppAdvisorWorkspaceRuntime({
+      viewInputs: async () => {
+        const { readAdvisorDiscovery } =
+          await import('../../models/advisor-discovery');
+        const { DEFAULT_PREFERENCES } =
+          await import('@canopy/core-runtime/node/preferences/domain');
+        const { createProviderAuthStateMachine } =
+          await import('@canopy/core-runtime/node/agent/provider-auth');
+        const { AppAdvisorDiscoverySchema } =
+          await import('@canopy/protocol/canopy-core');
+        return {
+          discovery: AppAdvisorDiscoverySchema.parse(
+            await readAdvisorDiscovery(),
+          ),
+          sources: {
+            collections: [],
+            skills: [],
+            plugins: [],
+            pluginFacts: new Map(),
+            mcpServers: [],
+          },
+          preferences: DEFAULT_PREFERENCES,
+          botsEnabled: false,
+          organizations: [],
+          agents: [],
+          auth: createProviderAuthStateMachine({ epoch: 'test' }).snapshot(),
+          usage: null,
+          installedOllama: undefined,
+        };
+      },
       dataRoot: root,
       projectConfigDirName: BRAND.storage.projectConfigDirNames[0],
+      now: () => Date.UTC(2026, 11, 20),
+      expireArchives: (beforeMs) =>
+        Promise.resolve({
+          entryIds: ['we-1', 'global'],
+          beforeMs,
+        }),
       touchAllWorkEntries: (iso) => {
         touched.push(iso);
         return Promise.resolve();
@@ -25794,6 +27324,7 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
       ...Object.keys(queryHandlers),
     ]);
 
+    expect(ops.has('core.appAdvisor.settings.view')).toBe(true);
     const invoke = async (
       registry: Record<string, unknown>,
       operation: string,
@@ -25858,6 +27389,15 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
       defaultAppAdvisorClaudeMdContent(BRAND.storage.projectConfigDirNames[0]),
     );
 
+    const { CoreAppAdvisorSettingsViewResultSchema } =
+      await import('@canopy/protocol/canopy-core');
+    const view = CoreAppAdvisorSettingsViewResultSchema.parse(
+      await sender.viewSettings(),
+    );
+    expect(view.instructions).toBe(loaded.content);
+    expect(view.instructionsRevision).toBe(loaded.revision);
+    expect(view.availableModels.length).toBeGreaterThan(0);
+
     const updated = '# Updated Orchestrator\n\nFollow rules.\n';
     const nextRevision = await workspace.saveAppAdvisorClaudeMd({
       content: updated,
@@ -25905,6 +27445,12 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
     ).rejects.toBeInstanceOf(UnsupportedInstructionLayoutError);
     expect(await readFile(claudePath, 'utf8')).toBe(updated);
 
+    await expect(workspace.loadAppAdvisorWorkspaceSettings()).resolves.toEqual({
+      version: 1,
+      archiveRetentionDays: null,
+      autoArchiveDays: null,
+    });
+
     // Settings read + save + expectedConfigRevision conflict mapping
     // (core.appAdvisor.settings.read / core.appAdvisor.settings.save).
     await expect(workspace.readAppAdvisorWorkspaceSettings()).resolves.toEqual({
@@ -25933,6 +27479,25 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
     await expect(workspace.readAppAdvisorWorkspaceSettings()).resolves.toEqual(
       savedSettings,
     );
+    const archives = await import('../../lib/chat-archives');
+    const expire = jest
+      .spyOn(archives, 'expireAppAdvisorArchives')
+      .mockResolvedValue(undefined);
+    try {
+      await expect(
+        workspace.loadAppAdvisorWorkspaceSettings(),
+      ).resolves.toEqual(savedSettings);
+      expect(expire.mock.calls).toEqual([
+        ['we-1', Date.UTC(2026, 10, 20)],
+        ['global', Date.UTC(2026, 10, 20)],
+      ]);
+      expire.mockRejectedValueOnce(new Error('chat writer unavailable'));
+      await expect(workspace.loadAppAdvisorWorkspaceSettings()).rejects.toThrow(
+        'chat writer unavailable',
+      );
+    } finally {
+      expire.mockRestore();
+    }
     expect(touched).toHaveLength(1);
     await expect(
       workspace.saveAppAdvisorWorkspaceSettings(
@@ -25969,6 +27534,7 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
       'core.appAdvisor.instructions.scaffold',
       'core.appAdvisor.instructions.load',
       'core.appAdvisor.instructions.save',
+      'core.appAdvisor.settings.load',
       'core.appAdvisor.settings.read',
       'core.appAdvisor.settings.save',
     ]);
@@ -26398,6 +27964,7 @@ describe('App Advisor workspace daemon route (CAN-9910)', () => {
       'core.appAdvisor.instructions.scaffold',
       'core.appAdvisor.instructions.load',
       'core.appAdvisor.instructions.save',
+      'core.appAdvisor.settings.load',
       'core.appAdvisor.settings.read',
       'core.appAdvisor.settings.save',
     ]);

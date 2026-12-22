@@ -138,6 +138,9 @@ export function createResourceInstallReceiptsStore(
   record(
     receipt: InstallReceipt,
     validateCurrent?: () => Promise<void>,
+    publication?:
+      | { revision: string; localId: string }
+      | { revision: string; skills: true },
   ): Promise<void>;
   rollbackInstall(
     receipt: InstallReceipt,
@@ -177,7 +180,7 @@ export function createResourceInstallReceiptsStore(
       : [];
   }
   return {
-    record(receipt, validateCurrent): Promise<void> {
+    record(receipt, validateCurrent, publication): Promise<void> {
       if (!isInstallReceipt(receipt))
         return Promise.reject(new Error('Invalid resource install receipt'));
       const nested = nestedWriteError(file);
@@ -185,7 +188,60 @@ export function createResourceInstallReceiptsStore(
       let normalized = normalizeReceipt(receipt);
       const run = (writes.get(file) ?? Promise.resolve()).then(
         async (): Promise<void> => {
-          const state = await readReceipts(file, true);
+          const state = await readReceipts(file, true, false);
+          const pending = state.pendingCollection;
+          const skills = state.pendingSkills;
+          if (
+            skills &&
+            receipt.family === 'skills' &&
+            (skills.receipt.remoteId === receipt.remoteId ||
+              receipt.localResourceIds?.some((id) =>
+                skills.receipt.localResourceIds?.includes(id),
+              ))
+          )
+            throw new Error('Skill receipts are awaiting publication');
+          if (
+            pending &&
+            receipt.family === 'collections' &&
+            (receipt.remoteId === pending.receipt.remoteId ||
+              receipt.localResourceIds?.includes(pending.localId))
+          )
+            throw new Error('Collection receipt is awaiting publication');
+          if (publication && (pending || skills))
+            throw new Error('Publication in progress');
+          if (publication && 'skills' in publication) {
+            const ids = receipt.localResourceIds;
+            if (receipt.family !== 'skills' || !ids?.length)
+              throw new Error('Invalid skill receipt reservation');
+            assertNoUnreadableProvenance(
+              state,
+              'skills',
+              (row) =>
+                row.remoteId === receipt.remoteId ||
+                (Array.isArray(row.localResourceIds) &&
+                  row.localResourceIds.some(
+                    (id: unknown) => typeof id === 'string' && ids.includes(id),
+                  )),
+            );
+          }
+          if (publication && 'localId' in publication) {
+            assertNoUnreadableProvenance(
+              state,
+              'collections',
+              (row) =>
+                Array.isArray(row.localResourceIds) &&
+                row.localResourceIds.includes(publication.localId),
+            );
+          }
+          if (
+            publication &&
+            'localId' in publication &&
+            (pending ||
+              receipt.family !== 'collections' ||
+              receipt.localResourceIds?.length !== 1 ||
+              receipt.localResourceIds[0] !== publication.localId)
+          )
+            throw new Error('Invalid Collection receipt reservation');
           const rows = Object.prototype.hasOwnProperty.call(
             state.byAccount,
             accountId,
@@ -202,11 +258,12 @@ export function createResourceInstallReceiptsStore(
           if (
             previous.some(
               (row) =>
-                row.ownerContext.kind === 'organization' &&
-                !isSameWorkspaceContext(
-                  row.ownerContext,
-                  normalized.ownerContext,
-                ),
+                (publication && row.sourceKind !== normalized.sourceKind) ||
+                (row.ownerContext.kind === 'organization' &&
+                  !isSameWorkspaceContext(
+                    row.ownerContext,
+                    normalized.ownerContext,
+                  )),
             )
           ) {
             throw new Error('Resource install origin cannot be replaced');
@@ -279,6 +336,21 @@ export function createResourceInstallReceiptsStore(
             )
               throw new Error('Resource install origin cannot be replaced');
           }
+          if (publication && 'skills' in publication) {
+            for (const id of receipt.localResourceIds ?? []) {
+              if (
+                previous.some((row) =>
+                  row.uninstalledLocalResourceIds?.includes(id),
+                )
+              )
+                throw new Error('Skill removed during package install');
+              if (
+                previousRoles[id] === 'primary' &&
+                normalized.localResourceRoles
+              )
+                normalized.localResourceRoles[id] = 'primary';
+            }
+          }
           const next = rows.filter(
             (row) =>
               !isInstallReceipt(row) ||
@@ -289,10 +361,34 @@ export function createResourceInstallReceiptsStore(
             state.byAccount,
           );
           accounts.push([accountId, [...next, normalized]]);
-          const updated: ReceiptFile = {
-            version: 1,
-            byAccount: Object.fromEntries(accounts),
-          };
+          const updated: ReceiptFile =
+            publication && 'skills' in publication
+              ? {
+                  version: 1,
+                  byAccount: state.byAccount,
+                  pendingSkills: {
+                    revision: publication.revision,
+                    accountId,
+                    receipt: normalized,
+                    publishing: false,
+                  },
+                }
+              : publication
+                ? {
+                    version: 1,
+                    byAccount: state.byAccount,
+                    pendingCollection: {
+                      ...publication,
+                      accountId,
+                      receipt: normalized,
+                    },
+                  }
+                : {
+                    version: 1,
+                    byAccount: Object.fromEntries(accounts),
+                    pendingCollection: pending,
+                    pendingSkills: skills,
+                  };
           if (validateCurrent) await validating.run(file, validateCurrent);
           await mkdir(dataDir, { recursive: true });
           await writeStoreFileDurably(
@@ -321,7 +417,25 @@ export function createResourceInstallReceiptsStore(
         async (): Promise<void> => {
           // Strict like every other mutation: a malformed account entry must
           // fail the rollback instead of being rewritten as an empty array.
-          const state = await readReceipts(file, true);
+          const state = await readReceipts(file, true, false);
+          const pending = state.pendingCollection;
+          const skills = state.pendingSkills;
+          if (
+            skills &&
+            receipt.family === 'skills' &&
+            (skills.receipt.remoteId === receipt.remoteId ||
+              receipt.localResourceIds?.some((id) =>
+                skills.receipt.localResourceIds?.includes(id),
+              ))
+          )
+            throw new Error('Skill receipts are awaiting publication');
+          if (
+            pending &&
+            receipt.family === 'collections' &&
+            (receipt.remoteId === pending.receipt.remoteId ||
+              receipt.localResourceIds?.includes(pending.localId))
+          )
+            throw new Error('Collection receipt is awaiting publication');
           const rows = Object.prototype.hasOwnProperty.call(
             state.byAccount,
             accountId,
@@ -443,6 +557,8 @@ export function createResourceInstallReceiptsStore(
           const updated: ReceiptFile = {
             version: 1,
             byAccount: { ...state.byAccount, [accountId]: next },
+            pendingCollection: pending,
+            pendingSkills: skills,
           };
           await mkdir(dataDir, { recursive: true });
           await writeStoreFileDurably(
@@ -500,4 +616,51 @@ export function createResourceInstallReceiptsStore(
     },
     listForAccount,
   };
+}
+
+export async function hasPendingSkillReceipts(): Promise<boolean> {
+  const file = join(getDataDir(), 'resource-install-receipts.json');
+  await pendingWrite(file);
+  return Boolean((await readReceipts(file, true, false)).pendingSkills);
+}
+
+// The daemon opens a replacement responder only after its old reservation
+// drains. At that boundary recover either outcome, including a lost reply.
+export function settleCollectionReceipt(
+  revision?: string,
+  dataDir = getDataDir(),
+  action: 'settle' | 'publish' | 'rollback' = 'settle',
+  validate?: (accountId: string) => Promise<void>,
+): Promise<void> {
+  const file = join(dataDir, 'resource-install-receipts.json');
+  const run = (writes.get(file) ?? Promise.resolve()).then(
+    async (): Promise<void> => {
+      const state = await readReceipts(file, true, action === 'settle');
+      const pending = state.pendingSkills ?? state.pendingCollection;
+      if (!pending || (revision && pending.revision !== revision)) {
+        if (action !== 'settle') throw new Error('Unknown receipt reservation');
+        return;
+      }
+      if (action !== 'settle' && (!revision || !state.pendingSkills))
+        throw new Error('Invalid skill receipt transition');
+      const updated: ReceiptFile = { version: 1, byAccount: state.byAccount };
+      if (action === 'publish' && state.pendingSkills) {
+        if (!validate || state.pendingSkills.publishing)
+          throw new Error('Invalid skill publish');
+        await validating.run(file, () => validate(pending.accountId));
+        updated.pendingSkills = { ...state.pendingSkills, publishing: true };
+      }
+      await writeStoreFileDurably(
+        file,
+        JSON.stringify(updated, null, 2) + '\n',
+        { mode: 0o600 },
+      );
+    },
+  );
+  const settled = run.catch(() => undefined);
+  writes.set(file, settled);
+  void settled.then(() => {
+    if (writes.get(file) === settled) writes.delete(file);
+  });
+  return run;
 }

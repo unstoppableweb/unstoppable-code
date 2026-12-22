@@ -1,3 +1,7 @@
+import type {
+  CodexSpeedRouteObservation,
+  CodexSpeedRouteDecision,
+} from '@canopy/protocol/canopy-core';
 /**
  * Context-scoped, non-billable projection of the route a Codex turn would use,
  * for speed selectors (Home, chat composers, default settings).
@@ -38,6 +42,7 @@ import {
 import { codexProviderHostPort } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   buildCodexSpeedRouteFacts,
+  observeCodexSpeedRoute,
   codexSpeedGatewayForOrigin,
   type CodexSpeedRouteEvidence,
 } from './speed-policy';
@@ -142,13 +147,18 @@ async function predictAccountProxy(
   });
 }
 
-/** Predict the route facts for host-resolved inputs. Never rejects. */
+type Project = (
+  evidence: CodexSpeedRouteEvidence,
+) => CodexSpeedRouteFacts | Promise<CodexSpeedRouteFacts>;
+
+/** Resolve host evidence conservatively and propagate projection failures. */
 export async function predictCodexSpeedRouteFacts(
   inputs: CodexSpeedRouteInputs,
+  project: Project = buildCodexSpeedRouteFacts,
 ): Promise<CodexSpeedRouteFacts> {
   const model = inputs.model;
   if (!model) {
-    return buildCodexSpeedRouteFacts({
+    return project({
       modelSelection: inputs.modelSelection,
       selectedModel: null,
       harness: inputs.executionHarness ?? null,
@@ -174,13 +184,23 @@ export async function predictCodexSpeedRouteFacts(
             : 'claude',
   };
   if (harness !== 'codex' || modelSource === 'ollama') {
-    return buildCodexSpeedRouteFacts(base);
+    return project(base);
   }
+  // Only a failed host lookup means unknown. A dispatcher refusal must reach
+  // the caller without a second attempt using different evidence.
+  return project(await resolveCodexRouteEvidence(model, inputs, base));
+}
+
+async function resolveCodexRouteEvidence(
+  model: string,
+  inputs: CodexSpeedRouteInputs,
+  base: CodexSpeedRouteEvidence,
+): Promise<CodexSpeedRouteEvidence> {
   try {
     const accountProxy = await predictAccountProxy(model, inputs);
     const gateway = accountProxy ? null : await predictGateway(model, inputs);
     if (gateway === 'unknown') {
-      return buildCodexSpeedRouteFacts({ ...base, unresolvedRoute: true });
+      return { ...base, unresolvedRoute: true };
     }
     const host = codexProviderHostPort();
     const environment =
@@ -190,7 +210,7 @@ export async function predictCodexSpeedRouteFacts(
           ? { workspaceId: inputs.workspaceId }
           : {}),
       }).environment;
-    return buildCodexSpeedRouteFacts({
+    return {
       ...base,
       gateway,
       environment,
@@ -202,9 +222,9 @@ export async function predictCodexSpeedRouteFacts(
           }
         : {}),
       mockProvider: Boolean(resolveCodexMockAppServerOverride()),
-    });
+    };
   } catch {
-    return buildCodexSpeedRouteFacts({ ...base, unresolvedRoute: true });
+    return { ...base, unresolvedRoute: true };
   }
 }
 
@@ -217,35 +237,50 @@ export async function predictCodexSpeedRouteFacts(
  */
 export async function readCodexSpeedRouteFacts(
   request: ReadCodexSpeedRouteRequest,
+  decide?: (
+    facts: CodexSpeedRouteObservation,
+  ) => Promise<CodexSpeedRouteDecision>,
 ): Promise<CodexSpeedRouteFacts> {
   const { context } = request;
+  // Do not catch a dispatcher refusal as a failed host lookup.
+  const project: Project = decide
+    ? async (evidence) =>
+        buildCodexSpeedRouteFacts(
+          evidence,
+          await decide(observeCodexSpeedRoute(evidence, false)),
+        )
+    : buildCodexSpeedRouteFacts;
   if (context.kind !== 'chat') {
-    return predictCodexSpeedRouteFacts({
-      ownerScope:
-        context.kind === 'home' && context.projectId !== undefined
-          ? { kind: 'work', projectId: context.projectId }
-          : { kind: 'navigation' },
-      ...(context.kind === 'home' && context.projectId !== undefined
-        ? { workspaceId: context.projectId }
-        : {}),
-      model: request.model ?? null,
-      modelSelection: request.modelSelection ?? 'explicit',
-      ...(context.kind === 'home' && context.executionHarness !== undefined
-        ? { executionHarness: context.executionHarness }
-        : {}),
-      ...(context.kind === 'home' && context.billingFramework === 'subscription'
-        ? { subscriptionBillingOverride: true }
-        : {}),
-      ...(context.kind === 'home' && context.billingFramework === 'ai-credits'
-        ? {
-            aiCreditsRouting: {
-              active: true,
-              scope: 'persistent',
-              activatedAt: Date.now(),
-            },
-          }
-        : {}),
-    });
+    return predictCodexSpeedRouteFacts(
+      {
+        ownerScope:
+          context.kind === 'home' && context.projectId !== undefined
+            ? { kind: 'work', projectId: context.projectId }
+            : { kind: 'navigation' },
+        ...(context.kind === 'home' && context.projectId !== undefined
+          ? { workspaceId: context.projectId }
+          : {}),
+        model: request.model ?? null,
+        modelSelection: request.modelSelection ?? 'explicit',
+        ...(context.kind === 'home' && context.executionHarness !== undefined
+          ? { executionHarness: context.executionHarness }
+          : {}),
+        ...(context.kind === 'home' &&
+        context.billingFramework === 'subscription'
+          ? { subscriptionBillingOverride: true }
+          : {}),
+        ...(context.kind === 'home' && context.billingFramework === 'ai-credits'
+          ? {
+              aiCreditsRouting: {
+                active: true,
+                scope: 'persistent',
+                activatedAt: Date.now(),
+              },
+            }
+          : {}),
+      },
+      project,
+    );
   }
   const tab = await codexProviderHostPort()
     .workspaceAndChat.readChatTabsFile(context.projectId, context.worktreeId)
@@ -255,7 +290,7 @@ export async function readCodexSpeedRouteFacts(
     .catch(() => undefined);
   if (!tab) {
     const model = request.model ?? null;
-    return buildCodexSpeedRouteFacts({
+    return project({
       modelSelection: request.modelSelection ?? 'explicit',
       selectedModel: model,
       harness: model ? getExecutionHarnessForModel(model) : null,
@@ -270,24 +305,27 @@ export async function readCodexSpeedRouteFacts(
     (request.model === undefined || request.model === tab.model)
       ? tab.executionHarness
       : undefined;
-  return predictCodexSpeedRouteFacts({
-    ownerScope: {
-      kind: 'work',
-      projectId: context.projectId,
-      worktreeId: context.worktreeId,
-      chatId: context.chatId,
+  return predictCodexSpeedRouteFacts(
+    {
+      ownerScope: {
+        kind: 'work',
+        projectId: context.projectId,
+        worktreeId: context.worktreeId,
+        chatId: context.chatId,
+      },
+      workspaceId: context.projectId,
+      model,
+      modelSelection:
+        request.modelSelection ??
+        (tab?.modelSelectionMode === 'auto' ? 'auto' : 'explicit'),
+      ...(executionHarness !== undefined ? { executionHarness } : {}),
+      ...(tab?.aiCreditsRouting !== undefined
+        ? { aiCreditsRouting: tab.aiCreditsRouting }
+        : {}),
+      ...(tab?.subscriptionBillingOverride !== undefined
+        ? { subscriptionBillingOverride: tab.subscriptionBillingOverride }
+        : {}),
     },
-    workspaceId: context.projectId,
-    model,
-    modelSelection:
-      request.modelSelection ??
-      (tab?.modelSelectionMode === 'auto' ? 'auto' : 'explicit'),
-    ...(executionHarness !== undefined ? { executionHarness } : {}),
-    ...(tab?.aiCreditsRouting !== undefined
-      ? { aiCreditsRouting: tab.aiCreditsRouting }
-      : {}),
-    ...(tab?.subscriptionBillingOverride !== undefined
-      ? { subscriptionBillingOverride: tab.subscriptionBillingOverride }
-      : {}),
-  });
+    project,
+  );
 }

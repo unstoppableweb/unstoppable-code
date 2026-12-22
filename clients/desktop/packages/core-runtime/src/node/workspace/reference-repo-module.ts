@@ -31,6 +31,10 @@ import {
   createCoworkFileIndexHandler,
   createCoworkFolderReader,
 } from './cowork-file-index';
+import {
+  createHomeEnvironmentDiscoveryHandlers,
+  type HomeEnvironmentDiscoveryPorts,
+} from './home-environment-discover';
 import type { CoreWorkspaceDriftReadOptions } from './core-workspace-read-module';
 import {
   inspectReferenceRepo,
@@ -46,6 +50,16 @@ type ConfigFile = Extract<
   { kind: 'valid' }
 >['file'];
 
+export type CoreWorkspaceHomeEnvironmentRuntimePorts = Omit<
+  HomeEnvironmentDiscoveryPorts,
+  | 'resolveCoworkRoot'
+  | 'resolveBaselineConfig'
+  | 'referenceRoot'
+  | 'probeOrigin'
+  | 'ensureShadow'
+  | 'now'
+>;
+
 export interface CoreWorkspaceReferenceRepoModuleOptions extends CoreWorkspaceDriftReadOptions {
   readonly probe: ReferenceRepoProbePorts;
   /**
@@ -56,6 +70,11 @@ export interface CoreWorkspaceReferenceRepoModuleOptions extends CoreWorkspaceDr
     ReadOnlyDirectoryInputs,
     'searchOptions' | 'readRepositoryToplevel' | 'operatingSystem'
   >;
+  /**
+   * Daemon provider discovery ports for `core.workspace.homeEnvironment.discover`
+   * and `core.workspace.worktreeEnvironment.discover` (CAN-9912).
+   */
+  readonly homeEnvironment?: CoreWorkspaceHomeEnvironmentRuntimePorts;
   /** Explicit host operating system override (defaults to `fileIndexInputs.operatingSystem ?? null`). */
   readonly platform?: PlatformOperatingSystem;
   /** Clock for the project-facts remote cache TTL (`Date.now` by default). */
@@ -499,10 +518,36 @@ export function createCoreWorkspaceReferenceRepoModule(
     ...probe.baseline,
     inputs: (signal) => fileIndexInputs.searchOptions(signal, 'mentions'),
   });
+  const coworkFolder = createCoworkFolderReader(options);
   const coworkFileIndex = createCoworkFileIndexHandler({
-    folder: createCoworkFolderReader(options),
+    folder: coworkFolder,
     inputs: (signal) => fileIndexInputs.searchOptions(signal, 'mentions'),
   });
+  const homeEnvironmentHandlers = options.homeEnvironment
+    ? createHomeEnvironmentDiscoveryHandlers({
+        ...options.homeEnvironment,
+        resolveCoworkRoot: coworkFolder,
+        resolveBaselineConfig: async (workspaceId) => {
+          const detail = options.normalizer.normalizeWorkspaceConfig(
+            await manifests.read(workspaceId),
+          );
+          if (detail.authority === 'absent') return null;
+          if (detail.authority === 'unreadable') {
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              message: "This project's configuration can't be read.",
+              retry: { kind: 'never' },
+            });
+          }
+          return detail.config;
+        },
+        referenceRoot,
+        probeOrigin: probe.baseline.origin,
+        ensureShadow:
+          probe.baseline.ensureDiscoveryShadow ?? probe.baseline.ensureShadow,
+        now,
+      })
+    : undefined;
   return defineRuntimeModule({
     name: 'core.workspace.referenceRepo',
     plane: 'core',
@@ -665,6 +710,32 @@ export function createCoreWorkspaceReferenceRepoModule(
             if (entry !== null) facts[workspaceId] = entry;
           }
           return { facts };
+        },
+        'core.workspace.homeEnvironment.discover': (params, context) => {
+          if (!homeEnvironmentHandlers) {
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Home environment discovery is unavailable.',
+              retry: { kind: 'never' },
+            });
+          }
+          return homeEnvironmentHandlers.discoverHomeEnvironment(
+            params,
+            context,
+          );
+        },
+        'core.workspace.worktreeEnvironment.discover': (params, context) => {
+          if (!homeEnvironmentHandlers) {
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Worktree environment discovery is unavailable.',
+              retry: { kind: 'never' },
+            });
+          }
+          return homeEnvironmentHandlers.discoverWorktreeEnvironment(
+            params,
+            context,
+          );
         },
       },
       instructions: {

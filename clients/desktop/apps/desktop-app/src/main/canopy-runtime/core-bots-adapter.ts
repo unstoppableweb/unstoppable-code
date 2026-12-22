@@ -3,8 +3,10 @@ import {
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
 import {
+  assertBotSettingsKindWritable,
   BotDefinitionVersionError,
   BotSettingsUnreadableError,
+  readBotTriggerView,
   saveBotTemplateProvenance,
   toCoreBotOperationError,
 } from '@canopy/core-runtime/node/bots/bot-home';
@@ -59,6 +61,7 @@ import type {
   BotProposalCreateResult,
   BotProposalGetParams,
   BotProposalGetResult,
+  BotOwnerScope,
   BotRecord,
   BotResult,
   BotSetPinsParams,
@@ -66,6 +69,8 @@ import type {
   BotSettingsGetResult,
   BotSettingsSaveParams,
   BotSettingsSaveResult,
+  BotTriggersGetParams,
+  BotTriggersGetResult,
   BotSharedUpdateApplyParams,
   BotSharedUpdateApplyResult,
   BotSharedUpdateDismissParams,
@@ -87,6 +92,7 @@ import { isBotsExperimentEnabled } from '../bots/gate';
 import type { SharedBotUpdateChecker } from '../bots/share/bot-update';
 import { getBotHomeService } from '../bots/bot-home';
 import { getBotSettingsStore } from '../bots/bot-settings';
+import { observeBotTriggerSave } from '../bots/bot-usage-events';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { getBotRegistryStore } from '../bots/store-runtime';
 import type * as DaemonBotsRoute from '../lib/daemon-bots-route';
@@ -107,6 +113,7 @@ export type CoreBotsQueryHandlers = Pick<
   | 'core.bots.list'
   | 'core.bots.get'
   | 'core.bots.settings.get'
+  | 'core.bots.triggers.get'
   | 'core.bots.proposals.get'
   | 'core.bots.archive.progress'
   | 'core.bots.monitors.list'
@@ -283,6 +290,48 @@ async function withBotErrors<Value>(
 }
 
 /** Desktop's in-process owner for the local Bot registry. */
+/** CAN-10681 rule A: main stamps the selected context, and rule D on its pins. */
+async function withNewBotScope(
+  requested: BotCreateParams,
+  context: CanopyHandlerContext,
+): Promise<BotCreateParams> {
+  const { scopeNewBot } = await import('../bots/bot-owner-scope');
+  const key = context.metadata.idempotencyKey;
+  const scoped = await scopeNewBot(
+    requested.pins,
+    key === undefined ? undefined : `${context.caller.principalId}\0${key}`,
+  );
+  return { ...requested, ...scoped };
+}
+
+/** CAN-10681 rules C/D: a pin save adds no pin outside the Bot's scope. */
+async function withPinsInBotScope<
+  Params extends { readonly botId: string; readonly projectIds: string[] },
+>(requested: Params): Promise<Params> {
+  let bot: BotRecord;
+  try {
+    bot = await readVisibleBot(requested.botId);
+  } catch {
+    // The registry write refuses an unknown Bot itself.
+    return requested;
+  }
+  const { keepPinsInBotScope } = await import('../bots/bot-owner-scope');
+  return {
+    ...requested,
+    projectIds: await keepPinsInBotScope(bot, requested.projectIds),
+  };
+}
+
+/** A Bot may move only to Personal or an organization the person is in now. */
+async function requireAdmissibleOwnerScope(
+  scope: BotOwnerScope | undefined,
+): Promise<void> {
+  if (scope === undefined) return;
+  const { isOwnerScopeAdmissible } = await import('../bots/bot-owner-scope');
+  if (!(await isOwnerScopeAdmissible(scope)))
+    throw new BotRegistryError('invalid_input');
+}
+
 export function createCoreBotsAdapter(
   host?: CoreBotsHost,
   desktopPostCreate: CoreBotsHost['postCreate'] = [],
@@ -427,10 +476,27 @@ export function createCoreBotsAdapter(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
+              checkIns: stored.checkIns,
+              activeHours: stored.activeHours,
+              suggestionsPerDay: stored.suggestionsPerDay,
             };
           };
           return routeLocalWrite(context, inProcess, (r) =>
             r.getBotSettingsInDaemon(params, inProcess),
+          );
+        }),
+      // CAN-10646: any live Bot's triggers, the default Bot's included,
+      // through the one read both hosts share (`readBotTriggerView`).
+      'core.bots.triggers.get': async (
+        params: BotTriggersGetParams,
+        context: CanopyHandlerContext,
+      ): Promise<BotTriggersGetResult> =>
+        withBotErrors(async () => {
+          requireDesktopBotsEnabledForDaemon();
+          const inProcess = (): Promise<BotTriggersGetResult> =>
+            readBotTriggerView(getBotSettingsStore(), params.botId);
+          return routeLocalWrite(context, inProcess, (r) =>
+            r.getBotTriggersInDaemon(params, inProcess),
           );
         }),
       'core.bots.proposals.get': async (
@@ -571,11 +637,12 @@ export function createCoreBotsAdapter(
     },
     instructions: {
       'core.bots.create': (
-        params: BotCreateParams,
+        requested: BotCreateParams,
         context: CanopyHandlerContext,
       ): Promise<BotResult> =>
         withBotErrors(async () => {
           requireDesktopBotsEnabledForDaemon();
+          const params = await withNewBotScope(requested, context);
           const inProcess = async (): Promise<BotResult> => {
             const input: BotCreateInput = { name: params.name };
             if (params.description !== undefined)
@@ -586,6 +653,8 @@ export function createCoreBotsAdapter(
               input.showInSidebar = params.showInSidebar;
             if (params.pinnedToTop !== undefined)
               input.pinnedToTop = params.pinnedToTop;
+            if (params.ownerScope !== undefined)
+              input.ownerScope = params.ownerScope;
             const botHost = currentHost();
             const record = await botHost.store.create(
               input,
@@ -622,6 +691,7 @@ export function createCoreBotsAdapter(
       ): Promise<BotResult> =>
         withBotErrors(async () => {
           requireDesktopBotsEnabledForDaemon();
+          await requireAdmissibleOwnerScope(params.patch.ownerScope);
           const inProcess = async (): Promise<BotResult> => {
             const patch: BotUpdatePatch = params.patch;
             const { store, visibility } = currentHost();
@@ -642,11 +712,12 @@ export function createCoreBotsAdapter(
           );
         }),
       'core.bots.pins.set': (
-        params: BotSetPinsParams,
+        requested: BotSetPinsParams,
         context: CanopyHandlerContext,
       ): Promise<BotResult> =>
         withBotErrors(async () => {
           requireDesktopBotsEnabledForDaemon();
+          const params = await withPinsInBotScope(requested);
           const inProcess = async (): Promise<BotResult> => {
             const { store, visibility } = currentHost();
             const record = await store.setPins(
@@ -693,11 +764,12 @@ export function createCoreBotsAdapter(
           );
         }),
       'core.bots.placement.pins.set': (
-        params: BotPlacementPinsSetParams,
+        requested: BotPlacementPinsSetParams,
         context: CanopyHandlerContext,
       ): Promise<BotResult> =>
         withBotErrors(async () => {
           requireDesktopBotsEnabledForDaemon();
+          const params = await withPinsInBotScope(requested);
           const inProcess = async (): Promise<BotResult> => {
             const { store, visibility } = currentHost();
             const record = await store.setPins(
@@ -724,9 +796,7 @@ export function createCoreBotsAdapter(
           requireDesktopBotsEnabledForDaemon();
           const inProcess = async (): Promise<BotSettingsSaveResult> => {
             const botId = params.botId;
-            if (botId === APP_ADVISOR_BOT_ID) {
-              throw new BotRegistryError('default_bot_protected');
-            }
+            assertBotSettingsKindWritable(botId, params.kind);
             switch (params.kind) {
               case 'instructions': {
                 const revision =
@@ -805,6 +875,53 @@ export function createCoreBotsAdapter(
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
                   };
                 });
+              // Check-in settings; no settings_changed (no Bot session
+              // reads them). This in-process write doesn't poke the daemon's
+              // check-in timer: it reads the file at its next look (its
+              // re-arm ceiling, a work write, or the owner reconnecting),
+              // and with no Bot opted in it runs no timer until one of those.
+              case 'checkIns':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    {
+                      checkInsChange: {
+                        ...(params.enabled === undefined
+                          ? {}
+                          : { enabled: params.enabled }),
+                        ...(params.dismissOffer === true
+                          ? { dismissOffer: true }
+                          : {}),
+                      },
+                    },
+                    { durable: true },
+                  );
+                  return { kind: 'checkIns', checkIns: saved.checkIns };
+                });
+              case 'activeHours':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    { activeHours: params.activeHours },
+                    { durable: true },
+                  );
+                  return {
+                    kind: 'activeHours',
+                    activeHours: saved.activeHours,
+                  };
+                });
+              case 'suggestionsPerDay':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    { suggestionsPerDay: params.suggestionsPerDay },
+                    { durable: true },
+                  );
+                  return {
+                    kind: 'suggestionsPerDay',
+                    suggestionsPerDay: saved.suggestionsPerDay,
+                  };
+                });
               // CAN-10495: Answer Telegram messages; no settings_changed.
               case 'answersTelegram':
                 return handleSettingsWriteRefusal(async () => {
@@ -849,9 +966,16 @@ export function createCoreBotsAdapter(
                 }));
             }
           };
-          const write = routeLocalWrite(context, inProcess, (r) =>
-            r.saveBotSettingsInDaemon(params, inProcess),
-          );
+          const route = (): Promise<BotSettingsSaveResult> =>
+            routeLocalWrite(context, inProcess, (r) =>
+              r.saveBotSettingsInDaemon(params, inProcess),
+            );
+          // CAN-10679: a trigger source added or removed is an anonymous
+          // usage event, judged against what the save stored.
+          const write =
+            params.kind === 'triggers'
+              ? observeBotTriggerSave(params.botId, params.change, route)
+              : route();
           // CAN-10174 R2: Resume after usage limits reaches the Bot's usage
           // checks once the save settles, whatever its outcome: a lost
           // daemon reply may still have saved it, and the follow-up acts on

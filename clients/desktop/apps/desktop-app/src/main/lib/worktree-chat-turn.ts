@@ -118,6 +118,7 @@ import {
   assertCurrentDispatch,
   ChatDispatchOutcomeError,
   ChatSendAuthorizationRevokedError,
+  ChatSendCommitRefusedError,
   consumeDispatchAuthorization,
   type ChatPairingCheck,
   wakeParkingOutcome,
@@ -1198,6 +1199,7 @@ export interface DispatchWorktreeChatTurnOptions<
   agentSenderProvenance?: ChatSendMessageRequest['agentSenderProvenance'];
   automationName?: ChatSendMessageRequest['automationName'];
   nativeAutomationRunInputId?: ChatSendMessageRequest['nativeAutomationRunInputId'];
+  nativeAutomationScheduleId?: ChatSendMessageRequest['nativeAutomationScheduleId'];
   /**
    * Trusted background-run binding or the tab's persisted context, never a
    * renderer request. Org memory uses it for linked Personal projects;
@@ -2192,6 +2194,7 @@ export function worktreeTurnLaunchPrompt(
 function isPreSendRefusal(error: unknown): boolean {
   return (
     error instanceof ChatSendAuthorizationRevokedError ||
+    error instanceof ChatSendCommitRefusedError ||
     (error instanceof ChatDispatchOutcomeError &&
       error.outcome.kind === 'refused')
   );

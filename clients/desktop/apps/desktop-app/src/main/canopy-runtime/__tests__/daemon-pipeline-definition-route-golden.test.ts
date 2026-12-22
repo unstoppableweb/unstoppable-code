@@ -113,6 +113,9 @@ import {
   createDaemonOperationReadRoute,
   type DaemonOperationReadClient,
 } from '../../lib/daemon-operation-read-route';
+import type * as OperationCancelRouteModule from '../../lib/daemon-operation-cancel-route';
+import type * as DaemonPipelineOwnerModule from '../../pipelines/daemon-pipeline-owner';
+import type * as RelayAllowlistModule from '../renderer-relay/interface-allowlist.generated';
 import { ELECTRON_DAEMON_OWNER_DEFINITIONS } from '../electron-daemon-owner';
 import { markUnreachable } from '../electron-daemon-connection';
 import type * as DaemonAccessModule from '../electron-daemon-access';
@@ -2320,6 +2323,111 @@ import type * as C7524ExecutionEngineNodePipelinesTestsPipelineDefinitionsSeed f
 import type * as C7524ExecutionEnginePipelinesConfigPaths from '@canopy/execution-engine/pipelines/config-paths';
 import type * as C7524CorePipelineDefinitionAdapter from '../core-pipeline-definition-adapter';
 import type * as C7524LibPaths from '../../lib/paths';
+import type * as MetadataClient from '../../pipelines/pipeline-local-metadata-client';
+
+describe('owner-only workflow metadata reads (CAN-9910 O3a-R)', () => {
+  it('uses the owner response for first use and list snapshots, and refuses unreadable owners', async () => {
+    const operation = 'core.pipeline.definition.metadata.read';
+    expect(
+      ELECTRON_DAEMON_OWNER_DEFINITIONS.queries[operation].requiredGrants,
+    ).toContain(PIPELINE_GRANTS.ownerImport);
+    expect(
+      Object.keys(createCorePipelineDefinitionAdapter().queries),
+    ).not.toContain(operation);
+    const route = await import('../daemon-pipeline-definition-route');
+    const { getUserPipelineOwner } =
+      await import('../../pipelines/pipeline-owner-policy');
+    const {
+      readUserPipelineMetadata,
+      readUserPipelineMetadataEntries,
+      userPipelineLocalMetadataIds,
+    } = await import('../../pipelines/pipeline-local-metadata-store');
+    const actual = jest.requireActual<typeof MetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const client = jest.requireMock<typeof MetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const query = jest.fn().mockResolvedValue({
+      readable: true,
+      entries: {
+        saved: { owner: 'personal', nativeGrant: { broken: true } },
+        other: { owner: 'invalid', agentHidden: true },
+      },
+    });
+    const { CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS } =
+      await import('@canopy/protocol/canopy-core');
+    const schemaRevisions = new Map(
+      Object.entries(CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS),
+    );
+    const owner = jest
+      .spyOn(route, 'desktopDefinitionOwnerClient')
+      .mockResolvedValue({
+        query,
+        instruction: jest.fn(),
+        manifest: {
+          has: () => true,
+          operations: new Set([operation]),
+          streams: new Set<string>(),
+          events: new Set<string>(),
+          schemaRevisions,
+        },
+      });
+    const read = jest
+      .spyOn(client, 'queryUserPipelineMetadata')
+      .mockImplementation(actual.queryUserPipelineMetadata);
+    const update = jest
+      .spyOn(client, 'updateUserPipelineMetadata')
+      .mockResolvedValue({ outcome: 'write_failed' });
+    try {
+      await expect(getUserPipelineOwner('saved')).resolves.toBe('personal');
+      expect(query).toHaveBeenLastCalledWith(operation, {
+        definitionIds: ['saved'],
+        projection: 'ownership',
+      });
+      const entries = await readUserPipelineMetadataEntries(
+        ['saved', 'other'],
+        'ownership',
+      );
+      expect(query).toHaveBeenLastCalledWith(operation, {
+        definitionIds: ['saved', 'other'],
+        projection: 'ownership',
+      });
+      expect(entries?.get('saved')).toEqual({ owner: 'personal' });
+      expect(entries?.get('other')).toEqual({ agentHidden: true });
+      await expect(userPipelineLocalMetadataIds()).resolves.toEqual([
+        'saved',
+        'other',
+      ]);
+      expect(query).toHaveBeenLastCalledWith(operation, { projection: 'ids' });
+      await expect(readUserPipelineMetadata('missing')).resolves.toEqual({});
+      // A revision-1 owner accepts only the original request shape.
+      schemaRevisions.delete(operation);
+      await expect(getUserPipelineOwner('saved')).resolves.toBe('personal');
+      expect(query).toHaveBeenLastCalledWith(operation, {
+        definitionIds: ['saved'],
+      });
+      await expect(userPipelineLocalMetadataIds()).resolves.toEqual([
+        'saved',
+        'other',
+      ]);
+      expect(query).toHaveBeenLastCalledWith(operation, {});
+      query.mockResolvedValue({ readable: false, entries: {} });
+      await expect(getUserPipelineOwner('saved')).rejects.toThrow();
+      await expect(userPipelineLocalMetadataIds()).resolves.toBeNull();
+      query.mockRejectedValue(new Error('Disconnected'));
+      await expect(getUserPipelineOwner('saved')).rejects.toThrow();
+      owner.mockRejectedValue(new Error('Owner unavailable'));
+      await expect(getUserPipelineOwner('saved')).rejects.toThrow();
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      update.mockRestore();
+      read.mockRestore();
+      owner.mockRestore();
+    }
+  });
+});
+
 describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
   describe("main's definition writes over the daemon route, from the dispatch golden (CAN-7507, CAN-7524)", () => {
     interface KeyedParams {
@@ -3835,7 +3943,6 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
       'apps/desktop-app/src/main/canopy-runtime/core-workspace-note-items-host.ts | CODE_STORE[kind]',
       'apps/desktop-app/src/main/lib/code-review-namespace-reconciliation.ts | namespace',
       'apps/desktop-app/src/main/lib/code-review-storage-admission.ts | namespace',
-      'apps/desktop-app/src/main/mcp/config-writer-admission.ts | namespace',
       'apps/desktop-app/src/main/plugins/plugin-catalog-store.ts | namespace',
       'packages/core-runtime/src/node/agent/hosting.ts | namespace',
       // CAN-4735: the file annotations owner flip names only file_annotations,
@@ -8796,6 +8903,506 @@ describe('operation get and events on the daemon route (CAN-3166)', () => {
   });
 });
 
+describe('operation cancel on the daemon route, with main answering one owner request (CAN-9907)', () => {
+  /*
+   * CAN-9907 (Option A ruling): core-daemon owns cancel admission. Electron
+   * main's desktop dispatcher, which the renderer, Remote Control and App
+   * Advisor reach, sends `core.operation.cancel` to the daemon on main's own
+   * peer session on macOS, Linux and Windows, recording the requester first
+   * over the owner session for a kind main cancelled itself. It fails closed:
+   * a latched, unreachable or unadvertising daemon, or a lapsed lease, is a
+   * typed refusal, and the adapter's handler never runs. Main answers the
+   * daemon's `owner.operation.cancel` with its domain's rules alone, and the
+   * renderer relay offers no way to raise or answer one.
+   */
+  const { DAEMON_OPERATION_LEDGER_PLATFORMS, OperationCancelRefusedError } =
+    jest.requireActual<typeof OperationsNodeModule>(
+      '@canopy/core-runtime/node/operations',
+    );
+  const {
+    createDaemonOperationCancelRoute,
+    createOperationCancelOwnerHandler,
+    daemonOperationCancel,
+  } = jest.requireActual<typeof OperationCancelRouteModule>(
+    '../../lib/daemon-operation-cancel-route',
+  );
+  const { INTERFACE_RELAY_ALLOWLIST } = jest.requireActual<
+    typeof RelayAllowlistModule
+  >('../renderer-relay/interface-allowlist.generated');
+  type WorkerPipelineHostRequest = Parameters<
+    ReturnType<typeof createOperationCancelOwnerHandler>
+  >[0];
+  type OperationServicePort = Parameters<typeof daemonOperationCancel>[0];
+
+  const RC_CALLER: CanopyCallerDescriptor = {
+    principalId: 'remote-device:phone-9907',
+    clientInstanceId: 'remote-control:phone-9907',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [OPERATION_GRANTS.read, OPERATION_GRANTS.cancel],
+  };
+  const context = (): CanopyHandlerContext => ({
+    requestId: 'req-op-cancel',
+    caller: RC_CALLER,
+    metadata: {},
+    signal: new AbortController().signal,
+  });
+  const CANCELLED = {
+    operation: { operationId: 'op-9907', status: 'cancelled' },
+    outcome: 'cancelled',
+  } as unknown as Awaited<
+    ReturnType<
+      OperationCancelRouteModule.DaemonOperationCancelClient['instruction']
+    >
+  >;
+
+  function harness(
+    overrides: {
+      offered?: boolean;
+      recorded?: boolean;
+      instruction?: jest.Mock;
+      session?: jest.Mock;
+      reachable?: boolean;
+      platform?: 'darwin' | 'linux' | 'win32';
+      localFirst?: jest.Mock;
+      fresh?: boolean;
+      owner?: boolean;
+      ensureOwner?: jest.Mock;
+      /** Called inside the daemon call: the owner handler got the request. */
+      deliveredInCall?: boolean;
+      /** The daemon connection dropped during the call. */
+      clientAborted?: boolean;
+    } = {},
+  ): {
+    route: ReturnType<typeof createDaemonOperationCancelRoute>;
+    instruction: jest.Mock;
+    session: jest.Mock;
+    recordCancelRequest: jest.Mock;
+    withdrawCancelRequest: jest.Mock;
+    ensureOwner: jest.Mock;
+    onFallback: jest.Mock;
+    inProcess: jest.Mock;
+  } {
+    // The owner handler's deliveries, as the route watches them.
+    const watchers = new Map<string, { delivered: boolean }>();
+    const deliveries = {
+      note: (operationId: string): void => {
+        const watcher = watchers.get(operationId);
+        if (watcher) watcher.delivered = true;
+      },
+      watch: (operationId: string): { delivered(): boolean; stop(): void } => {
+        const watcher = { delivered: false };
+        watchers.set(operationId, watcher);
+        return {
+          delivered: (): boolean => watcher.delivered,
+          stop: (): void => {
+            watchers.delete(operationId);
+          },
+        };
+      },
+    };
+    const base: (...args: unknown[]) => Promise<typeof CANCELLED> =
+      overrides.instruction ??
+      ((): Promise<typeof CANCELLED> => Promise.resolve(CANCELLED));
+    const instruction = jest.fn(
+      (...args: unknown[]): Promise<typeof CANCELLED> => {
+        if (overrides.deliveredInCall) deliveries.note('op-9907');
+        return base(...args);
+      },
+    );
+    const clientController = new AbortController();
+    if (overrides.clientAborted) clientController.abort();
+    const client: OperationCancelRouteModule.DaemonOperationCancelClient = {
+      instruction,
+      manifest: {
+        has: (section, name) =>
+          (overrides.offered ?? true) &&
+          section === 'operations' &&
+          name === 'core.operation.cancel',
+      },
+      signal: clientController.signal,
+    };
+    const session = overrides.session ?? jest.fn(() => Promise.resolve(client));
+    const recordCancelRequest = jest.fn(() =>
+      Promise.resolve(
+        overrides.recorded === false
+          ? null
+          : {
+              operation: CANCELLED.operation,
+              outcome: 'recorded' as const,
+              fresh: overrides.fresh ?? true,
+              owner: overrides.owner ?? true,
+            },
+      ),
+    );
+    const withdrawCancelRequest = jest.fn(() => Promise.resolve());
+    const ensureOwner =
+      overrides.ensureOwner ?? jest.fn(() => Promise.resolve());
+    const onFallback = jest.fn();
+    const inProcess = jest.fn(() => Promise.resolve(CANCELLED));
+    const route = createDaemonOperationCancelRoute({
+      platform: overrides.platform ?? 'darwin',
+      platforms: DAEMON_OPERATION_LEDGER_PLATFORMS,
+      reachable: () => overrides.reachable ?? true,
+      session,
+      unreachableReason: (error) =>
+        error instanceof Error && error.message === 'down'
+          ? 'start_failed'
+          : null,
+      onFallback,
+      service: { recordCancelRequest, withdrawCancelRequest },
+      deliveries,
+      ensureOwner,
+      ...(overrides.localFirst && { localFirst: overrides.localFirst }),
+    });
+    return {
+      route,
+      instruction,
+      session,
+      recordCancelRequest,
+      withdrawCancelRequest,
+      ensureOwner,
+      onFallback,
+      inProcess,
+    };
+  }
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    "sends the desktop cancel to the daemon on %s, recording the caller as requester first, and never through main's handler",
+    async (platform) => {
+      expect(DAEMON_OPERATION_LEDGER_PLATFORMS[platform]).toBe(true);
+      const h = harness({ platform });
+      await expect(
+        h.route.cancel(
+          { operationId: 'op-9907', reason: 'Stop.', expectedRevision: 3 },
+          context(),
+          h.inProcess,
+        ),
+      ).resolves.toBe(CANCELLED);
+      expect(h.recordCancelRequest).toHaveBeenCalledWith('op-9907', {
+        reason: 'Stop.',
+        requestedBy: 'remote-device:phone-9907',
+        expectedRevision: 3,
+      });
+      expect(h.ensureOwner).toHaveBeenCalledTimes(1);
+      // The recorded intent checked the revision; it is not sent again.
+      expect(h.instruction).toHaveBeenCalledTimes(1);
+      const [name, sent] = h.instruction.mock.calls[0] as [string, unknown];
+      expect(name).toBe('core.operation.cancel');
+      expect(sent).toEqual({ operationId: 'op-9907', reason: 'Stop.' });
+      expect(h.inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it('sends the cancel as asked when nothing was recorded here, and the daemon decides', async () => {
+    const h = harness({ recorded: false });
+    const params = {
+      operationId: 'op-9907',
+      reason: 'Stop.',
+      expectedRevision: 3,
+    };
+    await h.route.cancel(params, context(), h.inProcess);
+    expect(h.instruction).toHaveBeenCalledWith(
+      'core.operation.cancel',
+      params,
+      expect.anything(),
+    );
+    expect(h.inProcess).not.toHaveBeenCalled();
+  });
+
+  it('fails closed, recording and cancelling nothing in process, when the daemon is latched, unreachable, does not serve cancel, or the lease lapsed', async () => {
+    const params = { operationId: 'op-9907', reason: 'Stop.' };
+    const latched = harness({ reachable: false });
+    await expect(
+      latched.route.cancel(params, context(), latched.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(latched.session).not.toHaveBeenCalled();
+
+    const down = harness({
+      session: jest.fn(() => Promise.reject(new Error('down'))),
+    });
+    await expect(
+      down.route.cancel(params, context(), down.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(down.onFallback).toHaveBeenCalledWith('start_failed');
+
+    const unadvertised = harness({ offered: false });
+    await expect(
+      unadvertised.route.cancel(params, context(), unadvertised.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+    const lapsed = harness({
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            message:
+              'This operation requires a live client lease on this connection.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+    });
+    await expect(
+      lapsed.route.cancel(params, context(), lapsed.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+    // The owner subscription could not be opened: refused before recording.
+    const ownerless = harness({
+      ensureOwner: jest.fn(() => Promise.reject(new Error('no owner'))),
+    });
+    await expect(
+      ownerless.route.cancel(params, context(), ownerless.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(ownerless.instruction).not.toHaveBeenCalled();
+
+    // Nothing stays recorded: never recorded, or this call's intent withdrawn.
+    for (const h of [latched, down, unadvertised, ownerless])
+      expect(h.recordCancelRequest).not.toHaveBeenCalled();
+    expect(lapsed.recordCancelRequest).toHaveBeenCalledTimes(1);
+    expect(lapsed.withdrawCancelRequest).toHaveBeenCalledWith('op-9907');
+    for (const h of [latched, down, unadvertised, lapsed, ownerless])
+      expect(h.inProcess).not.toHaveBeenCalled();
+  });
+
+  it("withdraws this call's intent when the daemon refuses main's kind before asking main, and keeps it once main was asked", async () => {
+    const params = { operationId: 'op-9907', reason: 'Stop.' };
+    const refuse = (kind: 'unavailable' | 'failed_precondition'): jest.Mock =>
+      jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind,
+            ...(kind === 'failed_precondition'
+              ? { code: 'core.operation.invalidState' }
+              : {}),
+            message: 'Refused.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+    // Recorded, then the owner was not ready (or the daemon has no owner
+    // port, as under --split-worker): the daemon never asked main.
+    for (const kind of ['unavailable', 'failed_precondition'] as const) {
+      const notReady = harness({ instruction: refuse(kind) });
+      await expect(
+        notReady.route.cancel(params, context(), notReady.inProcess),
+      ).rejects.toMatchObject({ payload: { kind } });
+      expect(notReady.withdrawCancelRequest).toHaveBeenCalledWith('op-9907');
+    }
+    // Asked, and no answer in time or a non-answer: the intent stays.
+    const asked = harness({
+      instruction: refuse('unavailable'),
+      deliveredInCall: true,
+    });
+    await expect(
+      asked.route.cancel(params, context(), asked.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(asked.withdrawCancelRequest).not.toHaveBeenCalled();
+    // An aborted call or a dropped connection is no refusal: the daemon may
+    // have acted, so the intent stays.
+    const dropped = harness({
+      instruction: refuse('unavailable'),
+      clientAborted: true,
+    });
+    await expect(
+      dropped.route.cancel(params, context(), dropped.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    const abortedCall = new AbortController();
+    abortedCall.abort();
+    const aborted = harness({ instruction: refuse('unavailable') });
+    await expect(
+      aborted.route.cancel(
+        params,
+        { ...context(), signal: abortedCall.signal },
+        aborted.inProcess,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    // An untyped failure is not a refusal before asking either.
+    const untyped = harness({
+      instruction: jest.fn(() => Promise.reject(new Error('socket reset'))),
+    });
+    await expect(
+      untyped.route.cancel(params, context(), untyped.inProcess),
+    ).rejects.toThrow('socket reset');
+    // A lapsed lease after main's handler already got the request is no
+    // refusal before asking: the intent stays.
+    const lapsedAfterAsk = harness({
+      deliveredInCall: true,
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            message:
+              'This operation requires a live client lease on this connection.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+    });
+    await expect(
+      lapsedAfterAsk.route.cancel(params, context(), lapsedAfterAsk.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    for (const h of [dropped, aborted, untyped, lapsedAfterAsk])
+      expect(h.withdrawCancelRequest).not.toHaveBeenCalled();
+    // An intent recorded before this call, or a daemon-run kind's, is not
+    // this call's to withdraw.
+    for (const h of [
+      harness({ instruction: refuse('unavailable'), fresh: false }),
+      harness({ instruction: refuse('unavailable'), owner: false }),
+    ]) {
+      await expect(
+        h.route.cancel(params, context(), h.inProcess),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(h.withdrawCancelRequest).not.toHaveBeenCalled();
+    }
+  });
+
+  it("cancels a summary run main's local fallback schedule owns where it runs (CAN-9910 residual)", async () => {
+    const localFirst = jest.fn(() => Promise.resolve(CANCELLED));
+    const h = harness({ localFirst, reachable: false });
+    await expect(
+      h.route.cancel(
+        { operationId: 'op-9907', reason: 'Stop.' },
+        context(),
+        h.inProcess,
+      ),
+    ).resolves.toBe(CANCELLED);
+    expect(h.session).not.toHaveBeenCalled();
+    expect(h.recordCancelRequest).not.toHaveBeenCalled();
+  });
+
+  it("answers the daemon's owner request with main's domain alone, and anything else as a failure", async () => {
+    const answerOwnerCancel = jest.fn((request: { operationId: string }) =>
+      request.operationId === 'refused'
+        ? Promise.resolve({ outcome: 'refused' as const, message: 'No.' })
+        : request.operationId === 'broken'
+          ? Promise.reject(new Error('domain broke'))
+          : Promise.resolve({ outcome: 'cancelled' as const }),
+    );
+    const handler = createOperationCancelOwnerHandler({ answerOwnerCancel });
+    const envelope = (
+      request: WorkerPipelineHostRequest['request'],
+    ): WorkerPipelineHostRequest => ({
+      requestId: crypto.randomUUID(),
+      executionId: 'core:operation-ledger',
+      jobId: '_operation',
+      stepId: '_operation_cancel',
+      childExecutionId: null,
+      attempt: 0,
+      iteration: 0,
+      owner: null,
+      deadlineAt: new Date(Date.now() + 15_000).toISOString(),
+      request,
+    });
+    const cancel = (
+      operationId: string,
+    ): WorkerPipelineHostRequest['request'] => ({
+      action: 'owner.operation.cancel',
+      operationId,
+      kind: 'core.helper.run',
+      reason: 'Stop.',
+      requestedBy: 'remote-device:phone-9907',
+    });
+    const live = new AbortController().signal;
+    await expect(handler(envelope(cancel('op-9907')), live)).resolves.toEqual({
+      result: {
+        status: 'owner',
+        value: { kind: 'operation.cancel', outcome: 'cancelled' },
+      },
+    });
+    expect(answerOwnerCancel).toHaveBeenCalledWith({
+      operationId: 'op-9907',
+      kind: 'core.helper.run',
+      reason: 'Stop.',
+      requestedBy: 'remote-device:phone-9907',
+    });
+    await expect(handler(envelope(cancel('refused')), live)).resolves.toEqual({
+      result: {
+        status: 'owner',
+        value: { kind: 'operation.cancel', outcome: 'refused', message: 'No.' },
+      },
+    });
+    for (const [request, signal] of [
+      [cancel('broken'), live],
+      [cancel('op-9907'), AbortSignal.abort()],
+      [
+        {
+          action: 'owner.summary.hasActiveTurns',
+          workspaceId: 'w',
+          worktreeId: 't',
+        } as WorkerPipelineHostRequest['request'],
+        live,
+      ],
+    ] as const)
+      await expect(handler(envelope(request), signal)).resolves.toMatchObject({
+        result: { status: 'failure' },
+      });
+    // A request past its deadline was already refused by the daemon: the
+    // domain is not asked.
+    answerOwnerCancel.mockClear();
+    const late = envelope(cancel('op-9907'));
+    await expect(
+      handler(
+        { ...late, deadlineAt: new Date(Date.now() - 1_000).toISOString() },
+        live,
+      ),
+    ).resolves.toMatchObject({ result: { status: 'failure' } });
+    expect(answerOwnerCancel).not.toHaveBeenCalled();
+    // The domain's rules decide; a refused cancel is never a thrown one.
+    expect(OperationCancelRefusedError).toBeDefined();
+  });
+
+  it('routes only where the daemon holds the ledger through the owner session', () => {
+    const inProcess = { cancel: jest.fn() } as unknown as OperationServicePort;
+    expect(daemonOperationCancel(inProcess, jest.fn())).toBeNull();
+  });
+
+  it("leaves a newer runtime's owner handler in place when an older runtime's route closes", () => {
+    const { RemoteOperationService: Remote } = jest.requireActual<
+      typeof OperationsNodeModule
+    >('@canopy/core-runtime/node/operations');
+    const { setDaemonPipelineOwnerScopeHandler } = jest.requireActual<
+      typeof DaemonPipelineOwnerModule
+    >('../../pipelines/daemon-pipeline-owner');
+    const transport = (): Promise<never> =>
+      Promise.reject(new Error('No owner connection in this test.'));
+    const older = new Remote({ transport });
+    const newer = new Remote({ transport });
+    const stranger = (): Promise<never> => Promise.reject(new Error('unused'));
+    try {
+      const first = daemonOperationCancel(older, jest.fn());
+      const second = daemonOperationCancel(newer, jest.fn());
+      if (!first || !second) throw new Error('Expected both routes.');
+      first.close();
+      // The newer handler is still set, so another one is refused.
+      expect(() =>
+        setDaemonPipelineOwnerScopeHandler('core:operation-ledger', stranger),
+      ).toThrow();
+      second.close();
+      expect(() =>
+        setDaemonPipelineOwnerScopeHandler('core:operation-ledger', stranger),
+      ).not.toThrow();
+    } finally {
+      setDaemonPipelineOwnerScopeHandler('core:operation-ledger', null);
+      older.close();
+      newer.close();
+    }
+  });
+
+  it('gives the renderer relay no way to raise, receive or answer an owner request, or to write the ledger', () => {
+    const offered = new Set<string>();
+    for (const mode of Object.values(INTERFACE_RELAY_ALLOWLIST))
+      for (const names of Object.values(mode))
+        for (const name of names) offered.add(name);
+    expect(offered.has('core.operation.cancel')).toBe(true);
+    expect(offered.has('worker.pipeline.hostRequests')).toBe(false);
+    expect(offered.has('worker.pipeline.hostRequest.respond')).toBe(false);
+    expect(
+      [...offered].filter((name) => name.startsWith('core.operationLedger.')),
+    ).toEqual([]);
+  });
+});
+
 posix(
   'S8 plugin and marketplace reads daemon vs in-process equivalence (CAN-9911)',
   () => {
@@ -10223,13 +10830,16 @@ posix(
 );
 
 /**
- * CAN-5771 D19: Windows has no daemon owner credential, so Electron main is
- * never a proven desktop peer there. All Agent-definition operations route to core-daemon on macOS and Linux
- * and are served in process (same store, same file lock) on win32.
+ * CAN-9909 (agent_models flip): core-daemon is the only writer of
+ * agent-models.json on macOS, Linux and Windows. Electron main keeps no
+ * in-process Agent definitions store: a host the platform table does not
+ * select, an attached desktop the daemon offers no Agent definition
+ * operation, and a read the daemon refuses all fail closed as unavailable,
+ * and main's Agent modules neither read nor write the file. A session that
+ * attached before the owner handover is replaced once.
  */
 type AgentDefsRouteModule = typeof AgentDefsRoute;
 type AgentDefinitionsDaemonClient = AgentDefsRoute.AgentDefinitionsDaemonClient;
-type AgentDefinitionsLocalStore = AgentDefsRoute.AgentDefinitionsLocalStore;
 
 describe('daemon agent definitions route platform gate (CAN-3166)', () => {
   let dataRoot: string;
@@ -10238,10 +10848,8 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
   let selectDaemonAgentDefinitions: AgentDefsRouteModule['selectDaemonAgentDefinitions'];
   let createAgentDefinitionsStore: typeof AgentDefsStore.createAgentDefinitionsStore;
   let CanopyClientError: typeof AgentDefsCoreClient.CanopyClientError;
-  let mkdtemp: typeof AgentDefsNodeFs.mkdtemp;
   let readFile: typeof AgentDefsNodeFs.readFile;
   let rm: typeof AgentDefsNodeFs.rm;
-  let tmpdir: typeof AgentDefsNodeOs.tmpdir;
 
   beforeAll(async () => {
     ({
@@ -10252,27 +10860,48 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
     ({ createAgentDefinitionsStore } =
       await import('@canopy/core-runtime/node/agent/definitions'));
     ({ CanopyClientError } = await import('@canopy/core-client'));
-    ({ mkdtemp, readFile, rm } = await import('node:fs/promises'));
-    ({ tmpdir } = await import('node:os'));
+    ({ readFile, rm } = await import('node:fs/promises'));
   });
 
+  // The data root Electron main's retired in-process store wrote: nothing in
+  // main may create or read agent-models.json there any more.
+  const removeAgentModelsFile = async (): Promise<void> => {
+    await rm(join(dataRoot, 'agent-models.json'), { force: true });
+    await rm(join(dataRoot, 'agent-models.json.lock'), { force: true });
+  };
+
   beforeEach(async () => {
-    dataRoot = await mkdtemp(join(tmpdir(), 'agent-defs-route-'));
+    dataRoot = (await import('../../lib/paths')).getDataDir();
+    mkdirSync(dataRoot, { recursive: true });
+    await removeAgentModelsFile();
   });
 
   afterEach(async () => {
-    await rm(dataRoot, { recursive: true, force: true });
+    await removeAgentModelsFile();
   });
 
-  function localStore(
-    onChange: (item: CoreAgentDefinitionsEventsItem) => void,
-  ): AgentDefinitionsLocalStore {
-    return {
-      ...createAgentDefinitionsStore({ dataRoot, onChange }),
-      importReadiness: () => Promise.reject(new Error('unused')),
-      publicImportReadiness: () => Promise.reject(new Error('unused')),
-    };
+  const agentModelsFileExists = async (): Promise<boolean> =>
+    readFile(join(dataRoot, 'agent-models.json'), 'utf8').then(
+      () => true,
+      () => false,
+    );
+
+  /** Seeds agent-models.json as core-daemon's store would write it. */
+  async function seedAgent(name: string): Promise<{ id: string }> {
+    return createAgentDefinitionsStore({ dataRoot }).save({
+      name,
+      baseModel: 'default',
+      instructions: '',
+      pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+    });
   }
+
+  const capabilityUnavailable = (): InstanceType<typeof CanopyClientError> =>
+    new CanopyClientError({
+      kind: 'capability_unavailable',
+      message: 'not offered on this connection',
+      retry: { kind: 'never' },
+    });
 
   function fakeDaemon(): {
     readonly connect: () => Promise<AgentDefinitionsDaemonClient>;
@@ -10307,32 +10936,51 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
     expect(selectDaemonAgentDefinitions(null)).toBe(false);
   });
 
-  it('serves reads and writes in process on an attached win32 desktop without sending to the daemon and notifies listeners', async () => {
+  it('keeps no in-process Agent definitions store in Electron main (CAN-9909)', async () => {
+    const routeModule: Record<string, unknown> =
+      await import('../daemon-agent-definitions-route');
+    expect(routeModule).not.toHaveProperty('getInProcessAgentDefinitionsStore');
+    const definitionsModule: Record<string, unknown> =
+      await import('@canopy/core-runtime/node/agent/definitions/store');
+    expect(definitionsModule).not.toHaveProperty(
+      'createAgentDefinitionsLocalStore',
+    );
+    // Main's Agent modules name neither the file's resolver nor the store
+    // module that writes it; core-daemon serves every read and write.
+    const nodePath = await import('node:path');
+    for (const relative of [
+      '../daemon-agent-definitions-route.ts',
+      '../../agents/agent-model-store.ts',
+      '../../services/background-capability-context.ts',
+    ]) {
+      const source = await readFile(
+        nodePath.resolve(__dirname, relative),
+        'utf8',
+      );
+      expect({
+        relative,
+        resolver: /getAgentModelsFilePath/.test(source),
+      }).toEqual({ relative, resolver: false });
+      expect({
+        relative,
+        store: /node\/agent\/definitions(\/store)?['"]/.test(source),
+      }).toEqual({ relative, store: false });
+    }
+  });
+
+  it('refuses reads and writes on an attached Windows desktop the daemon offers no Agent definition operation, writing nothing in process (CAN-9909)', async () => {
     // CAN-9905: a Windows desktop that only attached sends no peer proof, so
-    // the daemon offers none of the peer-only agent definition ops: the client
-    // refuses reads locally, and writes are checked against the manifest.
+    // the daemon offers none of the peer-only agent definition ops. Since
+    // CAN-9909 main never answers them itself: the person sees the service
+    // as unavailable and agent-models.json stays the daemon's.
     const instruction = jest.fn();
     const connect = jest.fn(() =>
       Promise.resolve({
         signal: new AbortController().signal,
         manifest: { has: (): boolean => false },
-        query: () =>
-          Promise.reject(
-            new CanopyClientError({
-              kind: 'capability_unavailable',
-              message: 'not offered on this connection',
-              retry: { kind: 'never' },
-            }),
-          ),
+        query: () => Promise.reject(capabilityUnavailable()),
         instruction,
-        openStream: () =>
-          Promise.reject(
-            new CanopyClientError({
-              kind: 'capability_unavailable',
-              message: 'not offered on this connection',
-              retry: { kind: 'never' },
-            }),
-          ),
+        openStream: () => Promise.reject(capabilityUnavailable()),
       } as unknown as AgentDefinitionsDaemonClient),
     );
     const onClose = jest.fn();
@@ -10341,35 +10989,33 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
       reattachDelayMs: 60_000,
       selectDaemon: () => selectDaemonAgentDefinitions('win32'),
       onClose,
-      createLocalStore: (onChange) => localStore(onChange),
     });
     const events: CoreAgentDefinitionsEventsItem[] = [];
     const unsubscribe = route.subscribeEvents((item) => events.push(item));
     try {
-      const { agent } = await route.save({
-        name: 'Windows Agent',
-        baseModel: 'default',
-        instructions: 'Local write.',
-        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+      await expect(
+        route.save({
+          name: 'Windows Agent',
+          baseModel: 'default',
+          instructions: 'Local write.',
+          pluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
       });
-      expect(agent.id).toBe('agent_model_windows_agent');
-      expect((await route.list()).agents.map((entry) => entry.id)).toEqual([
-        agent.id,
-      ]);
-      expect((await route.get({ id: agent.id })).agent?.id).toBe(agent.id);
-      const file = JSON.parse(
-        await readFile(join(dataRoot, 'agent-models.json'), 'utf8'),
-      ) as { agents: Array<{ id: string }> };
-      expect(file.agents.map((entry) => entry.id)).toEqual([agent.id]);
-
-      const removed = await route.delete({ id: agent.id });
-      expect(removed.deleted).toBe(true);
-
+      await expect(
+        route.delete({ id: 'agent_model_windows_agent' }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(route.list()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(await agentModelsFileExists()).toBe(false);
       expect(instruction).not.toHaveBeenCalled();
-      expect(events.map((event) => [event.reason, event.agentId])).toEqual([
-        ['saved', agent.id],
-        ['deleted', agent.id],
-      ]);
+      expect(events).toEqual([]);
     } finally {
       unsubscribe();
       route.close();
@@ -10377,13 +11023,221 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
     }
   });
 
+  it('replaces the pre-handover session on the shared events lane once main is the launching peer, through the production route (CAN-9909)', async () => {
+    // A reopened desktop attaches to a surviving daemon before the CAN-6986
+    // owner handover. 'electron-main:agent-definitions' shares the events
+    // lane: closing this route's view leaves the shared socket and its
+    // pre-handover handshake in place, so a plain attach hands back the same
+    // non-peer session. Only a reprobe that names it in `replacing` opens a
+    // fresh handshake (electron-daemon-connection.ts).
+    type Session = {
+      readonly signal: AbortSignal;
+      readonly client: AgentDefinitionsDaemonClient;
+      readonly lease: object;
+      readonly close: jest.Mock;
+    };
+    // The route under test loads in its own module registry, so a refusal
+    // must be that registry's CanopyClientError to be recognised as one.
+    let refusal: () => Error = capabilityUnavailable;
+    const makeSession = (peer: boolean): Session => {
+      const instruction = jest.fn(() =>
+        Promise.resolve({ agent: { id: 'agent_model_daemon' } }),
+      );
+      return {
+        signal: new AbortController().signal,
+        lease: {},
+        close: jest.fn(() => Promise.resolve()),
+        client: {
+          signal: new AbortController().signal,
+          manifest: { has: (): boolean => peer },
+          query: jest.fn(() =>
+            peer ? Promise.resolve({ agents: [] }) : Promise.reject(refusal()),
+          ),
+          instruction,
+          openStream: () => new Promise<never>(() => undefined),
+        } as unknown as AgentDefinitionsDaemonClient,
+      };
+    };
+    let spawned = false;
+    let daemonDown = false;
+    let replacementOffers = true;
+    let pooled = makeSession(false);
+    let preHandover = pooled;
+    const get = jest.fn(
+      (
+        _caller: unknown,
+        _owner: AbortSignal,
+        options?: { reprobe?: boolean; replacing?: readonly object[] },
+      ): Promise<Session> => {
+        if (daemonDown)
+          return Promise.reject(new Error('core-daemon unreachable'));
+        if (options?.replacing?.includes(pooled))
+          pooled = makeSession(replacementOffers);
+        return Promise.resolve(pooled);
+      },
+    );
+    const replacingCalls = (): number =>
+      get.mock.calls.filter(([, , options]) => options?.replacing).length;
+    const save = (
+      route: AgentDefsRoute.DaemonAgentDefinitionsRoute,
+    ): ReturnType<AgentDefsRoute.DaemonAgentDefinitionsRoute['save']> =>
+      route.save({
+        name: 'Handover Agent',
+        baseModel: 'default',
+        instructions: '',
+        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+      });
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../electron-daemon-access', () => ({
+        ...jest.requireActual<typeof DaemonAccessModule>(
+          '../electron-daemon-access',
+        ),
+        getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+          Promise.resolve({ authorityId: 'daemon-auth-agents' }),
+        getElectronDaemonConnections: (): { get: typeof get } => ({ get }),
+        peekElectronDaemonHost: (): object => ({
+          owner: { hasSpawned: (): boolean => spawned },
+        }),
+        onElectronDaemonLeaseActive: (): (() => void) => () => undefined,
+        onElectronDaemonConnectionsDisposed: (): (() => void) => () =>
+          undefined,
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        ...jest.requireActual<typeof DaemonHealthModule>(
+          '../electron-daemon-health',
+        ),
+        getElectronDaemonHealth: (): { isLatched: () => boolean } => ({
+          isLatched: (): boolean => false,
+        }),
+      }));
+      const isolatedClient = await import('@canopy/core-client');
+      refusal = (): Error =>
+        new isolatedClient.CanopyClientError({
+          kind: 'capability_unavailable',
+          message: 'not offered on this connection',
+          retry: { kind: 'never' },
+        });
+      pooled = makeSession(false);
+      preHandover = pooled;
+      const routeModule = await import('../daemon-agent-definitions-route');
+      const route = routeModule.getDaemonAgentDefinitionsRoute();
+      try {
+        // Before the handover: refused, and no replacement is attempted.
+        await expect(save(route)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        await expect(route.list()).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(replacingCalls()).toBe(0);
+
+        // After it: one replacement of the pre-handover session, and the
+        // daemon serves the call on it.
+        spawned = true;
+        await expect(save(route)).resolves.toEqual({
+          agent: { id: 'agent_model_daemon' },
+        });
+        expect(get).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            clientInstanceId: 'electron-main:agent-definitions',
+          }),
+          expect.any(AbortSignal),
+          { reprobe: true, replacing: [preHandover] },
+        );
+        expect(pooled).not.toBe(preHandover);
+        expect(
+          (preHandover.client.instruction as jest.Mock).mock.calls,
+        ).toEqual([]);
+        expect(
+          (pooled.client.instruction as jest.Mock).mock.calls.map(
+            ([op]: unknown[]) => op,
+          ),
+        ).toEqual(['core.agentDefinitions.save']);
+        await expect(route.list()).resolves.toEqual({ agents: [] });
+        expect(replacingCalls()).toBe(1);
+        expect(await agentModelsFileExists()).toBe(false);
+      } finally {
+        route.close();
+      }
+
+      // A daemon that withholds the operations even from the replacement
+      // (two replacements at most, then final): unavailable, never again
+      // replaced. A down daemon is unavailable with no replacement at all.
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
+      pooled = makeSession(false);
+      replacementOffers = false;
+      const before = replacingCalls();
+      const withheld = routeModule.getDaemonAgentDefinitionsRoute();
+      try {
+        await expect(save(withheld)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(replacingCalls() - before).toBe(2);
+        await expect(withheld.list()).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(replacingCalls() - before).toBe(2);
+      } finally {
+        withheld.close();
+      }
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
+      daemonDown = true;
+      const down = routeModule.getDaemonAgentDefinitionsRoute();
+      const beforeDown = replacingCalls();
+      try {
+        await expect(save(down)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        await expect(down.list()).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(replacingCalls()).toBe(beforeDown);
+      } finally {
+        down.close();
+        jest.dontMock('../electron-daemon-access');
+        jest.dontMock('../electron-daemon-health');
+      }
+      expect(await agentModelsFileExists()).toBe(false);
+    });
+  });
+
+  it('refuses reads and writes on a host the platform table does not select, writing nothing in process (CAN-9909)', async () => {
+    const connect = jest.fn();
+    const route = createDaemonAgentDefinitionsRoute({
+      connect,
+      selectDaemon: () => selectDaemonAgentDefinitions(null),
+    });
+    try {
+      await expect(
+        route.save({
+          name: 'Unknown Host Agent',
+          baseModel: 'default',
+          instructions: '',
+          pluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(route.list()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      await expect(
+        route.get({ id: 'agent_model_unknown_host_agent' }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(await agentModelsFileExists()).toBe(false);
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      route.close();
+    }
+  });
+
   it('sends writes to core-daemon where the platform selects it', async () => {
     const daemon = fakeDaemon();
-    const createLocalStore = jest.fn();
     const route = createDaemonAgentDefinitionsRoute({
       connect: daemon.connect,
       selectDaemon: () => selectDaemonAgentDefinitions('linux'),
-      createLocalStore,
     });
     try {
       await route.save({
@@ -10397,50 +11251,88 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
         'core.agentDefinitions.save',
         'core.agentDefinitions.delete',
       ]);
-      expect(createLocalStore).not.toHaveBeenCalled();
+      expect(await agentModelsFileExists()).toBe(false);
     } finally {
       route.close();
     }
   });
 
-  it('fails reads closed when the daemon is unreachable, and answers in process only when it cannot serve them, on selected platforms', async () => {
+  it('fails reads closed when the daemon is unreachable or refuses them, never reading agent-models.json in process (CAN-9909)', async () => {
     const unreachable = createDaemonAgentDefinitionsRoute({
       connect: () => Promise.reject(new Error('daemon unreachable')),
       selectDaemon: () => true,
-      createLocalStore: (onChange) => localStore(onChange),
     });
     const refused = createDaemonAgentDefinitionsRoute({
       connect: () =>
         Promise.resolve({
           signal: new AbortController().signal,
-          query: () =>
-            Promise.reject(
-              new CanopyClientError({
-                kind: 'capability_unavailable',
-                message: 'not available',
-                retry: { kind: 'never' },
-              }),
-            ),
+          query: () => Promise.reject(capabilityUnavailable()),
         } as unknown as AgentDefinitionsDaemonClient),
       selectDaemon: () => true,
-      createLocalStore: (onChange) => localStore(onChange),
     });
-    const seed = localStore(() => undefined);
     try {
-      const agent = await seed.save({
-        name: 'Offline Agent',
-        baseModel: 'default',
-        instructions: '',
-        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
-      });
+      const agent = await seedAgent('Offline Agent');
       // CAN-9913 PR 7.11d: an unreachable daemon reads nothing in process.
       await expect(unreachable.list()).rejects.toMatchObject({
         payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
       });
-      expect((await refused.get({ id: agent.id })).agent?.id).toBe(agent.id);
+      // CAN-9909: nor does a daemon that refuses the read.
+      await expect(refused.get({ id: agent.id })).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      await expect(refused.list()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
     } finally {
       unreachable.close();
       refused.close();
+    }
+  });
+
+  it('lists every stored Agent for the install backfill through core-daemon, across contexts (CAN-9909)', async () => {
+    const routeModule = await import('../daemon-agent-definitions-route');
+    const storeModule = await import('../../agents/agent-model-store');
+    // A file the daemon does not serve must never be what main reports.
+    await seedAgent('Stale File Agent');
+    const served = {
+      id: 'agent_model_served',
+      name: 'Served',
+      baseModel: 'default',
+      instructions: '',
+      pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+      importedFromRemoteId: 'remote-served',
+      createdAt: '2026-12-19T00:00:00.000Z',
+      updatedAt: '2026-12-19T00:00:00.000Z',
+    };
+    const list = jest.fn(() => Promise.resolve({ agents: [served] }));
+    routeModule.setDaemonAgentDefinitionsRouteForTests({
+      list,
+      subscribeEvents: () => (): void => undefined,
+      close: (): void => undefined,
+    } as unknown as Parameters<
+      typeof routeModule.setDaemonAgentDefinitionsRouteForTests
+    >[0]);
+    try {
+      await expect(
+        storeModule.listAgentModelsForInstallBackfill(),
+      ).resolves.toEqual([served]);
+      expect(list).toHaveBeenCalledWith({ resourceContextEnabled: false });
+
+      list.mockImplementationOnce(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'The Agent service is unavailable. Try again in a moment.',
+            retry: { kind: 'same_request', delayMs: 1_000 },
+          }),
+        ),
+      );
+      // The backfill fails closed rather than reporting no installs.
+      await expect(
+        storeModule.listAgentModelsForInstallBackfill(),
+      ).rejects.toThrow('The Agent service is unavailable.');
+    } finally {
+      routeModule.setDaemonAgentDefinitionsRouteForTests(undefined);
     }
   });
 
@@ -10456,7 +11348,6 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
           },
         } as unknown as AgentDefinitionsDaemonClient),
       selectDaemon: () => true,
-      createLocalStore: (onChange) => localStore(onChange),
     });
     try {
       await route.importReadiness({
@@ -10498,7 +11389,6 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
     const route = createDaemonAgentDefinitionsRoute({
       connect: () => Promise.reject(new Error('daemon unreachable')),
       selectDaemon: () => true,
-      createLocalStore: (onChange) => localStore(onChange),
     });
     try {
       await expect(route.list()).rejects.toThrow(
@@ -10575,7 +11465,6 @@ describe('daemon agent definitions route platform gate (CAN-3166)', () => {
           readyListeners.delete(listener);
         };
       },
-      createLocalStore: (onChange) => localStore(onChange),
     });
     const events: CoreAgentDefinitionsEventsItem[] = [];
     const unsubscribe = route.subscribeEvents((item) => events.push(item));
@@ -10883,7 +11772,24 @@ describe('agent-models.json store, lock and normalizer (CAN-3166)', () => {
     expect(await fs.readFile(filePath(), 'utf8')).toBe(
       '{"version":1,"agents":[',
     );
+    // CAN-9909: a read of it is unavailable and retried, never an empty list
+    // that would turn a stored Agent into a missing one.
+    const unreadable = {
+      payload: {
+        kind: 'unavailable',
+        code: 'core.agentDefinitions.unavailable',
+        retry: { kind: 'same_request' },
+      },
+    };
+    await expect(agents.list()).rejects.toMatchObject(unreadable);
+    await expect(agents.get('agent_model_fresh')).rejects.toMatchObject(
+      unreadable,
+    );
+    await fs.writeFile(filePath(), '{"version":2,"agents":[]}', 'utf8');
+    await expect(agents.list()).rejects.toMatchObject(unreadable);
+    await fs.rm(filePath());
     expect(await agents.list()).toEqual([]);
+    await fs.writeFile(filePath(), '{"version":1,"agents":[', 'utf8');
 
     const oversized = {
       id: 'agent_model_oversized',
@@ -14344,6 +15250,245 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     ).rejects.toThrow('tabs unreadable');
   });
 
+  // CAN-6995: under the agent-host flip main builds no chat state, so the
+  // daemon sends the chat's own tab row; main validates it and never reads.
+  it("takes the chat's composer fields core-daemon sends, validated, and reads no chat storage of its own", async () => {
+    const host = await import('../core-catalog-host');
+    const readChatTabs = jest.fn(() =>
+      Promise.reject(new Error('main read its own chats')),
+    );
+    const request = (
+      tab: AgentDefsProtocol.WorkerPipelineCatalogComposerChat,
+    ): Parameters<typeof host.readDesktopCatalogMainFacts>[0] => ({
+      action: 'owner.catalog.mainFacts' as const,
+      snapshot: false,
+      accountConnections: false,
+      organization: null,
+      invocableChat: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1', tab }, // prettier-ignore
+    });
+    // A file tab under that id is no chat: no facts, and no read.
+    await expect(
+      host.readDesktopCatalogMainFacts(
+        request({ id: 'chat-1', kind: 'file', started: false }),
+        { readChatTabs },
+      ),
+    ).resolves.toEqual({ kind: 'catalog.mainFacts', invocableChat: null });
+    // sec S5: no transcript crosses, so `started` picks the provider through
+    // main's own facts: a started legacy antigravity chat stays on its
+    // harness; an unstarted one takes main's unstarted rule (a non-Claude
+    // provider type runs on codex).
+    for (const [started, provider] of [
+      [true, 'antigravity'],
+      [false, 'codex'],
+    ] as const)
+      await expect(
+        host.readDesktopCatalogMainFacts(
+          request({
+            id: 'chat-1',
+            model: 'claude-opus-4-6',
+            providerType: 'antigravity',
+            started,
+          }),
+          { readChatTabs },
+        ),
+      ).resolves.toMatchObject({ invocableChat: { provider } });
+    // A row that names another chat refuses.
+    await expect(
+      host.readDesktopCatalogMainFacts(
+        request({ id: 'chat-2', started: false }),
+        { readChatTabs },
+      ),
+    ).rejects.toThrow('The chat tab is not valid.');
+    expect(readChatTabs).not.toHaveBeenCalled();
+  });
+
+  // CAN-9911 editor:list-invocables: the composer facts are a read. An
+  // imported Agent with no install receipt is authorized as a turn's check
+  // would, and nothing is written in Electron main; a check that may write
+  // still records the receipt.
+  it('checks an imported Agent for the composer facts without writing its install receipt in main', async () => {
+    const lanes = await import('../../agents/resource-lanes');
+    const receipts = await import('../../lib/resource-install-receipts');
+    const account = await import('../../lib/canopy-cloud-account-store');
+    const server = await import('../../agents/canopy-server-client');
+    const definitions = await import('../daemon-agent-definitions-route');
+    const store = await import('../../agents/agent-model-store');
+    const editor = await import('../../services/editor-service');
+    const record = jest.fn(() => Promise.resolve());
+    const agent = {
+      id: 'agent_model_shared',
+      importedFromRemoteId: 'remote-1',
+      pluginSelections: {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [{ marketplaceId: 'acme', pluginName: 'agent-tools' }],
+      },
+    };
+    const sharedAgent = jest.fn(() =>
+      Promise.resolve({
+        id: 'remote-1',
+        owner: { type: 'user', id: 'u-1', name: 'Owner' },
+        agent: {},
+      } as never),
+    );
+    const authorize = jest.fn(() => Promise.resolve());
+    const spies = [
+      jest.spyOn(lanes, 'agentResourceContextEnabled').mockReturnValue(true),
+      jest.spyOn(lanes, 'agentContextSnapshot').mockResolvedValue('snap'),
+      jest
+        .spyOn(lanes, 'assertAgentContextSnapshot')
+        .mockResolvedValue(undefined),
+      jest.spyOn(lanes, 'assertAgentContext').mockImplementation(authorize),
+      jest
+        .spyOn(receipts, 'createResourceInstallReceiptsStore')
+        .mockReturnValue({
+          findLocal: () => Promise.resolve(null),
+          record,
+        } as never),
+      jest
+        .spyOn(account, 'readCanopyCloudAccountWithStatus')
+        .mockResolvedValue({
+          status: 'ok',
+          entry: { account: { id: 'acct-1' } },
+        } as never),
+      jest.spyOn(server, 'getSharedAgent').mockImplementation(sharedAgent),
+      jest
+        .spyOn(definitions, 'getDaemonAgentDefinitionsRoute')
+        .mockReturnValue({
+          get: () => Promise.resolve({ agent }),
+        } as never),
+    ];
+    try {
+      await expect(
+        store.getAgentModel(agent.id, 'ws-1', { recordMissingReceipt: false }),
+      ).resolves.toBe(agent);
+      // The composer facts merge the Agent's selections after the same
+      // authorization: the remote Agent is read and its context checked.
+      const facts = await editor.readInvocableChatFacts(
+        { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        { id: 'chat-1', model: agent.id, messages: [] } as never,
+        undefined,
+        false,
+      );
+      expect(facts.localSelections?.pluginRefs).toEqual(
+        agent.pluginSelections.pluginRefs,
+      );
+      expect(sharedAgent).toHaveBeenCalledTimes(2);
+      expect(authorize).toHaveBeenCalledTimes(2);
+      expect(record).not.toHaveBeenCalled();
+      // A check that may write still records the missing receipt.
+      await expect(store.getAgentModel(agent.id, 'ws-1')).resolves.toBe(agent);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          family: 'agents',
+          remoteId: 'remote-1',
+          localResourceIds: [agent.id],
+        }),
+      );
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  // CAN-9911 editor:list-invocables / editor:resolve-invocable: main reads
+  // no chat state for the menu (under the agent-host rows it builds none);
+  // core-daemon reads the chat and refuses a missing one. The caller still
+  // needs the chat read grant main's own read asked of it.
+  it('reads no chat in main for the composer menu, checks the caller chat read grant, and maps the daemon chat refusal', async () => {
+    const registerMod = await import('../../ipc/register');
+    const route = await import('../../lib/daemon-invocable-inventory-route');
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const handlers = new Map<
+      string,
+      (event: unknown, payload: unknown) => Promise<unknown>
+    >();
+    const list = jest.fn(() =>
+      Promise.resolve({ entries: [], provider: 'claude' } as never),
+    );
+    const resolve = jest.fn(() =>
+      Promise.resolve({ insertText: '/x ', invocationKey: '/x' } as never),
+    );
+    const spies = [
+      jest
+        .spyOn(registerMod, 'registerIpcHandler')
+        .mockImplementation((channel, handler) => {
+          handlers.set(channel, handler as never);
+        }),
+      jest.spyOn(route, 'listChatInvocablesInDaemon').mockImplementation(list),
+      jest
+        .spyOn(route, 'resolveChatInvocableInDaemon')
+        .mockImplementation(resolve),
+    ];
+    try {
+      let grants: AgentDefsProtocol.CanopyGrantName[] = [
+        'core.chat.read',
+        'core.worktree.read',
+      ];
+      const caller = (): AgentDefsProtocol.CanopyCallerDescriptor => ({
+        principalId: 'remote',
+        clientInstanceId: 'browser-1',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: [...grants],
+      });
+      const { registerEditorMenuHandlers } =
+        await import('../../ipc/editor-menus');
+      // No chat-state dispatcher: a main chat read would throw here.
+      registerEditorMenuHandlers({ resolveCaller: caller });
+      const listHandler = handlers.get(IPC_CHANNELS.editorListInvocables);
+      const resolveHandler = handlers.get(IPC_CHANNELS.editorResolveInvocable);
+      if (!listHandler || !resolveHandler) throw new Error('not registered');
+      const target = { kind: 'worktree', projectId: 'p-1', worktreeId: 'w-1', chatId: 'chat-1' }; // prettier-ignore
+      await expect(listHandler({}, { target })).resolves.toEqual({
+        entries: [],
+        provider: 'claude',
+      });
+      expect(list).toHaveBeenCalledWith({
+        scope: { workspaceId: 'p-1', worktreeId: 'w-1' },
+        chatId: 'chat-1',
+        readWorktreeDiscovery: true,
+      });
+      await expect(
+        resolveHandler({}, { target, entryId: 'e-1' }),
+      ).resolves.toEqual({ insertText: '/x ', invocationKey: '/x' });
+      expect(resolve).toHaveBeenCalledWith({
+        scope: { workspaceId: 'p-1', worktreeId: 'w-1' },
+        chatId: 'chat-1',
+        entryId: 'e-1',
+      });
+      // The daemon's refusal of a missing chat is the caller's not_found.
+      list.mockImplementationOnce(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            code: 'core.catalog.invocableInventory.chatNotFound',
+            message: 'The chat was not found.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      await expect(listHandler({}, { target })).rejects.toMatchObject({
+        code: 'not_found',
+      });
+      // A caller without the chat read grant is refused before any read.
+      grants = ['core.worktree.read'];
+      list.mockClear();
+      resolve.mockClear();
+      await expect(listHandler({}, { target })).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      await expect(
+        resolveHandler({}, { target, entryId: 'e-1' }),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(list).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
   it("sends main's Collection allow-list and Codex-disabled plugins with the snapshot facts, and throws when either can't be read", async () => {
     const host = await import('../core-catalog-host');
     const service = await import('../../services/plugin-catalog-service');
@@ -14696,6 +15841,10 @@ describe('CAN-9909 deferred tools route on core-daemon', () => {
       | undefined;
 
     let reloadRequests = 0;
+    const activeReloads = new Map<
+      string,
+      { requestId: string; toolCallId: string; state: 'result_pending' }
+    >();
     const route = createDaemonDeferredToolsRoute({
       connect: async () => {
         if (!client || client.signal.aborted) {
@@ -14745,12 +15894,122 @@ describe('CAN-9909 deferred tools route on core-daemon', () => {
             },
           });
         }
-        reloadRequests += 1;
+        if (payload.action === 'reload.request') {
+          reloadRequests += 1;
+          const requestId = `route-reload-${reloadRequests}`;
+          const key = `${payload.recipient.workspaceId}/${payload.recipient.worktreeId}/${payload.recipient.chatId}`;
+          activeReloads.set(key, {
+            requestId,
+            toolCallId: payload.toolCallId,
+            state: 'result_pending',
+          });
+          return Promise.resolve({
+            action: 'reload.request' as const,
+            admission: {
+              accepted: true as const,
+              requestId,
+            },
+          });
+        }
+        const key = `${payload.recipient.workspaceId}/${payload.recipient.worktreeId}/${payload.recipient.chatId}`;
+        const active = activeReloads.get(key);
+        if (
+          payload.action === 'reload.begin' ||
+          payload.action === 'reload.finish'
+        ) {
+          if (active && active.toolCallId === payload.toolCallId) {
+            return Promise.resolve({
+              action: payload.action,
+              ack:
+                active.requestId === payload.requestId
+                  ? {
+                      requestId: payload.requestId,
+                      accepted: true,
+                      lifecycle: {
+                        kind: 'state' as const,
+                        state: active.state,
+                      },
+                    }
+                  : {
+                      requestId: payload.requestId,
+                      accepted: false,
+                      lifecycle: {
+                        kind: 'outcome' as const,
+                        outcome: 'rejected' as const,
+                      },
+                      rejection: {
+                        code: 'stale_request' as const,
+                        message:
+                          'Deferred-tools reload request id does not match the active reload.',
+                      },
+                    },
+            });
+          }
+          return Promise.resolve({
+            action: payload.action,
+            ack: {
+              requestId: payload.requestId,
+              accepted: false,
+              lifecycle: {
+                kind: 'outcome' as const,
+                outcome: 'rejected' as const,
+              },
+              rejection: {
+                code: 'unknown_request' as const,
+                message: 'Deferred-tools reload request was not found.',
+              },
+            },
+          });
+        }
+        if (
+          active &&
+          active.toolCallId === payload.toolCallId &&
+          active.requestId === payload.requestId
+        ) {
+          activeReloads.delete(key);
+          return Promise.resolve({
+            action: 'reload.cancel' as const,
+            ack: {
+              requestId: payload.requestId,
+              accepted: true,
+              lifecycle: {
+                kind: 'outcome' as const,
+                outcome: 'cancelled' as const,
+              },
+            },
+          });
+        }
+        if (active && active.toolCallId === payload.toolCallId) {
+          return Promise.resolve({
+            action: 'reload.cancel' as const,
+            ack: {
+              requestId: payload.requestId,
+              accepted: false,
+              lifecycle: {
+                kind: 'outcome' as const,
+                outcome: 'rejected' as const,
+              },
+              rejection: {
+                code: 'stale_request' as const,
+                message:
+                  'Deferred-tools reload request id does not match the active reload.',
+              },
+            },
+          });
+        }
         return Promise.resolve({
-          action: 'reload.request' as const,
-          admission: {
-            accepted: true as const,
-            requestId: `route-reload-${reloadRequests}`,
+          action: 'reload.cancel' as const,
+          ack: {
+            requestId: payload.requestId,
+            accepted: false,
+            lifecycle: {
+              kind: 'outcome' as const,
+              outcome: 'rejected' as const,
+            },
+            rejection: {
+              code: 'unknown_request' as const,
+              message: 'Deferred-tools reload request was not found.',
+            },
           },
         });
       },
@@ -14799,6 +16058,81 @@ describe('CAN-9909 deferred tools route on core-daemon', () => {
       );
       expect(replay).toEqual(loadReport);
       expect(reloadRequests).toBe(1);
+
+      // CAN-9908: reload begin/finish read-only status & cancel over core-daemon.
+      const beginAck = await route.reloadBegin({
+        recipient,
+        toolCallId: 'route-tool-1',
+        requestId: 'route-reload-1',
+      });
+      expect(beginAck).toEqual({
+        requestId: 'route-reload-1',
+        accepted: true,
+        lifecycle: { kind: 'state', state: 'result_pending' },
+      });
+
+      const staleFinishAck = await route.reloadFinish({
+        recipient,
+        toolCallId: 'route-tool-1',
+        requestId: 'stale-request-id',
+      });
+      expect(staleFinishAck).toMatchObject({
+        requestId: 'stale-request-id',
+        accepted: false,
+        rejection: { code: 'stale_request' },
+      });
+
+      const staleCancelAck = await route.reloadCancel({
+        recipient,
+        toolCallId: 'route-tool-1',
+        requestId: 'stale-request-id',
+      });
+      expect(staleCancelAck).toMatchObject({
+        requestId: 'stale-request-id',
+        accepted: false,
+        rejection: { code: 'stale_request' },
+      });
+
+      const cancelAck = await route.reloadCancel({
+        recipient,
+        toolCallId: 'route-tool-1',
+        requestId: 'route-reload-1',
+        reason: 'User cancelled',
+      });
+      expect(cancelAck).toEqual({
+        requestId: 'route-reload-1',
+        accepted: true,
+        lifecycle: { kind: 'outcome', outcome: 'cancelled' },
+      });
+
+      const afterCancelAck = await route.reloadCancel({
+        recipient,
+        toolCallId: 'route-tool-1',
+        requestId: 'route-reload-1',
+      });
+      expect(afterCancelAck).toMatchObject({
+        requestId: 'route-reload-1',
+        accepted: false,
+        rejection: { code: 'unknown_request' },
+      });
+
+      // Read-only viewer scope refused by core-daemon before crossing host bridge.
+      await expect(
+        route.reloadCancel({
+          recipient: {
+            workspaceId: 'shared-container-viewer',
+            worktreeId: 'wt-route',
+            chatId: 'chat-route',
+          },
+          toolCallId: 'route-tool-1',
+          requestId: 'route-reload-1',
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.chat.scopeReadOnly',
+        },
+      });
     } finally {
       route.close();
       await client?.close();
@@ -19629,6 +20963,90 @@ describe('plugin publish route on the catalog selection session (CAN-9911 S-E3a)
       },
     });
     expect(t.inProcess).not.toHaveBeenCalled();
+  });
+
+  it('routes core.catalog.entry.unpublish fail-closed on win32 without owner settlement, scoping the key and marking dispatched', async () => {
+    const route = await import('../../lib/daemon-catalog-selection-route');
+    const access = await import('../electron-daemon-access');
+    const health = await import('../electron-daemon-health');
+    const owner = await import('../../pipelines/daemon-pipeline-owner');
+    const paths = await import('../../lib/paths');
+    const platform = await import('@canopy/core-platform');
+    const session = {
+      signal: new AbortController().signal,
+      instruction: jest.fn(() =>
+        Promise.resolve({ publicationId: 'shared-skill-1' }),
+      ),
+    };
+    const connectionsGet = jest.fn(() => Promise.resolve({ client: session }));
+    jest
+      .spyOn(platform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+      isLatched: () => false,
+      setConsumerEnabled: jest.fn(),
+      noteFallback: jest.fn(),
+    } as never);
+    jest.spyOn(access, 'getElectronDaemonFilesContext').mockResolvedValue({
+      authorityId: 'local-desktop',
+      canonicalDataRoot: '/data',
+    });
+    jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+      get: connectionsGet,
+    } as never);
+    const settleSpy = jest
+      .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
+      .mockRejectedValue(new Error('should not settle owner'));
+    const registerSpy = jest
+      .spyOn(owner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation(() => undefined);
+    jest.spyOn(paths, 'isSameDataRoot').mockResolvedValue(true);
+    jest.spyOn(paths, 'getDataDir').mockReturnValue('/data');
+
+    const markDispatched = jest.fn();
+    const signal = new AbortController().signal;
+    const deadlineAt = '2026-12-19T20:00:00.000Z';
+    const result = await route.daemonCatalogEntryUnpublish(
+      {
+        publicationId: 'shared-skill-1',
+        kind: 'skill',
+        expectedRemoteVersion: 'hash-1',
+        _meta: { idempotencyKey: 'unpub-key-1' },
+      },
+      {
+        requestId: 'req-unpub-1',
+        caller: {
+          principalId: 'renderer-user',
+          clientInstanceId: 'renderer-main',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.catalog.write'],
+        },
+        metadata: { idempotencyKey: 'unpub-key-1', deadlineAt },
+        signal,
+        markDispatched,
+      },
+    );
+    expect(result).toEqual({ publicationId: 'shared-skill-1' });
+    expect(settleSpy).not.toHaveBeenCalled();
+    expect(registerSpy).not.toHaveBeenCalled();
+    expect(markDispatched).toHaveBeenCalledTimes(1);
+    expect(session.instruction).toHaveBeenCalledWith(
+      'core.catalog.entry.unpublish',
+      {
+        publicationId: 'shared-skill-1',
+        kind: 'skill',
+        expectedRemoteVersion: 'hash-1',
+        _meta: {
+          idempotencyKey: route.daemonCatalogSelectionKey(
+            'renderer-user',
+            'unpub-key-1',
+          ),
+          deadlineAt,
+        },
+      },
+      { signal },
+    );
   });
 });
 

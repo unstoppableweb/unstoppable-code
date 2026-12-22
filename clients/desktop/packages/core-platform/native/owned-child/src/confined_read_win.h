@@ -21,6 +21,15 @@ napi_value confined_read_window_async(napi_env env, napi_callback_info info);
 // root itself.
 napi_value confined_list_directory(napi_env env, napi_callback_info info);
 
+// transcriptRootIdentityAsync(root, [], 0): the Claude worker transcript
+// root's identity stamp, volume, file index and creation time (CAN-9909).
+napi_value transcript_root_identity_async(napi_env env,
+                                          napi_callback_info info);
+
+// readTranscriptWindowAsync(root, components, maxBytes, stamp): a whole-file
+// windowed read below a root whose handle still matches `stamp` (CAN-9909).
+napi_value read_transcript_window_async(napi_env env, napi_callback_info info);
+
 // folderEntryCommit("unlink", root, components, parentIdentity, entryIdentity)
 // folderEntryCommit("rename", root, fromComponents, fromParent, fromEntry,
 //                   toComponents, toParent, toEntry):

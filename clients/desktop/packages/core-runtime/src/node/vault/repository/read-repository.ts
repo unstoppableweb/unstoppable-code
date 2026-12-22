@@ -1,5 +1,8 @@
 import { CopilotAuthorityJournalError } from '../copilot-grant-contracts';
-import { MIGRATION_IMPORT_PREFIX } from './migration-codec';
+import {
+  COPILOT_MIGRATION_SLOT,
+  MIGRATION_IMPORT_PREFIX,
+} from './migration-codec';
 import {
   createCopilotPilotComposition,
   type CopilotPilotInitialization,
@@ -98,8 +101,27 @@ export interface VaultReadRepository {
    * for a family that already has a journal or copy slot.
    */
   openFamilyJournal(family: string): VaultFamilyJournal | null;
+  /**
+   * Trusted composition only (CAN-10610): a legacy-file deletion's journal
+   * in its own slot. Null for a slot already issued, a family journal's or
+   * copy slot's, Copilot's, or a name the store refuses.
+   */
+  openLegacyDeletionJournal(slot: string): LegacyDeletionJournal | null;
   /** Drops the key and aborts a probe in flight. Idempotent. */
   dispose(): void;
+}
+
+/**
+ * A legacy-file deletion's record over one `slot_migration_v1:<slot>` row
+ * pair, as a raw compare-and-swap value. Unauthenticated by design: a record
+ * only names hashes of files a deletion may remove.
+ */
+export interface LegacyDeletionJournal {
+  readonly slot: string;
+  /** The stored record or null; throws while its rows are unreadable. */
+  readStored(): string | null;
+  /** True only when the rows were still `expected` and `next` committed. */
+  write(expected: string | null, next: string): boolean;
 }
 
 export type VaultReadOpenStep =
@@ -309,6 +331,7 @@ function createReadRepository(
   /** A journal row has one codec: a copy slot's or a custody journal's. */
   const copySlotIds = new Set<string>();
   const journalFamilies = new Set<string>();
+  const deletionSlots = new Set<string>();
   const custodyIntent = (
     draft: VaultIntentDraft,
   ): VaultMigrationUpdate | undefined =>
@@ -366,7 +389,8 @@ function createReadRepository(
       if (
         !keys ||
         keys.vaultId !== store.header?.vaultId ||
-        journalFamilies.has(slot)
+        journalFamilies.has(slot) ||
+        deletionSlots.has(slot)
       )
         return null;
       copySlotIds.add(slot);
@@ -383,7 +407,8 @@ function createReadRepository(
       if (
         family === 'copilot-account' ||
         copySlotIds.has(family) ||
-        journalFamilies.has(family)
+        journalFamilies.has(family) ||
+        deletionSlots.has(family)
       )
         return null;
       journalFamilies.add(family);
@@ -392,6 +417,42 @@ function createReadRepository(
       );
       journals.push(journal);
       return journal;
+    },
+    openLegacyDeletionJournal: (slot) => {
+      if (
+        slot === COPILOT_MIGRATION_SLOT ||
+        copySlotIds.has(slot) ||
+        journalFamilies.has(slot) ||
+        deletionSlots.has(slot)
+      )
+        return null;
+      // Reopens a store an uncertain commit faulted, as the custody journal
+      // does, before a read or a write: another writer may have faulted it.
+      const reopened = (): void => {
+        if (store.state === 'faulted') store.reopen();
+      };
+      const read = (): string | null => {
+        reopened();
+        return store.readMigrationJournal(slot);
+      };
+      try {
+        read();
+      } catch {
+        // An invalid slot name, or rows this build can't read.
+        return null;
+      }
+      deletionSlots.add(slot);
+      return {
+        slot,
+        readStored: read,
+        write: (expected, next) => {
+          reopened();
+          return (
+            store.writeMigrationJournal({ expected, next, slot }).kind ===
+            'written'
+          );
+        },
+      };
     },
     refresh: () => refreshed(holder.refresh()),
     probeKeyIfDue: () => refreshed(holder.probeIfDue()),

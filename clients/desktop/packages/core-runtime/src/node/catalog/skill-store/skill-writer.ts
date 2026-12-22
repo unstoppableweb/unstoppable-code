@@ -34,6 +34,8 @@ export {
   clearSkillRemoteMetadataByRemoteId,
   installSkills,
   installSkillsReporting,
+  loadSkills,
+  readRawSkill,
   recoverSkillStore,
   removeSkillForContext,
   saveCustomSkill,

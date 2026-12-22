@@ -3,8 +3,11 @@ import type * as SchedulePolicy from '../../automations/schedule-mutation-policy
 import type * as SendLaunchModule from '../daemon-chat-send-launch';
 import { createDesktopRuntime } from '../desktop-runtime';
 import { registerDaemonChatSessionsRouteSuite } from './daemon-chat-sessions-route-suite';
+import { registerDaemonBuiltinGhChatRouteSuite } from './daemon-builtin-gh-chat-route-suite';
+import { registerDaemonHostSendRouteSuite } from './daemon-host-send-route-suite';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type {
   ChatCommand,
@@ -22,6 +25,8 @@ import {
   CoreChatCreateParamsSchema,
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
+  chatSendCommandId,
+  chatTurnLaunchRequestId,
 } from '@canopy/protocol/canopy-core';
 import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { listFileTreeRoots } from '../../services/files-service';
@@ -88,7 +93,7 @@ import { createCanopyFramedConnection } from '@canopy/core-transport';
 import { serveCanopyControlStream } from '@canopy/core-runtime/node';
 import type * as StandaloneChatService from '../../services/standalone-chat-service';
 import type * as LaunchRoute from '../daemon-chat-turn-launch-route';
-import type * as AgentHostRouteSelector from '@canopy/desktop-shared/node/agent-host-route/selector';
+import * as AgentHostRouteSelector from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -97,6 +102,15 @@ import {
 jest.mock('../../services/files-service', () => ({
   listFileTreeRoots: jest.fn(),
 }));
+
+beforeAll(() => {
+  // Isolate the chat hosts, but share both read-only schema entry points.
+  // Rebuilding the catalog for every route fixture exhausts the Jest heap.
+  const protocol = jest.requireActual<object>('@canopy/protocol/canopy-core');
+  const core = jest.requireActual<object>('@canopy/protocol/canopy-core/core');
+  jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+  jest.doMock('@canopy/protocol/canopy-core/core', () => core);
+});
 
 const grants: 'core.chat.write'[] = ['core.chat.write'];
 const caller = {
@@ -640,7 +654,10 @@ describe('core chat command router', () => {
   it('admits a file-tab command before a later message in the same scope', async () => {
     const { port, command } = makePort();
     setChatStateCommandPort(port);
-    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    const runtime = createDesktopRuntime({
+      chatCommandPort: port,
+      chatMessagingRoute: { route: () => 'in_process' },
+    });
     let releaseRoots: (() => void) | undefined;
     jest.mocked(listFileTreeRoots).mockImplementationOnce(
       () =>
@@ -1610,6 +1627,16 @@ function deliveryPort(): {
 }
 
 describe('chat.input_delivery_action through core.chat.inputDelivery.action (CAN-9077)', () => {
+  // Input delivery follows the live-turn selector, even with a local port.
+  beforeEach(() => {
+    jest
+      .spyOn(AgentHostRouteSelector, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it.each<[string, Partial<Omit<ActionCommand, 'type'>>]>([
     ['a save with its edit token', {}],
     ['a draft save', { action: 'save-draft', text: 'Draft' }],
@@ -2252,7 +2279,7 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
     ]);
   });
 
-  it('answers in process under the compiled in_process route', async () => {
+  it('answers in process under the in_process route', async () => {
     const { inProcess, write, routed } = harness('in_process');
     const params = envelope('c1', { type: 'chat.create_tab', tabId: 'tab' });
     await expect(
@@ -2308,6 +2335,27 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
         tabId: 'tab',
         model: 'm',
         providerType: 'claude',
+      },
+    ],
+    [
+      'model change with settings, harness, notice, and remote guards',
+      'core.chat.update',
+      {
+        type: 'chat.set_model',
+        tabId: 'tab',
+        model: 'm',
+        providerType: 'claude',
+        executionHarness: 'claude',
+        expectedProviderType: 'codex',
+        requireProviderSwitchConfirmation: true,
+        publishGuardId: 'guard-1',
+        settings: {
+          thinkingLevel: 'high',
+          modelConfig: { thinkingLevel: 'high' },
+          codexFastModeEnabled: false,
+          interfaceMode: null,
+        },
+        notice: { id: 'n1', timestamp: 1, text: 'Switched' },
       },
     ],
     [
@@ -2370,17 +2418,6 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
   );
 
   it.each<[string, Operation, Record<string, unknown>]>([
-    [
-      'model change with settings',
-      'core.chat.update',
-      {
-        type: 'chat.set_model',
-        tabId: 'tab',
-        model: 'm',
-        providerType: 'claude',
-        executionHarness: 'claude',
-      },
-    ],
     [
       'auto-archive patch',
       'core.chat.update',
@@ -2865,14 +2902,11 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
     await dispatchTrustedChatCommand(
       {
         ...request,
-        commandId: 'quit-model',
-        // CAN-9199 B2-B: a harness pick keeps a model change in main.
+        commandId: 'quit-auto-archive',
         command: {
-          type: 'chat.set_model',
+          type: 'chat.patch_tab_settings',
           tabId: 'tab',
-          model: 'm',
-          providerType: 'claude',
-          executionHarness: 'claude',
+          patch: { autoArchive: true },
         },
       },
       {
@@ -2884,6 +2918,66 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
       },
     );
     expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it('CAN-9908: answers owner.chat.modelChange.prepare with live publish-guard revocation', async () => {
+    const {
+      answerChatModelChangeOwnerRequest,
+      createElectronChatModelChangeOwnerHost,
+      registerChatModelChangePublishGuard,
+    } = await import('../chat-model-change-owner-responder');
+    let paired = true;
+    const guard = registerChatModelChangePublishGuard({
+      canCommit: () => paired,
+    });
+    const host = createElectronChatModelChangeOwnerHost();
+    try {
+      const makeEnvelope = (): {
+        request: {
+          action: 'owner.chat.modelChange.prepare';
+          projectId: string;
+          worktreeId: string;
+          chatId: string;
+          model: null;
+          providerType: 'claude';
+          publishGuardId: string;
+        };
+      } => ({
+        request: {
+          action: 'owner.chat.modelChange.prepare',
+          projectId: 'project',
+          worktreeId: 'worktree',
+          chatId: 'chat-1',
+          model: null,
+          providerType: 'claude',
+          publishGuardId: guard.id,
+        },
+      });
+      const allowedAnswer = await answerChatModelChangeOwnerRequest(
+        makeEnvelope(),
+        host,
+      );
+      expect(allowedAnswer).toMatchObject({
+        result: {
+          status: 'owner',
+          value: { kind: 'chat.modelChange.prepare', allowed: true },
+        },
+      });
+
+      paired = false;
+      const revokedAnswer = await answerChatModelChangeOwnerRequest(
+        makeEnvelope(),
+        host,
+      );
+      expect(revokedAnswer).toMatchObject({
+        result: {
+          status: 'owner',
+          value: { kind: 'chat.modelChange.prepare', allowed: false },
+        },
+      });
+    } finally {
+      guard.dispose();
+    }
   });
 
   it('refuses a routed command whose idempotency key differs from its id', async () => {
@@ -3132,6 +3226,9 @@ describe('daemon chat lifecycle route through the desktop dispatcher (CAN-9199 S
 
 // CAN-9199 B2-B: desktop routes of the live session operations.
 registerDaemonChatSessionsRouteSuite();
+registerDaemonHostSendRouteSuite();
+// CAN-9912 L6: PR status bar chats under the daemon route.
+registerDaemonBuiltinGhChatRouteSuite();
 
 describe('daemon-only chat state port and the main chat queue gate (CAN-9199 CQ-1)', () => {
   const receipt = (
@@ -5428,6 +5525,14 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     grants: ['core.chat.read' as const, 'core.chat.write' as const],
   };
   const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+  const sha256 = (input: string): string =>
+    createHash('sha256').update(input).digest('hex');
+  const sendId = (chatId: string, messageId: string): string =>
+    chatSendCommandId(chatId, messageId, sha256);
+  const turnId = (chatId: string, messageId: string): string =>
+    chatTurnLaunchRequestId(chatId, messageId, sha256);
+  // core-daemon's validateId charset.
+  const DAEMON_ID = /^[a-z0-9][a-z0-9-]*$/;
   const receipt = { attemptRef: 'att-1', admissionGeneration: 1 };
   const binding = {
     attemptRef: 'att-1',
@@ -5537,8 +5642,8 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     expect(h.send).toHaveBeenCalledWith(
       {
         scope,
-        commandId: 'chat-send:chat-1:m-1',
-        _meta: { idempotencyKey: 'chat-send:chat-1:m-1' },
+        commandId: sendId('chat-1', 'm-1'),
+        _meta: { idempotencyKey: sendId('chat-1', 'm-1') },
         chatId: 'chat-1',
         messageId: 'm-1',
         text: 'hello',
@@ -5553,11 +5658,16 @@ describe('main chat send under the daemon route launches through core.chat.turn.
             contextWindow: null,
           },
           approval: { mode: 'auto', policyRevision: 3 },
+          mode: { planMode: null, codexProposalMode: null },
+          capabilities: { deferredToolsAllowed: null },
+          harness: { providerType: null, executionHarness: null },
+          resume: false,
+          reseed: false,
         },
       },
       {
         caller: windowCaller,
-        metadata: { idempotencyKey: 'chat-send:chat-1:m-1' },
+        metadata: { idempotencyKey: sendId('chat-1', 'm-1') },
       },
     );
     expect(h.launch).toHaveBeenCalledTimes(1);
@@ -5681,7 +5791,8 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     expect(ids).toHaveLength(2);
     expect(ids[1]).toEqual(ids[0]);
     expect(ids[0][0]).toBe(ids[0][1]);
-    expect(ids[0][0]).toBe('chat-turn:chat-1:m-3');
+    expect(ids[0][0]).toBe(turnId('chat-1', 'm-3'));
+    expect(ids[0][0]).toMatch(DAEMON_ID);
 
     // A replay after a definite answer (a restart, or the renderer's
     // already_accepted path) launches under the same id again.
@@ -5862,6 +5973,97 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     ).rejects.toBe(unconfirmed);
   });
 
+  it('CAN-9908 L2 an ordinary composer send and its follow-up launch with every composer setting, under ids the daemon accepts', async () => {
+    const send = await route();
+    const h = harness();
+    // What the composer sends (L0 route report, layer 2), and on a
+    // follow-up the session state it echoes.
+    const ordinary = {
+      inputMode: 'typed',
+      planMode: false,
+      deferredToolsAllowed: true,
+      providerType: 'codex',
+      executionHarness: 'codex',
+      codexProposalMode: 'optional',
+      interfaceMode: 'canopy',
+      pluginSelections: {},
+    };
+    await expect(send(composer('m-l2', ordinary), h.deps)).resolves.toEqual({
+      disposition: 'dispatched',
+    });
+    await expect(
+      send(
+        composer('m-l2b', {
+          ...ordinary,
+          inputMode: 'voice',
+          planMode: true,
+          sdkSessionId: 'thread-1',
+          codexReconstructionSeedId: 'seed-1',
+          globalInstructionsSnapshot: 'snapshot',
+          sessionApprovalRules: [],
+        }),
+        h.deps,
+      ),
+    ).resolves.toEqual({ disposition: 'dispatched' });
+    const [first, second] = h.send.mock.calls as [
+      { commandId: string; launchIntent: unknown },
+    ][];
+    expect(first?.[0].commandId).toBe(sendId('chat-1', 'm-l2'));
+    expect(first?.[0].launchIntent).toMatchObject({
+      mode: { planMode: false, codexProposalMode: 'optional' },
+      capabilities: { deferredToolsAllowed: true },
+      harness: { providerType: 'codex', executionHarness: 'codex' },
+      inputMode: 'typed',
+      // No session named: the daemon starts fresh (CAN-9343).
+      resume: false,
+      reseed: false,
+    });
+    expect(second?.[0].launchIntent).toMatchObject({
+      mode: { planMode: true, codexProposalMode: 'optional' },
+      inputMode: 'voice',
+      // A session named: only the choice crosses, never the id.
+      resume: true,
+      reseed: true,
+    });
+    // A Codex seed named alone is its own choice; it never resumes the
+    // stored session.
+    await send(
+      composer('m-l2d', { ...ordinary, codexReconstructionSeedId: 'seed-2' }),
+      h.deps,
+    );
+    expect(
+      (h.send.mock.calls[2] as [{ launchIntent: unknown }])[0].launchIntent,
+    ).toMatchObject({ resume: false, reseed: true });
+    // The echoed session state never crosses: the daemon resumes the
+    // session its own chat store holds.
+    expect(JSON.stringify(h.send.mock.calls)).not.toContain('thread-1');
+    expect(JSON.stringify(h.launch.mock.calls)).not.toContain('snapshot');
+    for (const call of h.send.mock.calls as [{ commandId: string }][])
+      expect(call[0].commandId).toMatch(DAEMON_ID);
+    for (const call of h.launch.mock.calls)
+      expect(launchId(call)).toMatch(DAEMON_ID);
+
+    // A Copilot chat's send goes through the same launch.
+    await expect(
+      send(
+        composer('m-l2c', {
+          providerType: 'copilot',
+          executionHarness: 'copilot',
+        }),
+        h.deps,
+      ),
+    ).resolves.toEqual({ disposition: 'dispatched' });
+    expect(
+      (h.launch.mock.calls[3] as [{ intent: unknown }])[0].intent,
+    ).toMatchObject({
+      harness: { providerType: 'copilot', executionHarness: 'copilot' },
+    });
+
+    // Near miss: chat and message ids that join to the same text are two
+    // presses under two ids.
+    expect(sendId('a-b', 'c')).not.toBe(sendId('a', 'b-c'));
+  });
+
   it('a cwd that does not resolve refuses cwd_unbound before any read or send', async () => {
     const send = await route();
     const h = harness();
@@ -5884,16 +6086,31 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       'file references',
       { fileReferences: [{ displayPath: 'a', absolutePath: '/a' }] },
     ],
-    ['an input mode', { inputMode: 'voice' }],
-    ['watcher facts', { watcherDeliveryId: 'w-1' }],
-    ['plan mode', { planMode: true }],
-    ['session approval rules', { sessionApprovalRules: [] }],
+    ['the Claude Code terminal interface', { interfaceMode: 'claude-code' }],
+    [
+      'a plugin selection',
+      {
+        pluginSelections: {
+          pluginRefs: [{ marketplaceId: 'm', pluginName: 'p' }],
+        },
+      },
+    ],
+    ['an unknown input mode', { inputMode: 'telepathy' }],
+    [
+      // A daemon launch carries no session rules yet; a deny rule dropped
+      // under full access would let its tool run.
+      'session approval rules',
+      {
+        sessionApprovalRules: [
+          { tool: 'Bash', pattern: 'rm *', decision: 'deny' },
+        ],
+      },
+    ],
     ['an unknown model setting', { modelConfig: { effort: 'max' } }],
     [
       'two thinking levels that disagree',
       { modelConfig: { thinkingLevel: 'low' } },
     ],
-    ['an automation initiation', { initiationSource: 'automation' }],
   ])(
     'a send carrying %s still refuses host_state_unwired under the daemon route',
     async (_label, extra) => {
@@ -5904,6 +6121,25 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       ).resolves.toMatchObject({
         kind: 'capability_unavailable',
         details: { reason: 'host_state_unwired' },
+      });
+      expect(h.findWorkerRoot).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['watcher facts', { watcherDeliveryId: 'w-1' }],
+    ['an automation initiation', { initiationSource: 'automation' }],
+  ])(
+    "a composer send carrying %s, main's own facts, refuses host_send_untrusted before any read (CAN-9908)",
+    async (_label, extra) => {
+      const send = await route();
+      const h = harness();
+      await expect(
+        refusal(send(composer('m-4h', extra), h.deps)),
+      ).resolves.toMatchObject({
+        kind: 'capability_unavailable',
+        details: { reason: 'host_send_untrusted' },
       });
       expect(h.findWorkerRoot).not.toHaveBeenCalled();
       expect(h.send).not.toHaveBeenCalled();
@@ -5930,6 +6166,11 @@ describe('main chat send under the daemon route launches through core.chat.turn.
         contextWindow: 'maximum',
       },
       approval: { mode: 'auto', policyRevision: 3 },
+      mode: { planMode: null, codexProposalMode: null },
+      capabilities: { deferredToolsAllowed: null },
+      harness: { providerType: null, executionHarness: null },
+      resume: false,
+      reseed: false,
     });
     expect(JSON.stringify(h.launch.mock.calls)).not.toContain('/host/only/');
 

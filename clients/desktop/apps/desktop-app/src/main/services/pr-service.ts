@@ -17,7 +17,8 @@ import {
   getPrCreationProgress,
 } from './pr-creation-progress';
 import { getPrMergeProgressFeed } from './pr-merge-progress';
-import { fetchPrStatusForWorktree } from '../lib/github-pr';
+import { guardBotEntry } from '../bots/bot-entry-guard';
+import { readWorktreePrStatusFromDaemon } from '../lib/daemon-pr-worktree-status';
 import { validateId } from '../lib/validation';
 
 function toRemoteControlReviewStatus(
@@ -107,7 +108,8 @@ export async function refreshPullRequestState(
 ): Promise<RemoteControlPullRequestState> {
   validateId(request.workspaceLocalId, 'workspaceLocalId');
   validateId(request.worktreeLocalId, 'worktreeLocalId');
-  const status = await fetchPrStatusForWorktree(
+  await guardBotEntry(request.workspaceLocalId);
+  const status = await readWorktreePrStatusFromDaemon(
     request.workspaceLocalId,
     request.worktreeLocalId,
   );

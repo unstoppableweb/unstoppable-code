@@ -104,6 +104,7 @@ export function mainAdvisorRecordsActionHost(options: {
   return {
     chatId: destination.chatId,
     callKey,
+    now: () => Date.now(),
     searchFeed: async (scope, params) =>
       searchLedgerEntriesAsChat(getActiveDesktopRuntime(), chat, scope, params),
     addFeedEntry: async (scope, requestKey, params) =>
@@ -188,8 +189,8 @@ export function mainAdvisorRecordsActionHost(options: {
           { caller: caller(ARCHIVE_GRANTS.read) },
         ),
       ),
-    setArchiveLocked: async (workspaceId, archiveId, locked) => {
-      const idempotencyKey = `app-advisor-action:${callKey}:archive-lock`;
+    setArchiveLocked: async (workspaceId, archiveId, locked, itemKey) => {
+      const idempotencyKey = `app-advisor-action:${callKey}:archive-lock:${itemKey}`;
       const { container } = await getActiveDesktopRuntime().instruction(
         'core.archive.container.update',
         { workspaceId, archiveId, locked, _meta: { idempotencyKey } },

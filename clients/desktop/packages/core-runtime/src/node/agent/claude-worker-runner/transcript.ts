@@ -1,6 +1,7 @@
 import { posix, win32 } from 'node:path';
 import {
   WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT,
+  WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TRANSCRIPT,
   type WorkerAgentHelperUsage,
 } from '@canopy/protocol/canopy-core';
 import type { ClaudeLaunchPlatform } from '../claude-worker-launch/types';
@@ -21,6 +22,26 @@ const UUID_RE =
 export interface ClaudeTranscriptSummary {
   readonly finalText: string;
   readonly usage: WorkerAgentHelperUsage;
+  /**
+   * This session's rows only (JSONL), the most recent whole lines within
+   * `WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TRANSCRIPT`; omitted when there
+   * are no rows or the newest row alone exceeds the cap.
+   */
+  readonly transcriptJsonl?: string;
+}
+
+/** The most recent whole lines whose joined length stays within `maxChars`. */
+function tailLines(lines: readonly string[], maxChars: number): string {
+  const kept: string[] = [];
+  let size = 0;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? '';
+    const next = size + line.length + (kept.length > 0 ? 1 : 0);
+    if (next > maxChars) break;
+    kept.push(line);
+    size = next;
+  }
+  return kept.reverse().join('\n');
 }
 
 export interface ReadClaudeTranscriptOptions {
@@ -109,6 +130,7 @@ export function summarizeClaudeTranscript(
   const responses: AssistantResponse[] = [];
   const byId = new Map<string, AssistantResponse>();
   let userMessages = 0;
+  const sessionRows: string[] = [];
 
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
@@ -120,6 +142,7 @@ export function summarizeClaudeTranscript(
       continue;
     }
     if (!isObj(entry) || entry.sessionId !== expectedSessionId) continue;
+    sessionRows.push(trimmed);
     if (entry.type === 'user') {
       userMessages += 1;
       continue;
@@ -163,6 +186,12 @@ export function summarizeClaudeTranscript(
   }
   const assistantMessages = responses.length;
   const messages = userMessages + assistantMessages;
+  // Omitted (never '') when there are no rows or the newest row alone is
+  // larger than the cap.
+  const transcriptTail = tailLines(
+    sessionRows,
+    WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TRANSCRIPT,
+  );
 
   return {
     finalText: truncateWorkerFinalText(lastText),
@@ -178,6 +207,7 @@ export function summarizeClaudeTranscript(
         assistantMessageCount: assistantMessages,
       }),
     },
+    ...(transcriptTail !== '' && { transcriptJsonl: transcriptTail }),
   };
 }
 

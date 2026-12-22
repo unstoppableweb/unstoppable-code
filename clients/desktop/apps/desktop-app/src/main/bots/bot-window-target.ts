@@ -1,6 +1,8 @@
 import {
   APP_ADVISOR_WORKTREE_ID,
+  BOT_FIRST_PROMPT_MAX_LENGTH,
   type AppAdvisorBotContextProject,
+  type AppAdvisorWindowCommand,
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
 } from '@canopy/desktop-shared/types';
@@ -34,6 +36,21 @@ const DEFAULT_BOT_REQUEST_FIELDS = [
   'quickPrompt',
 ] as const satisfies readonly (keyof AppAdvisorWindowOpenRequest)[];
 
+/**
+ * The only fields a request with a first prompt may set (CAN-10624). A closed
+ * list: a field added to requests later is a conflict until it is listed.
+ */
+const FIRST_PROMPT_REQUEST_FIELDS: ReadonlySet<string> = new Set([
+  'botId',
+  'chatId',
+  'layout',
+  'focus',
+  'focusComposer',
+  'background',
+  'firstPrompt',
+  'firstPromptUserMessageId',
+] satisfies (keyof AppAdvisorWindowOpenRequest)[]);
+
 export interface BotWindowTargetDeps {
   /** Refuses an unknown, archived or deleted custom Bot, or Bots off. */
   readonly assertBotAvailable: (projectId: string) => Promise<unknown>;
@@ -41,6 +58,24 @@ export interface BotWindowTargetDeps {
   readonly ensurePrimary: (botId: BotId) => Promise<void>;
   /** The saved project's display name, or `null` when it is not saved. */
   readonly readSavedProjectName: (projectId: string) => Promise<string | null>;
+  /** The custom Bot's current Primary chat, or `null` when it has none. */
+  readonly readPrimaryChatId: (botId: BotId) => Promise<string | null>;
+  /**
+   * Whether the Bot's Primary chat already holds this message, queued or in
+   * its transcript. Throws when the chat can't be read.
+   */
+  readonly firstPromptHeld: (
+    botId: BotId,
+    chatId: string,
+    userMessageId: string,
+  ) => Promise<boolean>;
+}
+
+/** A first prompt main admitted, for {@link takeBotFirstPrompt}. */
+export interface BotWindowFirstPrompt {
+  readonly chatId: string;
+  readonly text: string;
+  readonly userMessageId: string;
 }
 
 /**
@@ -53,10 +88,47 @@ export function botWindowSelectionProjectId(
   return projectIdForBotId(target?.botId ?? APP_ADVISOR_BOT_ID);
 }
 
-/** The Bot a request shows, and its composer project chip when it has one. */
+/**
+ * The Bot a request shows, its composer project chip when it has one, and
+ * the first prompt main admitted for it.
+ */
 export interface BotWindowTarget {
   readonly botId: BotId;
   readonly contextProject?: AppAdvisorBotContextProject;
+  readonly firstPrompt?: BotWindowFirstPrompt;
+}
+
+/**
+ * The first prompt's text and message ID when the request carries one,
+ * checked before anything is read. Every refusal is a fixed sentence, so a
+ * refused prompt's text never reaches an error (CAN-10624).
+ */
+function firstPromptRequest(
+  request: AppAdvisorWindowOpenRequest | undefined,
+): { readonly text: string; readonly userMessageId: string } | null {
+  const text: unknown = request?.firstPrompt;
+  const userMessageId: unknown = request?.firstPromptUserMessageId;
+  if (text === undefined) {
+    if (userMessageId !== undefined)
+      throw new Error('A first prompt message ID needs a first prompt.');
+    return null;
+  }
+  if (
+    request === undefined ||
+    Object.entries(request).some(
+      ([field, value]) =>
+        value !== undefined && !FIRST_PROMPT_REQUEST_FIELDS.has(field),
+    )
+  )
+    throw new Error('A first prompt opens only its Bot.');
+  if (typeof text !== 'string' || text.trim().length === 0)
+    throw new Error('A first prompt needs text.');
+  if (text.length > BOT_FIRST_PROMPT_MAX_LENGTH)
+    throw new Error('This first prompt is too long.');
+  if (typeof userMessageId !== 'string')
+    throw new Error('A first prompt needs its message ID.');
+  validateId(userMessageId, 'firstPromptUserMessageId');
+  return { text: text.trim(), userMessageId };
 }
 
 /**
@@ -67,7 +139,9 @@ export interface BotWindowTarget {
  * that names a Bot. A context project that is not saved is dropped: the Bot
  * still opens, without the chip. A request that opens settings names the
  * Bot whose settings open, so it takes no context project and needs no
- * Primary chat.
+ * Primary chat. A first prompt is admitted only here (CAN-10624): for an
+ * available custom Bot, into its current Primary chat, with no other field
+ * than those `FIRST_PROMPT_REQUEST_FIELDS` lists.
  */
 export async function admitBotWindowTarget(
   request: AppAdvisorWindowOpenRequest | undefined,
@@ -75,9 +149,12 @@ export async function admitBotWindowTarget(
 ): Promise<BotWindowTarget | null> {
   const botId: unknown = request?.botId;
   const contextProjectId: unknown = request?.contextProjectId;
+  const firstPrompt = firstPromptRequest(request);
   if (botId === undefined) {
     if (contextProjectId !== undefined)
       throw new Error('A context project needs a custom Bot.');
+    if (firstPrompt !== null)
+      throw new Error('A first prompt needs a custom Bot.');
     return null;
   }
   if (typeof botId !== 'string' || !isBotId(botId))
@@ -85,6 +162,8 @@ export async function admitBotWindowTarget(
   if (botId === APP_ADVISOR_BOT_ID) {
     if (contextProjectId !== undefined)
       throw new Error('A context project needs a custom Bot.');
+    if (firstPrompt !== null)
+      throw new Error('A first prompt needs a custom Bot.');
     return { botId };
   }
   if (
@@ -126,11 +205,87 @@ export async function admitBotWindowTarget(
   await deps.assertBotAvailable(projectIdForBotId(botId));
   if (opensSettings) return { botId };
   await deps.ensurePrimary(botId);
+  if (firstPrompt !== null)
+    return admitFirstPrompt(botId, request?.chatId, firstPrompt, deps);
   if (contextProjectId === undefined) return { botId };
   const name = await deps.readSavedProjectName(contextProjectId);
   return name === null
     ? { botId }
     : { botId, contextProject: { projectId: contextProjectId, name } };
+}
+
+/**
+ * Admits a first prompt into the available custom Bot's current Primary
+ * chat, the one the request names or the Primary when it names none. A
+ * message the chat already holds is dropped, and the Bot still opens: a
+ * retried open never sends it twice (CAN-10624).
+ */
+async function admitFirstPrompt(
+  botId: BotId,
+  requestChatId: string | undefined,
+  { text, userMessageId }: { text: string; userMessageId: string },
+  deps: BotWindowTargetDeps,
+): Promise<BotWindowTarget> {
+  const chatId = await deps.readPrimaryChatId(botId);
+  if (chatId === null || (requestChatId ?? chatId) !== chatId)
+    throw new Error("A first prompt goes to the Bot's Primary chat.");
+  let held: boolean;
+  try {
+    held = await deps.firstPromptHeld(botId, chatId, userMessageId);
+  } catch {
+    throw new Error("Couldn't check this Bot's chat.");
+  }
+  return held
+    ? { botId }
+    : { botId, firstPrompt: { chatId, text, userMessageId } };
+}
+
+/**
+ * The command that hands an admitted first prompt to the Bot renderer, or
+ * `null`: for a target without one, or when this main process already handed
+ * its message ID over (a double open, or a retry after a lost reply). The
+ * claim is taken here, at the hand-off, with no await before the send, so
+ * one ID goes out at most once (CAN-10624).
+ */
+export function takeBotFirstPrompt(
+  target: BotWindowTarget | null,
+  claims: BotFirstPromptClaims,
+): Extract<AppAdvisorWindowCommand, { type: 'send_bot_first_prompt' }> | null {
+  const prompt = target?.firstPrompt;
+  if (target === null || prompt === undefined) return null;
+  if (!claims.claim(prompt.userMessageId)) return null;
+  return {
+    type: 'send_bot_first_prompt',
+    botId: target.botId,
+    chatId: prompt.chatId,
+    text: prompt.text,
+    userMessageId: prompt.userMessageId,
+  };
+}
+
+/** The first prompt message IDs this main process handed over. */
+export interface BotFirstPromptClaims {
+  /** Records the ID; false when it was recorded already. */
+  readonly claim: (userMessageId: string) => boolean;
+}
+
+/**
+ * Remembers the last `limit` handed-over IDs. An older ID is forgotten, but
+ * by then its message is in the chat, where the held check finds it.
+ */
+export function createBotFirstPromptClaims(limit = 256): BotFirstPromptClaims {
+  const claimed = new Set<string>();
+  return {
+    claim: (userMessageId) => {
+      if (claimed.has(userMessageId)) return false;
+      claimed.add(userMessageId);
+      if (claimed.size > limit) {
+        const oldest = claimed.values().next();
+        if (oldest.done !== true) claimed.delete(oldest.value);
+      }
+      return true;
+    },
+  };
 }
 
 /**

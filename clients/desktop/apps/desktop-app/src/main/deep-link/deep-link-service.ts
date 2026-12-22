@@ -8,6 +8,7 @@ import {
   type DesktopBillingDeepLink,
   type DesktopDeepLink,
 } from '@canopy/protocol';
+import type { NewBotSetupRequest } from '@canopy/desktop-shared/types';
 
 /**
  * Deep-link routing core (CAN-2361).
@@ -34,7 +35,8 @@ import {
  */
 type DesktopNavigationLink =
   | DesktopDeepLink
-  | { destination: 'workflow-draft'; botId: string };
+  | { destination: 'workflow-draft'; botId: string }
+  | { destination: 'new-bot-setup'; request: NewBotSetupRequest };
 
 export type DeepLinkSender = (link: DesktopNavigationLink) => boolean;
 export type WebLinkSender = (url: string) => Promise<boolean>;
@@ -199,6 +201,14 @@ function queueNavigationLink(link: DesktopNavigationLink): void {
  */
 export function queueWorkflowDraftOpen(botId: string): void {
   queueNavigationLink({ destination: 'workflow-draft', botId });
+}
+
+/**
+ * Queue a New Bot setup for a create proposal until the main renderer can
+ * receive it (CAN-10626): a Bot's view has no setup.
+ */
+export function queueNewBotSetupOpen(request: NewBotSetupRequest): void {
+  queueNavigationLink({ destination: 'new-bot-setup', request });
 }
 
 /**

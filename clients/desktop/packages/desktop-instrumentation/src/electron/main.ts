@@ -212,11 +212,13 @@ function isPostHogErrorEvent(event: string): boolean {
   );
 }
 
-/** Product operations, memory counts and `$set` need the capture flag. */
+/** Product operations, memory counts, Bot usage events (CAN-10679) and
+ * `$set` need the capture flag. */
 function isPostHogFlagGatedProductEvent(event: string): boolean {
   return (
     isDesktopPostHogOperationEvent(event) ||
     event === 'memory:local_turn_end' ||
+    event.startsWith('bots:') ||
     event === '$set'
   );
 }

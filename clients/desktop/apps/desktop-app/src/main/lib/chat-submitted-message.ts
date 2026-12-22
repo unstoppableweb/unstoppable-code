@@ -1,4 +1,5 @@
 import { isAbsolute, relative, resolve } from 'node:path';
+import { CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION } from '@canopy/protocol/canopy-core';
 import type {
   ChatAttachmentPromptContext,
   ChatAttachmentPromptKind,
@@ -41,8 +42,7 @@ export interface BuildSubmittedMessageTextOptions {
   pendingSystemInstructions?: PendingSystemInstruction[];
 }
 
-const VOICE_SYSTEM_INSTRUCTION =
-  "<system_instruction>This message was transcribed from speech; transcription errors may exist. Prioritize the user's intent. Silently fix obvious transcription errors before acting.</system_instruction>";
+const VOICE_SYSTEM_INSTRUCTION = CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION;
 const IN_APP_BROWSER_RESOURCE_PROMPT_KIND =
   'in-app-browser-resource' satisfies ChatAttachmentPromptKind;
 const LINEAR_TICKET_PROMPT_KIND =

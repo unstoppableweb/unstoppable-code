@@ -93,6 +93,12 @@ export type VaultFamilyJournalBinding =
    */
   | { readonly kind: 'delete'; readonly expected: string | null };
 
+/**
+ * The `legacyGeneration` an owned family's own save binds (CAN-10610): never
+ * hex, so it never equals a legacy file's SHA-256 generation. Stable.
+ */
+export const VAULT_FAMILY_OWNED_PUT_GENERATION = 'owned-put';
+
 export interface VaultFamilyJournal {
   readonly family: string;
   /**

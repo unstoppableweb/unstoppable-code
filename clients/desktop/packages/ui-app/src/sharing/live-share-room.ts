@@ -183,3 +183,8 @@ export function liveShareRoomMessagesToAttach<
 export function liveShareRoomAttachedLabel(count: number): string {
   return `${count} room ${count === 1 ? 'message' : 'messages'} attached`;
 }
+
+/** "1 room message", "4 room messages": the composer's attached chip. */
+export function liveShareRoomMessagesLabel(count: number): string {
+  return `${count} room ${count === 1 ? 'message' : 'messages'}`;
+}

@@ -1,3 +1,4 @@
+import type { SourceChangeBindingsDecision } from '@canopy/core-runtime/node/w5/workspace-metadata/source-change-bindings';
 import type {
   CoreArchiveJournalDecision,
   CoreArchiveRestoreRecordDecided,
@@ -58,7 +59,6 @@ import type {
 } from '@canopy/desktop-shared/node/worktree-record-decisions';
 
 import type {
-  CanopyJsonRepoEntry,
   ChatTabPluginSelections,
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
@@ -960,12 +960,7 @@ export interface SourceChangeTargetRemovalDecision {
 }
 
 /** Binds local repositories to the applied `canopy.json` over the queued read. */
-export interface SourceChangeBindingsDecision {
-  kind: 'workspace.sourceChanges.bindings';
-  manifestRepositories: Pick<CanopyJsonRepoEntry, 'id' | 'name' | 'url'>[];
-  repositoryAdds: { repoId: string; repoPath?: string }[];
-  repositoryRemovals: string[];
-}
+export type { SourceChangeBindingsDecision };
 
 // W6c1 (CAN-4952): archive journal, row removal and cleanup finalization
 // records (CAN-3811), in core-runtime's `lifecycle-ports.ts` since CAN-4098

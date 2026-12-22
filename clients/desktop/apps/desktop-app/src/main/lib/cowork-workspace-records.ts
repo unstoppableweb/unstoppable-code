@@ -34,6 +34,17 @@ import {
   WorkspaceConfigUnreadableError,
 } from './workspace-persistence';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
+import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-server';
+import { ensureCoworkHomeScaffold } from './chat-project-utils';
+import { refuseCoworkProvisionWhileW5Degraded } from './cowork-w5-write-refusal';
+import {
+  applyCoworkTemplateInstallInDaemon,
+  provisionCoworkWorkspaceInDaemon,
+  recordCoworkTemplateShareInDaemon,
+} from './daemon-cowork-chat-project-route';
+import type { CoreCoworkTemplateInstallApplyParams } from '@canopy/protocol/canopy-core';
+import { markDaemonPluginDefaultsUnsettled } from './workspace-plugin-defaults';
+import { isDesktopW5TestStoreInstalled } from './w5-commit-log-file-store';
 import {
   MAX_ARCHIVE_RETENTION_DAYS,
   resolveAutoArchiveDays,
@@ -430,45 +441,50 @@ export async function recordCoworkWorkspaceMetadata(
 }
 
 /**
- * Applies only the `sharedTemplate*` fields to the manifest read in its
- * queue. Unkeyed, with no revision: the host serializes it with the share
- * network effects around it.
+ * Applies only the `sharedTemplate*` fields to the manifest through
+ * core-daemon's single-writer W5 commit log (`core.workspace.cowork.templateShare.record`).
  */
 export async function recordCoworkTemplateShare(
   record: CoworkTemplateShareRecord,
 ): Promise<void> {
   admitId(record.workspaceId);
-  await inIndex(async (snapshot): Promise<WorkspaceIndexChange<void>> => {
-    authoritative(snapshot);
-    if (
-      !snapshot.entries.some(
-        (candidate) =>
-          candidate.id === record.workspaceId && candidate.type === 'cowork',
-      )
-    )
-      refuse('not-found', 'Chat project not found');
-    const change = record.change;
-    await updateWorkspaceConfig(
-      record.workspaceId,
-      async (config, read): Promise<void> => {
-        if (read.authority === 'absent' || config.type !== 'cowork')
-          refuse('not-found', 'Chat project not found');
-        const settings = await preserveCoworkFields(record.workspaceId, config);
-        if (change.kind === 'publication') {
-          config.sharedTemplatePublicationKey = change.publicationKey;
-        } else {
-          if (change.metadata === null)
-            config.sharedTemplatePublicationKey = undefined;
-          config.sharedTemplateExternalId = change.metadata?.externalId;
-          config.sharedTemplateContentHash = change.metadata?.pinnedContentHash;
-        }
-        // Must not clear fields hidden from the sidebar projection.
-        config.cowork = settings;
-      },
-    );
-    return { result: undefined };
+  await serializeWorkspaceMutation(async () => {
+    await recordCoworkTemplateShareInDaemon({
+      workspaceId: record.workspaceId,
+      change: record.change,
+    });
+    markDesktopW5ReadCacheDirty([
+      { kind: 'manifest', workspaceId: record.workspaceId },
+    ]);
+    await afterCommit();
   });
-  await afterCommit();
+}
+
+/**
+ * CAN-9908: a template or Blueprint install's seed, or a template install's
+ * completion, as one commit of core-daemon's single-writer W5 commit log
+ * (`core.workspace.cowork.templateInstall.apply`); a seed's instructions are
+ * written by the daemon too. Returns the committed sidebar item.
+ */
+export async function applyCoworkTemplateInstall(
+  params: CoreCoworkTemplateInstallApplyParams,
+): Promise<CoworkSidebarItem> {
+  admitId(params.workspaceId);
+  return serializeWorkspaceMutation(async () => {
+    try {
+      const item = await applyCoworkTemplateInstallInDaemon(params);
+      markDesktopW5ReadCacheDirty([
+        { kind: 'index' },
+        { kind: 'manifest', workspaceId: params.workspaceId },
+      ]);
+      await afterCommit();
+      return item;
+    } finally {
+      // The daemon wrote, or may have written, defaultPluginSelections: chat
+      // reads use the manifest until a reconcile settles the layer.
+      markDaemonPluginDefaultsUnsettled(params.workspaceId, true);
+    }
+  });
 }
 
 export interface CoworkCreationRecord {
@@ -644,8 +660,10 @@ export interface CoworkProvisionRecord {
   publishToIndex?: boolean;
 }
 /**
- * Decides default provisioning from current index and manifest state, never a
- * caller's projection, through the record decision port (W5c2).
+ * Decides default provisioning from current index and manifest state via
+ * core-daemon's `core.workspace.cowork.provision`. An explicit Jest W5 test
+ * store (`__setDesktopW5FileStoreForTests`) stays on its injected store;
+ * production never falls back to direct writes.
  */
 export async function provisionCoworkWorkspaceRecord(
   record: CoworkProvisionRecord,
@@ -653,28 +671,47 @@ export async function provisionCoworkWorkspaceRecord(
   return serializeWorkspaceMutation(
     async (): Promise<{ item: CoworkSidebarItem; notify: boolean }> => {
       admitId(record.workspaceId);
-      const outcome = await indexWork(
-        () =>
-          applyCoworkProvisionDecision({
-            kind: 'cowork.provision',
-            workspaceId: record.workspaceId,
-            ...(record.owner ? { owner: record.owner } : {}),
-            publishToIndex: record.publishToIndex !== false,
-            name: DEFAULT_COWORK_WORKSPACE_NAME,
-            createdAt: DEFAULT_CREATED_AT,
-          }),
-        {
-          reason: 'configuration-unavailable',
-          message: `The ${DEFAULT_COWORK_WORKSPACE_NAME} project configuration is unavailable`,
-        },
-      );
-      if (outcome.deferredManifest)
-        await applyCoworkManifestDecision(record.workspaceId, {
-          kind: 'cowork.provision.manifest',
-          item: outcome.deferredManifest,
-        });
+      refuseCoworkProvisionWhileW5Degraded();
+      if (isDesktopW5TestStoreInstalled()) {
+        const outcome = await indexWork(
+          () =>
+            applyCoworkProvisionDecision({
+              kind: 'cowork.provision',
+              workspaceId: record.workspaceId,
+              ...(record.owner ? { owner: record.owner } : {}),
+              publishToIndex: record.publishToIndex !== false,
+              name: DEFAULT_COWORK_WORKSPACE_NAME,
+              createdAt: DEFAULT_CREATED_AT,
+            }),
+          {
+            reason: 'configuration-unavailable',
+            message: `The ${DEFAULT_COWORK_WORKSPACE_NAME} project configuration is unavailable`,
+          },
+        );
+        if (outcome.deferredManifest)
+          await applyCoworkManifestDecision(record.workspaceId, {
+            kind: 'cowork.provision.manifest',
+            item: outcome.deferredManifest,
+          });
+        if (outcome.notify) await afterCommit();
+        return outcome;
+      }
+      const outcome = await provisionCoworkWorkspaceInDaemon({
+        workspaceId: record.workspaceId,
+        ...(record.owner ? { owner: record.owner } : {}),
+        publishToIndex: record.publishToIndex !== false,
+        name: DEFAULT_COWORK_WORKSPACE_NAME,
+        createdAt: DEFAULT_CREATED_AT,
+      });
+      if (outcome.scaffold) {
+        await ensureCoworkHomeScaffold(record.workspaceId);
+      }
+      markDesktopW5ReadCacheDirty([
+        { kind: 'index' },
+        { kind: 'manifest', workspaceId: record.workspaceId },
+      ]);
       if (outcome.notify) await afterCommit();
-      return outcome;
+      return { item: outcome.item, notify: outcome.notify };
     },
   );
 }

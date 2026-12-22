@@ -1,4 +1,5 @@
 import { isSea } from 'node:sea';
+import { userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type {
   PlatformExecutionProcessServices,
@@ -217,6 +218,15 @@ type AgentHostEnvironment = Readonly<Record<string, string>> & {
 // A copied symbol (or a type assertion) is not proof of filter provenance.
 const filtered = new WeakSet<AgentHostEnvironment>();
 
+/** This account's login name, or undefined when the OS can't say. */
+function accountName(): string | undefined {
+  try {
+    return userInfo().username || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function agentHostEnvironment(
   inherited: Readonly<Record<string, string | undefined>>,
   os: PlatformOperatingSystem,
@@ -233,6 +243,18 @@ export function agentHostEnvironment(
       seen.add(key);
     } else if (!POSIX_AGENT_KEYS.has(name)) continue;
     if (value !== undefined) values[name] = value;
+  }
+  // The daemon is launched without the account's names, which a GUI app
+  // inherits. On macOS, Claude Code finds its Keychain sign-in through
+  // $USER: without it a signed-in person's Claude runs answer "Not logged
+  // in". Named as git-read's probes are (`git-read/selection.ts`). Only a
+  // missing name is filled in; one the daemon inherited is kept.
+  if (os === 'darwin' && (!values.USER || !values.LOGNAME)) {
+    const account = accountName();
+    if (account) {
+      values.USER ||= account;
+      values.LOGNAME ||= account;
+    }
   }
   const env = Object.freeze({ ...values, [agentEnvironment]: os });
   filtered.add(env);

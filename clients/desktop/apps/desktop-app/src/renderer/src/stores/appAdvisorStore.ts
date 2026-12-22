@@ -46,6 +46,7 @@ import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { useChatStore } from '@/stores/chatStore';
 import { questionWindowOpen } from '@/lib/bots/question-window-open';
+import { hasComposerDraft } from '@/lib/release-highlights/composer-activity';
 import {
   botScopeLandingChatId,
   seenBotChat,
@@ -792,9 +793,30 @@ function questionScope(
 }
 
 /**
+ * The Bot chat this renderer shows on screen now: the active tab of the seen
+ * Bot entry, or the chat its Primary scope is moving onto (CAN-10248).
+ */
+function shownBotChatId(): string | undefined {
+  const seen = seenBotChat();
+  if (seen === null) return undefined;
+  const scope =
+    useChatStore.getState().worktreeChats[
+      `${seen.projectId}/${seen.worktreeId}`
+    ];
+  if (seen.worktreeId !== BOT_PRIMARY_SCOPE_ID) return scope?.activeTabId;
+  return (
+    botScopeLandingChatId(seen.projectId, scope) ??
+    seenPrimaryScopeChatId(scope?.activeTabId) ??
+    undefined
+  );
+}
+
+/**
  * Brings a question's card into view when `questionWindowOpen` says to
- * (CAN-9517), from the Bot and chat that asked and what this renderer shows
- * now.
+ * (CAN-9517, CAN-10675), from the Bot and chat that asked and what this
+ * renderer shows now. The page counts as in view when it is docked in the
+ * main window, or when its separate window has focus: a separate window
+ * behind the main one would be raised over what the person is doing.
  */
 function openQuestionCard(
   askingBotId: string,
@@ -807,8 +829,12 @@ function openQuestionCard(
     askingBotId,
     askingChatId,
     background,
-    onScreen: open && layout !== 'floating',
+    onScreen:
+      open &&
+      (layout === 'docked' || (layout === 'full' && document.hasFocus())),
     shownBotId: botIdForProjectId(activeBotProjectId()) ?? APP_ADVISOR_BOT_ID,
+    shownChatId: shownBotChatId(),
+    composerHasDraft: hasComposerDraft(document),
   });
   // `waits`: the card waits in its chat, whose row shows the question
   // waiting from the turn's open question pause (`chatAwaitsQuestion`).

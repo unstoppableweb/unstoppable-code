@@ -30,6 +30,10 @@ import type * as OpenCodeAvailabilityModule from '../opencode/runtime-availabili
 import type * as DesktopTypesModule from '@canopy/desktop-shared/types';
 import type { CopilotConnectionBackend } from '../copilot/connection-proxy';
 import type * as CopilotConnectionModule from '../copilot/connection';
+import type {
+  CopilotSelectionRepository,
+  createCopilotSelectionReceipt,
+} from '../copilot/selection-receipt';
 import type { CopilotConnectionStatus } from '@canopy/desktop-shared/types/copilot-connection';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -47,15 +51,20 @@ import {
 } from '@canopy/protocol/copilot-recipient';
 import type { CopilotConsumerPort } from '@canopy/desktop-shared/node/copilot/consumer-transport';
 import type {
+  CopilotAuthorityRecord,
   CopilotUseCompletion,
   CopilotVaultGrant,
   MigrationWireFrame,
 } from '@canopy/core-runtime/node/vault';
+import type { CopilotHostSelection } from '@canopy/protocol/copilot-selection';
 import type { CopilotPilotState } from '../../../../../packages/core-runtime/src/node/vault/repository/copilot-pilot-state';
 import type { VaultReadRepository } from '../../../../../packages/core-runtime/src/node/vault/repository/read-repository';
 import type { VaultStore } from '../../../../../packages/core-runtime/src/node/vault/repository/store';
 import type { StoreFolder } from '../../../../../packages/core-runtime/src/node/vault/repository/__tests__/store-fixtures';
 import type * as CopilotCleanupModule from '../../../../../packages/core-runtime/src/node/vault/copilot-cleanup';
+import type * as CopilotConnectionAccessModule from '../copilot/daemon-copilot-connection-access';
+import type * as CopilotConnectionRouteModule from '../copilot/daemon-copilot-connection-route';
+import type * as DaemonAccessModule from '../canopy-runtime/electron-daemon-access';
 
 const mockFaults: { read?: string; rename?: string } = {};
 
@@ -396,7 +405,10 @@ import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   CORE_MODEL_HARNESS_OVERRIDES_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
+import { createWorkerAgentCopilotConnectionModule } from '../../../../../packages/core-runtime/src/node/agent/providers/copilot-connection-admission';
 import { daemonModelHarnessPolicy } from '../../../../core-daemon/src/model-harness-assignments';
 import {
   AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION,
@@ -531,18 +543,97 @@ function bootDaemon(): void {
     store: logged,
     policy: daemonModelHarnessPolicy,
   });
+  // CAN-9909: the daemon also admits every Copilot connection attempt
+  // (`worker.agent.copilotConnection.*`), as its bundled graph composes it.
+  const copilotConnection = createWorkerAgentCopilotConnectionModule();
   mockDaemon.dispatcher = createCanopyDispatcher({
-    profile: 'core',
+    profile: 'core+worker',
     definitions: {
       queries: CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
-      instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+      instructions: {
+        ...CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+        ...WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
+      },
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },
     handlers: {
       queries: assignments.handlers.queries,
-      instructions: assignments.handlers.instructions,
+      instructions: {
+        ...assignments.handlers.instructions,
+        ...copilotConnection.handlers.instructions,
+      },
       streams: assignments.handlers.streams,
     },
+  });
+}
+
+/** Main's Copilot connection caller, as its route session presents it. */
+const COPILOT_CONNECTION_CALLER = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main:copilot-connection',
+  authorityId: 'daemon-authority',
+  interfaceKind: 'desktop' as const,
+  grants: [WORKER_AGENT_COPILOT_CONNECTION_GRANT],
+};
+
+/** Each installed route's reset, run after the test (CAN-9909). */
+const copilotConnectionRouteResets: (() => void)[] = [];
+
+/**
+ * CAN-9909 (Option A): installs main's Copilot connection route in the
+ * current isolated module registry, as daemon-copilot-connection-golden-suite
+ * does. Every attempt is admitted, settled or cancelled by the golden's
+ * daemon dispatcher over main's daemon session, so the handlers run only
+ * under a ticket the daemon issued. Call it inside `isolateModulesAsync`,
+ * before the IPC module loads.
+ */
+async function installCopilotConnectionRoute(): Promise<void> {
+  const routeModule: typeof CopilotConnectionRouteModule =
+    await import('../copilot/daemon-copilot-connection-route');
+  const access: typeof CopilotConnectionAccessModule =
+    await import('../copilot/daemon-copilot-connection-access');
+  const daemonAccess: typeof DaemonAccessModule =
+    await import('../canopy-runtime/electron-daemon-access');
+  const connections = daemonAccess.getElectronDaemonConnections();
+  access.setCopilotConnectionDaemonRouteForTests(
+    routeModule.createCopilotConnectionDaemonRoute({
+      sessions: {
+        run: async (_operation, call) => {
+          const signal = AbortSignal.timeout(10_000);
+          const session = await connections.get(
+            COPILOT_CONNECTION_CALLER,
+            signal,
+          );
+          return call(session.client, {
+            metadata: {
+              deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            },
+            signal,
+          });
+        },
+      },
+    }),
+  );
+  copilotConnectionRouteResets.push(() =>
+    access.setCopilotConnectionDaemonRouteForTests(undefined),
+  );
+}
+
+function resetCopilotConnectionRoutes(): void {
+  for (const reset of copilotConnectionRouteResets.splice(0)) reset();
+}
+
+/** The Copilot connection actions main asked the daemon to admit, in order. */
+function admittedActions(): string[] {
+  return mockDaemon.wire.flatMap(({ name, params }): string[] => {
+    if (
+      name !== 'worker.agent.copilotConnection.admit' ||
+      typeof params !== 'object' ||
+      params === null
+    )
+      return [];
+    const action: unknown = Reflect.get(params, 'action');
+    return typeof action === 'string' ? [action] : [];
   });
 }
 
@@ -1407,10 +1498,13 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
 // handlers run as production code, in an isolated registry with only
 // the Copilot connection service, the owning window lookup and the model
 // broadcasts replaced: each reaches its service read for the owning window,
-// and a sender with no window is still refused.
+// and a sender with no window is still refused. CAN-9909: each read runs
+// under a ticket the golden's daemon admitted for that window and action.
 describe('Copilot connection reads (CAN-9459)', () => {
   const ACCOUNT = { host: 'github.com', login: 'person' };
   const MODELS = [{ id: 'copilot-gpt', label: 'GPT' }];
+
+  afterEach(resetCopilotConnectionRoutes);
 
   /** A renderer sender whose window exists unless `windowless`. */
   function sender(windowless = false): {
@@ -1458,12 +1552,16 @@ describe('Copilot connection reads (CAN-9459)', () => {
       expect(reads).toEqual(['account', 'models']);
       // A model list refreshes the model registry for every window.
       expect(published).toBe(1);
+      // CAN-9909: the daemon admitted each read before it ran.
+      expect(admittedActions()).toEqual(['account', 'models']);
 
-      // The owning-window check stays: a sender with no window reads nothing.
+      // The owning-window check stays: a sender with no window reads nothing,
+      // and asks the daemon for nothing.
       await expect(call(account, sender(true))).rejects.toThrow(
         'Copilot setup window is unavailable.',
       );
       expect(reads).toEqual(['account', 'models']);
+      expect(admittedActions()).toEqual(['account', 'models']);
     }
 
     try {
@@ -1497,6 +1595,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
             return Promise.resolve(MODELS);
           },
         }));
+        await installCopilotConnectionRoute();
         const shared = await import('@canopy/desktop-shared/types');
         const { registerCopilotConnectionHandlers } =
           await import('../ipc/copilot-connection');
@@ -1555,6 +1654,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
             Promise.reject(outcomes.shift() ?? new Error('unexpected call')),
           listCopilotModels: (): Promise<unknown[]> => Promise.resolve([]),
         }));
+        await installCopilotConnectionRoute();
         const shared = await import('@canopy/desktop-shared/types');
         const { toIpcRejection } = await import('../ipc/app-error-rejection');
         const { registerCopilotConnectionHandlers } =
@@ -2441,6 +2541,8 @@ describe('the AI Gateway model catalog on core-daemon (CAN-9909)', () => {
 // never falls back to legacy custody, and selecting the vault revokes legacy
 // runtimes and advances the generation open handles are admitted against.
 describe('Copilot connection routing by durable selection (CAN-10601)', () => {
+  afterEach(resetCopilotConnectionRoutes);
+
   type Backend = CopilotConnectionBackend;
   function backend(name: string, calls: string[]): Backend {
     const status: CopilotConnectionStatus = {
@@ -2478,6 +2580,8 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
     };
   }
 
+  // 30 s: each of its five main processes imports the IPC handler's module
+  // graph afresh, 0.7–1.5 s apiece: 3.9–6.4 s on a loaded host.
   it('reaches the vault only once selection is durable, and refuses rather than falling back', async () => {
     // Main's real composition: the registered status handler, connection.ts's
     // proxy and its durable preferences reader over a daemon preferences
@@ -2566,6 +2670,8 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
         const { BrowserWindow } = await import('electron');
         Reflect.set(BrowserWindow, 'fromWebContents', () => ({}));
         try {
+          // CAN-9909: each handler runs under the daemon's admission ticket.
+          await installCopilotConnectionRoute();
           const { registerCopilotConnectionHandlers } =
             await import('../ipc/copilot-connection');
           const connection = await import('../copilot/connection');
@@ -2650,6 +2756,11 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
             'vault:revoke',
             'vault:connect',
           ]);
+          // CAN-9909: each setup ran under its own daemon admission.
+          expect(admittedActions().slice(-2)).toEqual([
+            'disconnect',
+            'connect',
+          ]);
           calls.length = 0;
 
           // Selection never reverts: a later unselected read still reaches
@@ -2679,7 +2790,7 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
     } finally {
       mockPreferenceSessions = null;
     }
-  });
+  }, 30_000);
 });
 
 // CAN-10601: a legacy Copilot credential imported into the vault, used, and
@@ -3042,6 +3153,457 @@ describe('Copilot import, actual use and source cleanup (CAN-10601)', () => {
     expect(host.steps).toEqual(['claim', 'detach']);
     await expect(readFile(path)).resolves.toEqual(replacement);
     expect(state.read().controls[0]).toMatchObject({ phase: 'claim_ready' });
+  });
+
+  // CAN-7141: a restarted host reconstructs a setup lineage only through the
+  // qualification connection's Connect: the handoff reads the saved receipt,
+  // revalidates the retired binding and P4's journal, then admits or refuses.
+  type Stored = Awaited<ReturnType<CopilotSelectionRepository['read']>>;
+  type HostReceipt = ReturnType<typeof createCopilotSelectionReceipt>;
+  const retiredImport = { operationId: 'import', epoch: 'import-epoch' };
+  /** What the user's Connect did: the channel, the vault, and how it ended. */
+  const reachedVault = ['vault connect', 'connected'];
+  const refused = ['channel retired', 'Copilot runtime is unavailable.'];
+
+  /** The host's preferences, in memory; the receipt writer is the real one. */
+  function hostPreferences(initial: Stored): {
+    repository: CopilotSelectionRepository;
+    stored(): Stored;
+    receipt(): CopilotHostSelection;
+    save(next: Stored): void;
+  } {
+    let preferences = structuredClone(initial);
+    return {
+      repository: {
+        read: () => Promise.resolve(structuredClone(preferences)),
+        update(updater) {
+          const change = updater(structuredClone(preferences));
+          if (change) preferences = { ...preferences, ...change };
+          return Promise.resolve(structuredClone(preferences));
+        },
+      },
+      stored: () => structuredClone(preferences),
+      receipt() {
+        const current = preferences.copilotVaultSelection;
+        if (!current) throw new Error('No host receipt');
+        return structuredClone(current);
+      },
+      save(next) {
+        preferences = structuredClone(next);
+      },
+    };
+  }
+
+  /**
+   * One host process after a restart: a fresh lineage, receipt, handoff and
+   * qualification connection over the durable preferences, the retired
+   * import's handoff fence and the core's authority record, driven by the
+   * user's Connect. Call it inside jest.isolateModulesAsync: each handoff
+   * fences the legacy migration gate, which no other test may inherit.
+   */
+  async function connectAfterRestart(options: {
+    repository: CopilotSelectionRepository;
+    /** The core's P4 authority record as this host reads it. */
+    authority(): Promise<CopilotAuthorityRecord>;
+    /** The vault's setup once Connect reaches it, on this host's receipt. */
+    setup?(host: HostReceipt): Promise<void>;
+  }): Promise<string[]> {
+    const { createCopilotHandoffFile, createCopilotQualificationHandoff } =
+      await import('../copilot/qualification-handoff');
+    const { createCopilotQualificationConnection } =
+      await import('../copilot/qualification-connection');
+    const { createCopilotSelectionReceipt: receiptFor } =
+      await import('../copilot/selection-receipt');
+    const { createCopilotSetupLineage } =
+      await import('../copilot/setup-lineage');
+    const { DEFAULT_PREFERENCES } =
+      await import('@canopy/core-runtime/node/preferences/domain');
+    const binding = {
+      attemptId: 'import-attempt',
+      migrationEpoch: 1,
+      operationId: retiredImport.operationId,
+      accountEpoch: retiredImport.epoch,
+    };
+    // The durable fence the retired import left; the core reports its binding.
+    const fence = createCopilotHandoffFile(root);
+    if (!(await fence.read()))
+      await fence.write({
+        version: 1,
+        generation: 0,
+        source,
+        slot: 'copilot-account',
+        handoffId: 'retired-handoff',
+        ciphertextGeneration: null,
+        binding,
+        predecessorGeneration: null,
+        disposition: 'retired',
+      });
+    const outcome: string[] = [];
+    const lineage = createCopilotSetupLineage();
+    const host = receiptFor(options.repository, lineage);
+    const handoff = createCopilotQualificationHandoff({
+      dataRoot: root,
+      source,
+      setupLineage: lineage,
+      selection: host,
+      readSelection: async () => ({
+        ...DEFAULT_PREFERENCES,
+        ...(await options.repository.read()),
+      }),
+      retiredBinding: () => Promise.resolve(binding),
+      ordinaryAuthority: () => options.authority(),
+      retireChannel: () => {
+        outcome.push('channel retired');
+      },
+      cancelAdmission: () => undefined,
+      exchange: () => Promise.reject(new Error('No import is exchanged')),
+    });
+    const status: CopilotConnectionStatus = {
+      supported: true,
+      installed: true,
+      enabled: true,
+      version: '1.0.0',
+      phase: 'connected',
+      account: null,
+    };
+    const backend = (
+      name: string,
+      connect: () => Promise<void>,
+    ): CopilotConnectionBackend => ({
+      copilotConnectionStatus: () => Promise.resolve(status),
+      openManagedCopilotRuntime: () =>
+        Promise.reject(new Error(`${name} open is not exercised`)),
+      async connectCopilot() {
+        outcome.push(`${name} connect`);
+        await connect();
+        return status;
+      },
+      disconnectCopilot: () => Promise.resolve(),
+      listCopilotModels: () => Promise.resolve([]),
+      readCopilotAccountUsage: () =>
+        Promise.reject(new Error(`${name} usage is not exercised`)),
+      revokeCopilotRuntimes: () => Promise.resolve(),
+      shutdownCopilotRuntimes: () => Promise.resolve(),
+      recoverCopilotAtStartup: () => Promise.resolve(),
+    });
+    const connection = createCopilotQualificationConnection({
+      handoff,
+      legacy: backend('legacy', () => Promise.resolve()),
+      vault: backend('vault', () => options.setup?.(host) ?? Promise.resolve()),
+      agreed: () => true,
+      closeAdmission: () => undefined,
+    });
+    try {
+      await connection.connectCopilot(
+        new AbortController().signal,
+        () => undefined,
+      );
+      outcome.push('connected');
+    } catch (error) {
+      outcome.push(error instanceof Error ? error.message : 'failed');
+    }
+    const seen = [...outcome];
+    await handoff.close();
+    return seen;
+  }
+
+  // The setup successor's nonce is minted with its durable intent and written
+  // by the real host receipt. A restart at each durable point of a cancelled
+  // setup reaches the vault with that receipt, and refuses the same receipt
+  // with another nonce.
+  // 30 s: its ten restarts reread the handoff fence, and each macOS read runs
+  // an osascript ACL probe: 87 probes, about 4 s; 5.5–8 s on a loaded host.
+  it('reconstructs a lineage setup on Connect after a restart only with the nonce its durable intent minted', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { createCopilotVaultPilot } =
+        await import('../../../../core-daemon/src/copilot-pilot');
+      const state = vault.openCopilotPilotState({
+        kind: 'initialize-unused',
+        hostFence: 'absent',
+      });
+      const vaultId = store.header?.vaultId;
+      if (!vaultId) throw new Error('Vault has no header');
+      const retired = { operationId: 'retire', epoch: 'retired-epoch' };
+      const predecessor: CopilotHostSelection = {
+        version: 1,
+        identity: {
+          ...retired,
+          operationId: 'retired-setup',
+          account,
+          origin: 'setup',
+        },
+        pinGeneration: 'predecessor-nonce',
+        pin: { ref: { vaultId, entryId: 'retired-entry' }, revision: 1 },
+        state: 'disabled',
+      };
+      // The exact receipt a lineage composition retires with its disconnect.
+      expect(
+        await state.journal.compareExchange(0, {
+          version: 2,
+          sequence: 1,
+          head: null,
+          mutation: null,
+          removal: null,
+          completed: { ...retired, kind: 'delete' },
+          setupLineage: {
+            version: 1,
+            predecessor,
+            successor: retired,
+            phase: 'retired',
+            successorGeneration: null,
+          },
+        }),
+      ).toBe(true);
+      const preferences = hostPreferences({
+        copilotVaultSelection: predecessor,
+        copilotEnabled: false,
+      });
+      let host: HostReceipt | undefined;
+      const current = (): HostReceipt => {
+        if (!host) throw new Error('No host has reconstructed the lineage');
+        return host;
+      };
+      type Snapshot = {
+        authority: CopilotAuthorityRecord;
+        receipt: CopilotHostSelection;
+      };
+      const snapshots: Snapshot[] = [];
+      const nonces: (string | undefined)[] = [];
+      async function snapshot(): Promise<void> {
+        snapshots.push({
+          authority: await state.journal.read(),
+          receipt: preferences.receipt(),
+        });
+      }
+      const pilot = createCopilotVaultPilot({
+        journal: state.journal,
+        repository: () => Promise.resolve(vault.repository),
+        writer: () => Promise.resolve(state.writer),
+        probeKeyIfDue: () => vault.probeKeyIfDue(),
+        refresh: () => Promise.reject(new Error('No refresh is due')),
+        selection: {
+          setupPredecessor: () =>
+            current().setupPredecessor?.() ?? Promise.resolve(undefined),
+          cancelledReceipt: (identity) =>
+            current().cancelledReceipt?.(identity) ??
+            Promise.resolve(undefined),
+          confirm: (request) => current().confirm(request),
+          disable: (input) => current().disable(input),
+          async prepare(identity, expected, nonce) {
+            nonces.push(nonce);
+            const prepared = await current().prepare(identity, expected, nonce);
+            await snapshot();
+            return prepared;
+          },
+          async abandon(identity) {
+            await snapshot();
+            await current().abandon(identity);
+            await snapshot();
+          },
+        },
+        platform: 'darwin',
+        // An incapable runtime fails the probe after the host prepared.
+        capable: () => false,
+        classifyProbeFailure: () => 'network',
+        start: () => Promise.reject(new Error('No runtime starts')),
+      });
+      // The vault side of Connect: P4 setup on the restarted host's receipt.
+      const setups: string[] = [];
+      async function setup(next: HostReceipt): Promise<void> {
+        host = next;
+        const result = await pilot.setup(
+          grant,
+          preferences.receipt().pinGeneration,
+        );
+        setups.push(result.kind);
+      }
+      try {
+        // The user's Connect reconstructs the retired predecessor and sets up.
+        expect(
+          await connectAfterRestart({
+            repository: preferences.repository,
+            authority: () => state.journal.read(),
+            setup,
+          }),
+        ).toEqual(reachedVault);
+        expect(setups).toEqual(['blocked']);
+        const [minted] = nonces;
+        if (!minted) throw new Error('The setup intent minted no nonce');
+        // Prepared while creating, then prepared and disabled while cancelling.
+        expect(
+          snapshots.map(({ authority, receipt: r }) => [
+            authority.setupLineage?.phase,
+            authority.setupLineage?.successorGeneration,
+            r.state,
+            r.pinGeneration,
+          ]),
+        ).toEqual([
+          ['creating', minted, 'prepared', minted],
+          ['cancelling', minted, 'prepared', minted],
+          ['cancelling', minted, 'disabled', minted],
+        ]);
+        // The cancellation recorded the host's own survivor with that nonce.
+        const cancelled = await state.journal.read();
+        expect(cancelled.setupLineage).toMatchObject({
+          phase: 'cancelled',
+          predecessor: preferences.receipt(),
+          successorGeneration: minted,
+        });
+        snapshots.push({
+          authority: cancelled,
+          receipt: preferences.receipt(),
+        });
+
+        // A restart at each point: the saved receipt as the setup left it,
+        // then the same receipt with only its nonce changed.
+        const settled = preferences.stored();
+        const outcomes: string[][] = [];
+        for (const { authority, receipt: saved } of snapshots)
+          for (const pinGeneration of [saved.pinGeneration, 'forged-nonce']) {
+            preferences.save({
+              copilotVaultSelection: { ...saved, pinGeneration },
+              copilotEnabled: false,
+            });
+            outcomes.push(
+              await connectAfterRestart({
+                repository: preferences.repository,
+                authority: () => Promise.resolve(authority),
+              }),
+            );
+          }
+        expect(outcomes).toEqual(
+          snapshots.flatMap(() => [reachedVault, refused]),
+        );
+
+        // After a restart the user's next Connect sets up with a fresh nonce.
+        preferences.save(settled);
+        snapshots.length = 0;
+        expect(
+          await connectAfterRestart({
+            repository: preferences.repository,
+            authority: () => state.journal.read(),
+            setup,
+          }),
+        ).toEqual(reachedVault);
+        expect(setups).toEqual(['blocked', 'blocked']);
+        const [, next] = nonces;
+        expect(next).toEqual(expect.any(String));
+        expect(next).not.toBe(minted);
+        expect(snapshots[0]).toMatchObject({
+          authority: {
+            setupLineage: { phase: 'creating', successorGeneration: next },
+          },
+          receipt: { state: 'prepared', pinGeneration: next },
+        });
+      } finally {
+        pilot.close();
+      }
+    });
+  }, 30_000);
+
+  // A setup composed without the lineage witness leaves a retired import's
+  // receipt beside a setup intent no witness names. A restart refuses that
+  // receipt rather than reconstructing it as the setup's predecessor; the
+  // same setup's own prepared receipt still reconstructs.
+  it('refuses on Connect after a restart a retired import receipt that no setup witness names', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { createCopilotVaultPilot } =
+        await import('../../../../core-daemon/src/copilot-pilot');
+      const { createCopilotSelectionReceipt: receiptFor } =
+        await import('../copilot/selection-receipt');
+      const state = vault.openCopilotPilotState({
+        kind: 'initialize-unused',
+        hostFence: 'absent',
+      });
+      const vaultId = store.header?.vaultId;
+      if (!vaultId) throw new Error('Vault has no header');
+      const importReceipt: CopilotHostSelection = {
+        version: 1,
+        identity: { ...retiredImport, account, origin: 'import' },
+        pinGeneration: 'import-nonce',
+        pin: { ref: { vaultId, entryId: 'import-entry' }, revision: 1 },
+        state: 'disabled',
+      };
+      // The import was removed; no witness names its receipt.
+      expect(
+        await state.journal.compareExchange(0, {
+          version: 2,
+          sequence: 1,
+          head: null,
+          mutation: null,
+          removal: null,
+          completed: {
+            operationId: 'import-removal',
+            epoch: retiredImport.epoch,
+            kind: 'delete',
+          },
+          setupLineage: null,
+        }),
+      ).toBe(true);
+      const preferences = hostPreferences({
+        copilotVaultSelection: importReceipt,
+        copilotEnabled: false,
+      });
+      // No lineage: the host reports no predecessor, so P4 writes no witness.
+      const host = receiptFor(preferences.repository);
+      const restarts: [string, CopilotHostSelection, string[]][] = [];
+      async function restart(point: string): Promise<void> {
+        restarts.push([
+          point,
+          preferences.receipt(),
+          await connectAfterRestart({
+            repository: preferences.repository,
+            authority: () => state.journal.read(),
+          }),
+        ]);
+      }
+      const pilot = createCopilotVaultPilot({
+        journal: state.journal,
+        repository: () => Promise.resolve(vault.repository),
+        writer: () => Promise.resolve(state.writer),
+        probeKeyIfDue: () => vault.probeKeyIfDue(),
+        refresh: () => Promise.reject(new Error('No refresh is due')),
+        selection: {
+          setupPredecessor: () =>
+            host.setupPredecessor?.() ?? Promise.resolve(undefined),
+          cancelledReceipt: (identity) =>
+            host.cancelledReceipt?.(identity) ?? Promise.resolve(undefined),
+          confirm: (request) => host.confirm(request),
+          disable: (input) => host.disable(input),
+          async prepare(identity, expected, nonce) {
+            await restart('creating');
+            return host.prepare(identity, expected, nonce);
+          },
+          async abandon(identity) {
+            await restart('cancelling');
+            await host.abandon(identity);
+          },
+        },
+        platform: 'darwin',
+        capable: () => false,
+        classifyProbeFailure: () => 'network',
+        start: () => Promise.reject(new Error('No runtime starts')),
+      });
+      try {
+        expect(
+          await pilot.setup(grant, importReceipt.pinGeneration),
+        ).toMatchObject({ kind: 'blocked' });
+        expect(
+          restarts.map(([point, saved, outcome]) => [
+            point,
+            saved.identity.origin,
+            saved.state,
+            outcome,
+          ]),
+        ).toEqual([
+          ['creating', 'import', 'disabled', refused],
+          ['cancelling', 'setup', 'prepared', reachedVault],
+        ]);
+        expect(restarts[0]?.[1]).toEqual(importReceipt);
+      } finally {
+        pilot.close();
+      }
+    });
   });
 });
 

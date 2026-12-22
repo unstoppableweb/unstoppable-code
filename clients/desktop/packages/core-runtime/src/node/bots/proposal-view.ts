@@ -149,9 +149,10 @@ export async function buildBotProposalView(
     }
   }
   let createdBotId: BotRecord['botId'] | null = null;
+  // Any accepted create: without a card, on Apply, or set up (CAN-10626).
   if (
     change.kind === 'create' &&
-    record.acceptedBy === 'standing_choice' &&
+    record.state === 'accepted' &&
     record.result !== null
   ) {
     const { botId } = record.result;
@@ -195,6 +196,9 @@ export async function buildBotProposalView(
         ? (change.patch.pins?.add ?? [])
         : []
     ).map(label),
+    ...(change.kind === 'create'
+      ? { pinIds: [...(change.draft.pins ?? [])] }
+      : {}),
     pinsRemoved: (change.kind === 'update'
       ? (change.patch.pins?.remove ?? [])
       : []
@@ -241,11 +245,9 @@ export async function buildBotProposalView(
       record.state === 'open' && record.acceptStartedAt !== null,
     refusal,
     ...(record.state === 'accepted' && record.acceptedBy === 'standing_choice'
-      ? {
-          appliedWithoutAsking: true,
-          ...(createdBotId !== null ? { createdBotId } : {}),
-        }
+      ? { appliedWithoutAsking: true }
       : {}),
+    ...(createdBotId !== null ? { createdBotId } : {}),
     ...(undo !== null ? { undo } : {}),
     ...(savedPart !== null ? { savedPart } : {}),
     ...(offersAlwaysAllow ? { offersAlwaysAllow: true } : {}),

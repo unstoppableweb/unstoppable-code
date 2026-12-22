@@ -1,10 +1,13 @@
-import { access, mkdir, readFile, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { z } from 'zod';
+import {
+  fetchOrganizationSetupInDaemon,
+  readOrganizationReceiptsInDaemon,
+  publishOrganizationReceiptsInDaemon,
+} from '../lib/daemon-organization-layer-route';
+import { access, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   capabilitySetupItemKey,
-  type CatalogProjectSetupGetResult,
-  type CatalogProjectSetupItem,
+  type OrganizationSetupRead,
 } from '@canopy/protocol/canopy-core';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { ConnectorScope } from '@canopy/desktop-shared/lib/connector-scope';
@@ -17,14 +20,11 @@ import {
   type InstalledOrganizationItem,
   type OrganizationCapabilityScope,
   type OrganizationCapabilitySnapshot,
-  type OrganizationSharedConnection,
 } from '@canopy/desktop-shared/lib/organization-capabilities';
 import { importSharedMarketplacePlugin } from '@canopy/desktop-shared/lib/shared-import/shared-plugin-marketplace-import';
 import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
 import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
-import { writeFileAtomically } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { getOrganizationCapabilitiesCachePath } from '../lib/paths';
 import { readOrganizationPlugin, readOrganizationSkill } from './detail-reads';
 import {
   removeOrgSkillCopyInDaemon,
@@ -50,18 +50,13 @@ import {
   agentResourceContextEnabled,
   agentResourceContextSettledOff,
 } from '../agents/resource-lanes';
-import {
-  createWebCoreOrganizationCapabilityCalls,
-  type OrganizationCapabilityCalls,
-  type OrganizationCapabilityRead,
-} from './web-core-calls';
 
 // ---------------------------------------------------------------------------
 // An organization's shared skills and plugins on this computer (CAN-6236,
 // CAN-6237).
 //
 // For each organization workspace a chat runs in, the shared set is read from
-// the web core, installed, and kept in memory and in one cache file, so a
+// the web core, installed, and recorded in the daemon receipt store, so a
 // restart offline keeps the last known set. Reads are stale-while-revalidate:
 // a set younger than a minute answers at once; an older one answers at once
 // and refreshes behind it; a workspace with none waits briefly for the first
@@ -81,103 +76,8 @@ export interface OrganizationLayer {
   readonly items: readonly OrganizationLayerItem[];
 }
 
-const InstalledItemSchema = z.union([
-  z.strictObject({
-    key: z.string(),
-    name: z.string(),
-    source: z.enum(['organization', 'project']),
-    status: z.literal('installed'),
-    skillRef: z
-      .strictObject({ sourceId: z.string(), skillName: z.string() })
-      .optional(),
-    pluginRef: z
-      .strictObject({ marketplaceId: z.string(), pluginName: z.string() })
-      .optional(),
-    agentRef: z
-      .strictObject({
-        agentId: z.string(),
-        createdByOrganization: z.boolean(),
-      })
-      .optional(),
-    // Added in phase 10b.
-    pipelineRef: z.strictObject({ remoteId: z.string() }).optional(),
-    contentHash: z.string().optional(),
-  }),
-  z.strictObject({
-    key: z.string(),
-    name: z.string(),
-    source: z.enum(['organization', 'project']),
-    status: z.enum(['failed', 'unsupported']),
-  }),
-]);
-
-const SharedConnectionSchema = z.strictObject({
-  key: z.string().min(1),
-  connectionId: z.string().min(1),
-  name: z.string(),
-  source: z.enum(['organization', 'project']),
-  serverKey: z.string().min(1),
-  configId: z.string().min(1),
-  identityKind: z.enum(['user', 'bot']),
-  status: z.enum(['pending', 'connected', 'needsSignIn', 'disconnected']),
-});
-
-/**
- * A project's shared connections as the desktop shows and selects them
- * (CAN-6246): only available ones a ref can name. The hosted proxy decides
- * every call, so this copy never widens access.
- */
-function sharedConnectionsOf(
-  setup: Pick<CatalogProjectSetupGetResult, 'connectors'>,
-): OrganizationSharedConnection[] {
-  // A member not added to the project, directly or through a team, may not
-  // use its connections (CAN-6247), so their chats carry none. A server from
-  // before `canUse` sends none, and the proxy still decides every call.
-  if (setup.connectors?.canUse === false) return [];
-  return (setup.connectors?.effective ?? []).flatMap(({ item, source }) =>
-    item.available && item.configId !== undefined && item.serverKey !== ''
-      ? [
-          {
-            key: `connector:${item.ref.id}`,
-            connectionId: item.ref.id,
-            name: item.name,
-            source,
-            serverKey: item.serverKey,
-            configId: item.configId,
-            identityKind: item.identityKind,
-            status: item.status,
-          },
-        ]
-      : [],
-  );
-}
-
-const CacheFileSchema = z.strictObject({
-  version: z.literal(1),
-  snapshots: z.array(
-    z.strictObject({
-      scope: z.strictObject({
-        organizationId: z.string().min(1),
-        projectId: z.string().min(1).nullable(),
-      }),
-      accountId: z.string().min(1),
-      setupRevision: z.number().int().nullable(),
-      defaultsRevision: z.number().int(),
-      fetchedAt: z.number(),
-      items: z.array(InstalledItemSchema),
-      // Added in phase 10b; written only when the project switched one off.
-      switchedOffPipelines: z.array(z.string().min(1)).optional(),
-      // Added with shared connections (CAN-6246); written only when the
-      // project has some, so a file without them still reads in an older app.
-      connections: z.array(SharedConnectionSchema).optional(),
-    }),
-  ),
-  // Added in phase 10a; written only while a removal is due, so a file
-  // without one still reads in an older app.
-  pendingAgentRemovals: z.array(z.string().min(1)).optional(),
-});
-
 export interface OrganizationCapabilityCache {
+  readonly revision: string;
   readonly snapshots: readonly OrganizationCapabilitySnapshot[];
   /**
    * Agent copies the organization layer made that no set holds anymore and
@@ -186,72 +86,9 @@ export interface OrganizationCapabilityCache {
   readonly pendingAgentRemovals: readonly string[];
 }
 
-/**
- * The organization's default pipelines a project switched off (phase 10b).
- * The server keeps `removed` as stored and lets an explicit addition win, so
- * a removed ref counts only while it is still an organization default and
- * the project's effective set does not hold it.
- */
-function switchedOffPipelines(
-  setup: Pick<
-    CatalogProjectSetupGetResult,
-    'removed' | 'organizationDefaults' | 'effective'
-  >,
-): string[] {
-  const defaults = new Set(
-    setup.organizationDefaults.map((item) => capabilitySetupItemKey(item.ref)),
-  );
-  const effective = new Set(
-    setup.effective.map((entry) => capabilitySetupItemKey(entry.item.ref)),
-  );
-  return setup.removed.flatMap((ref) => {
-    const key = capabilitySetupItemKey(ref);
-    return ref.kind === 'pipeline' && defaults.has(key) && !effective.has(key)
-      ? [ref.id]
-      : [];
-  });
-}
-
 export interface OrganizationCapabilityStore {
-  read(): Promise<OrganizationCapabilityCache>;
-  write(cache: OrganizationCapabilityCache): Promise<void>;
-}
-
-const EMPTY_CACHE: OrganizationCapabilityCache = {
-  snapshots: [],
-  pendingAgentRemovals: [],
-};
-
-function fileStore(path: string): OrganizationCapabilityStore {
-  return {
-    async read() {
-      try {
-        const parsed = CacheFileSchema.safeParse(
-          JSON.parse(await readFile(path, 'utf8')),
-        );
-        return parsed.success
-          ? {
-              snapshots: parsed.data.snapshots,
-              pendingAgentRemovals: parsed.data.pendingAgentRemovals ?? [],
-            }
-          : EMPTY_CACHE;
-      } catch {
-        return EMPTY_CACHE;
-      }
-    },
-    async write({ snapshots, pendingAgentRemovals }) {
-      await mkdir(dirname(path), { recursive: true });
-      await writeFileAtomically(
-        path,
-        JSON.stringify(
-          pendingAgentRemovals.length > 0
-            ? { version: 1, snapshots, pendingAgentRemovals }
-            : { version: 1, snapshots },
-        ),
-        { durable: true, encoding: 'utf8', mode: 0o600 },
-      );
-    },
-  };
+  read: typeof readOrganizationReceiptsInDaemon;
+  write: typeof publishOrganizationReceiptsInDaemon;
 }
 
 /** The shared set a workspace of `scope` reads, or none. */
@@ -285,15 +122,11 @@ export interface OrganizationPipelines {
 }
 
 export interface OrganizationCapabilityService {
+  observe(key: string, workspaceId: string): void;
   layerFor(
     workspaceId: string,
     connectorScope: ConnectorScope | undefined,
   ): Promise<OrganizationLayer | undefined>;
-  /** Returns null when live project authorization refuses the requested scope. */
-  cachedLayerFor(
-    workspaceId: string,
-    connectorScope: ConnectorScope | undefined,
-  ): Promise<OrganizationLayer | null | undefined>;
   refresh(
     scope: OrganizationCapabilityScope,
   ): Promise<OrganizationCapabilitySnapshot | null>;
@@ -336,7 +169,7 @@ const skillKey = (ref: { sourceId: string; skillName: string }): string =>
   JSON.stringify([ref.sourceId, ref.skillName]);
 
 export function createOrganizationCapabilityService(deps: {
-  calls: OrganizationCapabilityCalls;
+  fetchEntries: typeof fetchOrganizationSetupInDaemon;
   install: OrganizationInstallDeps;
   store: OrganizationCapabilityStore;
   /** The signed-in account; a set is served only to the account that read it. */
@@ -345,14 +178,12 @@ export function createOrganizationCapabilityService(deps: {
   onChanged?: (workspaceId: string) => void;
 }): OrganizationCapabilityService {
   const now = deps.now ?? Date.now;
-  let loaded: Promise<Map<string, OrganizationCapabilitySnapshot>> | null =
-    null;
   const inFlight = new Map<
     string,
     Promise<OrganizationCapabilitySnapshot | null>
   >();
-  /** One install-to-prune pass at a time per organization: they share a source. */
-  const organizationQueues = new Map<string, Promise<unknown>>();
+  /** One installer transaction at a time across the shared receipt document. */
+  let publications: Promise<unknown> = Promise.resolve();
   /** The local workspaces that read each scope, to tell of a change. */
   const readers = new Map<string, Set<string>>();
   /**
@@ -370,139 +201,58 @@ export function createOrganizationCapabilityService(deps: {
    * also after a restart.
    */
   const pendingAgentRemovals = new Set<string>();
+  // A saved copy is already organization-only, even if the daemon rejected
+  // its first receipt. Carry just those IDs across passes until acknowledged.
+  const unrecordedAgents = new Set<string>();
   /**
    * Copies an install made that its set does not hold yet: due (recorded in
    * the cache) but not removed while the install that made them runs.
    */
   const installingAgents = new Set<string>();
-  /**
-   * The status path's live project access reads, shared per project for the
-   * account they were read for: every installed-items sweep asks for each
-   * organization project, and each read opens its own web core connection.
-   */
-  // shortcut: at most one read per org project per FRESH_FOR_MS per account while cached (each answered refresh adds at most one); one connection per sweep is deferred.
-  let accessAccountId: string | null = null;
-  const accessReads = new Map<
-    string,
-    {
-      readonly at: number;
-      readonly read: Promise<
-        OrganizationCapabilityRead<CatalogProjectSetupGetResult>
-      >;
-    }
-  >();
-
-  function projectAccess(
-    accountId: string,
-    projectId: string,
-  ): Promise<OrganizationCapabilityRead<CatalogProjectSetupGetResult>> {
-    if (accessAccountId !== accountId) {
-      accessReads.clear();
-      accessAccountId = accountId;
-    }
-    const shared = accessReads.get(projectId);
-    if (shared && now() - shared.at <= FRESH_FOR_MS) return shared.read;
-    const read = deps.calls.projectSetup(projectId);
-    // Each caller awaits `read`; a failure is kept for the window too, and this
-    // only stops it from being reported as unhandled meanwhile.
-    read.catch(() => undefined);
-    accessReads.set(projectId, { at: now(), read });
-    return read;
-  }
-
-  const snapshots = (): Promise<Map<string, OrganizationCapabilitySnapshot>> =>
-    (loaded ??= deps.store.read().then((cache) => {
-      for (const agentId of cache.pendingAgentRemovals)
-        pendingAgentRemovals.add(agentId);
-      return new Map(
-        cache.snapshots.map((snapshot) => [
-          organizationCapabilityScopeKey(snapshot.scope),
-          snapshot,
-        ]),
-      );
-    }));
-
-  function inOrganizationQueue<T>(
-    organizationId: string,
-    work: () => Promise<T>,
+  // The installer borrows a snapshot only for this pass. Reads always go
+  // back to the daemon, including after a lost publication reply.
+  let revision: string | undefined;
+  function serializePublication<T>(
+    work: (map: Map<string, OrganizationCapabilitySnapshot>) => Promise<T>,
   ): Promise<T> {
-    const previous =
-      organizationQueues.get(organizationId) ?? Promise.resolve();
-    const next = previous.then(work, work);
-    organizationQueues.set(
-      organizationId,
-      next.catch(() => undefined),
+    const next = publications.then(async () => {
+      const cache = await deps.store.read();
+      revision = cache.revision;
+      try {
+        for (const id of cache.pendingAgentRemovals)
+          pendingAgentRemovals.add(id);
+        for (const id of unrecordedAgents) pendingAgentRemovals.add(id);
+        const map = new Map(
+          cache.snapshots.map((snapshot) => [
+            organizationCapabilityScopeKey(snapshot.scope),
+            snapshot,
+          ]),
+        );
+        return await work(map);
+      } finally {
+        pendingAgentRemovals.clear();
+        revision = undefined;
+      }
+    });
+    publications = next.then(
+      () => undefined,
+      () => undefined,
     );
     return next;
   }
 
-  type Fetched =
-    | {
-        readonly kind: 'ok';
-        readonly entries: readonly CatalogProjectSetupItem[];
-        readonly setupRevision: number | null;
-        readonly defaultsRevision: number;
-        /** The organization's default pipelines the project switched off. */
-        readonly switchedOffPipelines: readonly string[];
-        /** The project's shared connections (CAN-6246). */
-        readonly connections: readonly OrganizationSharedConnection[];
-      }
-    | { readonly kind: 'unavailable' | 'refused' };
-
-  async function fetchEntries(
-    scope: OrganizationCapabilityScope,
-  ): Promise<Fetched> {
-    if (scope.projectId !== null) {
-      const setup = await deps.calls.projectSetup(scope.projectId);
-      return setup.kind === 'ok'
-        ? {
-            kind: 'ok',
-            entries: setup.value.effective,
-            setupRevision: setup.value.revision,
-            defaultsRevision: setup.value.organizationDefaultsRevision,
-            switchedOffPipelines: switchedOffPipelines(setup.value),
-            connections: sharedConnectionsOf(setup.value),
-          }
-        : { kind: setup.kind };
-    }
-    const defaults = await deps.calls.organizationDefaults(
-      scope.organizationId,
-    );
-    return defaults.kind === 'ok'
-      ? {
-          kind: 'ok',
-          entries: defaults.value.items.map((item) => ({
-            item,
-            source: 'organization' as const,
-          })),
-          setupRevision: null,
-          defaultsRevision: defaults.value.revision,
-          switchedOffPipelines: [],
-          // No project, so no project grant: shared connections never apply.
-          connections: [],
-        }
-      : { kind: defaults.kind };
-  }
-
-  /**
-   * One cache file holds every organization's sets, so its writes run one at
-   * a time, each writing the sets as they are when it runs: the last write
-   * always carries the newest state.
-   */
-  let writes: Promise<void> = Promise.resolve();
-  function writeCache(
+  async function writeCache(
     map: Map<string, OrganizationCapabilitySnapshot>,
   ): Promise<void> {
-    writes = writes
-      .catch(() => undefined)
-      .then(() =>
-        deps.store.write({
-          snapshots: [...map.values()],
-          pendingAgentRemovals: [...pendingAgentRemovals],
-        }),
-      )
-      .catch(() => undefined);
-    return writes;
+    if (!revision) throw new Error('Missing organization receipt revision.');
+    revision = await deps.store.write({
+      revision,
+      snapshots: [...map.values()],
+      pendingAgentRemovals: [...pendingAgentRemovals],
+    });
+    // Publications are serialized. This write recorded every new copy as
+    // either held by a snapshot or due for removal.
+    unrecordedAgents.clear();
   }
 
   /** The Agent copies the organization layer made, as recorded anywhere here. */
@@ -534,34 +284,30 @@ export function createOrganizationCapabilityService(deps: {
    * already gone or the person's now is no longer due; one whose removal
    * failed stays due for the next publish.
    */
-  let agentRemovals: Promise<void> = Promise.resolve();
-  function removeDueAgents(
+  async function removeDueAgents(
     map: Map<string, OrganizationCapabilitySnapshot>,
   ): Promise<void> {
-    agentRemovals = agentRemovals.then(async () => {
-      let removed = false;
-      let settled = false;
-      const held = holdingAgents(map);
-      for (const agentId of [...pendingAgentRemovals]) {
-        if (installingAgents.has(agentId)) continue;
-        if (!held.has(agentId)) {
-          try {
-            removed =
-              (await deps.install.removeOrganizationAgent(agentId)) || removed;
-          } catch {
-            // Still due: the copy shows only in the organization's
-            // workspaces until a later publish removes it.
-            continue;
-          }
+    let removed = false;
+    let settled = false;
+    const held = holdingAgents(map);
+    for (const agentId of [...pendingAgentRemovals]) {
+      if (installingAgents.has(agentId)) continue;
+      if (!held.has(agentId)) {
+        try {
+          removed =
+            (await deps.install.removeOrganizationAgent(agentId)) || removed;
+        } catch {
+          // Still due: the copy shows only in the organization's
+          // workspaces until a later publish removes it.
+          continue;
         }
-        pendingAgentRemovals.delete(agentId);
-        settled = true;
       }
-      if (settled) await writeCache(map);
-      if (removed)
-        await deps.install.publishAgentChanges().catch(() => undefined);
-    });
-    return agentRemovals;
+      pendingAgentRemovals.delete(agentId);
+      settled = true;
+    }
+    if (settled) await writeCache(map);
+    if (removed)
+      await deps.install.publishAgentChanges().catch(() => undefined);
   }
 
   /**
@@ -606,11 +352,13 @@ export function createOrganizationCapabilityService(deps: {
   async function retryDueAgents(
     map: Map<string, OrganizationCapabilitySnapshot>,
   ): Promise<void> {
+    if (unrecordedAgents.size > 0) await writeCache(map);
     if (pendingAgentRemovals.size > 0) await removeDueAgents(map);
   }
 
-  async function reconcileAgents(): Promise<void> {
-    const map = await snapshots();
+  async function reconcileAgents(
+    map: Map<string, OrganizationCapabilitySnapshot>,
+  ): Promise<void> {
     if (deps.install.agentsSettledOff())
       for (const agentId of organizationCreatedAgentIds(map.values()))
         pendingAgentRemovals.add(agentId);
@@ -633,27 +381,24 @@ export function createOrganizationCapabilityService(deps: {
     if (running) return running;
     const run = (async (): Promise<OrganizationCapabilitySnapshot | null> => {
       const accountId = await deps.accountId();
-      const map = await snapshots();
-      const previous = map.get(key);
-      const kept = previous?.accountId === accountId ? previous : undefined;
       if (accountId === null) return null;
-      let fetched: Fetched;
+      let fetched: OrganizationSetupRead;
       try {
-        fetched = await fetchEntries(scope);
+        fetched = await deps.fetchEntries(scope, accountId);
       } catch {
         // Transient: keep serving the account's last known set.
-        await inOrganizationQueue(scope.organizationId, () =>
-          retryDueAgents(map),
-        );
-        return kept ?? null;
+        return serializePublication(async (map) => {
+          await retryDueAgents(map);
+          const kept = map.get(key);
+          return kept?.accountId === accountId ? kept : null;
+        });
       }
       const result = fetched;
-      return inOrganizationQueue(scope.organizationId, async () => {
+      return serializePublication(async (map) => {
+        const previous = map.get(key);
+        const kept = previous?.accountId === accountId ? previous : undefined;
         // A read made for one account is never published for another.
         if ((await deps.accountId()) !== accountId) return null;
-        // This read is newer than the status path's shared one: the sweep it
-        // tells of reads access again, whichever way the answer went.
-        if (scope.projectId !== null) accessReads.delete(scope.projectId);
         if (result.kind !== 'ok') {
           // The account may no longer read this set, or the web serves none:
           // nothing from before keeps applying, and unused copies go.
@@ -681,6 +426,7 @@ export function createOrganizationCapabilityService(deps: {
         const recordMade = async (agentId: string): Promise<void> => {
           made.add(agentId);
           installingAgents.add(agentId);
+          unrecordedAgents.add(agentId);
           pendingAgentRemovals.add(agentId);
           await writeCache(map);
         };
@@ -754,35 +500,6 @@ export function createOrganizationCapabilityService(deps: {
     };
   }
 
-  async function cachedLayerFor(
-    workspaceId: string,
-    connectorScope: ConnectorScope | undefined,
-  ): Promise<OrganizationLayer | null | undefined> {
-    const scope = organizationCapabilityScope(connectorScope);
-    if (!scope) return undefined;
-    const accountId = await deps.accountId();
-    if (accountId === null) {
-      accessReads.clear();
-      return undefined;
-    }
-    if (scope.projectId !== null) {
-      const authorization = await projectAccess(accountId, scope.projectId);
-      if (authorization.kind === 'refused') return null;
-      if (authorization.kind === 'unavailable') return undefined;
-    }
-    const key = organizationCapabilityScopeKey(scope);
-    // Observe the next published layer, including the first one. The project
-    // read above (at most FRESH_FOR_MS old) confirms access; status does not
-    // install its result, refresh copies, or update a workspace's grants.
-    noteReader(key, workspaceId);
-    const known = await snapshots();
-    if (accountId !== (await deps.accountId())) return undefined;
-    const snapshot = known.get(key);
-    return snapshot?.accountId === accountId
-      ? layerFromSnapshot(snapshot)
-      : undefined;
-  }
-
   function noteReader(key: string, workspaceId: string): void {
     const seen = readers.get(key) ?? new Set<string>();
     seen.add(workspaceId);
@@ -802,7 +519,7 @@ export function createOrganizationCapabilityService(deps: {
   > {
     const scope = organizationCapabilityScope(connectorScope);
     // Any answer without a layer also ends what the workspace was allowed.
-    if (!scope) {
+    if (!connectorScope || !scope) {
       allowedSkills.delete(workspaceId);
       return undefined;
     }
@@ -813,7 +530,16 @@ export function createOrganizationCapabilityService(deps: {
     }
     const key = organizationCapabilityScopeKey(scope);
     noteReader(key, workspaceId);
-    const stored = (await snapshots()).get(key);
+    // Other turns still use the last grant while this read is in flight.
+    let stored: OrganizationCapabilitySnapshot | undefined;
+    try {
+      [stored] = (
+        await deps.store.read({ workspaceId, scope: connectorScope, accountId })
+      ).snapshots;
+    } catch (error) {
+      allowedSkills.delete(workspaceId);
+      throw error;
+    }
     // Another account's set is never served; it is replaced on the next read.
     const cached = stored?.accountId === accountId ? stored : undefined;
     let snapshot: OrganizationCapabilitySnapshot | null | undefined = cached;
@@ -830,7 +556,7 @@ export function createOrganizationCapabilityService(deps: {
         }),
       ]);
     } else if (now() - cached.fetchedAt > FRESH_FOR_MS) {
-      void refresh(scope);
+      void refresh(scope).catch(() => undefined);
     }
     // The account may have changed while the read and install ran.
     if (!snapshot || snapshot.accountId !== (await deps.accountId())) {
@@ -871,7 +597,13 @@ export function createOrganizationCapabilityService(deps: {
     agentId: string,
     connectorScope: () => Promise<ConnectorScope | undefined>,
   ): Promise<boolean> {
-    if (!createdAgentIds(await snapshots()).has(agentId)) return true;
+    if (unrecordedAgents.has(agentId)) return false;
+    const cache = await deps.store.read();
+    if (
+      !cache.pendingAgentRemovals.includes(agentId) &&
+      !organizationCreatedAgentIds(cache.snapshots).has(agentId)
+    )
+      return true;
     // The workspace's set as a turn there resolves it, read if needed.
     const resolved = await resolveLayer(workspaceId, await connectorScope());
     return (
@@ -915,7 +647,7 @@ export function createOrganizationCapabilityService(deps: {
   async function refreshKept(
     matches: (scope: OrganizationCapabilityScope) => boolean,
   ): Promise<void> {
-    const scopes = [...(await snapshots()).values()]
+    const scopes = (await deps.store.read()).snapshots
       .map((snapshot) => snapshot.scope)
       .filter(matches);
     await Promise.all(
@@ -930,11 +662,11 @@ export function createOrganizationCapabilityService(deps: {
 
   return {
     layerFor,
-    cachedLayerFor,
+    observe: noteReader,
     refresh,
     refreshOrganization,
     refreshProject,
-    reconcileAgents,
+    reconcileAgents: () => serializePublication(reconcileAgents),
     skillAllowed,
     agentAllowed,
     pipelinesFor,
@@ -1079,11 +811,26 @@ function productionInstallDeps(): OrganizationInstallDeps {
 
 let service: OrganizationCapabilityService | null = null;
 
+export function observeOrganizationLayer(
+  workspaceId: string,
+  connector: ConnectorScope,
+): void {
+  const scope = organizationCapabilityScope(connector);
+  if (scope)
+    productionService().observe(
+      organizationCapabilityScopeKey(scope),
+      workspaceId,
+    );
+}
+
 function productionService(): OrganizationCapabilityService {
   service ??= createOrganizationCapabilityService({
-    calls: createWebCoreOrganizationCapabilityCalls(),
+    fetchEntries: fetchOrganizationSetupInDaemon,
     install: productionInstallDeps(),
-    store: fileStore(getOrganizationCapabilitiesCachePath()),
+    store: {
+      read: readOrganizationReceiptsInDaemon,
+      write: publishOrganizationReceiptsInDaemon,
+    },
     accountId: currentAccountId,
     onChanged: organizationLayerChanged,
   });
@@ -1102,16 +849,6 @@ export function organizationLayerForWorkspace(
       ? service.layerFor(workspaceId, connectorScope)
       : Promise.resolve(undefined);
   return productionService().layerFor(workspaceId, connectorScope);
-}
-
-/** Status projection for a fresh chat, using already admitted organization items. */
-export function cachedOrganizationLayerForWorkspace(
-  workspaceId: string,
-  connectorScope: ConnectorScope | undefined,
-): Promise<OrganizationLayer | null | undefined> {
-  if (organizationCapabilityScope(connectorScope) === undefined)
-    return Promise.resolve(undefined);
-  return productionService().cachedLayerFor(workspaceId, connectorScope);
 }
 
 /**

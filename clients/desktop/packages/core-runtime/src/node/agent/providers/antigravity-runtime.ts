@@ -1,7 +1,10 @@
 import {
+  ANTIGRAVITY_MODELS_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS,
+  type CanopyHostExecution,
+  type WorkerAntigravityModelsDiscoverResult,
   type WorkerAntigravityRuntimeStatus as Status,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -10,6 +13,7 @@ import {
 } from '../../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../../runtime/errors';
 import { untilCallAborted } from '../../../runtime/until-call-aborted';
+import { ANTIGRAVITY_DISCOVERY_DEADLINE_MS } from './antigravity-models';
 
 type Phase = 'downloading' | 'verifying';
 interface Host {
@@ -18,6 +22,16 @@ interface Host {
   read(): Promise<Status>;
   install(signal: AbortSignal, report: (phase: Phase) => void): Promise<void>;
   allowsDownload(): boolean;
+  discoverModels?(
+    signal: AbortSignal,
+    execution?: CanopyHostExecution,
+  ): Promise<WorkerAntigravityModelsDiscoverResult>;
+  stop?(): Promise<void>;
+}
+
+interface ActiveDiscovery {
+  readonly controller: AbortController;
+  readonly done: Promise<void>;
 }
 
 interface Download {
@@ -42,6 +56,7 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
   // During rollback a successor has no active download yet. Remember its
   // cancellation so it cannot start a fresh download for a closed window.
   const queued = new Map<string, AbortController>();
+  const activeDiscoveries = new Map<string, ActiveDiscovery>();
   let running: Download | undefined;
   let stopping = false;
 
@@ -89,6 +104,14 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
   }
 
   async function cancel(id: string, signal?: AbortSignal): Promise<boolean> {
+    const discovery = activeDiscoveries.get(id);
+    if (discovery) {
+      discovery.controller.abort();
+      await (signal
+        ? untilCallAborted(discovery.done, signal)
+        : discovery.done);
+      return true;
+    }
     const waiting = queued.get(id);
     if (waiting) {
       waiting.abort();
@@ -152,7 +175,14 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     stopping = true;
     listeners.clear();
     running?.controller.abort();
-    await running?.done;
+    for (const discovery of activeDiscoveries.values()) {
+      discovery.controller.abort();
+    }
+    await Promise.allSettled([
+      running?.done,
+      ...Array.from(activeDiscoveries.values(), (entry) => entry.done),
+    ]);
+    await host.stop?.();
   }
 
   return defineRuntimeModule({
@@ -167,7 +197,10 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     ],
     definitions: {
       queries: ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
-      instructions: ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
+      instructions: {
+        ...ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
+        ...ANTIGRAVITY_MODELS_INSTRUCTION_DEFINITIONS,
+      },
       streams: ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS,
     },
     handlers: {
@@ -188,6 +221,61 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
           { operationId },
           { signal },
         ) => ({ cancelled: await cancel(operationId, signal) }),
+        'worker.agent.provider.antigravityRuntime.discoverModels': async (
+          params,
+          context,
+        ): Promise<WorkerAntigravityModelsDiscoverResult> => {
+          if (stopping) {
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              code: 'worker.agent.antigravityRuntimeUnavailable',
+              message: 'The background service is stopping.',
+              retry: { kind: 'never' },
+            });
+          }
+          if (!host.discoverModels) {
+            return {
+              available: false,
+              signIn: 'unknown',
+              discovery: 'inconclusive',
+              entries: [],
+              skipped: [],
+            };
+          }
+          const operationId = params.operationId;
+          if (operationId !== undefined && activeDiscoveries.has(operationId)) {
+            throw new CanopyOperationError({
+              kind: 'invalid_argument',
+              message: 'This model discovery operation is already running.',
+              retry: { kind: 'never' },
+            });
+          }
+          const controller = new AbortController();
+          // Single overall budget covering preference read, executable
+          // resolution/verification, and ACP probing. Caller `_meta.deadlineAt`
+          // already aborts `context.signal` via the dispatcher; the fallback
+          // ceiling bounds callers that omit `deadlineAt`.
+          const overallSignal = AbortSignal.any([
+            context.signal,
+            controller.signal,
+            AbortSignal.timeout(ANTIGRAVITY_DISCOVERY_DEADLINE_MS),
+          ]);
+          let resolveDone!: () => void;
+          const done = new Promise<void>((resolve) => {
+            resolveDone = resolve;
+          });
+          if (operationId !== undefined) {
+            activeDiscoveries.set(operationId, { controller, done });
+          }
+          try {
+            return await host.discoverModels(overallSignal, context.execution);
+          } finally {
+            if (operationId !== undefined) {
+              activeDiscoveries.delete(operationId);
+            }
+            resolveDone();
+          }
+        },
       },
       streams: {
         'worker.agent.provider.antigravityRuntime.progress': (

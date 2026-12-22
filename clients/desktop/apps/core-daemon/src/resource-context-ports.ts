@@ -18,11 +18,13 @@ import {
 } from '@canopy/execution-engine/lib/resource-context-policy';
 
 /** Execution-engine's portable policy core, which main's service also runs. */
-const policy = {
+export const resourceContextPolicy = {
   classifyResourceOwner,
   decideResourceContext,
   normalizeResourceContextSubjectName,
 };
+
+export const daemonResourceContextPolicy = resourceContextPolicy;
 
 /** The organization a hosted resource's owner belongs to, or null. */
 export function ownerOrganizationId(owner: unknown): string | null {
@@ -82,7 +84,7 @@ export function createDaemonCollectionResourceContextGuard(options: {
   if (!context || !cloudAccount || !dataRoot) return null;
   const receipts = join(dataRoot, RESOURCE_INSTALL_RECEIPTS_FILE_NAME);
   return createDaemonResourceContextGuard({
-    policy,
+    policy: resourceContextPolicy,
     context,
     account: () => readResourceContextAccount(cloudAccount),
     findReceipt: (family, localId) =>

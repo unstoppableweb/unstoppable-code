@@ -204,7 +204,7 @@ export async function runApprovedAction(
   let contextKey: string;
   try {
     botId = await deps.resolveActingBot(chat.projectId);
-    const context = await deps.readContext();
+    const context = await deps.readContext(botId);
     // The lowest mode of this Bot and the Bots that started its turn
     // (CAN-10162), so a starter lowered since the approval keeps it unused.
     mode = (await readCarriedBotMode(chat, botId, context, deps)).mode;

@@ -13,6 +13,7 @@ import {
   type BotHeldTasksListResult,
   type BotMonitorNotifyParams,
   CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
+  botProposalSetUpRegistryKey,
   type BotMonitorNotifyResult,
   type BotMonitorStartParams,
   type BotMonitorStartResult,
@@ -88,6 +89,8 @@ import {
 import {
   botArchiveLifecycle,
   BotRegistryError,
+  botRegistryReceiptScope,
+  LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
   withBotRegistryFileLock,
   writeBotFileAtomically,
   type BotCreateInput,
@@ -461,6 +464,13 @@ export function createCoreBotsMonitorsProposalsModule(
       ),
     readChatArchived: options.readChatArchived,
     runtime: () => proposalRuntime,
+    botCreatedForSetUp: (proposalId) =>
+      options.botsCore.store.createdUnder(
+        botRegistryReceiptScope(
+          LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
+          botProposalSetUpRegistryKey(proposalId),
+        ),
+      ),
     instructions: {
       read: (botId) => {
         if (botId === APP_ADVISOR_BOT_ID) {

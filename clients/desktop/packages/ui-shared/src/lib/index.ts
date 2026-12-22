@@ -34,6 +34,7 @@ export * from './invoice-display';
 export * from './layout-tier';
 export * from './model-catalog';
 export * from './queued-message-force';
+export * from './queued-message-reorder';
 export * from './recovered-credit-hold';
 export * from './mcp-card-display';
 export * from './mcp-connect-errors';

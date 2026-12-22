@@ -172,6 +172,13 @@ export interface PreferencesPort<T extends object> extends Pick<
   }>;
   /** Whether the daemon owns the preferences document behind this port. */
   isDaemonOwned(): boolean;
+  /**
+   * Cold-load OS notification offer suppression migration on core-daemon
+   * (CAN-9912). Decides and commits `osNotificationOfferAnsweredAt` inside the
+   * daemon's single write queue and returns the latest persisted domain record.
+   * Absent in process.
+   */
+  migrateNotificationOffer?(): Promise<T>;
 }
 
 /** Every domain preferences read and write in Electron main. */

@@ -17,6 +17,12 @@ export {
   type ClaudeTranscriptSummary,
   type ReadClaudeTranscriptOptions,
 } from './transcript';
+export {
+  ensureClaudeWorkspaceTrust,
+  removeClaudeWorkspaceTrust,
+  type EnsureClaudeWorkspaceTrustOptions,
+  type EnsureClaudeWorkspaceTrustResult,
+} from './workspace-trust';
 export { pinTranscriptRoot } from './transcript-root';
 export type {
   ClaudeWorkerMemoryExposure,

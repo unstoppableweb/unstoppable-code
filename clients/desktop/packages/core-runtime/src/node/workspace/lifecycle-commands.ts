@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
   composeCanopyInstructionRegistries,
   CORE_ARCHIVE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
@@ -7,11 +8,13 @@ import {
   type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
   type CoreWorkspaceCreateParams,
+  type CoreWorkspaceDeleteParams,
   type CoreWorkspaceCreateResult,
   type CoreWorktreeCommandResult,
   type CoreWorktreeCreateParams,
   type CoreWorktreeCreateResult,
 } from '@canopy/protocol/canopy-core';
+import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import { CanopyOperationError } from '../../runtime/errors';
 import type {
   CanopyDispatcherInstructionHandlerMap,
@@ -221,6 +224,26 @@ export function isLocalDesktopAgentActionCaller(
   );
 }
 
+/**
+ * Authenticated leased desktop peer on core-daemon (CAN-9912): core-daemon
+ * assigns leased connections `CANOPY_DAEMON_LEASED_PRINCIPAL_ID` (`local-user`)
+ * and stamps `DESKTOP_DISPATCH_TAG_PRINCIPAL` only on the launching desktop's
+ * proven peer (never windows, ordinary same-user connections, CLI, or Portal).
+ * Only daemon-hosted modules opt into this predicate; the in-process desktop
+ * dispatcher keeps its stricter Electron-principal admission unchanged.
+ */
+export function isDaemonDesktopPeerLifecycleCaller(
+  context: Pick<CanopyHandlerContext, 'caller' | 'lease'>,
+): boolean {
+  return (
+    context.lease !== undefined &&
+    context.caller.principalId === CANOPY_DAEMON_LEASED_PRINCIPAL_ID &&
+    context.caller.interfaceKind === 'desktop' &&
+    !context.caller.clientInstanceId.startsWith('portal-session:') &&
+    isDesktopPeerCaller(context.caller)
+  );
+}
+
 export const CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE =
   'Projects and worktrees can be created only from the desktop app on this machine.';
 
@@ -318,6 +341,25 @@ function refused(
     details: { reason },
     retry: { kind: 'never' },
   });
+}
+
+export function assertDesktopDeleteOptions(
+  params: CoreWorkspaceDeleteParams,
+): void {
+  // B6: `false` is a no-op; the desktop keeps every remote branch.
+  if (params.deleteRemoteBranches === true)
+    throw refused(
+      'capability_unavailable',
+      "This host can't delete remote branches.",
+      'delete-remote-branches-unavailable',
+    );
+  // CAN-6109: only the web core keeps a whole project archived.
+  if (params.mode === 'archive')
+    throw refused(
+      'capability_unavailable',
+      "This host can't keep a project archived.",
+      'archive-mode-unavailable',
+    );
 }
 
 /** The only destination this host restores into: the archive's workspace. */
@@ -522,6 +564,95 @@ function call(context: CanopyHandlerContext): CoreWorkspaceLifecycleCall {
   return { caller: context.caller, idempotencyKey: key };
 }
 
+/** Runs `command` after authority (CAN-9275) and caller (Q8/CAN-8697) admission. */
+async function runAdmittedLifecycle<Result>(
+  operation: CoreWorkspaceLifecycleCommandName,
+  authorityId: string,
+  context: CanopyHandlerContext,
+  command: () => Promise<Result>,
+  options?: { readonly admitDaemonDesktopPeer?: boolean },
+): Promise<Result> {
+  const page = PAGES[operation];
+  if (context.caller.authorityId !== authorityId)
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message: CORE_LIFECYCLE_FOREIGN_AUTHORITY_MESSAGE,
+      ...(page.foreignAuthorityCode !== undefined && {
+        code: page.foreignAuthorityCode,
+      }),
+      details: { reason: 'foreign-authority' },
+      retry: { kind: 'never' },
+    });
+  if (
+    !isCoreWorkspaceLifecycleCaller(context.caller) &&
+    !(
+      page.admitsLocalAgentAction === true &&
+      isLocalDesktopAgentActionCaller(context.caller)
+    ) &&
+    !(
+      options?.admitDaemonDesktopPeer === true &&
+      isDaemonDesktopPeerLifecycleCaller(context)
+    )
+  )
+    throw refused(
+      'permission_denied',
+      page.callerRefusedMessage,
+      'caller-refused',
+    );
+  try {
+    return await command();
+  } catch (error) {
+    throw toCoreLifecycleWireError(
+      CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS[operation],
+      page,
+      error,
+    );
+  }
+}
+
+/** The workspace import lifecycle no desktop host serves yet: a typed refusal. */
+export const CORE_WORKSPACE_IMPORT_REFUSAL_OPERATIONS = [
+  'core.workspace.import',
+] as const;
+
+export type CoreWorkspaceImportRefusalOperation =
+  (typeof CORE_WORKSPACE_IMPORT_REFUSAL_OPERATIONS)[number];
+
+export type CoreWorkspaceImportRefusalHandlers = Pick<
+  CoreWorkspaceLifecycleHandlers,
+  CoreWorkspaceImportRefusalOperation
+>;
+
+/**
+ * `core.workspace.import` for non-projected wire calls, which need no host:
+ * authority and caller admission, then the refusal each source kind documents
+ * on a desktop host (CAN-5551, CAN-9912). Main's dispatcher and core-daemon
+ * answer wire calls with this same handler; core-daemon passes
+ * `admitDaemonDesktopPeer: true` so the launching desktop's authenticated
+ * leased peer (`local-user` with desktop peer proof) receives the documented
+ * `capability_unavailable` refusal while in-process callers keep Q8/CAN-8697
+ * admission unchanged.
+ */
+export function createCoreWorkspaceImportRefusalHandler({
+  authorityId,
+  admitDaemonDesktopPeer = false,
+}: {
+  readonly authorityId: string;
+  readonly admitDaemonDesktopPeer?: boolean;
+}): CoreWorkspaceImportRefusalHandlers['core.workspace.import'] {
+  return (params, context) =>
+    runAdmittedLifecycle(
+      'core.workspace.import',
+      authorityId,
+      context,
+      () => {
+        call(context);
+        return Promise.reject(importRequest(params).refusal);
+      },
+      { admitDaemonDesktopPeer },
+    );
+}
+
 /**
  * The lifecycle handlers over `host`; register them only where `host` runs.
  * `authorityId` is the authority `host` acts for: a caller of any other is
@@ -531,44 +662,12 @@ export function createCoreWorkspaceLifecycleHandlers(
   host: CoreWorkspaceLifecycleHost,
   { authorityId }: { readonly authorityId: string },
 ): CoreWorkspaceLifecycleHandlers {
-  const admitted = async <Result>(
+  const admitted = <Result>(
     operation: CoreWorkspaceLifecycleCommandName,
     context: CanopyHandlerContext,
     command: () => Promise<Result>,
-  ): Promise<Result> => {
-    const page = PAGES[operation];
-    if (context.caller.authorityId !== authorityId)
-      throw new CanopyOperationError({
-        kind: 'permission_denied',
-        message: CORE_LIFECYCLE_FOREIGN_AUTHORITY_MESSAGE,
-        ...(page.foreignAuthorityCode !== undefined && {
-          code: page.foreignAuthorityCode,
-        }),
-        details: { reason: 'foreign-authority' },
-        retry: { kind: 'never' },
-      });
-    if (
-      !isCoreWorkspaceLifecycleCaller(context.caller) &&
-      !(
-        page.admitsLocalAgentAction === true &&
-        isLocalDesktopAgentActionCaller(context.caller)
-      )
-    )
-      throw refused(
-        'permission_denied',
-        page.callerRefusedMessage,
-        'caller-refused',
-      );
-    try {
-      return await command();
-    } catch (error) {
-      throw toCoreLifecycleWireError(
-        CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS[operation],
-        page,
-        error,
-      );
-    }
-  };
+  ): Promise<Result> =>
+    runAdmittedLifecycle(operation, authorityId, context, command);
   const run = <Result>(
     operation: CoreWorkspaceLifecycleCommandName,
     context: CanopyHandlerContext,
@@ -705,20 +804,7 @@ export function createCoreWorkspaceLifecycleHandlers(
       }),
     'core.workspace.delete': (params, context) =>
       admitted('core.workspace.delete', context, async () => {
-        // B6: `false` is a no-op; the desktop keeps every remote branch.
-        if (params.deleteRemoteBranches === true)
-          throw refused(
-            'capability_unavailable',
-            "This host can't delete remote branches.",
-            'delete-remote-branches-unavailable',
-          );
-        // CAN-6109: only the web core keeps a whole project archived.
-        if (params.mode === 'archive')
-          throw refused(
-            'capability_unavailable',
-            "This host can't keep a project archived.",
-            'archive-mode-unavailable',
-          );
+        assertDesktopDeleteOptions(params);
         const wireCall = call(context);
         await host.deleteWorkspace(
           {

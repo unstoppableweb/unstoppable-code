@@ -1,4 +1,5 @@
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import {
   filesystemSnapshotFailure,
@@ -36,6 +37,7 @@ import type {
 import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
+import { resolveDaemonDiscoveryBinaries } from './home-environment-discovery';
 import {
   admitPipelinePath,
   pipelineWorktreeRoot,
@@ -54,6 +56,113 @@ import {
   createDaemonPipelineAdvisor,
   type DaemonPipelineAdvisor,
 } from './pipeline-advisor';
+
+/** Run discovery's empty prompt only for a fresh native profile. Never load
+ * project settings, hooks, plugins or MCP servers just to initialize Claude.
+ * A launch that fails, times out or leaves no profile is a normal `false`
+ * (the survival check then revalidates); only the caller's abort escapes. */
+export async function bootstrapClaudePipelineProfile(
+  home: string,
+  configDir: string | undefined,
+  signal: AbortSignal,
+  environment: NodeJS.ProcessEnv = process.env,
+  brandId?: string,
+): Promise<boolean> {
+  try {
+    return await launchClaudeProfileBootstrap(
+      home,
+      configDir,
+      signal,
+      environment,
+      brandId,
+    );
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return false;
+  }
+}
+
+async function launchClaudeProfileBootstrap(
+  home: string,
+  configDir: string | undefined,
+  signal: AbortSignal,
+  environment: NodeJS.ProcessEnv,
+  brandId: string | undefined,
+): Promise<boolean> {
+  const profile = join(configDir ?? home, '.claude.json');
+  try {
+    await lstat(profile);
+    return false;
+  } catch (error) {
+    if (
+      typeof error !== 'object' ||
+      !error ||
+      !('code' in error) ||
+      error.code !== 'ENOENT'
+    )
+      throw error;
+  }
+  const os = hostOperatingSystem();
+  if (!os || os === 'win32') return false;
+  const binaries = await resolveDaemonDiscoveryBinaries({
+    os,
+    arch: process.arch,
+    environment,
+    ...(brandId !== undefined && { brandId }),
+  });
+  const { startClaudeDiscoveryQuery } =
+    await import('./home-environment-claude-discovery-worker');
+  signal.throwIfAborted();
+  const abortController = new AbortController();
+  const abort = (): void => abortController.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 10_000);
+  try {
+    const query = startClaudeDiscoveryQuery({
+      ...binaries,
+      cwd: home,
+      abortController,
+      env: {
+        HOME: home,
+        CLAUDE_CONFIG_DIR: configDir,
+        PATH: environment.PATH,
+        TMPDIR: environment.TMPDIR,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      },
+      settingSources: [],
+      strictEmptyMcpConfig: true,
+      plugins: [],
+      localMemoryEnabled: true,
+      admissionSettings: { disableAllHooks: true, autoMemoryEnabled: false },
+      onStderr: () => {},
+    });
+    try {
+      const ready = Promise.all([
+        query.supportedCommands(),
+        query.mcpServerStatus(),
+      ]);
+      // The timeout bounds the wait even when the SDK ignores the abort.
+      const stopped = new Promise<never>((_, reject) => {
+        abortController.signal.addEventListener(
+          'abort',
+          () => reject(new Error('Claude profile bootstrap stopped.')),
+          { once: true },
+        );
+      });
+      ready.catch(() => {});
+      stopped.catch(() => {});
+      await Promise.race([ready, stopped]);
+      abortController.signal.throwIfAborted();
+      return (await lstat(profile)).isFile();
+    } finally {
+      void query.interrupt().catch(() => {});
+    }
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+    abort();
+  }
+}
 
 /** The pipeline host's limits (D18). */
 export const DAEMON_PIPELINE_HOST_BUDGET: ExecutionHostBudget = {
@@ -79,6 +188,8 @@ export interface DaemonPipelineOptions {
   readonly resolveScope: FilesystemScopeResolver;
   /** The daemon's canonical data root. */
   readonly dataRoot: string;
+  /** The daemon's brand, for its Claude binary override prefix (CAN-9912). */
+  readonly brandId?: string;
   /** The daemon's own command; the pipeline host's Codex MCP launcher (CAN-5095 D18). */
   readonly codexMcpLauncher: {
     readonly command: string;
@@ -319,6 +430,14 @@ export function createDaemonPipelineModule(
             ];
           },
         },
+        (home, configDir, bootstrapSignal) =>
+          bootstrapClaudePipelineProfile(
+            home,
+            configDir,
+            bootstrapSignal,
+            process.env,
+            options.brandId,
+          ),
       ).catch(() => {
         start.launch.nativeSetupFailure ??= 'daemon-validation';
         return undefined;

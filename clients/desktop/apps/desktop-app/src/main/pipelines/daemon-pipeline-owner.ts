@@ -382,10 +382,25 @@ async function open(): Promise<void> {
   client.signal.addEventListener('abort', () => closed(opened), {
     once: true,
   });
-  if (client.signal.aborted) closed(opened);
+  if (client.signal.aborted) {
+    closed(opened);
+    return;
+  }
+  for (const listener of openedListeners) listener();
 }
 
+const openedListeners = new Set<() => void>();
 const closedListeners = new Set<() => void>();
+
+/**
+ * Called each time the owner subscription opens (including reconnects), so
+ * scope handlers can resync daemon-side volatile state even when global daemon
+ * health never left `'ok'` (CAN-9910). Returns the unsubscribe.
+ */
+export function onDaemonPipelineOwnerOpened(listener: () => void): () => void {
+  openedListeners.add(listener);
+  return () => openedListeners.delete(listener);
+}
 
 /**
  * Called each time the owner subscription ends or its connection drops, so

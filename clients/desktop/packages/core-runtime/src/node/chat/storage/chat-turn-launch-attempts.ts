@@ -57,6 +57,31 @@ export type ChatTurnLaunchAttemptAgentSend = NonNullable<
   PersistedCommandReceipt['agentSend']
 >;
 
+/**
+ * CAN-9908: the provider-only hidden context of main's own send (a watcher
+ * delivery's event payload), stored on its attempt at mint so its turn, a
+ * queue drain included, adds it ahead of the prompt as main's turn does.
+ */
+export interface ChatTurnLaunchAttemptHiddenContext {
+  readonly kind: 'canopy-watcher-event';
+  readonly text: string;
+}
+
+const HIDDEN_CONTEXT_MAX = 200_000;
+
+function isHiddenContext(
+  value: unknown,
+): value is ChatTurnLaunchAttemptHiddenContext {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 2 &&
+    value.kind === 'canopy-watcher-event' &&
+    typeof value.text === 'string' &&
+    value.text.length > 0 &&
+    value.text.length <= HIDDEN_CONTEXT_MAX
+  );
+}
+
 export interface ChatTurnLaunchAttemptRecord {
   readonly attemptRef: string;
   readonly admissionGeneration: number;
@@ -71,6 +96,8 @@ export interface ChatTurnLaunchAttemptRecord {
   readonly queueEntryId?: string;
   /** CAN-9909 SO-1: an agent send's facts; see {@link ChatTurnLaunchAttemptAgentSend}. */
   readonly agentSend?: ChatTurnLaunchAttemptAgentSend;
+  /** CAN-9908: see {@link ChatTurnLaunchAttemptHiddenContext}. */
+  readonly hiddenContext?: ChatTurnLaunchAttemptHiddenContext;
   readonly claim?: {
     readonly launchRequestId: string;
     readonly intentDigest: string;
@@ -190,6 +217,9 @@ function isRecordEntry(value: unknown): value is ChatTurnLaunchAttemptRecord {
     // A garbled agent send's facts make the ledger unreadable: fail closed.
     (value.agentSend === undefined ||
       isChatTurnAgentSend(value.agentSend, value.messageId)) &&
+    // A garbled hidden context makes the ledger unreadable: fail closed.
+    (value.hiddenContext === undefined ||
+      isHiddenContext(value.hiddenContext)) &&
     (value.reason === undefined || text(value.reason)) &&
     (value.stopRequestId === undefined || text(value.stopRequestId)) &&
     (value.blockingTurnId === undefined || text(value.blockingTurnId)) &&

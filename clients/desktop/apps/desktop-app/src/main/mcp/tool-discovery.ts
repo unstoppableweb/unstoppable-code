@@ -9,7 +9,10 @@ import {
   type McpAccountIndexLookup,
 } from './account-routing';
 import { getMcpHttpProxyService } from './http-proxy-service';
-import { computeMcpToolsSourceFingerprint } from '@canopy/core-runtime/node/catalog';
+import {
+  computeMcpAccountConnectionRevision,
+  computeMcpToolsSourceFingerprint,
+} from '@canopy/core-runtime/node/catalog';
 import { readFile } from 'node:fs/promises';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
@@ -248,6 +251,27 @@ export async function mcpToolsSourceFingerprint(
     | { readonly indexEntry: McpAccountIndexFields | undefined }
     | { readonly lookup: McpAccountIndexLookup },
 ): Promise<string> {
+  return (await mcpToolsSource(definition, config, oauthRevision, options))
+    .fingerprint;
+}
+
+/**
+ * The tools source fingerprint, with the account connection it was computed
+ * from and that connection's settings revision (both absent unless an
+ * account-handler server resolved one).
+ */
+export async function mcpToolsSource(
+  definition: McpServerDefinitionData,
+  config: McpServerConfigData,
+  oauthRevision = 'missing',
+  options?:
+    | { readonly indexEntry: McpAccountIndexFields | undefined }
+    | { readonly lookup: McpAccountIndexLookup },
+): Promise<{
+  readonly fingerprint: string;
+  readonly accountConnectionId?: string;
+  readonly accountConnectionRevision?: string;
+}> {
   const indexLookup: McpAccountIndexLookup =
     options === undefined
       ? await readMcpAccountIndexLookup(definition.id)
@@ -284,9 +308,19 @@ export async function mcpToolsSourceFingerprint(
   // An unknown row routes with no binding, so its source is computed that
   // way and stays comparable, but a binding may exist: nothing is cached or
   // served under it (CAN-10371).
-  return indexLookup.kind === 'unknown'
-    ? `${UNCACHED_SOURCE_PREFIX}${fingerprint}`
-    : fingerprint;
+  return {
+    fingerprint:
+      indexLookup.kind === 'unknown'
+        ? `${UNCACHED_SOURCE_PREFIX}${fingerprint}`
+        : fingerprint,
+    ...(connection
+      ? {
+          accountConnectionId: connection.id,
+          accountConnectionRevision:
+            computeMcpAccountConnectionRevision(connection),
+        }
+      : {}),
+  };
 }
 
 export function mergeConfigIntoDefinition(

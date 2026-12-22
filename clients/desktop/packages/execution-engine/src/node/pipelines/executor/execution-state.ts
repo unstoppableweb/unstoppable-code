@@ -1733,6 +1733,13 @@ export interface SaveExecutionStateOptions {
    */
   readonly durable?: boolean;
   readonly cancellation?: 'clear_before' | 'clear_after';
+  /**
+   * Checked synchronously under the execution write lock and again
+   * immediately before each atomic file install attempt, before a
+   * `clear_before` cancellation marker is cleared (CAN-9910); throws to refuse
+   * committing the state.
+   */
+  readonly beforeInstall?: () => void;
 }
 
 interface InstallOptions extends SaveExecutionStateOptions {
@@ -1750,6 +1757,34 @@ async function unlinkExecutionCancellation(
   }
 }
 
+async function readExecutionCancellation(
+  executionId: string,
+  executionsDir: string,
+): Promise<string | undefined> {
+  try {
+    return await fs.readFile(
+      getExecutionCancellationPath(executionId, executionsDir),
+      'utf8',
+    );
+  } catch (error) {
+    if (fileErrorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+/** Puts back a cancel request an install cleared but never landed (CAN-9910). */
+async function restoreExecutionCancellation(
+  executionId: string,
+  executionsDir: string,
+  content: string,
+): Promise<void> {
+  await writeFileAtomically(
+    getExecutionCancellationPath(executionId, executionsDir),
+    content,
+    { encoding: 'utf8', durable: true },
+  );
+}
+
 async function installUnderLock(
   persistedState: ExecutionState,
   executionsDir: string,
@@ -1763,9 +1798,10 @@ async function installUnderLock(
     return false;
   }
   await admitExecutionWrite(persistedState.id, executionsDir);
-  if (options?.cancellation === 'clear_before') {
-    await unlinkExecutionCancellation(persistedState.id, executionsDir);
-  }
+  options?.beforeInstall?.();
+  /** The cancel request a `clear_before` install took out, until it lands. */
+  let clearedCancellation: string | undefined;
+  let installed = false;
   try {
     try {
       await writeFileAtomically(
@@ -1774,9 +1810,28 @@ async function installUnderLock(
         {
           encoding: 'utf8',
           durable: options?.durable ?? true,
-          // The lease may have ended while the file was written (CAN-6198).
-          beforeInstall: () =>
-            refuseForeignExecutionOwner(persistedState.id, null),
+          // The lease may have ended or a hold may have arrived while the
+          // file was written (CAN-6198, CAN-9910).
+          beforeInstall: async (): Promise<void> => {
+            await refuseForeignExecutionOwner(persistedState.id, null);
+            options?.beforeInstall?.();
+            // CAN-9910: the request this install supersedes is cleared only
+            // once every check admitted it, and checked again right before
+            // the rename; an install that fails or is refused after the
+            // clear puts the request back.
+            if (options?.cancellation === 'clear_before') {
+              clearedCancellation =
+                (await readExecutionCancellation(
+                  persistedState.id,
+                  executionsDir,
+                )) ?? clearedCancellation;
+              await unlinkExecutionCancellation(
+                persistedState.id,
+                executionsDir,
+              );
+              options.beforeInstall?.();
+            }
+          },
         },
       );
     } catch (error) {
@@ -1789,6 +1844,7 @@ async function installUnderLock(
         `[pipelines] ${targetPath} installed, but its folder flush failed: ${String(error)}\n`,
       );
     }
+    installed = true;
     rememberInstalledState(
       targetPath,
       await readStateFileSignature(targetPath),
@@ -1799,6 +1855,16 @@ async function installUnderLock(
     }
   } catch (error) {
     forgetInstalledState(targetPath);
+    if (clearedCancellation !== undefined && !installed)
+      await restoreExecutionCancellation(
+        persistedState.id,
+        executionsDir,
+        clearedCancellation,
+      ).catch((restoreError: unknown) => {
+        process.stderr.write(
+          `[pipelines] ${persistedState.id}: could not restore its cancel request: ${String(restoreError)}\n`,
+        );
+      });
     throw error;
   }
   return true;

@@ -21,6 +21,11 @@ import {
   type ReviewCommentThread,
 } from '@canopy/desktop-shared/types';
 import { CodeReviewStateAdmissionError } from '../lib/code-review-persistence';
+import {
+  armReviewInDaemon,
+  replyReviewCommentInDaemon,
+  upsertReviewCommentsInDaemon,
+} from '../lib/daemon-review-route';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
 import type { DesktopQueryDefinitions } from './desktop-query-definitions';
 import {
@@ -143,10 +148,20 @@ export interface CoreReviewAdapterOptions {
   publish?: (change: DispatchedReviewChange) => Promise<void>;
 }
 
-export function createCoreReviewAdapter({
-  operations = desktopReviewOperations,
-  publish = publishDispatchedReviewChange,
-}: CoreReviewAdapterOptions = {}): CoreReviewAdapter {
+export function createCoreReviewAdapter(
+  options: CoreReviewAdapterOptions = {},
+): CoreReviewAdapter {
+  const {
+    operations = desktopReviewOperations,
+    publish = publishDispatchedReviewChange,
+  } = options;
+  // Production (default operations and publish) routes local window and
+  // renderer-relay arm and comment writes to core-daemon on macOS, Linux, and
+  // Windows (CAN-9910), where the daemon dispatches back over core:review to
+  // main's single-writer persistence. Tests injecting custom ports run them
+  // directly.
+  const useDaemonRoute =
+    options.operations === undefined && options.publish === undefined;
   // A repeat under the same caller and key answers the first outcome without
   // writing again; a failed attempt may be retried under its key.
   const forget = (): boolean => true;
@@ -214,61 +229,76 @@ export function createCoreReviewAdapter({
       },
     },
     instructions: {
-      'core.review.arm': (params, context) =>
-        arms.run(context, params, async () => {
-          try {
-            return await operations.arm(params.scope);
-          } catch (error) {
-            const typed = refusal(params.scope, error);
-            // A worktree being removed arms nothing, as desktop always
-            // answered.
-            if (
-              typed instanceof CanopyOperationError &&
-              typed.payload.code === REVIEW_ERROR_CODES.STOPPED
-            )
-              return { status: 'stopped' };
-            throw typed;
-          }
-        }),
-      'core.review.comment.upsert': (params, context) =>
-        writes.upsert.run(context, params, async () => {
-          const commentThreads = storedThreads(params.commentThreads);
-          const baseCommentThreads =
-            params.baseCommentThreads === undefined
-              ? undefined
-              : storedThreads(params.baseCommentThreads);
-          return committed(
-            params.scope,
-            await write(params.scope, () =>
-              operations.upsertComments({
-                scope: params.scope,
-                commentThreads,
-                ...(params.baseCommentThreadIds === undefined
-                  ? {}
-                  : { baseCommentThreadIds: params.baseCommentThreadIds }),
-                ...(baseCommentThreads === undefined
-                  ? {}
-                  : { baseCommentThreads }),
-              }),
+      'core.review.arm': (params, context) => {
+        const inProcess = (): Promise<CodeReviewGenerationResult> =>
+          arms.run(context, params, async () => {
+            try {
+              return await operations.arm(params.scope);
+            } catch (error) {
+              const typed = refusal(params.scope, error);
+              // A worktree being removed arms nothing, as desktop always
+              // answered.
+              if (
+                typed instanceof CanopyOperationError &&
+                typed.payload.code === REVIEW_ERROR_CODES.STOPPED
+              )
+                return { status: 'stopped' };
+              throw typed;
+            }
+          });
+        return useDaemonRoute
+          ? armReviewInDaemon(params, context, inProcess)
+          : inProcess();
+      },
+      'core.review.comment.upsert': (params, context) => {
+        const commentThreads = storedThreads(params.commentThreads);
+        const baseCommentThreads =
+          params.baseCommentThreads === undefined
+            ? undefined
+            : storedThreads(params.baseCommentThreads);
+        const inProcess = (): Promise<{ review: CodeReviewRecord }> =>
+          writes.upsert.run(context, params, async () =>
+            committed(
+              params.scope,
+              await write(params.scope, () =>
+                operations.upsertComments({
+                  scope: params.scope,
+                  commentThreads,
+                  ...(params.baseCommentThreadIds === undefined
+                    ? {}
+                    : { baseCommentThreadIds: params.baseCommentThreadIds }),
+                  ...(baseCommentThreads === undefined
+                    ? {}
+                    : { baseCommentThreads }),
+                }),
+              ),
             ),
           );
-        }),
-      'core.review.comment.reply': (params, context) =>
-        writes.reply.run(context, params, async () =>
-          committed(
-            params.scope,
-            await write(params.scope, () =>
-              operations.reply({
-                scope: params.scope,
-                threadId: params.threadId,
-                body: params.body,
-                ...(params.resolve === undefined
-                  ? {}
-                  : { resolve: params.resolve }),
-              }),
+        return useDaemonRoute
+          ? upsertReviewCommentsInDaemon(params, context, inProcess)
+          : inProcess();
+      },
+      'core.review.comment.reply': (params, context) => {
+        const inProcess = (): Promise<{ review: CodeReviewRecord }> =>
+          writes.reply.run(context, params, async () =>
+            committed(
+              params.scope,
+              await write(params.scope, () =>
+                operations.reply({
+                  scope: params.scope,
+                  threadId: params.threadId,
+                  body: params.body,
+                  ...(params.resolve === undefined
+                    ? {}
+                    : { resolve: params.resolve }),
+                }),
+              ),
             ),
-          ),
-        ),
+          );
+        return useDaemonRoute
+          ? replyReviewCommentInDaemon(params, context, inProcess)
+          : inProcess();
+      },
     },
   };
 }

@@ -17,5 +17,8 @@
     "@canopy/plugin-interop": "workspace:*",
     "@canopy/protocol": "workspace:*",
     "launchdarkly-node-client-sdk": "^3.3.1"
+  },
+  "devDependencies": {
+    "@canopy/core-client": "workspace:*"
   }
 }

@@ -112,12 +112,11 @@ export function PendingProjectRow({
         onDismiss={project.onDismiss}
         indicator={
           project.active !== false && (
-            <span
-              className="flex shrink-0 fg-tertiary"
-              data-testid={`sidebar-pending-project-spinner-${project.id}`}
-            >
-              <LoadingSpinner sizePx={14} />
-            </span>
+            <LoadingSpinner
+              sizePx={12}
+              tone="accent"
+              dataTestId={`sidebar-pending-project-spinner-${project.id}`}
+            />
           )
         }
       >

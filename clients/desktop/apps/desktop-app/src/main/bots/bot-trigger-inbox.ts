@@ -5,7 +5,7 @@
  * Bot runs: each Bot it addresses (`linear-trigger-routing`, read against
  * the Bots and triggers as they are now) goes through S2's entry point,
  * which stores it before anything is sent and dedupes a resend. A webhook
- * call (CAN-10218) addresses the one custom Bot whose stored `webhookId`
+ * call (CAN-10218) addresses the one Bot whose stored `webhookId`
  * its item names (`webhook:<id>`); none does once the URL was regenerated
  * or removed, and the call is refused so the cloud drops it.
  *
@@ -20,7 +20,6 @@
  * Linear retried late counts too. Logs carry counts only, never an event's text or a Bot's
  * name.
  */
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   BotTriggerDeliverRequestSchema,
   type BotTriggerDeliverResult,
@@ -45,8 +44,8 @@ export const BOT_TRIGGER_CATCH_UP_AFTER_MS = 20 * 60_000;
 type Answer = BotTriggerDeliverResult['results'][number];
 
 /**
- * The person's custom Bots with their triggers as stored now: active, not
- * deleted. `unreadable` when the registry or a Bot's settings can't be
+ * The person's Bots, the default Bot included, with their triggers as
+ * stored now: active, not deleted. `unreadable` when the registry or a Bot's settings can't be
  * read; the Bots read are still routed.
  */
 async function readBots(): Promise<{
@@ -66,11 +65,8 @@ async function readBots(): Promise<{
   const bots: LinearRoutingBot[] = [];
   const unreadable: string[] = [];
   for (const record of store.snapshot()) {
-    if (
-      record.botId === APP_ADVISOR_BOT_ID ||
-      record.deletedAt !== null ||
-      botArchiveLifecycle(record) !== 'active'
-    )
+    // CAN-10646: the default Bot is one of them too.
+    if (record.deletedAt !== null || botArchiveLifecycle(record) !== 'active')
       continue;
     try {
       const { triggers } = await readBotSettingsForArchive(record.botId, {

@@ -8,6 +8,8 @@ import {
 } from './runtime-artifacts';
 export { getAntigravityRuntimeArtifact } from './runtime-artifacts';
 export { ANTIGRAVITY_RUNTIME_VERSION } from './runtime-metadata';
+export { verifyAntigravityExecutable } from './runtime-integrity';
+export { verifyManagedExecutable } from '../managed-runtime/verification';
 
 /** Google ships the executable at the root of each platform archive. */
 export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
@@ -27,14 +29,19 @@ export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
     });
   }
 
-  async inspect(): Promise<'missing' | 'verified' | 'invalid'> {
+  async inspect(
+    callerSignal?: AbortSignal,
+  ): Promise<'missing' | 'verified' | 'invalid'> {
+    callerSignal?.throwIfAborted();
     const info = await lstat(this.executable, { bigint: true }).catch(
       () => undefined,
     );
     if (!info) return 'missing';
     if (!info.isFile() || !(await this.isInstalled())) return 'invalid';
     try {
-      const signal = AbortSignal.timeout(60_000);
+      const signal = callerSignal
+        ? AbortSignal.any([callerSignal, AbortSignal.timeout(60_000)])
+        : AbortSignal.timeout(60_000);
       if (hostPlatformOperatingSystem() === 'win32') {
         await verifyAntigravityExecutable(this.executable, signal);
       } else {
@@ -51,7 +58,8 @@ export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
         }
       }
       return 'verified';
-    } catch {
+    } catch (error) {
+      if (callerSignal?.aborted) throw error;
       return 'invalid';
     }
   }

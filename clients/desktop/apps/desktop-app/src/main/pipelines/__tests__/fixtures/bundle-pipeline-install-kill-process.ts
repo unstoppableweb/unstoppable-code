@@ -18,6 +18,16 @@ import { build, type Loader, type Plugin } from 'esbuild';
  */
 
 const FIXTURE = path.join(__dirname, 'pipeline-install-kill-process.ts');
+// Main's package route, served in process in the child (CAN-9910).
+const PACKAGE_ROUTE_IN_PROCESS = path.join(
+  __dirname,
+  'package-install-route-in-process.ts',
+);
+// Main's workflow marker client, served in process in the child (CAN-9910).
+const LOCAL_METADATA_CLIENT_IN_PROCESS = path.join(
+  __dirname,
+  'local-metadata-client-in-process.ts',
+);
 const ELECTRON_MOCK = path.resolve(
   __dirname,
   '../../../../__tests__/electronMock.ts',
@@ -69,6 +79,23 @@ function childPlugin(electronMock: string): Plugin {
         path: electronMock,
         external: true,
       }));
+      // Every import of main's package route but the stand-in's own.
+      bundle.onResolve(
+        { filter: /[\\/]daemon-pipeline-package-route$/ },
+        (args) =>
+          args.importer === PACKAGE_ROUTE_IN_PROCESS
+            ? undefined
+            : { path: PACKAGE_ROUTE_IN_PROCESS },
+      );
+      // Every import of main's workflow marker client but the stand-in's own
+      // (CAN-9910 O3a-R): the child has no daemon to answer it.
+      bundle.onResolve(
+        { filter: /[\\/]pipeline-local-metadata-client$/ },
+        (args) =>
+          args.importer === LOCAL_METADATA_CLIENT_IN_PROCESS
+            ? undefined
+            : { path: LOCAL_METADATA_CLIENT_IN_PROCESS },
+      );
       // Packages from node_modules load from where they are installed.
       bundle.onResolve({ filter: /^[^./]/ }, async (args) => {
         if (args.pluginData === 'resolving' || args.path.startsWith('node:'))

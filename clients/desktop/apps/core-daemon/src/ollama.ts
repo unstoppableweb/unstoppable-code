@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { RuntimeModule } from '@canopy/core-runtime';
+import type { CanopyHandlerContext, RuntimeModule } from '@canopy/core-runtime';
 import {
   createCoreOllamaModule,
   type CoreOllamaModule,
@@ -48,9 +48,14 @@ export interface DaemonOllamaOptions {
 }
 
 export interface DaemonOllama {
+  installedModelIds(): string[] | undefined;
   readonly module: RuntimeModule;
   /** Stops a managed server the daemon started; the daemon's stop runs it. */
   shutdown(): Promise<void>;
+  /** See `CoreOllamaModule.prepareForClaudeDiscovery`: never starts a server. */
+  prepareForClaudeDiscovery(
+    context: CanopyHandlerContext,
+  ): Promise<{ readonly port: number }>;
 }
 
 function ollamaPreferences(preferences: PreferencesData): OllamaPreferences {
@@ -101,5 +106,11 @@ export function createDaemonOllama(options: DaemonOllamaOptions): DaemonOllama {
       ? { ownerGraceMs: options.ownerGraceMs }
       : {}),
   });
-  return { module: ollama.module, shutdown: () => ollama.shutdown() };
+  return {
+    module: ollama.module,
+    installedModelIds: () => ollama.installedModelIds(),
+    shutdown: () => ollama.shutdown(),
+    prepareForClaudeDiscovery: (context) =>
+      ollama.prepareForClaudeDiscovery(context),
+  };
 }

@@ -40,6 +40,10 @@ export const OWNERSHIP_OVERRIDE_NAMESPACE = 'pipeline_definitions';
 const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['.app-advisor-home-migration-state', 'app_managed_home_migration_state'],
   ['.pipeline-editor-home-migration-state', 'app_managed_home_migration_state'],
+  // The account proxy pin state (CAN-9913): core-daemon's pin store alone.
+  ['account-proxy-chat-pins.json', 'account_proxy_chat_pins'],
+  // The Agent models file (CAN-9909): core-runtime's definitions store alone.
+  ['agent-models.json', 'agent_models'],
   ['app-advisor-watchers.json', 'app_advisor_watchers'],
   ['automations.json', 'automations'],
   ['app-advisor-watchers-canonical.json', 'app_advisor_watchers_canonical'],
@@ -51,6 +55,8 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['data-dir-adopted.json', 'data_dir_adoption_marker'],
   // The external project imports ledger (CAN-9912): core-daemon's store alone.
   ['external-project-imports.json', 'external_project_imports'],
+  // The foreign activity carryover ledger (CAN-9912 L6): core-daemon's store alone.
+  ['foreign-activity-ledger.json', 'foreign_activity_ledger'],
   // The PR watcher's refresh ledger (CAN-9912): core-daemon's store alone.
   ['github-refresh-ledger.json', 'github_refresh_ledger'],
   ['invocable-inventory-cache.json', 'invocable_inventory_cache'],
@@ -68,6 +74,9 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['client-preferences.generation.json', 'client_preferences'],
   ['migrations.json', 'startup_migrations'],
   ['migrations.last-good.json', 'startup_migrations'],
+  // Shared multi-repo creation journals (CAN-9912): core-daemon's alone.
+  ['org-shared-multi-repo-creations', 'org_shared_multi_repo_creations'],
+  ['personal-organization-upgrade.json', 'personal_organization_upgrade'],
   ['pipeline-plugin-preferences.json', 'pipeline_plugin_preferences'],
   ['pipeline-local-metadata.json', 'pipeline_local_metadata'],
   ['pipeline-package-dismissals.json', 'pipeline_package_dismissals'],
@@ -78,6 +87,20 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['script-aliases.json', 'personal_script_aliases'],
   // The shared-run comments registry (CAN-10301 A2): core-daemon's alone.
   ['shared-run-comments.json', 'shared_run_comments'],
+  // The usage-limited chats registry and its resume grants and claims
+  // (CAN-9909): core-daemon's usage-limited chats store alone.
+  ['usage-limited-chats.json', 'usage_limited_chats'],
+  [
+    'usage-limited-chats.json.authentication-grants.json',
+    'usage_limit_resume_authorizations',
+  ],
+  [
+    'usage-limited-chats.json.authentication-resume-claims.json',
+    'usage_limit_resume_authorizations',
+  ],
+  // The durable resume queue (CAN-9909 / #15032): core-daemon's resume-queue
+  // store alone.
+  ['resume-queue.json', 'resume_queue'],
   // The turn feedback outbox (CAN-9905 / CAN-4171): core-daemon's alone.
   ['turn-feedback-outbox.json', 'turn_feedback_outbox'],
   ['worktree-data-purges.json', 'worktree_data_purges'],
@@ -216,18 +239,27 @@ const PIPELINE_PREFERENCES_DAMAGED =
   /^pipeline-plugin-preferences\.json\.damaged-.+$/;
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
 /**
- * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909),
+ * The package install ledger's set-aside copies (CAN-9910): an unreadable
+ * ledger moved aside, and the verified v1 backup kept beside it at cutover.
+ */
+const PIPELINE_PACKAGE_INSTALLS_COPY =
+  /^pipeline-package-installs\.json\.(?:unreadable-.+|v1-.+\.bak)$/;
+/**
+ * Temporary files (`.<file>.<id>.tmp`) of the account proxy pin state
+ * (CAN-9913), the PID files' writer (CAN-9909),
  * the external project imports ledger and refresh ledger stores (CAN-9912),
  * the shared-run comments registry (CAN-10301 A2) and the turn feedback
  * outbox (CAN-9905 / CAN-4171).
  */
 const DATA_ROOT_TEMP_FILE =
-  /^\.(claude-process-pids|codex-app-server-pids|external-project-imports|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
+  /^\.(account-proxy-chat-pins|claude-process-pids|codex-app-server-pids|external-project-imports|foreign-activity-ledger|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
 const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
   {
+    'account-proxy-chat-pins': 'account_proxy_chat_pins',
     'claude-process-pids': 'claude_process_pids',
     'codex-app-server-pids': 'codex_app_server_pids',
     'external-project-imports': 'external_project_imports',
+    'foreign-activity-ledger': 'foreign_activity_ledger',
     'github-refresh-ledger': 'github_refresh_ledger',
     'shared-run-comments': 'shared_run_comments',
     'turn-feedback-outbox': 'turn_feedback_outbox',
@@ -249,9 +281,14 @@ const APPROVALS_ROOTS = ['workspaces', 'app-workspaces'];
 const WORKSPACE_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   [APPROVALS_FILE, 'workspace_approvals'],
   [WORK_ENTRIES_FILE, 'work_entries'],
+  // The Cowork derived folder (CAN-9912 L6): core-daemon's
+  // cowork-derived-dir.ts alone creates it once the agent host rows flip.
+  ['derived', 'workspace_derived'],
 ]);
+// `terminal-presentation.json` left these rows (CAN-9905): no module writes
+// it: the drawer layout is the daemon terminal record's.
 const TERMINAL_RECORD_FILE =
-  /^(terminal-state|terminal-presentation|terminal-replay-witness\.[a-z0-9_-]+)\.json(?:\.damaged-[^/]+)?$/;
+  /^(terminal-state|terminal-replay-witness\.[a-z0-9_-]+)\.json(?:\.damaged-[^/]+)?$/;
 const DAEMON_TERMINAL_RECORD_FILE =
   /^(?:(?:record|import-source|tombstone)\.json|(?:record|legacy-terminal-state)\.json\.damaged-[^/]+)$/;
 const TERMINAL_RECORD_OUTBOX_FILE =
@@ -535,7 +572,9 @@ function dataRootFile(name: string): AdmittedStorageNamespace | undefined {
                 ? 'pipeline_plugin_preferences'
                 : PREFERENCE_OUTBOX_DAMAGED.test(name)
                   ? 'preference_outbox'
-                  : dataRootTempFile(name))
+                  : PIPELINE_PACKAGE_INSTALLS_COPY.test(name)
+                    ? 'pipeline_package_installs'
+                    : dataRootTempFile(name))
   );
 }
 
@@ -925,9 +964,7 @@ function fileRowForPath(
     return matches
       ? terminalFile[1] === 'terminal-state'
         ? 'terminal_state'
-        : terminalFile[1] === 'terminal-presentation'
-          ? 'terminal_presentation'
-          : 'terminal_replay_witness'
+        : 'terminal_replay_witness'
       : undefined;
   }
   const workspaceFile = WORKSPACE_FILES.get(name);

@@ -31356,6 +31356,59 @@ describe('chat state service', () => {
     expect(state.tabsFile.activeTabId).toBe('chat-1');
   });
 
+  it.each([
+    { activate: false as const, activeTabId: 'chat-1' },
+    { activate: undefined, activeTabId: 'fork-target' },
+  ])(
+    'a fork with activate=$activate leaves $activeTabId active (CAN-10546)',
+    async ({ activate, activeTabId }) => {
+      const { target, repository } = serviceWithRepository();
+      await createChat(target);
+      await repository.transact(
+        SCOPE,
+        [
+          {
+            type: 'message.upserted',
+            chatId: 'chat-1',
+            message: {
+              id: 'u1',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Fork me' }],
+            },
+          },
+        ],
+        { source: 'migration' },
+      );
+      const published: ChatStateChange[] = [];
+      target.subscribe((event) => published.push(...event.changes));
+      await expect(
+        target.command(
+          envelope('fork-activation', {
+            type: 'chat.fork_tab',
+            sourceTabId: 'chat-1',
+            targetTabId: 'fork-target',
+            ...(activate === undefined ? {} : { activate }),
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      // The renderer applies exactly these changes to its worktree state.
+      expect(
+        published.filter((change) => change.type === 'tab.active_changed'),
+      ).toEqual(
+        activate === false
+          ? []
+          : [{ type: 'tab.active_changed', activeTabId: 'fork-target' }],
+      );
+      const state = await target.getState(SCOPE);
+      expect(state.tabsFile.tabs.map((tab) => tab.id)).toEqual([
+        'chat-1',
+        'fork-target',
+      ]);
+      expect(state.tabsFile.activeTabId).toBe(activeTabId);
+    },
+  );
+
   it('preserveActiveTab still activates the first tab in an empty scope', async () => {
     const target = service();
     await target.command(
@@ -66236,5 +66289,806 @@ describe('chat state contracts structural types', () => {
       format4Outcome: true,
       storageFailure: true,
     });
+  });
+});
+
+describe('CAN-9910 automations chat-send beforeCommit hold boundary', () => {
+  function makeHoldFixture(options?: { authorizeSend?: () => Promise<void> }): {
+    repository: ChatStateRepository;
+    service: chatStateServiceModule.ChatStateService;
+    createChat(scope: ChatScopeKey): Promise<void>;
+    dispose(): Promise<void>;
+  } {
+    const tempDir = mkdtempSync(join(tmpdir(), 'canopy-can9910-hold-'));
+    const repository = new ChatStateRepository({
+      resolvePaths: (scope) => {
+        const prefix = join(tempDir, `${scope.projectId}--${scope.worktreeId}`);
+        return {
+          tabs: `${prefix}-chats.json`,
+          archives: `${prefix}-archives.json`,
+          journal: `${prefix}-journal.jsonl`,
+        };
+      },
+    });
+    let ids = 0;
+    const service = new chatStateServiceModule.ChatStateService({
+      repository,
+      now: () => 1_786_104_000_000,
+      createId: () => `evt-hold-${(ids += 1)}`,
+      dispatch: () => Promise.resolve(),
+      onInputPickup: () => Promise.resolve(),
+      authorizeSend: options?.authorizeSend ?? (() => Promise.resolve()),
+      approvePlanReview: () => Promise.resolve(true),
+      withPlanReviewRevision: async (_r, commit) => ({
+        accepted: true,
+        result: await commit(),
+      }),
+      cleanupSession: () => Promise.resolve(),
+      recordDiagnostic: () => undefined,
+    });
+    return {
+      repository,
+      service,
+      async createChat(scope): Promise<void> {
+        const result = await service.command({
+          schemaVersion: 1,
+          commandId: `create-${scope.worktreeId}`,
+          ...scope,
+          command: {
+            type: 'chat.create_tab',
+            tabId: 'chat-1',
+            title: 'Durable chat',
+            providerType: 'claude',
+            model: 'claude-opus-4-6',
+          },
+        });
+        if (result.outcome !== 'applied')
+          throw new Error(`chat.create_tab was ${result.outcome}`);
+      },
+      async dispose(): Promise<void> {
+        service.disposeTurnHandoff();
+        await repository.drainAll();
+        rmSync(tempDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('refuses projects.send_message inside the commit boundary when a hold trips during preparation', async () => {
+    const scope = { projectId: 'proj-hold-9910', worktreeId: 'wt-hold-9910' };
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { ChatSendCommitRefusedError } =
+      await import('../chat-dispatch-authorization');
+    let release: (() => void) | undefined;
+    const fixture = makeHoldFixture({
+      authorizeSend: async () => {
+        release = hold.holdScheduleFailClosed('sched-hold-9910');
+      },
+    });
+    try {
+      await fixture.createChat(scope);
+      const beforeCommit = (): void => {
+        if (hold.isScheduleHeldFailClosed('sched-hold-9910'))
+          throw new ChatSendCommitRefusedError(
+            hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          );
+      };
+      await expect(
+        fixture.service.command(
+          {
+            schemaVersion: 1,
+            commandId: 'cmd-hold-send',
+            ...scope,
+            command: {
+              type: 'chat.send_message',
+              chatId: 'chat-1',
+              userMessageId: 'msg-hold-send',
+              text: 'Must not commit while held',
+            },
+          },
+          { beforeCommit },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      const state = await fixture.repository.getState(scope, {
+        chatIds: ['chat-1'],
+      });
+      const tab = state.tabsFile.tabs.find((t) => t.id === 'chat-1');
+      expect(tab?.messages.some((m) => m.id === 'msg-hold-send')).toBe(false);
+      expect(
+        state.runtimeByChatId['chat-1']?.queuedMessages?.some(
+          (q) => q.request.userMessageId === 'msg-hold-send',
+        ) ?? false,
+      ).toBe(false);
+    } finally {
+      release?.();
+      await fixture.dispose();
+    }
+  });
+
+  it('refuses task/chat creation commands (create_tab, starter replacement close_tab, set_model) at commit time', async () => {
+    const scope = {
+      projectId: 'proj-create-9910',
+      worktreeId: 'wt-create-9910',
+    };
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { ChatSendCommitRefusedError } =
+      await import('../chat-dispatch-authorization');
+    const fixture = makeHoldFixture();
+    const release = hold.holdScheduleFailClosed('sched-create-9910');
+    const beforeCommit = (): void => {
+      if (hold.isScheduleHeldFailClosed('sched-create-9910'))
+        throw new ChatSendCommitRefusedError(
+          hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        );
+    };
+    try {
+      await fixture.createChat(scope);
+      await expect(
+        fixture.service.command(
+          {
+            schemaVersion: 1,
+            commandId: 'cmd-create-held-9910',
+            ...scope,
+            command: {
+              type: 'chat.create_tab',
+              tabId: 'chat-held-new',
+              title: 'Held tab',
+            },
+          },
+          { beforeCommit },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(
+        (await fixture.repository.getState(scope)).tabsFile.tabs.some(
+          (t) => t.id === 'chat-held-new',
+        ),
+      ).toBe(false);
+
+      await expect(
+        fixture.service.command(
+          {
+            schemaVersion: 1,
+            commandId: 'cmd-replace-held-9910',
+            ...scope,
+            command: {
+              type: 'chat.close_tab',
+              tabId: 'chat-1',
+              mode: 'discard_empty',
+              replacementTab: {
+                type: 'chat.create_tab',
+                tabId: 'chat-held-replacement',
+                title: 'Held replacement',
+              },
+            },
+          },
+          { beforeCommit },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      const afterClose = await fixture.repository.getState(scope);
+      expect(afterClose.tabsFile.tabs.some((t) => t.id === 'chat-1')).toBe(
+        true,
+      );
+      expect(
+        afterClose.tabsFile.tabs.some((t) => t.id === 'chat-held-replacement'),
+      ).toBe(false);
+    } finally {
+      release();
+      await fixture.dispose();
+    }
+  });
+
+  it('refuses direct sendWorktreeChatMessage (chatId chosen later), queued submits, ensureChatForTrustedSend and terminal retains at commit time', async () => {
+    const scope = {
+      projectId: 'proj-direct-9910',
+      worktreeId: 'wt-direct-9910',
+    };
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { ChatSendCommitRefusedError } =
+      await import('../chat-dispatch-authorization');
+    const chatService = await import('../chat-service');
+    const { ChatQueueService } =
+      await import('@canopy/core-runtime/node/chat/queue/chat-queue-service');
+    const fixture = makeHoldFixture();
+    let release: (() => void) | undefined;
+    const beforeCommit = (): void => {
+      if (hold.isScheduleHeldFailClosed('sched-direct-9910'))
+        throw new ChatSendCommitRefusedError(
+          hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        );
+    };
+    try {
+      await fixture.createChat(scope);
+      chatStateServiceModule.resetChatStateServiceForTests(fixture.service);
+
+      // 1. Direct sendWorktreeChatMessage with chatId omitted: hold trips after chat selection, inside replaceCompatibilityTabs beforePublish.
+      const origReplace = fixture.service.replaceCompatibilityTabs.bind(
+        fixture.service,
+      );
+      const replaceSpy = jest
+        .spyOn(fixture.service, 'replaceCompatibilityTabs')
+        .mockImplementation((target, tabsFile, options) => {
+          release ??= hold.holdScheduleFailClosed('sched-direct-9910');
+          return origReplace(target, tabsFile, options);
+        });
+      try {
+        await expect(
+          chatService.sendWorktreeChatMessage(
+            {
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              userMessageId: 'msg-direct-9910',
+              text: 'Held direct send',
+              initiationSource: 'automation',
+            },
+            {
+              getWindow: () => null,
+              queueDispatch: {},
+              beforeCommit,
+            },
+          ),
+        ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+        expect(replaceSpy).toHaveBeenCalled();
+        const state = await fixture.repository.getState(scope, {
+          chatIds: ['chat-1'],
+        });
+        expect(
+          state.tabsFile.tabs
+            .find((t) => t.id === 'chat-1')
+            ?.messages.some((m) => m.id === 'msg-direct-9910'),
+        ).toBe(false);
+      } finally {
+        replaceSpy.mockRestore();
+        release?.();
+        release = undefined;
+      }
+
+      // 2. Queued submit: hold trips inside persistRuntime beforePublish.
+      let sawBeforePublish = false;
+      const queue = new ChatQueueService({
+        dispatch: () => new Promise(() => undefined),
+        cancel: () => Promise.resolve(),
+        settleCancelledTurn: () => Promise.resolve(),
+        broadcast: () => undefined,
+        hasActiveProviderTurn: () => true,
+        hasPendingProviderContinuation: () => false,
+        persistRuntime: async (_t, _ids, _active, _m, _q, _a, _i, write) => {
+          release ??= hold.holdScheduleFailClosed('sched-direct-9910');
+          sawBeforePublish = true;
+          write?.beforePublish?.();
+        },
+        now: () => 1_786_104_000_000,
+        createId: () => 'row-9910',
+        schedule: (cb) => setTimeout(cb, 0),
+      });
+      await expect(
+        queue.submit(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-1',
+            userMessageId: 'msg-queued-9910',
+            text: 'Held queued send',
+            initiationSource: 'automation',
+          },
+          'portal',
+          undefined,
+          { beforeCommit },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(sawBeforePublish).toBe(true);
+      expect(
+        queue.getWorktreeSnapshots(scope.projectId, scope.worktreeId),
+      ).toEqual([]);
+
+      // 3. ensureChatForTrustedSend and retainNativeAutomationTerminalInput while held.
+      await expect(
+        fixture.service.ensureChatForTrustedSend(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-trusted-9910',
+            userMessageId: 'msg-trusted-9910',
+            text: 'Held trusted send',
+            initiationSource: 'automation',
+          },
+          undefined,
+          undefined,
+          beforeCommit,
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(
+        (await fixture.repository.getState(scope)).tabsFile.tabs.map(
+          (t) => t.id,
+        ),
+      ).toEqual(['chat-1']);
+
+      // 4. commitAutomationStartBanner trips inside beforePublish (after tab exists).
+      let releaseBanner: (() => void) | undefined;
+      const bannerBeforeCommit = (): void => {
+        if (hold.isScheduleHeldFailClosed('sched-banner-9910')) {
+          throw new ChatSendCommitRefusedError(
+            hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          );
+        }
+      };
+      const origTransactBanner = fixture.repository.transactWith.bind(
+        fixture.repository,
+      );
+      const bannerSpy = jest
+        .spyOn(fixture.repository, 'transactWith')
+        .mockImplementation((s, mutate, opts) => {
+          if (opts?.mutationId?.endsWith(':automation-info')) {
+            releaseBanner ??= hold.holdScheduleFailClosed('sched-banner-9910');
+          }
+          return origTransactBanner(s, mutate, opts);
+        });
+      try {
+        await expect(
+          fixture.service.commitAutomationStartBanner(
+            {
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              chatId: 'chat-1',
+              userMessageId: 'msg-banner-9910',
+              text: 'Banner message',
+              initiationSource: 'automation',
+              automationName: 'Nightly',
+            },
+            bannerBeforeCommit,
+          ),
+        ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+        expect(
+          (
+            await fixture.repository.getState(scope, { chatIds: ['chat-1'] })
+          ).tabsFile.tabs.find((t) => t.id === 'chat-1')?.messages,
+        ).toEqual([]);
+      } finally {
+        bannerSpy.mockRestore();
+        releaseBanner?.();
+      }
+
+      await expect(
+        fixture.service.retainNativeAutomationTerminalInput(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-1',
+            userMessageId: 'msg-term-9910',
+            nativeAutomationRunInputId: 'msg-term-9910',
+            text: 'Held terminal send',
+            initiationSource: 'automation',
+          },
+          undefined,
+          beforeCommit,
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(
+        (await fixture.repository.getState(scope)).tabsFile.tabs.find(
+          (t) => t.id === 'chat-1',
+        )?.inputDelivery?.rows ?? [],
+      ).toHaveLength(0);
+    } finally {
+      release?.();
+      chatStateServiceModule.resetChatStateServiceForTests();
+      await fixture.dispose();
+    }
+  });
+
+  it('refuses commitTurnOverrideModelFor, set_model, and dispatchAdmitted rollback on beforeCommit refusal', async () => {
+    const scope = {
+      projectId: 'proj-override-9910',
+      worktreeId: 'wt-override-9910',
+    };
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { ChatSendCommitRefusedError } =
+      await import('../chat-dispatch-authorization');
+    const fixture = makeHoldFixture();
+    let held = false;
+    const beforeCommit = (): void => {
+      if (held)
+        throw new ChatSendCommitRefusedError(
+          hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        );
+    };
+    try {
+      await fixture.createChat(scope);
+      held = true;
+      await expect(
+        fixture.service.command(
+          {
+            schemaVersion: 1,
+            commandId: 'cmd-set-model-held-9910',
+            ...scope,
+            command: {
+              type: 'chat.set_model',
+              tabId: 'chat-1',
+              model: 'claude-sonnet-4-6',
+              providerType: 'claude',
+            },
+          },
+          { beforeCommit },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(
+        (await fixture.repository.getState(scope)).tabsFile.tabs.find(
+          (t) => t.id === 'chat-1',
+        )?.model,
+      ).toBe('claude-opus-4-6');
+
+      await expect(
+        fixture.service.commitTurnOverrideModelFor(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-1',
+            userMessageId: 'msg-override-9910',
+            text: 'override',
+            turnOverride: {
+              version: 1,
+              model: 'claude-sonnet-4-6',
+              providerType: 'claude',
+            },
+          },
+          undefined,
+          beforeCommit,
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(
+        (await fixture.repository.getState(scope)).tabsFile.tabs.find(
+          (t) => t.id === 'chat-1',
+        )?.model,
+      ).toBe('claude-opus-4-6');
+
+      // Hold tripping during dispatchAdmitted (after commitSend) rolls back admission and rethrows.
+      held = false;
+      const rollbackFixture = makeHoldFixture();
+      try {
+        await rollbackFixture.createChat(scope);
+        const rollbackService = new chatStateServiceModule.ChatStateService({
+          repository: rollbackFixture.repository,
+          now: () => 1_786_104_000_000,
+          createId: () => 'evt-rollback-1',
+          submit: async (
+            _req,
+            _origin,
+            _beforeImmediate,
+            _canCommit,
+            guard,
+          ) => {
+            held = true;
+            guard?.();
+          },
+          onInputPickup: () => Promise.resolve(),
+          authorizeSend: () => Promise.resolve(),
+          approvePlanReview: () => Promise.resolve(true),
+          withPlanReviewRevision: async (_r, commit) => ({
+            accepted: true,
+            result: await commit(),
+          }),
+          cleanupSession: () => Promise.resolve(),
+          recordDiagnostic: () => undefined,
+        });
+        await expect(
+          rollbackService.command(
+            {
+              schemaVersion: 1,
+              commandId: 'cmd-rollback-9910',
+              ...scope,
+              command: {
+                type: 'chat.send_message',
+                chatId: 'chat-1',
+                userMessageId: 'msg-rollback-9910',
+                text: 'Hold during dispatch',
+              },
+            },
+            { beforeCommit },
+          ),
+        ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+        const state = await rollbackFixture.repository.getState(scope, {
+          chatIds: ['chat-1'],
+        });
+        expect(
+          state.tabsFile.tabs
+            .find((t) => t.id === 'chat-1')
+            ?.messages.some((m) => m.id === 'msg-rollback-9910'),
+        ).toBe(false);
+        expect(
+          state.runtimeByChatId['chat-1']?.queuedMessages?.some(
+            (q) => q.request.userMessageId === 'msg-rollback-9910',
+          ) ?? false,
+        ).toBe(false);
+      } finally {
+        await rollbackFixture.dispose();
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('skips generated steering, guards recovered queue rows, withdraws held terminal paste, and replaces stale receipts on late refusal', async () => {
+    const scope = {
+      projectId: 'proj-review-fixes-9910',
+      worktreeId: 'wt-review-fixes-9910',
+    };
+    const hold = await import('../../automations/schedule-fail-closed-hold');
+    const { ChatSendCommitRefusedError } =
+      await import('../chat-dispatch-authorization');
+    const { ChatQueueService } =
+      await import('@canopy/core-runtime/node/chat/queue/chat-queue-service');
+
+    // 1. Arrival & queued generated steering never bypass beforeCommit.
+    let steerGeneratedCalled = false;
+    let steerQueuedCalled = false;
+    let releaseSteeringHold: (() => void) | undefined;
+    const steeringGuard = (): void => {
+      if (hold.isScheduleHeldFailClosed('sched-steer-9910')) {
+        throw new ChatSendCommitRefusedError(
+          hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+        );
+      }
+    };
+    const steerQueue = new ChatQueueService({
+      dispatch: () => new Promise(() => undefined),
+      cancel: () => Promise.resolve(),
+      settleCancelledTurn: () => Promise.resolve(),
+      broadcast: () => undefined,
+      hasActiveProviderTurn: () => true,
+      hasPendingProviderContinuation: () => false,
+      steerGenerated: async () => {
+        steerGeneratedCalled = true;
+        return { status: 'handled' };
+      },
+      steerQueuedGenerated: async () => {
+        steerQueuedCalled = true;
+        return { status: 'handled' };
+      },
+      persistRuntime: async (_t, _ids, _active, _m, _q, _a, _i, write) => {
+        releaseSteeringHold ??= hold.holdScheduleFailClosed('sched-steer-9910');
+        write?.beforePublish?.();
+      },
+      now: () => 1_786_104_000_000,
+      createId: () => 'row-steer-9910',
+      schedule: (cb) => setTimeout(cb, 0),
+    });
+    try {
+      await expect(
+        steerQueue.submit(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-1',
+            userMessageId: 'msg-steer-9910',
+            text: 'Automation message on busy chat',
+            initiationSource: 'automation',
+            nativeAutomationRunInputId: 'msg-steer-9910',
+          },
+          'portal',
+          undefined,
+          { beforeCommit: steeringGuard },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      expect(steerGeneratedCalled).toBe(false);
+      expect(steerQueuedCalled).toBe(false);
+    } finally {
+      releaseSteeringHold?.();
+    }
+
+    // 2. Recovered queued row (no in-memory beforeCommit) resolves guard on dequeue and retires when held.
+    const desktopQueue = await import('../chat-queue-service');
+    let recoveredDispatched = false;
+    const releaseRecovered = hold.holdScheduleFailClosed(
+      'sched-recovered-9910',
+    );
+    try {
+      const recoveredQueue = new ChatQueueService({
+        dispatch: async () => {
+          recoveredDispatched = true;
+        },
+        cancel: () => Promise.resolve(),
+        settleCancelledTurn: () => Promise.resolve(),
+        broadcast: () => undefined,
+        hasActiveProviderTurn: () => false,
+        hasPendingProviderContinuation: () => false,
+        // The production guard: it is rebuilt from the schedule the row kept.
+        hasBeforeCommitGuard: desktopQueue.hasPersistedAutomationHoldGuard,
+        resolveBeforeCommit: desktopQueue.resolvePersistedAutomationHoldGuard,
+        persistRuntime: async (_t, _ids, _active, _m, _q, _a, _i, write) => {
+          write?.beforePublish?.();
+        },
+        now: () => 1_786_104_000_000,
+        createId: () => 'row-recovered-9910',
+        schedule: (cb) => setTimeout(cb, 0),
+      });
+      recoveredQueue.hydratePersistedInput(
+        {
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: 'chat-1',
+          userMessageId: 'msg-recovered-9910',
+          text: 'Recovered automation prompt',
+          initiationSource: 'automation',
+          nativeAutomationRunInputId: 'msg-recovered-9910',
+          nativeAutomationScheduleId: 'sched-recovered-9910',
+        },
+        'row-recovered-9910',
+        'portal',
+        1_786_104_000_000,
+      );
+      recoveredQueue.reconcileSessionActivity();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(recoveredDispatched).toBe(false);
+      expect(
+        recoveredQueue.getWorktreeSnapshots(scope.projectId, scope.worktreeId),
+      ).toEqual([]);
+    } finally {
+      releaseRecovered();
+    }
+
+    // 2b. A recovered native automation row that kept no hold scope, as an
+    // older build queued it, can't be checked: it is refused, never sent.
+    let unscopedDispatched = false;
+    const unscopedQueue = new ChatQueueService({
+      dispatch: async () => {
+        unscopedDispatched = true;
+      },
+      cancel: () => Promise.resolve(),
+      settleCancelledTurn: () => Promise.resolve(),
+      broadcast: () => undefined,
+      hasActiveProviderTurn: () => false,
+      hasPendingProviderContinuation: () => false,
+      hasBeforeCommitGuard: desktopQueue.hasPersistedAutomationHoldGuard,
+      resolveBeforeCommit: desktopQueue.resolvePersistedAutomationHoldGuard,
+      persistRuntime: async (_t, _ids, _active, _m, _q, _a, _i, write) => {
+        write?.beforePublish?.();
+      },
+      now: () => 1_786_104_000_000,
+      createId: () => 'row-unscoped-9910',
+      schedule: (cb) => setTimeout(cb, 0),
+    });
+    unscopedQueue.hydratePersistedInput(
+      {
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        chatId: 'chat-1',
+        userMessageId: 'msg-unscoped-9910',
+        text: 'Recovered automation prompt without its schedule',
+        initiationSource: 'automation',
+        nativeAutomationRunInputId: 'msg-unscoped-9910',
+      },
+      'row-unscoped-9910',
+      'portal',
+      1_786_104_000_000,
+    );
+    unscopedQueue.reconcileSessionActivity();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(unscopedDispatched).toBe(false);
+
+    // 3. Delayed terminal paste refuses and withdraws when hold begins after retain.
+    const fixture = makeHoldFixture();
+    let releasePaste: (() => void) | undefined;
+    try {
+      await fixture.createChat(scope);
+      const pasteGuard = (): void => {
+        if (hold.isScheduleHeldFailClosed('sched-paste-9910')) {
+          throw new ChatSendCommitRefusedError(
+            hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          );
+        }
+      };
+      const retained =
+        await fixture.service.retainNativeAutomationTerminalInput(
+          {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: 'chat-1',
+            userMessageId: 'msg-paste-9910',
+            nativeAutomationRunInputId: 'msg-paste-9910',
+            text: 'Delayed terminal automation prompt',
+            initiationSource: 'automation',
+          },
+          undefined,
+          pasteGuard,
+        );
+      expect(retained).toBe(true);
+      releasePaste = hold.holdScheduleFailClosed('sched-paste-9910');
+      await expect(
+        fixture.service.authorizeRetainedTerminalAgentInputWrite(
+          { ...scope, chatId: 'chat-1' },
+          'msg-paste-9910',
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      const afterPaste = await fixture.repository.getState(scope, {
+        chatIds: ['chat-1'],
+      });
+      const row = afterPaste.tabsFile.tabs
+        .find((t) => t.id === 'chat-1')
+        ?.inputDelivery?.rows.find((r) => r.id === 'msg-paste-9910');
+      expect(row?.state).toBe('cancelled');
+      expect(row?.attempts[0]?.withdrawnAt).toBeDefined();
+    } finally {
+      releasePaste?.();
+      await fixture.dispose();
+    }
+
+    // 4. Late refusal after an agent-send-accepted receipt replaces the receipt with rejected.
+    const receiptFixture = makeHoldFixture();
+    try {
+      await receiptFixture.createChat(scope);
+      const receiptService = new chatStateServiceModule.ChatStateService({
+        repository: receiptFixture.repository,
+        now: () => 1_786_104_000_000,
+        createId: () => 'evt-receipt-1',
+        submit: async (req, _origin, beforeImmediate, _canCommit, guard) => {
+          // Simulate chat-queue writing the started agentSendAcceptance receipt
+          // before provider handoff, followed by a late hold refusal.
+          await receiptFixture.repository.transactWith(
+            scope,
+            () => [
+              {
+                type: 'tab.metadata_patched',
+                tabId: req.chatId,
+                patch: {},
+              },
+            ],
+            {
+              source: 'provider',
+              mutationId: `cmd-late-refusal-9910:agent-send-accepted`,
+              commandResult: {
+                commandId: 'cmd-late-refusal-9910',
+                outcome: 'applied',
+                entityId: req.chatId,
+                messageId: req.userMessageId,
+                agentSendAcceptance: {
+                  disposition: 'started',
+                  acceptedAt: '2026-01-01T00:00:00.000Z',
+                  acceptedInputId: req.userMessageId,
+                },
+              },
+              chatIds: [req.chatId],
+            },
+          );
+          await beforeImmediate?.({
+            cancelledBeforeDispatch: false,
+            startsTurn: true,
+          });
+          guard?.();
+          throw new ChatSendCommitRefusedError(
+            hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+          );
+        },
+        onInputPickup: () => Promise.resolve(),
+        authorizeSend: () => Promise.resolve(),
+        approvePlanReview: () => Promise.resolve(true),
+        withPlanReviewRevision: async (_r, commit) => ({
+          accepted: true,
+          result: await commit(),
+        }),
+        cleanupSession: () => Promise.resolve(),
+        recordDiagnostic: () => undefined,
+      });
+      await expect(
+        receiptService.command(
+          {
+            schemaVersion: 1,
+            commandId: 'cmd-late-refusal-9910',
+            ...scope,
+            command: {
+              type: 'chat.send_message',
+              chatId: 'chat-1',
+              userMessageId: 'msg-late-refusal-9910',
+              text: 'Late hold refusal message',
+            },
+          },
+          { beforeCommit: () => undefined },
+        ),
+      ).rejects.toThrow(hold.SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      const receipt = await receiptFixture.repository.getReceipt(
+        scope,
+        'cmd-late-refusal-9910',
+      );
+      expect(receipt?.outcome).toBe('rejected');
+      expect(receipt?.agentSendAcceptance).toBeUndefined();
+    } finally {
+      await receiptFixture.dispose();
+    }
   });
 });

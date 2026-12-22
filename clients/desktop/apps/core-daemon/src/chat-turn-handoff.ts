@@ -229,7 +229,14 @@ export function createDaemonChatTurnHandoffs(
       getTurns,
     }): DaemonChatTurnHandoff => {
       const gate = foreground(ownership);
-      return async ({ key, attemptRef, turnRunId, intent, liveShareQuote }) => {
+      return async ({
+        key,
+        attemptRef,
+        turnRunId,
+        intent,
+        liveShareQuote,
+        hiddenContext,
+      }) => {
         const worker = options.worker();
         const repository = getRepository();
         if (!worker || !repository) return 'harness_unavailable';
@@ -245,7 +252,7 @@ export function createDaemonChatTurnHandoffs(
         )
           return 'foreground_held';
         const built = await buildDaemonTurnRunParams(
-          { key, turnRunId, intent, liveShareQuote },
+          { key, turnRunId, intent, liveShareQuote, hiddenContext },
           repository,
           authority,
         );

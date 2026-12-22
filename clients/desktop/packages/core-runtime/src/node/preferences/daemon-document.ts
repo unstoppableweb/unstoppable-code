@@ -188,6 +188,22 @@ interface StoredChoiceObservation {
 const storedChoiceObservation =
   new AsyncLocalStorage<StoredChoiceObservation>();
 
+/**
+ * Pair a typed daemon read with its own source, before normalization replaces
+ * malformed fields with defaults. This includes a served downgrade restore.
+ * No document text is retained by the repository or shared between reads.
+ */
+export async function readWithStoredPreferenceSource<T>(
+  read: () => Promise<T>,
+): Promise<{ value: T; primaryText: string | null }> {
+  const observation: StoredChoiceObservation = {
+    journal: [],
+    primaryText: null,
+  };
+  const value = await storedChoiceObservation.run(observation, read);
+  return { value, primaryText: observation.primaryText };
+}
+
 function createConsentJournal<K extends string>(
   options: DaemonPreferencesOptions<K>,
   path: string,

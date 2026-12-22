@@ -16,8 +16,8 @@ import {
   parseGitHubCliStatusOutput,
   type GitHubCliHostEntry,
   type GitHubCliObservation,
-  type GitHubCredentialDescription,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/github-cli-status';
+import { type GitHubCredentialDescription } from '@canopy/core-runtime/node/github/request-handle';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   getSecretStoragePolicy,
@@ -113,7 +113,7 @@ async function readStoredPatUnreported(): Promise<StoredTokenRead> {
       encode: (token) => policy.encrypt(token),
       storeKind: 'github-pat',
       beforeWrite: async () => {
-        await mkdir(dirname(filePath), { recursive: true });
+        await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
         policy.assertCanWrite();
       },
       writeOptions: { mode: 0o600 },

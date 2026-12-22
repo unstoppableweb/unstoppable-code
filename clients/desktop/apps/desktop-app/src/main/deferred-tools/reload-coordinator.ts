@@ -346,6 +346,18 @@ export const deferredToolsReloadCoordinator = {
     });
   },
 
+  /**
+   * The read-only begin/finish answer for a reload named only by its ids,
+   * as core-daemon's `core.agent.deferredTools.reload.{begin,finish}` ask.
+   */
+  status(request: {
+    scope: DeferredToolsReloadScopeKey;
+    toolCallId: string;
+    requestId: string;
+  }): DeferredToolsReloadAck {
+    return readOnlyAck(request);
+  },
+
   begin(
     request: DeferredToolsReloadBeginRequest,
   ): Promise<DeferredToolsReloadAck> {

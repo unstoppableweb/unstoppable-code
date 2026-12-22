@@ -78,7 +78,11 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
     getSessionGlobalInstructionsSnapshot:
       sessionManager.getSessionGlobalInstructionsSnapshot,
     getSessionTurnSettings: sessionManager.getSessionTurnSettings,
+    sessionHasActiveTurnOrNativeWork:
+      sessionManager.sessionHasActiveTurnOrNativeWork,
     updateSessionModel: sessionManager.updateSessionModel,
+    updateSessionTurnSettingsModel:
+      sessionManager.updateSessionTurnSettingsModel,
     getSessionSelectedModel: sessionManager.getSessionSelectedModel,
     markSessionForNextTurnRecreation:
       sessionManager.markSessionForNextTurnRecreation,

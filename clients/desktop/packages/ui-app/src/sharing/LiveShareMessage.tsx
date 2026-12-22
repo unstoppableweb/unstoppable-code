@@ -2,18 +2,15 @@
 
 import {
   BUBBLE_INFO_SURFACE_CLASS,
-  BUBBLE_MUTED_SURFACE_CLASS,
-  Badge,
   Button,
-  CLEAN_ICON_BUTTON_VARIANT,
   Chip,
   ConfirmDialog,
   DisplayAvatar,
   MenuItem,
   MenuItemIcon,
+  RowActionButton,
+  RowActionTray,
   Tooltip,
-  TurnFooterReveal,
-  TurnFooterRow,
   TurnMoreMenu,
 } from '@canopy/ui-shared/components';
 import {
@@ -33,13 +30,25 @@ import {
   type LiveSharePersonIdentity,
 } from './live-share-people';
 
+/*
+ * The row's own vertical spacing, against the spec's rhythm: a run's
+ * messages 4px apart, one person's last words to the next byline 12px. Each
+ * row is its own transcript item, and the transcript's virtual window puts
+ * 8px (`gap-2`) between items. So a row keeps 4px under its words (4 + 8 =
+ * 12 to the next person), and a continued row pulls up 8px (4 + 8 - 8 = 4).
+ * A mention's surface brings its own padding and keeps only the pull.
+ */
+const ROW_RHYTHM_FIRST = 'pb-1';
+const ROW_RHYTHM_CONTINUED = '-mt-2 pb-1';
+const ROW_RHYTHM_CONTINUED_SURFACE = '-mt-2';
+
 /**
- * A live share viewer's message in a shared chat (CAN-10119, D25; CAN-10561):
- * the author's avatar outside a bubble, their name and the time above it,
- * read as a reply when it answers a message, and an icon action row like an
- * agent turn's. Viewers never see it called a comment. Host-neutral: the
- * host supplies the actions it may offer (Attach to prompt and Delete for
- * the owner, Delete for the author).
+ * A room message in a shared chat (CAN-10119, D25; CAN-10561; CAN-10560): a
+ * row with the author's avatar, a byline (name, time) and plain text, read
+ * as a reply when it answers a message. Its actions float at the end of its
+ * first line. Viewers never see it called a comment. Host-neutral: the host
+ * supplies the actions it may offer (Attach to prompt and Delete for the
+ * owner, Send to agent on the owner's own, Delete for the author).
  */
 export interface LiveShareMessageProps {
   /** The email the message was recorded under (D8). */
@@ -64,7 +73,7 @@ export interface LiveShareMessageProps {
    * starts a turn with its text.
    */
   readonly onSendToAgent?: () => void;
-  /** The owner's own room message, in the owner's chat: a "You" tag. */
+  /** The reader's own room message: "(you)" after the name. */
   readonly you?: boolean;
   /**
    * The next message in a run from the same person (CAN-10563): it stacks
@@ -100,124 +109,141 @@ export function LiveShareMessage({
   // on from "0 seconds ago" (CAN-10561).
   const time = formatClockTimestamp(createdAt, now);
   const fullTime = completionStampTooltip(createdAt, undefined, now);
-  return (
+  const firstLine = (
     <div
-      className={`group/turn flex max-w-2xl gap-2 self-start ${continued ? 'pb-1' : 'py-1'}`}
+      className={continued ? 'sr-only' : 'flex min-w-0 items-baseline gap-2'}
+    >
+      <LiveSharePersonName
+        identity={identity}
+        strong
+        muted={identity.removed}
+      />
+      {you && (
+        <span className="fg-tertiary" data-testid="live-share-message-you">
+          (you)
+        </span>
+      )}
+      <Tooltip label={fullTime ?? time} disabled={fullTime === undefined}>
+        <time
+          className="shrink-0 text-xs fg-tertiary tabular-nums"
+          dateTime={
+            Number.isFinite(createdAt)
+              ? new Date(createdAt).toISOString()
+              : undefined
+          }
+          data-testid="live-share-message-time"
+        >
+          {time}
+        </time>
+      </Tooltip>
+      {identity.removed && (
+        <span className="text-xs fg-tertiary">No longer has access</span>
+      )}
+    </div>
+  );
+  const words = (
+    <p
+      className={`whitespace-pre-wrap break-words text-pretty text-s leading-relaxed fg-primary ${REPLAY_BLOCK_CLASS}`}
+      data-testid="live-share-message-body"
+    >
+      {body}
+    </p>
+  );
+  const reply = replyTo !== null && (
+    <p
+      className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
+      data-testid="live-share-message-reply-to"
+    >
+      Reply to “{replyTo}”
+    </p>
+  );
+  const actions = (onAttach !== undefined ||
+    onDelete !== undefined ||
+    onSendToAgent !== undefined) && (
+    // Floats at the end of the first line on hover or focus (always on
+    // touch), so no row is reserved under a message.
+    <RowActionTray testId="live-share-message-actions" forceVisible={menuOpen}>
+      {onSendToAgent !== undefined && (
+        <Button
+          variant="ghost"
+          size="sm"
+          leadingIcon
+          data-testid="live-share-message-send-to-agent"
+          onClick={onSendToAgent}
+        >
+          <AgentIcon size="sm" aria-hidden="true" />
+          Send to agent
+        </Button>
+      )}
+      {onAttach !== undefined && (
+        <RowActionButton
+          label="Attach to prompt"
+          testId="live-share-message-attach"
+          onClick={onAttach}
+        >
+          <MessageIcon size="sm" aria-hidden="true" />
+        </RowActionButton>
+      )}
+      {onDelete !== undefined && (
+        <TurnMoreMenu
+          open={menuOpen}
+          onOpenChange={setMenuOpen}
+          dataTestId="live-share-message-more"
+        >
+          <MenuItem
+            data-testid="live-share-message-delete"
+            onClick={(): void => {
+              setMenuOpen(false);
+              setConfirmingDelete(true);
+            }}
+          >
+            <MenuItemIcon>
+              <TrashIcon aria-hidden="true" />
+            </MenuItemIcon>
+            Delete
+          </MenuItem>
+        </TurnMoreMenu>
+      )}
+    </RowActionTray>
+  );
+  return (
+    // A row, not a bubble: a bubble means a prompt to the agent. The
+    // transcript row already insets it 12px, so the avatar sits on the 12
+    // line and the words on the 52 line. A mention of the reader takes the
+    // info surface, edge to edge: its own 12px replaces the row's.
+    <div
+      className={`group relative flex w-full min-w-0 gap-2 ${
+        mentionsReader ? `-mx-3 ${BUBBLE_INFO_SURFACE_CLASS}` : ''
+      } ${
+        mentionsReader
+          ? continued
+            ? ROW_RHYTHM_CONTINUED_SURFACE
+            : ''
+          : continued
+            ? ROW_RHYTHM_CONTINUED
+            : ROW_RHYTHM_FIRST
+      }`}
       data-testid="live-share-message"
       data-continued={continued || undefined}
+      data-mentions-reader={mentionsReader || undefined}
     >
       {continued ? (
-        // Keeps the bubble under the first message's, past its avatar.
         <span className="w-8 shrink-0" aria-hidden="true" />
       ) : (
         <DisplayAvatar
           name={identity.displayName}
           image={identity.image}
-          size="md"
+          size="lg"
         />
       )}
-      <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
-        <div
-          className={
-            continued
-              ? 'sr-only'
-              : 'flex min-w-0 max-w-full items-center gap-2 text-s'
-          }
-        >
-          <LiveSharePersonName identity={identity} strong />
-          {you && <Badge data-testid="live-share-message-you">You</Badge>}
-          <Tooltip label={fullTime ?? time} disabled={fullTime === undefined}>
-            <time
-              className="shrink-0 fg-tertiary tabular-nums"
-              dateTime={
-                Number.isFinite(createdAt)
-                  ? new Date(createdAt).toISOString()
-                  : undefined
-              }
-              data-testid="live-share-message-time"
-            >
-              {time}
-            </time>
-          </Tooltip>
-          {identity.removed && <Badge>No longer has access</Badge>}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {continued && firstLine}
+        <div className="relative flex min-h-5 min-w-0 items-center">
+          {continued ? (reply === false ? words : reply) : firstLine}
+          {actions}
         </div>
-        <div
-          className={`${mentionsReader ? BUBBLE_INFO_SURFACE_CLASS : BUBBLE_MUTED_SURFACE_CLASS} flex min-w-0 max-w-full flex-col gap-1`}
-          data-testid="live-share-message-bubble"
-          data-mentions-reader={mentionsReader || undefined}
-        >
-          {replyTo !== null && (
-            <p
-              className={`truncate text-s fg-tertiary ${REPLAY_BLOCK_CLASS}`}
-              data-testid="live-share-message-reply-to"
-            >
-              Reply to “{replyTo}”
-            </p>
-          )}
-          <p
-            className={`whitespace-pre-wrap break-words text-pretty text-s fg-primary ${REPLAY_BLOCK_CLASS}`}
-          >
-            {body}
-          </p>
-        </div>
-        {(onAttach !== undefined ||
-          onDelete !== undefined ||
-          onSendToAgent !== undefined) && (
-          // An agent turn's action row: icon buttons, shown on hover or
-          // focus.
-          <TurnFooterRow
-            variant="actions"
-            data-testid="live-share-message-actions"
-          >
-            <TurnFooterReveal completed>
-              {onSendToAgent !== undefined && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  data-testid="live-share-message-send-to-agent"
-                  onClick={onSendToAgent}
-                >
-                  <AgentIcon size="sm" aria-hidden="true" />
-                  Send to agent
-                </Button>
-              )}
-              {onAttach !== undefined && (
-                <Tooltip label="Attach to prompt">
-                  <Button
-                    variant={CLEAN_ICON_BUTTON_VARIANT}
-                    size="sm"
-                    iconOnly
-                    aria-label="Attach to prompt"
-                    data-testid="live-share-message-attach"
-                    onClick={onAttach}
-                  >
-                    <MessageIcon size="sm" aria-hidden="true" />
-                  </Button>
-                </Tooltip>
-              )}
-              {onDelete !== undefined && (
-                <TurnMoreMenu
-                  open={menuOpen}
-                  onOpenChange={setMenuOpen}
-                  dataTestId="live-share-message-more"
-                >
-                  <MenuItem
-                    data-testid="live-share-message-delete"
-                    onClick={(): void => {
-                      setMenuOpen(false);
-                      setConfirmingDelete(true);
-                    }}
-                  >
-                    <MenuItemIcon>
-                      <TrashIcon aria-hidden="true" />
-                    </MenuItemIcon>
-                    Delete
-                  </MenuItem>
-                </TurnMoreMenu>
-              )}
-            </TurnFooterReveal>
-          </TurnFooterRow>
-        )}
+        {!continued && reply}
+        {(!continued || reply !== false) && words}
       </div>
       {confirmingDelete && onDelete !== undefined ? (
         <ConfirmDialog

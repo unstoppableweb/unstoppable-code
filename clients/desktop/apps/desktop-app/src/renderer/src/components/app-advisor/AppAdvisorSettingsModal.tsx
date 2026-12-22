@@ -6,7 +6,14 @@ import {
   ModelReplacedNotice,
   Stack,
 } from '@canopy/ui-shared/components';
-import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import {
   taskRowModelFallback,
   useOptionalCanopyClient,
@@ -20,7 +27,10 @@ import {
   OrchestratorAvatarField,
   OrchestratorAvatarSaveFailure,
   OrchestratorNameField,
+  OrchestratorPinsField,
+  BOT_SETTINGS_COPY,
 } from '@canopy/ui-app/bots';
+import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
 import {
   OrchestratorSettingsModal,
   type OrchestratorSettingsTab,
@@ -38,6 +48,7 @@ import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { appAdvisorSaveFailure } from './appAdvisorSaveFailure';
+import { DesktopBotStartTab } from '@/components/bots/DesktopBotStartTab';
 import {
   ORCHESTRATOR_PLUGINS_LABEL,
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
@@ -102,10 +113,20 @@ export function AppAdvisorSettingsModal({
   // CAN-10020 / CAN-10062: with Bots on, the default Bot's avatar and name
   // are edited here and saved with Save, through the same route as a custom
   // Bot's.
-  const avatar = useDefaultBotIdentity(
-    botsEnabled && client?.capabilities.bots === true ? client.bots : undefined,
-    useSharedBotsSnapshot(),
-  );
+  const bots =
+    botsEnabled && client?.capabilities.bots === true ? client.bots : undefined;
+  const snapshot = useSharedBotsSnapshot();
+  const avatar = useDefaultBotIdentity(bots, snapshot);
+  // CAN-10646 S-C: its pinned projects, offered as a custom Bot's General
+  // offers them.
+  const { offered: pinProjects } = useBotPinProjects();
+  // CAN-10646: with Bots on, the default Bot has the Triggers tab a custom
+  // Bot has (its schedules, and with trigger sources released its Linear,
+  // GitHub, Gmail and webhook triggers), with its Slack settings inside it.
+  const defaultBot =
+    botsEnabled && snapshot.status === 'ready'
+      ? (snapshot.bots.find((bot) => bot.botId === APP_ADVISOR_BOT_ID) ?? null)
+      : null;
   const saving = draft.saving || avatar.saving;
   // Save runs the draft after the avatar answers: the draft as it is then.
   const latestDraft = useRef(draft);
@@ -183,7 +204,23 @@ export function AppAdvisorSettingsModal({
       onClose={onClose}
       {...(initialTab === undefined ? {} : { initialTab })}
       testIdPrefix="app-advisor"
+      // With Bots on, its first tab is a custom Bot's "General".
+      {...(botsEnabled ? { defaultsLabel: BOT_SETTINGS_COPY.generalTab } : {})}
       slackAgent={ORCHESTRATOR_SLACK_AGENT}
+      {...(defaultBot === null
+        ? {}
+        : {
+            slackPlacement: 'triggers' as const,
+            triggers: (slack: ReactNode | null): JSX.Element => (
+              <DesktopBotStartTab
+                key={defaultBot.botId}
+                bot={defaultBot}
+                bots={bots}
+                slack={slack}
+                onClose={onClose}
+              />
+            ),
+          })}
       formLayout="stack"
       {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={
@@ -196,6 +233,12 @@ export function AppAdvisorSettingsModal({
           />
           <OrchestratorNameField
             identity={avatar}
+            disabled={saving}
+            testIdPrefix="app-advisor"
+          />
+          <OrchestratorPinsField
+            identity={avatar}
+            projects={pinProjects}
             disabled={saving}
             testIdPrefix="app-advisor"
           />

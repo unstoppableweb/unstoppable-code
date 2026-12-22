@@ -688,6 +688,16 @@ export interface SessionHostHelperExecutionPort {
     readonly canopyBackgroundProcessesMode: 'canopy' | 'terminal';
     readonly pipelinesMode: 'canopy' | 'terminal';
   }): { readonly canopyBackgroundProcessesMode?: 'canopy' | 'terminal' } | null;
+  /**
+   * CAN-9909 B4 Batch 2: whether a tool-free, settings-free Claude text helper
+   * for this workspace/override runs on core-daemon's Claude worker runner.
+   * A saved terminal mode the host converted away from the retained Electron
+   * worker still runs such helpers as terminal workers when this is true.
+   */
+  canRunClaudeTextWorkerOnDaemon?(input: {
+    readonly projectId?: string;
+    readonly claudeEnvOverride?: Record<string, string>;
+  }): boolean;
   readonly markObservedHelperTaskAiCreditsRouted: (
     taskKey: string,
     aiCreditsRouted: boolean,

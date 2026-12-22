@@ -1304,7 +1304,7 @@ export function markAgentModelsLoaded(): void {
   agentModelsLoaded = true;
 }
 
-function readModelSourceHydration(): ModelSourceHydration {
+export function readModelSourceHydration(): ModelSourceHydration {
   return {
     modelRegistry: hasHydratedModelRegistry(),
     gatewayCatalog: hasHydratedGatewayCatalog(),
@@ -1382,21 +1382,6 @@ function servedModelFallbacks(
   }
 }
 
-/**
- * The replaced saved model choices `preferences:load` serves, for main's
- * other views of the same preferences (the Orchestrator settings view);
- * undefined when they cannot be listed, or while the preferences are
- * unconfirmed, as the window's own reader treats them.
- */
-export async function readServedModelFallbacks(): Promise<
-  readonly ModelPreferenceFallback[] | undefined
-> {
-  const persisted = await readPersistedPreferencesForRenderer();
-  if (arePreferencesUnconfirmed()) return undefined;
-  return servedModelFallbacks(rendererPreferencesCache ?? persisted)
-    .__modelFallbacks;
-}
-
 export async function readPreferencesFileForRenderer(
   options?: PreferencesProjectionOptions,
 ): Promise<PreferencesLoadResult> {
@@ -1430,32 +1415,48 @@ async function readPersistedPreferencesForRenderer(): Promise<PreferencesLoadRes
   }
 
   const loadOperation = (async (): Promise<PreferencesLoadResult> => {
-    let preferences = await readPersistedPreferencesFile();
-    if (
-      domainPreferences.peekLoadError() === null &&
-      !domainPreferences.isRecoveryLatched() &&
-      preferences.osNotifications.enabled &&
-      preferences.osNotificationOfferAnsweredAt === undefined
-    ) {
-      // The renderer must receive durable suppression for enabled profiles.
-      // Re-read inside the existing queue so a concurrent answer or Settings
-      // change wins. The normalizer itself remains free of writes and clocks.
-      preferences = await updatePreferencesFile((current) => {
-        if (domainPreferences.peekLoadError() !== null) {
-          throw new Error(
-            'Preferences could not be read for notification offer migration.',
-          );
-        }
-        if (
-          !current.osNotifications.enabled ||
-          current.osNotificationOfferAnsweredAt !== undefined
-        ) {
-          return null;
-        }
-        return {
-          osNotificationOfferAnsweredAt: notificationOfferMigrationTimestamp(),
-        };
-      });
+    let preferences: PreferencesData;
+    if (domainPreferences.isDaemonOwned()) {
+      if (!domainPreferences.migrateNotificationOffer) {
+        throw new Error(
+          'Daemon-owned preferences port is missing migrateNotificationOffer.',
+        );
+      }
+      await clientLocalPreferences.ready();
+      const domain = await domainPreferences.migrateNotificationOffer();
+      preferences = mergeClientLocalPreferences(
+        domain,
+        clientLocalPreferences.current(),
+      );
+    } else {
+      preferences = await readPersistedPreferencesFile();
+      if (
+        domainPreferences.peekLoadError() === null &&
+        !domainPreferences.isRecoveryLatched() &&
+        preferences.osNotifications.enabled &&
+        preferences.osNotificationOfferAnsweredAt === undefined
+      ) {
+        // The renderer must receive durable suppression for enabled profiles.
+        // Re-read inside the existing queue so a concurrent answer or Settings
+        // change wins. The normalizer itself remains free of writes and clocks.
+        preferences = await updatePreferencesFile((current) => {
+          if (domainPreferences.peekLoadError() !== null) {
+            throw new Error(
+              'Preferences could not be read for notification offer migration.',
+            );
+          }
+          if (
+            !current.osNotifications.enabled ||
+            current.osNotificationOfferAnsweredAt !== undefined
+          ) {
+            return null;
+          }
+          return {
+            osNotificationOfferAnsweredAt:
+              notificationOfferMigrationTimestamp(),
+          };
+        });
+      }
     }
     rendererPreferencesCache = preferences;
     const dataDir = getResolvedCanopyDataDir();

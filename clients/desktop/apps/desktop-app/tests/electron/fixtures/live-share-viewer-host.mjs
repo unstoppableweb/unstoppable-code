@@ -5,7 +5,8 @@
  * report. `sendLayout(layout)` sends a layout frame; `follows` records what
  * the viewer said about following. `media` maps a relative path to base64
  * bytes the view's media URL serves in ranges, as the real media source
- * does over the owner's range reads.
+ * does over the owner's range reads. `row` adds fields to the share's
+ * "Shared with you" row, such as `unread` (CAN-10740).
  */
 export async function installFakeViewerHost(electronApp, options = {}) {
   await electronApp.evaluate(
@@ -90,6 +91,25 @@ export async function installFakeViewerHost(electronApp, options = {}) {
       }
       globalThis.__canopyLiveShareTest = {
         state,
+        // The share's row as main's viewer service pushes it, with `fields`.
+        sendRow: (fields) =>
+          send({
+            type: 'sharedWithMe',
+            shares: [
+              {
+                grantId,
+                shareId: '11111111-1111-4111-8111-111111111111',
+                kind: 'worktree',
+                title: 'Fix retry backoff',
+                ownerName: 'Aaron',
+                ownerImage: null,
+                entryName: 'tarsier',
+                sharedAt: now,
+                ownerOnline: true,
+                ...fields,
+              },
+            ],
+          }),
         sendLayout: (layout) => {
           state.layouts.push(layout);
           send({
@@ -123,6 +143,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                   entryName: 'tarsier',
                   sharedAt: now,
                   ownerOnline: true,
+                  ...options.row,
                 },
               ],
             };
@@ -288,6 +309,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
             entryName: 'tarsier',
             sharedAt: now,
             ownerOnline: true,
+            ...options.row,
           },
         ],
       });

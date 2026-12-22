@@ -114,46 +114,74 @@ export const useWorkersStore = create<WorkersState>((set, get) => ({
 
     set({ initialized: true });
     initializePromise = (async (): Promise<void> => {
-      try {
-        const cards = await window.api.workers.list();
-        const hydrated = new Map<string, WorkerCardData>();
-        for (const card of cards) {
-          hydrated.set(card.workerId, card);
+      // Subscribe BEFORE hydrating: a worker admitted or settled while the
+      // list request is in flight must not be lost. Events received during
+      // hydration are buffered and replayed over the snapshot in order.
+      type BufferedEvent =
+        | { readonly type: 'started'; readonly event: WorkerStartedEvent }
+        | { readonly type: 'updated'; readonly event: WorkerUpdatedEvent }
+        | { readonly type: 'exited'; readonly event: WorkerExitedEvent };
+      let buffer: BufferedEvent[] | null = [];
+      const apply = (item: BufferedEvent): void => {
+        if (buffer !== null) {
+          buffer.push(item);
+          return;
         }
-        set({ workers: hydrated });
-
+        set((state) => ({
+          workers:
+            item.type === 'started'
+              ? insertWorker(state.workers, item.event.worker)
+              : item.type === 'updated'
+                ? patchWorker(
+                    state.workers,
+                    item.event.workerId,
+                    item.event.patch,
+                  )
+                : removeWorker(state.workers, item.event.workerId),
+        }));
+      };
+      try {
         if (!unsubscribeStarted) {
           unsubscribeStarted = window.api.workers.onStarted(
             (event: WorkerStartedEvent) => {
-              set((state) => ({
-                workers: insertWorker(state.workers, event.worker),
-              }));
+              apply({ type: 'started', event });
             },
           );
         }
         if (!unsubscribeUpdated) {
           unsubscribeUpdated = window.api.workers.onUpdated(
             (event: WorkerUpdatedEvent) => {
-              set((state) => ({
-                workers: patchWorker(
-                  state.workers,
-                  event.workerId,
-                  event.patch,
-                ),
-              }));
+              apply({ type: 'updated', event });
             },
           );
         }
         if (!unsubscribeExited) {
           unsubscribeExited = window.api.workers.onExited(
             (event: WorkerExitedEvent) => {
-              set((state) => ({
-                workers: removeWorker(state.workers, event.workerId),
-              }));
+              apply({ type: 'exited', event });
             },
           );
         }
+
+        const cards = await window.api.workers.list();
+        const hydrated = new Map<string, WorkerCardData>();
+        for (const card of cards) {
+          hydrated.set(card.workerId, card);
+        }
+        set({ workers: hydrated });
+        const pending = buffer;
+        buffer = null;
+        for (const item of pending) {
+          apply(item);
+        }
       } catch (error) {
+        buffer = null;
+        unsubscribeStarted?.();
+        unsubscribeUpdated?.();
+        unsubscribeExited?.();
+        unsubscribeStarted = null;
+        unsubscribeUpdated = null;
+        unsubscribeExited = null;
         set({ initialized: false });
         throw error;
       } finally {

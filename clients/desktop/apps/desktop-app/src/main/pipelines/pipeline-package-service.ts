@@ -1,3 +1,8 @@
+import {
+  packageProbeAvailability,
+  type PackageProbe,
+} from '@canopy/core-runtime/node/pipeline/package-readiness/read';
+import type { PipelinePackageProbeFact } from '@canopy/protocol/canopy-core';
 import type { CommittedMarkerClear } from '@canopy/core-runtime/node/pipeline/store';
 import { workflowInstallEvent } from './workflow-install-provenance';
 import { nativeGrantContentHash } from '../automations/chat-automation-native-grant';
@@ -41,7 +46,7 @@ import {
   recordSharedItemInstall,
   type SharedItemInstallRecord,
 } from '../canopy-cloud/shared-item-subscriptions';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as os from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { access, readFile } from 'node:fs/promises';
@@ -191,10 +196,7 @@ import {
   resolveEffectivePluginSelectionRefs,
   type EffectivePluginSelectionRefs,
 } from '../plugins/plugin-resolver';
-import {
-  getPipelinePackageInstallStorePath,
-  getPipelinePackagesDir,
-} from '../lib/paths';
+import { getDataDir, getPipelinePackagesDir } from '../lib/paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
@@ -210,10 +212,10 @@ import {
 import {
   recordUserPipelineOwner,
   setUserPipelinePersonApproval,
-  readPipelineLocalMetadata,
+  readUserPipelineMetadata,
 } from './pipeline-local-metadata-store';
 import {
-  getUserPipelineOwner,
+  getUserPipelineOwnerAndMetadata,
   selectedOwnerContext,
 } from './pipeline-owner-policy';
 import {
@@ -289,22 +291,34 @@ import {
   getProjectPipelinesDirCandidates,
 } from './config-paths';
 import {
+  bindPipelinePackageRetirementInStore,
+  clearPendingPipelineDetach,
   findPipelinePackageInstall,
   findCapabilityPackageInstallByOwner,
   listCapabilityPackageInstalls,
+  listPendingPipelineDetaches,
   listPipelinePackageInstalls,
-  removeCapabilityPackageInstall,
-  removePipelinePackageInstall,
-  repinCapabilityPackageInstallLocalContent,
-  upsertPipelinePackageInstall,
-  upsertCapabilityPackageInstall,
+  observePipelineDetach,
+  pipelineInstallAsCapabilityRecord,
+  readBoundPipelineRetirement,
+  recordPendingPipelineDetach,
+  type PipelinePackageRetirementReplay,
 } from './pipeline-package-install-store';
 import { writeInstalledDefinition } from './installed-definition-writes';
-import type { PipelinePackageDismissalScope } from '@canopy/protocol/canopy-core';
+import {
+  PIPELINE_PACKAGE_RELEASE_MAX_ROWS,
+  type PipelinePackageDismissalScope,
+} from '@canopy/protocol/canopy-core';
+import type { CapabilityPackageInstallRecordV1 } from '@canopy/execution-engine/types/pipeline';
 import {
   getPipelinePackageReadinessInDaemon,
   listPipelinePackageDismissalsInDaemon,
+  releasePackageInstallsInDaemon,
+  removePackageInstallInDaemon,
+  repinPackageInstallLocalContentInDaemon,
+  restorePackageInstallInDaemon,
   setPipelinePackageDismissalsInDaemon,
+  upsertPackageInstallInDaemon,
 } from '../lib/daemon-pipeline-package-route';
 import { sendToWebContents } from '../lib/web-contents-send';
 import type { GitIgnoredAnswer } from './cloud-copy-git-ignored';
@@ -3051,10 +3065,10 @@ async function verifiedInstalledAutomationPackage(request: {
   packageRef: PipelinePackageRef;
   expectedPackageContentHash?: string | null;
 }): Promise<{ manifest: PipelinePackageManifestV1; packagePath: string }> {
-  const install = await findCapabilityPackageInstallByOwner(
-    getPipelinePackageInstallStorePath(),
-    { kind: 'automation', localAutomationId: request.localAutomationId },
-  );
+  const install = await findCapabilityPackageInstallByOwner(getDataDir(), {
+    kind: 'automation',
+    localAutomationId: request.localAutomationId,
+  });
   if (
     !install ||
     install.distributionMode === 'definition_only' ||
@@ -3540,30 +3554,213 @@ export function packagePathForDigest(digest: string): string {
 export async function listPackageInstalls(): Promise<
   PipelinePackageInstallRecordV1[]
 > {
-  return listPipelinePackageInstalls(getPipelinePackageInstallStorePath());
+  return listPipelinePackageInstalls(getDataDir());
 }
 
 export async function removePackageInstall(
   localPipelineId: string,
+  observed?: PipelinePackageInstallRecordV1,
 ): Promise<void> {
-  await removePipelinePackageInstall(
-    getPipelinePackageInstallStorePath(),
-    localPipelineId,
-  );
+  if (observed) {
+    const ifRecord = pipelineInstallAsCapabilityRecord(observed);
+    await removePackageInstallInDaemon(ifRecord.owner, { ifRecord });
+    return;
+  }
+  // An unpublished copy has no observed row. Read its current binding
+  // before requesting removal so a retry cannot unlink a replacement.
+  const owner = { kind: 'pipeline' as const, localPipelineId };
+  const held = await findCapabilityPackageInstallByOwner(getDataDir(), owner);
+  if (held && !(await restorePackageInstallInDaemon(owner, held, null)))
+    throw new Error('The workflow package changed during cleanup.');
 }
 
 /**
- * Drops a definition's install record after an edit or delete without failing
- * that effect. A record left behind is harmless: execution drops a record
- * whose workflow is gone or no longer matches its pinned hash.
+ * Remove a stale workflow install only while the
+ * ledger still holds exactly the row the caller read (compare-and-swap), so a
+ * resend whose first attempt never reached the daemon cannot remove a row a
+ * reinstall wrote meanwhile (CAN-9910).
  */
-export function dropPackageInstallInBackground(localPipelineId: string): void {
-  void removePackageInstall(localPipelineId).catch((error: unknown) => {
+async function dropStalePipelineInstall(
+  install: PipelinePackageInstallRecordV1,
+): Promise<void> {
+  await restorePackageInstallInDaemon(
+    { kind: 'pipeline', localPipelineId: install.localPipelineId },
+    pipelineInstallAsCapabilityRecord(install),
+    null,
+  );
+}
+
+// Track active detach retry timers so tests simulating a desktop restart
+// can cancel in-process retries without waiting on daemon recovery.
+const pendingDetachTimers = new Set<NodeJS.Timeout>();
+
+export function cancelPendingDetachRetriesForTests(): void {
+  for (const timer of pendingDetachTimers) clearTimeout(timer);
+  pendingDetachTimers.clear();
+}
+
+/**
+ * CAN-9910: durably records the ledger row for `localPipelineId` before an
+ * edit or delete commits, keyed by its full `(op, ownerKey)` replay identity.
+ */
+export async function bindPipelinePackageRetirement(
+  localPipelineId: string,
+  replay: PipelinePackageRetirementReplay,
+): Promise<void> {
+  await bindPipelinePackageRetirementInStore(
+    getDataDir(),
+    localPipelineId,
+    replay,
+  );
+}
+
+// An edit retires even a package whose YAML still matches. Persist the exact
+// retired row to a pending-detach marker before returning so a desktop restart
+// during a daemon outage cannot reactivate it, and keep it out of resolution
+// until the daemon confirms removal or a competing write replaces it.
+export async function dropPackageInstallInBackground(
+  localPipelineId: string,
+  /**
+   * CAN-9910: a keyed write's full replay identity (`op` + `ownerKey`). Its
+   * pre-commit binding is required; a missing binding refuses the retry closed
+   * instead of falling back to reading the current ledger row.
+   */
+  replay?: PipelinePackageRetirementReplay,
+): Promise<void> {
+  const root = getDataDir();
+  // CAN-9910: the bound row's read is registered as retiring before it is
+  // awaited, so a run resolving packages meanwhile never selects the row this
+  // write retires; a failed or missing binding fails those reads closed too.
+  const boundRow =
+    replay === undefined
+      ? undefined
+      : readBoundPipelineRetirement(root, localPipelineId, replay).then(
+          (bound) => {
+            if (!bound.found)
+              throw new PendingPackageDetachNotRecordedError(
+                new Error(
+                  `Missing pre-commit package retirement binding for ${replay.op}:${localPipelineId}`,
+                ),
+              );
+            return bound.record;
+          },
+          (error: unknown) => {
+            logMainProcessWarn(
+              '[pipelines] Could not read bound package retirement record',
+              error,
+            );
+            throw new PendingPackageDetachNotRecordedError(error);
+          },
+        );
+  const detach = observePipelineDetach(root, localPipelineId, boundRow);
+  let observed: CapabilityPackageInstallRecordV1 | null;
+  try {
+    observed = await detach.observed;
+  } catch (error) {
+    detach.settled();
+    // A keyed write whose binding can't be read refuses its retry closed.
+    if (error instanceof PendingPackageDetachNotRecordedError) throw error;
     logMainProcessWarn(
-      '[pipelines] Could not drop a package install record',
+      '[pipelines] Could not read a package install record',
       error,
     );
-  });
+    return;
+  }
+  if (!observed) {
+    detach.settled();
+    return;
+  }
+  let key: string = randomUUID();
+  let markerError: unknown;
+  try {
+    key = await recordPendingPipelineDetach(
+      root,
+      localPipelineId,
+      key,
+      observed,
+    );
+  } catch (error) {
+    markerError = error;
+    logMainProcessWarn(
+      '[pipelines] Could not persist pending package detach marker',
+      error,
+    );
+  }
+  const attempt = async (delayMs: number): Promise<void> => {
+    if (getDataDir() !== root) return detach.settled();
+    try {
+      // False is terminal here: the original row has already gone.
+      await restorePackageInstallInDaemon(observed.owner, observed, null, key);
+      await clearPendingPipelineDetach(root, localPipelineId, observed).catch(
+        (error: unknown) => {
+          logMainProcessWarn(
+            '[pipelines] Could not clear pending package detach marker',
+            error,
+          );
+        },
+      );
+      detach.settled();
+    } catch (error) {
+      if (delayMs === 1000)
+        logMainProcessWarn('[pipelines] Retrying package detach', error);
+      const timer = setTimeout(() => {
+        pendingDetachTimers.delete(timer);
+        void attempt(Math.min(60000, delayMs * 2));
+      }, delayMs);
+      pendingDetachTimers.add(timer);
+      timer.unref?.();
+    }
+  };
+  void attempt(1000);
+  // The retired row stays out of resolution in this process and its removal
+  // is retried, but without the marker a restart before the daemon removes it
+  // could bring it back. Tell the caller instead of reporting a clean save.
+  if (markerError !== undefined)
+    throw new PendingPackageDetachNotRecordedError(markerError);
+}
+
+/** An edit or delete retired a package, but could not record it on disk. */
+export class PendingPackageDetachNotRecordedError extends Error {
+  declare readonly cause?: unknown;
+
+  constructor(cause: unknown) {
+    super(
+      'The change was saved, but its previous workflow package could not be retired on disk. It stays retired until the app restarts. Save again to retry.',
+    );
+    this.name = 'PendingPackageDetachNotRecordedError';
+    this.cause = cause;
+  }
+}
+
+/**
+ * Drains durable pending-detach markers left by edits/deletes during a daemon
+ * outage (including across a desktop restart) through guarded CAS removals.
+ */
+export async function flushPendingPipelinePackageDetaches(
+  signal: AbortSignal,
+  skipPipelineIds?: ReadonlySet<string>,
+): Promise<void> {
+  const root = getDataDir();
+  for (const entry of await listPendingPipelineDetaches(root)) {
+    signal.throwIfAborted();
+    if (entry.record.owner.kind !== 'pipeline') continue;
+    const localPipelineId = entry.record.owner.localPipelineId;
+    if (skipPipelineIds?.has(localPipelineId)) continue;
+    // One marker the daemon cannot settle must not stop the others; the
+    // marker stays and keeps its row out of resolution until a later pass.
+    try {
+      await restorePackageInstallInDaemon(
+        entry.record.owner,
+        entry.record,
+        null,
+        entry.idempotencyKey,
+      );
+      await clearPendingPipelineDetach(root, localPipelineId, entry.record);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      logMainProcessWarn('[pipelines] Retrying package detach later', error);
+    }
+  }
 }
 
 /**
@@ -3628,13 +3825,13 @@ export async function resolveInstalledPipelinePackageForExecution(
   if (rawPipeline === undefined) {
     const pipelinePath = localPipelineService.getPipelinePath(localPipelineId);
     if (!pipelinePath.success || !pipelinePath.data) {
-      await removePackageInstall(localPipelineId);
+      await dropStalePipelineInstall(install);
       return undefined;
     }
     rawPipeline = await readFile(pipelinePath.data, 'utf8');
   }
   if (hashPipelinePackageYaml(rawPipeline) !== install.pipelineContentHash) {
-    await removePackageInstall(localPipelineId);
+    await dropStalePipelineInstall(install);
     return undefined;
   }
   const cachedPackagePath = packagePathForDigest(install.packageDigest);
@@ -3743,40 +3940,167 @@ export async function cacheAutomationCapabilityPackage(
  * else references it; a dependency the new share still lists was already
  * relinked to the new package by Stage A.
  */
+/** How an automation package write treats its release check on failure. */
+export interface AutomationPackageWriteOptions {
+  /**
+   * The caller puts the automation's previous ledger row back itself when
+   * the write fails (a shared install's rollback), so the old package's
+   * pipelines are unlinked only after a confirmed write; unlinking them
+   * after a failure would strip the package the restored row names.
+   */
+  readonly restoresOnFailure?: boolean;
+  /**
+   * Told after each attempt which row the write replaces (`previous`,
+   * null: none) and the row it sends (`wrote`, null: the owner's row is
+   * removed). The write is a compare-and-swap against `previous`, so once it
+   * lands `previous` is exactly the row it replaced under the ledger lock,
+   * and the caller's undo puts that row back only while the ledger still
+   * holds `wrote` (CAN-9910).
+   */
+  readonly onWrite?: (write: AutomationPackageInstallWrite) => void;
+}
+
+/** One automation package write, as `onWrite` is told it. */
+export interface AutomationPackageInstallWrite {
+  readonly previous: CapabilityPackageInstallRecordV1 | null;
+  readonly wrote: CapabilityPackageInstallRecordV1 | null;
+  /** A definitive refusal cannot be undone, even if a competitor wrote the same value. */
+  readonly refused: boolean;
+}
+
+/** Compare-and-swap attempts before a write a concurrent one keeps moving fails. */
+const AUTOMATION_PACKAGE_SWAP_ATTEMPTS = 3;
+
+/**
+ * Replaces the automation's ledger row with `next` (null: removes it) by a
+ * compare-and-swap against the row read just before each attempt, never a
+ * snapshot from before a download, so two overlapping updates can never
+ * make an undo restore the wrong old pin. Answers the row it replaced.
+ */
+async function swapAutomationPackageInstall(
+  owner: { kind: 'automation'; localAutomationId: string },
+  next: CapabilityPackageInstallRecordV1 | null,
+  options: AutomationPackageWriteOptions,
+): Promise<CapabilityPackageInstallRecordV1 | null> {
+  const dataRoot = getDataDir();
+  for (let attempt = 1; ; attempt += 1) {
+    const previous = await findCapabilityPackageInstallByOwner(dataRoot, owner);
+    let restored: boolean | undefined;
+    try {
+      restored = await restorePackageInstallInDaemon(owner, previous, next);
+    } finally {
+      // A lost reply still needs an undo. A negative acknowledgement does not.
+      options.onWrite?.({ previous, wrote: next, refused: restored === false });
+    }
+    if (restored) return previous;
+    if (attempt >= AUTOMATION_PACKAGE_SWAP_ATTEMPTS)
+      throw new Error(
+        "The automation's package install changed while it was being updated. Try again.",
+      );
+  }
+}
+
+/**
+ * Runs the release check after a package write: always after a confirmed
+ * write, and after a failed one too unless the caller restores the previous
+ * row itself. After a failure it never replaces the write's own error. A
+ * caller that restores on failure never sees a release failure after a
+ * confirmed write: the release is one atomic daemon write that either
+ * happened or did not, and it must not undo a pin that is already in place.
+ */
+async function releaseAfterWrite(
+  packageDigest: string,
+  written: boolean,
+  options: AutomationPackageWriteOptions,
+): Promise<void> {
+  if (written) {
+    if (options.restoresOnFailure !== true) {
+      await releaseAutomationPackagePipelineInstalls(packageDigest);
+      return;
+    }
+    // A pipeline row left linked to a package nothing else installs is
+    // harmless; execution drops it once its content changes.
+    await releaseAutomationPackagePipelineInstalls(packageDigest).catch(
+      (error: unknown) => {
+        logMainProcessWarn(
+          '[pipelines] Releasing a replaced automation package failed; its workflows stay linked',
+          error,
+        );
+      },
+    );
+    return;
+  }
+  if (options.restoresOnFailure === true) return;
+  // Not skipped for good after a write that committed with its reply lost:
+  // it unlinks nothing while the automation row still names the package.
+  await releaseAutomationPackagePipelineInstalls(packageDigest).catch(
+    () => undefined,
+  );
+}
+
 export async function installAutomationCapabilityPackage(
   input: AutomationCapabilityPackageSource & {
     localAutomationId: string;
     localContentHash?: string;
   },
+  options: AutomationPackageWriteOptions = {},
 ): Promise<void> {
   const download = await downloadAutomationCapabilityPackage(input);
-  const storePath = getPipelinePackageInstallStorePath();
-  const previous = await findCapabilityPackageInstallByOwner(storePath, {
-    kind: 'automation',
-    localAutomationId: input.localAutomationId,
-  });
   const lease = leasePipelinePackage(getPipelinePackagesDir(), download.digest);
   try {
     await cacheAutomationCapabilityPackage(download);
-    await upsertCapabilityPackageInstall(storePath, {
-      owner: { kind: 'automation', localAutomationId: input.localAutomationId },
-      originExternalId: input.remoteId,
-      ...(input.localContentHash !== undefined
-        ? { localContentHash: input.localContentHash }
-        : {}),
-      pipelineContentHash: download.manifest.pipelineContentHash,
-      packageDigest: download.digest,
-      installedAt: new Date().toISOString(),
-    });
+    await writeAutomationCapabilityPackageInstall(
+      {
+        owner: {
+          kind: 'automation',
+          localAutomationId: input.localAutomationId,
+        },
+        originExternalId: input.remoteId,
+        ...(input.localContentHash !== undefined
+          ? { localContentHash: input.localContentHash }
+          : {}),
+        pipelineContentHash: download.manifest.pipelineContentHash,
+        packageDigest: download.digest,
+        installedAt: new Date().toISOString(),
+      },
+      options,
+    );
   } finally {
     lease.release();
   }
-  if (
-    previous &&
-    previous.distributionMode !== 'definition_only' &&
-    previous.packageDigest !== download.digest
-  ) {
-    await releaseAutomationPackagePipelineInstalls(previous.packageDigest);
+}
+
+/**
+ * Records an automation's package install row (its package already cached)
+ * and then releases the package it replaces, by the rules of
+ * `releaseAfterWrite`. `options.onWrite` records each attempt, including a lost reply.
+ */
+export async function writeAutomationCapabilityPackageInstall(
+  row: CapabilityPackageInstallRecordV1 & {
+    owner: { kind: 'automation'; localAutomationId: string };
+    packageDigest: string;
+  },
+  options: AutomationPackageWriteOptions = {},
+): Promise<void> {
+  let previous: CapabilityPackageInstallRecordV1 | null = null;
+  let written = false;
+  try {
+    previous = await swapAutomationPackageInstall(row.owner, row, {
+      ...options,
+      onWrite: (write) => {
+        previous = write.refused ? null : write.previous;
+        options.onWrite?.(write);
+      },
+    });
+    written = true;
+  } finally {
+    if (
+      previous &&
+      previous.distributionMode !== 'definition_only' &&
+      previous.packageDigest !== row.packageDigest
+    ) {
+      await releaseAfterWrite(previous.packageDigest, written, options);
+    }
   }
 }
 
@@ -3785,12 +4109,18 @@ export async function installAutomationCapabilityPackage(
  * `packageDigest` once no automation (or other non-pipeline owner) install
  * references that package. The local pipelines stay; only their
  * pipeline-owner records go, so they run as plain user pipelines.
+ *
+ * One daemon write (CAN-9910): under the ledger lock, and only while no
+ * other owner installs the package, the rows read here go together, or none
+ * do, so a failure never leaves some workflows unlinked; a row an install
+ * wrote since this read (a new link to the same package) is not one of them
+ * and stays.
  */
 export async function releaseAutomationPackagePipelineInstalls(
   packageDigest: string,
 ): Promise<void> {
-  const storePath = getPipelinePackageInstallStorePath();
-  const records = await listCapabilityPackageInstalls(storePath);
+  const dataRoot = getDataDir();
+  const records = await listCapabilityPackageInstalls(dataRoot);
   const isPackageRecord = (record: (typeof records)[number]): boolean =>
     record.distributionMode !== 'definition_only' &&
     record.packageDigest === packageDigest;
@@ -3801,10 +4131,20 @@ export async function releaseAutomationPackagePipelineInstalls(
   ) {
     return;
   }
-  for (const record of records) {
-    if (record.owner.kind !== 'pipeline' || !isPackageRecord(record)) continue;
-    await removePipelinePackageInstall(storePath, record.owner.localPipelineId);
+  const observed = records.filter(
+    (record) => record.owner.kind === 'pipeline' && isPackageRecord(record),
+  );
+  if (observed.length === 0) return;
+  if (observed.length > PIPELINE_PACKAGE_RELEASE_MAX_ROWS) {
+    // Past the bound the release is refused whole rather than split, so it
+    // never unlinks part of a package; the rows stay, which is harmless.
+    logMainProcessWarn(
+      '[pipelines] A package links more workflows than one release takes; they stay linked',
+      { packageDigest, rows: observed.length },
+    );
+    return;
   }
+  await releasePackageInstallsInDaemon(packageDigest, observed);
 }
 
 export async function resolveInstalledAutomationPackageOverlay(
@@ -3814,10 +4154,10 @@ export async function resolveInstalledAutomationPackageOverlay(
   if (!requiredPackage) {
     return undefined;
   }
-  const install = await findCapabilityPackageInstallByOwner(
-    getPipelinePackageInstallStorePath(),
-    { kind: 'automation', localAutomationId },
-  );
+  const install = await findCapabilityPackageInstallByOwner(getDataDir(), {
+    kind: 'automation',
+    localAutomationId,
+  });
   if (!install || install.distributionMode === 'definition_only') {
     throw new Error(
       'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
@@ -3902,10 +4242,10 @@ export async function resolveInstalledAutomationPipelinePackage(
   requiredPackage?: PipelinePackageRef,
 ): Promise<ExecutionOptions['pipelinePackage'] | undefined> {
   if (!requiredPackage) return undefined;
-  const install = await findCapabilityPackageInstallByOwner(
-    getPipelinePackageInstallStorePath(),
-    { kind: 'automation', localAutomationId },
-  );
+  const install = await findCapabilityPackageInstallByOwner(getDataDir(), {
+    kind: 'automation',
+    localAutomationId,
+  });
   if (
     !install ||
     install.distributionMode === 'definition_only' ||
@@ -3960,8 +4300,7 @@ export async function repinAutomationCapabilityPackageContent(
   expected: string,
   next: string,
 ): Promise<boolean> {
-  return repinCapabilityPackageInstallLocalContent(
-    getPipelinePackageInstallStorePath(),
+  return repinPackageInstallLocalContentInDaemon(
     { kind: 'automation', localAutomationId },
     expected,
     next,
@@ -3978,16 +4317,16 @@ export async function copyAutomationCapabilityPackageInstall(
   fromAutomationId: string,
   toAutomationId: string,
 ): Promise<boolean> {
-  const storePath = getPipelinePackageInstallStorePath();
+  const dataRoot = getDataDir();
   const to = { kind: 'automation' as const, localAutomationId: toAutomationId };
   try {
-    const install = await findCapabilityPackageInstallByOwner(storePath, {
+    const install = await findCapabilityPackageInstallByOwner(dataRoot, {
       kind: 'automation',
       localAutomationId: fromAutomationId,
     });
     if (!install) return true;
-    await upsertCapabilityPackageInstall(storePath, { ...install, owner: to });
-    return (await findCapabilityPackageInstallByOwner(storePath, to)) !== null;
+    await upsertPackageInstallInDaemon({ ...install, owner: to });
+    return (await findCapabilityPackageInstallByOwner(dataRoot, to)) !== null;
   } catch {
     return false;
   }
@@ -4000,13 +4339,24 @@ export async function copyAutomationCapabilityPackageInstall(
  */
 export async function removeAutomationCapabilityPackageInstall(
   localAutomationId: string,
+  options: AutomationPackageWriteOptions = {},
 ): Promise<void> {
-  const storePath = getPipelinePackageInstallStorePath();
   const owner = { kind: 'automation' as const, localAutomationId };
-  const previous = await findCapabilityPackageInstallByOwner(storePath, owner);
-  await removeCapabilityPackageInstall(storePath, owner);
-  if (previous && previous.distributionMode !== 'definition_only') {
-    await releaseAutomationPackagePipelineInstalls(previous.packageDigest);
+  let previous: CapabilityPackageInstallRecordV1 | null = null;
+  let written = false;
+  try {
+    previous = await swapAutomationPackageInstall(owner, null, {
+      ...options,
+      onWrite: (write) => {
+        previous = write.refused ? null : write.previous;
+        options.onWrite?.(write);
+      },
+    });
+    written = true;
+  } finally {
+    if (previous && previous.distributionMode !== 'definition_only') {
+      await releaseAfterWrite(previous.packageDigest, written, options);
+    }
   }
 }
 
@@ -4210,11 +4560,13 @@ export async function copyPackageInstall(
   ) {
     throw new Error('Source workflow no longer matches its installed package');
   }
-  await upsertPipelinePackageInstall(getPipelinePackageInstallStorePath(), {
-    ...source,
-    localPipelineId: targetLocalPipelineId,
-    installedAt: new Date().toISOString(),
-  });
+  await upsertPackageInstallInDaemon(
+    pipelineInstallAsCapabilityRecord({
+      ...source,
+      localPipelineId: targetLocalPipelineId,
+      installedAt: new Date().toISOString(),
+    }),
+  );
 }
 
 /**
@@ -4281,7 +4633,7 @@ async function findPackageUpdateTarget(originExternalId: string): Promise<
       if (
         hashPipelinePackageYaml(rawPipeline.data) !== record.pipelineContentHash
       ) {
-        await removePackageInstall(record.localPipelineId);
+        await dropStalePipelineInstall(record);
         continue;
       }
       return {
@@ -4438,7 +4790,7 @@ export async function readPublicPipelineShareRemote(
             kind: 'existing',
             localPipelineId: existing.localPipelineId,
           };
-        await removePackageInstall(existing.localPipelineId);
+        await dropStalePipelineInstall(existing);
       }
     } else {
       if (!sharePackage || packageDigest === undefined)
@@ -4446,14 +4798,11 @@ export async function readPublicPipelineShareRemote(
           'core.pipeline.remoteVersionConflict',
           PUBLIC_SHARE_CHANGED_MESSAGE,
         );
-      const recorded = await findPipelinePackageInstall(
-        getPipelinePackageInstallStorePath(),
-        {
-          originExternalId: externalId,
-          pipelineContentHash: snapshot.contentHash,
-          packageDigest,
-        },
-      );
+      const recorded = await findPipelinePackageInstall(getDataDir(), {
+        originExternalId: externalId,
+        pipelineContentHash: snapshot.contentHash,
+        packageDigest,
+      });
       // A copy an unfinished install created is that install's to roll back.
       const existing =
         recorded && !isPipelineDefinitionClaimed(recorded.localPipelineId)
@@ -4474,7 +4823,7 @@ export async function readPublicPipelineShareRemote(
           hashPipelinePackageYaml(rawPipeline.data) !==
             existing.pipelineContentHash
         ) {
-          await removePackageInstall(existing.localPipelineId);
+          await dropStalePipelineInstall(existing);
         } else {
           const cachedManifest = await verifyCachedPipelinePackage(
             packagePathForDigest(packageDigest),
@@ -4743,9 +5092,8 @@ export async function readPublicPipelineShareRemote(
             installedAt,
           };
     await intent.noteInstallRecord(localPipelineId, record);
-    await upsertPipelinePackageInstall(
-      getPipelinePackageInstallStorePath(),
-      record,
+    await upsertPackageInstallInDaemon(
+      pipelineInstallAsCapabilityRecord(record),
     );
     if (!written && change !== 'linked')
       throw new Error('The workflow write could not be confirmed.');
@@ -4859,19 +5207,16 @@ export async function recordInstalledPipelineOwner(
 ): Promise<void> {
   const revision =
     writtenRevision ?? storedPipelineInfo(localPipelineId).revision;
-  const previous = readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: localPipelineId,
-  });
   // An unconfirmed legacy binding must reach the install intent's rollback.
-  if (!created) await getUserPipelineOwner(localPipelineId);
+  const previous = created
+    ? undefined
+    : (await getUserPipelineOwnerAndMetadata(localPipelineId)).previous;
   try {
     if (created)
       recordUserPipelineOwner(localPipelineId, await selectedOwnerContext());
     if (revision !== undefined)
       await setUserPipelinePersonApproval(localPipelineId, null, revision);
-    if (!created && previous.personApprovedDigest) {
+    if (previous?.personApprovedDigest) {
       const approval = previous.personApprovedDigest;
       transaction?.onOwnerRollback(async (restoredRevision) => {
         const expectedRevision =
@@ -4879,11 +5224,11 @@ export async function recordInstalledPipelineOwner(
         if (expectedRevision === undefined) return;
         // Read here, then written fenced on that revision (CAN-9910 O3a).
         const restored = localPipelineService.getPipeline(localPipelineId).data;
-        const current = readPipelineLocalMetadata({
-          type: 'stored',
-          source: 'user',
-          value: localPipelineId,
-        });
+        const current = await readUserPipelineMetadata(localPipelineId);
+        if (!current)
+          throw new Error(
+            'The previous workflow metadata could not be confirmed.',
+          );
         if (
           restored &&
           current.agentAuthor === undefined &&
@@ -4998,7 +5343,12 @@ export async function installPublicPackageShare(
           await intent.rollBack((revision) => {
             restoredRevision = revision;
           });
-          await undoOwner?.(restoredRevision);
+          // Report an unconfirmed approval without skipping package cleanup.
+          try {
+            await undoOwner?.(restoredRevision);
+          } catch (rollbackError) {
+            failures.push(rollbackError);
+          }
           // A retained definition may keep its package record. Check leases
           // and records only after the journal has settled the definition.
           for (const undo of undos.reverse()) {
@@ -5413,6 +5763,24 @@ async function unknownOnAbort(
   }
 }
 
+function limitPackageProbes<T extends PackageProbe, R>(
+  probe: (requirement: T) => Promise<R>,
+): (requirement: T) => Promise<R> {
+  const slots = probeSlots(REQUIREMENT_PROBE_CONCURRENCY);
+  const mcpSlots = probeSlots(MCP_REQUIREMENT_PROBE_CONCURRENCY);
+  return async (requirement: T): Promise<R> => {
+    const mcp = requirement.kind === 'mcp';
+    if (mcp) await mcpSlots.take();
+    await slots.take();
+    try {
+      return await probe(requirement);
+    } finally {
+      slots.free();
+      if (mcp) mcpSlots.free();
+    }
+  };
+}
+
 /**
  * One readiness batch's probe (CAN-10589): `probe` once per kind and name
  * (all a probe reads), at most {@link REQUIREMENT_PROBE_CONCURRENCY} at a
@@ -5433,21 +5801,10 @@ export function batchedRequirementProbe(
     mcpReadSignal,
   };
   const answers = new Map<string, Promise<RequirementAvailability>>();
-  const slots = probeSlots(REQUIREMENT_PROBE_CONCURRENCY);
-  const mcpSlots = probeSlots(MCP_REQUIREMENT_PROBE_CONCURRENCY);
-  const run = async (
-    requirement: PipelinePackageEnvironmentRequirement,
-  ): Promise<RequirementAvailability> => {
-    const mcp = requirement.kind === 'mcp';
-    if (mcp) await mcpSlots.take();
-    await slots.take();
-    try {
-      return await probe(requirement, batch);
-    } finally {
-      slots.free();
-      if (mcp) mcpSlots.free();
-    }
-  };
+  const run = limitPackageProbes(
+    (requirement: PipelinePackageEnvironmentRequirement) =>
+      probe(requirement, batch),
+  );
   return (requirement) => {
     const key = `${requirement.kind}:${requirement.displayName}`;
     const known = answers.get(key);
@@ -5493,43 +5850,23 @@ export const UNKNOWN_REQUIREMENT: RequirementAvailability = {
 export function mcpRequirementAvailability(
   status: McpServerStatusEntry | null,
 ): RequirementAvailability {
-  if (!status) {
-    return { status: 'missing', detail: 'MCP server is not installed.' };
-  }
-  if (status.connectionStatus === 'connected') {
-    return { status: 'available', detail: 'MCP server is connected.' };
-  }
-  if (
-    status.connectionStatus === 'auth_required' ||
-    status.connectionStatus === 'unreachable'
-  ) {
-    return {
-      status: 'missing',
-      detail:
-        status.connectionStatus === 'auth_required'
-          ? 'MCP server authentication is required.'
-          : 'MCP server is unreachable.',
-    };
-  }
-  return UNKNOWN_REQUIREMENT;
+  return packageProbeAvailability(
+    { kind: 'mcp', displayName: status?.serverId ?? '' },
+    { source: 'mcp', connection: status?.connectionStatus ?? null },
+  );
 }
 
-async function probePipelinePackageModel(
+async function observePipelinePackageModel(
   displayName: string,
   options?: { readonly allowCloudCredentials?: boolean },
-): Promise<RequirementAvailability> {
+): Promise<PipelinePackageProbeFact> {
   const model = resolveKnownModel(displayName);
   const provider = model ? getProviderForModel(model) : undefined;
   if (!model || !provider) {
-    return { status: 'missing', detail: 'Model is not available.' };
+    return { source: 'unknown_model' };
   }
   if (provider === 'cursor') {
-    return (await isCursorRuntimeAvailable())
-      ? { status: 'available', detail: 'Cursor is connected.' }
-      : {
-          status: 'missing',
-          detail: 'Connect Cursor in Settings to run this workflow.',
-        };
+    return { source: 'cursor', connected: await isCursorRuntimeAvailable() };
   }
   if (provider === 'ollama') {
     const state = await getOllamaService().getState();
@@ -5537,9 +5874,7 @@ async function probePipelinePackageModel(
       (candidate) =>
         candidate.id === model || candidate.rawModelId === displayName,
     );
-    return state.installation.ready && installed
-      ? { status: 'available', detail: 'Model is installed.' }
-      : { status: 'missing', detail: 'Model is not installed.' };
+    return { source: 'ollama', ready: state.installation.ready, installed };
   }
 
   const gatewayRoute = resolveGatewayModelEntry(model);
@@ -5556,27 +5891,18 @@ async function probePipelinePackageModel(
         )
       : Promise.resolve(null),
   ]);
-  if (nativeAuth?.authenticated === true) {
-    return { status: 'available', detail: 'Provider is connected.' };
-  }
-  if (credits?.context?.creditsEligible === true) {
-    return { status: 'available', detail: 'AI Credits are available.' };
-  }
-  if (
-    nativeAuth?.probeFailed === true ||
-    (gatewayRoute !== undefined &&
-      gatewayRoute !== null &&
-      !allowCloudCredentials) ||
-    credits?.degraded === true ||
-    credits?.context?.creditsEligibilityKnown === false
-  ) {
-    return UNKNOWN_REQUIREMENT;
-  }
   return {
-    status: 'missing',
-    detail: gatewayRoute?.gatewayOnly
-      ? 'AI Credits are required for this model.'
-      : 'Connect the model provider or enable AI Credits.',
+    source: 'provider',
+    gatewayOnly: gatewayRoute?.gatewayOnly === true,
+    authenticated: nativeAuth?.authenticated === true,
+    probeFailed: nativeAuth?.probeFailed === true,
+    creditsEligible: credits?.context?.creditsEligible === true,
+    creditsUnknown:
+      (gatewayRoute !== undefined &&
+        gatewayRoute !== null &&
+        !allowCloudCredentials) ||
+      credits?.degraded === true ||
+      credits?.context?.creditsEligibilityKnown === false,
   };
 }
 
@@ -5593,24 +5919,47 @@ export async function probePipelinePackageRequirement(
     readonly mcpReadSignal?: AbortSignal;
   },
 ): Promise<RequirementAvailability> {
+  return packageProbeAvailability(
+    requirement,
+    await observePackageProbe(requirement, options),
+  );
+}
+
+// The daemon has already coalesced the plan by kind and name. Preserve the
+// shared device index and both concurrency limits for this batch too.
+export async function observeTemplatePackageProbes(
+  probes: readonly PackageProbe[],
+): Promise<PipelinePackageProbeFact[]> {
+  const mcpIndex = deviceIndexOnce();
+  const run = limitPackageProbes((probe) =>
+    observePackageProbe(probe, { mcpIndex }),
+  );
+  return Promise.all(probes.map(run));
+}
+
+async function observePackageProbe(
+  requirement: PackageProbe,
+  options?: Parameters<typeof probePipelinePackageRequirement>[1],
+): Promise<PipelinePackageProbeFact> {
   try {
     if (requirement.kind === 'connector') {
       if (!/^github(?: authentication)?$/i.test(requirement.displayName)) {
-        return UNKNOWN_REQUIREMENT;
+        return { source: 'unknown' };
       }
       const auth = await resolveGitHubTokenWithSource();
-      return auth.token
-        ? { status: 'available', detail: 'GitHub is connected.' }
-        : { status: 'missing', detail: 'GitHub is not connected.' };
+      return { source: 'github', connected: Boolean(auth.token) };
     }
 
     if (requirement.kind === 'model') {
-      return await probePipelinePackageModel(requirement.displayName, options);
+      return await observePipelinePackageModel(
+        requirement.displayName,
+        options,
+      );
     }
 
     if (requirement.kind === 'mcp') {
       if (options?.allowCloudCredentials === false) {
-        return UNKNOWN_REQUIREMENT;
+        return { source: 'unknown' };
       }
       const signal = options?.mcpReadSignal;
       const lookup = {
@@ -5621,10 +5970,10 @@ export async function probePipelinePackageRequirement(
         requirement.displayName,
         lookup,
       );
-      return mcpRequirementAvailability(
+      const status =
         byCatalogId ??
-          (await getMcpServerStatusByName(requirement.displayName, lookup)),
-      );
+        (await getMcpServerStatusByName(requirement.displayName, lookup));
+      return { source: 'mcp', connection: status?.connectionStatus ?? null };
     }
 
     if (
@@ -5632,26 +5981,29 @@ export async function probePipelinePackageRequirement(
       requirement.displayName === 'ollama'
     ) {
       const state = await getOllamaService().getState();
-      return state.installation.ready
-        ? { status: 'available', detail: 'Runtime is installed.' }
-        : { status: 'missing', detail: 'Runtime is not installed.' };
+      return {
+        source: 'ollama',
+        ready: state.installation.ready,
+        installed: false,
+      };
     }
 
     if (requirement.kind === 'runtime' || requirement.kind === 'command') {
       const executable = requirement.displayName;
       if (!/^[A-Za-z0-9._+-]+$/.test(executable)) {
-        return { status: 'missing', detail: 'Executable probe is invalid.' };
+        return { source: 'executable', found: false };
       }
       const enhancedPath = getEnhancedEnv({
         includeCanopySecrets: false,
         environment: false,
       }).PATH;
-      return findExecutableOnPath(executable, enhancedPath)
-        ? { status: 'available', detail: 'Executable is installed.' }
-        : { status: 'missing', detail: 'Executable is not installed.' };
+      return {
+        source: 'executable',
+        found: Boolean(findExecutableOnPath(executable, enhancedPath)),
+      };
     }
   } catch {
-    return UNKNOWN_REQUIREMENT;
+    return { source: 'unknown' };
   }
-  return UNKNOWN_REQUIREMENT;
+  return { source: 'unknown' };
 }

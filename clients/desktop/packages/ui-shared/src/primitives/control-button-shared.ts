@@ -743,12 +743,14 @@ export const SHARED_CONTROL_RECIPES = {
     tapTarget: ComposerSendButtonTapTarget;
     /**
      * `neutral`: the message starts no turn (a live share room message,
-     * CAN-10563), so send drops the accent that marks asking the agent.
+     * CAN-10563), so send drops the accent that marks asking the agent. It
+     * takes the inverse fill with the page's ink, as `Button`'s `inverse`
+     * does: plainly enabled, and not the accent (CAN-10560).
      */
     tone?: 'accent' | 'neutral';
   }) =>
     tone === 'neutral'
-      ? `${BASE_SHAPE} ${ROUND_SIZE[tapTarget]} bg-secondary fg-primary enabled:hover:bg-muted ${MUTED_DISABLED}`
+      ? `${BASE_SHAPE} ${ROUND_SIZE[tapTarget]} bg-inverse text-[var(--bg-base)] enabled:hover:bg-[color-mix(in_srgb,var(--bg-inverse),var(--bg-base)_12%)] ${MUTED_DISABLED}`
       : `${BASE} ${ROUND_SIZE[tapTarget]} bg-accent enabled:hover:bg-accent/90 ${MUTED_DISABLED}`,
   'composer-stop': ({
     tapTarget,

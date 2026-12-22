@@ -161,9 +161,12 @@ import {
   presentAppAdvisorAction,
 } from './presentation-tools';
 import {
+  backgroundTurnNeedsPersonResponse,
+  botTurnMayMovePerson,
   isPresentationDeferred,
   presentationHeldBackNote,
   questionPresentationFields,
+  rendererWritePresentationFields,
 } from './presentation-held-back';
 import { getAppAdvisorHomeDir, getBotHomeDirForProjectId } from '../lib/paths';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
@@ -1108,6 +1111,8 @@ export function createAppAdvisorToolRuntime(
               worktreeId: destination.worktreeId,
               chatTabId: destination.chatId,
             },
+            // CAN-10712: the system browser opens on the person's screen.
+            mayOpenExternal: () => botTurnMayMovePerson(destination),
             chatId: destination.chatId,
             // The browser may be another task's; approvals go to this chat.
             approvalChat: {
@@ -1239,6 +1244,13 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorCredentialAction(action)) {
+        // CAN-10546: signing in opens the system browser on the person's
+        // screen, so a turn they didn't start can't start it.
+        if (
+          action.type === 'canopy_cloud.start_oauth_login' &&
+          !botTurnMayMovePerson(destination)
+        )
+          return backgroundTurnNeedsPersonResponse(requestId);
         // CAN-6008: the router let these through only with the main window's
         // lease bound; they run on the owners the Settings handlers call.
         const [
@@ -2097,6 +2109,8 @@ export function createAppAdvisorToolRuntime(
         const host = mainAdvisorWorktreeActionHost({
           // CAN-8697: the trusted destination names the creating Bot.
           chatProjectId: destination.projectId,
+          // CAN-10546: a fix chat a background turn starts is not activated.
+          activateFixChatTab: () => botTurnMayMovePerson(destination),
           getMainWindow: surfaces.getMainWindow,
           selectWorktree: async (projectId, worktreeId) => {
             try {
@@ -2305,6 +2319,9 @@ export function createAppAdvisorToolRuntime(
           : {}),
         originChatTabId: destination.chatId,
         ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
+        // CAN-10546: a write from a turn the person didn't start keeps their
+        // selection; the one place main marks it, never from the action.
+        ...rendererWritePresentationFields(destination),
       };
       const actionSurfaces = mainWindowOnlyToolSurfaces(surfaces.getMainWindow);
       const dispatchAutomation = async (

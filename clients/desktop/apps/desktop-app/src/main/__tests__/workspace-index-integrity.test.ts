@@ -117,6 +117,11 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import { serveCanopyControlStream } from '@canopy/core-runtime/node/daemon/control-plane';
+import { createDaemonCoworkDerivedDirModule } from '../../../../core-daemon/src/cowork-derived-dir';
+import {
+  ensureCoworkDerivedDirInDaemon,
+  resetDaemonCoworkDerivedRouteForTests,
+} from '../lib/daemon-cowork-derived-route';
 import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
@@ -209,6 +214,7 @@ import {
   getArchivedContainerManifestPath,
   getWorktreeDiscoveryFilePath,
   getWorkspaceConfigPath,
+  getWorkspaceDir,
   getWorkspaceHomeDir,
   getWorkspaceWorkEntriesFilePath,
   getWorkspaceIndexFilePath,
@@ -4503,7 +4509,16 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       expect(sent[1]?.key).toBe(sent[0]?.key);
     });
 
-    it('routes end-to-end through the production worktree-settings session and real W5 daemon module with in-process parity', async () => {
+    it.each([false, true])(
+      'routes end-to-end through the production worktree-settings session and real W5 daemon module with in-process parity (derived.ensure served: %s)',
+      verifyFramedCoworkCreate,
+      30_000,
+    );
+
+    async function verifyFramedCoworkCreate(
+      serveDerived: boolean,
+    ): Promise<void> {
+      resetDaemonCoworkDerivedRouteForTests();
       const w5Host = new W5CommitLogHost({
         root: path.join(dataDir, 'workspaces'),
         dbPath: path.join(dataDir, 'w5/commit-log.sqlite'),
@@ -4542,7 +4557,12 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
             hostId: 'e2e-cowork-create-host',
             authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
           },
-          modules: [daemonModule],
+          modules: [
+            daemonModule,
+            ...(serveDerived
+              ? [createDaemonCoworkDerivedDirModule({ dataRoot: dataDir })]
+              : []),
+          ],
           principalFor: () => 'interface',
           phaseDeadlineMs: 2_000,
           shutdownTimeoutMs: 2_000,
@@ -4553,8 +4573,10 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
           secret: 'e2e-cowork-create-secret',
           dataRootHash: createHash('sha256').update(dataDir).digest('hex'),
         };
-        let lastGrants: readonly string[] = [];
-        let lastClientInstanceId = '';
+        // Every session main asks for, by client id: the create's
+        // worktree-settings session and, after its scaffold (CAN-9912 L6), the
+        // Cowork derived folder's own session.
+        const sessionGrants = new Map<string, readonly string[]>();
         const peerCaller: CanopyCallerDescriptor = {
           principalId: 'local-desktop-user',
           clientInstanceId: 'electron-main:worktree-settings',
@@ -4642,8 +4664,7 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
           });
         const realGet = connections.get.bind(connections);
         jest.spyOn(connections, 'get').mockImplementation((caller, signal) => {
-          lastGrants = [...caller.grants];
-          lastClientInstanceId = caller.clientInstanceId;
+          sessionGrants.set(caller.clientInstanceId, [...caller.grants]);
           return realGet(caller, signal);
         });
         filesContextSpy = jest
@@ -4690,9 +4711,38 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
         const inProcessCreated = await create(bridgeSender, 'Parity Local');
 
         // Production session opened with the real worktree-settings caller & grants.
-        expect(lastClientInstanceId).toBe('electron-main:worktree-settings');
-        expect(lastGrants).toContain('core.workspace.cowork.write');
-        expect(lastGrants).toContain('core.worktree.write');
+        const settingsGrants = sessionGrants.get(
+          'electron-main:worktree-settings',
+        );
+        expect(settingsGrants).toContain('core.workspace.cowork.write');
+        expect(settingsGrants).toContain('core.worktree.write');
+        // Exercise the real scaffold over its own framed session. An older
+        // daemon omits the operation, and main never creates a folder for it.
+        expect(sessionGrants.get('electron-main:cowork-derived-dir')).toEqual([
+          'core.workspace.write',
+        ]);
+        const derived = path.join(
+          getWorkspaceDir(daemonCreated.project.id),
+          'derived',
+        );
+        expect(existsSync(derived)).toBe(serveDerived);
+        if (serveDerived) {
+          // The framed reply must survive JSON encoding and reach the cache.
+          await expect(
+            ensureCoworkDerivedDirInDaemon(daemonCreated.project.id),
+          ).resolves.toBe('already_created');
+          const workspaceId = 'refused-derived';
+          await expect(
+            activeRuntime.dispatcher.instruction(
+              'core.workspace.cowork.derived.ensure',
+              { workspaceId },
+              { caller: { ...peerCaller, grants: ['core.workspace.read'] } },
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+          expect(
+            existsSync(path.join(getWorkspaceDir(workspaceId), 'derived')),
+          ).toBe(false);
+        }
         expect(tracked.length).toBeGreaterThan(0);
 
         // Real W5 daemon wrote the manifest with a UUID creationToken.
@@ -4812,6 +4862,7 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
           "Couldn't create the project while the app is closing.",
         );
       } finally {
+        resetDaemonCoworkDerivedRouteForTests();
         setDaemonOwned([]);
         unregisterSettings?.();
         unregisterSettings = undefined;
@@ -4826,7 +4877,7 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
         __setDesktopW5FileStoreForTests(nodeW5FileStore);
         await w5Host.shutdown().catch(() => undefined);
       }
-    }, 30_000);
+    }
 
     it('fences W5 host.commit after shutdown drain expires during preflight, while letting an already-dispatched commit finish atomically', async () => {
       const w5Host = new W5CommitLogHost({

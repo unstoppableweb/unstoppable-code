@@ -142,9 +142,36 @@ export function daemonRunsStartupStreamRepair(
   );
 }
 
+declare const __CANOPY_E2E__: boolean | undefined;
+
+/**
+ * Whether this daemon is the compile-time E2E build. Read with a `typeof`
+ * guard, so source runs and tests that never define the constant see false,
+ * and a shipped daemon (defined false) never consults the E2E switch below.
+ */
+function isDaemonE2eBuild(): boolean {
+  return typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__ === true;
+}
+
+/**
+ * CAN-9908 fix round 1 (I3): the E2E build's startup stream repair switch,
+ * which Electron main forwards to the daemon (electron-daemon-host.ts). As
+ * on desktop before the move, an E2E build runs the pass only when the
+ * suite opts in, and then logs its completion line.
+ */
+export const E2E_STARTUP_STREAM_REPAIR_ENV = 'CANOPY_E2E_STARTUP_STREAM_REPAIR';
+
+function e2eStartupStreamRepairOptedIn(): boolean {
+  return process.env[E2E_STARTUP_STREAM_REPAIR_ENV] === '1';
+}
+
+/**
+ * One JSON line on stderr, the daemon's log channel (as its preference log
+ * writes): a launcher reading stderr line by line parses every entry.
+ */
 function log(message: string, context?: unknown): void {
   process.stderr.write(
-    `${message}${context === undefined ? '' : ` ${JSON.stringify(context)}`}\n`,
+    `${JSON.stringify({ level: 'info', message, ...(context !== undefined && { details: context }) })}\n`,
   );
 }
 
@@ -177,6 +204,7 @@ export function withDaemonDelegationRepair(
     if (
       stopping ||
       signal.aborted ||
+      (isDaemonE2eBuild() && !e2eStartupStreamRepairOptedIn()) ||
       !host.delegationTranscriptPort?.({
         projectId: APP_ADVISOR_PROJECT_ID,
         worktreeId: APP_ADVISOR_WORKTREE_ID,
@@ -203,8 +231,8 @@ export function withDaemonDelegationRepair(
         options.brokers.repairStartupScope(scope, cutoff),
       now: Date.now,
       logMainProcessInfo: log,
-      isE2eBuild: () => false,
-      e2eOptedIn: () => false,
+      isE2eBuild: isDaemonE2eBuild,
+      e2eOptedIn: e2eStartupStreamRepairOptedIn,
     });
     job.start().catch(() => undefined);
   };

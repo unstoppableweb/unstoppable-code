@@ -276,6 +276,7 @@ export type PipelineProjectBotOptions = Pick<
   | 'reuseStarterChat'
   | 'newChat'
   | 'primaryScopeTab'
+  | 'beforeCommit'
 >;
 
 /**

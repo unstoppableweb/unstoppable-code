@@ -8,6 +8,7 @@ import type {
   ChatCommandResult,
   ChatStateCommandPort,
 } from '@canopy/desktop-shared/types';
+import * as agentHost from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { createDesktopRuntime } from '../desktop-runtime';
 import {
   DAEMON_CHAT_QUEUE_PLATFORMS,
@@ -74,6 +75,16 @@ function createPort(result: ChatCommandResult): {
 }
 
 describe('chat message command adapter', () => {
+  // The legacy port serves these commands in process, including Run now,
+  // whose live-turn route reads the selector directly. The daemon cases
+  // below inject their own routes for the operations under test.
+  beforeEach(() => {
+    jest.spyOn(agentHost, 'selectAgentHostRoute').mockReturnValue('in_process');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const receipt: ChatCommandResult = {
     commandId: 'command-1',
     revision: 8,

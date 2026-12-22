@@ -1,7 +1,13 @@
+import { join } from 'node:path';
+import {
+  readReceipts,
+  RESOURCE_INSTALL_RECEIPTS_FILE_NAME,
+} from '@canopy/core-runtime/node/resource-install-receipts-read';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
 import {
   createCollectionStore,
+  CollectionStoreRefusal,
   type CollectionStore,
   type CollectionStoreDiskPlatform,
 } from '@canopy/core-runtime/node/catalog/collection-store';
@@ -33,6 +39,20 @@ export function createDaemonCollectionStore(options: {
   return createCollectionStore({
     dataRoot: options.dataRoot,
     platform: options.platform ?? daemonPlatform,
+    async assertMutable(id, reservation) {
+      const file = join(options.dataRoot, RESOURCE_INSTALL_RECEIPTS_FILE_NAME);
+      const { pendingCollection } = await readReceipts(file, true, false);
+      if (
+        reservation
+          ? pendingCollection?.localId !== id ||
+            pendingCollection.revision !== reservation
+          : pendingCollection?.localId === id
+      )
+        throw new CollectionStoreRefusal(
+          'conflict',
+          'Collection receipt is awaiting settlement.',
+        );
+    },
   });
 }
 

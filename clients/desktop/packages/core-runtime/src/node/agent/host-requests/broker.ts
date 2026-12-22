@@ -36,6 +36,12 @@ import type {
 export const AGENT_HOST_OWNER_WAIT_MS = 10_000;
 /** How long the owner has to settle one request. */
 export const AGENT_HOST_REQUEST_DEADLINE_MS = 60_000;
+/**
+ * The longest a request may ask to wait: a Claude terminal's approval card,
+ * which waits for the person as long as the CLI's approval hook does
+ * (CAN-9905).
+ */
+export const AGENT_HOST_REQUEST_DEADLINE_MAX_MS = 600_000;
 /** Settled request ids kept to answer a late or repeated respond. */
 const SETTLED_MEMORY = 512;
 
@@ -50,6 +56,38 @@ const LEGACY_OWNER_APPROVAL_REFUSAL: WorkerAgentHostResult = {
   message:
     'This version of the desktop app cannot check tool calls for background Claude workers. Update the app.',
 };
+
+const LEGACY_OWNER_TURN_CREDENTIAL_REFUSAL: WorkerAgentHostResult = {
+  status: 'failure',
+  message:
+    'This version of the desktop app cannot vouch for background chat turns. Update the app.',
+};
+
+const LEGACY_OWNER_MODEL_DEFAULT_REFUSAL: WorkerAgentHostResult = {
+  status: 'failure',
+  message:
+    'This version of the desktop app cannot choose a model for background chat turns. Update the app.',
+};
+
+const TURN_CREDENTIAL_KINDS: ReadonlySet<WorkerAgentHostActionRequest['kind']> =
+  new Set(['owner.turnCredential.attest', 'owner.turnCredential.release']);
+
+const LEGACY_OWNER_TERMINAL_REFUSAL: WorkerAgentHostResult = {
+  status: 'failure',
+  message:
+    'This version of the desktop app cannot answer Claude terminals run by the background service. Update the app.',
+};
+
+/** The daemon-owned Claude terminal session kinds (CAN-9905, revision 6). */
+const CLAUDE_TERMINAL_KINDS: ReadonlySet<WorkerAgentHostActionRequest['kind']> =
+  new Set([
+    'claudeTerminal.launch.credentials',
+    'claudeTerminal.approval.card',
+    'claudeTerminal.codeGraph.context',
+    'claudeTerminal.prompt.facts',
+    'claudeTerminal.botMode.check',
+    'claudeTerminal.hook.observed',
+  ]);
 
 const CLAUDE_WORKER_APPROVAL_KINDS: ReadonlySet<
   WorkerAgentHostActionRequest['kind']
@@ -69,6 +107,7 @@ const ANSWER_FOR: Readonly<
   'helper.policy.check': 'policy',
   'helper.route.resolve': 'route',
   'helper.route.release': 'released',
+  'helper.route.waitForQuota': 'quota.ready',
   'owner.app.isPackaged': 'packaged',
   'owner.wakeLock.acquire': 'wakeLock.acquired',
   'owner.wakeLock.release': 'wakeLock.released',
@@ -77,6 +116,15 @@ const ANSWER_FOR: Readonly<
   'claudeWorker.approval.open': 'claudeWorker.approval.opened',
   'claudeWorker.approval.check': 'claudeWorker.approval.decision',
   'claudeWorker.approval.close': 'claudeWorker.approval.closed',
+  'owner.turnCredential.attest': 'turnCredential.attested',
+  'owner.turnCredential.release': 'turnCredential.released',
+  'owner.model.default': 'model.default',
+  'claudeTerminal.launch.credentials': 'claudeTerminal.launch.credentials',
+  'claudeTerminal.approval.card': 'claudeTerminal.approval.answer',
+  'claudeTerminal.codeGraph.context': 'claudeTerminal.codeGraph.facts',
+  'claudeTerminal.prompt.facts': 'claudeTerminal.prompt.facts',
+  'claudeTerminal.botMode.check': 'claudeTerminal.botMode.verdict',
+  'claudeTerminal.hook.observed': 'claudeTerminal.hook.projected',
 };
 
 export function agentHostRequestNotFoundError(): CanopyOperationError {
@@ -149,6 +197,8 @@ export class AgentHostRequestBroker {
   private readonly pending = new Map<string, Pending>();
   private readonly settled = new Map<string, string>();
   private subscriber: Subscriber | null = null;
+  /** The current owner answers `claudeTerminal.*` (revision 6). */
+  private subscriberAnswersClaudeTerminals = false;
   private endCurrent: (() => void) | null = null;
   private readonly ownerWaiters = new Set<() => void>();
   private readonly ownerSubscribedListeners = new Set<() => void>();
@@ -165,6 +215,14 @@ export class AgentHostRequestBroker {
   /** Whether an owner subscription is open now. */
   ownerSubscribed(): boolean {
     return this.subscriber !== null;
+  }
+
+  /**
+   * Whether the owner subscribed now answers daemon-owned Claude terminal
+   * sessions (CAN-9905). A session opens only while one does.
+   */
+  ownerAnswersClaudeTerminals(): boolean {
+    return this.subscriber !== null && this.subscriberAnswersClaudeTerminals;
   }
 
   /**
@@ -204,9 +262,12 @@ export class AgentHostRequestBroker {
     signal: AbortSignal,
     /**
      * A shorter deadline than the broker's for this request, once an owner
-     * holds it; the request's `deadlineAt` says the same.
+     * holds it; the request's `deadlineAt` says the same. With
+     * `outlastsBroker`, a longer one is kept too, up to
+     * {@link AGENT_HOST_REQUEST_DEADLINE_MAX_MS}: a card that waits for the
+     * person.
      */
-    options: { deadlineMs?: number } = {},
+    options: { deadlineMs?: number; outlastsBroker?: true } = {},
   ): Promise<WorkerAgentHostResult> {
     signal.throwIfAborted();
     if (this.closed) throw agentHostOwnerUnavailableError();
@@ -218,7 +279,9 @@ export class AgentHostRequestBroker {
       );
     const deadlineMs = Math.min(
       options.deadlineMs ?? this.deadlineMs,
-      this.deadlineMs,
+      options.outlastsBroker
+        ? AGENT_HOST_REQUEST_DEADLINE_MAX_MS
+        : this.deadlineMs,
     );
     const deadline = AbortSignal.timeout(deadlineMs);
     const withdrawOn = AbortSignal.any([signal, deadline]);
@@ -315,12 +378,18 @@ export class AgentHostRequestBroker {
    * Make `subscriber` the owner: it replaces (and ends) the previous one,
    * then receives every pending request and each new item.
    */
-  subscribe(subscriber: Subscriber, end: () => void): () => void {
+  subscribe(
+    subscriber: Subscriber,
+    end: () => void,
+    capabilities: { readonly claudeTerminals?: boolean } = {},
+  ): () => void {
     // Whatever was bound to the previous owner ends before the new one
     // sees a request.
     if (this.subscriber) this.ownerLost();
     const previousEnd = this.endCurrent;
     this.subscriber = subscriber;
+    this.subscriberAnswersClaudeTerminals =
+      capabilities.claudeTerminals === true;
     this.endCurrent = end;
     previousEnd?.();
     for (const { request } of Array.from(this.pending.values()))
@@ -331,6 +400,7 @@ export class AgentHostRequestBroker {
     return () => {
       if (this.subscriber !== subscriber) return;
       this.subscriber = null;
+      this.subscriberAnswersClaudeTerminals = false;
       this.endCurrent = null;
       this.ownerLost();
     };
@@ -353,6 +423,7 @@ export class AgentHostRequestBroker {
     }
     const end = this.endCurrent;
     this.subscriber = null;
+    this.subscriberAnswersClaudeTerminals = false;
     this.endCurrent = null;
     end?.();
     for (const wake of Array.from(this.ownerWaiters)) wake();
@@ -389,6 +460,18 @@ export class AgentHostRequestBroker {
           // approvals never sees one; the request fails here, and the
           // worker denies the tool call (CAN-9909 B2).
           const approvals = params.claudeWorkerToolApprovals === true;
+          // And an owner that did not promise turn credential attestations
+          // (revision 4) never sees one: the attestation fails, so the
+          // launch refuses `native_auth` (CAN-6995 native_auth option A).
+          const attestations = params.turnCredentialAttestations === true;
+          // And one that did not promise model defaults (revision 5) never
+          // sees `owner.model.default`: it fails, so a launch that names no
+          // model is refused rather than run on a guess (CAN-6995 G2-b).
+          const modelDefaults = params.modelDefaults === true;
+          // And an owner that did not promise to answer daemon-owned Claude
+          // terminals never sees their requests: the daemon fails closed
+          // (no launch, a denied tool call, no hint) (CAN-9905).
+          const terminals = params.claudeTerminalHooks === true;
           stop = this.subscribe(
             (item) => {
               if (
@@ -407,12 +490,43 @@ export class AgentHostRequestBroker {
                 this.respond(item.requestId, LEGACY_OWNER_APPROVAL_REFUSAL);
                 return;
               }
+              if (
+                !attestations &&
+                !isWorkerAgentHostWithdrawal(item) &&
+                TURN_CREDENTIAL_KINDS.has(item.request.kind)
+              ) {
+                this.respond(
+                  item.requestId,
+                  LEGACY_OWNER_TURN_CREDENTIAL_REFUSAL,
+                );
+                return;
+              }
+              if (
+                !modelDefaults &&
+                !isWorkerAgentHostWithdrawal(item) &&
+                item.request.kind === 'owner.model.default'
+              ) {
+                this.respond(
+                  item.requestId,
+                  LEGACY_OWNER_MODEL_DEFAULT_REFUSAL,
+                );
+                return;
+              }
+              if (
+                !terminals &&
+                !isWorkerAgentHostWithdrawal(item) &&
+                CLAUDE_TERMINAL_KINDS.has(item.request.kind)
+              ) {
+                this.respond(item.requestId, LEGACY_OWNER_TERMINAL_REFUSAL);
+                return;
+              }
               if (sink.emit(item) === null) release();
             },
             () => {
               release();
               sink.end('completed');
             },
+            { claudeTerminals: terminals },
           );
           if (stopped) stop();
           return Promise.resolve(release);

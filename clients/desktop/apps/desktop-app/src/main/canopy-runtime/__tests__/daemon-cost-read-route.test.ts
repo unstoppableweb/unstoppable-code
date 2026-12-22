@@ -8,6 +8,7 @@ import { registerDaemonTelemetrySyncRouteSuite } from './daemon-telemetry-sync-r
 import { registerDaemonTerminalProfileRouteSuite } from './daemon-terminal-profile-route-suite';
 import { registerDaemonWorkspaceAccRouteSuite } from './daemon-workspace-acc-route-suite';
 import { registerDaemonProviderUsageFollowupSuite } from './daemon-provider-usage-followup-suite';
+import { registerDaemonCopilotConnectionGoldenSuite } from '../../copilot/__tests__/daemon-copilot-connection-golden-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
@@ -48,8 +49,9 @@ import type * as ClaudeModConsentEpochModule from '@canopy/desktop-shared/node/c
 import type * as StarRouteModule from '../daemon-source-repository-star-route';
 import type * as CoreIntegrationAdapterModule from '../core-integration-adapter';
 import type * as LinearIntegrationDispatchModule from '../linear-integration-dispatch';
+import type * as IntegrationConnectionsRouteModule from '../daemon-integration-connections-route';
 import type * as CredentialValidateDispatchModule from '../credential-validate-dispatch';
-import type * as CloudEndpointRouteModule from '../../canopy-cloud/daemon-cloud-endpoint-route';
+import type * as CloudKeyValidateRouteModule from '../../canopy-cloud/daemon-cloud-key-validate-route';
 import type {
   GitHubCliObservation,
   GitHubCliStarOutcome,
@@ -917,6 +919,19 @@ describe('daemon cost read route', () => {
         expect(
           localResult.kind === 'overview'
             ? localResult.overview.recentEntries.map(({ id }) => id)
+            : null,
+        ).toEqual(['mine']);
+
+        // CAN-9905: the audit events overview core-daemon serves holds every
+        // row main published, so other owners' workflow rows are left out as
+        // it reaches the client, as they are from main's own journal.
+        const daemonOverview = adapterModule.visibleAuditEventsItem({
+          kind: 'overview',
+          overview: overviewRows,
+        });
+        expect(
+          daemonOverview.kind === 'overview'
+            ? daemonOverview.overview.recentEntries.map(({ id }) => id)
             : null,
         ).toEqual(['mine']);
       } finally {
@@ -4684,6 +4699,530 @@ describe('search query on the agent host route (CAN-9913 7.9h)', () => {
   });
 });
 
+/**
+ * CAN-9907 L0: `core.integration.get`, `list`, `resource.list` and
+ * `resource.get` run on core-daemon. Main's dispatcher forwards each on its
+ * own peer session with its desktop-only peer grant and answers `unavailable`
+ * when the daemon cannot, reading nothing in process. The daemon's Linear
+ * answers are final: main never seeds its vault or retries. The preview
+ * channels map the daemon's typed answers back to the legacy results, with
+ * the scope main's own channel reports.
+ */
+describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  const query = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+  const has = jest.fn<boolean, [string, string]>();
+  let latched = false;
+  let route: typeof IntegrationConnectionsRouteModule;
+  let adapter: typeof CoreIntegrationAdapterModule;
+  let dispatchLinear: typeof LinearIntegrationDispatchModule;
+  let createDispatcher: typeof DelegationControlCoreRuntime.createCanopyDispatcher;
+  let OperationError: typeof DelegationControlCoreRuntime.CanopyOperationError;
+  let QUERIES: typeof ProtocolCanopyCoreModule.CORE_INTEGRATION_QUERIES;
+  let PEER_GRANT: typeof ProtocolCanopyCoreModule.CORE_INTEGRATION_CONNECTIONS_PEER_GRANT;
+  const caller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'renderer:settings',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.integration.read' as const],
+  };
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../electron-daemon-access', () => ({
+        getElectronDaemonConnections: (): unknown => ({
+          get: (descriptor: unknown, signal: unknown) =>
+            mockGet(descriptor, signal),
+        }),
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          mockFilesContext(),
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => latched,
+        }),
+      }));
+      ({
+        createCanopyDispatcher: createDispatcher,
+        CanopyOperationError: OperationError,
+      } = await import('@canopy/core-runtime'));
+      ({
+        CORE_INTEGRATION_QUERIES: QUERIES,
+        CORE_INTEGRATION_CONNECTIONS_PEER_GRANT: PEER_GRANT,
+      } = await import('@canopy/protocol/canopy-core'));
+      route = await import('../daemon-integration-connections-route');
+      adapter = await import('../core-integration-adapter');
+      dispatchLinear = await import('../linear-integration-dispatch');
+    });
+  });
+  afterAll(() => {
+    forgetDoMock('../electron-daemon-access');
+    forgetDoMock('../electron-daemon-health');
+  });
+  beforeEach(() => {
+    latched = false;
+    query.mockReset();
+    has.mockReset().mockReturnValue(true);
+    mockFilesContext.mockReset().mockResolvedValue({ authorityId: 'local' });
+    mockGet.mockReset().mockResolvedValue({
+      client: { query, manifest: { has } },
+    });
+  });
+
+  /** Main's dispatcher over the adapter's four forwarded reads. */
+  const mainDispatcher =
+    (): CoreIntegrationAdapterModule.CoreIntegrationDispatcher =>
+      createDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {
+            'core.integration.get': QUERIES['core.integration.get'],
+            'core.integration.list': QUERIES['core.integration.list'],
+            'core.integration.resource.list':
+              QUERIES['core.integration.resource.list'],
+            'core.integration.resource.get':
+              QUERIES['core.integration.resource.get'],
+          },
+          instructions: {},
+          streams: {},
+        },
+        handlers: {
+          queries: adapter.createCoreIntegrationAdapter().queries,
+          instructions: {},
+          streams: {},
+        },
+      });
+
+  it('forwards all four reads to core-daemon on every platform with its desktop-only peer grant', async () => {
+    expect(route.DAEMON_INTEGRATION_CONNECTIONS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const connection = {
+      integrationId: 'github',
+      kind: 'github',
+      accountLabel: '',
+      state: 'connected',
+      capabilities: ['pull-requests', 'repositories'],
+      githubCredential: { tokenSource: 'pat', storedCredential: 'present' },
+      revision: 0,
+    };
+    query.mockImplementation((name) =>
+      Promise.resolve(
+        name === 'core.integration.get'
+          ? connection
+          : name === 'core.integration.list'
+            ? { items: [connection], nextCursor: null }
+            : name === 'core.integration.resource.list'
+              ? { resources: [], nextCursor: null }
+              : {
+                  integrationId: 'linear',
+                  resourceId: 'CAN-1',
+                  kind: 'issue',
+                  name: 'Title',
+                  locator: 'https://linear.app/acme/issue/CAN-1/title',
+                  capabilities: [],
+                  updatedAt: '2026-12-19T00:00:00.000Z',
+                  linearIssue: {
+                    description: null,
+                    status: null,
+                    statusType: null,
+                    assignee: null,
+                    assigneeAvatarUrl: null,
+                    project: null,
+                  },
+                  credentialScope: 'daemon-scope',
+                },
+      ),
+    );
+    const dispatcher = mainDispatcher();
+    const scope = { authorityId: 'local-desktop' };
+    await expect(
+      dispatcher.query(
+        'core.integration.get',
+        { scope, integrationId: 'github' },
+        { caller },
+      ),
+    ).resolves.toEqual(connection);
+    await expect(
+      dispatcher.query('core.integration.list', { scope }, { caller }),
+    ).resolves.toEqual({ items: [connection], nextCursor: null });
+    await dispatcher.query(
+      'core.integration.resource.list',
+      {
+        integrationId: 'github',
+        kinds: ['repository'],
+        query: null,
+        cursor: null,
+        limit: 50,
+      },
+      { caller },
+    );
+    await dispatcher.query(
+      'core.integration.resource.get',
+      { integrationId: 'linear', resourceId: 'CAN-1' },
+      { caller },
+    );
+    // The daemon serves its own authority: the forwarded reads carry no scope.
+    expect(query.mock.calls.map(([name, params]) => [name, params])).toEqual([
+      ['core.integration.get', { integrationId: 'github' }],
+      ['core.integration.list', { pageSize: 100 }],
+      [
+        'core.integration.resource.list',
+        {
+          integrationId: 'github',
+          kinds: ['repository'],
+          query: null,
+          cursor: null,
+          limit: 50,
+        },
+      ],
+      [
+        'core.integration.resource.get',
+        { integrationId: 'linear', resourceId: 'CAN-1' },
+      ],
+    ]);
+    expect(mockGet).toHaveBeenCalledWith(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:integration-connections',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: [PEER_GRANT],
+      },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('answers unavailable and reads nothing in process when the daemon cannot serve', async () => {
+    const dispatcher = mainDispatcher();
+    has.mockReturnValue(false);
+    await expect(
+      dispatcher.query('core.integration.list', {}, { caller }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+    latched = true;
+    mockGet.mockClear();
+    await expect(
+      dispatcher.query(
+        'core.integration.get',
+        { integrationId: 'linear' },
+        { caller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(mockGet).not.toHaveBeenCalled();
+    latched = false;
+    mockGet.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    await expect(
+      dispatcher.query(
+        'core.integration.get',
+        { integrationId: 'github-cli' },
+        { caller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('refuses another authority or a target before asking the daemon', async () => {
+    const dispatcher = mainDispatcher();
+    await expect(
+      dispatcher.query(
+        'core.integration.list',
+        { scope: { authorityId: 'remote' } },
+        { caller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    await expect(
+      dispatcher.query(
+        'core.integration.get',
+        {
+          scope: { authorityId: 'local-desktop', targetId: 'worker-2' },
+          integrationId: 'github',
+        },
+        { caller },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('takes the daemon Linear answer as final, asking once', async () => {
+    const notAuthenticated = (): Error =>
+      new OperationError({
+        kind: 'failed_precondition',
+        code: 'core.integration.notAuthenticated',
+        message: 'No working Linear API token is stored.',
+        retry: { kind: 'never' },
+      });
+    const routeOptions: IntegrationConnectionsRouteModule.IntegrationConnectionsRoute =
+      {
+        // The fake client answers whatever `query` is primed with.
+        client: () => Promise.resolve({ query, manifest: { has } } as never),
+        isLatched: () => false,
+        platform: () => 'linux' as const,
+      };
+    const teams: ProtocolCanopyCoreModule.CoreIntegrationResourceListParams = {
+      integrationId: 'linear',
+      kinds: ['team'],
+      query: null,
+      cursor: null,
+      limit: 200,
+    };
+    query.mockRejectedValueOnce(notAuthenticated());
+    await expect(
+      route.listIntegrationResourcesOnDaemon(teams, undefined, routeOptions),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.integration.notAuthenticated' },
+    });
+    query.mockRejectedValueOnce(notAuthenticated());
+    await expect(
+      route.getIntegrationResourceOnDaemon(
+        { integrationId: 'linear', resourceId: 'CAN-1' },
+        undefined,
+        routeOptions,
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.integration.notAuthenticated' },
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('reference-preview:linear-scope routes to core-daemon on darwin/linux/win32 and fails closed as null, unseeded on credentialStale (CAN-9912 L6)', async () => {
+    const stale = (): Error =>
+      new OperationError({
+        kind: 'failed_precondition',
+        code: 'core.integration.linear.credentialStale',
+        message: 'The stored Linear API token must be seeded.',
+        retry: { kind: 'same_request' },
+      });
+    const routeOptions = (
+      platform: 'darwin' | 'linux' | 'win32',
+    ): IntegrationConnectionsRouteModule.IntegrationConnectionsRoute => ({
+      client: () => Promise.resolve({ query, manifest: { has } } as never),
+      isLatched: () => latched,
+      platform: () => platform,
+    });
+
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      query.mockResolvedValueOnce({ scope: `scope-${platform}` });
+      await expect(
+        route.readLinearPreviewScopeOnDaemon(undefined, routeOptions(platform)),
+      ).resolves.toEqual({ scope: `scope-${platform}` });
+    }
+    expect(query).toHaveBeenLastCalledWith(
+      'core.integration.linear.preview.scope',
+      {},
+      expect.anything(),
+    );
+
+    // credentialStale is final: no seed or retry, fails closed as { scope: null }.
+    query.mockReset().mockRejectedValueOnce(stale());
+    await expect(
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('linux')),
+    ).resolves.toEqual({ scope: null });
+    expect(query).toHaveBeenCalledTimes(1);
+
+    // Latched, unadvertising or unreachable daemon fails closed as { scope: null }.
+    latched = true;
+    await expect(
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('darwin')),
+    ).resolves.toEqual({ scope: null });
+    latched = false;
+    has.mockReturnValueOnce(false);
+    await expect(
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('darwin')),
+    ).resolves.toEqual({ scope: null });
+    mockGet.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    await expect(route.readLinearPreviewScopeOnDaemon()).resolves.toEqual({
+      scope: null,
+    });
+  });
+
+  it('reference-preview:linear-issue maps the daemon core.integration.resource.get answers to the legacy results with daemon scope', async () => {
+    const dispatcher = mainDispatcher();
+    query.mockResolvedValueOnce({
+      integrationId: 'linear',
+      resourceId: 'CAN-7',
+      kind: 'issue',
+      name: 'Fix the thing',
+      locator: 'https://linear.app/acme/issue/CAN-7/fix-the-thing',
+      capabilities: [],
+      updatedAt: '2026-12-18T10:00:00.000Z',
+      linearIssue: {
+        description: 'Short',
+        status: 'In Progress',
+        statusType: 'started',
+        assignee: 'Ada',
+        assigneeAvatarUrl: null,
+        project: 'Core',
+      },
+      credentialScope: 'daemon-scope',
+    });
+    await expect(
+      dispatchLinear.readLinearIssueForIpc(dispatcher, caller, {
+        identifier: 'CAN-7',
+        workspaceSlug: 'acme',
+      }),
+    ).resolves.toEqual({
+      status: 'ok',
+      scope: 'daemon-scope',
+      preview: {
+        identifier: 'CAN-7',
+        title: 'Fix the thing',
+        url: 'https://linear.app/acme/issue/CAN-7/fix-the-thing',
+        description: 'Short',
+        status: 'In Progress',
+        statusType: 'started',
+        assignee: 'Ada',
+        assigneeAvatarUrl: null,
+        project: 'Core',
+        updatedAt: '2026-12-18T10:00:00.000Z',
+      },
+    });
+    expect(query).toHaveBeenLastCalledWith(
+      'core.integration.resource.get',
+      { integrationId: 'linear', resourceId: 'CAN-7', workspaceSlug: 'acme' },
+      expect.anything(),
+    );
+
+    const failing = (payload: object): Promise<never> =>
+      Promise.reject(new OperationError(payload as never));
+    query
+      .mockImplementationOnce(() =>
+        failing({
+          kind: 'not_found',
+          code: 'core.integration.resource.notFound',
+          message: 'The Linear credential reaches no such issue.',
+          retry: { kind: 'never' },
+        }),
+      )
+      .mockResolvedValueOnce({ scope: 'daemon-scope' });
+    await expect(
+      dispatchLinear.readLinearIssueForIpc(dispatcher, caller, {
+        identifier: 'CAN-8',
+      }),
+    ).resolves.toEqual({ status: 'unavailable', scope: 'daemon-scope' });
+    query.mockImplementationOnce(() =>
+      failing({
+        kind: 'resource_exhausted',
+        message: 'Linear is rate limiting requests.',
+        retry: { kind: 'same_request', delayMs: 3_000 },
+      }),
+    );
+    await expect(
+      dispatchLinear.readLinearIssueForIpc(dispatcher, caller, {
+        identifier: 'CAN-9',
+      }),
+    ).resolves.toEqual({ status: 'rate-limited', retryAfterMs: 3_000 });
+    // A rejected credential answers disconnected; the daemon already holds the
+    // scope back on its shared preview reader.
+    query.mockImplementation(() =>
+      failing({
+        kind: 'failed_precondition',
+        code: 'core.integration.notAuthenticated',
+        message: 'No working Linear API token is stored.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      dispatchLinear.readLinearIssueForIpc(dispatcher, caller, {
+        identifier: 'CAN-10',
+      }),
+    ).resolves.toEqual({ status: 'disconnected' });
+    // An unreachable daemon fails closed with no in-process reader fallback.
+    has.mockReturnValue(false);
+    query.mockReset();
+    await expect(
+      dispatchLinear.readLinearIssueForIpc(dispatcher, caller, {
+        identifier: 'CAN-11',
+      }),
+    ).resolves.toEqual({ status: 'failed' });
+    await expect(
+      dispatchLinear.readLinearTeamKeysForIpc(dispatcher, caller),
+    ).resolves.toEqual({ status: 'disconnected' });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('reference-preview:linear-teams collects every core.integration.resource.list page from the daemon into one legacy catalog', async () => {
+    const dispatcher = mainDispatcher();
+    const team = (
+      key: string,
+    ): ProtocolCanopyCoreModule.CoreIntegrationResourceListResult['resources'][number] => ({
+      integrationId: 'linear',
+      resourceId: key,
+      kind: 'team',
+      name: key,
+      locator: '',
+      capabilities: [],
+      updatedAt: '2026-12-19T09:00:00.000Z',
+    });
+    query
+      .mockResolvedValueOnce({
+        resources: [team('ABC'), team('CAN')],
+        nextCursor: 'page-2',
+      })
+      .mockResolvedValueOnce({ resources: [team('ZED')], nextCursor: null })
+      .mockResolvedValueOnce({ scope: 'daemon-scope' });
+    await expect(
+      dispatchLinear.readLinearTeamKeysForIpc(dispatcher, caller),
+    ).resolves.toEqual({
+      status: 'ok',
+      scope: 'daemon-scope',
+      keys: ['ABC', 'CAN', 'ZED'],
+      fetchedAt: Date.parse('2026-12-19T09:00:00.000Z'),
+    });
+    expect(query.mock.calls.map(([name, params]) => [name, params])).toEqual([
+      [
+        'core.integration.resource.list',
+        {
+          integrationId: 'linear',
+          kinds: ['team'],
+          query: null,
+          cursor: null,
+          limit: 200,
+        },
+      ],
+      [
+        'core.integration.resource.list',
+        {
+          integrationId: 'linear',
+          kinds: ['team'],
+          query: null,
+          cursor: 'page-2',
+          limit: 200,
+        },
+      ],
+      ['core.integration.linear.preview.scope', {}],
+    ]);
+    query
+      .mockImplementationOnce(() =>
+        Promise.reject(
+          new OperationError({
+            kind: 'resource_exhausted',
+            message: 'Linear is rate limiting requests.',
+            retry: { kind: 'same_request', delayMs: 60_000 },
+          }),
+        ),
+      )
+      .mockResolvedValueOnce({ scope: 'daemon-scope' });
+    await expect(
+      dispatchLinear.readLinearTeamKeysForIpc(dispatcher, caller),
+    ).resolves.toEqual({
+      status: 'rate-limited',
+      scope: 'daemon-scope',
+      retryAfterMs: 60_000,
+    });
+    query
+      .mockResolvedValueOnce({ resources: [], nextCursor: null })
+      .mockResolvedValueOnce({ scope: null });
+    await expect(
+      dispatchLinear.readLinearTeamKeysForIpc(dispatcher, caller),
+    ).resolves.toEqual({ status: 'disconnected' });
+  });
+});
+
 const emptyClaudeModsModule = (): object => ({});
 
 /**
@@ -8013,6 +8552,10 @@ registerDaemonCommandSpoolRouteSuite();
 // CAN-9909: provider-usage monotonic fencing and source-timeout recovery.
 registerDaemonProviderUsageFollowupSuite();
 
+// CAN-9909 (Option A): the seven copilot-connection:* channels on a real
+// core-daemon, with the Copilot vault pilot off.
+registerDaemonCopilotConnectionGoldenSuite();
+
 // Kept last in the file: it mocks the Cloud config and Settings modules.
 // CAN-9905: a candidate Cloud API key validates on core-daemon when its Cloud
 // is main's own, and the daemon's account status maps back to the Settings
@@ -8023,10 +8566,8 @@ describe('Cloud key validate route (CAN-9905)', () => {
   const filesContext = jest.fn<Promise<unknown>, []>();
   const query = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
   const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
-  const mainProbe = jest.fn<
-    Promise<{ legacy: unknown; outcome: unknown }>,
-    [unknown, unknown]
-  >();
+  // Main's key resolution (ipc/settings.ts): the candidate, else the stored key.
+  const resolveKey = jest.fn<Promise<unknown>, [string | undefined]>();
   let routeSelected = true;
   let latched = false;
   let anotherBuild = false;
@@ -8038,11 +8579,13 @@ describe('Cloud key validate route (CAN-9905)', () => {
     'core.integration.credential.validate',
   ]);
   let adapter: typeof CoreIntegrationAdapterModule;
-  let route: typeof CloudEndpointRouteModule;
+  let route: typeof CloudKeyValidateRouteModule;
   let validateThroughCore: typeof CredentialValidateDispatchModule.validateCanopyCloudApiKeyThroughCore;
   let createDispatcher: typeof DelegationControlCoreRuntime.createCanopyDispatcher;
   let CORE_INSTRUCTIONS: typeof ProtocolCanopyCoreModule.CORE_INTEGRATION_INSTRUCTIONS;
-  const MAIN_STATUS = { authenticated: false, error: 'main probe' };
+  const STORED_KEY = 'csk_stored';
+  const UNAVAILABLE = { authenticated: false, error: 'check unavailable' };
+  const NO_CLOUD = { authenticated: false, error: 'no Cloud' };
 
   beforeAll(async () => {
     await jest.isolateModulesAsync(async () => {
@@ -8071,18 +8614,18 @@ describe('Cloud key validate route (CAN-9905)', () => {
         },
       }));
       jest.doMock('../../ipc/settings', () => ({
-        probeCanopyCloudApiKey: (
-          secret: unknown,
-          signal: unknown,
-        ): Promise<{ legacy: unknown; outcome: unknown }> =>
-          mainProbe(secret, signal),
+        resolveCanopyCloudKeyForDaemonProbe: (
+          secret: string | undefined,
+        ): Promise<unknown> => resolveKey(secret),
+        canopyCloudKeyCheckUnavailableStatus: (): unknown => UNAVAILABLE,
       }));
       ({ createCanopyDispatcher: createDispatcher } =
         await import('@canopy/core-runtime'));
       ({ CORE_INTEGRATION_INSTRUCTIONS: CORE_INSTRUCTIONS } =
         await import('@canopy/protocol/canopy-core'));
       adapter = await import('../core-integration-adapter');
-      route = await import('../../canopy-cloud/daemon-cloud-endpoint-route');
+      route =
+        await import('../../canopy-cloud/daemon-cloud-key-validate-route');
       ({ validateCanopyCloudApiKeyThroughCore: validateThroughCore } =
         await import('../credential-validate-dispatch'));
     });
@@ -8126,13 +8669,17 @@ describe('Cloud key validate route (CAN-9905)', () => {
         instruction,
       },
     });
-    mainProbe.mockReset().mockResolvedValue({
-      legacy: MAIN_STATUS,
-      outcome: {
-        kind: 'verdict',
-        verdict: { valid: false, errorKind: 'unreachable' },
-      },
-    });
+    resolveKey.mockReset().mockImplementation((secret) =>
+      Promise.resolve(
+        cloud === null
+          ? {
+              kind: 'answer',
+              legacy: NO_CLOUD,
+              outcome: { kind: 'not-configured', cause: new Error('no') },
+            }
+          : { kind: 'key', apiKey: secret ?? STORED_KEY, expected: cloud },
+      ),
+    );
   }
   beforeEach(reset);
   afterEach(() => {
@@ -8217,7 +8764,7 @@ describe('Cloud key validate route (CAN-9905)', () => {
     };
     expect(status).toEqual(expected);
     expect(Object.keys(status as object)).toEqual(Object.keys(expected));
-    expect(mainProbe).not.toHaveBeenCalled();
+    expect(resolveKey).toHaveBeenCalledWith('csk_candidate');
     expect(get).toHaveBeenCalledWith(
       {
         principalId: 'local-desktop-user',
@@ -8351,12 +8898,41 @@ describe('Cloud key validate route (CAN-9905)', () => {
     expect(Object.keys(status as object)).toEqual(Object.keys(expected));
   });
 
-  it('probes in main, after only the calls each case reaches, whenever the daemon cannot answer', async () => {
+  it('sends the stored key main resolves to the daemon, as it does a candidate', async () => {
+    instruction.mockResolvedValueOnce({
+      valid: false,
+      errorKind: 'unauthorized',
+      cloudStatus: {
+        capabilities: [],
+        account: null,
+        credentialRejected: true,
+        error: 'Invalid API key',
+      },
+    });
+    const status = (await validate(undefined)) as { error: string };
+    expect(status.error).toBe('Invalid API key');
+    expect(resolveKey).toHaveBeenCalledWith(undefined);
+    expect(instruction.mock.calls[0]?.slice(0, 2)).toEqual([
+      'core.integration.credential.validate',
+      {
+        credentialKind: 'canopyCloud.apiKey',
+        secret: STORED_KEY,
+        includeCloudStatus: true,
+      },
+    ]);
+  });
+
+  it('answers what needs no request in main, without the daemon', async () => {
+    cloud = null;
+    await expect(validate('k')).resolves.toEqual(NO_CLOUD);
+    expect(get).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('reports the check unavailable, after only the calls each case reaches, and never probes in main', async () => {
     const down = (): Promise<never> => Promise.reject(new Error('down'));
     // [label, arrange, secret, endpoint reads, validate calls]
     const cases: [string, () => void, string | undefined, number, number][] = [
-      ['stored key', () => undefined, undefined, 0, 0],
-      ['no Cloud', () => void (cloud = null), 'k', 0, 0],
       ['route off', () => void (routeSelected = false), 'k', 0, 0],
       ['latched health', () => void (latched = true), 'k', 0, 0],
       ['files outage', () => filesContext.mockImplementation(down), 'k', 0, 0],
@@ -8415,10 +8991,10 @@ describe('Cloud key validate route (CAN-9905)', () => {
     for (const [label, arrange, secret, reads, sends] of cases) {
       reset();
       arrange();
-      await expect(validate(secret)).resolves.toEqual(MAIN_STATUS);
+      await expect(validate(secret)).resolves.toEqual(UNAVAILABLE);
       expect([
         label,
-        mainProbe.mock.calls.length,
+        resolveKey.mock.calls.length,
         query.mock.calls.length,
         instruction.mock.calls.length,
       ]).toEqual([label, 1, reads, sends]);
@@ -8434,42 +9010,45 @@ describe('Cloud key validate route (CAN-9905)', () => {
       'csk_candidate',
       new AbortController().signal,
     );
-    expect(answer).toBeNull();
+    expect(answer).toEqual({ unavailable: 'not_offered' });
     expect(get).toHaveBeenCalledTimes(1);
     expect(query).not.toHaveBeenCalled();
     expect(instruction).not.toHaveBeenCalled();
-    // Settings falls back to main's own probe of the candidate.
+    // Settings reports the check unavailable; main never probes the key.
     reset();
     revision = undefined;
-    await expect(validate('csk_candidate')).resolves.toEqual(MAIN_STATUS);
-    expect(mainProbe).toHaveBeenCalledWith('csk_candidate', expect.anything());
+    await expect(validate('csk_candidate')).resolves.toEqual(UNAVAILABLE);
     expect(instruction).not.toHaveBeenCalled();
     expect(
       JSON.stringify([query.mock.calls, instruction.mock.calls]),
     ).not.toContain('csk_candidate');
   });
 
-  it('falls back to main when attaching to the daemon outlasts the deadline', async () => {
+  it('reports the check unavailable when attaching to the daemon outlasts the deadline', async () => {
     jest.useFakeTimers();
     get.mockImplementation(() => new Promise<never>(() => undefined));
-    const settled = validate('k');
+    let answered = false;
+    const settled = validate('k').finally(() => {
+      answered = true;
+    });
     await jest.advanceTimersByTimeAsync(
       route.DAEMON_CLOUD_KEY_VALIDATE_DEADLINE_MS - 1,
     );
-    expect(mainProbe).not.toHaveBeenCalled();
+    expect(answered).toBe(false);
     await jest.advanceTimersByTimeAsync(1);
-    await expect(settled).resolves.toEqual(MAIN_STATUS);
-    expect(mainProbe).toHaveBeenCalledTimes(1);
+    await expect(settled).resolves.toEqual(UNAVAILABLE);
     expect(instruction).not.toHaveBeenCalled();
   });
 
   it('rejects a call cancelled during the daemon check without probing in main', async () => {
+    // With the write grant, so each call reaches the handler and is
+    // cancelled there rather than refused before it.
     const caller = {
       principalId: 'local-desktop-user',
       clientInstanceId: 'renderer:settings',
       authorityId: 'local',
       interfaceKind: 'desktop' as const,
-      grants: [],
+      grants: ['core.integration.write' as const],
     };
     const params = {
       credentialKind: 'canopyCloud.apiKey' as const,
@@ -8507,10 +9086,12 @@ describe('Cloud key validate route (CAN-9905)', () => {
         { caller, signal: sending.signal },
       ),
     ).rejects.toBeDefined();
-    expect(mainProbe).not.toHaveBeenCalled();
+    expect(instruction).toHaveBeenCalledTimes(1);
   });
 });
 
+import { registerDaemonCloudSignInRouteSuite } from './daemon-cloud-sign-in-route-suite';
+registerDaemonCloudSignInRouteSuite();
 import { registerLinearIssueSearchRouteSuite } from './daemon-linear-issue-search-route-suite';
 registerLinearIssueSearchRouteSuite();
 registerDaemonTelemetrySyncRouteSuite();
@@ -8518,6 +9099,8 @@ registerDaemonTerminalProfileRouteSuite();
 registerDaemonWorkspaceAccRouteSuite();
 import { registerDaemonSplitPrMapRouteSuite } from './daemon-split-pr-map-route-suite';
 registerDaemonSplitPrMapRouteSuite();
+import { registerDaemonPrWorktreeStatusRouteSuite } from './daemon-pr-worktree-status-route-suite';
+registerDaemonPrWorktreeStatusRouteSuite();
 
 describe('worktree panel layout daemon route, IPC, persistence facade, and fork (CAN-9905)', () => {
   const SAMPLE_LAYOUT = {

@@ -20,27 +20,31 @@
  * class could pass at that mode, so Read-only and an unreadable mode read no
  * files and run no git.
  */
-import { createHash } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from 'node:path';
+  asStoredCall,
+  botApprovalContextKey,
+  botCallFingerprint,
+  BOT_MODE_MATRIX,
+  BOT_MODE_SHELL_ROW,
+  classifyBotNativeTool,
+  refusalMessage,
+  storedNativeCall,
+  type BotModeRefusalReason,
+} from '@canopy/core-runtime/node/bots/tool-mode';
+export {
+  botApprovalContextKey,
+  botCallFingerprint,
+  BOT_MODE_MATRIX,
+  BOT_MODE_SHELL_ROW,
+  classifyBotNativeTool,
+  type BotModeRefusalReason,
+};
 import { BRAND } from '@canopy/brand/current';
-import { botApprovalClassPhrase } from '@canopy/protocol/bots/bot-approval-phrases';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import {
   APP_ADVISOR_TOOL_ENTRIES,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
-import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
-import { BOT_MODE_REQUEST_TOOL } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
   type CanopyInjectedToolKey,
@@ -77,10 +81,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { parseBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { projectIdForBotId, type BotId } from '@canopy/protocol/chat-targets';
-import {
-  PERSONAL_WORKSPACE_CONTEXT,
-  type WorkspaceContext,
-} from '@canopy/protocol/workspace-context';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { BOT_MODE_LABELS } from '../bots/bot-mode-instructions';
 import {
   requestHoldsEgress,
@@ -107,43 +108,6 @@ export type BotModeDecision = 'allowed' | 'needs_approval' | 'blocked';
 const ALLOW = 'allowed';
 const ASK = 'needs_approval';
 const BLOCK = 'blocked';
-
-function row(
-  readOnly: BotModeDecision,
-  asksFirst: BotModeDecision,
-  decidesSmallThings: BotModeDecision,
-): Readonly<Record<BotMode, BotModeDecision>> {
-  return Object.freeze({
-    'read-only': readOnly,
-    'asks-first': asksFirst,
-    'decides-small-things': decidesSmallThings,
-    autopilot: ALLOW,
-  });
-}
-
-/**
- * What each mode does with each class (CAN-10150). Autopilot allows every
- * class. `shell` is the one seam for S4 (CAN-10155): until it supplies its
- * decision by argument, arbitrary commands run only on Autopilot.
- */
-export const BOT_MODE_MATRIX: Readonly<
-  Record<BotActionClassification, Readonly<Record<BotMode, BotModeDecision>>>
-> = Object.freeze({
-  read: row(ALLOW, ALLOW, ALLOW),
-  'local-change': row(BLOCK, ASK, ALLOW),
-  external: row(BLOCK, ASK, ALLOW),
-  merge: row(BLOCK, ASK, ASK),
-  'send-message': row(BLOCK, ASK, ASK),
-  'share-settings-delete': row(BLOCK, ASK, ASK),
-  shell: row(BLOCK, BLOCK, BLOCK),
-  unclassified: row(BLOCK, BLOCK, BLOCK),
-});
-
-/**
- * The `shell` row while shell enforcement is on (CAN-10155): every shell call
- * below Autopilot needs the person's approval, and Read-only blocks it.
- */
-export const BOT_MODE_SHELL_ROW = row(BLOCK, ASK, ASK);
 
 /**
  * "Always allow" for one Bot and one action in one workspace context
@@ -222,8 +186,12 @@ export interface BotModeGateDeps {
    * not a Bot's, and for an unknown, deleted or archived Bot.
    */
   readonly resolveActingBot: (projectId: string) => Promise<BotId>;
-  /** The workspace context selected now: the one the mode badge reads. */
-  readonly readContext: () => Promise<WorkspaceContext>;
+  /**
+   * The context `botId`'s own turn reads its mode, Always allow and approval
+   * key in (CAN-10681 rule G): its decided scope, else, and with no acting
+   * Bot, the workspace context selected now.
+   */
+  readonly readContext: (botId: BotId | null) => Promise<WorkspaceContext>;
   readonly readMode: (
     botId: BotId,
     context: WorkspaceContext,
@@ -253,6 +221,16 @@ export interface BotModeGateDeps {
     chat: TurnOriginsChat,
   ) => Promise<ApprovalMode | null>;
   /**
+   * Whether a chat that is not a Bot's is saved at Full access while its
+   * live entry says less and no switch is in flight, read only to word a
+   * refusal there: the refusal then says the grant couldn't be confirmed
+   * instead of asking for it. Never a grant. A narrower live mode a switch
+   * or a session cap explains is not this. Absent: never.
+   */
+  readonly isFullAccessUnconfirmed?: (
+    chat: TurnOriginsChat,
+  ) => Promise<boolean>;
+  /**
    * The access mode the turn a send starts will run at: the chat's saved
    * mode, bounded by its live and pending mode and narrowed by the send and
    * what it was admitted against. For checks made before the turn's
@@ -270,12 +248,10 @@ const DEFAULT_DEPS: BotModeGateDeps = {
     (await import('../bots/bot-services-runtime')).assertBotTurnHomeAvailable(
       projectId,
     ),
-  readContext: async () =>
-    (
-      await import('../lib/workspace-context-service')
-    ).getWorkspaceScopingContext() ?? PERSONAL_WORKSPACE_CONTEXT,
+  readContext: async (botId) =>
+    (await import('../bots/bot-owner-scope')).readBotModeContext(botId),
   readMode: async (botId, context) =>
-    (await import('../bots/bot-mode')).getEffectiveBotMode(botId, context),
+    (await import('../bots/bot-owner-scope')).readBotModeNoLift(botId, context),
   exceptions: botModeExceptionsFrom(async () =>
     (await import('../lib/daemon-bots-route')).listBotModeExceptionsInDaemon(),
   ),
@@ -304,12 +280,51 @@ const DEFAULT_DEPS: BotModeGateDeps = {
     (await import('../bots/bot-mode-origins')).readTurnBotModeOrigins(chat),
   readTabHoldsEgress: async (chat) =>
     (await import('../bots/bot-mode-origins')).readTabHoldsEgress(chat),
-  readChatAccessMode: async ({ projectId, worktreeId, chatId }) => {
+  readChatAccessMode: async (chat) => {
+    const { projectId, worktreeId, chatId } = chat;
     const live = await import('../approvals/live-approval-modes');
-    const mode = live.getLiveApprovalMode(projectId, worktreeId, chatId);
+    // Every send and every switch writes the live entry, so a chat has none
+    // only while nothing in this run of the app has applied its mode: a
+    // terminal restored with its saved mode, or a chat no turn has run in
+    // since launch. Either runs at its saved mode. A switch writes its
+    // pending mode before anything else, so while one is in flight the live
+    // entry (or none) decides, and a widening never applies before it
+    // lands; a narrowing also writes the live entry at once. The result is
+    // still bounded by a pending narrowing and the session's applied mode.
+    const mode =
+      live.getLiveApprovalMode(projectId, worktreeId, chatId) ??
+      (live.getPendingApprovalMode(projectId, worktreeId, chatId) === undefined
+        ? await readSavedChatApprovalMode(chat)
+        : undefined);
     return mode === undefined
       ? null
       : live.callerBoundingApprovalMode(projectId, worktreeId, chatId, mode);
+  },
+  isFullAccessUnconfirmed: async (chat) => {
+    const { projectId, worktreeId, chatId } = chat;
+    const live = await import('../approvals/live-approval-modes');
+    // Every live, pending and saved approval change advances this revision,
+    // so a refused call an agent retries reads nothing again until one does.
+    const revision = live.getApprovalAuthorityRevision();
+    const key = `${projectId}:${worktreeId}:${chatId}`;
+    const known = unconfirmedByChat.get(key);
+    if (known?.revision === revision) return known.unconfirmed;
+    const liveMode = live.getLiveApprovalMode(projectId, worktreeId, chatId);
+    // A switch in flight, no entry (the saved mode was read already), or a
+    // Full access entry the session's cap narrowed: none is unconfirmed.
+    const unconfirmed =
+      live.getPendingApprovalMode(projectId, worktreeId, chatId) ===
+        undefined &&
+      liveMode !== undefined &&
+      liveMode !== 'full-access' &&
+      (await readSavedChatApprovalMode(chat)) === 'full-access';
+    // A change during the read leaves the result unremembered.
+    if (live.getApprovalAuthorityRevision() === revision) {
+      rememberUnconfirmed(key, revision, unconfirmed);
+      if (unconfirmed && liveMode !== undefined)
+        reportUnconfirmedFullAccess(chat, liveMode);
+    }
+    return unconfirmed;
   },
   readSendAccessMode: async (request) =>
     (
@@ -318,6 +333,67 @@ const DEFAULT_DEPS: BotModeGateDeps = {
       ).resolveChatTurnApprovalAuthority(request, { checkAdmission: false })
     ).approvalMode,
 };
+
+/**
+ * A chat's saved access mode, or its default when it has none; undefined
+ * when its tab isn't found. A read that fails rejects.
+ */
+async function readSavedChatApprovalMode({
+  projectId,
+  worktreeId,
+  chatId,
+}: TurnOriginsChat): Promise<ApprovalMode | undefined> {
+  const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
+  const tab = (
+    await readChatTabsFile(projectId, worktreeId, { chatIds: [chatId] })
+  ).tabs.find((candidate) => candidate.id === chatId);
+  if (tab === undefined) return undefined;
+  const { resolvePersistedApprovalMode } =
+    await import('../lib/approval-mode-resolution');
+  return resolvePersistedApprovalMode(projectId, worktreeId, tab.approvalMode);
+}
+
+/**
+ * Each chat's last unconfirmed Full access answer, at the approval
+ * authority revision it was read at; the oldest chat is dropped first.
+ */
+const unconfirmedByChat = new Map<
+  string,
+  { readonly revision: number; readonly unconfirmed: boolean }
+>();
+const MAX_UNCONFIRMED_CHATS = 256;
+
+function rememberUnconfirmed(
+  key: string,
+  revision: number,
+  unconfirmed: boolean,
+): void {
+  unconfirmedByChat.delete(key);
+  unconfirmedByChat.set(key, { revision, unconfirmed });
+  if (unconfirmedByChat.size > MAX_UNCONFIRMED_CHATS) {
+    const oldest = unconfirmedByChat.keys().next().value;
+    if (oldest !== undefined) unconfirmedByChat.delete(oldest);
+  }
+}
+
+/**
+ * Logs that a chat saved at Full access was limited because its live mode
+ * said less. Called once per chat per approval authority revision, when
+ * that answer is first read.
+ */
+function reportUnconfirmedFullAccess(
+  { projectId, worktreeId, chatId }: TurnOriginsChat,
+  liveMode: ApprovalMode,
+): void {
+  void import('../lib/main-process-logging')
+    .then(({ logMainProcessWarn }) =>
+      logMainProcessWarn(
+        '[bot-mode] A chat saved at Full access was limited by the Bots that started its turn',
+        { projectId, worktreeId, chatId, liveMode },
+      ),
+    )
+    .catch(() => undefined);
+}
 
 /**
  * Whether the turn `request` starts will run at Full access (a harness
@@ -359,7 +435,7 @@ export async function botModeCapsStartedChat(
         chatId: caller.chatId,
       },
       botId,
-      await deps.readContext(),
+      await deps.readContext(botId),
       deps,
     );
     return effective !== null && effective.mode !== 'autopilot';
@@ -409,6 +485,36 @@ async function isChatOnFullAccess(
   }
 }
 
+/**
+ * Whether a chat that is not a Bot's has an unconfirmed Full access grant
+ * ({@link BotModeGateDeps.isFullAccessUnconfirmed}), for wording its
+ * refusal only. One that can't be read has none.
+ */
+async function hasUnconfirmedFullAccess(
+  chat: Partial<TurnOriginsChat>,
+  deps: BotModeGateDeps,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId } = chat;
+  if (
+    deps.isFullAccessUnconfirmed === undefined ||
+    projectId === undefined ||
+    worktreeId === undefined ||
+    chatId === undefined
+  )
+    return false;
+  try {
+    return (
+      (await deps.isFullAccessUnconfirmed({
+        projectId,
+        worktreeId,
+        chatId,
+      })) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const DEFAULT_BOT_MODE_GATE_DEPS: BotModeGateDeps = DEFAULT_DEPS;
 
 /**
@@ -419,20 +525,6 @@ export const DEFAULT_BOT_MODE_GATE_DEPS: BotModeGateDeps = DEFAULT_DEPS;
 export type BotPlanSource = () => Promise<
   { readonly ok: true; readonly plan: BotActionPlan } | { readonly ok: false }
 >;
-
-export type BotModeRefusalReason =
-  | 'blocked'
-  /** No request can be made from here (CAN-10415 R7). */
-  | 'needs_approval'
-  | 'unclassified'
-  | 'mode_unavailable'
-  /** CAN-10157: the call waits for the person's answer. */
-  | 'awaiting_approval'
-  /** CAN-10157: approved; RunApprovedAction runs the stored call. */
-  | 'approved_use_run'
-  | 'declined'
-  /** CAN-10157: the request couldn't be saved or read. */
-  | 'approval_unavailable';
 
 export interface BotModeRefusal {
   readonly ok: false;
@@ -456,26 +548,6 @@ export interface BotModeRefusal {
 }
 
 /**
- * One fixed sentence per reason, built only from the mode's label, the
- * closed class phrase table and a store-generated approval id. `carried`
- * (CAN-10162): the mode that decided is a Bot's that started this work.
- */
-function refusalMessage(
-  reason: BotModeRefusalReason,
-  mode: BotMode | null,
-  actionClass: BotActionClassification = 'unclassified',
-  approvalId = '',
-  carried = false,
-): string {
-  const text = ownRefusalMessage(reason, mode, actionClass, approvalId);
-  return carried
-    ? text
-        .replace('This Bot is on', 'This work is limited to')
-        .replace("This Bot's mode", 'The mode of a Bot that started this work')
-    : text;
-}
-
-/**
  * What lifts a Bot's limit on a chat that is not a Bot's: a higher mode on
  * the Bot that started the work, or the chat's own Full access, which also
  * skips every approval and safety rule in the chat, so it comes second.
@@ -492,10 +564,22 @@ const CHAT_FLOOR =
   "The Bots that started this work couldn't be read, so only reads are allowed now.";
 
 /**
- * How a refusal in a chat that is not a Bot's reads: `floor` when the Bots
- * that started its turn couldn't be read, so no Bot's mode is to blame.
+ * The refusal in a chat saved at Full access whose live mode says less for
+ * no reason a switch or a session cap explains: asking for Full access
+ * would send the person in circles, so it names the switch that applies the
+ * saved grant again. Only for a limit, never for a mode that can't be read.
  */
-type ChatRefusalVoice = 'chat' | 'floor';
+const CHAT_UNCONFIRMED =
+  "This chat is set to Full access, but that couldn't be confirmed for this call, so the Bots that started this work still limit it. The call didn't run. To apply Full access again, the person can switch this chat to another access mode and back to Full access.";
+
+/**
+ * How a refusal in a chat that is not a Bot's reads: `floor` when the Bots
+ * that started its turn couldn't be read, so no Bot's mode is to blame, and
+ * `unconfirmed` when the chat's Full access grant couldn't be confirmed
+ * ({@link BotModeGateDeps.isFullAccessUnconfirmed}). Any other refusal in an
+ * unconfirmed chat reads as its turn would have otherwise: floored or not.
+ */
+type ChatRefusalVoice = 'chat' | 'floor' | 'unconfirmed';
 
 /**
  * The refusal in a chat that is not a Bot's, whose turn a Bot started
@@ -507,14 +591,14 @@ function chatRefusalMessage(
   mode: BotMode | null,
   actionClass: BotActionClassification,
   approvalId = '',
-  floored = false,
+  voice: ChatRefusalVoice = 'chat',
 ): string {
-  if (
-    floored &&
-    (reason === 'blocked' ||
-      reason === 'needs_approval' ||
-      reason === 'unclassified')
-  )
+  const limits =
+    reason === 'blocked' ||
+    reason === 'needs_approval' ||
+    reason === 'unclassified';
+  if (voice === 'unconfirmed' && limits) return CHAT_UNCONFIRMED;
+  if (voice === 'floor' && limits)
     return `${CHAT_FLOOR} The call didn't run. ${CHAT_FLOOR_LIFT}`;
   const limited =
     mode === null
@@ -531,34 +615,6 @@ function chatRefusalMessage(
       return `The mode of a Bot that started this work couldn't be read, so only reads are allowed now. The call didn't run. ${CHAT_LIFT}`;
     default:
       return refusalMessage(reason, mode, actionClass, approvalId, true);
-  }
-}
-
-function ownRefusalMessage(
-  reason: BotModeRefusalReason,
-  mode: BotMode | null,
-  actionClass: BotActionClassification,
-  approvalId: string,
-): string {
-  const label = mode === null ? '' : BOT_MODE_LABELS[mode];
-  const phrase = botApprovalClassPhrase(actionClass);
-  switch (reason) {
-    case 'awaiting_approval':
-      return `This Bot is on ${label}, so ${phrase} waits for the person's approval. Don't retry it or work around it; continue with work that doesn't depend on it, or end your turn. You'll get a message when they answer.`;
-    case 'approved_use_run':
-      return `The person approved ${phrase}. Call RunApprovedAction with approvalId ${approvalId} to run it once; this call didn't run.`;
-    case 'declined':
-      return `The person declined ${phrase}. Don't retry it; continue without it.`;
-    case 'approval_unavailable':
-      return `This Bot is on ${label}, so ${phrase} needs the person's approval, and the request couldn't be saved. The call didn't run; check the current state before retrying.`;
-    case 'blocked':
-      return `This Bot is on ${label}, which doesn't allow this action. The call didn't run.`;
-    case 'needs_approval':
-      return `This Bot is on ${label}, so this action needs the person's approval, and it can't be requested from here. The call didn't run; continue without it, or ask the person to do it or to change the Bot's mode.`;
-    case 'unclassified':
-      return `This Bot is on ${label}, and this action is allowed only on Autopilot. The call didn't run.`;
-    case 'mode_unavailable':
-      return "This Bot's mode couldn't be read, so only reads are allowed now. The call didn't run.";
   }
 }
 
@@ -819,7 +875,7 @@ function refusal(
               mode,
               actionClass,
               approvalId,
-              chatVoice === 'floor',
+              chatVoice,
             ),
     },
   };
@@ -1011,7 +1067,8 @@ export async function botModeStepRefusal(
     mode = 'read-only';
   else {
     try {
-      const contexts = [await deps.readContext()];
+      // No acting Bot: the selected context, with the run's owner context.
+      const contexts = [await deps.readContext(null)];
       if (ownerContext !== null) contexts.push(ownerContext);
       for (const context of contexts)
         for (const origin of parsed.origins) {
@@ -1106,7 +1163,7 @@ export async function botModeBlocksHeldSend(
   if (parsed.kind === 'set')
     for (const origin of parsed.origins) bots.add(origin);
   try {
-    const context = await deps.readContext();
+    const context = await deps.readContext(botId);
     let mode: BotMode = 'autopilot';
     for (const bot of bots) {
       const read = await readOriginMode(bot, context, deps);
@@ -1247,11 +1304,12 @@ async function decideBotClass(
   if (inChat && (await isChatOnFullAccess(chat, deps))) return null;
   let carried = false;
   let floored = false;
-  const refuse = (
+  // The saved mode is read only once a refusal in such a chat is certain.
+  const refuse = async (
     reason: BotModeRefusalReason,
     mode: BotMode | null,
     approvalId?: string,
-  ): BotModeRefusal =>
+  ): Promise<BotModeRefusal> =>
     refusal(
       reason,
       mode,
@@ -1259,7 +1317,13 @@ async function decideBotClass(
       actionKey,
       approvalId,
       carried,
-      inChat ? (floored ? 'floor' : 'chat') : undefined,
+      !inChat
+        ? undefined
+        : (await hasUnconfirmedFullAccess(chat, deps))
+          ? 'unconfirmed'
+          : floored
+            ? 'floor'
+            : 'chat',
     );
   let botId: BotId | null = null;
   let context: WorkspaceContext;
@@ -1273,7 +1337,7 @@ async function decideBotClass(
       if (origins.kind === 'set' && origins.origins.length === 0) return null;
       decided = { projectId: chat.projectId, origins };
     } else botId = await deps.resolveActingBot(chat.projectId);
-    context = await deps.readContext();
+    context = await deps.readContext(botId);
     effective = await readCarriedBotMode(decided, botId, context, deps);
   } catch (error) {
     carried = error instanceof BotModeOriginUnavailable;
@@ -1346,34 +1410,6 @@ export function botModeAllowsGrant(
   return BOT_MODE_MATRIX[actionClass][mode] !== BLOCK;
 }
 
-function sha256(value: unknown): string {
-  return createHash('sha256').update(stableStringify(value)).digest('hex');
-}
-
-/**
- * R4: the chat and context a grant applies in. Computed only from main's
- * own sources (the route's destination, the selected workspace context and
- * the signed-in account), never from call input.
- */
-export function botApprovalContextKey(
-  botId: BotId,
-  chat: BotChat,
-  context: WorkspaceContext,
-  accountId: string | null,
-): string {
-  return sha256({
-    botId,
-    projectId: chat.projectId,
-    worktreeId: chat.worktreeId,
-    chatId: chat.chatId,
-    context:
-      context.kind === 'organization'
-        ? { kind: context.kind, organizationId: context.organizationId }
-        : { kind: context.kind },
-    accountId,
-  });
-}
-
 /**
  * R3: the call a grant runs, as JSON. A dispatched action is its parsed
  * action with worktree names pinned to ids (no requestId or
@@ -1393,50 +1429,6 @@ async function storedCall(
     value = { action };
   }
   return asStoredCall(value);
-}
-
-/** Through JSON once, as the store keeps it; the schema bounds its size. */
-function asStoredCall(value: unknown): BotApprovalRequest['call'] {
-  const json = JSON.stringify(value);
-  if (json === undefined) throw new Error('call is not JSON');
-  return BotApprovalRequestSchema.shape.call.parse(JSON.parse(json));
-}
-
-/**
- * Free-text fields a model writes anew on each try of the same native call
- * (CAN-10415 R2): left out of its stored call, so a retry matches its grant.
- * None of them changes what runs.
- */
-const NATIVE_FREE_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> =
-  Object.freeze({ Bash: ['description'], PowerShell: ['description'] });
-
-/** R2: a native or MCP call's stored call: its input, less free text. */
-function storedNativeCall(
-  toolName: string,
-  toolInput: unknown,
-): BotApprovalRequest['call'] {
-  const dropped = hasOwn(NATIVE_FREE_TEXT_FIELDS, toolName)
-    ? NATIVE_FREE_TEXT_FIELDS[toolName]
-    : [];
-  const value =
-    typeof toolInput === 'object' &&
-    toolInput !== null &&
-    !Array.isArray(toolInput)
-      ? Object.fromEntries(
-          Object.entries(toolInput).filter(
-            ([field]) => !dropped.includes(field),
-          ),
-        )
-      : (toolInput ?? {});
-  return asStoredCall(value);
-}
-
-/**
- * R3: the hash a request and its grant are matched by. `key` is a Canopy
- * tool key, or a native call's tool name (CAN-10415).
- */
-export function botCallFingerprint(key: string, storedArgs: unknown): string {
-  return sha256({ toolKey: key, args: storedArgs });
 }
 
 type HeldReason =
@@ -1550,6 +1542,16 @@ function isShellEnforced(deps: BotModeGateDeps): boolean {
 }
 
 /**
+ * Whether Bot modes check a worktree chat's terminal tool calls at all: the
+ * Bot modes shell switch. Off, {@link botModeToolRefusal} returns null at
+ * once for a chat outside a Bot's project. A daemon-owned Claude terminal
+ * reads it per prompt and asks the gate only while it is on (CAN-9905).
+ */
+export function botModeGovernsTerminalTurns(): boolean {
+  return switchOn(() => isShellEnforced(DEFAULT_DEPS));
+}
+
+/**
  * How a caller {@link turnDecides} names `'bot'` or `'turn'` is decided: by
  * its Bot, or for a declared chat turn outside a Bot's project (CAN-10162
  * C4) by the Bots that started its turn only. A `'none'` caller never gets
@@ -1566,123 +1568,12 @@ function isEmptyOrigins(origins: TurnBotModeOrigins): boolean {
   return origins.kind === 'set' && origins.origins.length === 0;
 }
 
-const NATIVE_TOOL_CLASSES: Readonly<Record<string, BotActionClassification>> =
-  Object.freeze({
-    Read: 'read',
-    Grep: 'read',
-    Glob: 'read',
-    LS: 'read',
-    NotebookRead: 'read',
-    TodoWrite: 'read',
-    TaskCreate: 'read',
-    TaskList: 'read',
-    TaskGet: 'read',
-    TaskUpdate: 'read',
-    ToolSearch: 'read',
-    AskUserQuestion: 'read',
-    BashOutput: 'read',
-    TaskOutput: 'read',
-    ExitPlanMode: 'read',
-    EnterPlanMode: 'read',
-    Agent: 'read',
-    Task: 'read',
-    WebSearch: 'read',
-    CronList: 'read',
-    ListMcpResourcesTool: 'read',
-    ReadMcpResourceTool: 'read',
-    KillShell: 'local-change',
-    KillBash: 'local-change',
-    TaskStop: 'local-change',
-    Bash: 'shell',
-    PowerShell: 'shell',
-    Monitor: 'shell',
-    // A skill may run shell lines as it loads, outside any tool hook.
-    Skill: 'shell',
-  });
-
-/** The input field naming each file write's target. */
-const FILE_WRITE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
-  Edit: 'file_path',
-  Write: 'file_path',
-  MultiEdit: 'file_path',
-  NotebookEdit: 'notebook_path',
-});
-
-/** MCP tools by exact name, which wins over {@link MCP_TOOL_PREFIXES}. */
-const MCP_TOOL_CLASSES: Readonly<Record<string, BotActionClassification>> =
-  Object.freeze({
-    slack_get_reactions: 'read',
-    slack_send_message: 'send-message',
-    slack_schedule_message: 'send-message',
-    slack_send_message_draft: 'send-message',
-    slack_add_reaction: 'send-message',
-    slack_create_canvas: 'send-message',
-    slack_update_canvas: 'send-message',
-    slack_create_list: 'send-message',
-    slack_create_conversation: 'send-message',
-    create_pull_request: 'external',
-    update_pull_request: 'external',
-    merge_pull_request: 'merge',
-    add_issue_comment: 'send-message',
-    create_pull_request_review: 'send-message',
-    add_comment_to_pending_review: 'send-message',
-    mark_notification: 'send-message',
-  });
-
-const MCP_TOOL_PREFIXES: readonly (readonly [
-  string,
-  BotActionClassification,
-])[] = [
-  ['slack_read_', 'read'],
-  ['slack_search_', 'read'],
-  ['slack_list_', 'read'],
-  ['slack_add_list_', 'send-message'],
-  ['slack_update_list', 'send-message'],
-  ['get_', 'read'],
-  ['list_', 'read'],
-  ['search_', 'read'],
-  ['save_', 'send-message'],
-  ['create_', 'send-message'],
-  ['update_', 'send-message'],
-  ['delete_', 'share-settings-delete'],
-];
-
-/** Directories and files a later command or hook would run from. */
-const EXECUTION_CONFIG_DIRS: ReadonlySet<string> = new Set([
-  '.git',
-  '.claude',
-  '.cursor',
-  '.codex',
-  '.husky',
-  '.config',
-  '.vscode',
-  '.opencode',
-  '.gemini',
-]);
-const EXECUTION_CONFIG_FILES: ReadonlySet<string> = new Set([
-  '.gitconfig',
-  '.gitattributes',
-  '.gitmodules',
-  '.envrc',
-  '.npmrc',
-  '.mcp.json',
-  '.ripgreprc',
-  '.bashrc',
-  '.bash_profile',
-  '.profile',
-  '.zshrc',
-  '.zshenv',
-  '.zprofile',
-  '.zlogin',
-  'opencode.json',
-]);
-
 /**
  * Canopy's own tools on Claude, decided by {@link botModeRefusal} in the
  * tool route instead: exact names only, so a lookalike from another server
  * is not skipped.
  */
-const CANOPY_CLAUDE_TOOL_NAMES: ReadonlySet<string> = new Set([
+export const CANOPY_CLAUDE_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...APP_ADVISOR_TOOL_ENTRIES.map((entry) => entry.claudeToolName),
   buildInjectedToolNamesForBrand(BRAND).claude.askUserQuestion,
 ]);
@@ -1692,222 +1583,6 @@ const CANOPY_TERMINAL_TOOL_NAMES: ReadonlySet<string> = new Set(
     (entry) => `mcp__canopy_app_advisor__${entry.displayName}`,
   ),
 );
-
-function mcpToolClass(tool: string): BotActionClassification {
-  if (hasOwn(MCP_TOOL_CLASSES, tool)) return MCP_TOOL_CLASSES[tool];
-  const match = MCP_TOOL_PREFIXES.find(([prefix]) => tool.startsWith(prefix));
-  return match ? match[1] : 'unclassified';
-}
-
-function isMissing(error: unknown): boolean {
-  const code: unknown =
-    typeof error === 'object' && error !== null
-      ? Reflect.get(error, 'code')
-      : undefined;
-  return code === 'ENOENT' || code === 'ENOTDIR';
-}
-
-/**
- * The real path a write to `path` lands on: the longest existing ancestor's
- * real path, plus the missing rest. A dangling symlink throws, since the
- * write would follow it.
- */
-async function realWriteTarget(path: string): Promise<string> {
-  const rest: string[] = [];
-  let current = path;
-  for (;;) {
-    try {
-      return join(await realpath(current), ...rest);
-    } catch (error) {
-      const parent = dirname(current);
-      if (parent === current || !isMissing(error)) throw error;
-      if ((await lstat(current).catch(() => null)) !== null) throw error;
-      rest.unshift(basename(current));
-      current = parent;
-    }
-  }
-}
-
-/**
- * A file write: `local-change` inside the session folder or a temp root,
- * else `shell`. Execution-config paths, and a target whose real path can't
- * be read, are `shell` everywhere.
- */
-async function classifyBotFileWrite(
-  target: unknown,
-  cwd: string | undefined,
-): Promise<BotActionClassification> {
-  // Claude expands `~` and resolves a relative path against its live shell
-  // folder, so only an absolute path is known.
-  if (
-    typeof target !== 'string' ||
-    !isAbsolute(target) ||
-    !cwd ||
-    !isAbsolute(cwd)
-  )
-    return 'shell';
-  let real: string;
-  try {
-    real = await realWriteTarget(resolve(target));
-  } catch {
-    return 'shell';
-  }
-  const roots = await Promise.all(
-    [cwd, tmpdir(), '/tmp', '/private/tmp', '/var/folders'].map((root) =>
-      realpath(root).catch(() => null),
-    ),
-  );
-  for (const root of roots) {
-    if (root === null) continue;
-    const inside = relative(root, real);
-    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside))
-      continue;
-    const segments = inside.toLowerCase().split(sep);
-    const configPath =
-      segments.some((segment) => EXECUTION_CONFIG_DIRS.has(segment)) ||
-      EXECUTION_CONFIG_FILES.has(segments[segments.length - 1] ?? '');
-    return configPath ? 'shell' : 'local-change';
-  }
-  return 'shell';
-}
-
-/**
- * A shell word a read-only command may carry: no quote, glob, expansion,
- * redirect, pipe, separator, comment or escape. Spaces split words; any
- * other whitespace, a newline included, fails it.
- */
-const READ_ONLY_SHELL_WORD = /^[A-Za-z0-9._/@:=,+%^~-]+$/;
-const READ_ONLY_GIT_COMMANDS: ReadonlySet<string> = new Set([
-  'status',
-  'log',
-  'diff',
-  'show',
-  'rev-parse',
-]);
-/** The arguments with which `git branch` only lists. */
-const READ_ONLY_GIT_BRANCH_ARGS: ReadonlySet<string> = new Set([
-  '--show-current',
-  '--list',
-  '--all',
-  '--remotes',
-  '-a',
-  '-r',
-  '-v',
-  '-vv',
-]);
-
-/**
- * Whether a Bash command is one read-only command from a closed list:
- * `pwd`, `ls`, or `git status|log|diff|show|rev-parse` and a listing `git
- * branch`, with no option before git's command and no option that writes
- * a file or runs an external diff. Anything else is `shell`. Like the Read
- * tool, these may read outside the session folder.
- *
- * What is guaranteed: no chaining, expansion, redirect or second command,
- * and a Bot below Autopilot can't change git's configuration (`.git`,
- * `.gitattributes` and the other execution config are `shell` to write).
- * Not guaranteed: a filter, textconv driver or hook the person already
- * configured runs as git normally runs it, so a script it names in the
- * folder, which a Bot may edit, can run; and `git status` may refresh the
- * index.
- */
-function isReadOnlyShellCommand(command: unknown): boolean {
-  if (typeof command !== 'string') return false;
-  const words = command.trim().split(/ +/);
-  if (!words.every((word) => READ_ONLY_SHELL_WORD.test(word))) return false;
-  const [name, sub, ...rest] = words;
-  if (name === 'pwd')
-    return words.slice(1).every((arg) => arg === '-L' || arg === '-P');
-  if (name === 'ls') return true;
-  if (name !== 'git' || sub === undefined) return false;
-  if (sub === 'branch')
-    return rest.every((arg) => READ_ONLY_GIT_BRANCH_ARGS.has(arg));
-  return (
-    READ_ONLY_GIT_COMMANDS.has(sub) &&
-    rest.every(
-      (arg) => !arg.startsWith('--output') && !arg.startsWith('--ext-diff'),
-    )
-  );
-}
-
-/**
- * Classes from least to most held. The order is the same in every mode
- * below Autopilot while shell enforcement is on (the matrix with
- * {@link BOT_MODE_SHELL_ROW}), so a request's strictest op decides it.
- */
-const BOT_CLASS_RANK: Readonly<Record<BotActionClassification, number>> =
-  Object.freeze({
-    read: 0,
-    'local-change': 1,
-    external: 1,
-    merge: 2,
-    'send-message': 2,
-    'share-settings-delete': 2,
-    shell: 2,
-    unclassified: 3,
-  });
-
-/**
- * A provider request with several effects (CAN-10459): its strictest op's
- * class. No ops, or an op that is itself such a request, is unclassified.
- */
-async function classifyBotRequestOps(
-  ops: unknown,
-  cwd: string | undefined,
-): Promise<BotActionClassification> {
-  if (!Array.isArray(ops) || ops.length === 0) return 'unclassified';
-  let strictest: BotActionClassification = 'read';
-  for (const op of ops) {
-    const tool: unknown =
-      typeof op === 'object' && op !== null ? Reflect.get(op, 'tool') : null;
-    if (typeof tool !== 'string' || tool === BOT_MODE_REQUEST_TOOL)
-      return 'unclassified';
-    const actionClass = await classifyBotNativeTool(
-      tool,
-      Reflect.get(op, 'input'),
-      cwd,
-    );
-    // Nothing is stricter: a later op that throws can't soften it.
-    if (actionClass === 'unclassified') return actionClass;
-    if (BOT_CLASS_RANK[actionClass] > BOT_CLASS_RANK[strictest])
-      strictest = actionClass;
-  }
-  return strictest;
-}
-
-/** A native or MCP tool call's class, by the closed tables above. */
-export async function classifyBotNativeTool(
-  toolName: string,
-  toolInput: unknown,
-  cwd: string | undefined,
-): Promise<BotActionClassification> {
-  const input =
-    typeof toolInput === 'object' && toolInput !== null ? toolInput : {};
-  if (toolName === BOT_MODE_REQUEST_TOOL)
-    return classifyBotRequestOps(Reflect.get(input, 'ops'), cwd);
-  if (
-    toolName === 'Bash' &&
-    isReadOnlyShellCommand(Reflect.get(input, 'command'))
-  )
-    return 'read';
-  if (hasOwn(NATIVE_TOOL_CLASSES, toolName))
-    return NATIVE_TOOL_CLASSES[toolName];
-  if (hasOwn(FILE_WRITE_TOOLS, toolName))
-    return classifyBotFileWrite(
-      Reflect.get(input, FILE_WRITE_TOOLS[toolName]),
-      cwd,
-    );
-  if (toolName === 'WebFetch') {
-    const url: unknown = Reflect.get(input, 'url');
-    if (typeof url !== 'string' || !URL.canParse(url)) return 'shell';
-    const host = new URL(url).hostname.toLowerCase().replace(/\.+$/, '');
-    return host === 'slack.com' || host.endsWith('.slack.com')
-      ? 'send-message'
-      : 'read';
-  }
-  const mcp = /^mcp__.+?__(.+)$/.exec(toolName);
-  return mcp ? mcpToolClass(mcp[1]) : 'unclassified';
-}
 
 /**
  * The per-call gate on a Bot chat's native and MCP tool calls (CAN-10155):
@@ -2088,7 +1763,7 @@ export function botModeHarnessRefusal(
             }
           : { projectId, origins },
         botId,
-        await deps.readContext(),
+        await deps.readContext(botId),
         deps,
       );
     } catch (error) {

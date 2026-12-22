@@ -25,17 +25,23 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
 import type * as SkillCatalogRoute from '../lib/daemon-skill-catalog-route';
 import type * as CloudEndpointRoute from '../canopy-cloud/daemon-cloud-endpoint-route';
+import type * as CloudSignInRoute from '../canopy-cloud/daemon-cloud-sign-in-route';
+import type * as CloudKeyValidateRoute from '../canopy-cloud/daemon-cloud-key-validate-route';
 import type * as FolderInspection from '../lib/org-member-folder-inspection';
 import type * as SettingsModule from '../ipc/settings';
 import type * as DaemonConnection from '../canopy-runtime/electron-daemon-connection';
 import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import {
   CanopyOperationError,
+  createCanopyDispatcher,
   createRuntimeProfileGraph,
   DAEMON_LEASE_REQUIRED_MESSAGE,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import type { CanopyClientError as CanopyClientErrorType } from '@canopy/core-client';
+import {
+  CanopyClientError,
+  type CanopyClientError as CanopyClientErrorType,
+} from '@canopy/core-client';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
 import { createMemoryVaultRepository } from '@canopy/core-runtime/vault/testing';
@@ -54,6 +60,8 @@ import {
   type CloudAccountCustodyView,
   type CoreCloudAccountProvisionParams,
   type CoreCloudAccountProvisionResult,
+  type CoreCloudAccountSignInStepParams,
+  CoreIntegrationCredentialValidateResultSchema,
 } from '@canopy/protocol/canopy-core';
 import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
 import {
@@ -127,6 +135,47 @@ jest.mock('../canopy-cloud/config', () => ({
     if (mockBaseUrlError) throw mockBaseUrlError;
     return 'https://cloud.example.test';
   },
+}));
+// CAN-9905: core-daemon probes every Cloud key, candidate or stored. The
+// route's attach, manifest, endpoint and deadline checks have their own golden
+// (daemon-cost-read-route); here core-daemon's real credential validate module
+// answers over the same fake Cloud, and the route's mapping of its answer is
+// kept. A test may replace the daemon's answer.
+let mockDaemonKeyAnswer:
+  | ((expected: string, secret: string) => Promise<unknown>)
+  | null = null;
+jest.mock('../canopy-cloud/daemon-cloud-key-validate-route', () => ({
+  ...jest.requireActual<typeof CloudKeyValidateRoute>(
+    '../canopy-cloud/daemon-cloud-key-validate-route',
+  ),
+  validateCanopyCloudApiKeyInDaemon: (
+    expected: string,
+    secret: string,
+    signal: AbortSignal,
+  ): Promise<unknown> =>
+    mockDaemonKeyAnswer
+      ? mockDaemonKeyAnswer(expected, secret)
+      : mockServeDaemonKeyValidate(expected, secret, signal),
+}));
+// CAN-9905: core-daemon makes every Cloud request of the sign-in. The route's
+// attach, trust, manifest and endpoint guards have their own golden
+// (daemon-cost-read-route); here core-daemon's real sign-in module takes each
+// step over the same fake Cloud, keeping its attempts and pending second
+// factor across a test's steps as one daemon does. A test may replace it.
+let mockDaemonSignInStep:
+  | ((params: CoreCloudAccountSignInStepParams) => Promise<unknown>)
+  | null = null;
+jest.mock('../canopy-cloud/daemon-cloud-sign-in-route', () => ({
+  ...jest.requireActual<typeof CloudSignInRoute>(
+    '../canopy-cloud/daemon-cloud-sign-in-route',
+  ),
+  runCloudSignInStepInDaemon: (
+    params: CoreCloudAccountSignInStepParams,
+    signal?: AbortSignal,
+  ): Promise<unknown> =>
+    mockDaemonSignInStep
+      ? mockDaemonSignInStep(params)
+      : mockServeDaemonSignInStep(params, signal),
 }));
 const enforcedApplications: unknown[] = [];
 jest.mock('../services/org-enforced-settings', () => ({
@@ -279,6 +328,130 @@ function bearer(init: RequestInit | undefined): string | undefined {
   const headers = new Headers(init?.headers);
   const value = headers.get('authorization');
   return value?.replace(/^Bearer\s+/i, '');
+}
+/** Each sign-in step core-daemon took, by action, as the daemon received it. */
+const daemonSignInSteps: string[] = [];
+let mockSignInDaemon: CoreIntegrationDispatcherLike | null = null;
+interface CoreIntegrationDispatcherLike {
+  instruction(
+    name: 'core.integration.cloudAccount.signIn.step',
+    params: CoreCloudAccountSignInStepParams,
+    options: { caller: CanopyCallerDescriptor; signal?: AbortSignal },
+  ): Promise<unknown>;
+}
+/** core-daemon's sign-in module, as daemon.ts composes it, one per test. */
+async function mockServeDaemonSignInStep(
+  params: CoreCloudAccountSignInStepParams,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  // No configured Cloud: main's own error, as the route throws it first.
+  jest
+    .requireMock<typeof CloudConfig>('../canopy-cloud/config')
+    .getCanopyCloudBaseUrl();
+  daemonSignInSteps.push(params.action);
+  if (!mockSignInDaemon) {
+    const [{ createDaemonCloudAccountSignIn }, { createDaemonEgressPolicy }] =
+      await Promise.all([
+        import('../../../../core-daemon/src/cloud-account-sign-in'),
+        import('../../../../core-daemon/src/egress-policy'),
+      ]);
+    const module = createDaemonCloudAccountSignIn({
+      cloud: {
+        baseUrl: BASE,
+        wellKnownNamespace: BRAND.web.wellKnownNamespace,
+        apiNamespace: BRAND.web.apiNamespace,
+      },
+      dataRoot: tmpdir(),
+      egressPolicy: createDaemonEgressPolicy('default'),
+      send: (input, init) => globalThis.fetch(input, init),
+    });
+    mockSignInDaemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+  }
+  return mockSignInDaemon.instruction(
+    'core.integration.cloudAccount.signIn.step',
+    params,
+    {
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:cloud-sign-in',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [
+          'core.integration.read',
+          'core.integration.write',
+          CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+        ],
+      },
+      ...(signal ? { signal } : {}),
+    },
+  );
+}
+/** Daemon key checks this test file served, as the daemon received them. */
+const daemonKeyChecks: string[] = [];
+/** core-daemon's credential validate module, as daemon.ts composes it. */
+async function mockServeDaemonKeyValidate(
+  expected: string,
+  secret: string,
+  signal: AbortSignal,
+): Promise<unknown> {
+  daemonKeyChecks.push(keyLabel(secret));
+  const [
+    { createDaemonIntegrationCredentialValidate },
+    { createDaemonEgressPolicy },
+  ] = await Promise.all([
+    import('../../../../core-daemon/src/integration-credential-validate'),
+    import('../../../../core-daemon/src/egress-policy'),
+  ]);
+  const module = createDaemonIntegrationCredentialValidate({
+    dataRoot: tmpdir(),
+    egressPolicy: createDaemonEgressPolicy('default'),
+    cloud: {
+      baseUrl: expected.replace(/\/+$/, ''),
+      wellKnownNamespace: BRAND.web.wellKnownNamespace,
+      apiNamespace: BRAND.web.apiNamespace,
+    },
+    cloudDisplayName: `${BRAND.displayName} Cloud`,
+    send: (input, init) => globalThis.fetch(input, init),
+  });
+  const dispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions: module.definitions,
+    handlers: module.handlers,
+  });
+  try {
+    const verdict = CoreIntegrationCredentialValidateResultSchema.parse(
+      await dispatcher.instruction(
+        'core.integration.credential.validate',
+        {
+          credentialKind: 'canopyCloud.apiKey',
+          secret,
+          includeCloudStatus: true,
+        },
+        {
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:cloud-key-validate',
+            authorityId: 'local-desktop',
+            interfaceKind: 'desktop',
+            grants: ['core.integration.read', 'core.integration.write'],
+          },
+          signal,
+        },
+      ),
+    );
+    const { cloudStatus } = verdict;
+    // As the route maps it (daemon-cloud-key-validate-route.ts).
+    return cloudStatus && (!verdict.valid || cloudStatus.snapshot)
+      ? { ...verdict, cloudStatus }
+      : { unavailable: 'no_status' };
+  } catch (error) {
+    signal.throwIfAborted();
+    return { unavailable: 'daemon_unavailable', error };
+  }
 }
 function fakeCloud(
   input: Parameters<typeof fetch>[0],
@@ -460,6 +633,15 @@ let credentialRuntime: DesktopCredentialRuntime;
 let settingsRuntime: DesktopCredentialRuntime['settings'];
 
 beforeAll(async () => {
+  // The isolateModules blocks below need isolated host state, but share the
+  // real protocol catalog so each block doesn't retain another copy of its
+  // schemas (about 500 MB each) until the file ends (CAN-9907).
+  const protocol = jest.requireActual<object>('@canopy/protocol/canopy-core');
+  const protocolCore = jest.requireActual<object>(
+    '@canopy/protocol/canopy-core/core',
+  );
+  jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+  jest.doMock('@canopy/protocol/canopy-core/core', () => protocolCore);
   jest.spyOn(safeStorage, 'encryptString').mockImplementation(seal);
   jest.spyOn(safeStorage, 'decryptString').mockImplementation(unseal);
   const { registerSettingsHandlers } = await import('../ipc/settings');
@@ -492,6 +674,11 @@ beforeEach(async () => {
   directBodies.length = 0;
   tokenBodies.length = 0;
   directStep = null;
+  mockDaemonKeyAnswer = null;
+  daemonKeyChecks.length = 0;
+  mockDaemonSignInStep = null;
+  mockSignInDaemon = null;
+  daemonSignInSteps.length = 0;
   accountOverrides.clear();
   accountRefusals.clear();
   wellKnownResponse = null;
@@ -625,6 +812,11 @@ describe('API key lifecycle', () => {
     });
     const state = await publicState();
     expect(JSON.stringify(state)).not.toContain('csk_manual_one');
+    // The first save creates secure storage, which the daemon's vault opens
+    // only when it is private: a broad mode kept the vault closed for good.
+    expect(
+      statSync(dirname(getCanopyCloudAccountFilePath())).mode & 0o777,
+    ).toBe(0o700);
     expect(
       normalize({
         saved,
@@ -1027,7 +1219,7 @@ describe('in-app sign-in (CAN-10018)', () => {
     expect(normalize(await publicState())).toMatchObject({ hasApiKey: false });
   });
 
-  it('finishes a second factor in the app with the verifier kept in main', async () => {
+  it('finishes a second factor in the app with the verifier kept on core-daemon', async () => {
     onBrowserOpen = (): void => {
       void registeredCallback({ two_factor_challenge: 'challenge-1' });
     };
@@ -1140,6 +1332,116 @@ describe('in-app sign-in (CAN-10018)', () => {
         .digest('base64url'),
     ).toBe(signIn.codeChallenge);
     expect(browserOpens).toEqual([]);
+  });
+
+  it('keeps each second factor on core-daemon by its id, so ending an abandoned one never ends a newer one (CAN-9905)', async () => {
+    let issued = 0;
+    directStep = (path): Response => {
+      const body = directBodies.at(-1)?.body ?? {};
+      if (path === 'email/sign-in') {
+        issued += 1;
+        return Response.json({
+          result: 'two_factor_required',
+          challenge: `challenge-${String(issued)}`,
+        });
+      }
+      if (path === 'two-factor')
+        return body.challenge === 'challenge-2' && body.code === '123456'
+          ? Response.json({ result: 'code', code: 'auth-code' })
+          : Response.json({ error: 'flow_expired' }, { status: 400 });
+      return Response.json({ result: 'ok' });
+    };
+    const client = {
+      name: 'Desktop',
+      deviceId: 'device-1',
+      version: null,
+      hostname: null,
+    };
+    const signIn = (n: number): Promise<unknown> =>
+      mockServeDaemonSignInStep({
+        action: 'email',
+        state: `state-${String(n)}-0123456789abcdef`,
+        correlationId: `${String(n)}123456789abcdef`,
+        request: {
+          method: 'email-sign-in',
+          email: 'person@example.test',
+          password: 'pw',
+        },
+        client,
+      });
+    const first = (await signIn(1)) as { challengeId: string };
+    const second = (await signIn(2)) as { challengeId: string };
+    expect(first.challengeId).not.toBe(second.challengeId);
+    // The abandoned first step is ended by its id; the second survives.
+    await mockServeDaemonSignInStep({
+      action: 'two-factor.cancel',
+      challengeId: first.challengeId,
+    });
+    const cancels = directBodies.filter(
+      (entry) => entry.path === 'flows/cancel',
+    );
+    expect(cancels.map((entry) => entry.body.challenge)).toEqual([
+      'challenge-1',
+    ]);
+    expect(typeof cancels[0]?.body.codeVerifier).toBe('string');
+    expect(
+      await mockServeDaemonSignInStep({
+        action: 'two-factor',
+        challengeId: second.challengeId,
+        code: '123456',
+      }),
+    ).toMatchObject({ outcome: 'signed_in' });
+    // A spent or ended id redeems nothing.
+    for (const challengeId of [first.challengeId, second.challengeId])
+      expect(
+        await mockServeDaemonSignInStep({
+          action: 'two-factor',
+          challengeId,
+          code: '123456',
+        }),
+      ).toEqual({ outcome: 'refused', error: 'flow_expired' });
+  });
+
+  it('takes every step on core-daemon, and fails one it cannot take without a request from main (CAN-9905)', async () => {
+    directStep = (path): Response =>
+      path === 'email/sign-in'
+        ? Response.json({ result: 'code', code: 'email-code' })
+        : Response.json({ error: 'failed' }, { status: 400 });
+    await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, {
+      method: 'email-sign-in',
+      email: 'person@example.test',
+      password: 'right-password',
+    });
+    expect(daemonSignInSteps).toEqual(['email']);
+    await clearCanopyCloudAccount();
+    resetTrace();
+    requests.length = 0;
+    const { DaemonCloudSignInUnavailableError } = jest.requireActual<
+      typeof CloudSignInRoute
+    >('../canopy-cloud/daemon-cloud-sign-in-route');
+    mockDaemonSignInStep = (): Promise<never> =>
+      Promise.reject(new DaemonCloudSignInUnavailableError('route_off'));
+    const outcomes: string[] = [];
+    for (const step of [
+      { method: 'email-sign-in', email: 'a@example.test', password: 'pw' },
+      { method: 'email-request-reset', email: 'a@example.test' },
+      { method: 'provider', provider: 'google' },
+    ]) {
+      outcomes.push(
+        await invoke(IPC_CHANNELS.settingsCanopyCloudSignInStep, step).then(
+          () => 'resolved',
+          (error: unknown) =>
+            error instanceof Error ? unbrand(error.message) : String(error),
+        ),
+      );
+    }
+    const unavailable =
+      "The background service is unavailable, so you couldn't log in to <Brand> Cloud. Try again.";
+    expect(outcomes).toEqual([unavailable, unavailable, unavailable]);
+    // Main sent nothing to the Cloud and opened no browser.
+    expect(requests).toEqual([]);
+    expect(browserOpens).toEqual([]);
+    expect(normalize(await publicState())).toMatchObject({ hasApiKey: false });
   });
 
   it('refuses a malformed step before any request', async () => {
@@ -2114,7 +2416,7 @@ describe('typed validation (CAN-8608)', () => {
     ]);
   });
 
-  it('sends a blank or missing key without a secret, coerces any other value, and keeps an over-cap key on the legacy path', async () => {
+  it('sends a blank or missing key without a secret, coerces any other value, and refuses an over-cap key without a request', async () => {
     const rows: unknown[] = [];
     for (const request of [
       undefined,
@@ -2149,6 +2451,7 @@ describe('typed validation (CAN-8608)', () => {
     credentialRuntime.validations.length = 0;
     const overCap = (await validate({ apiKey: 'k'.repeat(16385) })) as {
       authenticated: boolean;
+      error: string | null;
     };
     const blank = {
       authenticated: false,
@@ -2171,7 +2474,8 @@ describe('typed validation (CAN-8608)', () => {
       blank,
       {
         authenticated: false,
-        error: '{"error":"Invalid API key"}',
+        // Revision 2: the daemon's fixed text for a refused keyed request.
+        error: '<Brand> Cloud did not accept the API key (HTTP 401).',
         dispatched: [
           {
             credentialKind: 'canopyCloud.apiKey',
@@ -2202,11 +2506,12 @@ describe('typed validation (CAN-8608)', () => {
         ],
       },
     ]);
-    expect(overCap.authenticated).toBe(false);
-    expect(normalize(requests)).toEqual([
-      'GET /.well-known/<brand> auth=none',
-      'GET /api/v1/<brand-api>/account auth=<unknown>',
-    ]);
+    expect(overCap).toMatchObject({
+      authenticated: false,
+      error: `${BRAND.displayName} Cloud API key is too long.`,
+    });
+    // No key that long is valid: neither main nor the daemon sends it.
+    expect(requests).toEqual([]);
     expect(credentialRuntime.validations).toEqual([]);
   });
 
@@ -2250,6 +2555,61 @@ describe('typed validation (CAN-8608)', () => {
         requests: [],
       },
     });
+  });
+
+  it('sends the stored key, like a candidate, only to core-daemon', async () => {
+    await saveCanopyCloudAccount(account('csk_manual_one'));
+    requests.length = 0;
+    await validate({});
+    await validate({ apiKey: 'csk_manual_two' });
+    expect(daemonKeyChecks).toEqual(['<csk_manual_one>', '<csk_manual_two>']);
+    // Every request is the daemon's: one discovery and one account read each.
+    expect(normalize(requests)).toEqual([
+      'GET /.well-known/<brand> auth=none',
+      'GET /api/v1/<brand-api>/account auth=<csk_manual_one>',
+      'GET /.well-known/<brand> auth=none',
+      'GET /api/v1/<brand-api>/account auth=<csk_manual_two>',
+    ]);
+  });
+
+  it('reports the check unavailable, and never probes in main, when core-daemon cannot answer', async () => {
+    await saveCanopyCloudAccount(account('csk_manual_one'));
+    const reasons: string[] = [];
+    mockDaemonKeyAnswer = (_expected, secret): Promise<unknown> => {
+      reasons.push(keyLabel(secret));
+      return Promise.resolve({ unavailable: 'daemon_unavailable' });
+    };
+    requests.length = 0;
+    credentialRuntime.validations.length = 0;
+    const candidate = (await validate({ apiKey: 'csk_manual_two' })) as {
+      authenticated: boolean;
+      error: string;
+    };
+    const stored = (await validate({})) as {
+      authenticated: boolean;
+      error: string;
+    };
+    expect(reasons).toEqual(['<csk_manual_two>', '<csk_manual_one>']);
+    for (const legacy of [candidate, stored]) {
+      expect(normalize(legacy)).toEqual({
+        authenticated: false,
+        capabilities: [],
+        missingCapabilities: [
+          'pipelines-crud-v1',
+          'account-v1',
+          'organizations-v1',
+          'teams-v1',
+        ],
+        account: null,
+        organizations: [],
+        teams: [],
+        error:
+          'The background service is unavailable, so the <Brand> Cloud API key could not be checked. Try again.',
+      });
+    }
+    expect(settled()).toEqual([unreachable, unreachable]);
+    expect(requests).toEqual([]);
+    expect(JSON.stringify([candidate, stored])).not.toContain('csk_manual');
   });
 
   it('answers a secure-storage failure on the stored-key read with the legacy failed status and storageUnavailable', async () => {
@@ -2600,7 +2960,8 @@ describe('typed validation (CAN-8608)', () => {
         error instanceof CanopyOperationError ? error.payload.kind : error,
       ),
     ).toEqual(['capability_unavailable', 'unavailable']);
-    expect(mockReports.length).toBeGreaterThan(0);
+    // CAN-9905: main no longer probes a key, so it reports no probe.
+    expect(mockReports).toEqual([]);
     for (const evidence of [
       outputs,
       credentialRuntime.validations,
@@ -3016,6 +3377,41 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     }
   });
 
+  it('still logs a capability refusal on a session that was offered custody', async () => {
+    const warnings: string[] = [];
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(signedIn('csk-one')),
+      warn: (message) => warnings.push(message),
+    });
+    // The daemon re-checks grants on every call, so the peer's own session
+    // can be refused after its handshake offered custody: that is a cause.
+    const refused = (): Promise<never> =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'capability_unavailable',
+          message: 'The daemon no longer serves custody to this connection.',
+          retry: { kind: 'never' },
+        }),
+      );
+    const signal = new AbortController().signal;
+    route.observe({
+      signal,
+      client: {
+        signal,
+        manifest: { has: () => true },
+        query: refused,
+        instruction: refused,
+      },
+      lease: { state: 'active', lease: { leaseId: 'peer-1' } },
+    });
+    await route.idle();
+    expect(warnings).toEqual([
+      '[cloud-account] this sign-in did not reach the daemon (failed: capability_unavailable); the next connection retries',
+    ]);
+  });
+
   it('never writes over custody the daemon cannot read, logs why once, and provisions once it can read again (CAN-10418)', async () => {
     const current = signedIn('csk-one');
     const warnings: string[] = [];
@@ -3042,11 +3438,38 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       vault: saved.vault,
       keyRefused: () => refused,
     });
+    // Main also opens ordinary feature sessions on the same daemon. Only the
+    // proven peer's session is offered the custody operations, so their
+    // client refuses locally; that is no cause and must not take over the log.
+    const notOffered = (): Promise<never> =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'capability_unavailable',
+          message:
+            'core.integration.cloudAccount.custody.get is not available on this connection.',
+          retry: { kind: 'never' },
+        }),
+      );
+    const featureLease = { state: 'active', lease: { leaseId: 'feature-1' } };
+    const feature: DaemonCloudAccountSession = {
+      signal: new AbortController().signal,
+      client: {
+        signal: new AbortController().signal,
+        manifest: { has: () => false },
+        query: notOffered,
+        instruction: notOffered,
+      },
+      lease: featureLease,
+    };
     try {
       route.observe(daemon.session);
       await route.idle();
-      // Each retry, as the next get or a recovered lease, stays quiet.
+      // Each retry, as the next get or a recovered lease, stays quiet, also
+      // while feature sessions are observed between them.
       for (let retry = 0; retry < 2; retry += 1) {
+        featureLease.lease = { leaseId: `feature-${retry + 2}` };
+        route.observe(feature);
+        await route.idle();
         daemon.recover();
         route.observe(daemon.session);
         await route.idle();
@@ -3054,7 +3477,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       expect(daemon.sent).toEqual([]);
       expect(route.provisioned(daemon.session.client)).toBe(false);
       expect(warnings).toEqual([
-        '[cloud-account] this sign-in did not reach the daemon (custody_unavailable); the next connection retries',
+        '[cloud-account] this sign-in did not reach the daemon (custody_unavailable: locked); the next connection retries',
       ]);
       expect(warnings.join()).not.toContain('csk-one');
       // Readable again: the app's sign-in lands with no new sign-in.
@@ -5699,7 +6122,11 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   });
 
   // CAN-10540: create and update. The share dialog's IPC calls them.
-  const share = async (channel: string, request: object): Promise<unknown> => {
+  const share = async (
+    channel: string,
+    request: object,
+    caller: object = WINDOW,
+  ): Promise<unknown> => {
     let result: unknown;
     // One module registry for the handler and the route it imports, so the
     // share classifier sees the route's error classes. The outer handlers
@@ -5708,7 +6135,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     try {
       await jest.isolateModulesAsync(async () => {
         (await import('../skills/skill-handlers')).registerSkillHandlers();
-        result = await (handlers.get(channel) as Handler)(WINDOW, request);
+        result = await (handlers.get(channel) as Handler)(caller, request);
       });
     } finally {
       handlers.clear();
@@ -5873,6 +6300,86 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       expect(link).not.toHaveBeenCalled();
     }
   });
+
+  // CAN-10585: the IPC handler's credential-bound check is the share's only
+  // skills-crud-v1 probe, so a capability that flips afterwards refuses nothing.
+  it('create and update: the share dialog probes skills-crud-v1 once, from a window and from Remote Control', async () => {
+    for (const caller of [WINDOW, REMOTE])
+      for (const [channel, request] of [
+        [
+          SKILLS_CHANNELS.SHARED_CREATE,
+          { sourceSkillId: SOURCE, rawSkill: RAW },
+        ],
+        [
+          SKILLS_CHANNELS.SHARED_UPDATE,
+          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
+        ],
+      ] as const) {
+        reset();
+        sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
+        // The first probe passes; any later one would refuse.
+        capability.mockImplementation(() => {
+          if (capability.mock.calls.length > 1) sk.capable = false;
+        });
+        await expect(share(channel, request, caller)).resolves.toEqual({
+          ok: true,
+          value: SHARED,
+        });
+        expect(capability).toHaveBeenCalledTimes(1);
+        expect(sent).toHaveLength(1);
+        expect(link).toHaveBeenCalledTimes(1);
+      }
+  });
+
+  // CAN-10585: an in-process send uses the credentials the handler captured
+  // before its capability check, so it checks main is still on their account.
+  it.each([
+    [
+      'a window whose daemon declines',
+      WINDOW,
+      (): void => {
+        sk.advertised = false;
+      },
+    ],
+    [
+      'Remote Control with the daemon down',
+      REMOTE,
+      (): void => {
+        sk.down = true;
+      },
+    ],
+  ] as const)(
+    'create and update in process from %s: credentials for another account than main refuse before the send and link nothing',
+    async (_name, caller, arrange) => {
+      for (const [channel, request] of [
+        [
+          SKILLS_CHANNELS.SHARED_CREATE,
+          { sourceSkillId: SOURCE, rawSkill: RAW },
+        ],
+        [
+          SKILLS_CHANNELS.SHARED_UPDATE,
+          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
+        ],
+      ] as const) {
+        reset();
+        arrange();
+        // The handler captured acct-2's credentials; main is on acct-1.
+        sk.credAccount = 'acct-2';
+        mainAnswers(SHARED);
+        await expect(share(channel, request, caller)).resolves.toMatchObject({
+          ok: false,
+          failure: {
+            kind: 'authentication',
+            stage: 'access',
+            commitState: 'not-committed',
+          },
+        });
+        expect(sent).toEqual([]);
+        expect(cloud.json).not.toHaveBeenCalled();
+        expect(link).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it('update: under resource contexts the share is read in process just before the send, and its authorized bytes are sent', async () => {
     sk.lanes = true;

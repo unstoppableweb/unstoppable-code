@@ -9,9 +9,9 @@ import {
   getChatProjectProjectFilePath,
   getCoworkWorkspaceRootDir,
   getWorkspaceChatHistoryRootDir,
-  getWorkspaceDerivedDir,
   getWorkspaceHomeDir,
 } from './paths';
+import { ensureCoworkDerivedDirInDaemon } from './daemon-cowork-derived-route';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { BRAND } from '@canopy/brand/current';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
@@ -71,7 +71,11 @@ function isFileExistsError(error: unknown): boolean {
  *
  * The `chat-history`/`derived` sibling dirs always live under
  * `workspaces/{id}/` (Canopy's own metadata root), never inside the folder
- * itself, so both branches scaffold them the same way.
+ * itself, so both branches scaffold them the same way. Core-daemon is the
+ * `derived` folder's writer (CAN-9912 L6): main asks it and never creates
+ * that folder itself; the request is best effort, bounded by a short
+ * deadline and this scaffold's signal, and never fails the scaffold (see
+ * `daemon-cowork-derived-route.ts`).
  */
 export async function ensureCoworkHomeScaffold(
   workspaceId: string,
@@ -83,7 +87,7 @@ export async function ensureCoworkHomeScaffold(
   assertOpen();
   await Promise.all([
     mkdir(getWorkspaceChatHistoryRootDir(workspaceId), { recursive: true }),
-    mkdir(getWorkspaceDerivedDir(workspaceId), { recursive: true }),
+    ensureCoworkDerivedDirInDaemon(workspaceId, { ...(signal && { signal }) }),
   ]);
   assertOpen();
 

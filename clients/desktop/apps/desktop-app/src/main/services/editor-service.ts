@@ -248,11 +248,13 @@ export interface InvocableChatScope {
 }
 
 /** The harness the desktop composer lists inventory for (`useThinkingHarness`). */
-function inventoryProviderForTab(tab: PersistedChatTab): ModelHarness {
-  const started =
-    Boolean(tab.sdkSessionId) ||
-    (tab.transcript?.messageCount ?? tab.messages.length) > 0;
-  if (started) return resolvePersistedChatExecutionHarness(tab);
+function inventoryProviderForTab(
+  tab: PersistedChatTab,
+  /** CAN-6995: core-daemon's fact, for a tab it sends without its transcript. */
+  started: boolean = Boolean(tab.sdkSessionId) ||
+    (tab.transcript?.messageCount ?? tab.messages.length) > 0,
+): ModelHarness {
+  if (started) return resolvePersistedChatExecutionHarness(tab, true);
   const provider =
     tab.providerType ??
     (tab.model ? getProviderForModel(tab.model) : undefined);
@@ -268,12 +270,15 @@ function inventoryProviderForTab(tab: PersistedChatTab): ModelHarness {
  * only main reads while it owns chats: the selections a turn runs (an Agent's
  * merged in after its context check), the inventory and discovery providers
  * derived from the chat's model, and the Mod forecast from its latest
- * discovery. Read-only; nothing here is a secret.
+ * discovery. Read-only, an Agent's install receipt included; nothing here is
+ * a secret.
  */
 export async function readInvocableChatFacts(
   scope: { workspaceId: string; worktreeId: string },
   tab: PersistedChatTab,
   enableRef?: InvocableInventoryEnableRef,
+  /** Whether the chat started, where core-daemon sent the tab without its transcript (CAN-6995). */
+  started?: boolean,
 ): Promise<{
   localSelections: ChatTabPluginSelections | undefined;
   enabledLocalSelections: ChatTabPluginSelections | undefined;
@@ -281,10 +286,13 @@ export async function readInvocableChatFacts(
   discoveryProviderType: string | undefined;
   skippedMods: RemoteControlEditorSkippedMod[] | undefined;
 }> {
+  // A read: the Agent's context check authorizes as a turn's would, but a
+  // missing install receipt is left for a check that may write (CAN-9911).
   const agent = isAgentModel(tab.model)
     ? await getAgentModel(
         getAgentModelSelectionId(tab.model),
         scope.workspaceId,
+        { recordMissingReceipt: false },
       )
     : null;
   const turn = (
@@ -301,7 +309,10 @@ export async function readInvocableChatFacts(
           enableRef,
         ),
       ),
-    provider: inventoryProviderForTab(tab),
+    provider:
+      started === undefined
+        ? inventoryProviderForTab(tab)
+        : inventoryProviderForTab(tab, started),
     discoveryProviderType: resolveDiscoveryProviderType(tab),
     skippedMods: chatSkippedModsForecast(
       tab,

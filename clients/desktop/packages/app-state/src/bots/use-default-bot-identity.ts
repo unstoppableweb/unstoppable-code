@@ -18,6 +18,11 @@ import {
   botNameTaken,
   orchestratorDisplayName,
 } from '@canopy/protocol/ui-labels';
+import {
+  botPinsAfter,
+  editBotPins,
+  type BotPinEdit,
+} from './bot-settings-form';
 
 /** Why the name typed can't be saved; the save sends nothing then. */
 export type DefaultBotNameError = 'too_long' | 'taken' | null;
@@ -25,8 +30,10 @@ export type DefaultBotNameError = 'too_long' | 'taken' | null;
 /**
  * The Orchestrator's avatar (CAN-10020) and name (CAN-10062) in its
  * settings: the default Bot's glyph and display name, edited like a custom
- * Bot's. Its description and pins are never sent, so the request changes
- * only what the person changed here, at the revision the dialog shows.
+ * Bot's, and, with Bots on, its pinned projects (CAN-10646 S-C): the
+ * projects it focuses on, never a limit on where it works. Its description
+ * is never sent, so the request changes only what the person changed here,
+ * at the revision the dialog shows.
  * "Orchestrator" stays a name it answers to whatever it is called; an empty
  * name, or Reset, saves no custom name. Absent the host's edit route, or
  * with Bots off or the registry read-only, there is nothing to edit.
@@ -41,7 +48,9 @@ export interface DefaultBotIdentityControls {
   readonly nameError: DefaultBotNameError;
   /** The saved name is a custom one, so Reset has something to undo. */
   readonly canResetName: boolean;
-  /** The picks differ from the saved avatar or name. */
+  /** Project ids it is pinned to: the saved pins with the person's picks. */
+  readonly pins: readonly string[];
+  /** The picks differ from the saved avatar, name or pins. */
   readonly dirty: boolean;
   readonly saving: boolean;
   readonly failure: BotsWriteFailureReason | null;
@@ -49,8 +58,13 @@ export interface DefaultBotIdentityControls {
   readonly setName: (name: string) => void;
   /** Puts "Orchestrator" back in the field; Save stores it. */
   readonly resetName: () => void;
+  /** `picked` of the project ids the picker `offered`; other pins stay. */
+  readonly setPins: (
+    picked: readonly string[],
+    offered: readonly string[],
+  ) => void;
   /**
-   * Saves the picked avatar and name. Resolves true when nothing was left
+   * Saves the picked avatar, name and pins. Resolves true when nothing was left
    * to save or the save landed, false when it was refused or the name
    * can't be saved.
    */
@@ -58,6 +72,14 @@ export interface DefaultBotIdentityControls {
 }
 
 const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
+const NO_PIN_EDIT: BotPinEdit = new Map();
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((value, index) => value === right[index])
+  );
+}
 
 function findDefaultBot(snapshot: BotsSnapshot): BotRecord | null {
   if (snapshot.status !== 'ready') return null;
@@ -102,6 +124,9 @@ export function useDefaultBotIdentity(
   // Until the person picks or types, the field follows the saved value.
   const [picked, setPicked] = useState<BotGlyph | null>(null);
   const [typed, setTyped] = useState<string | null>(null);
+  // Pin changes over the saved pins, as a custom Bot's settings hold them, so
+  // a pin the picker doesn't offer (another context's project) stays.
+  const [pinEdit, setPinEdit] = useState<BotPinEdit>(NO_PIN_EDIT);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
   const mounted = useRef(true);
@@ -125,7 +150,10 @@ export function useDefaultBotIdentity(
     picked !== null &&
     JSON.stringify(picked) !== JSON.stringify(bot.glyph);
   const nameDirty = editable && typed !== null && nextName !== savedName;
-  const dirty = glyphDirty || nameDirty;
+  const savedPins = bot?.pins.map((pin) => pin.projectId) ?? [];
+  const pins = bot === null ? savedPins : botPinsAfter(bot, pinEdit);
+  const pinsDirty = editable && !sameIds(pins, savedPins);
+  const dirty = glyphDirty || nameDirty || pinsDirty;
   const nameError: DefaultBotNameError = !nameDirty
     ? null
     : nextName.length > BOT_NAME_MAX_LENGTH
@@ -139,14 +167,14 @@ export function useDefaultBotIdentity(
     if (busy.current) return false;
     if (!dirty || bot === null) return true;
     if (!editable || editBot === undefined || nameError !== null) return false;
-    // Only the avatar and name: the default Bot's description and pins are
-    // fixed (D3).
+    // Never the description: the default Bot's is fixed (D3).
     const request = {
       botId: bot.botId,
       expectedRevision: bot.revision,
       idempotencyKey: newKey(),
       ...(glyphDirty && picked !== null ? { glyph: picked } : {}),
       ...(nameDirty ? { name: nextName } : {}),
+      ...(pinsDirty ? { pins: [...pins] } : {}),
     };
     busy.current = true;
     setSaving(true);
@@ -166,6 +194,7 @@ export function useDefaultBotIdentity(
     setSaved(result.bot);
     setPicked(null);
     setTyped(null);
+    setPinEdit(NO_PIN_EDIT);
     return true;
   }, [
     bot,
@@ -178,6 +207,8 @@ export function useDefaultBotIdentity(
     newKey,
     nextName,
     picked,
+    pins,
+    pinsDirty,
   ]);
 
   const editing = (): boolean => editable && !busy.current;
@@ -187,6 +218,7 @@ export function useDefaultBotIdentity(
     name: typed ?? savedName,
     nameError,
     canResetName: savedName !== ORCHESTRATOR_LABEL,
+    pins,
     dirty,
     saving,
     // A reply lost after the write landed reads as saved once the Bot does.
@@ -204,6 +236,11 @@ export function useDefaultBotIdentity(
     resetName: (): void => {
       if (!editing()) return;
       setTyped(ORCHESTRATOR_LABEL);
+      setFailure(null);
+    },
+    setPins: (picked, offered): void => {
+      if (!editing() || bot === null) return;
+      setPinEdit((current) => editBotPins(bot, current, picked, offered));
       setFailure(null);
     },
     save,

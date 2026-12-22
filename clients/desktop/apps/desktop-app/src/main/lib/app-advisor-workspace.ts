@@ -1,20 +1,16 @@
 import {
   APP_ADVISOR_PROJECT_ID,
-  APP_ADVISOR_WORKTREE_ID,
   type AppAdvisorClaudeMdLoadResponse,
   type AppAdvisorClaudeMdSaveRequest,
   type AppAdvisorClaudeMdSaveResponse,
   type AppAdvisorSettingsSaveRequest,
   type AppAdvisorWorkspaceSettingsFile,
 } from '@canopy/desktop-shared/types';
-import {
-  MAX_ARCHIVE_RETENTION_DAYS,
-  appAdvisorPurgeRetentionDays,
-} from '@canopy/desktop-shared/lib/archive-retention';
+import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { withArchivedWorkspaceOperationLock } from './archived-containers';
-import { readChatArchivesFile, removeChatArchive } from './chat-archives';
-import { listWorkEntryIds } from './cowork-work-entries';
+import { expireAppAdvisorArchives } from './chat-archives';
 import {
+  loadAppAdvisorSettingsInDaemon,
   loadAppAdvisorInstructionsInDaemon,
   readAppAdvisorSettingsInDaemon,
   saveAppAdvisorInstructionsInDaemon,
@@ -108,40 +104,24 @@ export async function saveAppAdvisorClaudeMd(
   return saveAppAdvisorInstructionsInDaemon(request);
 }
 
-export async function applyAppAdvisorArchiveRetention(): Promise<void> {
-  const settings = await readAppAdvisorWorkspaceSettings();
-  const retentionDays = appAdvisorPurgeRetentionDays(
-    settings.archiveRetentionDays,
-  );
-  if (retentionDays === null) {
-    return;
-  }
-
-  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-  const entryIds = new Set([
-    ...(await listWorkEntryIds(APP_ADVISOR_PROJECT_ID)),
-    APP_ADVISOR_WORKTREE_ID,
-  ]);
-  for (const entryId of Array.from(entryIds)) {
-    const archives = await readChatArchivesFile(
-      APP_ADVISOR_PROJECT_ID,
-      entryId,
-    );
-    const expired = archives.archived.filter(
-      (entry) => new Date(entry.archivedAt).getTime() < cutoff,
-    );
-    for (const entry of expired) {
-      await removeChatArchive(APP_ADVISOR_PROJECT_ID, entryId, entry.tab.id);
-    }
-  }
-}
-
 export async function loadAppAdvisorWorkspaceSettings(): Promise<AppAdvisorWorkspaceSettingsFile> {
-  await applyAppAdvisorArchiveRetention();
-  return readAppAdvisorWorkspaceSettings();
+  return withArchivedWorkspaceOperationLock(
+    APP_ADVISOR_PROJECT_ID,
+    async () => {
+      const { settings, legacyExpiry } = await loadAppAdvisorSettingsInDaemon();
+      if (legacyExpiry) {
+        // Only a successful load with legacy chat ownership authorizes these
+        // transactions. The settings IPC never exposes the internal work list.
+        for (const id of legacyExpiry.entryIds) {
+          await expireAppAdvisorArchives(id, legacyExpiry.beforeMs);
+        }
+      }
+      return settings;
+    },
+  );
 }
 
 export async function initializeAppAdvisorWorkspace(): Promise<void> {
   await ensureAppAdvisorHomeScaffold();
-  await applyAppAdvisorArchiveRetention();
+  await loadAppAdvisorWorkspaceSettings();
 }

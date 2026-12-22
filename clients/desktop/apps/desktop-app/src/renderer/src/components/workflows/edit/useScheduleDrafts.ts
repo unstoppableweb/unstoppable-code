@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import type {
+  AutomationUpdateRequest,
+  ScheduledActivity,
+} from '@canopy/desktop-shared/types';
 import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import {
   cancelFieldRequests,
@@ -92,6 +95,12 @@ interface DraftEntry {
   readonly baseline: FormState;
   /** A saved record that arrived after local editing began. */
   readonly latestSavedForm?: FormState;
+  /**
+   * CAN-10514: the stored revision (`updatedAt`) of the record whose form
+   * `baseline` holds, which a turn-on names. A newer record parked in
+   * `latestSavedForm` doesn't move it: the form doesn't show that one yet.
+   */
+  readonly reviewedRevision?: string;
   readonly saving: boolean;
   readonly deleting: boolean;
   readonly retired?: true;
@@ -129,6 +138,11 @@ export interface UseScheduleDraftsOptions {
     key: string,
     pending: FormState | undefined,
   ) => void;
+  /**
+   * CAN-10697: the checksum of the workflow text the page shows
+   * (`PipelineInfo.textChecksum`), sent with every turn-on of its schedules.
+   */
+  readonly reviewedWorkflowText?: string;
 }
 
 export interface ScheduleDraftsApi {
@@ -219,6 +233,7 @@ function newEntry(source: ScheduleDraftSource): DraftEntry {
     publishedActivity: source.activity,
     state,
     baseline,
+    reviewedRevision: source.activity?.updatedAt,
     saving: false,
     deleting: false,
     error: source.initialError ?? null,
@@ -236,6 +251,24 @@ function toDraft(source: ScheduleDraftSource, entries: Drafts): ScheduleDraft {
     deleting: entry.deleting,
     retired: entry.retired === true,
     error: entry.error,
+  };
+}
+
+/**
+ * CAN-10514: a turn-on names the revision the form shows, so main can refuse
+ * it when the routine was held and has changed since. CAN-10697: and, on a
+ * workflow's page, the workflow text the page shows.
+ */
+function turnOnRequest(
+  request: AutomationUpdateRequest,
+  { reviewedRevision }: DraftEntry,
+  reviewedWorkflowText: string | undefined,
+): AutomationUpdateRequest {
+  if (request.enabled !== true) return request;
+  return {
+    ...request,
+    ...(reviewedRevision === undefined ? {} : { reviewedRevision }),
+    ...(reviewedWorkflowText === undefined ? {} : { reviewedWorkflowText }),
   };
 }
 
@@ -330,6 +363,7 @@ function reconcile(
               state: savedForm,
               baseline: savedForm,
               latestSavedForm: undefined,
+              reviewedRevision: source.activity.updatedAt,
             }),
       });
     }
@@ -421,6 +455,7 @@ export function useScheduleDrafts(
             state: saved,
             baseline: saved,
             latestSavedForm: undefined,
+            reviewedRevision: entry.activity?.updatedAt,
           };
         return meta.origin === 'mount' && !entry.saving && !isDirty(entry)
           ? { ...draft, baseline: next }
@@ -475,7 +510,13 @@ export function useScheduleDrafts(
       const response =
         built.mode === 'create'
           ? await createActivity(built.request)
-          : await updateActivity(built.request);
+          : await updateActivity(
+              turnOnRequest(
+                built.request,
+                entry,
+                optionsRef.current.reviewedWorkflowText,
+              ),
+            );
       if (!response.ok) {
         setError(key, { message: response.error, section: null });
         return { ok: false, message: response.error };
@@ -557,6 +598,7 @@ export function useScheduleDrafts(
             state,
             baseline,
             latestSavedForm: undefined,
+            reviewedRevision: persisted?.updatedAt ?? latest.reviewedRevision,
           };
         }
         // A new row keeps its draft identity until it is replaced by the record.
@@ -730,6 +772,10 @@ export function useScheduleDrafts(
           state: baseline,
           baseline,
           latestSavedForm: undefined,
+          reviewedRevision:
+            entry.latestSavedForm === undefined
+              ? entry.reviewedRevision
+              : entry.activity?.updatedAt,
           error: null,
         });
       }
@@ -755,7 +801,13 @@ export function useScheduleDrafts(
       if (togglesRef.current.has(key)) return;
       const stored =
         sourcesRef.current.find((item) => item.key === key)?.stored === true;
-      const pending = updateActivity({ id: activity.id, enabled: next })
+      const pending = updateActivity(
+        turnOnRequest(
+          { id: activity.id, enabled: next },
+          entry,
+          optionsRef.current.reviewedWorkflowText,
+        ),
+      )
         .then((response): string | null => {
           if (!response.ok) {
             setError(key, {
@@ -788,6 +840,9 @@ export function useScheduleDrafts(
                 followSavedForm || savedForm === undefined
                   ? undefined
                   : { ...savedForm, enabled },
+              reviewedRevision: followSavedForm
+                ? (persisted ?? latest.activity)?.updatedAt
+                : latest.reviewedRevision,
             };
           });
           return null;

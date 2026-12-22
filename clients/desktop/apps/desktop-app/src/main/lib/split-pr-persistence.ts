@@ -1,83 +1,96 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { access } from 'node:fs/promises';
+import { join } from 'node:path';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   SplitPrMap,
   SplitPrMapFile,
 } from '@canopy/desktop-shared/types/github';
-import { getWorkspaceSplitMapFilePath } from './paths';
-import { isRecord } from './type-guards';
+import {
+  CORE_PULL_REQUEST_SPLIT_MAP_FILE_MAX_BYTES,
+  CorePullRequestSplitMapSchema,
+} from '@canopy/protocol/canopy-core';
+import {
+  deleteSplitPrMapFromDaemon,
+  readSplitPrMapFromDaemon,
+  writeSplitPrMapToDaemon,
+} from './daemon-split-pr-map';
+import { isMissingFileError } from './fs-utils';
+import { getDataDir } from './paths';
 
-export async function readSplitPrMap(
+/**
+ * Reads a worktree's persisted split map from core-daemon
+ * (`core.pullRequest.splitMap.read`). core-daemon is the sole reader and
+ * writer of `workspace_split_maps`; there is no in-process fallback.
+ */
+export function readSplitPrMap(
   workspaceId: string,
   worktreeId: string,
 ): Promise<SplitPrMap | null> {
-  try {
-    const filePath = getWorkspaceSplitMapFilePath(workspaceId, worktreeId);
-    const raw = await readFile(filePath, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isSplitPrMapFile(parsed)) {
-      return null;
-    }
-    return parsed.map;
-  } catch {
-    return null;
-  }
+  return readSplitPrMapFromDaemon(workspaceId, worktreeId);
 }
 
+/**
+ * Validates and persists a worktree's split map through core-daemon
+ * (`core.pullRequest.splitMap.write`). Electron main never writes the file
+ * directly.
+ */
 export async function writeSplitPrMap(
   workspaceId: string,
   worktreeId: string,
   map: SplitPrMap,
 ): Promise<boolean> {
-  try {
-    const filePath = getWorkspaceSplitMapFilePath(workspaceId, worktreeId);
-    const splitMapDir = dirname(filePath);
-    await mkdir(splitMapDir, { recursive: true });
+  const parsed = CorePullRequestSplitMapSchema.safeParse(map);
+  if (!parsed.success) {
+    return false;
+  }
 
-    const payload: SplitPrMapFile = {
-      version: 1,
-      map,
-    };
-    await writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+  const payload: SplitPrMapFile = {
+    version: 1,
+    map: parsed.data,
+  };
+  const serialized = JSON.stringify(payload, null, 2);
+  if (
+    Buffer.byteLength(serialized, 'utf8') >
+    CORE_PULL_REQUEST_SPLIT_MAP_FILE_MAX_BYTES
+  ) {
+    return false;
+  }
+
+  try {
+    await writeSplitPrMapToDaemon(workspaceId, worktreeId, parsed.data);
     return true;
   } catch {
     return false;
   }
 }
 
+/**
+ * Deletes a worktree's persisted split map through core-daemon
+ * (`core.pullRequest.splitMap.delete`). A worktree with no split-map file on
+ * disk has nothing to clear, so the daemon is not asked; Electron main never
+ * removes the file itself.
+ */
 export async function deleteSplitPrMapForWorktree(
   workspaceId: string,
   worktreeId: string,
 ): Promise<void> {
-  const filePath = getWorkspaceSplitMapFilePath(workspaceId, worktreeId);
-  await rm(filePath, { force: true });
-}
-
-function isSplitPrMapFile(value: unknown): value is SplitPrMapFile {
-  if (!isRecord(value)) {
-    return false;
+  let key: string;
+  try {
+    key = worktreeStorageKey(workspaceId, worktreeId);
+  } catch {
+    return;
   }
-
-  return value.version === 1 && isSplitPrMap(value.map);
-}
-
-function isSplitPrMap(value: unknown): value is SplitPrMap {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    value.version === 1 &&
-    typeof value.originalPrNumber === 'number' &&
-    typeof value.originalPrUrl === 'string' &&
-    typeof value.originalBaseBranch === 'string' &&
-    typeof value.originalHeadBranch === 'string' &&
-    typeof value.originalHeadSha === 'string' &&
-    typeof value.integrationBranch === 'string' &&
-    typeof value.originalWorktreeId === 'string' &&
-    Array.isArray(value.children) &&
-    typeof value.status === 'string' &&
-    typeof value.createdAt === 'string' &&
-    typeof value.updatedAt === 'string'
+  const filePath = join(
+    getDataDir(),
+    'workspaces',
+    workspaceId,
+    'split-maps',
+    `${key}.json`,
   );
+  try {
+    await access(filePath);
+  } catch (error) {
+    if (isMissingFileError(error)) return;
+  }
+  await deleteSplitPrMapFromDaemon(workspaceId, worktreeId);
 }

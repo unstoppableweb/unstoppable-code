@@ -17,14 +17,14 @@
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "7271db55f1f50774aff0aadb032ae7e4",
     "app-advisor:settings-view": "9abc4bb946286695c65cb22e2b6cc816",
-    "app-advisor:tool-request": "9455320fba796f40a46b587be0635a11",
+    "app-advisor:tool-request": "1547b69c05bb609b5e582d57061aeae2",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
     "app-advisor:tool-response": "1a26185f96c1ecb34d71d74b6f1a736a",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
     "app-advisor:watchers-changed": "daef165fccdd392e5ceeb815cb3a8bfb",
     "app-advisor:watchers-completed-list": "5568530b8fea8c1099a90d930b8dfea6",
     "app-advisor:watchers-list": "c819ed0db56f76c8b86ae70203270593",
-    "app-advisor:window-command": "ed417c551ac639b64ef6219a3014505c",
+    "app-advisor:window-command": "8ea5eb9a8b180a0ab4935bfae4b7c818",
     "app-advisor:window-renderer-ready": "4f3727966cdac8641dc78766fe792406",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
@@ -32,20 +32,21 @@
     "auth-terminal:stop": "04e60106d69ccd9733499548afcae769",
     "auth-terminal:write": "459ba822efc01bc00b46b9e0b29f2ee1",
     "automations:list-archive-impact": "af3eece46c795f17a55d206d883b9c04",
-    "bots:archive": "b5ea58d5d73a07161b85efe5a8061b9c",
+    "bots:archive": "0a8adf54f5f1d10887d0460d829bffc1",
     "bots:archive-progress": "f85386abc8478db54e0f696d0c65697a",
     "bots:changed": "4f0b1632fe3733bd93916641c6db23fc",
-    "bots:list": "148897ee72eb8de57f565400440435aa",
-    "bots:schedules:read": "3f302a256ea7947020f7b3c93c108f92",
+    "bots:list": "f0cc95c2ebc6e11cc73f65691ba8c406",
+    "bots:schedules:read": "8967520f46d44d7c8071a14a9333bddd",
     "bots:triggers:read": "5d608713d65275c89fb7b0852ea64827",
-    "bots:unarchive": "b5ea58d5d73a07161b85efe5a8061b9c",
+    "bots:unarchive": "0a8adf54f5f1d10887d0460d829bffc1",
+    "bots:work:read": "eb2de9d7c3479168e665c6958e228fda",
     "chat-project:list": "278f428577f2aa7d115d41effccd1a02",
     "chat-search:catalog": "fc4dfd40a4ad7ab8ee3ff2bea830891e",
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "1219db8a63b79a48348a03d64897ba54",
     "chat:event": "c590f9ad20a6c22f12251f3242d13aaa",
-    "chat:get-state": "bfe64f70261bc089d20f22dad5c2b7ee",
+    "chat:get-state": "a9379c24c359193348ab55a579a56fe2",
     "chat:get-transcript-page": "cc85c5b25f3c9430c0ba843dc4137128",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
@@ -58,10 +59,10 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "4f642f0658417ac3fd3b57433f8f7d43",
+    "chat:send-message": "3199a75f92d2211aaef84820d5972639",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "40ae693a19079b9ca987d227fff82149",
+    "chat:state-changed": "fa7c13d0321d4cc1bddc41b22968e497",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -91,7 +92,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "e686d3c6b093effb9533169bc9cfc706",
+    "desktop:session-snapshot": "1a42440c34034215257a11821bb41627",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -102,15 +103,16 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "746b7b3cb74d8acbf06039ae33815721",
-    "github:commit-and-push": "919b56b894c66a23f1db678dc8ea61bf",
-    "github:create-pr": "0cea2dc8e87266f1e78595dd5837ce04",
+    "file:read-range": "739cb7b0e0db37511c50b3d10ef7f6f6",
+    "github:commit-and-push": "b0ea5620828bc1e9337f553096739f0a",
+    "github:create-pr": "d0e8497b5a14e7ee07cb28eb979c46c4",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "bfc4f6ef66eed3eb1d25fbb3448f4159",
+    "github:merge-pr": "f2aaeee815bdeb5aaa91f7d66ef8bac4",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "8e7cdf3fdbc7a104449d85cd948b206f",
-    "github:push-only": "fe3af0be81fc7373c648771b5caba976",
+    "github:pull": "4f5c97040cb08f5919c39bd7a51626a3",
+    "github:push-only": "ec64837d9dc4d1f0adc4a306582fd33c",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -135,7 +137,7 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "f6c4e4d8d3478946844e54aac69a2088",
+    "model-registry:get": "1f5b584402dd09ca75282c51cb1bdfcb",
     "observability:event": "b334ff52133b61f61d7fb2d331de8c1a",
     "observability:load-snapshot": "0c8f4dac0db6377aca81da4eadd9e5a6",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
@@ -151,39 +153,40 @@
     "personal-organization-upgrade:convert": "01a9d7372d0a75773188f99621735106",
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
-    "pipelines:cancel-execution": "0b132a8d9e00d4480246ce6b6e5fa59d",
-    "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
-    "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
-    "pipelines:execute": "414cc84eb8f90448c416e910b2dabf0c",
-    "pipelines:execution-event": "9ccf2a7f3e02f282e34e1edc5eb1619a",
-    "pipelines:get": "31c411c9f41d27ed326d0daee6e42542",
-    "pipelines:get-execution": "ca91d6e34b1429f15b7859b47d07838e",
+    "pipelines:cancel-execution": "29a25b26fb842c915320a95e389daed7",
+    "pipelines:curated-import": "c06de8b9b31e2072b3ae7e70afe1a960",
+    "pipelines:discover-project": "a72c6c20682a9bcdd9edf0c0cc77be20",
+    "pipelines:execute": "679b635c3f96be2bb7569a70bf4538da",
+    "pipelines:execution-event": "dc4f7974d6829b3169cf4eaf017bd7e1",
+    "pipelines:get": "8b120a524a2c80dbb5f1b9f7392538c9",
+    "pipelines:get-execution": "0e7a309fab49996fe03e33823792cabf",
     "pipelines:get-for-worktree": "3e21e4c9d2533be8aa87cd91a9f02ba0",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
-    "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
+    "pipelines:list": "c7c68f9966c29bcadd88070834d839c1",
     "pipelines:list-executions": "63342681e0019c3be8d6efa596a013b3",
     "pipelines:list-for-worktree": "cdd5b5d99dd5f2439585722ab8d53cdf",
     "pipelines:list-worktree-executions": "cf2da72379c87ca9dd4b871720b062ee",
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "c44a34c31059170ee5d7ebe6341277a9",
-    "pipelines:resume": "bad5e8c93d83bbfa680f180343bb0bec",
-    "pipelines:retry-execution": "c44a34c31059170ee5d7ebe6341277a9",
+    "pipelines:rerun-execution": "53a651ce49c191a4620f515f99b195bc",
+    "pipelines:resume": "92258db79cffa72000af4f55bd91b65e",
+    "pipelines:retry-execution": "53a651ce49c191a4620f515f99b195bc",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "b903aea96bc77f87e85510182bec2927",
-    "plugins:install-plugin": "4c8c28312ab61af61d0c0e6e9fc0b7b5",
+    "plugins:install-built-in-plugin": "0f0fea5761154b4a22ec51c62ac511e6",
+    "plugins:install-plugin": "a1b91fb7cbf0ede5c9ffd2c57e546ddd",
     "plugins:loadCacheOnly": "2df1da7221fb06b78c37be3ae74af26e",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "4eb877d41b61654773bb609c145d6faf",
+    "preferences:load": "0737e8f8a1523ab604fdc958eedab5b5",
     "preferences:load-onboarding-tips": "090205308dde0d3d44e0dfef7200dcc8",
     "preferences:load-suggestions": "b79fb61e074398e58b9c7f92631abead",
+    "preferences:synced": "6617754115e75f29946759eec5c9cc46",
     "preferences:update-onboarding-tips": "a7c8004eeaa46ec3edf4e418a46f4895",
     "preferences:update-suggestions": "a72446e5dce78c4b57af50fd7d3115ab",
     "project:delete": "7d41c3d171258b68a385f911507b600a",
-    "projects:load": "65dda55578865a433abc7e86afd41993",
-    "projects:save": "c13304fb1f9f29b4385cdc276cd0a15d",
+    "projects:load": "b74af2f454736b90663f1a18087a893e",
+    "projects:save": "4c423852e0c1fd2e9520e234c36214e7",
     "provider-usage:limits-get": "33a348975c21ac8d5aa6712303530adb",
     "provider-usage:load": "cf1de7fb939dc53201aa34b0793f267f",
     "provider-usage:refresh": "cf1de7fb939dc53201aa34b0793f267f",
@@ -226,7 +229,7 @@
     "work-entries:update": "efb54952985e28537c14d8717221b086",
     "workspace-items:delete-attachment": "f8299aa8625cadb22944f0548cf52d99",
     "workspace-items:import-attachments": "5ff4a616f492ae7d9b2dc205ea0747e4",
-    "workspace:add-from-remote": "fa069005abb955392a089bc6a65a5c8f",
+    "workspace:add-from-remote": "975ed853dfaee3616546a50afb47155b",
     "workspace:archive-worktree": "7dc314172862ef5481a0382404e3e86c",
     "workspace:create-worktree": "ac39d58186d4a95678db525a0c55d341",
     "workspace:delete": "de0b53515eed4ec4f73a3c91b8742f9a",
@@ -246,11 +249,11 @@
     "worktree:activity-entities": "ad2908c90e429ba345cda8bde0b8ad36",
     "worktree:archive": "6dc592d431af014b03cf6d428d2277a4",
     "worktree:branch-changed": "a8b20017c87f6a94efa2c1e230c88353",
-    "worktree:create": "52be66188c91fac2bc4a10a3d5284d7c",
+    "worktree:create": "c0bdd9f6b5488502cfd580b19814075f",
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "f6347d0b45a776346f294418d9fbcf1c",
+    "worktree:git-failed": "78746533377b1d90310cc8b0f03bbccc",
     "worktree:git-ready": "321c3a3e79d9c75a12b1b6bf29606de7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -395,8 +398,8 @@
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "bfe64f70261bc089d20f22dad5c2b7ee",
-        "fingerprint": "73c335ff74de1b4a79efcac02da1e07c"
+        "shape": "a9379c24c359193348ab55a579a56fe2",
+        "fingerprint": "c790a22ba4de3d8c11a0d2974489751e"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
@@ -405,8 +408,8 @@
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "c78425708de4c03d6b054eeb51526b61",
-        "fingerprint": "604413dfc521250f79510b14f5702e97"
+        "shape": "55cf123781b24a1f40135e43738b49f6",
+        "fingerprint": "e112204cb9ba927b5c3dfd0f41e5f75d"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -481,13 +484,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "40ae693a19079b9ca987d227fff82149",
-        "fingerprint": "602856671bc5a2de723474be7d20bc18"
+        "shape": "fa7c13d0321d4cc1bddc41b22968e497",
+        "fingerprint": "e799fe6a0c8b27efe910c497e44ac623"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "e686d3c6b093effb9533169bc9cfc706",
-        "fingerprint": "f47cf2386999ffde72967a7761e0993c"
+        "shape": "1a42440c34034215257a11821bb41627",
+        "fingerprint": "d30893550b3813afec3cd9490db2c33d"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -526,8 +529,8 @@
       },
       "model-registry:get": {
         "capability": "composer",
-        "shape": "f6c4e4d8d3478946844e54aac69a2088",
-        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe"
+        "shape": "1f5b584402dd09ca75282c51cb1bdfcb",
+        "fingerprint": "d668962206f05b75b453d731597489bb"
       },
       "plugin-catalog:list": {
         "capability": "pluginCatalog",
@@ -675,8 +678,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "1e1ffa6b3e55084772439082cad8962f",
-        "fingerprint": "2fbb2a118d8ddd4069841199372efef2"
+        "shape": "220c285ea37bdafb40a4c06f6e1b3cb6",
+        "fingerprint": "ef8abd714a8e18edb8201c5afd747b19"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -968,11 +971,6 @@
         "reason": "Neither peer sends Persistent. The canonical host refuses effort changes that would replace a hidden Persistent choice and merges speed independently."
       },
       {
-        "channel": "model-registry:get",
-        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe",
-        "reason": "CAN-10216 adds canopy-desktop-bot-triggers to ClientFeatureFlagKey, used by the optional model featureFlag annotation. No model uses this key; existing model values, requests and required reply fields are unchanged, so older controllers receive the same model data."
-      },
-      {
         "channel": "approval:auto-resolved",
         "fingerprint": "b547b2de4a57b752eaccfe9e24b89a50",
         "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
@@ -983,18 +981,8 @@
         "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
-        "channel": "chat:get-state",
-        "fingerprint": "73c335ff74de1b4a79efcac02da1e07c",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
         "channel": "chat:get-transcript-page",
         "fingerprint": "32eece54d0b1d7efed88858551e01fbe",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
-        "channel": "chat:load-tabs",
-        "fingerprint": "604413dfc521250f79510b14f5702e97",
         "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
@@ -1008,19 +996,9 @@
         "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
       },
       {
-        "channel": "chat:state-changed",
-        "fingerprint": "602856671bc5a2de723474be7d20bc18",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
-      },
-      {
         "channel": "desktop:session-snapshot",
-        "fingerprint": "f47cf2386999ffde72967a7761e0993c",
-        "reason": "Additive (CAN-10357, CAN-10391): BackgroundServiceStatus launch.privacy gains the code elevated_default_owner: a Windows host refused a folder or file Administrators owns, as an elevated run on Windows Server leaves it; an older computer's reader drops the unknown fact on its own and keeps the generic outage copy. ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted; older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before. Requests from older peers are unchanged."
-      },
-      {
-        "channel": "chat:command#chat.create_tab",
-        "fingerprint": "2fbb2a118d8ddd4069841199372efef2",
-        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
+        "fingerprint": "d30893550b3813afec3cd9490db2c33d",
+        "reason": "Additive: chat summary rows gain the optional planExitPending, set while a plan exit awaits a decision (the state the computer refuses chat.closeTab for). Older clients ignore it; a controller reads it as false when absent and still falls back to planReview."
       },
       {
         "channel": "chat:command#chat.send_message",
@@ -1041,6 +1019,31 @@
         "channel": "tracked-plans:updated",
         "fingerprint": "ff7da2e8aefef803607b5690f42983db",
         "reason": "Additive (CAN-9910): a tracked plan's share state gains an optional ownerAccountId, the Canopy Cloud account that created the hosted share, so a share is never synced or unshared under another account. Older readers ignore the key, requests from older peers are unchanged, and a plan without it behaves as before."
+      },
+      {
+        "channel": "model-registry:get",
+        "fingerprint": "d668962206f05b75b453d731597489bb",
+        "reason": "CAN-10696 adds canopy-desktop-bot-work to ClientFeatureFlagKey, used by the optional model featureFlag annotation. No model uses this key; existing model values, requests and required reply fields are unchanged, so older controllers receive the same model data."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "c790a22ba4de3d8c11a0d2974489751e",
+        "reason": "CAN-5727 (PR #14788): additive optional reply data only. A chat tab's aiCreditsNoBillingSource mark gains userMessageId, signInResolves, billingOwner and stamped, and the tab gains a bounded aiCreditsRefusedInputs list. Only the host writes them; controllers never send them, deployed web and mobile clients ignore unknown fields, and older hosts omit them."
+      },
+      {
+        "channel": "chat:load-tabs",
+        "fingerprint": "e112204cb9ba927b5c3dfd0f41e5f75d",
+        "reason": "CAN-5727 (PR #14788): additive optional reply data only. A chat tab's aiCreditsNoBillingSource mark gains userMessageId, signInResolves, billingOwner and stamped, and the tab gains a bounded aiCreditsRefusedInputs list. Only the host writes them; controllers never send them, deployed web and mobile clients ignore unknown fields, and older hosts omit them."
+      },
+      {
+        "channel": "chat:state-changed",
+        "fingerprint": "e799fe6a0c8b27efe910c497e44ac623",
+        "reason": "CAN-5727 (PR #14788): additive optional reply data only. A chat tab's aiCreditsNoBillingSource mark gains userMessageId, signInResolves, billingOwner and stamped, and the tab gains a bounded aiCreditsRefusedInputs list. Only the host writes them; controllers never send them, deployed web and mobile clients ignore unknown fields, and older hosts omit them."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "ef8abd714a8e18edb8201c5afd747b19",
+        "reason": "CAN-5727 (PR #14788): additive optional reply data only. A billing dead end gains signInProvider (claude, codex or either), and the created tab may carry the optional AI Credits refusal fields. The request is unchanged; computers on older releases ignore the new fields, and older hosts omit them."
       }
     ]
   },

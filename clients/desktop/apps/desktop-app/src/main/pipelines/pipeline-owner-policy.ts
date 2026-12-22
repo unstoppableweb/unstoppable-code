@@ -37,6 +37,8 @@ import type { PipelineHostTarget } from './host-task-resolution';
 import {
   isPipelineLocalMetadataReadable,
   readPipelineLocalMetadata,
+  readUserPipelineMetadata,
+  type PipelineLocalMetadata,
 } from './pipeline-local-metadata-store';
 import {
   metadataUpdateLanded,
@@ -62,7 +64,29 @@ export function isLocalUserPipeline(pipelineId: string): boolean {
 export async function getUserPipelineOwner(
   pipelineId: string,
 ): Promise<string> {
-  const stored = readUserPipelineLocalRunOwner(pipelineId);
+  const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+  if (!metadata)
+    throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+  return resolveUserPipelineOwner(pipelineId, metadata.owner);
+}
+
+/** Reinstalls also need the approval from the same pre-binding snapshot. */
+export async function getUserPipelineOwnerAndMetadata(
+  pipelineId: string,
+): Promise<{ owner: string; previous: PipelineLocalMetadata }> {
+  const metadata = await readUserPipelineMetadata(pipelineId);
+  if (!metadata)
+    throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+  return {
+    owner: await resolveUserPipelineOwner(pipelineId, metadata.owner),
+    previous: metadata,
+  };
+}
+
+async function resolveUserPipelineOwner(
+  pipelineId: string,
+  stored: string | undefined,
+): Promise<string> {
   if (stored !== undefined) return stored;
   const owner = await selectedOwnerContext();
   await bindUnownedUserPipeline(pipelineId, owner);
@@ -167,15 +191,15 @@ async function resolvePersonGlobalOwner(
   let saved: string | undefined;
   if (userPipelineId !== undefined) {
     // An owner that can't be read refuses the run, like an unknown project.
-    if (!isPipelineLocalMetadataReadable())
+    const metadata = await readUserPipelineMetadata(
+      userPipelineId,
+      'ownership',
+    );
+    if (!metadata)
       return {
         refusal: backgroundExecutionDeniedMessage('unknown-provenance'),
       };
-    saved = readPipelineLocalMetadata({
-      type: 'stored',
-      source: 'user',
-      value: userPipelineId,
-    }).owner;
+    saved = metadata.owner;
   }
   const requested =
     requestedOwner === undefined
@@ -251,11 +275,20 @@ export async function resolveExecutionOwnerContext(
   if (!backgroundExecutionContextEnabled()) return { owner: 'personal' };
   if (request.userPipelineId !== undefined && topLevelGlobal) {
     // An owner that can't be read refuses the run, like an unknown project.
-    if (!isPipelineLocalMetadataReadable())
+    const metadata = await readUserPipelineMetadata(
+      request.userPipelineId,
+      'ownership',
+    );
+    if (!metadata)
       return {
         refusal: backgroundExecutionDeniedMessage('unknown-provenance'),
       };
-    return { owner: await getUserPipelineOwner(request.userPipelineId) };
+    return {
+      owner: await resolveUserPipelineOwner(
+        request.userPipelineId,
+        metadata.owner,
+      ),
+    };
   }
   if (!request.projectId) {
     return { owner: request.captured ?? (await selectedOwnerContext()) };

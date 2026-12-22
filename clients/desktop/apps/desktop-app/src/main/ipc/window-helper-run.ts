@@ -5,7 +5,7 @@
  * - A new run aborts the window's previous one, and so does closing the
  *   window. The caller's Cancel sets `cancelled` and aborts.
  * - The run aborts at `timeoutMs`; the reply waits at most a short grace
- *   past that for the aborted call to settle.
+ *   past that for the aborted call to settle unless the caller opts out.
  * - Failures carry a reason code, never text; the log carries the error's
  *   name only.
  */
@@ -26,6 +26,7 @@ export interface WindowHelperRun {
 export type WindowHelperFailure =
   | 'cancelled'
   | 'timeout'
+  | 'policy_blocked'
   | 'no_access'
   | 'failed';
 
@@ -59,6 +60,7 @@ export async function runWindowHelper<R extends WindowHelperRun, T>(
   timeoutMs: number,
   logLabel: string,
   work: (controller: AbortController) => Promise<T>,
+  { settleOnAbort = false }: { settleOnAbort?: boolean } = {},
 ): Promise<{ readonly value: T } | WindowHelperFailure> {
   const senderId = event.sender.id;
   const previous = runs.get(senderId);
@@ -73,7 +75,13 @@ export async function runWindowHelper<R extends WindowHelperRun, T>(
     run.controller.abort();
   }, timeoutMs);
   let overdueTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const overdue = new Promise<'overdue'>((resolve) => {
+    if (settleOnAbort) {
+      onAbort = (): void => resolve('overdue');
+      run.controller.signal.addEventListener('abort', onAbort, { once: true });
+      return;
+    }
     overdueTimer = setTimeout(
       () => resolve('overdue'),
       timeoutMs + OVERDUE_GRACE_MS,
@@ -95,10 +103,21 @@ export async function runWindowHelper<R extends WindowHelperRun, T>(
   } catch (error) {
     if (run.cancelled) return 'cancelled';
     if (timedOut) return 'timeout';
+    // The daemon can see a newer policy than the window's initial check.
+    if (error instanceof Error && error.name === 'HelperPolicyBlockedError')
+      return 'policy_blocked';
+    if (
+      settleOnAbort &&
+      !(error instanceof Error && error.name === 'HelperNoBillingSourceError')
+    ) {
+      logMainProcessWarn(logLabel, { reason: 'failed' });
+      return 'failed';
+    }
     return helperFailureOf(error, logLabel);
   } finally {
     clearTimeout(timer);
     clearTimeout(overdueTimer);
+    if (onAbort) run.controller.signal.removeEventListener('abort', onAbort);
     event.sender.removeListener('destroyed', onDestroyed);
     if (runs.get(senderId) === run) runs.delete(senderId);
   }

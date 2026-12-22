@@ -7,8 +7,15 @@ import type {
   SpawnOptions,
   SpawnedProcess,
 } from '@anthropic-ai/claude-agent-sdk';
+import {
+  WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES,
+  type WorkerAgentHelperConnectorReadUnavailableStatus,
+} from '@canopy/protocol/canopy-core';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
-import { getStructuredHelperQueryErrorUsage } from '../../../lib/helper-error-usage';
+import {
+  HelperQuotaError,
+  getStructuredHelperQueryErrorUsage,
+} from '../../../lib/helper-error-usage';
 import type { HelperUsage } from '../../../lib/helper-usage';
 import type { CodexSpawnProfileRequest } from '../../codex-runtime/profile';
 import type {
@@ -19,6 +26,10 @@ import {
   CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS,
   runCodexStructuredHelperQuery,
 } from '../../lib/codex-structured-helper-query';
+import {
+  CONNECTOR_READ_ENV,
+  ConnectorReadUnavailableError,
+} from '../../lib/connector-read-helper-launch';
 import {
   isIsolatedHelperOmittedEnv,
   isolatedHelperClaudeModAdmission,
@@ -139,6 +150,23 @@ function usageOf(usage: HelperUsage | undefined): HelperUsage {
   return out;
 }
 
+function connectorReadUnavailableStatusOf(
+  error: unknown,
+): WorkerAgentHelperConnectorReadUnavailableStatus | undefined {
+  if (error instanceof ConnectorReadUnavailableError) return error.status;
+  if (
+    error instanceof Error &&
+    error.name === 'ConnectorReadUnavailableError' &&
+    'status' in error
+  ) {
+    const status: unknown = Reflect.get(error, 'status');
+    return WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES.find(
+      (entry) => entry === status,
+    );
+  }
+  return undefined;
+}
+
 /**
  * The Claude helper runner. A host served inside the core daemon passes
  * `spawning`, so the CLI starts through {@link daemonHelperClaudeChildEnv}
@@ -150,7 +178,7 @@ export function createClaudeHelperHarness(
   spawning?: DaemonHelperClaudeSpawning,
 ): DaemonAgentHelperHarness {
   return {
-    async run({ helper, signal }) {
+    async run({ helper, signal, onEvent }) {
       const abortController = new AbortController();
       const abort = (): void => abortController.abort(signal.reason);
       if (signal.aborted) abort();
@@ -158,12 +186,25 @@ export function createClaudeHelperHarness(
       // Every value the provider answers with, in the order the query tries
       // them; the daemon applies the caller's predicate.
       const candidates: unknown[] = [];
+      const connectorRead = helper.connectorRead;
+      // Preserve CONNECTOR_READ_ENV even if the daemon's own ambient env
+      // happens to set those names.
+      const spawnOverride = connectorRead
+        ? CONNECTOR_READ_ENV
+        : helper.envOverride;
       try {
         const { runClaudeStructuredHelperQuery } =
           await import('../../lib/claude-structured-helper-query');
         const { usage } = await runClaudeStructuredHelperQuery({
           // The dispatching harness sends only Claude and Ollama helpers here.
           provider: helper.provider === 'ollama' ? 'ollama' : 'claude',
+          // Only a classified quota failure may request an owner wait. The
+          // transient retry helper attaches cumulative usage to this error.
+          ...(!connectorRead &&
+            helper.envOverride && {
+              waitForQuotaRecovery: (): Promise<never> =>
+                Promise.reject(new HelperQuotaError({})),
+            }),
           repoPath: helper.cwd,
           model: helper.model,
           systemPrompt: helper.systemPrompt,
@@ -184,13 +225,23 @@ export function createClaudeHelperHarness(
           omitEnv: isDaemonHelperOmittedEnv,
           ...(spawning && {
             spawnClaudeCodeProcess: (options: SpawnOptions): SpawnedProcess =>
-              spawnDaemonHelperClaude(spawning, options, helper.envOverride),
+              spawnDaemonHelperClaude(spawning, options, spawnOverride),
           }),
           claudeModAdmission: isolatedHelperClaudeModAdmission(helper.cwd),
-          tools: [],
-          allowedTools: [],
-          settingSources: [],
-          strictMcpConfig: true,
+          ...(connectorRead
+            ? {
+                connectorRead: {
+                  tool: connectorRead.tool,
+                  disallowedTools: [...connectorRead.disallowedTools],
+                  onEvent: onEvent ?? ((): void => undefined),
+                },
+              }
+            : {
+                tools: [],
+                allowedTools: [],
+                settingSources: [],
+                strictMcpConfig: true,
+              }),
           abortController,
           isResult: (value): value is unknown => {
             if (value !== undefined && candidates.length < 4)
@@ -204,6 +255,7 @@ export function createClaudeHelperHarness(
       }
     },
     usageOf: (error) => usageOf(getStructuredHelperQueryErrorUsage(error)),
+    connectorReadUnavailableOf: connectorReadUnavailableStatusOf,
   };
 }
 
@@ -360,5 +412,6 @@ export function createDaemonHelperHarness(
       return runner.run(input);
     },
     usageOf: (error) => usageOf(getStructuredHelperQueryErrorUsage(error)),
+    connectorReadUnavailableOf: connectorReadUnavailableStatusOf,
   };
 }

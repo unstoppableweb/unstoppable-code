@@ -8,7 +8,12 @@ import {
   type LiveShareTranscriptChange,
 } from '@canopy/protocol/canopy-core';
 import { ChatComposer } from '@canopy/ui-app/code/ChatComposer';
-import { Chip, Notice, Stack } from '@canopy/ui-shared/components';
+import {
+  ChatComposerShell,
+  Chip,
+  Notice,
+  Stack,
+} from '@canopy/ui-shared/components';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { LiveShareKeyedPerson } from '@canopy/protocol/live-share';
@@ -34,7 +39,7 @@ import {
   useLiveShareViewerStore,
 } from './live-share-viewer-store';
 import { useViewerLiveSharePeople } from './useViewerLiveSharePeople';
-import { useViewerLiveShareRoom } from './useViewerLiveShareRoom';
+import { firstName, useViewerLiveShareRoom } from './useViewerLiveShareRoom';
 import { LIVE_SHARE_HELLO_FEATURES } from '@canopy/protocol/remote-control';
 import { useLiveShareView } from './live-share-view-context';
 
@@ -389,33 +394,64 @@ export function LiveShareChatView({
           </div>
         </WorkspaceAccessContext.Provider>
       </RemoteImagesBlockedContext.Provider>
-      <div className="px-4 pb-3" data-testid="live-share-composer">
-        <ChatComposer
-          draftKey={`live-share:${grantId}:${chatId}`}
-          placeholder={VIEWER_PLACEHOLDER}
-          disabled={status !== 'connected'}
-          restoreDraftOnReject
-          sendButton="arrow"
-          onSend={sendMessage}
-          mentions={room.mentions}
-          aboveEditor={
-            replyTo !== null ? (
-              <div className="flex min-w-0 px-2 pt-2">
-                <Chip
-                  data-testid="live-share-replying-to"
-                  onRemove={(): void => setReplyTo(null)}
-                  removeLabel="Cancel reply"
-                >
-                  <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
-                    {replyExcerpt
-                      ? `Replying to “${replyExcerpt}”`
-                      : 'Replying'}
-                  </span>
-                </Chip>
-              </div>
-            ) : undefined
-          }
-        />
+      {/* The standard composer box, in the owner's composer column, with
+          the line the owner's model and access take underneath. */}
+      <div
+        className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pt-2 pb-2"
+        data-testid="live-share-composer"
+      >
+        <ChatComposerShell layout="full">
+          <ChatComposer
+            chrome="shell"
+            sendTone="neutral"
+            draftKey={`live-share:${grantId}:${chatId}`}
+            placeholder={VIEWER_PLACEHOLDER}
+            disabled={status !== 'connected'}
+            restoreDraftOnReject
+            sendButton="arrow"
+            onSend={sendMessage}
+            mentions={room.mentions}
+            aboveEditor={
+              replyTo !== null ? (
+                <div className="flex min-w-0 px-2 pt-2">
+                  <Chip
+                    data-testid="live-share-replying-to"
+                    onRemove={(): void => setReplyTo(null)}
+                    removeLabel="Cancel reply"
+                  >
+                    <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                      {replyExcerpt
+                        ? `Replying to “${replyExcerpt}”`
+                        : 'Replying'}
+                    </span>
+                  </Chip>
+                </div>
+              ) : undefined
+            }
+          />
+        </ChatComposerShell>
+        <p
+          className="px-3 pt-2 text-xs text-pretty fg-tertiary"
+          data-testid="live-share-composer-note"
+        >
+          {status === 'connected' ? (
+            <>
+              Everyone here sees your messages. Only{' '}
+              <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                {firstName(ownerName)}
+              </span>{' '}
+              can ask the agent.
+            </>
+          ) : (
+            <>
+              Reconnecting to{' '}
+              <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                {firstName(ownerName)}
+              </span>
+              {"'s computer…"}
+            </>
+          )}
+        </p>
       </div>
     </div>
   );

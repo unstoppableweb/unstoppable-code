@@ -35,6 +35,7 @@ import { canonicalizeAgentModelConfig } from '@canopy/execution-engine/lib/codex
 import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
@@ -47,6 +48,7 @@ import {
 import { type ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import {
   formatCronValidationError,
+  isBotPrimaryChatEntry,
   isSharedConnectionWriteList,
   validateAutomationTrigger,
   type AutomationChatRunMode,
@@ -691,6 +693,11 @@ export function automationFormChatRunMode(
 ): AutomationChatRunMode | undefined {
   switch (state.actionType) {
     case 'app_advisor_prompt':
+      return isBotPrimaryChatEntry(state.workEntryId)
+        ? 'primary_chat'
+        : state.workEntryId
+          ? 'existing_chat'
+          : 'new_chat';
     case 'standalone_prompt':
       return state.workEntryId ? 'existing_chat' : 'new_chat';
     case 'worktree_prompt':
@@ -731,7 +738,7 @@ export function automationFormChatTarget(
           }
         : undefined;
     case 'app_advisor_prompt':
-      return state.workEntryId
+      return state.workEntryId && !isBotPrimaryChatEntry(state.workEntryId)
         ? {
             workspaceId: APP_ADVISOR_PROJECT_ID,
             worktreeId: state.workEntryId,
@@ -810,7 +817,9 @@ export function applyChatTargetSelection(
 
 /**
  * Flip the Run-in mode of the App Advisor target. "New chat each run" creates
- * a Work Entry per run; "Existing chat" starts with no Work Entry picked.
+ * a Work Entry per run; "Existing chat" starts with no Work Entry picked;
+ * "Primary chat" posts into the Bot's Primary chat (CAN-10659), the only
+ * selection that writes the Bot's {@link BOT_PRIMARY_SCOPE_ID} scope.
  */
 export function applyAppAdvisorRunModeSelection(
   state: FormState,
@@ -834,7 +843,8 @@ export function applyAppAdvisorRunModeSelection(
     ...state,
     actionType: 'app_advisor_prompt',
     existingWorktreeId: '',
-    workEntryId: '',
+    workEntryId: runMode === 'primary_chat' ? BOT_PRIMARY_SCOPE_ID : '',
+    ...(runMode === 'primary_chat' ? { sidebarGroupName: '' } : {}),
     worktreeSessionTarget:
       // Default Bot only: this action can clear only the singleton target.
       state.worktreeSessionTarget?.workspaceId === APP_ADVISOR_PROJECT_ID
@@ -857,9 +867,11 @@ export function automationFormCustomBotId(state: FormState): BotId | undefined {
 
 /**
  * Pick the Bot the prompt runs in ('' for the default Bot). A custom Bot
- * starts a new task each run and joins no sidebar group, so the form moves
- * to New chat and both are cleared. The default Bot keeps the form's chat
- * state, New chat or Existing chat, so re-picking it changes nothing.
+ * posts to its Primary chat or starts a new task each run, and joins no
+ * sidebar group: it keeps New chat each run when the form has it and
+ * otherwise moves to Primary chat (CAN-10659), which is relative to the Bot,
+ * so it carries across picks. The default Bot keeps the form's chat state,
+ * so re-picking it changes nothing.
  */
 export function applyAutomationFormBot(
   state: FormState,
@@ -871,8 +883,45 @@ export function applyAutomationFormBot(
       ? withDefault
       : applyAppAdvisorRunModeSelection(withDefault, 'new_chat');
   }
-  const next = applyAppAdvisorRunModeSelection({ ...state, botId }, 'new_chat');
-  return { ...next, workEntryId: '', sidebarGroupName: '' };
+  const runMode =
+    automationFormActionCategory(state) === 'app_advisor' &&
+    automationFormChatRunMode(state) === 'new_chat'
+      ? 'new_chat'
+      : 'primary_chat';
+  const next = applyAppAdvisorRunModeSelection({ ...state, botId }, runMode);
+  return { ...next, sidebarGroupName: '' };
+}
+
+/**
+ * The Run in mode a Bot target starts in (CAN-10659): its Primary chat while
+ * Bots are on, since a Primary exists only then; otherwise the mode the form
+ * already had, as before.
+ */
+export function botTargetRunMode(
+  botsOn: boolean,
+  current: AutomationChatRunMode | undefined,
+): AutomationChatRunMode {
+  if (botsOn) return 'primary_chat';
+  return current === 'existing_chat' ? 'existing_chat' : 'new_chat';
+}
+
+/**
+ * The Run in choices of a Bot target, in order (CAN-10659): Primary chat
+ * first while Bots are on, or whenever the form already posts there so a
+ * saved schedule always shows its destination; then New chat each run; then
+ * Existing chat, a Work Entry of the default Bot only.
+ */
+export function botRunInModes(
+  botsOn: boolean,
+  state: FormState,
+): AutomationChatRunMode[] {
+  const modes: AutomationChatRunMode[] = [];
+  if (botsOn || automationFormChatRunMode(state) === 'primary_chat')
+    modes.push('primary_chat');
+  modes.push('new_chat');
+  if (automationFormCustomBotId(state) === undefined)
+    modes.push('existing_chat');
+  return modes;
 }
 
 /**
@@ -1440,9 +1489,11 @@ export function buildAction(state: FormState): {
       return {
         action: {
           type: 'app_advisor_prompt',
-          // A custom Bot starts a new task each run, with no sidebar group.
+          // A custom Bot posts to its Primary chat or starts a new task each
+          // run, with no sidebar group.
           ...(customBotId ? { botId: customBotId } : {}),
-          ...(!customBotId && state.workEntryId
+          ...(state.workEntryId &&
+          (!customBotId || isBotPrimaryChatEntry(state.workEntryId))
             ? { workEntryId: state.workEntryId }
             : {}),
           ...(!customBotId && !state.workEntryId && normalizedSidebarGroupName
@@ -2008,10 +2059,11 @@ export function automationFormSnapshot(state: FormState): string {
  */
 export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
   if (!seed) return applyGlobalPipelineSelection(emptyFormState());
-  // A Bot's workspace opens a prompt for that Bot (BOTS-15).
+  // A Bot's workspace opens a prompt for that Bot (BOTS-15), posting to its
+  // Primary chat (CAN-10659): the seed comes only from a Bot, so Bots are on.
   if ('botId' in seed)
     return applyAutomationFormBot(
-      applyAppAdvisorActionCategorySelection(emptyFormState(), 'new_chat'),
+      applyAppAdvisorActionCategorySelection(emptyFormState(), 'primary_chat'),
       seed.botId,
     );
   if ('trigger' in seed)

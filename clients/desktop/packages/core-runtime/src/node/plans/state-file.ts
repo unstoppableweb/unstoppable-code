@@ -1,13 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import {
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, sep } from 'node:path';
+import { renameReplacing } from '../rename-replacing';
 
 /*
  * The v1 tracked-plans state file of one worktree (CAN-4165). Electron main
@@ -46,25 +40,74 @@ export async function withPlanStateLock<T>(
   }
 }
 
-function isMissingFile(error: unknown): boolean {
+function errnoCodeOf(error: unknown): string | undefined {
   // Not `instanceof Error`: fs errors can come from another realm.
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ENOENT'
-  );
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return undefined;
+  }
+  return typeof error.code === 'string' ? error.code : undefined;
+}
+
+function isMissingFile(error: unknown): boolean {
+  return errnoCodeOf(error) === 'ENOENT';
+}
+
+const READ_RETRY_DELAYS_MS = [25, 50, 100, 150, 200] as const;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function effectivePlatform(platform: string | null | undefined): string | null {
+  if (platform !== undefined) return platform;
+  // packages/core-runtime cannot read process.platform directly
+  // (check:platform-boundary); infer win32 from node:path's host separator
+  // for callers that omit an explicit platform so POSIX fails fast.
+  return sep === '\\' ? 'win32' : null;
+}
+
+/** Options for tracked-plan state reads (primarily for testing). */
+export interface PlanStateReadOptions {
+  /** Host platform; defaults to `'win32'` on Windows hosts and `null` on POSIX. */
+  readonly platform?: string | null;
+  readonly readFile?: (
+    path: string,
+    encoding: BufferEncoding,
+  ) => Promise<string>;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/** Options for durable tracked-plan state writes (primarily for testing). */
+export interface PlanStateWriteOptions {
+  /** Host platform; defaults to `'win32'` on Windows hosts and `null` on POSIX. */
+  readonly platform?: string | null;
+  readonly rename?: (from: string, to: string) => Promise<void>;
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 /** The raw state text, or null before the first write. */
 export async function readPlanStateText(
   statePath: string,
+  options?: PlanStateReadOptions,
 ): Promise<string | null> {
-  try {
-    return await readFile(statePath, 'utf8');
-  } catch (error) {
-    if (isMissingFile(error)) return null;
-    throw error;
+  const isWin32 = effectivePlatform(options?.platform) === 'win32';
+  const readText = options?.readFile ?? readFile;
+  const sleep = options?.sleep ?? defaultSleep;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readText(statePath, 'utf8');
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      const code = errnoCodeOf(error);
+      const wait = isWin32 ? READ_RETRY_DELAYS_MS[attempt] : undefined;
+      // On Windows, reading a target while a concurrent replacing rename or
+      // scanner holds it can transiently fail with EPERM (STATUS_DELETE_PENDING)
+      // or EBUSY (ERROR_SHARING_VIOLATION). Never retry on POSIX or on EACCES.
+      if (wait === undefined || (code !== 'EPERM' && code !== 'EBUSY')) {
+        throw error;
+      }
+      await sleep(wait);
+    }
   }
 }
 
@@ -80,11 +123,14 @@ export function planRefreshStage(dataRoot: string, token: string): string {
 /**
  * Replaces the state file atomically through a temporary file. A
  * reader sees the previous file or this one, never a part of either.
+ * Retries transient Windows sharing violations (`EPERM`/`EBUSY`/`EACCES`)
+ * during the replacing rename via `renameReplacing`.
  */
 export async function writePlanStateText(
   statePath: string,
   content: string,
   reservedStage?: string,
+  options?: PlanStateWriteOptions,
 ): Promise<void> {
   const directory = dirname(statePath);
   await mkdir(directory, { recursive: true });
@@ -98,7 +144,11 @@ export async function writePlanStateText(
       encoding: 'utf8',
       flag: reservedStage ? 'r+' : 'w',
     });
-    await rename(tempPath, statePath);
+    await renameReplacing(tempPath, statePath, {
+      platform: effectivePlatform(options?.platform),
+      ...(options?.rename ? { rename: options.rename } : {}),
+      ...(options?.sleep ? { sleep: options.sleep } : {}),
+    });
   } catch (error) {
     await unlink(tempPath).catch(() => undefined);
     throw error;

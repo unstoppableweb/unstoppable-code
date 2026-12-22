@@ -27,7 +27,7 @@ import {
   cancelPackageAnalysisInDaemon,
   commitPackageAnalysisInDaemon,
 } from '../lib/daemon-package-analysis-route';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { packageShareFailure } from '../lib/daemon-package-analysis-error';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import type {
@@ -50,7 +50,11 @@ import {
   CanopyCloudClientError,
 } from '../canopy-cloud/client';
 import { registerIpcHandler } from '../ipc/register';
-import { duplicateCollectionOnDaemon } from '../canopy-runtime/daemon-collection-entry-route';
+import {
+  applyCollectionSharedUpdateOnDaemon,
+  duplicateCollectionOnDaemon,
+  installCollectionPackageOnDaemon,
+} from '../canopy-runtime/daemon-collection-entry-route';
 import {
   clearCollectionRemoteMetadataByRemoteId,
   deleteCollectionConfig,
@@ -81,11 +85,14 @@ import {
   type SharedCollectionPageFetch,
 } from './canopy-server-client';
 import {
-  analyzeSubjectCapabilityPackage,
   evaluatePipelinePackageRequirements,
   probePipelinePackageRequirement,
   type PipelinePackageRequirementProbe,
 } from '../pipelines/pipeline-package-service';
+import {
+  analyzeSubjectPackageOnDaemon,
+  beginSubjectPackageAnalysis,
+} from '../pipelines/subject-package-analysis';
 import { serializeSharedCollectionForHash } from '@canopy/protocol/collections';
 import { installSubjectCapabilityPackage } from '../skills/skill-package-install';
 import { runSkillMutation } from '../skills/skill-mutations';
@@ -1067,9 +1074,17 @@ export function registerCollectionHandlers(): void {
   );
   registerIpcHandler(
     COLLECTIONS_CHANNELS.APPLY_SHARED_UPDATE,
-    async (_event, request: ApplyCollectionUpdateRequest) => {
-      const { applyCollectionUpdate } = await import('./collection-mutations');
-      return applyCollectionUpdate(request);
+    async (event, request: ApplyCollectionUpdateRequest) => {
+      const { applyCollectionUpdate, CollectionUpdateError } =
+        await import('./collection-mutations');
+      // CAN-9911 L5: core-daemon owns shared updates; main only when declined.
+      return applyCollectionSharedUpdateOnDaemon(
+        request,
+        () => applyCollectionUpdate(request),
+        (code, message, partialResourceEffects) =>
+          new CollectionUpdateError(code, message, partialResourceEffects),
+        { failClosed: windowCall(event) },
+      );
     },
   );
 
@@ -1140,11 +1155,15 @@ export function registerCollectionHandlers(): void {
   registerIpcHandler(
     COLLECTIONS_CHANNELS.PACKAGE_ANALYZE,
     async (_event, request: AnalyzeCollectionCapabilityPackageRequest) => {
+      const order = beginSubjectPackageAnalysis();
       const collection = await readCollectionConfig(request.collectionId);
       if (!collection) throw new Error('Collection not found');
-      return analyzeSubjectCapabilityPackage({
+      // CAN-9911: analyzed and registered by core-daemon.
+      return analyzeSubjectPackageOnDaemon({
+        subject: { kind: 'collection', id: request.collectionId },
+        order,
         rawContent: serializeSharedCollectionForHash(request.rawCollection),
-        scopeKey: `collection:${request.collectionId}`,
+        mode: 'package',
         selections: {
           collectionIds: [],
           skillRefs: collection.collection.skills,
@@ -1223,44 +1242,10 @@ export function registerCollectionHandlers(): void {
             requiredCapability: COLLECTIONS_CAPABILITY,
           });
         } catch (error) {
-          if (
-            error instanceof CanopyOperationError &&
-            !error.payload.code?.startsWith('core.catalog.packageAnalysis.')
-          ) {
-            if (error.payload.kind === 'capability_unavailable') {
-              throw new ShareOperationError(
-                'unavailable',
-                error.message,
-                'prepare',
-              );
-            }
-            // Only a request the transport handed off can have reached
-            // Cloud; the route marks that case `writeSent` and keeps the
-            // package upload's uncertainty in its details. The collection
-            // itself is created or updated only after this receipt returns,
-            // so even then nothing was shared: the commit stage is
-            // not-committed and retryable. Anything else was refused locally
-            // and is a prepare failure.
-            const { details } = error.payload;
-            const lostAfterDispatch =
-              typeof details === 'object' &&
-              details !== null &&
-              !Array.isArray(details) &&
-              details['writeSent'] === true;
-            if (lostAfterDispatch) {
-              throw new ShareOperationError(
-                'connection',
-                "The app's background service disconnected while uploading the package. The collection wasn't shared. Try again.",
-                'commit',
-              );
-            }
-            throw new ShareOperationError(
-              'connection',
-              error.message,
-              'prepare',
-            );
-          }
-          throw error;
+          packageShareFailure(
+            error,
+            "The app's background service disconnected while uploading the package. The collection wasn't shared. Try again.",
+          );
         }
       }, 'prepare'),
   );
@@ -1273,7 +1258,12 @@ export function registerCollectionHandlers(): void {
   );
   registerIpcHandler(
     COLLECTIONS_CHANNELS.PACKAGE_INSTALL,
-    (_event, request: InstallCollectionCapabilityPackageRequest) =>
-      installCollectionPackageForCaller(request),
+    (event, request: InstallCollectionCapabilityPackageRequest) =>
+      // CAN-9911 L5: core-daemon owns package installs; main only when declined.
+      installCollectionPackageOnDaemon(
+        request,
+        () => installCollectionPackageForCaller(request),
+        { failClosed: windowCall(event) },
+      ),
   );
 }

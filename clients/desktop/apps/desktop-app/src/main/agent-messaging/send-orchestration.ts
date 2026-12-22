@@ -74,6 +74,10 @@ import {
   withChatSendAdmission,
   type ChatSendAdmissionCheck,
 } from '../services/chat-send-admission';
+import {
+  ChatSendCommitRefusedError,
+  type ChatSendBeforeCommitCheck,
+} from '../services/chat-dispatch-authorization';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import type {
   AcceptedInputReceipt,
@@ -386,6 +390,12 @@ export interface AgentChatSendContext {
   ownTaskPrimaryTab?: true;
   /** Injected in tests; defaults to the App Advisor watcher service. */
   watchers?: InlineChatWatcherReservationPort;
+  /**
+   * Host-only synchronous check run inside the commit boundary (with no
+   * awaited work between the check and the commit), e.g. an automation
+   * rollback hold. Throws {@link ChatSendCommitRefusedError} when held.
+   */
+  beforeCommit?: ChatSendBeforeCommitCheck;
 }
 
 /** A typed refusal at acceptance; never a success receipt without identity. */
@@ -759,6 +769,7 @@ async function send(
     onAgentSendAccepted: (facts: AgentSendAcceptanceFacts): void => {
       acceptance = facts;
     },
+    ...(context.beforeCommit ? { beforeCommit: context.beforeCommit } : {}),
   };
   const watchers = action.watchers?.length
     ? (context.watchers ??
@@ -890,6 +901,9 @@ async function send(
                   preserveActiveTab: automationDispatch
                     ? automationDispatch.presentation === 'background'
                     : true,
+                  ...(context.beforeCommit
+                    ? { beforeCommit: context.beforeCommit }
+                    : {}),
                 },
               ),
             ),
@@ -906,6 +920,11 @@ async function send(
         'Agent send acceptance could not be confirmed; do not resend this input.',
       );
   } catch (error) {
+    if (error instanceof ChatSendCommitRefusedError) {
+      if (reservation && watchers)
+        await watchers.cancelInlineChatWatchers(reservation.reservationId);
+      throw error;
+    }
     if (!acceptance) {
       try {
         acceptance = (await port.getCommandReceipt?.(envelope))
@@ -921,6 +940,7 @@ async function send(
       !acceptance &&
       !definitelyRefused &&
       !(error instanceof AgentChatSendError) &&
+      !(error instanceof ChatSendCommitRefusedError) &&
       !isAgentSenderContextError(error)
     ) {
       logMainProcessWarn(

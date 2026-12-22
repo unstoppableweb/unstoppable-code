@@ -368,8 +368,7 @@ export function createDesktopCatalogMutationHost(
         // resent once under it, which joins or replays the daemon's add.
         // Once the daemon may have run it, main runs it only after the
         // daemon says it has no host for the add (`hostUnattached`); any
-        // other fallback, an admission refusal included, stays unknown, retryable under the same key (the upsert's
-        // receipt stays open, and its retry comes back with `reconcile`).
+        // other fallback keeps the receipt open for a same-key retry.
         const key = options?.idempotencyKey;
         const input = {
           repo: repository,
@@ -392,6 +391,14 @@ export function createDesktopCatalogMutationHost(
           fallback?: InProcessFallback,
         ): ReturnType<typeof inProcess> =>
           fallback?.daemonDeclined === true ? inProcess() : noFallback();
+        // The route throws on failed admission. Refusing a resend or a
+        // later reconciliation says nothing about the original add.
+        const reconcileFailure = async (error: unknown): Promise<never> => {
+          const { isWriteOutage } =
+            await import('../plugins/plugin-write-outage');
+          if (isWriteOutage(error)) return noFallback();
+          throw error;
+        };
         const outcome = await deps.route
           .addMarketplace(
             input,
@@ -400,8 +407,12 @@ export function createDesktopCatalogMutationHost(
               : failClosedOn(options?.failClosed, inProcess),
           )
           .catch((error: unknown) => {
-            if (key === undefined || !mayHaveCompleted(error)) throw error;
-            return deps.route.addMarketplace(input, afterUnknown);
+            if (key !== undefined && mayHaveCompleted(error))
+              return deps.route
+                .addMarketplace(input, afterUnknown)
+                .catch(reconcileFailure);
+            if (options?.reconcile === true) return reconcileFailure(error);
+            throw error;
           });
         if (outcome.routed) {
           const served = outcome.result.success && outcome.result.data;

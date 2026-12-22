@@ -98,7 +98,7 @@ function spawnFailure(error: unknown): GitRepositoryWriteError {
  * fall through to `other` (while `details.commitOutput` still carries the raw
  * localized diagnostic text on failed commits).
  */
-function classifyGitWriteFailure(
+export function classifyGitWriteFailure(
   stderr: string,
   stdout: string,
   isCommit = false,
@@ -588,7 +588,10 @@ export function gitWriteCommandFor(
     }
     // CAN-10303: main's repair fetch, bounded as the branch fetch is.
     case 'fetch-origin-bounded':
-      args = ['fetch', 'origin'];
+      args =
+        field('prune') === true
+          ? ['fetch', '--prune', 'origin']
+          : ['fetch', 'origin'];
       timeoutMs = FETCH_TIMEOUT_MS;
       break;
     case 'check-branch-name':
@@ -1055,6 +1058,20 @@ function lockedVaultRefusal(): CanopyOperationError {
     details: { credential: 'locked' },
     retry: { kind: 'never' },
   });
+}
+
+export function repositoryCreationEnvironment(
+  os: PlatformOperatingSystem,
+  environment: GitChildEnvironment,
+): GitReadEnvironment {
+  if (hasForwardedCredential(environment))
+    throw new GitRepositoryWriteError('unsupported_command');
+  return childEnvironmentFor(
+    os,
+    os === 'win32' && requestsGitCredentialSignIn(environment)
+      ? credentialSignInEnvironment(environment)
+      : nonInteractiveEnvironment(environment),
+  );
 }
 
 function hasForwardedCredential(environment: GitChildEnvironment): boolean {

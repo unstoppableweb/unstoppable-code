@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { AgentProviderAuthStatus } from '@canopy/desktop-shared/types';
 import type { ProviderConnection } from '@canopy/app-state/provider-choice';
 import {
@@ -75,7 +76,10 @@ export function useDesktopProviderSignIn(
       invalidateCodexAuthStatusCache();
       setCodexRefreshKey((k) => k + 1);
     }
-    void refreshProviderUsageDetails(provider);
+    // The refresh refuses typed while the background service is unreachable.
+    void refreshProviderUsageDetails(provider).catch((error: unknown): void => {
+      reportClientAppError(error);
+    });
   }, [provider, refreshProviderUsageDetails]);
 
   return {

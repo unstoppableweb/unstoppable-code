@@ -12,15 +12,23 @@ import {
 } from '@canopy/core-runtime/runtime/errors';
 import {
   CATALOG_GRANTS,
+  CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION,
   CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   CatalogMcpServerSaveParamsSchema,
-  McpServerDataViewSchema,
+  CoreWorkspaceContextInstanceSnapshotSchema,
   McpServerDetectedSelectionsSchema,
   SAFE_MCP_SERVER_ID_PATTERN,
+  type McpOAuthLogin,
+  type McpOAuthLoginResult,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
+  type CatalogMcpServerAccountToolsDiscoverResult,
   type CatalogMcpServerConfigSetEnabledResult,
+  type CatalogMcpServerDeletePlanResult,
+  type CatalogMcpServerRefsRewriteParams,
+  type CatalogMcpServerDeletePrecondition,
+  type CatalogMcpServerDeleteScopeFence,
   type CatalogMcpServerDetectedListResult,
   type CatalogMcpServerDetectedSelections,
   type CatalogMcpServerFileView,
@@ -29,6 +37,7 @@ import {
   type CatalogMcpServerIndexListResult,
   type CatalogMcpServerIndexRoutingRow,
   type CatalogMcpServerIndexState,
+  type CatalogMcpServerLeafIdentity,
   type CatalogMcpServerSaveParams,
   type CatalogMcpServerStatusEntry,
   type CatalogMcpServerTestConnectionResult,
@@ -45,6 +54,7 @@ import type {
   ListDetectedMcpServersResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
 import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
+import { ACCOUNT_MCP_SIGN_IN_MESSAGE } from '@canopy/protocol/mcp-servers';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import {
   daemonUnreachableReason,
@@ -58,7 +68,13 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { McpOrdinaryRemovalError } from '../mcp/config-removal-service';
+import {
+  McpDeleteScopeChangedError,
+  McpOrdinaryRemovalError,
+  removalChangedNothing,
+  withNoEffects,
+  type McpDeleteScope,
+} from '../mcp/config-removal-service';
 import {
   McpConfigNotFoundError,
   McpConfigStateError,
@@ -81,32 +97,37 @@ import { getSecureStorageFailure } from './secure-storage-policy';
  * Electron main's MCP server lifecycle operations on the daemon (CAN-3166
  * S11a). Device-local registry reads, status list, tools cache reads, and
  * standalone detected-server listing route to the daemon on macOS, Linux, and
- * Windows. CAN-10242 adds the config toggle, which carries main's toggle
- * writes, and sends the window's delete as revision 2 to a daemon that
- * offers it. Writes (`save`, `delete`, `config.setEnabled`) require
- * `core.catalog.write`
+ * Windows.
+ *
+ * Device MCP config writes (`save`, `delete` with its `delete.plan`,
+ * `config.setEnabled`) run only on the daemon, for every caller: this
+ * computer's windows, Remote Control bridge windows and main with no sender
+ * (CAN-10242 W2b, q-69, q-73). They require `core.catalog.write`
  * (`DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS`, granted only to the launching
- * desktop's proven peer) and also route on all three; an attached desktop that
- * is not the proven peer is not offered them and stays in process before the
- * send. Probes (`health.check`, `connection.test`) also route on all three:
- * the daemon reads the user's PATH (on Windows the Machine then User registry
- * PATH, CAN-5920 q-27) and spawns servers with the allowlisted child env and a
- * pinned PATHEXT (CAN-9911). For this computer's own windows (`windowCall`,
+ * desktop's proven peer). Nothing runs in process: a write the daemon can't
+ * serve refuses through `writeRefusal`. A latched or unreachable daemon,
+ * another data folder or a lease refused at admission is the outage; an
+ * older daemon without the operation or revision, a desktop that is not the
+ * proven peer, or a decline is not offered. A write whose reply is lost after
+ * the send, or that was admitted and got no answer (the lease fence,
+ * `internal`, a cancel), refuses refresh-first as unconfirmed, unless a fresh
+ * save's read-only confirm finds it applied. While W5 recovery holds, every
+ * unserved write is the outage. A data root spelled differently (a symlink,
+ * a trailing separator) is the same folder and routes to the daemon.
+ *
+ * Probes (`health.check`, `connection.test`) also route on all three: the
+ * daemon reads the user's PATH (on Windows the Machine then User registry
+ * PATH, CAN-5920 q-27) and spawns servers with the allowlisted child env and
+ * a pinned PATHEXT (CAN-9911). For this computer's own windows (`windowCall`,
  * CAN-9913 7.11ap) a latched or unreachable daemon (a session that closed
- * before the send included), or a read's reply lost
- * after the send, refuses as the background service's outage with nothing run
- * in process; an unconfirmed save, delete or probe refuses refresh-first. Remote Control and other unflagged callers of the IPC-facing helpers keep
- * the in-process fallback for those. A call the transport did not forward
- * (its session closed first, or the session proxy refused it) sent nothing:
- * it is answered as at acquire, never as a lost reply. While W5 recovery
- * holds, a write never runs in process: wherever it would have, or the
- * service refused it unsent, it refuses as the outage for every caller. A
- * save, delete or probe whose reply is lost after the send, or whose lease
- * expires while it runs, is never replayed in process. Otherwise, for those
- * helpers, another data folder, a lease refused at admission, an older daemon
- * without the operation or a declined call runs in process; a data root
- * spelled differently (a symlink, a trailing separator) is the same folder
- * and routes to the daemon.
+ * before the send included), or a read's reply lost after the send, refuses
+ * as the background service's outage with nothing run in process; an
+ * unconfirmed probe refuses refresh-first. Remote Control and other unflagged
+ * callers of the read and probe helpers keep the in-process fallback for
+ * those (CAN-10733). A call the transport did not forward (its session closed
+ * first, or the session proxy refused it) sent nothing: it is answered as at
+ * acquire, never as a lost reply. A probe whose reply is lost after the send,
+ * or whose lease expires while it runs, is never replayed in process.
  *
  * Main's own MCP readers (CAN-10371) use the `read…FromDaemon` seam below,
  * which never reads the files in process: an outage, another data folder or
@@ -120,7 +141,13 @@ import { getSecureStorageFailure } from './secure-storage-policy';
  * A daemon that doesn't advertise revision 2 is not offered `index.list`: it
  * lists an unusable index as empty, without a `state`. Its `get` is sent
  * without a revision, and a value past the revision-1 bounds fails its schema.
- * Account/OAuth/proxy/harness-install paths (S12) stay in Electron main.
+ * Account-handler probes and account tools discovery (CAN-10372) route to
+ * the daemon, which reaches the Cloud MCP proxy on its own credential; they
+ * never run in process: wherever they would, they refuse as the outage
+ * (another data folder, a lapsed lease, an unreachable daemon) or as not
+ * offered (an older daemon without `accountTools.discover`, a decline).
+ * OAuth starts use the same proven peer. The local OAuth callback listener
+ * and credentials, proxy and harness-install paths (S12) stay in Electron main.
  */
 
 /** Which hosts route MCP server read operations to the daemon. */
@@ -189,11 +216,13 @@ function noteFallback(
   code: McpServerFallbackCode,
   reason: string,
 ): void {
-  logMainProcessWarn('MCP server operation ran in process', {
-    operation,
-    code,
-    reason,
-  });
+  // A config write never runs in process (CAN-10242 W2b); reads and probes may.
+  logMainProcessWarn(
+    UNANSWERED_AS_UNCONFIRMED.has(operation)
+      ? 'MCP server write not served by the daemon'
+      : 'MCP server operation ran in process',
+    { operation, code, reason },
+  );
 }
 
 /**
@@ -251,12 +280,43 @@ export type McpServerInProcessReason =
   | 'declined_capability'
   | 'declined_permission';
 
+/**
+ * Not sent because the service is unavailable to this app (T1): another data
+ * folder or a lapsed lease, as `callForcedRemoval` treats them, or an
+ * unreachable daemon. Callers that never run in process refuse these as the
+ * outage, and the rest as not offered.
+ */
+function isOutageReason(reason: McpServerInProcessReason): boolean {
+  return (
+    reason === 'data_root' ||
+    reason === 'declined_lease' ||
+    reason === 'unreachable'
+  );
+}
+
 /** A call that stays in process; a class so a session proxy is never probed. */
 class InProcess {
   constructor(readonly reason: McpServerInProcessReason) {}
 }
 
 type McpServerRouteGrant = CanopyCallerDescriptor['grants'][number];
+
+/**
+ * Further operations a flow sends on the same session, each with the
+ * minimum schema revision it needs (1 for any).
+ */
+type SessionRequirements = Readonly<Record<string, number>>;
+
+function offersRequired(
+  session: ElectronDaemonClient,
+  requirements: SessionRequirements,
+): boolean {
+  return Object.entries(requirements).every(
+    ([required, revision]) =>
+      session.manifest.has('operations', required) &&
+      (session.manifest.schemaRevisions?.get(required) ?? 1) >= revision,
+  );
+}
 
 /** A read's deadline passed while it acquired a session, waited for a slot or a retry. */
 class ReadDeadlinePassed extends Error {}
@@ -294,6 +354,8 @@ function untilDeadline<T>(
 async function acquireSession(
   operation: string,
   grants: readonly McpServerRouteGrant[],
+  requirements?: SessionRequirements,
+  alsoRequires?: string,
 ): Promise<ElectronDaemonClient | InProcess> {
   getElectronDaemonHealth().setConsumerEnabled('mcp_servers', true);
   let context: { authorityId: string; canonicalDataRoot: string };
@@ -317,18 +379,28 @@ async function acquireSession(
   const session = (
     await getElectronDaemonConnections().get(caller, owner.signal)
   ).client;
-  if (!session.manifest.has('operations', operation)) {
+  if (
+    !session.manifest.has('operations', operation) ||
+    (requirements !== undefined && !offersRequired(session, requirements))
+  ) {
     noteFallback(operation, 'daemon_declined', 'operation_not_advertised');
+    return new InProcess('not_advertised');
+  }
+  if (
+    alsoRequires !== undefined &&
+    !session.manifest.has('operations', alsoRequires)
+  ) {
+    noteFallback(operation, 'daemon_declined', 'marker_not_advertised');
     return new InProcess('not_advertised');
   }
   return session;
 }
 
 /**
- * A flow's own answer: a main-side step's failure (here the caller's scope
- * check before the send). It is thrown as is, never read as a daemon refusal
- * or outage that could run the flow again in process, nor as a lost reply
- * once the session drops.
+ * A flow's own answer: a main-side step's failure (a scope check, a recovery
+ * record, a token clear) or a typed removal failure. It is thrown as is,
+ * never read as a daemon refusal or outage that could run the flow again in
+ * process, nor as a lost reply once the session drops.
  */
 class McpLocalStepError extends Error {
   constructor(readonly failure: unknown) {
@@ -338,15 +410,38 @@ class McpLocalStepError extends Error {
 }
 
 /**
- * The session closed while the call waited its turn (the caller's disk queue
- * or scope check), so the client would refuse it unsent: a pre-send outage,
- * never a lost reply.
+ * The session closed while the call waited its turn (the caller's server
+ * lease or scope check), so the client would refuse it unsent: a pre-send
+ * outage, never a lost reply.
  */
 class McpSessionClosedBeforeSend extends Error {
   constructor() {
     super('MCP server daemon session closed before the send.');
     this.name = 'McpSessionClosedBeforeSend';
   }
+}
+
+/**
+ * A removal flow's read (the delete plan, or the workspace context its scope
+ * fence names) lost its reply as the flow's first daemon step: nothing was
+ * written, so it answers as a session closed before the send.
+ */
+class McpReadReplyLost extends Error {
+  constructor(readonly reason: BackgroundServiceUnreachableReason) {
+    super('MCP server removal read reply was lost.');
+    this.name = 'McpReadReplyLost';
+  }
+}
+
+/** Sends unless the session closed while the call waited its turn. */
+function sendOnOpenSession<R>(
+  session: ElectronDaemonClient,
+  send: () => Promise<R>,
+): Promise<R> {
+  // No await between this check and the send.
+  if (session.signal.aborted && !owner.signal.aborted)
+    throw new McpSessionClosedBeforeSend();
+  return send();
 }
 
 async function localStep<R>(step: () => Promise<R>): Promise<R> {
@@ -362,6 +457,27 @@ function payloadOf(error: unknown): CanopyErrorPayload | undefined {
     error instanceof CanopyOperationError
     ? error.payload
     : undefined;
+}
+
+/** A removal's scope changed before its delete; nothing changed. */
+function scopeChangedError(): McpDeleteScopeChangedError {
+  return classifyError(
+    new McpDeleteScopeChangedError(),
+    'external.state_changed',
+  );
+}
+
+/** The core's scope fence refused the delete before any write (CAN-10242). */
+function isScopeChangedRefusal(error: unknown): boolean {
+  const payload = payloadOf(error);
+  const details = payload?.details;
+  return (
+    payload?.kind === 'failed_precondition' &&
+    typeof details === 'object' &&
+    details !== null &&
+    !Array.isArray(details) &&
+    details.code === 'scope_changed'
+  );
 }
 
 /**
@@ -415,11 +531,13 @@ function unansweredWrite(error: unknown): boolean {
 }
 
 /**
- * CAN-10242's writers. Save and the probes keep CAN-9911's answer, the
- * fence's own error thrown as is, until W2b.
+ * CAN-10242's writers. The probes keep CAN-9911's answer, the fence's own
+ * error thrown as is.
  */
 const UNANSWERED_AS_UNCONFIRMED = new Set<string>([
+  'core.catalog.mcpServer.save',
   'core.catalog.mcpServer.delete',
+  'core.catalog.mcpServer.refs.rewriteScope',
   'core.catalog.mcpServer.config.setEnabled',
 ]);
 
@@ -482,11 +600,12 @@ function notForwarded(error: unknown): boolean {
 }
 
 /**
- * A failure before anything reached the daemon (at acquire, or a call that
- * was not forwarded). An unreachable daemon runs in process (true), or is the
- * outage where `refusesInProcess`. A service refusal (a hold, backoff or busy
- * budget, or a session the pool closed unforwarded) is the caller's own
- * answer (false), or the outage for a write under W5 recovery.
+ * A failure before anything reached the daemon (at acquire, a call that was
+ * not forwarded, or a removal flow's first read whose reply was lost). An
+ * unreachable daemon runs in process (true), or is the outage where
+ * `refusesInProcess`. A service refusal (a hold, backoff or busy budget, or a
+ * session the pool closed unforwarded) is the caller's own answer (false), or
+ * the outage for a write under W5 recovery.
  */
 function fallsBackBeforeSend(
   operation: string,
@@ -536,6 +655,8 @@ function unusableStateOf(details: unknown): {
 function translateDomainError(operation: string, error: unknown): unknown {
   const payload = payloadOf(error);
   if (!payload) return error;
+  // Kept typed: stable IPC presents its code with login copy (CAN-10372).
+  if (payload.code === MCP_ACCOUNT_SIGN_IN_REQUIRED_CODE) return error;
   if (payload.code === 'core.catalog.mcpServer.storedSecretUnknown') {
     return new StoredSecretError('stored_secret_unknown', payload.message);
   }
@@ -565,6 +686,9 @@ function translateDomainError(operation: string, error: unknown): unknown {
         payload.message,
       );
   }
+  if (payload.code === 'core.catalog.mcpServer.sourceChanged') {
+    return new McpOrdinaryRemovalError('preflight', 'none', 'source_changed');
+  }
   if (payload.code === 'core.catalog.mcpServer.indexWriteFailed') {
     return new McpOrdinaryRemovalError(
       'indexUpdate',
@@ -581,7 +705,8 @@ function translateDomainError(operation: string, error: unknown): unknown {
     );
   }
   if (
-    operation === 'core.catalog.mcpServer.delete' &&
+    (operation === 'core.catalog.mcpServer.delete' ||
+      operation === 'core.catalog.mcpServer.delete.plan') &&
     payload.kind === 'failed_precondition'
   ) {
     return new McpOrdinaryRemovalError(
@@ -595,10 +720,13 @@ function translateDomainError(operation: string, error: unknown): unknown {
 
 /**
  * Pure eligibility predicate for routing health/connection probes to the core
- * daemon. Account-managed servers and ANY configuration with a stored local
- * OAuth credential (even under `provider` or `authToken`) stay on Electron so
- * OAuth credentials never leave main and `tools-cache.json` fingerprints
- * always carry the matching `oauthRevision`.
+ * daemon. An account-handler HTTP server always routes (CAN-10372): the
+ * daemon probes it through the Cloud MCP proxy on its own credential and
+ * never presents a local OAuth token there, and main writes its tools-cache
+ * entry under main's own fingerprint. Any other configuration with a stored
+ * local OAuth credential (even under `provider` or `authToken`) stays on
+ * Electron so OAuth credentials never leave main and `tools-cache.json`
+ * fingerprints carry the matching `oauthRevision`.
  */
 export function isMcpServerDaemonProbeEligible(input: {
   readonly type: 'command' | 'http';
@@ -606,17 +734,23 @@ export function isMcpServerDaemonProbeEligible(input: {
   readonly hasConfig: boolean;
   readonly oauthRevision: string | undefined;
 }): boolean {
+  if (input.type === 'http' && input.handler === 'account') return true;
   if (input.hasConfig && input.oauthRevision !== 'missing') return false;
-  if (input.type === 'command') return true;
-  if (input.handler === 'account') return false;
   return true;
 }
 
+/**
+ * The daemon operation that marks account-handler probing through the Cloud
+ * MCP proxy (CAN-10372). An older daemon would probe the raw upstream with no
+ * credential, so account probes are sent only to a daemon that offers it.
+ */
+export const MCP_ACCOUNT_PROBE_MARKER_OPERATION =
+  'core.catalog.mcpServer.accountTools.discover';
+
 interface RunOnDaemonOptions<T> {
   /**
-   * Wraps ONLY the daemon RPC call (never `inProcess`) so daemon disk
-   * mutations serialize with Electron's retained `configRepository` queues
-   * without reentrancy deadlocks on fallback.
+   * Wraps only the daemon call, never the caller's own steps: a save holds
+   * its assigned id's server lease around it.
    */
   readonly serializeDaemonCall?: (fn: () => Promise<T>) => Promise<T>;
   /**
@@ -631,8 +765,8 @@ interface RunOnDaemonOptions<T> {
   readonly beforeTurn?: (session: ElectronDaemonClient) => Promise<void>;
   /**
    * Invoked when the daemon connection drops AFTER a mutation was sent.
-   * Returning a defined value reconciles an already-persisted mutation without
-   * replaying `inProcess`.
+   * Returning a defined value answers with the already-persisted mutation
+   * instead of an unconfirmed write.
    */
   readonly reconcileAfterSendFailure?: () => Promise<T | undefined>;
   /**
@@ -645,6 +779,13 @@ interface RunOnDaemonOptions<T> {
    * `ReadDeadlinePassed` once it aborts, and nothing is sent.
    */
   readonly deadline?: AbortSignal;
+  /** Further operations and revisions the daemon must offer, or in process. */
+  readonly requires?: SessionRequirements;
+  /**
+   * A marker operation the daemon must offer, else the call isn't sent; its
+   * absence is logged as a missing marker, not a missing operation.
+   */
+  readonly alsoRequires?: string;
 }
 
 /** The IPC caller kind the window ops pass through (CAN-9913 7.11ap). */
@@ -679,7 +820,13 @@ async function routeOnDaemon<T>(
   let session: ElectronDaemonClient | InProcess;
   try {
     session = await untilDeadline(
-      () => acquireSession(operation, grants),
+      () =>
+        acquireSession(
+          operation,
+          grants,
+          options?.requires,
+          options?.alsoRequires,
+        ),
       options?.deadline,
       // The read already refused, but the outage still latches health.
       (late) => {
@@ -703,21 +850,25 @@ async function routeOnDaemon<T>(
     const beforeSend = options?.beforeSend;
     const runCall = async (): Promise<T> => {
       if (beforeSend) await localStep(beforeSend);
-      // No await between this check and the send.
-      if (session.signal.aborted && !owner.signal.aborted)
-        throw new McpSessionClosedBeforeSend();
-      return call(session);
+      return sendOnOpenSession(session, () => call(session));
     };
     const value = options?.serializeDaemonCall
       ? await options.serializeDaemonCall(runCall)
       : await runCall();
     return { served: true, value };
   } catch (error) {
-    if (error instanceof McpLocalStepError) throw error.failure;
-    const { error: wrapped, unreachable: reason } = afterSend(session, error);
-    // Nothing was sent: as at acquire, in process outside the disk turn,
+    // A step that changed nothing keeps saying so once unwrapped, so its
+    // caller can drop a receipt it just saved.
+    if (error instanceof McpLocalStepError)
+      throw removalChangedNothing(error)
+        ? withNoEffects(error.failure)
+        : error.failure;
+    const { error: wrapped, unreachable } = afterSend(session, error);
+    const reason =
+      error instanceof McpReadReplyLost ? error.reason : unreachable;
+    // Nothing was sent, or only a read whose reply was lost: as at acquire,
     // never a lost reply.
-    if (notForwarded(error)) {
+    if (notForwarded(error) || error instanceof McpReadReplyLost) {
       if (fallsBackBeforeSend(operation, grants, options, error, reason))
         return { served: false, reason: 'unreachable' };
       throw translateDomainError(operation, wrapped);
@@ -733,13 +884,11 @@ async function routeOnDaemon<T>(
       if (options?.windowCall) {
         throw grants === WRITE_GRANTS ? unconfirmedWrite() : outage();
       }
-      // An operation that needs the write grant (save, delete, and the
-      // probes, which start servers and write tools-cache.json) may still be
-      // running in the daemon after a post-send `daemon_unreachable` /
-      // `connection_lost` failure, so it is never replayed in process: unless
-      // `reconcileAfterSendFailure` confirms it, throw a retryable error so a
-      // late daemon write cannot clobber a replayed save and a probe never
-      // runs twice (CAN-9911).
+      // A probe outside a window (it starts servers and writes
+      // tools-cache.json) may still be running in the daemon after a
+      // post-send `daemon_unreachable` / `connection_lost` failure, so it is
+      // never replayed in process and never runs twice (CAN-9911). Writes
+      // always pass `windowCall`.
       if (grants === WRITE_GRANTS) throw droppedBeforeConfirming(operation);
       return { served: false, reason: 'unreachable' };
     }
@@ -749,10 +898,8 @@ async function routeOnDaemon<T>(
       return { served: false, reason: DECLINED_REASONS[declined] };
     }
     // The daemon is reachable, so health is not noted; the write may have run.
-    if (UNANSWERED_AS_UNCONFIRMED.has(operation) && unansweredWrite(wrapped)) {
-      if (options?.windowCall) throw unconfirmedWrite();
-      throw droppedBeforeConfirming(operation);
-    }
+    if (UNANSWERED_AS_UNCONFIRMED.has(operation) && unansweredWrite(wrapped))
+      throw unconfirmedWrite();
     throw translateDomainError(operation, wrapped);
   }
 }
@@ -779,19 +926,61 @@ async function runOnDaemon<T>(
   return { value: await inProcess(), servedByDaemon: false };
 }
 
-/** Refuses an in-process write as the outage while W5 recovery holds. */
+/** Refuses an in-process run as the outage while W5 recovery holds. */
 function admitInProcess(grants: readonly McpServerRouteGrant[]): void {
   if (heldForRecovery(grants)) throw outage();
 }
 
 /**
- * An in-process write's admission, checked again in its disk turn just
- * before its first publication. Writers pass it explicitly (CAN-10242).
+ * Why a device MCP write was not sent, as the refusal it answers (CAN-10242
+ * W2b): nothing runs in process. Another data folder, a lease refused at
+ * admission or an unreachable daemon is the outage, as is anything while W5
+ * recovery holds. An older daemon, a desktop that isn't the proven peer, a
+ * decline or an unknown host is not offered, classified as `readRefusal`
+ * classifies it so IPC presents the service as unavailable, not a defect.
  */
-const admitInProcessWrite = (): void => admitInProcess(WRITE_GRANTS);
+function writeRefusal(
+  operation: string,
+  reason: McpServerInProcessReason,
+): CanopyOperationError {
+  logMainProcessWarn('MCP server write refused', { operation, reason });
+  return isOutageReason(reason) || heldForRecovery(WRITE_GRANTS)
+    ? daemonOutageError()
+    : classifyError(
+        daemonNotOfferedError(),
+        'external.background_service_unavailable',
+      );
+}
+
+/** A device MCP write's value from the daemon, or its refusal. */
+function servedWrite<T>(operation: string, route: DaemonRoute<T>): T {
+  if (!route.served) throw writeRefusal(operation, route.reason);
+  return route.value;
+}
 
 const READ_GRANTS = [CATALOG_GRANTS.read] as const;
 const WRITE_GRANTS = [CATALOG_GRANTS.read, CATALOG_GRANTS.write] as const;
+/**
+ * Account tools discovery spends the daemon's Cloud credential, so it takes
+ * the mcpAccount reads' grant, held only by this proven peer (CAN-10372).
+ */
+const ACCOUNT_DISCOVER_GRANTS = [CATALOG_GRANTS.mcpAccountRead] as const;
+
+/** No sign-in state is minted locally if the peer cannot answer. */
+export async function startMcpOAuthLoginInDaemon(
+  probe: McpOAuthLogin['probe'],
+): Promise<McpOAuthLoginResult> {
+  const reply = await routeOnDaemon<McpOAuthLoginResult>(
+    'core.catalog.mcpServer.oauthLogin.start',
+    WRITE_GRANTS,
+    DAEMON_MCP_SERVER_WRITE_PLATFORMS,
+    (session) =>
+      session.instruction('core.catalog.mcpServer.oauthLogin.start', { probe }),
+    { windowCall: true },
+  );
+  if (!reply.served) throw daemonNotOfferedError();
+  return reply.value;
+}
 
 export type DesktopMcpServerStatusConfig =
   McpServerStatusEntry['configs'][number] & {
@@ -962,16 +1151,13 @@ export function loadMcpServerInDaemon(
 }
 
 /**
- * An in-process run receives `admitted`, to call in its disk turn right
- * before its first publication: under W5 recovery it refuses as the outage.
+ * Saves a device server on the daemon (CAN-10242 W2b); see `writeRefusal`.
+ * Params that fail the daemon's schema refuse as `invalid_argument`,
+ * nothing sent.
  */
-export function saveMcpServerInDaemon(
+export async function saveMcpServerInDaemon(
   params: unknown,
-  inProcess: (
-    assignedId?: string,
-    admitted?: () => void,
-  ) => Promise<McpServerFileView>,
-  options?: McpServerCallOptions & {
+  options?: {
     readonly serializeDaemonCall?: (
       assignedId: string,
       fn: () => Promise<McpServerFileView>,
@@ -980,34 +1166,15 @@ export function saveMcpServerInDaemon(
       assignedId: string,
     ) => Promise<McpServerFileView | undefined>;
   },
-): Promise<{
-  readonly value: McpServerFileView;
-  readonly servedByDaemon: boolean;
-}> {
+): Promise<McpServerFileView> {
+  const operation = 'core.catalog.mcpServer.save';
   const parsed = CatalogMcpServerSaveParamsSchema.safeParse(params);
   if (!parsed.success) {
-    // Before falling back, validate definition and configs against the daemon
-    // read schema. A successful in-process save with fields that exceed the
-    // daemon read schema (e.g. description > 16 384 chars) persists a record
-    // the daemon cannot serve via get or index without a fallback for that error.
-    const readCheck = McpServerDataViewSchema.safeParse({
-      definition:
-        typeof params === 'object' && params !== null && 'definition' in params
-          ? params.definition
-          : undefined,
-      configs:
-        typeof params === 'object' && params !== null && 'configs' in params
-          ? params.configs
-          : undefined,
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: `MCP server save rejected: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`,
+      retry: { kind: 'never' },
     });
-    if (!readCheck.success) {
-      return Promise.reject(
-        new Error(
-          `MCP server save rejected: would create a record the daemon cannot serve (${readCheck.error.issues.map((i) => i.message).join('; ')})`,
-        ),
-      );
-    }
-    return inProcess().then((value) => ({ value, servedByDaemon: false }));
   }
   const assignedId = parsed.data.definition.id || randomUUID();
   const request: CatalogMcpServerSaveParams = parsed.data.definition.id
@@ -1018,8 +1185,8 @@ export function saveMcpServerInDaemon(
       };
   const serializeDaemonCall = options?.serializeDaemonCall;
   const reconcileAfterSendFailure = options?.reconcileAfterSendFailure;
-  return runOnDaemon<McpServerFileView>(
-    'core.catalog.mcpServer.save',
+  const route = await routeOnDaemon<McpServerFileView>(
+    operation,
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
@@ -1029,9 +1196,8 @@ export function saveMcpServerInDaemon(
       );
       return saved;
     },
-    () => inProcess(assignedId, admitInProcessWrite),
     {
-      windowCall: options?.windowCall === true,
+      windowCall: true,
       ...(serializeDaemonCall
         ? {
             serializeDaemonCall: (
@@ -1049,87 +1215,433 @@ export function saveMcpServerInDaemon(
         : {}),
     },
   );
+  return servedWrite(operation, route);
 }
 
-function offersDeleteRevisionTwo(session: ElectronDaemonClient): boolean {
+/** Never replay a chat write in Electron, including after a lost reply. */
+export async function rewriteMcpRefsInDaemon(
+  params: CatalogMcpServerRefsRewriteParams,
+): Promise<number> {
+  const route = await routeOnDaemon(
+    'core.catalog.mcpServer.refs.rewriteScope',
+    WRITE_GRANTS,
+    DAEMON_MCP_SERVER_WRITE_PLATFORMS,
+    async (session) => {
+      const result = await session.instruction(
+        'core.catalog.mcpServer.refs.rewriteScope',
+        params,
+      );
+      return result.chats;
+    },
+    { windowCall: true },
+  );
+  if (!route.served) throw daemonNotOfferedError();
+  return route.value;
+}
+
+/** What a delete would remove now (`core.catalog.mcpServer.delete.plan`). */
+export interface McpServerDeletePlan {
+  readonly source: CatalogMcpServerLeafIdentity | null;
+}
+
+/** The daemon steps of one removal flow, sent on one session. */
+export interface McpServerRemovalDaemon {
+  plan(): Promise<McpServerDeletePlan>;
+  delete(precondition: CatalogMcpServerDeletePrecondition): Promise<void>;
+}
+
+/** Runs a main-side step between daemon steps; see `McpLocalStepError`. */
+export type McpServerRemovalLocalStep = <R>(
+  step: () => Promise<R>,
+) => Promise<R>;
+
+/** `core.workspace.context.get` revision 2 carries the context's `instanceId`. */
+const CONTEXT_GET_INSTANCE_REVISION = 2;
+
+/**
+ * A project-owner fence on a daemon without delete revision 3: an older
+ * background service, refused as the outage before anything is sent.
+ */
+function ownerFenceNotOffered(): McpLocalStepError {
+  logMainProcessWarn('MCP server delete refused unsent', {
+    operation: 'core.catalog.mcpServer.delete',
+    reason: 'owner_fence_not_advertised',
+  });
+  return new McpLocalStepError(outage());
+}
+
+/**
+ * One device MCP removal on the daemon (CAN-10242): `delete.plan` and delete
+ * revision 2 on one session, with main's steps (a scope check, a recovery
+ * record, the sign-in clear) between them through `local`. A daemon that
+ * offers neither, or a first step it declines, refuses through
+ * `writeRefusal` before anything is written; nothing runs in process (W2b).
+ * A delete whose scope names an agent's project owner, on a daemon that
+ * offers revision 2 but not 3, refuses as the outage before the flow,
+ * nothing sent or run. A later step that never reached the daemon (its
+ * session closed first, or the session proxy refused it unforwarded) refuses
+ * unsent (`daemon_unreachable`). A read whose reply is lost (the plan, or the
+ * context the scope fence names) wrote nothing, so it answers as a session
+ * closed before its send: the first step's outage, never an unconfirmed
+ * write. A delete that may have run (a lost reply, the lease fence, a
+ * code-free failure) after another step of its flow is the flow's
+ * effects-unknown removal failure; alone it is the unconfirmed write any
+ * write here answers.
+ */
+export async function removeMcpServerInDaemon<T>(
+  serverId: string,
+  flow: (
+    daemon: McpServerRemovalDaemon,
+    local: McpServerRemovalLocalStep,
+  ) => Promise<T>,
+  options?: {
+    /** Runs right before each daemon step's send. */
+    readonly beforeSend?: () => Promise<void>;
+    /**
+     * The scope `beforeSend` just checked. Right after it, the delete reads
+     * the core's workspace context (`core.workspace.context.get` revision 2)
+     * on the same session, refuses unsent unless it holds main's checked
+     * revision, runs `beforeSend` again after that read (a failure is the
+     * scope refusal, unsent), and fences the delete to it: the core refuses
+     * `scope_changed` in its disk turn if its context moved since. A scope
+     * with a `project` needs delete revision 3, which carries it: a daemon
+     * that offers only revision 2 refuses as the outage, nothing sent.
+     */
+    readonly deleteScope?: () => McpDeleteScope;
+  },
+): Promise<T> {
+  const beforeSend = options?.beforeSend;
+  const deleteScope = options?.deleteScope;
+  const route = await routeOnDaemon<T>(
+    'core.catalog.mcpServer.delete',
+    WRITE_GRANTS,
+    DAEMON_MCP_SERVER_WRITE_PLATFORMS,
+    async (session) => {
+      let sent = false;
+      let flowStepRan = false;
+      const local: McpServerRemovalLocalStep = (run) => {
+        flowStepRan = true;
+        return localStep(run);
+      };
+      /** The core's context as the delete's fence names it; a read only. */
+      const readScopeFence = async (
+        scope: McpDeleteScope,
+        first: boolean,
+      ): Promise<CatalogMcpServerDeleteScopeFence> => {
+        // Only revision 3 carries a `project`; never sent unfenced, or as a
+        // revision the daemon can't serve. Unsent, so it changed nothing.
+        if (scope.project && !offersDeleteOwnerFence(session))
+          throw ownerFenceNotOffered();
+        const operation = 'core.workspace.context.get';
+        let read: unknown;
+        try {
+          read = await sendOnOpenSession(session, () =>
+            session.query(operation, {
+              revision: CONTEXT_GET_INSTANCE_REVISION,
+            }),
+          );
+        } catch (error) {
+          // Unsent: the step's own pre-send rule.
+          if (notForwarded(error)) throw error;
+          const { unreachable } = afterSend(session, error);
+          if (unreachable !== null) {
+            if (first) throw new McpReadReplyLost(unreachable);
+            noteUnreachable(operation, unreachable);
+            throw new McpLocalStepError(
+              new McpOrdinaryRemovalError(
+                'preflight',
+                'none',
+                'daemon_unreachable',
+              ),
+            );
+          }
+          read = undefined;
+        }
+        const context =
+          CoreWorkspaceContextInstanceSnapshotSchema.safeParse(read);
+        // Nothing was written, as when main's own plan read failed.
+        if (!context.success)
+          throw new McpLocalStepError(
+            new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              'preflight_unavailable',
+            ),
+          );
+        // The core must hold the revision main just checked: a switch or
+        // sync that reached it since, or has not yet, refuses unsent.
+        if (context.data.revision !== scope.revision)
+          throw new McpLocalStepError(scopeChangedError());
+        // An agent's calling project owner, checked by the core against the
+        // project's manifest in its disk turn right before its first write.
+        return {
+          accountId: scope.accountId,
+          instanceId: context.data.instanceId,
+          accountEpoch: context.data.accountEpoch,
+          revision: scope.revision,
+          context: scope.context,
+          ...(scope.project && { project: scope.project }),
+        };
+      };
+      const step = async <R>(
+        operation: string,
+        call: () => Promise<R>,
+        prepare?: (first: boolean) => Promise<void>,
+      ): Promise<R> => {
+        const first = !sent;
+        const afterFlowStep = flowStepRan;
+        sent = true;
+        flowStepRan = true;
+        /** This step's failure, thrown as the flow answers it. */
+        function stepFailed(error: unknown): never {
+          if (
+            error instanceof McpLocalStepError ||
+            error instanceof McpReadReplyLost
+          )
+            throw error;
+          const { unreachable } = afterSend(session, error);
+          // Nothing sent. At the first step that is runOnDaemon's pre-send
+          // rule; after it, the flow's earlier steps stand.
+          if (notForwarded(error)) {
+            if (first) throw error;
+            if (unreachable !== null) noteUnreachable(operation, unreachable);
+            throw new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              'daemon_unreachable',
+            );
+          }
+          // Forced removal's rule (CAN-10223): a delete sent after another
+          // flow step answers a typed failure or is unconfirmed, never a
+          // plain error.
+          const isPlan = operation === 'core.catalog.mcpServer.delete.plan';
+          // The plan only reads, so a lost reply wrote nothing: as a session
+          // closed before this step's send.
+          if (isPlan && unreachable !== null) {
+            if (first) throw new McpReadReplyLost(unreachable);
+            noteUnreachable(operation, unreachable);
+            throw new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              'daemon_unreachable',
+            );
+          }
+          const isDelete = operation === 'core.catalog.mcpServer.delete';
+          const unconfirmed =
+            isDelete && (unreachable !== null || unansweredWrite(error));
+          const deleteUnconfirmed = (): McpOrdinaryRemovalError =>
+            new McpOrdinaryRemovalError(
+              'serverUnlink',
+              'unknown',
+              'delete_unconfirmed',
+            );
+          if (unconfirmed && afterFlowStep) {
+            if (unreachable !== null) noteUnreachable(operation, unreachable);
+            throw deleteUnconfirmed();
+          }
+          // A delete's outages and lost replies: runOnDaemon's post-send
+          // handling.
+          if (
+            !isPlan &&
+            (unconfirmed ||
+              session.signal.aborted ||
+              daemonUnreachableReason(error) !== null)
+          )
+            throw error;
+          // The core's scope fence refused at its commit: nothing changed,
+          // as main's own scope check refuses.
+          if (isDelete && isScopeChangedRefusal(error))
+            throw new McpLocalStepError(scopeChangedError());
+          if (declinedFallbackReason(error) !== null) {
+            // Nothing ran. Before the first step that is `writeRefusal`'s
+            // not offered; after it, the flow's earlier steps stand.
+            if (first) throw error;
+            throw new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              'daemon_declined',
+            );
+          }
+          const translated = translateDomainError(operation, error);
+          // The plan only reads: any other failure changed nothing, as main's
+          // own plan read reported it (`preflight_unavailable`).
+          if (isPlan && !(translated instanceof McpOrdinaryRemovalError))
+            throw new McpOrdinaryRemovalError(
+              'preflight',
+              'none',
+              'preflight_unavailable',
+            );
+          // After another flow step, a delete answers a typed removal failure
+          // or its effects are unknown; never a generic error.
+          if (
+            isDelete &&
+            afterFlowStep &&
+            !(translated instanceof McpOrdinaryRemovalError)
+          )
+            throw deleteUnconfirmed();
+          throw translated;
+        }
+        let dispatched = false;
+        const send = async (): Promise<R> => {
+          if (beforeSend) await localStep(beforeSend);
+          if (prepare) {
+            await prepare(first);
+            // The scope can move while the context read is in flight, before
+            // the core syncs to it: checked again right before the send. Its
+            // refusal drops a fresh receipt only while the caller's authority
+            // still holds; one that lost it can't write the receipt store.
+            if (beforeSend)
+              try {
+                await beforeSend();
+              } catch {
+                throw new McpLocalStepError(scopeChangedError());
+              }
+          }
+          return sendOnOpenSession(session, () => {
+            dispatched = true;
+            return call();
+          });
+        };
+        try {
+          return await send();
+        } catch (error) {
+          // Never sent, or declined before it ran: changed nothing, whatever
+          // the step answers (CAN-10242).
+          const unserved =
+            !dispatched ||
+            notForwarded(error) ||
+            declinedFallbackReason(error) !== null;
+          try {
+            stepFailed(error);
+          } catch (failure) {
+            const answer =
+              failure instanceof McpLocalStepError ? failure.failure : failure;
+            if (unserved || removalChangedNothing(answer))
+              withNoEffects(failure);
+            throw failure;
+          }
+        }
+      };
+      // An agent's delete fences its calling project's owner (CAN-10242). A
+      // daemon without revision 3 could commit it after an owner transfer,
+      // so it refuses as the outage before anything is sent or taken, and a
+      // resume keeps its receipt.
+      if (
+        deleteScope &&
+        (await localStep(() => Promise.resolve(deleteScope()))).project &&
+        !offersDeleteOwnerFence(session)
+      )
+        throw ownerFenceNotOffered();
+      try {
+        return await flow(
+          {
+            plan: () =>
+              step('core.catalog.mcpServer.delete.plan', async () => {
+                const result: CatalogMcpServerDeletePlanResult =
+                  await session.query('core.catalog.mcpServer.delete.plan', {
+                    serverId,
+                  });
+                return { source: result.source };
+              }),
+            delete: (precondition) => {
+              let scopeFence: CatalogMcpServerDeleteScopeFence | undefined;
+              return step(
+                'core.catalog.mcpServer.delete',
+                async () => {
+                  await session.instruction('core.catalog.mcpServer.delete', {
+                    serverId,
+                    // Only revision 3 carries a fence's `project`.
+                    revision: scopeFence?.project
+                      ? CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION
+                      : CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+                    precondition,
+                    ...(scopeFence && { scopeFence }),
+                  });
+                },
+                deleteScope
+                  ? async (first): Promise<void> => {
+                      scopeFence = await readScopeFence(deleteScope(), first);
+                    }
+                  : undefined,
+              );
+            },
+          },
+          local,
+        );
+      } catch (error) {
+        // A typed removal failure is the flow's answer, never a lost reply.
+        if (error instanceof McpOrdinaryRemovalError)
+          throw new McpLocalStepError(error);
+        throw error;
+      }
+    },
+    {
+      windowCall: true,
+      requires: {
+        'core.catalog.mcpServer.delete':
+          CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+        'core.catalog.mcpServer.delete.plan': 1,
+        ...(deleteScope && {
+          'core.workspace.context.get': CONTEXT_GET_INSTANCE_REVISION,
+        }),
+      },
+    },
+  );
+  return servedWrite('core.catalog.mcpServer.delete', route);
+}
+
+function deleteRevisionOf(session: ElectronDaemonClient): number {
   return (
-    (session.manifest.schemaRevisions?.get('core.catalog.mcpServer.delete') ??
-      1) >= CORE_CATALOG_MCP_SERVER_DELETE_REVISION
+    session.manifest.schemaRevisions?.get('core.catalog.mcpServer.delete') ?? 1
+  );
+}
+
+function offersDeleteOwnerFence(session: ElectronDaemonClient): boolean {
+  return (
+    deleteRevisionOf(session) >=
+    CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION
   );
 }
 
 /**
  * The window's delete, which removes whatever is stored (no precondition).
- * Main clears the server's sign-ins after a confirmed delete (CAN-10242).
- * An in-process run calls `admitted` in its disk turn right before its first
- * publication (the unlink, or the index write when the definition is already
- * gone): under W5 recovery it refuses as the outage.
+ * Main clears the server's sign-ins after a confirmed delete (CAN-10242). It
+ * needs delete revision 2, which answers `unlinkFailed` while the definition
+ * is still stored: an older daemon is not offered (W2b).
  */
-export function deleteMcpServerInDaemon(
-  serverId: string,
-  inProcess: (admitted: () => void) => Promise<void>,
-  options?: McpServerCallOptions & {
-    readonly serializeDaemonCall?: (fn: () => Promise<void>) => Promise<void>;
-    /**
-     * Main's strict removal checks, run before the send (outside
-     * `serializeDaemonCall`) when the daemon advertises only revision 1:
-     * that older daemon's delete does not apply them.
-     */
-    readonly revisionOnePreflight?: () => Promise<void>;
-  },
-): Promise<{ readonly value: void; readonly servedByDaemon: boolean }> {
-  const serializeDaemonCall = options?.serializeDaemonCall;
-  const revisionOnePreflight = options?.revisionOnePreflight;
-  return runOnDaemon<void>(
-    'core.catalog.mcpServer.delete',
+export async function deleteMcpServerInDaemon(serverId: string): Promise<void> {
+  const operation = 'core.catalog.mcpServer.delete';
+  const route = await routeOnDaemon<void>(
+    operation,
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
-      // Revision 2 without a precondition deletes as revision 1 does, but
-      // only it answers `unlinkFailed`: the definition is still stored.
-      await session.instruction(
-        'core.catalog.mcpServer.delete',
-        offersDeleteRevisionTwo(session)
-          ? { serverId, revision: CORE_CATALOG_MCP_SERVER_DELETE_REVISION }
-          : { serverId },
-      );
+      await session.instruction('core.catalog.mcpServer.delete', {
+        serverId,
+        revision: CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+      });
     },
-    () => inProcess(admitInProcessWrite),
     {
-      windowCall: options?.windowCall === true,
-      ...(serializeDaemonCall ? { serializeDaemonCall } : {}),
-      ...(revisionOnePreflight
-        ? {
-            beforeTurn: async (session: ElectronDaemonClient) => {
-              if (!offersDeleteRevisionTwo(session))
-                await revisionOnePreflight();
-            },
-          }
-        : {}),
+      windowCall: true,
+      requires: { [operation]: CORE_CATALOG_MCP_SERVER_DELETE_REVISION },
     },
   );
+  servedWrite(operation, route);
 }
 
 /**
  * Turns one device config on or off in one locked daemon turn (CAN-10242).
- * The value is whether the config's state changed. An in-process run calls
- * `admitted` in its disk turn right before its first publication: under W5
- * recovery it refuses as the outage.
+ * The value is whether the config's state changed.
  */
-export function setMcpConfigEnabledInDaemon(
+export async function setMcpConfigEnabledInDaemon(
   serverId: string,
   configId: string,
   enabled: boolean,
-  inProcess: (admitted: () => void) => Promise<boolean>,
-  options?: McpServerCallOptions & {
-    readonly serializeDaemonCall?: (
-      fn: () => Promise<boolean>,
-    ) => Promise<boolean>;
-    readonly beforeSend?: () => Promise<void>;
-  },
-): Promise<{ readonly value: boolean; readonly servedByDaemon: boolean }> {
-  return runOnDaemon<boolean>(
-    'core.catalog.mcpServer.config.setEnabled',
+  options?: { readonly beforeSend?: () => Promise<void> },
+): Promise<boolean> {
+  const operation = 'core.catalog.mcpServer.config.setEnabled';
+  const route = await routeOnDaemon<boolean>(
+    operation,
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
@@ -1141,86 +1653,297 @@ export function setMcpConfigEnabledInDaemon(
         });
       return result.changed;
     },
-    () => inProcess(admitInProcessWrite),
-    options,
+    { ...options, windowCall: true },
   );
+  return servedWrite(operation, route);
 }
 
-export function checkMcpServerHealthInDaemon(
+/** An account-handler probe (CAN-10372): it never runs in process. */
+export interface McpServerProbeCallOptions extends McpServerCallOptions {
+  readonly account?: {
+    /** The account main is signed in as, when it knows one. */
+    readonly expectedCloudAccountId: string | undefined;
+  };
+}
+
+/**
+ * Why an account probe or account tools discovery was not sent, as the
+ * refusal it answers (CAN-10372), as the read seam maps it (T1). Latched
+ * health is `platform` for a caller other than a window (every platform
+ * routes probes), so it is the outage here.
+ */
+function accountProbeRefusal(
+  operation: string,
+  reason: McpServerInProcessReason,
+): CanopyOperationError {
+  logMainProcessWarn('MCP account probe refused', { operation, reason });
+  return isOutageReason(reason) || reason === 'platform'
+    ? daemonOutageError()
+    : daemonNotOfferedError();
+}
+
+const MCP_ACCOUNT_SIGN_IN_REQUIRED_CODE =
+  'core.catalog.mcpServer.accountSignInRequired';
+
+/**
+ * D1's refusal minted by main (CAN-10372): signed out, an account probe or
+ * discovery is not sent, as the daemon refuses an unbound one. Sending it
+ * unbound would let a daemon that resolves another handler probe the raw
+ * upstream; a bound one refuses that instead.
+ */
+function accountSignInRequiredError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: MCP_ACCOUNT_SIGN_IN_REQUIRED_CODE,
+    message: ACCOUNT_MCP_SIGN_IN_MESSAGE,
+    retry: { kind: 'never' },
+  });
+}
+
+/** Refuses an unbound account call just before its send (see above). */
+function requireAccountBinding(
+  expectedCloudAccountId: string | undefined,
+): (() => Promise<void>) | undefined {
+  return expectedCloudAccountId === undefined
+    ? () => Promise.reject(accountSignInRequiredError())
+    : undefined;
+}
+
+function accountMeta(account: McpServerProbeCallOptions['account']): {
+  readonly _meta?: { readonly expectedCloudAccountId: string };
+} {
+  return account?.expectedCloudAccountId !== undefined
+    ? { _meta: { expectedCloudAccountId: account.expectedCloudAccountId } }
+    : {};
+}
+
+/**
+ * A probe on the daemon. An account-handler probe is sent only to a daemon
+ * that offers the account marker, and refuses wherever another probe would
+ * run in process (CAN-10372).
+ */
+async function runProbeOnDaemon<T>(
+  operation: string,
+  call: (session: ElectronDaemonClient) => Promise<T>,
+  inProcess: () => Promise<T>,
+  options?: McpServerProbeCallOptions,
+): Promise<{ readonly value: T; readonly servedByDaemon: boolean }> {
+  if (!options?.account) {
+    return runOnDaemon<T>(
+      operation,
+      WRITE_GRANTS,
+      DAEMON_MCP_SERVER_PROBE_PLATFORMS,
+      call,
+      inProcess,
+      options,
+    );
+  }
+  const unbound = requireAccountBinding(options.account.expectedCloudAccountId);
+  const route = await routeOnDaemon<T>(
+    operation,
+    WRITE_GRANTS,
+    DAEMON_MCP_SERVER_PROBE_PLATFORMS,
+    call,
+    {
+      windowCall: options.windowCall === true,
+      alsoRequires: MCP_ACCOUNT_PROBE_MARKER_OPERATION,
+      ...(unbound ? { beforeSend: unbound } : {}),
+    },
+  );
+  if (!route.served) throw accountProbeRefusal(operation, route.reason);
+  return { value: route.value, servedByDaemon: true };
+}
+
+/**
+ * An account-handler probe that reached main's in-process body, which never
+ * probes it (CAN-10372). An index read that refuses refuses first, with the
+ * read seam's outage or not-offered answer (CAN-10371), so only a binding
+ * that changed between the route's read and the body's gets here: the daemon
+ * just answered, and a retry routes the probe.
+ */
+export function accountProbeReroutedRefusal(
+  operation:
+    | 'core.catalog.mcpServer.health.check'
+    | 'core.catalog.mcpServer.connection.test',
+): CanopyOperationError {
+  logMainProcessWarn('MCP account probe refused', {
+    operation,
+    reason: 'rerouted',
+  });
+  return daemonOutageError();
+}
+
+/**
+ * A catchall key on an account probe's reply: the daemon dropped its health
+ * because the credential it probed with was replaced, even by a new sign-in
+ * of the same account, which main can't see (CAN-10372).
+ */
+function accountProbeStaleOf(result: { readonly [key: string]: unknown }): {
+  readonly accountProbeStale?: true;
+} {
+  return result['accountProbeStale'] === true
+    ? { accountProbeStale: true }
+    : {};
+}
+
+export async function checkMcpServerHealthInDaemon(
   serverId: string,
   configId: string | undefined,
   inProcess: () => Promise<McpServerHealthCheckResult>,
-  options?: McpServerCallOptions,
+  options?: McpServerProbeCallOptions,
 ): Promise<{
   readonly value: McpServerHealthCheckResult;
   readonly servedByDaemon: boolean;
+  /** The daemon dropped this account probe's result; main drops it too. */
+  readonly accountProbeStale?: true;
 }> {
-  return runOnDaemon<McpServerHealthCheckResult>(
+  const { value, servedByDaemon } = await runProbeOnDaemon<{
+    readonly result: McpServerHealthCheckResult;
+    readonly accountProbeStale?: true;
+  }>(
     'core.catalog.mcpServer.health.check',
-    WRITE_GRANTS,
-    DAEMON_MCP_SERVER_PROBE_PLATFORMS,
     async (session) => {
       const result: CatalogMcpServerHealthCheckResult =
         await session.instruction('core.catalog.mcpServer.health.check', {
           serverId,
           ...(configId !== undefined ? { configId } : {}),
+          ...accountMeta(options?.account),
         });
       return {
-        serverId: result.serverId,
-        ...(result.configId !== undefined ? { configId: result.configId } : {}),
-        status: result.status,
-        ...(result.statusCode !== undefined
-          ? { statusCode: result.statusCode }
-          : {}),
-        message: result.message,
-        ...(result.responseTime !== undefined
-          ? { responseTime: result.responseTime }
-          : {}),
-        checkedAt: result.checkedAt,
+        result: {
+          serverId: result.serverId,
+          ...(result.configId !== undefined
+            ? { configId: result.configId }
+            : {}),
+          status: result.status,
+          ...(result.statusCode !== undefined
+            ? { statusCode: result.statusCode }
+            : {}),
+          message: result.message,
+          ...(result.responseTime !== undefined
+            ? { responseTime: result.responseTime }
+            : {}),
+          checkedAt: result.checkedAt,
+        },
+        ...accountProbeStaleOf(result),
       };
     },
-    inProcess,
+    async () => ({ result: await inProcess() }),
     options,
   );
+  return {
+    value: value.result,
+    servedByDaemon,
+    ...(value.accountProbeStale === true ? { accountProbeStale: true } : {}),
+  };
 }
 
-export function testMcpServerConnectionInDaemon(
+export async function testMcpServerConnectionInDaemon(
   serverId: string,
   configId: string | undefined,
   inProcess: () => Promise<McpServerTestConnectionResult>,
-  options?: McpServerCallOptions,
+  options?: McpServerProbeCallOptions,
 ): Promise<{
   readonly value: McpServerTestConnectionResult;
   readonly servedByDaemon: boolean;
+  /** The account connection a daemon-served account test probed. */
+  readonly accountConnectionId?: string;
+  /** That connection's settings revision, as the daemon read them. */
+  readonly accountConnectionRevision?: string;
+  /** The daemon dropped this account probe's result; main drops it too. */
+  readonly accountProbeStale?: true;
 }> {
-  return runOnDaemon<McpServerTestConnectionResult>(
+  const { value, servedByDaemon } = await runProbeOnDaemon<{
+    readonly result: McpServerTestConnectionResult;
+    readonly accountConnectionId?: string;
+    readonly accountConnectionRevision?: string;
+    readonly accountProbeStale?: true;
+  }>(
     'core.catalog.mcpServer.connection.test',
-    WRITE_GRANTS,
-    DAEMON_MCP_SERVER_PROBE_PLATFORMS,
     async (session) => {
       const result: CatalogMcpServerTestConnectionResult =
         await session.instruction('core.catalog.mcpServer.connection.test', {
           serverId,
           ...(configId !== undefined ? { configId } : {}),
+          ...accountMeta(options?.account),
         });
+      // Catchall keys: the daemon names an account route's connection and
+      // the settings revision it probed.
+      const accountConnectionId = result['accountConnectionId'];
+      const accountConnectionRevision = result['accountConnectionRevision'];
       return {
-        serverId: result.serverId,
-        ...(result.configId !== undefined ? { configId: result.configId } : {}),
-        success: result.success,
-        message: result.message,
-        ...(result.error !== undefined ? { error: result.error } : {}),
-        ...(result.endpointReachable !== undefined
-          ? { endpointReachable: result.endpointReachable }
+        result: {
+          serverId: result.serverId,
+          ...(result.configId !== undefined
+            ? { configId: result.configId }
+            : {}),
+          success: result.success,
+          message: result.message,
+          ...(result.error !== undefined ? { error: result.error } : {}),
+          ...(result.endpointReachable !== undefined
+            ? { endpointReachable: result.endpointReachable }
+            : {}),
+          ...(result.tools !== undefined ? { tools: result.tools } : {}),
+          ...(result.responseTime !== undefined
+            ? { responseTime: result.responseTime }
+            : {}),
+        },
+        ...(typeof accountConnectionId === 'string'
+          ? { accountConnectionId }
           : {}),
-        ...(result.tools !== undefined ? { tools: result.tools } : {}),
-        ...(result.responseTime !== undefined
-          ? { responseTime: result.responseTime }
+        ...(typeof accountConnectionRevision === 'string'
+          ? { accountConnectionRevision }
           : {}),
+        ...accountProbeStaleOf(result),
       };
     },
-    inProcess,
+    async () => ({ result: await inProcess() }),
     options,
   );
+  return {
+    value: value.result,
+    servedByDaemon,
+    ...(value.accountConnectionId !== undefined
+      ? { accountConnectionId: value.accountConnectionId }
+      : {}),
+    ...(value.accountConnectionRevision !== undefined
+      ? { accountConnectionRevision: value.accountConnectionRevision }
+      : {}),
+    ...(value.accountProbeStale === true ? { accountProbeStale: true } : {}),
+  };
+}
+
+/**
+ * One account connection's live tools through the daemon's Cloud MCP proxy
+ * access (CAN-10372). Never in process: an outage or a daemon that doesn't
+ * offer it refuses.
+ */
+export async function discoverAccountMcpToolsInDaemon(
+  connectionId: string,
+  expectedCloudAccountId: string | undefined,
+  options?: McpServerCallOptions,
+): Promise<McpServerToolsCacheEntry> {
+  const operation = MCP_ACCOUNT_PROBE_MARKER_OPERATION;
+  const unbound = requireAccountBinding(expectedCloudAccountId);
+  const route = await routeOnDaemon<McpServerToolsCacheEntry>(
+    operation,
+    ACCOUNT_DISCOVER_GRANTS,
+    DAEMON_MCP_SERVER_PROBE_PLATFORMS,
+    async (session) => {
+      const result: CatalogMcpServerAccountToolsDiscoverResult =
+        await session.query('core.catalog.mcpServer.accountTools.discover', {
+          connectionId,
+          ...accountMeta({ expectedCloudAccountId }),
+        });
+      return { tools: [...result.tools], discoveredAt: result.discoveredAt };
+    },
+    {
+      windowCall: options?.windowCall === true,
+      ...(unbound ? { beforeSend: unbound } : {}),
+    },
+  );
+  if (!route.served) throw accountProbeRefusal(operation, route.reason);
+  return route.value;
 }
 
 export function getMcpServerToolsInDaemon(
@@ -1337,11 +2060,9 @@ function readRefusal(
   // the background service being unavailable, as the Agent sharing bridge
   // does (CAN-10595).
   const error =
-    reason === 'data_root' ||
-    reason === 'declined_lease' ||
-    reason === 'unreachable' ||
     reason === 'refused' ||
-    reason === 'deadline'
+    reason === 'deadline' ||
+    (reason !== 'reply_invalid' && isOutageReason(reason))
       ? daemonOutageError()
       : classifyError(
           daemonNotOfferedError(),

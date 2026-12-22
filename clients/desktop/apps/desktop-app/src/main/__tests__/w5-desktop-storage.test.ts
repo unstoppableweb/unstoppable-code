@@ -1,4 +1,11 @@
+import type * as GitProvisioningFixture from './fixtures/git-provisioning';
+jest.mock('../canopy-runtime/daemon-git-provisioning-route', () =>
+  jest.requireActual<typeof GitProvisioningFixture>(
+    './fixtures/git-provisioning',
+  ),
+);
 import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-golden-store';
+import { registerWorkspaceImportRouteSuite } from './workspace-import-daemon-route-suite';
 // First import: its tsx worker_threads mock must be registered before any
 // module loads node:worker_threads.
 /**
@@ -753,7 +760,7 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
             bindingGeneration: 1,
           },
           name: titled(key),
-          repositories: [
+          copyRepositories: [
             {
               repository: {
                 provider: 'github',
@@ -765,7 +772,7 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
                 verification: 'VERIFIED',
               },
               relativePath: 'repos/repo',
-              validated: true,
+              name: 'repo',
             },
           ],
         }),
@@ -3832,3 +3839,6 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     expect(mockDaemon?.get).not.toHaveBeenCalled();
   });
 });
+
+// CAN-9912 L6: desktop daemon route for core.workspace.import.
+registerWorkspaceImportRouteSuite();

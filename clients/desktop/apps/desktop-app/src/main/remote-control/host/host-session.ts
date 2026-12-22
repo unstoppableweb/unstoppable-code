@@ -151,6 +151,8 @@ import {
   controllerMayInvoke,
   controllerMayUseChannel,
   controllerPushWithheld,
+  controllerKindPushWithheld,
+  controllerKindPushArgs,
   negotiateHello,
   oneWindowMayInvoke,
   oneWindowMaySend,
@@ -944,6 +946,8 @@ export class RemoteHostSession {
     // Learned before the interest filter, so a Bot chat's later result is
     // decided by its call even when this controller skipped the call.
     learnControllerBotMemoryPush(channel, args);
+    if (controllerKindPushWithheld(this.options.kind, channel, args, interest))
+      return;
     if (
       channel === IPC_CHANNELS.chatEvent &&
       bridge &&
@@ -958,7 +962,11 @@ export class RemoteHostSession {
     // Dedup happens before projection, on the identity shared by the main
     // mirror and the bridge copies. Only the originating browser session
     // gets the token; all other controllers still get the legacy notice.
-    let projectedArgs = args;
+    let projectedArgs = controllerKindPushArgs(
+      this.options.kind,
+      channel,
+      args,
+    );
     if (channel === REMOTE_IPC_CHANNELS.installedItemsChanged) {
       projectedArgs = [];
       const correlation = readInstalledItemPushCorrelation(args[0]);
@@ -1428,15 +1436,16 @@ export class RemoteHostSession {
           channel === IPC_CHANNELS.managedDelegationTranscript ||
           channel === IPC_CHANNELS.managedDelegationTranscriptPage ||
           channel === IPC_CHANNELS.activityReadChatWorkflowAgentTranscript ||
-          channel === IPC_CHANNELS.activityReadTaskOutput
+          channel === IPC_CHANNELS.activityReadTaskOutput ||
+          channel === IPC_CHANNELS.fileReadRange
         ) {
           // A chat visual's bytes (CAN-9383), a tool result's full output
           // page (CAN-9497), a chat's saved image (CAN-9186), a delegated
           // agent's transcript (CAN-9185), a workflow agent's transcript
-          // (CAN-9286) and a background process's output (CAN-8752) are
-          // revocable as a picture's are: once this session's
-          // pairing started to be removed, none is handed over, and one
-          // waiting to be sealed is dropped.
+          // (CAN-9286), a background process's output (CAN-8752) and a
+          // phone's file download range are revocable as a picture's are:
+          // once this session's pairing started to be removed, none is
+          // handed over, and one waiting to be sealed is dropped.
           if (this.attachmentPreviewsStopped)
             throw new RemoteChannelUnavailableError(channel);
           this.carriedAttachmentPreview = true;
@@ -1948,6 +1957,8 @@ export class RemoteHostSession {
         hello.features.botTriggers = true;
         // ...and its schedules (CAN-10512).
         hello.features.botSchedules = true;
+        // ...and a Bot's work record, for its read-only Work panel.
+        hello.features.botWork = true;
       }
     }
     // A desktop window may start MCP sign-ins here, which open in its own

@@ -674,9 +674,8 @@ test('a fake CLAUDE_CODE_OAUTH_TOKEN and every other inherited credential stay o
     );
     expect(forkExit).toBe(0);
 
-    // 3. The Claude CLI that SDK discovery starts through the real Claude
-    // process host. The probe stands in for the CLI and also reads its
-    // parent, the host's utility process, where the platform allows it.
+    // 3. The daemon starts the discovery CLI. The probe also checks its
+    // parent against the published daemon and reads its environment.
     const window = await electronApp.firstWindow();
     await window.waitForFunction(
       () => typeof window.api?.discoverWorktreeEnv === 'function',
@@ -720,10 +719,10 @@ test('a fake CLAUDE_CODE_OAUTH_TOKEN and every other inherited credential stay o
       // not inspected; reading another process's environment needs native
       // code the probe does not have.
       if (process.platform === 'win32') continue;
-      // The real Claude process host: read from the CLI's parent.
+      // The real discovery host, read from the CLI's parent.
       const host = child.parent;
       expect(host, 'claude child: parent readable').not.toBeNull();
-      expect(host.isUtilityProcess, 'parent: utility process').toBe(true);
+      expect(host.isCoreDaemon, 'parent: core daemon').toBe(true);
       // macOS must read the host (fails closed). Linux: a readable block gets
       // the strong checks; an unreadable one is named limit 5 and must be
       // asserted explicitly (Chromium keeps the process title in that block).
@@ -997,10 +996,238 @@ test('the worktree top bar takes clicks through its drag strip, Share included',
     // The Share control's presence list names the same people.
     await share.hover();
     const presence = window.getByTestId('live-share-presence-list');
-    await expect(presence).toContainText(
+    // The sentence is the control's accessible name now; the card lists
+    // each person.
+    await expect(share).toContainText(
       'Sergii Iurevych, Priya Patel and 2 others are here',
     );
+    await expect(presence).toContainText('Here now');
+    for (const name of [
+      'Sergii Iurevych',
+      'Priya Patel',
+      'Sam Lee',
+      'Lee Park',
+    ])
+      await expect(presence).toContainText(name);
     await expect(presence.getByTestId('live-share-external')).toHaveCount(1);
+
+    // The owner hears who joins and leaves (CAN-10740), wherever they are
+    // in the app: main's notice becomes a toast in the chat's own words.
+    const notice = (joined, left) =>
+      electronApp.evaluate(
+        ({ BrowserWindow }, payload) => {
+          for (const window of BrowserWindow.getAllWindows())
+            window.webContents.send('live-share:event', {
+              type: 'ownerPresenceNotice',
+              ...payload,
+            });
+        },
+        { projectId: workspace.id, entryId: 'demo-main', joined, left },
+      );
+    const sergii = {
+      viewerId: '00000000-0000-4000-8000-000000000001',
+      email: 'sergii@example.com',
+      name: 'Sergii Iurevych',
+    };
+    const toasts = window.getByTestId('toast-stack-host');
+    await notice([sergii], []);
+    await expect(toasts).toContainText('Sergii Iurevych joined');
+    await notice([], [sergii]);
+    await expect(toasts).toContainText('Sergii Iurevych left');
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * A viewer notices what's new in "Shared with you" (CAN-10740): a share
+ * with activity since they last had it open shows the unread dot, as an
+ * owned entry does, and a new invite shows it until opened. While the person
+ * has hidden the section in Customize sidebar, More carries the dot, so a new
+ * invite is never out of sight. The owner's computer is faked behind
+ * `live-share:viewer` in main; the host golden covers the wire.
+ */
+test('a shared entry with something new shows the unread dot, and More shows it while Shared with you is hidden', async () => {
+  const { installFakeViewerHost, LIVE_SHARE_TEST_GRANT } =
+    await import('./fixtures/live-share-viewer-host.mjs');
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-news-'));
+  const { electronApp } = await launchCanopy({ userDataDir });
+  try {
+    const window = await electronApp.firstWindow();
+    const { CanopyAppDriver } = await import('./canopyApp.mjs');
+    await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
+    await installFakeViewerHost(electronApp, { row: { unread: true } });
+    const sendRow = (fields) =>
+      electronApp.evaluate(
+        (_electron, fields) => globalThis.__canopyLiveShareTest.sendRow(fields),
+        fields,
+      );
+    const row = window.getByTestId(
+      `live-share-shared-row-${LIVE_SHARE_TEST_GRANT}`,
+    );
+    await expect(row).toBeVisible({ timeout: 30_000 });
+    await expect(
+      row.getByTestId('live-share-shared-row-unread'),
+    ).toHaveAttribute('aria-label', 'Unread');
+    const more = window.getByTestId('sidebar-more');
+    // Shown section: the row says it, More doesn't.
+    await expect(window.getByTestId('sidebar-more-attention')).toHaveCount(0);
+
+    // Hide the section in Customize sidebar.
+    await more.click();
+    await window.getByTestId('sidebar-more-item-customize').click();
+    await window.getByTestId('customize-sidebar-section-shared-shown').click();
+    await window.getByTestId('customize-sidebar-save').click();
+    await expect(row).toHaveCount(0);
+    const dot = window.getByTestId('sidebar-more-attention');
+    await expect(dot).toHaveAttribute('aria-label', 'New in Shared with you');
+
+    // Nothing new: the dot goes. A new invite brings it back.
+    await sendRow({});
+    await expect(dot).toHaveCount(0);
+    await sendRow({ invited: true });
+    await expect(dot).toBeVisible();
+
+    // Shown again, the invite's row carries the dot and More doesn't.
+    await more.click();
+    await window.getByTestId('sidebar-more-item-customize').click();
+    await window.getByTestId('customize-sidebar-section-shared-shown').click();
+    await window.getByTestId('customize-sidebar-save').click();
+    await expect(row.getByTestId('live-share-shared-row-new')).toHaveAttribute(
+      'aria-label',
+      'New',
+    );
+    await expect(dot).toHaveCount(0);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * The owner's computer sends viewers only the groups on its screen
+ * (CAN-10739): in the second trial a file the owner had open for another
+ * chat, folded away on the owner's screen, showed as a third column for the
+ * viewer. A file opened beside the chat is sent; a new chat folds that
+ * file's group and the next layout sends only the chat's; going back to the
+ * first chat brings the file back. Main's owner channel is faked to record
+ * what the owner's window publishes.
+ */
+test("the owner's computer sends viewers only the groups on its screen", async () => {
+  const { seedDemoWorkspaces } = await import('./demoWorkspaces.mjs');
+  const { CanopyAppDriver } = await import('./canopyApp.mjs');
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'cnp-ol-'));
+  seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+  const { electronApp } = await launchCanopy({
+    userDataDir,
+    env: {
+      CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+        'canopy-live-share': true,
+      }),
+    },
+  });
+  try {
+    const window = await electronApp.firstWindow();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30_000 });
+    // Sergii views the share; main records each layout the window sends.
+    await electronApp.evaluate(({ ipcMain }) => {
+      const state = { entry: null, layouts: [] };
+      globalThis.__canopyOwnerLayoutTest = state;
+      ipcMain.removeHandler('live-share:owner');
+      ipcMain.handle('live-share:owner', (_event, request) => {
+        switch (request?.type) {
+          case 'viewing':
+          case 'state':
+            if (request.entry) state.entry = request.entry;
+            return {
+              ok: true,
+              state: {
+                canShare: true,
+                shareId: '11111111-1111-4111-8111-111111111111',
+                people: [
+                  {
+                    viewerId: '00000000-0000-4000-8000-000000000001',
+                    email: 'sergii@example.com',
+                    name: 'Sergii Iurevych',
+                    external: false,
+                    addedAt: '2026-12-21T00:00:00.000Z',
+                    invited: false,
+                    viewing: true,
+                  },
+                ],
+                maxViewers: 10,
+              },
+            };
+          case 'titles':
+            return { ok: true, updated: 0 };
+          case 'layoutWanted':
+            return { ok: true, entries: state.entry ? [state.entry] : [] };
+          case 'layout':
+            state.layouts.push(request.layout);
+            return { ok: true, published: true };
+          default:
+            return { ok: false, reason: 'unavailable' };
+        }
+      });
+    });
+    await app.openMainPage();
+    await app.selectWorktree('demo-main');
+    await expect(
+      window
+        .getByTestId('worktree-top-bar')
+        .getByTestId('live-share-header-button'),
+    ).toBeVisible({ timeout: 30_000 });
+    const state = () =>
+      electronApp.evaluate(() => globalThis.__canopyOwnerLayoutTest);
+    await expect.poll(async () => (await state()).entry).not.toBeNull();
+    await electronApp.evaluate(({ BrowserWindow }) => {
+      for (const window of BrowserWindow.getAllWindows())
+        window.webContents.send('live-share:event', {
+          type: 'ownerPresenceChanged',
+        });
+    });
+    // The groups the latest layout sends tabs for, each as its tabs' kinds.
+    const shownGroups = async () => {
+      const layout = (await state()).layouts.at(-1);
+      if (!layout) return null;
+      const groups = [];
+      const walk = (node) => {
+        if (node.type === 'branch') node.children.forEach(walk);
+        else if (node.tabs.length > 0)
+          groups.push(node.tabs.map((tab) => tab.kind));
+      };
+      walk(layout.root);
+      return groups;
+    };
+    await expect.poll(shownGroups, { timeout: 15_000 }).toEqual([['chat']]);
+
+    // The owner opens a file beside the chat: viewers get both.
+    const { entry, layouts } = await state();
+    const chatTabId = layouts[0].root.children[0].tabs[0].chatId;
+    const opened = await window.evaluate(
+      (request) => window.__canopyPanelTestApi.showFiles(request),
+      {
+        intent: 'user',
+        files: [{ path: 'README.md' }],
+        target: { projectId: entry.projectId, worktreeId: entry.entryId },
+        origin: {
+          projectId: entry.projectId,
+          worktreeId: entry.entryId,
+          chatTabId,
+        },
+      },
+    );
+    expect(opened.opened).toBe(1);
+    await expect.poll(shownGroups).toEqual([['chat'], ['file']]);
+
+    // A new chat: the file belongs to the first, so its group folds away on
+    // the owner's screen, and viewers get only the chats.
+    await window.keyboard.press('ControlOrMeta+t');
+    await expect.poll(shownGroups).toEqual([['chat', 'chat']]);
+
+    // Back to the first chat: its file shows again, for viewers too.
+    await window.getByTestId(`panel-tab-panel-chat-${chatTabId}`).click();
+    await expect.poll(shownGroups).toEqual([['chat', 'chat'], ['file']]);
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }
@@ -1012,7 +1239,10 @@ test('the worktree top bar takes clicks through its drag strip, Share included',
  * sends replaces it, and a file with unsaved edits shows the saved file
  * with the owner's notice. Resizing keeps following; selecting a tab stops
  * it, tells the owner, and shows "Follow Aaron", which brings the owner's
- * latest layout back. The owner's computer is faked behind
+ * latest layout back. The viewer sees what the owner sees (CAN-10739): file
+ * tabs with their type's icon, the file's path from its root, and the
+ * owner's sidebar context row; the follow control says "Following Aaron"
+ * and offers "Stop following". The owner's computer is faked behind
  * `live-share:viewer` in main; the wire is the host golden's.
  */
 test('a live share viewer follows the owner, breaks away by changing the layout, and follows again', async () => {
@@ -1024,7 +1254,9 @@ test('a live share viewer follows the owner, breaks away by changing the layout,
     const window = await electronApp.firstWindow();
     const { CanopyAppDriver } = await import('./canopyApp.mjs');
     await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
-    await installFakeViewerHost(electronApp);
+    await installFakeViewerHost(electronApp, {
+      serves: ['layout', 'context'],
+    });
     const leaf = (groupId, tabs, activeTabId, size) => ({
       type: 'leaf',
       groupId,
@@ -1045,6 +1277,15 @@ test('a live share viewer follows the owner, breaks away by changing the layout,
       orientation: 1,
       activeGroupId: 'g-chat',
       maximizedGroupId: null,
+      context: {
+        pullRequest: {
+          label: 'PR #15268',
+          state: 'open',
+          checkStatus: 'passing',
+          ciStatus: 'passing',
+        },
+        diff: { insertions: 42, deletions: 7 },
+      },
       root: {
         type: 'branch',
         size: 900,
@@ -1081,6 +1322,26 @@ test('a live share viewer follows the owner, breaks away by changing the layout,
       'Aaron has unsaved changes',
     );
     await expect.poll(follows).toEqual([true]);
+    // The owner's file tab and path: the type's icon, and the root it lives
+    // under before its folders.
+    await expect(
+      window.getByTestId('panel-tab-t-retry').locator('[data-file-type-icon]'),
+    ).toHaveCount(1);
+    await expect(window.getByTestId('live-share-file-path')).toHaveAttribute(
+      'aria-label',
+      'tarsier / src / retry.ts',
+    );
+    // The owner's sidebar context row: the PR and the lines changed.
+    const contextRow = window.getByTestId('live-share-context-row');
+    await expect(contextRow).toContainText('PR #15268');
+    await expect(contextRow).toContainText('+42');
+    // Following says so, and offers to stop.
+    await expect(window.getByTestId('live-share-following')).toHaveText(
+      'Following Aaron',
+    );
+    await expect(
+      window.getByRole('button', { name: 'Stop following' }),
+    ).toBeVisible();
 
     // Resizing the panes keeps following.
     const sash = grid.locator('.canopy-sash').first();
@@ -1126,6 +1387,9 @@ test('a live share viewer follows the owner, breaks away by changing the layout,
     );
     await expect(window.getByTestId('panel-tab-t-retry')).toHaveCount(0);
 
+    // Not following: no state to report, and the button offers to follow.
+    await expect(window.getByTestId('live-share-following')).toHaveText('');
+
     // Follow Aaron: the owner's latest layout, and following again.
     await pill.click();
     await expect(grid).toHaveAttribute('data-following', 'true');
@@ -1133,6 +1397,16 @@ test('a live share viewer follows the owner, breaks away by changing the layout,
     await expect(window.getByTestId('panel-tab-t-readme')).toHaveCount(0);
     await expect(pill).toHaveCount(0);
     await expect.poll(follows).toEqual([true, false, true]);
+
+    // Stop following: the viewer keeps the view and tells the owner.
+    const stop = window.getByRole('button', { name: 'Stop following' });
+    await stop.focus();
+    await stop.click();
+    await expect(grid).toHaveAttribute('data-following', 'false');
+    await expect(pill).toHaveText('Follow Aaron');
+    // The same button: keyboard focus stays on it.
+    await expect(pill).toBeFocused();
+    await expect.poll(follows).toEqual([true, false, true, false]);
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

@@ -23,3 +23,10 @@ export {
   type DaemonInstallJournalRefusal,
   type DaemonPipelineInstallJournalEnvironmentOptions,
 } from './daemon-assets';
+
+export { createCorePipelinePackageInstallWriteHandlers } from '../package-installs/commands';
+export {
+  createPipelinePackageInstallWriter,
+  writePipelinePackageInstallLedgerText,
+  type PipelinePackageInstallWriter,
+} from '../package-installs/write';

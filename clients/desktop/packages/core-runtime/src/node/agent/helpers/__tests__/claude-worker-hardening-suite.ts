@@ -762,7 +762,7 @@ export function registerClaudeWorkerHardeningSuite(): void {
     });
 
     it('summarizes only exact-session JSONL with overflow-safe usage and truncation', () => {
-      const raw = [
+      const rows = [
         JSON.stringify({ type: 'user', message: { content: 'no-sid' } }),
         JSON.stringify({
           type: 'user',
@@ -796,7 +796,8 @@ export function registerClaudeWorkerHardeningSuite(): void {
             },
           },
         }),
-      ].join('\n');
+      ];
+      const raw = rows.join('\n');
       expect(summarizeClaudeTranscript(raw, SID)).toEqual({
         finalText: 'valid\nanswer',
         usage: {
@@ -805,6 +806,11 @@ export function registerClaudeWorkerHardeningSuite(): void {
           messageCount: 3,
           assistantMessageCount: 2,
         },
+        // Only this session's rows, in order; other and unparseable rows
+        // never reach the transcript.
+        transcriptJsonl: [rows[1], rows[5], rows[6]]
+          .map((row) => (row ?? '').trim())
+          .join('\n'),
       });
       const long = 'x'.repeat(WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT + 5);
       expect(summarizeClaudeTranscript(line(long), SID).finalText).toHaveLength(
@@ -875,6 +881,8 @@ export function registerClaudeWorkerHardeningSuite(): void {
           messageCount: 2,
           assistantMessageCount: 1,
         },
+        // Every row is this session's, newline-joined.
+        transcriptJsonl: split.trim(),
       });
       // A later response adds its own usage once; the final text is its own.
       const two = `${split}${part(
@@ -900,6 +908,8 @@ export function registerClaudeWorkerHardeningSuite(): void {
           messageCount: 3,
           assistantMessageCount: 2,
         },
+        // Every row is this session's, newline-joined.
+        transcriptJsonl: two.trim(),
       });
       // Truncation never leaves a lone surrogate.
       const emoji = `${'x'.repeat(WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT - 1)}\u{1F600}tail`;

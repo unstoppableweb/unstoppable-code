@@ -1,41 +1,20 @@
 import { dialog } from 'electron';
-import type {
-  McpAccountConnectParams,
-  McpAccountConnectResult,
+import {
+  mcpAccountConnectFingerprint,
+  type McpAccountConnectResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { connectMcpAccount, type CopyToCloudDeps } from '../mcp/copy-to-cloud';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
-/**
- * What a keyed retry is compared on: the request with every secret value
- * left out, so no secret, nor a hash of one, is kept for replay (D33).
- */
-function fingerprintParams(params: McpAccountConnectParams): unknown {
-  const { _meta, headers, bearerToken, oauthClient, ...rest } = params;
-  void _meta;
-  return {
-    ...rest,
-    headerNames: headers === undefined ? null : Object.keys(headers).sort(),
-    bearerToken: bearerToken !== undefined,
-    oauthClient:
-      oauthClient === undefined
-        ? null
-        : {
-            clientId: oauthClient.clientId,
-            clientSecret: oauthClient.clientSecret !== undefined,
-          },
-  };
-}
-
 const defaultDeps: CopyToCloudDeps = {
   accountEnabled: () => false,
   // CAN-10237: the daemon reads the server's secrets itself; main never does.
-  copyOnDaemon: async (params, expectedCloudAccountId) =>
+  copyOnDaemon: async (params, expectedCloudAccountId, handoff) =>
     (
       await import('../lib/daemon-mcp-account-route')
-    ).copyDeviceMcpServerOnDaemon(params, expectedCloudAccountId),
+    ).copyDeviceMcpServerOnDaemon(params, expectedCloudAccountId, handoff),
   signedInAccountId: async () => {
     const { resolveCanopyCloudCredentialContext } =
       await import('../canopy-cloud/client');
@@ -61,9 +40,11 @@ const defaultDeps: CopyToCloudDeps = {
       ({ accountMcpConnectionsChanged }) => accountMcpConnectionsChanged(),
     );
   },
-  start: async (request) =>
-    (await import('../canopy-cloud/mcp-connections')).startAccountMcpConnection(
-      request,
+  connectOnDaemon: async (params, expectedCloudAccountId, handoff) =>
+    (await import('../lib/daemon-mcp-account-route')).connectMcpAccountOnDaemon(
+      params,
+      expectedCloudAccountId,
+      handoff,
     ),
   curatedServer: async (serverKey) => {
     const { readCachedCuratedMcpServers } =
@@ -123,8 +104,8 @@ export function createCoreMcpAccountAdapter(
   return {
     instructions: {
       'core.integration.mcpAccount.connect': (params, context) =>
-        outcomes.run(context, fingerprintParams(params), () =>
-          connectMcpAccount(resolved, params),
+        outcomes.run(context, mcpAccountConnectFingerprint(params), () =>
+          connectMcpAccount(resolved, params, context),
         ),
     },
   };

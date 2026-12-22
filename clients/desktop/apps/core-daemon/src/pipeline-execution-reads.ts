@@ -115,7 +115,11 @@ import { withPublicAdvisorError } from './pipeline-advisor';
 
 type LocalMetadataFile = PipelineLocalMetadataFile<Record<string, unknown>>;
 
-export { CORE_PIPELINE_EXECUTION_CALLER_GRANTS, loadExecutionState };
+export {
+  CORE_PIPELINE_EXECUTION_CALLER_GRANTS,
+  listExecutionSummaries,
+  loadExecutionState,
+};
 
 const PROJECT_PIPELINE_ID_PREFIX = 'project--';
 const STORED_PIPELINE_MAX_SERIALIZED_BYTES =
@@ -159,6 +163,19 @@ export interface DaemonPipelineExecutionReadsOptions {
     projectId: string;
     worktreeId: string;
   }) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * CAN-9910 W623: whether a saved queue file is still waiting in the
+   * daemon's operation ledger. The daemon writes the hook queue files and
+   * removes each one after its operation ends, so a file can outlive its
+   * entry; only an entry the ledger still holds as queued is listed. When
+   * set, a file it does not confirm (or cannot read) is left out, never
+   * shown as a phantom entry. Absent, every readable file is listed.
+   */
+  readonly queuedPipelineWaiting?: (entry: {
+    readonly queueId: string;
+    readonly runOperationId: string;
+    readonly actionIndex: number;
+  }) => Promise<boolean>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -274,6 +291,23 @@ function parseQueuedHookEntry(
     enqueuedAt: payload.enqueuedAt,
     trigger_source: payload.triggerSource,
   });
+}
+
+/** The ledger receipt fields a saved queue file records (CAN-9910 W623). */
+function queuedLedgerKey(
+  raw: unknown,
+): { runOperationId: string; actionIndex: number } | null {
+  if (!isRecord(raw)) return null;
+  const { runOperationId, actionIndex } = raw;
+  if (typeof runOperationId !== 'string' || runOperationId.length === 0)
+    return null;
+  if (
+    typeof actionIndex !== 'number' ||
+    !Number.isSafeInteger(actionIndex) ||
+    actionIndex < 0
+  )
+    return null;
+  return { runOperationId, actionIndex };
 }
 
 /** A user pipeline's entry, through the daemon's store (CAN-9910 O3a). */
@@ -1087,7 +1121,17 @@ export function createDaemonPipelineExecutionReadHost(
         const queueId = name.slice(0, -'.json'.length);
         const parsed = await readJsonFileOrNull(path.join(hookQueueDir, name));
         const entry = parseQueuedHookEntry(parsed, queueId);
-        if (entry) entries.push(entry);
+        if (!entry) continue;
+        if (options.queuedPipelineWaiting) {
+          const ledger = queuedLedgerKey(parsed);
+          const waiting =
+            ledger !== null &&
+            (await options
+              .queuedPipelineWaiting({ queueId, ...ledger })
+              .catch(() => false));
+          if (!waiting) continue;
+        }
+        entries.push(entry);
       }
       entries.sort((left, right) => {
         const leftAt =

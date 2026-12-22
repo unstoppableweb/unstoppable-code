@@ -1433,6 +1433,17 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     // pure validator, no storage I/O (CAN-9199 I2b-0)
     'persisted-chat-message-validation',
   ]);
+  // CAN-6995: writers of daemon-owned rows that only core-daemon composes,
+  // through its port installer (chat-host-ports.ts). Electron main must never
+  // reach them, so they have no desktop shim at all: the writer boundary
+  // (check-daemon-writer-boundary.mjs) refuses any interface module that
+  // imports them.
+  const DAEMON_ONLY_MODULES = new Set([
+    'bundle-staging',
+    'import-staging',
+    'portable-chat-transfer',
+    'scope-deletion-records',
+  ]);
   const STORE_SPEC_PATTERN =
     /@canopy\/core-runtime\/node\/chat\/storage\/([\w-]*)/g;
   const SKIPPED_DIRECTORIES = new Set([
@@ -1495,10 +1506,21 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         relative(CORE_STORE, path).split(sep).join('/').replace(/\.ts$/, ''),
       )
       .filter(
-        (module) => !PORT_MODULES.has(module) && !READ_ONLY_MODULES.has(module),
+        (module) =>
+          !PORT_MODULES.has(module) &&
+          !READ_ONLY_MODULES.has(module) &&
+          !DAEMON_ONLY_MODULES.has(module),
       )
       .sort();
     expect(coreModules.length).toBeGreaterThan(30);
+    for (const module of DAEMON_ONLY_MODULES) {
+      await expect(
+        readFile(join(CORE_STORE, `${module}.ts`), 'utf8'),
+      ).resolves.toBeDefined();
+      await expect(
+        readFile(join(DESKTOP_LIB, `${module}.ts`), 'utf8'),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    }
     for (const module of coreModules) {
       const shim = join(DESKTOP_LIB, `${module}.ts`);
       const text = await readFile(shim, 'utf8');

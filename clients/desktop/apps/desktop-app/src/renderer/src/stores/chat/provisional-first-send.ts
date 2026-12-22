@@ -340,6 +340,31 @@ export function adoptableProvisionalFirstSend(
 }
 
 /**
+ * The tab as an empty-chat check sees it: the echo of the submission that is
+ * being sent, still waiting for that send, is presentation, not conversation.
+ * Everything else, including another submission's echo, still counts.
+ */
+export function withoutOwnPresentedFirstSend(
+  tab: ChatTab,
+  userMessageId: string | undefined,
+): ChatTab {
+  const record = adoptableProvisionalFirstSend(tab, userMessageId);
+  if (
+    record?.phase !== 'preparing' ||
+    tab.pendingUserMessages?.some(
+      (message) => message.id === record.userMessageId,
+    ) !== true
+  )
+    return tab;
+  return {
+    ...tab,
+    messages: tab.messages.filter(
+      (message) => message.id !== record.userMessageId,
+    ),
+  };
+}
+
+/**
  * Keeps an owned question title over a canonical placeholder title. A
  * generated or user-assigned title wins.
  */

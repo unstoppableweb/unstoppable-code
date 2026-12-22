@@ -5,12 +5,14 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { forgetAccountMcpServerAccounts } from '../mcp/account-mcp-server-accounts';
 import {
-  ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED,
-  ACCOUNT_MCP_SIGN_IN_UNAVAILABLE,
   ACCOUNT_MCP_CONNECTION_EDIT_CAPABILITY,
   ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED,
   isAccountMcpSignInPath,
 } from '@canopy/protocol/mcp-servers';
+import {
+  startAccountInDaemon,
+  updateAccountInDaemon,
+} from '../lib/daemon-mcp-management-route';
 import { accountMcpConnectionUnusableReason } from './mcp-connection-usable';
 import { createHash } from 'node:crypto';
 import {
@@ -285,57 +287,19 @@ export async function startAccountMcpConnection(
     credentials.account?.id !== expectedAccountId
   )
     throw new AccountMcpConnectionError('account-changed');
-  let payload: unknown;
-  try {
-    payload = await connectionRequest(
-      '',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-      credentials,
-    );
-  } catch (error) {
-    // The server cannot register a client on its own; the caller collects the
-    // user's own OAuth app. An older cloud sends `registration_unavailable`
-    // without the setup the prompt shows.
-    if (
-      error instanceof CanopyCloudClientError &&
-      (error.serverCode === ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED ||
-        error.serverCode === 'registration_unavailable')
-    )
-      throw new AccountMcpConnectionError(
-        'oauth-client-required',
-        undefined,
-        error.serverClientSetup ? { clientSetup: error.serverClientSetup } : {},
-      );
-    if (
-      error instanceof CanopyCloudClientError &&
-      error.serverCode === 'connection_limit_reached'
-    )
-      throw new AccountMcpConnectionError('connection-limit-reached');
-    if (
-      error instanceof CanopyCloudClientError &&
-      error.serverCode === 'invalid_headers'
-    )
-      throw new AccountMcpConnectionError(
-        'invalid-headers',
-        error.serverHeader,
-      );
-    // Every other refusal the cloud names reaches the renderer by its code,
-    // which it words in plain copy. `sign_in_unavailable` also says whether
-    // the server signs in when added to this device instead.
-    if (error instanceof CanopyCloudClientError && error.serverCode)
-      throw new AccountMcpConnectionError('connect-refused', undefined, {
-        serverCode: error.serverCode,
-        ...(error.serverCode === ACCOUNT_MCP_SIGN_IN_UNAVAILABLE
-          ? { desktopSignIn: error.serverDesktopSignIn === true }
-          : {}),
-      });
-    throw error;
-  }
-  accountMcpConnectionsChanged();
+  if (!credentials.account?.id)
+    throw new AccountMcpConnectionError('account-changed');
+  const payload = await startAccountInDaemon(
+    body,
+    credentials.account.id,
+  ).finally(accountMcpConnectionsChanged);
+  const active = await resolveCanopyCloudCredentialContext();
+  if (
+    active.apiKey !== credentials.apiKey ||
+    active.baseUrl !== credentials.baseUrl ||
+    active.account?.id !== credentials.account.id
+  )
+    throw new AccountMcpConnectionError('account-changed');
   if (
     payload &&
     typeof payload === 'object' &&
@@ -519,28 +483,27 @@ export async function accountMcpConnectionsEditable(): Promise<boolean> {
   }
 }
 
-function editError(error: unknown): unknown {
-  if (error instanceof CanopyCloudClientError) {
-    if (error.code === 'unsupported-capability')
-      return new AccountMcpConnectionError('edit-unavailable');
-    if (error.serverCode === 'invalid_headers')
-      return new AccountMcpConnectionError(
-        'invalid-headers',
-        error.serverHeader,
-      );
-    if (error.serverCode === 'invalid_url')
-      return new AccountMcpConnectionError('invalid-url');
-    if (error.serverCode === 'connection_limit_reached')
-      return new AccountMcpConnectionError('connection-limit-reached');
-  }
-  return error;
-}
-
 export async function updateAccountMcpConnection(
   id: string,
   request: UpdateAccountMcpConnectionRequest,
   validateCurrent?: () => Promise<void>,
 ): Promise<AccountMcpConnection> {
+  if (
+    typeof request.enabled === 'boolean' &&
+    Object.keys(request).length === 1
+  ) {
+    const { setAccountMcpEnabledInDaemon } =
+      await import('../lib/daemon-mcp-account-route');
+    try {
+      return await setAccountMcpEnabledInDaemon(
+        id,
+        request.enabled,
+        validateCurrent,
+      );
+    } finally {
+      accountMcpConnectionsChanged();
+    }
+  }
   // A new token or header set is a secret: send it only under the account
   // the editor captured it for, exactly like a start.
   const { expectedAccountId, ...body } = request;
@@ -550,24 +513,14 @@ export async function updateAccountMcpConnection(
     credentials.account?.id !== expectedAccountId
   )
     throw new AccountMcpConnectionError('account-changed');
-  let payload: unknown;
-  try {
-    payload = await connectionRequest(
-      `/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-      credentials,
-      true,
-      validateCurrent,
-    );
-  } catch (error) {
-    throw editError(error);
-  } finally {
-    accountMcpConnectionsChanged();
-  }
+  if (!credentials.account?.id)
+    throw new AccountMcpConnectionError('account-changed');
+  const payload = await updateAccountInDaemon(
+    id,
+    body,
+    credentials.account.id,
+    validateCurrent,
+  ).finally(accountMcpConnectionsChanged);
   return readConnection(payload);
 }
 

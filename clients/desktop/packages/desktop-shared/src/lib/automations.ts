@@ -34,7 +34,11 @@ import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-ali
 // `${activity.id}:${scheduledFor}`.
 
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+  isBotId,
+} from '@canopy/protocol/chat-targets';
 import { validateSharedAutomationTargetRequirement } from '@canopy/protocol/automations';
 import type {
   AgentModelConfig,
@@ -1280,7 +1284,23 @@ export interface AutomationActionNameResolver {
   ) => string | undefined;
 }
 
-export type AutomationChatRunMode = 'new_chat' | 'existing_chat';
+/**
+ * Where a chat action posts each run. `primary_chat` is a Bot prompt that
+ * posts into its Bot's Primary chat (CAN-10659): `workEntryId` is the Bot's
+ * {@link BOT_PRIMARY_SCOPE_ID} scope, which the send step resolves to the
+ * current Primary at run time (CAN-10645). It is never a Work Entry.
+ */
+export type AutomationChatRunMode =
+  | 'new_chat'
+  | 'existing_chat'
+  | 'primary_chat';
+
+/** Whether a Bot prompt posts into its Bot's Primary chat. */
+export function isBotPrimaryChatEntry(
+  workEntryId: string | undefined,
+): boolean {
+  return workEntryId === BOT_PRIMARY_SCOPE_ID;
+}
 
 /**
  * Return the chat run mode expressed by an action, or `undefined` for actions
@@ -1290,13 +1310,19 @@ export type AutomationChatRunMode = 'new_chat' | 'existing_chat';
  * Work Entry: continuing one of its chats, or opening a new chat in it each
  * run (`existingWorktreeId` / `workEntryId`). Worktree provisioning sources
  * (`baseWorktreeId`, `baseBranch`, `existingBranch`) still create a new
- * worktree, so they deliberately remain in `new_chat` mode.
+ * worktree, so they deliberately remain in `new_chat` mode. A Bot prompt to
+ * its Primary chat's scope is `primary_chat`, not a Work Entry.
  */
 export function getAutomationChatRunMode(
   action: AutomationAction,
 ): AutomationChatRunMode | undefined {
   switch (action.type) {
     case 'app_advisor_prompt':
+      return isBotPrimaryChatEntry(action.workEntryId)
+        ? 'primary_chat'
+        : action.workEntryId
+          ? 'existing_chat'
+          : 'new_chat';
     case 'standalone_prompt':
       return action.workEntryId ? 'existing_chat' : 'new_chat';
     case 'worktree_prompt':
@@ -1361,7 +1387,7 @@ export function getAutomationExistingChatTarget(
           }
         : undefined;
     case 'app_advisor_prompt':
-      return action.workEntryId
+      return action.workEntryId && !isBotPrimaryChatEntry(action.workEntryId)
         ? {
             workspaceId: APP_ADVISOR_PROJECT_ID,
             worktreeId: action.workEntryId,
@@ -1377,7 +1403,15 @@ export function getAutomationExistingChatTarget(
 export function getAutomationChatRunModeLabel(
   mode: AutomationChatRunMode,
 ): string {
-  return mode === 'new_chat' ? 'New chat each run' : 'Existing chat';
+  switch (mode) {
+    case 'new_chat':
+      return 'New chat each run';
+    case 'existing_chat':
+      return 'Existing chat';
+    case 'primary_chat':
+      // The role name a Bot's Primary chat goes by everywhere it is shown.
+      return 'Primary chat';
+  }
 }
 
 export function describeAutomationAction(

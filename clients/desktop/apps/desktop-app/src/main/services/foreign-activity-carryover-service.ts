@@ -1,41 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { z } from 'zod';
-import {
-  serializeWorkspaceContext,
-  type WorkspaceContext,
-} from '@canopy/protocol/workspace-context';
-import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   ForeignActivityProjection,
   ForeignActivityStopRequest,
-  ForeignActivityTarget,
 } from '@canopy/protocol/foreign-activity';
-import { getDataDir } from '../lib/paths';
-import { writeFileAtomically } from '../lib/atomic-file';
+import type { CoreWorkspaceForeignActivitySourceOperation } from '@canopy/protocol/canopy-core';
+import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
+import type * as DaemonForeignActivityRoute from '../canopy-runtime/daemon-foreign-activity-route';
 import {
   readCanopyCloudAccountWithStatus,
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
-import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
-import { readWorkspaceIndexEntry } from '../lib/sidebar-items';
-import {
-  ForeignActivityLedger,
-  type ForeignActivityOperation,
-  type ForeignActivitySourceEvent,
-} from './foreign-activity-ledger';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
+import type { ForeignActivityOperation } from './foreign-activity-ledger';
 import {
   foreignActivitySourceSnapshot,
   publishForeignChatRetryActivity,
   resetForeignActivitySources,
   subscribeForeignActivitySources,
-  type ForeignActivitySourceOperation,
-  type ForeignActivitySourceUpdate,
 } from './foreign-activity-sources';
-import { organizationProjectsAvailable } from '../local-only/hosted-features';
-import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 
 export const FOREIGN_ACTIVITY_CHANGED_ERROR =
   'Activity changed. Open the project to continue.';
@@ -43,111 +26,101 @@ export const FOREIGN_ACTIVITY_INACTIVE_ERROR =
   'This operation is no longer active.';
 export const FOREIGN_ACTIVITY_BUSY_ERROR = 'Chat is busy. Try Stop again.';
 
-const operationSchema = z.object({
-  source: z.enum(['chat', 'pipeline', 'script']),
-  operationId: z.string(),
-  workspaceId: z.string(),
-  worktreeId: z.string(),
-  chatId: z.string().optional(),
-  context: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('personal') }),
-    z.object({ kind: z.literal('organization'), organizationId: z.string() }),
-  ]),
-  active: z.boolean(),
-  resultToken: z.string().nullable(),
-  unreadToken: z.string().nullable(),
-});
-const fileSchema = z.object({
-  version: z.literal(1),
-  accountId: z.string(),
-  epoch: z.string(),
-  entries: z
-    .array(
-      z.object({
-        operation: operationSchema,
-        baselineToken: z.string().nullable(),
-        state: z.enum([
-          'FOREIGN_ACTIVE',
-          'FOREIGN_COMPLETED_UNREAD',
-          'FOREIGN_COMPLETED_LINGER',
-        ]),
-        changedAt: z.number().finite(),
-        interrupted: z.boolean().optional(),
-      }),
-    )
-    .max(10_000),
-});
-
 export function foreignActivityEnabled(): boolean {
   return organizationProjectsAvailable();
 }
-function key(operation: ForeignActivitySourceOperation): string {
-  return JSON.stringify([
-    operation.source,
-    operation.workspaceId,
-    operation.worktreeId,
-    operation.chatId ?? operation.operationId,
-  ]);
+
+let daemonRoutePromise: Promise<typeof DaemonForeignActivityRoute> | null =
+  null;
+
+/**
+ * Lazy-load the daemon route so `canopy-runtime` stays out of the static
+ * import graph of main-process modules until foreign activity runs.
+ */
+function loadDaemonRoute(): Promise<typeof DaemonForeignActivityRoute> {
+  daemonRoutePromise ??=
+    import('../canopy-runtime/daemon-foreign-activity-route');
+  return daemonRoutePromise;
 }
-function targetOf(operation: ForeignActivityOperation): ForeignActivityTarget {
+
+function organizationIds(): string[] {
+  return getWorkspaceContextService()
+    .getState()
+    .organizations.map((organization) => organization.id);
+}
+
+function toSourceOperation(
+  operation: ForeignActivityOperation,
+): CoreWorkspaceForeignActivitySourceOperation {
   return {
     source: operation.source,
     operationId: operation.operationId,
     workspaceId: operation.workspaceId,
     worktreeId: operation.worktreeId,
-    chatId: operation.chatId,
+    ...(operation.chatId !== undefined ? { chatId: operation.chatId } : {}),
+    active: operation.active,
     resultToken: operation.resultToken,
+    unreadToken: operation.unreadToken,
   };
 }
 
+export interface ForeignActivityCarryoverServiceOptions {
+  readonly initRetryInitialDelayMs?: number;
+  readonly initRetryMaxDelayMs?: number;
+  readonly initRetryMaxAttempts?: number;
+  readonly streamReconnectInitialBackoffMs?: number;
+  readonly streamReconnectMaxBackoffMs?: number;
+}
+
+const DEFAULT_INIT_RETRY_INITIAL_DELAY_MS = 250;
+const DEFAULT_INIT_RETRY_MAX_DELAY_MS = 5_000;
+const DEFAULT_INIT_RETRY_MAX_ATTEMPTS = 10;
+
 /**
- * Serializes source delivery, context switches and device-only persistence.
- * Hydration removes restored entries with absent/malformed workspace ownership
- * or inaccessible current owners. Unreadable configs retain the existing ledger
- * reconciliation behavior: unread results survive; missing active work lingers
- * as Interrupted until authoritative activity arrives or the linger expires.
+ * Coordinates desktop source observations, context/account transitions, and
+ * startup hydration with `core-daemon`'s `core.workspace.foreignActivity.*`
+ * store. `core-daemon` alone reads and writes `foreign-activity-ledger.json`
+ * and computes the projection.
  */
 export class ForeignActivityCarryoverService {
-  private readonly operations = new Map<string, ForeignActivityOperation>();
-  private readonly names = new Map<string, string>();
-  private readonly sourceListeners = new Set<
-    (event: ForeignActivitySourceEvent) => void
-  >();
   private readonly listeners = new Set<
     (projection: ForeignActivityProjection) => void
   >();
   private readonly disposers: Array<() => void> = [];
-  private readonly ledger = new ForeignActivityLedger(
-    {
-      subscribe: (listener): (() => void) => {
-        this.sourceListeners.add(listener);
-        return (): void => {
-          this.sourceListeners.delete(listener);
-        };
-      },
-      snapshot: (): {
-        sequence: number;
-        operations: ForeignActivityOperation[];
-      } => ({
-        sequence: this.ledgerSequence,
-        operations: Array.from(this.operations.values()),
-      }),
-    },
-    Date.now,
-    randomUUID,
-  );
-  private sourceSequence = 0;
-  // One source update can remove several operations from an unresolvable workspace.
-  private ledgerSequence = 0;
-  private projectionSequence = 0;
+  private readonly initRetryInitialDelayMs: number;
+  private readonly initRetryMaxDelayMs: number;
+  private readonly initRetryMaxAttempts: number;
+  private readonly streamReconnectInitialBackoffMs: number | undefined;
+  private readonly streamReconnectMaxBackoffMs: number | undefined;
   private generation = 0;
   private accountId = '';
   private closing = false;
+  private lastBroadcastEpoch: string | null = null;
+  private lastBroadcastSequence = -1;
+  private daemonSessionSeq = 0;
+  private daemonInitialized = false;
+  private initialSyncAttempted = false;
+  private initAttemptInFlight = false;
+  private reinitRequested = false;
+  private initializedDaemonInstanceId: string | null = null;
+  private lastSeenStreamDaemonInstanceId: string | null = null;
+  private initRetryAttempt = 0;
+  private initRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private chain: Promise<void> = Promise.resolve();
-  private writes: Promise<void> = Promise.resolve();
   private initialized: Promise<void> | undefined;
   private shutdownPromise: Promise<void> | undefined;
-  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(options?: ForeignActivityCarryoverServiceOptions) {
+    this.initRetryInitialDelayMs =
+      options?.initRetryInitialDelayMs ?? DEFAULT_INIT_RETRY_INITIAL_DELAY_MS;
+    this.initRetryMaxDelayMs =
+      options?.initRetryMaxDelayMs ?? DEFAULT_INIT_RETRY_MAX_DELAY_MS;
+    this.initRetryMaxAttempts =
+      options?.initRetryMaxAttempts ?? DEFAULT_INIT_RETRY_MAX_ATTEMPTS;
+    this.streamReconnectInitialBackoffMs =
+      options?.streamReconnectInitialBackoffMs;
+    this.streamReconnectMaxBackoffMs = options?.streamReconnectMaxBackoffMs;
+  }
 
   private enqueue(task: () => Promise<void>): Promise<void> {
     if (this.closing) return this.chain;
@@ -156,35 +129,240 @@ export class ForeignActivityCarryoverService {
     });
     return this.chain;
   }
-  private filePath(): string {
-    return join(getDataDir(), 'foreign-activity-ledger.json');
+
+  private clearInitRetryTimer(): void {
+    if (this.initRetryTimer !== undefined) {
+      clearTimeout(this.initRetryTimer);
+      this.initRetryTimer = undefined;
+    }
+  }
+
+  private resetBroadcastWatermark(): void {
+    this.lastBroadcastEpoch = null;
+    this.lastBroadcastSequence = -1;
+  }
+
+  private emitProjection(projection: ForeignActivityProjection): void {
+    if (this.closing) return;
+    if (
+      projection.epoch === this.lastBroadcastEpoch &&
+      projection.sequence <= this.lastBroadcastSequence
+    ) {
+      return;
+    }
+    this.lastBroadcastEpoch = projection.epoch;
+    this.lastBroadcastSequence = projection.sequence;
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(projection);
+      } catch {
+        // A faulty listener cannot break delivery to others.
+      }
+    }
+  }
+
+  private scheduleInitRetry(): void {
+    if (this.closing || this.daemonInitialized) return;
+    if (this.initRetryTimer !== undefined) return;
+    if (this.initRetryAttempt >= this.initRetryMaxAttempts) return;
+    const delayMs = Math.min(
+      this.initRetryInitialDelayMs * 2 ** this.initRetryAttempt,
+      this.initRetryMaxDelayMs,
+    );
+    this.initRetryAttempt += 1;
+    this.initRetryTimer = setTimeout((): void => {
+      this.initRetryTimer = undefined;
+      if (this.closing || this.daemonInitialized) return;
+      void this.enqueueDaemonInitialize();
+    }, delayMs);
+    this.initRetryTimer.unref?.();
+  }
+
+  private handleDaemonSessionOpen(
+    session: DaemonForeignActivityRoute.ForeignActivityEventsSessionInfo,
+  ): void {
+    if (this.closing) return;
+    this.lastSeenStreamDaemonInstanceId = session.daemonInstanceId;
+    if (session.isReconnect) {
+      this.triggerReinitialize();
+      return;
+    }
+    // First stream open: only re-initialize if the initial sync already ran
+    // and failed, or if the daemon restarted before the stream attached.
+    if (!this.initialSyncAttempted || this.initAttemptInFlight) return;
+    if (
+      !this.daemonInitialized ||
+      (session.daemonInstanceId !== null &&
+        this.initializedDaemonInstanceId !== null &&
+        session.daemonInstanceId !== this.initializedDaemonInstanceId)
+    ) {
+      this.triggerReinitialize();
+    }
+  }
+
+  private triggerReinitialize(): void {
+    if (this.closing) return;
+    this.daemonSessionSeq += 1;
+    this.daemonInitialized = false;
+    this.initializedDaemonInstanceId = null;
+    this.initRetryAttempt = 0;
+    this.clearInitRetryTimer();
+    this.resetBroadcastWatermark();
+    if (this.initAttemptInFlight) {
+      this.reinitRequested = true;
+      return;
+    }
+    void this.enqueueDaemonInitialize();
+  }
+
+  private enqueueDaemonInitialize(): Promise<void> {
+    return this.enqueue(async (): Promise<void> => {
+      await this.performDaemonInitialize();
+    });
+  }
+
+  private async performDaemonInitialize(): Promise<void> {
+    if (this.closing) return;
+    this.clearInitRetryTimer();
+    this.initAttemptInFlight = true;
+    const sessionSeq = this.daemonSessionSeq;
+    let shouldRetry = false;
+    try {
+      const startGeneration = this.generation;
+      let account = await readCanopyCloudAccountWithStatus({ cache: false });
+      if (
+        account.status !== 'ok' &&
+        !this.closing &&
+        startGeneration === this.generation
+      ) {
+        account = await readCanopyCloudAccountWithStatus({ cache: false });
+      }
+      if (this.closing || sessionSeq !== this.daemonSessionSeq) return;
+      const accountStatus =
+        startGeneration !== this.generation
+          ? 'ok'
+          : account.status === 'ok'
+            ? 'ok'
+            : 'unavailable';
+      if (startGeneration === this.generation && account.status === 'ok') {
+        this.accountId = account.entry?.account?.id ?? '';
+      }
+      const generation = this.generation;
+      const snapshot = foreignActivitySourceSnapshot();
+      const contextState = getWorkspaceContextService().getState();
+      const daemonRoute = await loadDaemonRoute();
+      const result = await daemonRoute.syncForeignActivityInDaemon({
+        kind: 'initialize',
+        accountId: this.accountId,
+        accountStatus,
+        organizationProjectsAvailable: foreignActivityEnabled(),
+        context: contextState.context,
+        organizationIds: contextState.organizations.map((org) => org.id),
+        snapshot,
+      });
+      if (this.closing || sessionSeq !== this.daemonSessionSeq) return;
+      const syncedInstanceId =
+        daemonRoute.getLastForeignActivityDaemonInstanceId();
+      this.emitProjection(result.projection);
+      if (
+        generation === this.generation &&
+        result.savedOperations &&
+        result.savedOperations.length > 0
+      ) {
+        await this.hydrate(result.savedOperations, result.generation);
+      }
+      if (this.closing || sessionSeq !== this.daemonSessionSeq) return;
+      if (
+        this.lastSeenStreamDaemonInstanceId !== null &&
+        syncedInstanceId !== null &&
+        this.lastSeenStreamDaemonInstanceId !== syncedInstanceId
+      ) {
+        // The stream and the sync reached different daemon instances. Retry
+        // with the bounded backoff so a lagging stream reconnect cannot spin
+        // initialize in a tight loop.
+        shouldRetry = true;
+        return;
+      }
+      this.daemonInitialized = true;
+      this.initializedDaemonInstanceId = syncedInstanceId;
+      this.initRetryAttempt = 0;
+    } catch {
+      if (!this.closing && sessionSeq === this.daemonSessionSeq) {
+        this.daemonInitialized = false;
+        this.initializedDaemonInstanceId = null;
+        shouldRetry = true;
+      }
+    } finally {
+      this.initialSyncAttempted = true;
+      this.initAttemptInFlight = false;
+      // Runs on every exit, including the early returns above, so a
+      // reinitialize requested while this attempt was in flight is never lost.
+      if (!this.closing) {
+        if (this.reinitRequested) {
+          this.reinitRequested = false;
+          this.resetBroadcastWatermark();
+          void this.enqueueDaemonInitialize();
+        } else if (shouldRetry) {
+          this.scheduleInitRetry();
+        }
+      }
+    }
   }
 
   initialize(): Promise<void> {
     this.initialized ??= this.start();
     return this.initialized;
   }
+
   private async start(): Promise<void> {
-    let account = await readCanopyCloudAccountWithStatus({ cache: false });
-    if (account.status !== 'ok')
-      account = await readCanopyCloudAccountWithStatus({ cache: false });
-    if (account.status === 'ok')
-      this.accountId = account.entry?.account?.id ?? '';
-    this.disposers.push(this.ledger.subscribe((): void => this.publish()));
+    const daemonRoute = await loadDaemonRoute();
+    // Retry banners bypass chat commits. Defer the local import to avoid the
+    // retry/session/chat-state initialization cycle, then observe state directly.
+    const { subscribeTransientRetryActivity } =
+      await import('../lib/transient-error-retry-service');
+    if (this.closing) return;
+    this.disposers.push(
+      daemonRoute.subscribeForeignActivityEventsInDaemon(
+        (projection): void => {
+          this.emitProjection(projection);
+        },
+        {
+          onSessionOpen: (session): void => {
+            this.handleDaemonSessionOpen(session);
+          },
+          ...(this.streamReconnectInitialBackoffMs !== undefined
+            ? {
+                reconnectInitialBackoffMs: this.streamReconnectInitialBackoffMs,
+              }
+            : {}),
+          ...(this.streamReconnectMaxBackoffMs !== undefined
+            ? { reconnectMaxBackoffMs: this.streamReconnectMaxBackoffMs }
+            : {}),
+        },
+      ),
+    );
     this.disposers.push(
       subscribeForeignActivitySources((event): void => {
         if (this.closing) return;
         const generation = this.generation;
         void this.enqueue(async (): Promise<void> => {
-          if (generation === this.generation && foreignActivityEnabled())
-            await this.accept(event);
+          if (
+            generation !== this.generation ||
+            !this.daemonInitialized ||
+            !foreignActivityEnabled()
+          ) {
+            return;
+          }
+          const result = await daemonRoute.syncForeignActivityInDaemon({
+            kind: 'sourceUpdate',
+            organizationProjectsAvailable: foreignActivityEnabled(),
+            organizationIds: organizationIds(),
+            event,
+          });
+          this.emitProjection(result.projection);
         });
       }),
     );
-    // Retry banners bypass chat commits. Defer the local import to avoid the
-    // retry/session/chat-state initialization cycle, then observe state directly.
-    const { subscribeTransientRetryActivity } =
-      await import('../lib/transient-error-retry-service');
     this.disposers.push(
       subscribeTransientRetryActivity((...args): void => {
         if (this.closing) return;
@@ -200,115 +378,63 @@ export class ForeignActivityCarryoverService {
     this.disposers.push(
       getWorkspaceContextService().subscribe((state): void => {
         if (this.closing) return;
-        if (this.accountId === '') this.recoverAccount();
+        if (this.accountId === '') {
+          this.recoverAccount();
+        }
         if (!foreignActivityEnabled()) return;
         if (this.accountId === '') return;
-        if (state.reason === 'organizations' || state.reason === 'departed') {
-          for (const [key, operation] of Array.from(this.operations)) {
-            if (!this.canRetainContext(operation.context)) {
-              this.operations.delete(key);
-              this.names.delete(operation.workspaceId);
-            }
-          }
-          this.ledger.retainContexts((context): boolean =>
-            this.canRetainContext(context),
-          );
-        }
-        if (state.reason !== 'switch' && state.reason !== 'departed') {
-          this.publish();
-          return;
-        }
         // Capture synchronously at the broadcast, before any metadata I/O. Events
         // queued after this callback belong after this authoritative snapshot.
-        const snapshot = foreignActivitySourceSnapshot();
+        const snapshot =
+          state.reason === 'switch' || state.reason === 'departed'
+            ? foreignActivitySourceSnapshot()
+            : undefined;
         const generation = this.generation;
+        const orgIds = state.organizations.map((org) => org.id);
         void this.enqueue(async (): Promise<void> => {
-          if (generation !== this.generation) return;
-          await this.loadSnapshot(snapshot);
-          if (generation !== this.generation) return;
-          this.ledger.switchContext(this.accountId, state.context);
+          if (generation !== this.generation || !this.daemonInitialized) return;
+          const result = await daemonRoute.syncForeignActivityInDaemon({
+            kind: 'contextChange',
+            accountId: this.accountId,
+            accountStatus: 'ok',
+            organizationProjectsAvailable: foreignActivityEnabled(),
+            context: state.context,
+            organizationIds: orgIds,
+            reason: state.reason,
+            ...(snapshot !== undefined ? { snapshot } : {}),
+          });
+          this.emitProjection(result.projection);
+          if (result.savedOperations && result.savedOperations.length > 0) {
+            await this.hydrate(result.savedOperations, result.generation);
+          }
         });
       }),
     );
-    const snapshot = foreignActivitySourceSnapshot();
-    const generation = this.generation;
-    await this.enqueue(async (): Promise<void> => {
-      if (generation !== this.generation) return;
-      if (!foreignActivityEnabled() || !this.accountId) {
-        if (!foreignActivityEnabled() || account.status === 'ok') {
-          await this.writes;
-          await rm(this.filePath(), { force: true });
-        }
-        return;
-      }
-      await this.restoreAccountEpoch(generation, snapshot);
-    });
-  }
 
-  private async restoreAccountEpoch(
-    generation: number,
-    snapshot: ReturnType<typeof foreignActivitySourceSnapshot>,
-  ): Promise<void> {
-    if (generation !== this.generation || !foreignActivityEnabled()) return;
-    await this.loadSnapshot(snapshot);
-    const raw: unknown = await readFile(this.filePath(), 'utf8')
-      .then((value): unknown => JSON.parse(value))
-      .catch((): null => null);
-    if (generation !== this.generation) return;
-    const parsed = fileSchema.safeParse(raw);
-    const context = getWorkspaceContextService().getState().context;
-    if (!parsed.success || parsed.data.accountId !== this.accountId) {
-      await this.openAccountEpoch(generation);
-      return;
-    }
-    const retained = parsed.data.entries
-      .filter((entry): boolean =>
-        this.canRetainContext(entry.operation.context),
-      )
-      // An entry saved under a worktree's older ID is the current worktree's.
-      .map((entry) => ({
-        ...entry,
-        operation: {
-          ...entry.operation,
-          worktreeId: worktreeIdForSavedReference(
-            entry.operation.workspaceId,
-            entry.operation.worktreeId,
-          ),
-        },
-      }));
-    this.ledger.restore({ ...parsed.data, entries: retained }, context);
-    await this.hydrate(
-      retained.map((entry): ForeignActivityOperation => entry.operation),
-    );
+    await this.enqueueDaemonInitialize();
   }
 
   private adoptAccount(accountId: string): void {
     if (accountId === this.accountId) return;
-    this.resetAccount(accountId);
-    const generation = this.generation;
-    void this.enqueue((): Promise<void> => this.openAccountEpoch(generation));
-  }
-
-  private resetAccount(accountId: string): void {
     this.accountId = accountId;
     this.generation += 1;
     resetForeignActivitySources();
-    this.operations.clear();
-    this.names.clear();
-    this.ledger.purge();
-  }
-
-  private async openAccountEpoch(generation: number): Promise<void> {
-    if (generation !== this.generation) return;
-    await this.writes;
-    if (generation !== this.generation) return;
-    await rm(this.filePath(), { force: true });
-    if (generation !== this.generation) return;
-    if (this.accountId && foreignActivityEnabled())
-      this.ledger.switchContext(
-        this.accountId,
-        getWorkspaceContextService().getState().context,
-      );
+    const generation = this.generation;
+    const contextState = getWorkspaceContextService().getState();
+    const snapshot = foreignActivitySourceSnapshot();
+    void this.enqueue(async (): Promise<void> => {
+      if (generation !== this.generation || !this.daemonInitialized) return;
+      const { syncForeignActivityInDaemon } = await loadDaemonRoute();
+      const result = await syncForeignActivityInDaemon({
+        kind: 'accountChange',
+        accountId: this.accountId,
+        organizationProjectsAvailable: foreignActivityEnabled(),
+        context: contextState.context,
+        organizationIds: contextState.organizations.map((org) => org.id),
+        snapshot,
+      });
+      this.emitProjection(result.projection);
+    });
   }
 
   private recoverAccount(): void {
@@ -321,103 +447,30 @@ export class ForeignActivityCarryoverService {
       if (accountId === '') return;
       this.accountId = accountId;
       this.generation += 1;
-      await this.restoreAccountEpoch(
-        this.generation,
-        foreignActivitySourceSnapshot(),
-      );
+      if (!this.daemonInitialized) return;
+      const contextState = getWorkspaceContextService().getState();
+      const { syncForeignActivityInDaemon } = await loadDaemonRoute();
+      const result = await syncForeignActivityInDaemon({
+        kind: 'contextChange',
+        accountId: this.accountId,
+        accountStatus: 'ok',
+        organizationProjectsAvailable: foreignActivityEnabled(),
+        context: contextState.context,
+        organizationIds: contextState.organizations.map((org) => org.id),
+        reason: 'account-change',
+        snapshot: foreignActivitySourceSnapshot(),
+      });
+      this.emitProjection(result.projection);
+      if (result.savedOperations && result.savedOperations.length > 0) {
+        await this.hydrate(result.savedOperations, result.generation);
+      }
     });
   }
 
-  private canRetainContext(context: WorkspaceContext): boolean {
-    return (
-      context.kind === 'personal' ||
-      getWorkspaceContextService()
-        .getState()
-        .organizations.some(
-          (organization): boolean => organization.id === context.organizationId,
-        )
-    );
-  }
-
-  private async resolveWorkspace(
-    workspaceId: string,
-  ): Promise<
-    | { status: 'ok'; context: WorkspaceContext }
-    | { status: 'invalid' | 'unreadable' | 'stale'; context: null }
-  > {
-    const generation = this.generation;
-    const [read, entry] = await Promise.all([
-      readWorkspaceConfigDetailed(workspaceId),
-      readWorkspaceIndexEntry(workspaceId).catch((): null => null),
-    ]);
-    if (generation !== this.generation)
-      return { status: 'stale', context: null };
-    if (read.authority === 'unreadable')
-      return { status: 'unreadable', context: null };
-    if (read.authority === 'absent' || read.ownerMalformed)
-      return { status: 'invalid', context: null };
-    const config = read.config;
-    this.names.set(workspaceId, entry?.name ?? 'Project');
-    return {
-      status: 'ok',
-      context:
-        config.owner?.type === 'organization'
-          ? {
-              kind: 'organization',
-              organizationId: config.owner.organizationId,
-            }
-          : { kind: 'personal' },
-    };
-  }
-  private async loadSnapshot(
-    snapshot: ReturnType<typeof foreignActivitySourceSnapshot>,
+  private async hydrate(
+    saved: ForeignActivityOperation[],
+    daemonGeneration: number,
   ): Promise<void> {
-    const generation = this.generation;
-    this.operations.clear();
-    for (const source of snapshot.operations) {
-      const { context } = await this.resolveWorkspace(source.workspaceId);
-      if (generation !== this.generation) return;
-      if (context !== null && this.canRetainContext(context))
-        this.operations.set(key(source), { ...source, context });
-    }
-    this.sourceSequence = snapshot.sequence;
-  }
-  private async accept(event: ForeignActivitySourceUpdate): Promise<void> {
-    if (event.sequence <= this.sourceSequence) return;
-    const generation = this.generation;
-    const { context } = await this.resolveWorkspace(
-      event.operation.workspaceId,
-    );
-    if (generation !== this.generation) return;
-    if (context === null || !this.canRetainContext(context)) {
-      this.names.delete(event.operation.workspaceId);
-      for (const [operationKey, operation] of Array.from(this.operations)) {
-        if (operation.workspaceId !== event.operation.workspaceId) continue;
-        this.operations.delete(operationKey);
-        this.deliver({ ...event, operation, removed: true });
-      }
-      // The ledger can retain earlier chat turns beyond the latest live entry.
-      for (const { operation } of this.ledger.entries()) {
-        if (operation.workspaceId === event.operation.workspaceId)
-          this.deliver({ ...event, operation, removed: true });
-      }
-      this.sourceSequence = event.sequence;
-      return;
-    }
-    this.sourceSequence = event.sequence;
-    const operation = { ...event.operation, context };
-    if (event.removed) this.operations.delete(key(operation));
-    else this.operations.set(key(operation), operation);
-    this.deliver({ ...event, operation });
-  }
-
-  private deliver(event: ForeignActivitySourceEvent): void {
-    const delivered = { ...event, sequence: ++this.ledgerSequence };
-    for (const listener of Array.from(this.sourceListeners))
-      listener(delivered);
-  }
-
-  private async hydrate(saved: ForeignActivityOperation[]): Promise<void> {
     const generation = this.generation;
     // Lazy local imports avoid a service/execution initialization cycle.
     const [
@@ -430,21 +483,9 @@ export class ForeignActivityCarryoverService {
       import('../lib/script-runner'),
     ]);
     if (generation !== this.generation) return;
+    const aliveOperations: CoreWorkspaceForeignActivitySourceOperation[] = [];
+    const settledOperations: CoreWorkspaceForeignActivitySourceOperation[] = [];
     for (const operation of saved) {
-      const resolved = await this.resolveWorkspace(operation.workspaceId);
-      if (generation !== this.generation) return;
-      if (resolved.status === 'unreadable' || resolved.status === 'stale')
-        continue;
-      const { context } = resolved;
-      if (context === null || !this.canRetainContext(context)) {
-        this.names.delete(operation.workspaceId);
-        this.deliver({
-          sequence: this.sourceSequence,
-          operation,
-          removed: true,
-        });
-        continue;
-      }
       if (operation.source === 'chat' && operation.chatId !== undefined) {
         // CAN-9909 Z-STRT: once the daemon hosts chats main cannot read
         // this chat's state, so the saved chat operation is not retained.
@@ -455,15 +496,6 @@ export class ForeignActivityCarryoverService {
           worktreeId: operation.worktreeId,
         });
         if (generation !== this.generation) return;
-        if (!this.canRetainContext(context)) {
-          this.names.delete(operation.workspaceId);
-          this.deliver({
-            sequence: this.sourceSequence,
-            operation,
-            removed: true,
-          });
-          continue;
-        }
         const tab = snapshot.tabsFile.tabs.find(
           (candidate): boolean => candidate.id === operation.chatId,
         );
@@ -479,14 +511,9 @@ export class ForeignActivityCarryoverService {
                 session.turnActive,
             ));
         if (alive) {
-          this.operations.set(key(operation), { ...operation, context });
+          aliveOperations.push(toSourceOperation(operation));
           continue;
         }
-        if (
-          this.operations.get(key(operation))?.operationId ===
-          operation.operationId
-        )
-          this.operations.delete(key(operation));
         if (
           tab?.transcript !== undefined &&
           !(
@@ -506,19 +533,11 @@ export class ForeignActivityCarryoverService {
             !operation.active ||
             tab.transcript.transcriptRevision > savedRevision
           ) {
-            const completed = {
-              ...operation,
-              context,
+            settledOperations.push({
+              ...toSourceOperation(operation),
               active: false,
               resultToken,
               unreadToken: tab.unread ? resultToken : null,
-            };
-            // Settle the saved turn without replacing a newer live turn in this chat.
-            if (!this.operations.has(key(operation)))
-              this.operations.set(key(operation), completed);
-            this.deliver({
-              sequence: this.sourceSequence,
-              operation: completed,
             });
           }
         }
@@ -527,120 +546,37 @@ export class ForeignActivityCarryoverService {
         getActivePipelineExecutionHandles().some(
           (handle): boolean => handle.id === operation.operationId,
         )
-      )
-        this.operations.set(key(operation), { ...operation, context });
-      else if (
+      ) {
+        aliveOperations.push(toSourceOperation(operation));
+      } else if (
         operation.source === 'script' &&
         listTrackedShellScripts().some(
           (run): boolean => run.logRef?.runId === operation.operationId,
         )
-      )
-        this.operations.set(key(operation), { ...operation, context });
-    }
-    this.ledger.reconcile('chat', true);
-    this.ledger.reconcile('pipeline', true);
-    this.ledger.reconcile('script', true);
-  }
-
-  get(): ForeignActivityProjection {
-    const groups = new Map<
-      string,
-      ForeignActivityProjection['groups'][number]
-    >();
-    const organizations = getWorkspaceContextService().getState().organizations;
-    if (foreignActivityEnabled()) {
-      const entries = this.ledger
-        .entries()
-        .sort(
-          (left, right): number =>
-            Number(right.state === 'FOREIGN_COMPLETED_UNREAD') -
-              Number(left.state === 'FOREIGN_COMPLETED_UNREAD') ||
-            Number(right.state === 'FOREIGN_ACTIVE') -
-              Number(left.state === 'FOREIGN_ACTIVE') ||
-            right.changedAt - left.changedAt,
-        );
-      for (const entry of entries) {
-        const operation = entry.operation;
-        if (
-          operation.context.kind === 'organization' &&
-          !organizations.some(
-            (org): boolean =>
-              operation.context.kind === 'organization' &&
-              org.id === operation.context.organizationId,
-          )
-        )
-          continue;
-        const contextKey = serializeWorkspaceContext(operation.context);
-        let group = groups.get(contextKey);
-        if (group === undefined) {
-          group = { context: operation.context, workspaces: [] };
-          groups.set(contextKey, group);
-        }
-        let row = group.workspaces.find(
-          (workspace): boolean =>
-            workspace.workspaceId === operation.workspaceId,
-        );
-        if (row === undefined) {
-          row = {
-            workspaceId: operation.workspaceId,
-            name: this.names.get(operation.workspaceId) ?? 'Project',
-            running: 0,
-            unread: 0,
-            interrupted: false,
-            latestTarget: targetOf(operation),
-            stopTargets: [],
-          };
-          group.workspaces.push(row);
-        }
-        if (entry.state === 'FOREIGN_ACTIVE') {
-          row.running += 1;
-          row.stopTargets.push(targetOf(operation));
-        }
-        if (entry.state === 'FOREIGN_COMPLETED_UNREAD') row.unread += 1;
-        if (entry.interrupted) row.interrupted = true;
+      ) {
+        aliveOperations.push(toSourceOperation(operation));
       }
     }
-    return {
-      epoch: this.ledger.file().epoch,
-      sequence: this.projectionSequence,
-      groups: Array.from(groups.values()),
-    };
+    if (generation !== this.generation) return;
+    const { syncForeignActivityInDaemon } = await loadDaemonRoute();
+    const result = await syncForeignActivityInDaemon({
+      kind: 'reconcile',
+      generation: daemonGeneration,
+      organizationProjectsAvailable: foreignActivityEnabled(),
+      organizationIds: organizationIds(),
+      aliveOperations,
+      settledOperations,
+      hydratedSources: ['chat', 'pipeline', 'script'],
+    });
+    this.emitProjection(result.projection);
   }
-  private publish(persist = true): void {
-    this.projectionSequence += 1;
-    const projection = this.get();
-    for (const listener of Array.from(this.listeners)) listener(projection);
-    if (this.timer !== undefined) clearTimeout(this.timer);
-    const lingering = this.ledger
-      .entries()
-      .filter((entry): boolean => entry.state === 'FOREIGN_COMPLETED_LINGER');
-    if (lingering.length > 0) {
-      const deadline = Math.min(
-        ...lingering.map((entry): number => entry.changedAt + 30_000),
-      );
-      this.timer = setTimeout(
-        (): void => this.publish(),
-        Math.max(1, deadline - Date.now()),
-      );
-      this.timer.unref();
-    }
-    if (!persist || !foreignActivityEnabled()) return;
-    const file = this.ledger.file();
-    const generation = this.generation;
-    this.writes = this.writes
-      .then(async (): Promise<void> => {
-        if (generation !== this.generation || file.accountId === '') return;
-        await mkdir(getDataDir(), { recursive: true });
-        await writeFileAtomically(
-          this.filePath(),
-          `${JSON.stringify(file)}\n`,
-          { mode: 0o600 },
-        );
-      })
-      .catch((): void => {
-        /* Attention remains usable if local persistence fails. */
-      });
+
+  async getProjection(): Promise<ForeignActivityProjection> {
+    await this.whenIdle();
+    const { getForeignActivityInDaemon } = await loadDaemonRoute();
+    return getForeignActivityInDaemon();
   }
+
   subscribe(
     listener: (projection: ForeignActivityProjection) => void,
   ): () => void {
@@ -649,8 +585,10 @@ export class ForeignActivityCarryoverService {
       this.listeners.delete(listener);
     };
   }
+
   async shutdown(): Promise<void> {
     this.closing = true;
+    this.clearInitRetryTimer();
     this.shutdownPromise ??= (async (): Promise<void> => {
       await this.initialized;
       await this.whenIdle();
@@ -658,35 +596,39 @@ export class ForeignActivityCarryoverService {
     })();
     await this.shutdownPromise;
   }
+
   dispose(): void {
     this.closing = true;
-    if (this.timer !== undefined) clearTimeout(this.timer);
-    this.timer = undefined;
+    this.clearInitRetryTimer();
     for (const dispose of this.disposers) dispose();
     this.disposers.length = 0;
-    this.ledger.dispose();
   }
 
   async whenIdle(): Promise<void> {
     await this.chain;
-    await this.writes;
   }
 
   async stop(request: ForeignActivityStopRequest): Promise<void> {
     await this.whenIdle();
-    if (!foreignActivityEnabled() || request.epoch !== this.ledger.file().epoch)
+    const projection = await this.getProjection();
+    if (!foreignActivityEnabled() || request.epoch !== projection.epoch) {
       throw new Error(FOREIGN_ACTIVITY_CHANGED_ERROR);
+    }
     const target = request.target;
-    const entry = this.ledger
-      .entries()
-      .find(
-        (candidate): boolean =>
-          candidate.state === 'FOREIGN_ACTIVE' &&
-          key(candidate.operation) ===
-            key({ ...target, active: true, unreadToken: null }) &&
-          candidate.operation.operationId === target.operationId,
-      );
-    if (entry === undefined) throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
+    const active = projection.groups.some((group) =>
+      group.workspaces.some((workspace) =>
+        workspace.stopTargets.some(
+          (candidate): boolean =>
+            candidate.source === target.source &&
+            candidate.workspaceId === target.workspaceId &&
+            candidate.worktreeId === target.worktreeId &&
+            (candidate.chatId ?? candidate.operationId) ===
+              (target.chatId ?? target.operationId) &&
+            candidate.operationId === target.operationId,
+        ),
+      ),
+    );
+    if (!active) throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
     // Use the exact existing execution controls; no new foreign execution authority.
     if (target.source === 'chat' && target.chatId !== undefined) {
       // Lazy local imports avoid the chat execution/service initialization cycle.
@@ -711,13 +653,15 @@ export class ForeignActivityCarryoverService {
             queuedMessageId: target.operationId,
           },
         });
-        if (receipt.outcome === 'rejected')
+        if (receipt.outcome === 'rejected') {
           throw new Error(FOREIGN_ACTIVITY_BUSY_ERROR);
+        }
         if (
           receipt.outcome === 'applied' ||
           receipt.outcome === 'already_applied'
-        )
+        ) {
           return;
+        }
         // Dispatch can move the queued message into an active turn during cancel.
         const latest = await getChatStateService().getState(chatTarget);
         runtime = latest.runtimeByChatId[target.chatId];
@@ -741,16 +685,17 @@ export class ForeignActivityCarryoverService {
           );
         let matchingRetry = false;
         const unsubscribe = subscribeTransientRetryActivity(
-          (retry, active, retryUserMessageId): void => {
+          (retry, isActive, retryUserMessageId): void => {
             if (
-              active &&
+              isActive &&
               retry.projectId === target.workspaceId &&
               retry.worktreeId === target.worktreeId &&
               retry.chatId === target.chatId &&
               (originalTurn?.operationId === target.operationId ||
                 retryUserMessageId === target.operationId)
-            )
+            ) {
               matchingRetry = true;
+            }
           },
         );
         unsubscribe();
@@ -773,10 +718,12 @@ export class ForeignActivityCarryoverService {
             invocation.projectId === target.workspaceId &&
             invocation.worktreeId === target.worktreeId,
         );
-        if (queued === undefined)
+        if (queued === undefined) {
           throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
-        if (!(await cancelQueuedHookPipeline(queued.queueId)))
+        }
+        if (!(await cancelQueuedHookPipeline(queued.queueId))) {
           throw new Error(FOREIGN_ACTIVITY_BUSY_ERROR);
+        }
       }
     } else if (target.source === 'script') {
       const { listTrackedShellScripts, stopTrackedShellScriptRun } =
@@ -787,12 +734,14 @@ export class ForeignActivityCarryoverService {
           script.projectId === target.workspaceId &&
           script.worktreeId === target.worktreeId,
       );
-      if (run?.logRef === undefined)
+      if (run?.logRef === undefined) {
         throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
+      }
       await stopTrackedShellScriptRun({ ...run, logRef: run.logRef });
     }
   }
 }
+
 let singleton: ForeignActivityCarryoverService | undefined;
 export function getForeignActivityCarryoverService(): ForeignActivityCarryoverService {
   singleton ??= new ForeignActivityCarryoverService();

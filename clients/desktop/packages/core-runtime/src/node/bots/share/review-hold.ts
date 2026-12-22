@@ -10,6 +10,13 @@
  * - Every chat run passes `refusesNativeChatDispatch`, which refuses it.
  * - Only the person's own editor turns it on; that write clears the hold
  *   (`AutomationsService.update`, through {@link reviewHoldUpdateRefusal}).
+ * - CAN-10514: that turn-on names the record's stored revision (its
+ *   `updatedAt`) as the screen that showed it read it, and is refused when
+ *   the record changed since, so a prompt an Update rewrote after the
+ *   person looked never runs unreviewed.
+ *
+ * - CAN-10697: a schedule of a workflow also names the checksum of the
+ *   workflow text the screen showed, compared with the text stored now.
  *
  * CAN-9550: a held workflow routine, and the person's own schedule of a
  * workflow an Update rewrote, hold the workflow itself:
@@ -28,6 +35,8 @@ export interface ReviewHoldAction {
 
 export interface ReviewHoldActivity {
   readonly reviewHold?: string;
+  /** The stored revision: every write moves it strictly forward. */
+  readonly updatedAt: string;
   readonly sharedBotImport?: object;
   readonly action: ReviewHoldAction;
 }
@@ -35,7 +44,20 @@ export interface ReviewHoldActivity {
 export interface ReviewHoldUpdateRequest {
   readonly action?: ReviewHoldAction;
   readonly enabled?: boolean;
+  /** CAN-10514: the `updatedAt` of the record the person reviewed. */
+  readonly reviewedRevision?: string;
+  /**
+   * CAN-10697: the checksum (`pipelineDefinitionChecksum`) of the workflow
+   * text the screen showed, for a schedule of a workflow.
+   */
+  readonly reviewedWorkflowText?: string;
 }
+
+/**
+ * CAN-10697: the checksum of the workflow text stored now for `pipelineId`,
+ * or null when none is stored. Read inside the same queued write.
+ */
+export type StoredWorkflowTextReader = (pipelineId: string) => string | null;
 
 export const SHARED_BOT_REVIEW_HOLD = 'shared-bot';
 
@@ -84,6 +106,14 @@ export const TEMPLATE_HOLD_TURN_ON_MESSAGE =
 
 export const TEMPLATE_HOLD_ACTION_MESSAGE =
   'This routine came with the Bot’s template. It stays a chat routine until you turn it on.';
+
+/** CAN-10514: a turn-on from a screen that didn't show the record. */
+export const REVIEW_HOLD_REVIEW_FIRST_MESSAGE =
+  'Open this routine and review it, then turn it on.';
+
+/** CAN-10514: the record changed after the screen that turns it on read it. */
+export const REVIEW_HOLD_CHANGED_MESSAGE =
+  'This schedule changed. Review it again, then turn it on.';
 
 /** CAN-9550: a workflow no one has turned a routine of on yet. */
 export const REVIEW_HOLD_WORKFLOW_MESSAGE =
@@ -157,6 +187,7 @@ export function reviewHoldUpdateRefusal(
   activity: ReviewHoldActivity,
   request: ReviewHoldUpdateRequest,
   personEditor: boolean,
+  storedWorkflowText: StoredWorkflowTextReader,
 ): string | null {
   if (!isReviewHeld(activity)) return null;
   const { action: stored } = activity;
@@ -177,7 +208,11 @@ export function reviewHoldUpdateRefusal(
       personEditor &&
       Object.entries(request).some(
         ([key, value]) =>
-          value !== undefined && key !== 'id' && key !== 'enabled',
+          value !== undefined &&
+          key !== 'id' &&
+          key !== 'enabled' &&
+          key !== 'reviewedRevision' &&
+          key !== 'reviewedWorkflowText',
       )
     )
       return REVIEW_HOLD_SAVE_MESSAGE;
@@ -194,6 +229,27 @@ export function reviewHoldUpdateRefusal(
       : cameWithSharedBot(activity)
         ? REVIEW_HOLD_TURN_ON_MESSAGE
         : REVIEW_HOLD_OWN_TURN_ON_MESSAGE;
+  // CAN-10514: the person's turn-on is of the revision they reviewed. Checked
+  // against the stored record inside the queued write, before anything is
+  // written; neither copy repeats the record or the request.
+  if (request.enabled === true) {
+    if (request.reviewedRevision === undefined)
+      return REVIEW_HOLD_REVIEW_FIRST_MESSAGE;
+    if (request.reviewedRevision !== activity.updatedAt)
+      return REVIEW_HOLD_CHANGED_MESSAGE;
+    // CAN-10697: an Update that rewrites only the workflow leaves an
+    // already-off schedule's record as it was, so the workflow text is
+    // compared too. A workflow no longer stored never matches.
+    if (stored.type === 'worktree_pipeline') {
+      if (request.reviewedWorkflowText === undefined)
+        return REVIEW_HOLD_REVIEW_FIRST_MESSAGE;
+      if (
+        stored.pipelineId === undefined ||
+        request.reviewedWorkflowText !== storedWorkflowText(stored.pipelineId)
+      )
+        return REVIEW_HOLD_CHANGED_MESSAGE;
+    }
+  }
   return null;
 }
 

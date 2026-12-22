@@ -416,14 +416,14 @@ export function GitSettingsSections(): JSX.Element | null {
             }
           />
           <SettingsRow
-            label="Archive on merge"
+            label="Delete on merge"
             htmlFor="settings-git-archive-on-merge"
-            description="When a worktree's pull request merges and its checkout has no further changes, archive it once it is idle."
+            description="When a worktree's pull request merges and its checkout has no further changes, delete it once it is idle. You can restore it for the retention window."
             control={
               <ToggleSwitch
                 id="settings-git-archive-on-merge"
                 checked={prefs.archiveOnMerge}
-                label="Archive on merge"
+                label="Delete on merge"
                 dataTestId="settings-git-archive-on-merge-toggle"
                 onChange={() => save({ archiveOnMerge: !prefs.archiveOnMerge })}
               />

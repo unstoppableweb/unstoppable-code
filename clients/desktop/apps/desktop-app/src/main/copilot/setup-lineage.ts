@@ -261,7 +261,19 @@ export function createCopilotSetupLineage(): {
             epoch: identity.epoch,
           };
           nextIdentity = identity;
+          // P4 minted the successor's nonce with its intent; a restart cannot vouch for another.
+          const mintedGeneration =
+            witness &&
+            witness.successor.operationId === identity.operationId &&
+            witness.successor.epoch === identity.epoch
+              ? witness.successorGeneration
+              : null;
           if (equal(selected.identity, identity)) {
+            if (
+              mintedGeneration !== null &&
+              selected.pinGeneration !== mintedGeneration
+            )
+              return false;
             if (
               selected.state === 'prepared' &&
               enabled === false &&
@@ -283,9 +295,7 @@ export function createCopilotSetupLineage(): {
           } else if (
             selected.state === 'disabled' &&
             enabled === false &&
-            (survivingPredecessor ||
-              (!receipt && !trustedPredecessor && retiredImport) ||
-              equal(selected, receipt))
+            (survivingPredecessor || equal(selected, receipt))
           ) {
             nextPhase = mutation.cancelling ? 'cancelling' : 'creating';
           }

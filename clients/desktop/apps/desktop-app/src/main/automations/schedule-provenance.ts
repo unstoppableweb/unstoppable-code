@@ -196,6 +196,11 @@ export function newScheduleInstall(
   return { author, schedules: new Map(), rollingBack: false, ended: false };
 }
 
+/** Runs `run` outside any install transaction (work that outlives one). */
+export function outsideScheduleInstall<T>(run: () => T): T {
+  return scheduleInstall.exit(run);
+}
+
 export function runInScheduleInstall<T>(
   transaction: ScheduleInstallTransaction,
   run: () => Promise<T>,

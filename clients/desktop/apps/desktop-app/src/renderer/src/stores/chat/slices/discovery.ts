@@ -41,6 +41,7 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { codexSpeedFields, tabRequestedCodexSpeed } from '../codex-speed';
 import { type ChatTab } from '../types';
+import { withoutOwnPresentedFirstSend } from '../provisional-first-send';
 import { getWorktreeChatContext, updateCapturedChatTab } from '../context';
 import { isClaudeTerminalEligibleChatTab } from '@/lib/chat-provider';
 import type { StateCreator } from 'zustand';
@@ -254,11 +255,19 @@ export const createDiscoverySlice: StateCreator<
     });
   },
 
-  syncActiveEmptyTabToDefaults: async (target): Promise<void> => {
+  syncActiveEmptyTabToDefaults: async (target, options): Promise<void> => {
     const modelDefaults = await get().ensureModelDefaultsLoaded();
     const context = getWorktreeChatContext(get(), target);
     if (!context) return;
-    const { selection: sel, key, activeTab } = context;
+    const { selection: sel, key } = context;
+    // The empty checks read the tab without the echo of the send adopting
+    // it; the write below still updates the tab as it stands.
+    const activeTab =
+      context.activeTab &&
+      withoutOwnPresentedFirstSend(
+        context.activeTab,
+        options?.presentedUserMessageId,
+      );
     // A cloud chat runs the model, thinking level and plugins its web core
     // holds; this computer's defaults never stand in for them (CAN-6365).
     if (isWebCoreScope(sel.projectId) || isPairedComputerId(sel.projectId))

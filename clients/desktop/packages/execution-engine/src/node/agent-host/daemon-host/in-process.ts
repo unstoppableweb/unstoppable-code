@@ -125,6 +125,9 @@ export function startInProcessDaemonAgentHost(
   const helpers: DaemonAgentHelperHarness = {
     run: (input) => track(input, (tracked) => base.run(tracked)),
     ...(base.usageOf && { usageOf: base.usageOf.bind(base) }),
+    ...(base.connectorReadUnavailableOf && {
+      connectorReadUnavailableOf: base.connectorReadUnavailableOf.bind(base),
+    }),
   };
   const { resolveCwd } = options;
   const turns =

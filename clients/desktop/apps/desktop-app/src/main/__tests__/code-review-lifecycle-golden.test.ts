@@ -1,5 +1,11 @@
 // Persistence contract: real registry, state writer, service lifecycle and V2
 // repository; only producer teardown and derived/host sidecars are replaced.
+import {
+  createChatScopeDeletion,
+  setChatScopeDeletionForTests,
+  type ChatScopeDeletion,
+} from '../canopy-runtime/daemon-chat-scope-queue-deletion';
+import { createChatScopeRoute } from '../canopy-runtime/daemon-chat-scope-route';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
@@ -62,7 +68,7 @@ jest.mock('node:fs/promises', () => {
   };
 });
 import * as directoryFlush from '@canopy/core-platform/directory-flush';
-import * as archiveIo from '../archive/archive-io-runner';
+import type * as ArchiveStorage from '../lib/daemon-archive-storage-route';
 import {
   ensureCodeReviewNamespaceQualification,
   getCodeReviewNamespaceGuardrail,
@@ -152,6 +158,24 @@ let root: string;
 let fixture: ChatStateServiceFixture;
 let priorRoot: string | undefined;
 
+/**
+ * The scope deletion an admitted in-process chat state service gives
+ * (daemon-chat-scope-queue-deletion.ts `createChatScopeDeletion`), over
+ * `service`: nothing is refused before its own deletion.
+ */
+function serviceScopeDeletion(
+  service: chatService.ChatStateService,
+): ChatScopeDeletion {
+  return {
+    runWithScopeDeletion: (scope, operation) =>
+      service.runWithScopeDeletion(scope, operation),
+    runWithScopeDeletionLifecycle: (scope, operation) =>
+      service.runWithScopeDeletionLifecycle(scope, operation),
+    deleteScope: (scope) => service.deleteScope(scope),
+    assertScopeDeletable: (): void => undefined,
+  };
+}
+
 beforeEach(async () => {
   priorRoot = process.env.CANOPY_DATA_DIR;
   root = mkdtempSync(join(tmpdir(), 'review-lifecycle-'));
@@ -162,9 +186,15 @@ beforeEach(async () => {
   jest
     .spyOn(chatService, 'getChatStateService')
     .mockReturnValue(fixture.service);
+  // CAN-9909 (#15038): review retire and keep delete through
+  // getChatScopeDeletion(); it reaches the fixture's service, as an admitted
+  // in-process service would (worktree-data-cleanup-hold-golden injects the
+  // same way).
+  setChatScopeDeletionForTests(serviceScopeDeletion(fixture.service));
   teardown = (): Promise<void> => Promise.resolve();
 });
 afterEach(async () => {
+  setChatScopeDeletionForTests();
   fixture.service.disposeTurnHandoff();
   await fixture.dispose();
   jest.restoreAllMocks();
@@ -2585,7 +2615,7 @@ describe('selected-root namespace custody and admission', () => {
     expect(existsSync(pending)).toBe(false);
   });
 
-  it('retires review chats and lets archive purge proceed after failed qualification, keeping predecessor bytes', async () => {
+  it('archived-containers:delete retires review chats before core.archive.container.delete after failed qualification, keeping predecessor bytes', async () => {
     registryAt('app', { [key]: owner });
     const legacy = registryAt('legacy', {
       [key]: { ...owner, projectId: 'different' },
@@ -2611,14 +2641,39 @@ describe('selected-root namespace custody and admission', () => {
     );
     expect(existsSync(manifest)).toBe(true);
     await expectUnqualified();
-    // Archive directory I/O runs in an Electron utility process; stop there.
+    const archiveStorage = jest.requireMock<typeof ArchiveStorage>(
+      '../lib/daemon-archive-storage-route',
+    );
+    // An unavailable daemon must stop cleanup before review chats are lost.
+    jest
+      .spyOn(archiveStorage, 'requireArchivePurgeDaemon')
+      .mockRejectedValueOnce(new Error('archive service offline'));
+    await expect(
+      purgeArchivedContainer(owner.projectId, owner.worktreeId, {
+        operation: 'core.archive.container.delete',
+      }),
+    ).rejects.toThrow('archive service offline');
+    expect(readFileSync(legacy, 'utf8')).toBe(legacyRaw);
+    expect(existsSync(manifest)).toBe(true);
+    // Stop at the daemon commit after the desktop cleanup steps.
     const archiveStep = jest
-      .spyOn(archiveIo, 'runArchiveIoRequest')
+      .spyOn(archiveStorage, 'purgeArchivedContainerInDaemon')
       .mockRejectedValue(new Error('archive I/O reached'));
     await expect(
-      purgeArchivedContainer(owner.projectId, owner.worktreeId),
+      purgeArchivedContainer(owner.projectId, owner.worktreeId, {
+        operation: 'core.archive.container.delete',
+      }),
     ).rejects.toThrow('archive I/O reached');
-    expect(archiveStep).toHaveBeenCalled();
+    expect(archiveStep).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: owner.projectId,
+        archiveId: owner.worktreeId,
+        expectedCreatedAt: '2026-11-01T00:00:00.000Z',
+      }),
+      false,
+      'core.archive.container.delete',
+    );
+    expect(existsSync(manifest)).toBe(true);
     // Purge's review-chat stage retired the routed root's rows.
     expect(await listCodeReviewTargets()).toEqual({});
     expect(
@@ -3839,8 +3894,6 @@ describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)',
 
 describe('review retirement under the daemon route (CAN-9909 8a-H SC-5a)', () => {
   it('wipes a registered review scope through the daemon fence, then removes its registry row, on win32 too', async () => {
-    const { createChatScopeRoute } =
-      await import('../canopy-runtime/daemon-chat-scope-route');
     const calls: [string, unknown][] = [];
     const write = ((operation, params, attempt) => {
       attempt.markReached();
@@ -3857,17 +3910,31 @@ describe('review retirement under the daemon route (CAN-9909 8a-H SC-5a)', () =>
         removedChatIds: wipe ? ['chat-1'] : [],
       });
     }) as DaemonChatScopeWrite;
+    const scopeRoute = createChatScopeRoute({
+      route: () => 'daemon',
+      platform: () => 'win32',
+      daemon: write,
+      workspaceType: () => null,
+    });
     const routed = new chatService.ChatStateService({
       repository: fixture.repository,
-      scopeRoute: createChatScopeRoute({
-        route: () => 'daemon',
-        platform: () => 'win32',
-        daemon: write,
-        workspaceType: () => null,
-      }),
+      scopeRoute,
       revokeScopeSecrets: (): Promise<void> => Promise.resolve(),
     });
     jest.spyOn(chatService, 'getChatStateService').mockReturnValue(routed);
+    // CAN-9909 (#15038): under the daemon route main admits no chat state
+    // service, so review retirement takes production's daemon deletion over
+    // this route. The compiled rows keep chats in process (CAN-6995 Path 2),
+    // so the test says no service is admitted.
+    jest
+      .spyOn(chatService, 'getAdmittedChatStateService')
+      .mockReturnValue(null);
+    setChatScopeDeletionForTests(
+      createChatScopeDeletion({
+        route: () => scopeRoute,
+        revokeScopeSecrets: (): Promise<void> => Promise.resolve(),
+      }),
+    );
     const current = buildCodeReviewScopeKey(owner.projectId, owner.worktreeId);
     await registerCodeReviewTarget(current, owner);
     expect(

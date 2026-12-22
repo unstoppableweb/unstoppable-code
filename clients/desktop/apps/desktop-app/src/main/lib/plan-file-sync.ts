@@ -5,6 +5,10 @@ import {
   IPC_CHANNELS,
   type TrackedPlanData,
 } from '@canopy/desktop-shared/types';
+import {
+  checkPlanFileOnDaemon,
+  watchPlanFileOnDaemon,
+} from './daemon-plan-read-route';
 import { isMissingFileError } from './fs-utils';
 import { logMainProcessError } from './main-process-logging';
 import { getPlanExplorePlanFilePath, getPlanExploreScopeDir } from './paths';
@@ -54,10 +58,6 @@ export interface PlanTurnLease {
   end(): void;
 }
 
-/** Debounce window before a detected file change is synced back into content. */
-const REFRESH_DEBOUNCE_MS = 1500;
-/** Slow background poll cadence while at least one plan file is visible. */
-const VISIBILITY_POLL_INTERVAL_MS = 25_000;
 /** Plan ids are path segments; mirrors `validateId`. */
 const PLAN_ID_SEGMENT_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -79,6 +79,7 @@ interface PlanFileState {
   debounce: ReturnType<typeof setTimeout> | null;
   /** Visibility owners (`${sender.id}:${consumerId}`) currently showing the plan. */
   readonly visibilityOwners: Set<string>;
+  stopWatching?: () => void;
 }
 
 interface TurnLeaseRecord {
@@ -239,18 +240,11 @@ function describePlanFile(
  * - Visibility owners keep one shared slow poll running for the plans they
  *   show.
  *
- * Revision guarantee: a working copy becomes a revision only through
- * {@link PlanFileSyncService.applyEditUnlessTurnRunning}, which checks the
- * scope's leases and requests {@link updateTrackedPlan} in one synchronous
- * step, after the caller's last read of the file. So a revision holds only
- * bytes whose read completed while no turn in the scope was live, and an edit
- * read after a turn began stays pending until the scope's last lease ends. A
- * turn may begin while a requested update is still persisting; that revision
- * still holds only edits made before the turn began. Any materialization of
- * the plan for that turn waits behind the per-plan lock, so it sees that
- * revision as its baseline and neither rewrites the working copy nor applies
- * the edit again, and edits the turn makes stay pending until the scope's
- * last lease ends.
+ * The daemon decides whether to park, debounce or apply each sample. A
+ * turn starts synchronously before enqueue. Invalidate in-flight samples on
+ * both acquisition and final release, even if an entire turn fits inside a
+ * single read or round trip. The final validity check and revision request
+ * share a synchronous step under the per-plan lock.
  *
  * Loop safety: every write or apply records the content's hash as the
  * baseline, so a later check of the same bytes is a no-op.
@@ -261,7 +255,9 @@ export class PlanFileSyncService {
   private readonly leasesByTurn = new Map<string, TurnLeaseRecord>();
   private readonly liveLeaseCounts = new Map<string, number>();
   private readonly planLocks = new Map<string, Promise<void>>();
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  // Only scopes with outstanding reads need a token. A new turn drops it
+  // synchronously, without waiting for a daemon connection or touching I/O.
+  private readonly samples = new Map<string, { pending: number }>();
 
   constructor(options?: { getWindow?: PlanFileWindowGetter }) {
     this.getWindow = options?.getWindow ?? ((): null => null);
@@ -325,6 +321,7 @@ export class PlanFileSyncService {
       scopeKey: planScopeKey(scope),
       live: true,
     };
+    this.samples.delete(record.scopeKey);
     const superseded = this.leasesByTurn.get(turnKey);
     this.leasesByTurn.set(turnKey, record);
     this.liveLeaseCounts.set(
@@ -340,57 +337,42 @@ export class PlanFileSyncService {
     return { end: (): void => this.endTurn(record) };
   }
 
-  /** Whether any turn lease in `scope` is live. */
-  isScopeActive(scope: PlanFileScope): boolean {
-    return (this.liveLeaseCounts.get(planScopeKey(scope)) ?? 0) > 0;
-  }
-
-  /**
-   * Mark the plan visible to `ownerId`: check it now and keep the shared slow
-   * poll running while any plan is visible.
-   */
+  /** Coalesce renderer consumers onto one daemon lease per plan. */
   acquireVisibility(ref: PlanFileRef, ownerId: string): void {
-    if (resolvePlanFilePath(ref) === null) {
+    if (resolvePlanFilePath(ref) === null) return;
+    const state = this.stateFor(ref);
+    state.visibilityOwners.add(ownerId);
+    if (state.stopWatching) {
+      this.runDetached(this.checkPlanFileForChange(ref), ref);
       return;
     }
-    this.stateFor(ref).visibilityOwners.add(ownerId);
-    this.runDetached(this.checkPlanFileForChange(ref), ref);
-    this.startPoll();
+    state.stopWatching = watchPlanFileOnDaemon(
+      {
+        scope: { projectId: ref.projectId, worktreeId: ref.worktreeId },
+        planId: ref.planId,
+      },
+      () => this.runDetached(this.checkPlanFileForChange(ref), ref),
+    );
   }
 
-  /** Drop `ownerId`'s visibility; the poll stops once no plan is visible. */
   releaseVisibility(ref: PlanFileRef, ownerId: string): void {
     const state = this.states.get(planFileKey(ref));
-    if (!state) {
-      return;
-    }
+    if (!state) return;
     state.visibilityOwners.delete(ownerId);
-    this.stopPollIfIdle();
+    if (!state.visibilityOwners.size) {
+      state.stopWatching?.();
+      delete state.stopWatching;
+    }
   }
 
-  /**
-   * Read the plan file and, when it differs from the baseline, schedule a
-   * debounced refresh, or park it (no timer) while a turn runs in its scope.
-   * Rejects, changing nothing, when the file exists but cannot be read.
-   */
-  async checkPlanFileForChange(ref: PlanFileRef): Promise<void> {
-    const filePath = resolvePlanFilePath(ref);
-    if (filePath === null) {
-      return;
-    }
-    const fileText = await readPlanFile(filePath);
-    if (fileText === null) {
-      return;
-    }
+  private checkPlanFileForChange(ref: PlanFileRef): Promise<void> {
+    const key = planFileKey(ref);
     const state = this.stateFor(ref);
-    if (hash(fileText) === state.baselineHash) {
-      return;
-    }
-    if (this.isScopeActive(ref)) {
-      this.clearDebounce(state);
-      return;
-    }
-    this.scheduleRefresh(state);
+    return this.withPlanLock(key, () =>
+      this.states.get(key) === state
+        ? this.sampleFile(ref, 'observe')
+        : Promise.resolve(),
+    );
   }
 
   /** Forget one plan file: its pending refresh, baseline, and visibility. */
@@ -401,8 +383,8 @@ export class PlanFileSyncService {
       return;
     }
     this.clearDebounce(state);
+    state.stopWatching?.();
     this.states.delete(key);
-    this.stopPollIfIdle();
   }
 
   /** Forget every plan file in `scope`. Live turn leases stay with their chats. */
@@ -476,75 +458,113 @@ export class PlanFileSyncService {
       return null;
     }
     const state = this.stateFor(ref);
-    const fileText = await readPlanFile(filePath);
-    if (isEditedWorkingCopy(state.baselineHash, plan, fileText)) {
-      const applied = flush
-        ? await this.applyEditUnlessTurnRunning(ref, state, fileText, canWrite)
-        : PARKED;
-      if (applied === PARKED) {
-        // The working copy keeps the edit until the scope's next check.
-        return skipEdited ? null : describePlanFile(filePath, plan);
+    const sample = this.startSample(state);
+    try {
+      const fileText = await readPlanFile(filePath);
+      if (isEditedWorkingCopy(state.baselineHash, plan, fileText)) {
+        const applied = flush
+          ? await this.reconcile(
+              state,
+              fileText,
+              'refresh',
+              sample.current,
+              canWrite,
+              plan.latestRevisionNumber,
+            )
+          : PARKED;
+        if (applied === PARKED) {
+          // The working copy keeps the edit until the scope's next check.
+          return skipEdited ? null : describePlanFile(filePath, plan);
+        }
+        return applied ? describePlanFile(filePath, applied) : null;
       }
-      return applied ? describePlanFile(filePath, applied) : null;
+      if (fileText !== plan.content) {
+        await mkdir(dirname(filePath), { recursive: true });
+        if (!canWrite()) return null;
+        await writeFile(filePath, plan.content, 'utf8');
+      }
+      state.baselineHash = hash(plan.content);
+      this.clearDebounce(state);
+      return describePlanFile(filePath, plan);
+    } finally {
+      sample.finish();
     }
-    if (fileText !== plan.content) {
-      await mkdir(dirname(filePath), { recursive: true });
-      if (!canWrite()) return null;
-      await writeFile(filePath, plan.content, 'utf8');
-    }
-    state.baselineHash = hash(plan.content);
-    this.clearDebounce(state);
-    return describePlanFile(filePath, plan);
   }
 
-  /** Debounced refresh: apply an edited working copy unless a turn runs. */
-  private async refreshLocked(ref: PlanFileRef): Promise<void> {
-    const state = this.states.get(planFileKey(ref));
-    const filePath = resolvePlanFilePath(ref);
-    if (!state || filePath === null || this.isScopeActive(ref)) {
-      // Forgotten, or parked until the scope's last lease ends.
-      return;
-    }
-    const fileText = await readPlanFile(filePath);
-    if (fileText === null) {
-      return;
-    }
-    const plan = await getTrackedPlan(
-      ref.projectId,
-      ref.worktreeId,
-      ref.planId,
-    );
-    if (!plan) {
-      return;
-    }
-    if (isEditedWorkingCopy(state.baselineHash, plan, fileText)) {
-      // Parked when a turn began while the file was read: the lease's end
-      // checks the scope again.
-      await this.applyEditUnlessTurnRunning(ref, state, fileText);
-      return;
-    }
-    // In sync, or a stale copy the next materialize rewrites.
-    state.baselineHash = hash(fileText);
+  private startSample(state: PlanFileState): {
+    current: () => boolean;
+    finish: () => void;
+  } {
+    const { scopeKey, ref } = state;
+    const token = this.samples.get(scopeKey) ?? { pending: 0 };
+    this.samples.set(scopeKey, token);
+    token.pending++;
+    return {
+      current: () =>
+        this.samples.get(scopeKey) === token &&
+        this.states.get(planFileKey(ref)) === state,
+      finish: () => {
+        if (--token.pending === 0 && this.samples.get(scopeKey) === token)
+          this.samples.delete(scopeKey);
+      },
+    };
   }
 
-  /**
-   * The only path that turns a working copy into a revision. Call it only
-   * after the last read of the file: the lease check and the update request
-   * run in one synchronous step, so a turn that began before the read
-   * completed parks the edit, and a turn that begins while the update
-   * persists cannot add its own edits to it (see the class doc).
-   * Returns {@link PARKED} without touching anything while a turn runs in the
-   * plan's scope; otherwise the updated plan, or null when it no longer
-   * exists.
-   */
-  private async applyEditUnlessTurnRunning(
+  private async sampleFile(
     ref: PlanFileRef,
+    phase: 'observe' | 'refresh',
+  ): Promise<void> {
+    const filePath = resolvePlanFilePath(ref);
+    if (!filePath) return;
+    const state = this.stateFor(ref);
+    const sample = this.startSample(state);
+    try {
+      const content = await readPlanFile(filePath);
+      if (content !== null)
+        await this.reconcile(state, content, phase, sample.current);
+    } finally {
+      sample.finish();
+    }
+  }
+
+  private async reconcile(
     state: PlanFileState,
     content: string,
+    phase: 'observe' | 'refresh',
+    current: () => boolean,
     canWrite: () => boolean = (): boolean => true,
+    revisionNumber?: number,
   ): Promise<TrackedPlanData | null | typeof PARKED> {
-    if (this.isScopeActive(ref)) {
-      return PARKED;
+    const { ref } = state;
+    const fileHash = hash(content);
+    const decision = await checkPlanFileOnDaemon({
+      scope: { projectId: ref.projectId, worktreeId: ref.worktreeId },
+      planId: ref.planId,
+      phase,
+      fileHash,
+      baselineHash: state.baselineHash,
+      activeTurns: this.liveLeaseCounts.get(state.scopeKey) ?? 0,
+    });
+    if (!current()) return PARKED;
+    switch (decision.action) {
+      case 'ignore':
+        return PARKED;
+      case 'park':
+        this.clearDebounce(state);
+        return PARKED;
+      case 'baseline':
+        state.baselineHash = fileHash;
+        return PARKED;
+      case 'debounce':
+        this.scheduleRefresh(state, decision.delayMs);
+        return PARKED;
+      case 'apply':
+        if (
+          revisionNumber !== undefined &&
+          decision.expectedRevision !== revisionNumber
+        )
+          return null;
+        break;
     }
     if (!canWrite()) return null;
     const updated = await updateTrackedPlan({
@@ -552,9 +572,10 @@ export class PlanFileSyncService {
       worktreeId: ref.worktreeId,
       planId: ref.planId,
       content,
+      expectedRevision: decision.expectedRevision,
       lastEditSource: 'agent',
     });
-    state.baselineHash = hash(content);
+    state.baselineHash = fileHash;
     this.clearDebounce(state);
     if (updated) {
       sendToWindow(this.getWindow(), IPC_CHANNELS.trackedPlansUpdated, {
@@ -566,7 +587,7 @@ export class PlanFileSyncService {
     return updated;
   }
 
-  private scheduleRefresh(state: PlanFileState): void {
+  private scheduleRefresh(state: PlanFileState, delayMs: number): void {
     this.clearDebounce(state);
     const timer = setTimeout(() => {
       if (state.debounce === timer) {
@@ -574,11 +595,13 @@ export class PlanFileSyncService {
       }
       this.runDetached(
         this.withPlanLock(planFileKey(state.ref), () =>
-          this.refreshLocked(state.ref),
+          this.states.get(planFileKey(state.ref)) === state
+            ? this.sampleFile(state.ref, 'refresh')
+            : Promise.resolve(),
         ),
         state.ref,
       );
-    }, REFRESH_DEBOUNCE_MS);
+    }, delayMs);
     timer.unref?.();
     state.debounce = timer;
   }
@@ -607,6 +630,7 @@ export class PlanFileSyncService {
       this.liveLeaseCounts.set(record.scopeKey, remaining);
       return;
     }
+    this.samples.delete(record.scopeKey);
     this.liveLeaseCounts.delete(record.scopeKey);
     this.runDetached(this.checkScope(record.scope), record.scope);
   }
@@ -636,30 +660,6 @@ export class PlanFileSyncService {
         });
       }),
     );
-  }
-
-  private startPoll(): void {
-    if (this.pollTimer) {
-      return;
-    }
-    this.pollTimer = setInterval(() => {
-      for (const state of Array.from(this.states.values())) {
-        if (state.visibilityOwners.size > 0) {
-          this.runDetached(this.checkPlanFileForChange(state.ref), state.ref);
-        }
-      }
-    }, VISIBILITY_POLL_INTERVAL_MS);
-    this.pollTimer.unref?.();
-  }
-
-  private stopPollIfIdle(): void {
-    const anyVisible = Array.from(this.states.values()).some(
-      (state) => state.visibilityOwners.size > 0,
-    );
-    if (!anyVisible && this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
   }
 
   private runDetached(

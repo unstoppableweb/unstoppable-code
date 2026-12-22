@@ -18,6 +18,7 @@ import {
 } from '@canopy/core-runtime/node/initiated-work/hook-queue-portable';
 import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations/service';
 import {
+  CORE_HOOK_QUEUE_CHAT_CONTROLS_REVISION as CHAT_CONTROLS,
   CORE_HOOK_QUEUE_HOOK_ACTION_REVISION as ACTIONS,
   CORE_HOOK_QUEUE_PLAN_REVISION as PLAN,
   CORE_HOOK_QUEUE_TERMINAL_BATCH as BATCH,
@@ -83,6 +84,8 @@ export interface DesktopHookQueue {
     queueId: string,
   ): Promise<boolean>;
   removeCancelledPipelinePayload(queueId: string): Promise<void>;
+  /** The proven daemon owner client with its `hostRequests` subscription attached. */
+  attachedOwnerClient?(): Promise<ElectronDaemonOwnerClient>;
 }
 
 type ClaimIds = { chatId: string; userMessageId: string };
@@ -128,7 +131,7 @@ type HookAction = Extract<CoreHookQueueHostRequest, { step: 'hookAction' }>;
 
 type Correlated = Extract<
   CoreHookQueueHostRequest,
-  { step: 'resume' | 'reconcile' | 'cancel' }
+  { step: 'resume' | 'reconcile' | 'cancel' | 'forceStart' | 'syncChatEdit' }
 >;
 type EntryStep = Exclude<CoreHookQueueHostRequest, { step: 'hookAction' }>;
 type Subscription = {
@@ -245,6 +248,31 @@ export function createDaemonHookQueueRoute(
         };
       }
     }
+    if (item.step === 'forceStart') {
+      if (!host.forceStart) return { status: 'forced', forced: false };
+      try {
+        const result = await host.forceStart(ref);
+        return { status: 'forced', forced: result.forced };
+      } catch (error) {
+        return {
+          status: 'force_failed',
+          message: text(
+            error instanceof Error ? error.message : '',
+            'The queued hook chat could not start.',
+          ),
+        };
+      }
+    }
+    if (item.step === 'syncChatEdit') {
+      const applied =
+        host.syncChatEdit?.(ref, {
+          revision: item.revision,
+          ...(item.interfaceMode !== undefined
+            ? { interfaceMode: item.interfaceMode }
+            : {}),
+        }) ?? false;
+      return { status: 'synced', applied };
+    }
     const saved = await savedOf(item);
     if (item.step === 'reconcile')
       return saved ? host.reconcile(ref, saved) : { status: 'lost' };
@@ -298,14 +326,20 @@ export function createDaemonHookQueueRoute(
       if (!work) {
         work = answer(host, ref, item).catch((error: unknown) => {
           options.onError(error, `hook-queue-${item.step}`);
-          return item.step === 'reconcile'
-            ? { status: 'lost' as const }
-            : item.step === 'resume'
-              ? { status: 'invalidated' as const, message: UNREADABLE }
-              : {
-                  status: 'cancel_refused' as const,
-                  message: 'This queued hook work could not be cancelled.',
-                };
+          if (item.step === 'reconcile') return { status: 'lost' as const };
+          if (item.step === 'resume')
+            return { status: 'invalidated' as const, message: UNREADABLE };
+          if (item.step === 'forceStart')
+            return {
+              status: 'force_failed' as const,
+              message: 'The queued hook chat could not start.',
+            };
+          if (item.step === 'syncChatEdit')
+            return { status: 'synced' as const, applied: false };
+          return {
+            status: 'cancel_refused' as const,
+            message: 'This queued hook work could not be cancelled.',
+          };
         });
         answers.set(item.requestId, work);
       }
@@ -492,20 +526,25 @@ export function createDaemonHookQueueRoute(
       const served = (name: string): number =>
         revisions?.get(`core.initiatedWork.queue.${name}`) ?? 0;
       const requests = served('hostRequests');
+      const resumes = served('resume');
+      const chatControlsServed = Math.min(requests, resumes) >= CHAT_CONTROLS;
       // 3 needs both handlers and both methods at 3; 4 also hostRequests at
-      // 4 (H3a); 2 is as before.
+      // 4 (H3a); 5 also both methods at 5 (CAN-9910 queued chat controls); 2 is as before.
       opened.revision = !options.hookAction
         ? 0
-        : options.terminal && Math.min(requests, served('resume')) >= TERMINAL
-          ? Math.min(requests, PLAN)
+        : options.terminal && Math.min(requests, resumes) >= TERMINAL
+          ? Math.min(requests, chatControlsServed ? CHAT_CONTROLS : PLAN)
           : requests >= ACTIONS
             ? ACTIONS
             : 0;
+      const chatControlsOptIn =
+        chatControlsServed && opened.revision < CHAT_CONTROLS;
       opened.handle = await client.openStream(
         'core.initiatedWork.queue.hostRequests',
         {
           ownerRun,
           ...(opened.revision ? { revision: opened.revision } : {}),
+          ...(chatControlsOptIn ? { chatControls: true as const } : {}),
         },
         {
           onFrame: (frame) => {
@@ -703,6 +742,7 @@ export function createDaemonHookQueueRoute(
       if (!found) throw new Error('The queued workflow is not recorded.');
       await finish('pipeline', found[0], queueId, { kind: 'cancelled' });
     },
+    attachedOwnerClient: attached,
   };
 
   const finishClaim = async (

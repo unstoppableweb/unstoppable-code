@@ -12,11 +12,12 @@ import {
   CANOPY_NOT_ADMITTED_CODE,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_INSTRUCTION_DEFINITIONS,
-  CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_OPERATIONS,
+  LOCAL_MODEL_GATEWAY_READ,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS,
   MAX_MODEL_GATEWAY_DEVICE_OPT_OUTS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { createLocalModelGatewayQueries } from './local-model-gateway';
 import type { WriteLatch } from './write-latch';
 
 const UUID_PATTERN =
@@ -64,8 +65,6 @@ async function writeFileAtomically(
   }
 }
 
-export { CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_OPERATIONS };
-
 export const MODEL_GATEWAY_DEVICE_USE_FILENAME =
   'model-gateway-device-use.json';
 
@@ -74,7 +73,7 @@ const MAX_MODEL_GATEWAY_DEVICE_USE_FILE_BYTES = 128 * 1024;
 
 /**
  * Grants issued only to the launching desktop's proven peer when the daemon
- * serves `core.config.modelGatewayDeviceUse.{get,set}` (CAN-9913). Never
+ * serves the device opt-outs and local gateway configuration. Never
  * granted to ordinary same-user peers, renderer windows, or remote clients.
  */
 export const DAEMON_MODEL_GATEWAY_DEVICE_USE_CALLER_GRANTS: Readonly<
@@ -82,6 +81,7 @@ export const DAEMON_MODEL_GATEWAY_DEVICE_USE_CALLER_GRANTS: Readonly<
 > = [
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.read,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_GRANTS.write,
+  LOCAL_MODEL_GATEWAY_READ,
 ];
 
 interface DeviceUseFile {
@@ -275,8 +275,21 @@ async function writeStoredOptOuts(
 
 export interface CreateDaemonModelGatewayDeviceUseModuleOptions {
   readonly dataRoot: string;
+  readonly secureDataRoot?: string;
   readonly latch?: Pick<WriteLatch, 'admit'>;
   readonly isStopped?: () => boolean;
+}
+
+/**
+ * The device-use module, and the daemon's in-process view of the same
+ * opt-outs (CAN-10600): `read` answers what `get` would, and `onChange` fires
+ * after each `set` that changed them, once the file is written.
+ */
+export interface DaemonModelGatewayDeviceUse {
+  readonly module: RuntimeModule;
+  /** Throws, as `get` does, when the file can't be read or the daemon stops. */
+  read(): Promise<ReadonlySet<string>>;
+  onChange(listener: () => void): () => void;
 }
 
 /**
@@ -288,10 +301,17 @@ export interface CreateDaemonModelGatewayDeviceUseModuleOptions {
 export function createDaemonModelGatewayDeviceUseModule(
   options: CreateDaemonModelGatewayDeviceUseModuleOptions,
 ): RuntimeModule {
+  return createDaemonModelGatewayDeviceUse(options).module;
+}
+
+export function createDaemonModelGatewayDeviceUse(
+  options: CreateDaemonModelGatewayDeviceUseModuleOptions,
+): DaemonModelGatewayDeviceUse {
   const filePath = join(options.dataRoot, MODEL_GATEWAY_DEVICE_USE_FILENAME);
   let stopped = false;
   let cache: Set<string> | null = null;
   let queue: Promise<void> = Promise.resolve();
+  const listeners = new Set<() => void>();
 
   const assertNotStopped = (): void => {
     if (stopped || options.isStopped?.() === true) throw notAdmittedError();
@@ -313,7 +333,7 @@ export function createDaemonModelGatewayDeviceUseModule(
     return loaded;
   };
 
-  return defineRuntimeModule({
+  const runtimeModule = defineRuntimeModule({
     name: 'core.config.modelGatewayDeviceUse',
     plane: 'core',
     services: [
@@ -335,6 +355,10 @@ export function createDaemonModelGatewayDeviceUseModule(
     },
     handlers: {
       queries: {
+        ...createLocalModelGatewayQueries(
+          options.secureDataRoot,
+          assertNotStopped,
+        ),
         'core.config.modelGatewayDeviceUse.get': () => {
           assertNotStopped();
           return enqueue(async () => {
@@ -396,6 +420,15 @@ export function createDaemonModelGatewayDeviceUseModule(
               assertLeaseLive,
             );
             cache = next;
+            for (const listener of [...listeners]) {
+              try {
+                const result: unknown = listener();
+                if (result instanceof Promise) result.catch(() => undefined);
+              } catch {
+                // A listener's failure, thrown or rejected, never fails the
+                // saved choice.
+              }
+            }
             return { changed: true, offOrganizationIds };
           });
         },
@@ -403,4 +436,22 @@ export function createDaemonModelGatewayDeviceUseModule(
       streams: {},
     },
   });
+
+  return {
+    module: runtimeModule,
+    read: async () => {
+      assertNotStopped();
+      return enqueue(async () => {
+        assertNotStopped();
+        return new Set(await loadLocked());
+      });
+    },
+    onChange: (listener) => {
+      const entry = (): void => listener();
+      listeners.add(entry);
+      return () => {
+        listeners.delete(entry);
+      };
+    },
+  };
 }

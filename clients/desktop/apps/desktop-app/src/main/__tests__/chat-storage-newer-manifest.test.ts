@@ -39,6 +39,7 @@ import { resetResolvedCanopyDataDirForTests } from '@canopy/execution-engine/can
 import { registerIpcHandler } from '../ipc/register';
 import * as corePlatform from '@canopy/core-platform';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import * as daemonMcpRoute from '../lib/daemon-mcp-server-route';
 import * as daemonAccess from '../canopy-runtime/electron-daemon-access';
 import * as daemonSearchRoute from '../canopy-runtime/daemon-search-route';
 import { registerStandaloneChatHandlers } from '../ipc/standalone-chat';
@@ -184,7 +185,42 @@ import { message, scopeSource } from './helpers/chat-delta-journal-harness';
 import { drainOpenRepositories } from './helpers/chat-delta-journal-scope';
 import type * as CatalogCacheRouteModule from '../lib/daemon-catalog-cache-route';
 import type * as CatalogCacheDaemonHarness from './helpers/catalog-cache-daemon';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 
+// This file characterizes Electron main as the chat host: main's own
+// repository, migration and IPC handlers meet a newer manifest. Compiled rows
+// hand the agent host namespaces to the daemon, where main refuses every chat
+// write before the manifest is read. So the file runs on the in-process rows
+// (the agent host namespaces unlisted, main writing as before the flip), the
+// rows chat-format4-promotion-switch.test.ts calls in-process. Tests that cover the
+// daemon route still select it per test. Lazy: the import graph reads the rows
+// before this file's own declarations run.
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    // Kept so `await import()` returns this object, which tests spy on.
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const agentHost: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).AGENT_HOST_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !agentHost.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('electron', () => ({
   BrowserWindow: { getAllWindows: (): never[] => [] },
   dialog: { showOpenDialog: jest.fn() },
@@ -202,6 +238,15 @@ jest.mock('../archive/archive-io-runner', () => ({
         child: { started: () => {}, exited: () => {} },
       }),
 }));
+
+import type * as MutationPeer from '../plugins/__tests__/plugin-mutation-peer';
+jest.mock('../lib/daemon-plugin-mutation-route', () =>
+  jest
+    .requireActual<
+      typeof MutationPeer
+    >('../plugins/__tests__/plugin-mutation-peer')
+    .pluginMutationPeer(),
+);
 
 // CAN-9911 T03: the plugin catalog's single writer is the daemon. This golden
 // drives the real plugin service without a daemon process, so its
@@ -224,12 +269,24 @@ jest.mock('../lib/daemon-catalog-cache-route', (): object => {
 });
 // Account connections, unreadable as Electron's app is missing here; a test
 // that resolves legacy account refs lists them.
+import {
+  prepareScopeExclusionsInDaemon,
+  readScopeProjectsInDaemon,
+} from '../lib/daemon-mcp-management-route';
+jest.mock('../lib/daemon-mcp-management-route', () => ({
+  readScopeProjectsInDaemon: jest.fn(),
+  prepareScopeExclusionsInDaemon: jest.fn(),
+}));
 let mockAccountMcpConnections: readonly object[] | undefined;
 jest.mock('../mcp/account-mcp-main-route', () => ({
-  listAccountMcpConnectionsOnMain: (): Promise<readonly object[]> =>
-    mockAccountMcpConnections === undefined
-      ? Promise.reject(new Error('Account connections unavailable'))
-      : Promise.resolve(mockAccountMcpConnections),
+  listAccountMcpConnectionsOnMain: (
+    requireDaemon = false,
+  ): Promise<readonly object[]> =>
+    requireDaemon
+      ? accountMcpConnections.listAccountMcpConnections()
+      : mockAccountMcpConnections === undefined
+        ? Promise.reject(new Error('Account connections unavailable'))
+        : Promise.resolve(mockAccountMcpConnections),
 }));
 jest.mock('../lib/chat-project-utils', () => ({
   ensureChatProjectDir: jest.fn().mockResolvedValue(undefined),
@@ -812,6 +869,42 @@ describe('version-5 chat-storage authority manifest characterization', () => {
       ).rejects.toThrow(MCP_SERVER_REF_REWRITE_INCOMPLETE);
       expect(repository.getLifecycle(target.scope)).toBe('recovery_error');
     });
+  });
+
+  it('asks the daemon about each unreadable MCP scope and never retries a refused move in main (CAN-9911)', async () => {
+    const target = fixture;
+    if (!target) throw new Error('Fixture missing');
+    const repository = installFreshService(target);
+    const route = jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const rewrite = jest
+      .spyOn(daemonMcpRoute, 'rewriteMcpRefsInDaemon')
+      .mockRejectedValue(new Error('Daemon refused the scope'));
+    const request = {
+      from: [{ serverId: 'old-server' }],
+      to: { serverId: 'custom:new', configId: 'default' },
+    };
+    try {
+      await expectNoStorageChanges(target.workspaceRoot, async () => {
+        await expect(rewriteMcpServerRefs(request)).rejects.toThrow(
+          MCP_SERVER_REF_REWRITE_INCOMPLETE,
+        );
+        for (const scope of [target.scope, target.entryScope]) {
+          expect(rewrite).toHaveBeenCalledWith({
+            ...request,
+            scope: {
+              workspaceId: scope.projectId,
+              worktreeId: scope.worktreeId,
+            },
+          });
+          expect(repository.getLifecycle(scope)).toBe('unloaded');
+        }
+      });
+    } finally {
+      rewrite.mockRestore();
+      route.mockRestore();
+    }
   });
 
   it('marketplace pruning treats discovery failure as best-effort and never admits or writes the scope', async () => {
@@ -2253,6 +2346,28 @@ describe('All projects accounts on this computer', () => {
         .spyOn(canopyCloud, 'resolveCanopyCloudCredentialContext')
         .mockImplementation(() => Promise.resolve(signedIn));
       reloads = jest.spyOn(windowSend, 'sendToAllWindows');
+      jest
+        .mocked(prepareScopeExclusionsInDaemon)
+        .mockReset()
+        .mockImplementation(
+          async ({ projectIds, scopeKey, serverKey, claimId }, accountId) => ({
+            projects: await Promise.all(
+              projectIds.map(async (projectId) => {
+                const previous = (await readWorkspaceConfig(projectId))
+                  .mcpScopeFills?.[accountId]?.[serverKey];
+                return {
+                  projectId,
+                  previous,
+                  stamp: {
+                    claimId,
+                    scopeKey,
+                    filled: previous?.filled ?? null,
+                  },
+                };
+              }),
+            ),
+          }),
+        );
       // Nothing carries over from another test's list.
       await mcpScopeAccountsRead(null);
       reloads.mockClear();
@@ -2525,7 +2640,18 @@ describe('All projects accounts on this computer', () => {
         projectIds: [PROJECT_ID],
         fresh: true,
       };
+      jest.mocked(readScopeProjectsInDaemon).mockResolvedValue({
+        projects: [{ projectId: PROJECT_ID, otherChoice: false }],
+      });
       const read = await readMcpScopeProjects(request);
+      expect(readScopeProjectsInDaemon).toHaveBeenCalledWith(
+        {
+          serverKey: SERVER,
+          scopeKey: 'personal',
+          projectIds: [PROJECT_ID],
+        },
+        'person-1',
+      );
       expect(read?.claim).toEqual({ ...old, usable: false });
       expect(await defaults()).toEqual([]);
 
@@ -2545,10 +2671,46 @@ describe('All projects accounts on this computer', () => {
         excludeMcpScopeClaimProjects({ ...leftOut, expectedClaimId: null }),
       ).rejects.toThrow('changed');
       expect(await stored()).toBeUndefined();
-      await excludeMcpScopeClaimProjects({
-        ...leftOut,
-        expectedClaimId: old.claimId,
+      expect(prepareScopeExclusionsInDaemon).not.toHaveBeenCalled();
+      const save = { ...leftOut, expectedClaimId: old.claimId };
+      jest
+        .mocked(prepareScopeExclusionsInDaemon)
+        .mockRejectedValueOnce(new Error('offline'));
+      await expect(excludeMcpScopeClaimProjects(save)).rejects.toThrow(
+        'offline',
+      );
+      expect(await stored()).toBeUndefined();
+      jest.mocked(prepareScopeExclusionsInDaemon).mockResolvedValueOnce({
+        projects: [
+          {
+            projectId: PROJECT_ID,
+            previous: {
+              claimId: old.claimId,
+              scopeKey: 'personal',
+              filled: null,
+            },
+            stamp: {
+              claimId: next.claimId,
+              scopeKey: 'personal',
+              filled: null,
+            },
+          },
+        ],
       });
+      await expect(excludeMcpScopeClaimProjects(save)).rejects.toThrow(
+        'A project changed',
+      );
+      expect(await stored()).toBeUndefined();
+      await excludeMcpScopeClaimProjects(save);
+      expect(prepareScopeExclusionsInDaemon).toHaveBeenLastCalledWith(
+        {
+          serverKey: SERVER,
+          scopeKey: 'personal',
+          projectIds: [PROJECT_ID],
+          claimId: next.claimId,
+        },
+        'person-1',
+      );
       expect(await stored()).toMatchObject({ claimId: next.claimId });
 
       // An older cloud lists no stored claims: the listed one is the scope's.

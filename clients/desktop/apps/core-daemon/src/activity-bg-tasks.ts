@@ -14,9 +14,13 @@ export interface DaemonActivityBgTasksOptions {
 }
 
 /**
- * Composes `core.activity.bgProcess.stop`, `core.activity.liveBgTasks.list`,
- * and `core.activity.taskOutput.read` for core-daemon (CAN-9912; desktop IPC
- * wiring follows #12932 agent-host flip).
+ * Composes the daemon's live background-task host for core-daemon (CAN-9912):
+ * `core.activity.bgProcess.stop`, `core.activity.liveBgTasks.list`,
+ * `core.activity.taskOutput.read`, and the peer-bound
+ * `core.activity.bgTasks.hostRequests` bridge. Without an in-process agent
+ * session host (`getHost` answers `undefined`, as on every build until #12932
+ * moves agent sessions here), the module asks the launching desktop's agent
+ * session host over that bridge.
  */
 export function createDaemonActivityBgTasksModule(
   options: DaemonActivityBgTasksOptions,

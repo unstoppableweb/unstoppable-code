@@ -57,6 +57,8 @@ import { OperationLedgerError, OperationLedgerRefusedError } from './errors';
 /** Worker instructions whose cancelled child keeps the result it reported. */
 const CANCELLED_OUTCOME_KINDS: ReadonlySet<string> = new Set([
   'worker.agent.helper.run',
+  // CAN-9907: core-daemon's helper dispatch, recorded under its own kind.
+  'worker.agent.helper.daemonRun',
   'worker.agent.signIn.run',
   'worker.agent.subagent.run',
   'worker.agent.turn.run',
@@ -75,6 +77,8 @@ export const OPERATION_LEDGER_EVENTS_PAGE_MAX = 500;
  */
 export const OPERATION_LEDGER_PRUNABLE_ROOT_KINDS: readonly string[] = [
   'core.helper.run',
+  // CAN-9907: core-daemon's helper runs, recorded the same way.
+  'core.helper.daemonRun',
 ];
 export const OPERATION_LEDGER_IDENTITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
 

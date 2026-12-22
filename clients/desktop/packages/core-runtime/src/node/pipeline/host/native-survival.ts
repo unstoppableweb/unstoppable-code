@@ -183,6 +183,46 @@ function reference(
 }
 
 /**
+ * Desktop can snapshot a clean Claude profile before discovery initializes
+ * it (CAN-9912). Run the bootstrap and, only when it created the profile,
+ * advance that one live connection projection: re-read it through the same
+ * no-MCP check, then revalidate every fact. False declines the run
+ * (`daemon-facts`). A bootstrap that created nothing still revalidates, so a
+ * late write is caught here.
+ */
+export async function advanceBootstrappedClaudeProfile(input: {
+  readonly bootstrapClaude: (
+    home: string,
+    configDir: string | undefined,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly roots: Readonly<Record<WorkerPipelineSetupFact['root'], string>>;
+  readonly facts: ReadonlyMap<string, WorkerPipelineSetupFact>;
+  readonly liveVersions: Map<string, string>;
+  readonly operatingSystem: PlatformOperatingSystem | null;
+  readonly signal: AbortSignal;
+  readonly current: () => Promise<boolean>;
+}): Promise<boolean> {
+  const configDir = input.environment.CLAUDE_CONFIG_DIR
+    ? input.roots['claude-config']
+    : undefined;
+  const root = configDir ? 'claude-config' : 'home';
+  const profile = input.facts.get(`${root}:.claude.json:claude-connections`);
+  if (!profile) return false;
+  if (await input.bootstrapClaude(input.roots.home, configDir, input.signal)) {
+    const version = await readPipelineSetupFactVersion(
+      input.roots[root],
+      profile,
+      input.operatingSystem,
+    );
+    if (!version) return false;
+    input.liveVersions.set(profile.id, version);
+  }
+  return !input.signal.aborted && (await input.current());
+}
+
+/**
  * Production admission: route observations are frozen at launch, while content
  * is independently re-digested here before every owner-less lease use. The app
  * remains current authority while connected; this grants no writer custody.
@@ -202,6 +242,11 @@ export async function prepareNativePipelineSurvival(
   managed?: ManagedPipelineOwnerPorts & {
     readonly onBlockers?: (blockers: readonly SurvivalBlockerCode[]) => void;
   },
+  bootstrapClaude?: (
+    home: string,
+    configDir: string | undefined,
+    signal: AbortSignal,
+  ) => Promise<boolean>,
 ): Promise<PipelineOwnerRunAuthority | undefined> {
   const decline = (reason: WorkerPipelineSetupFailure): undefined => {
     onDecline?.(reason);
@@ -348,6 +393,24 @@ export async function prepareNativePipelineSurvival(
     return !closed;
   };
   if (!(await current()) || signal.aborted || setup.facts.length > 255)
+    return decline('daemon-facts');
+  if (
+    bootstrapClaude &&
+    evidence.routes.some(
+      (route) =>
+        route.harness === 'claude' && route.effectiveRoute === 'native',
+    ) &&
+    !(await advanceBootstrappedClaudeProfile({
+      bootstrapClaude,
+      environment,
+      roots,
+      facts,
+      liveVersions,
+      operatingSystem,
+      signal,
+      current,
+    }))
+  )
     return decline('daemon-facts');
   if (aliases.length) {
     const store = await readLocalPipelineAgentStore(roots.data).catch(

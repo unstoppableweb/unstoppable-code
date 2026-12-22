@@ -1,10 +1,15 @@
 import { pipelineStartFailedError } from '@canopy/core-runtime/node/pipeline';
+import { getStoredPipelinePathWithSource } from '@canopy/execution-engine/pipelines/store-read';
+import { savedUserChildWorkflowId } from './saved-child-workflow';
 import { pipelineContextResources } from '@canopy/desktop-shared/node/background-execution-context';
 import { classifyDaemonPipeline } from '@canopy/execution-engine/node/pipelines/daemon-eligibility';
 import { resolveChildPipeline } from '@canopy/execution-engine/node/pipelines/executor/child-pipeline-resolver';
 import { MAX_NESTED_STEP_DEPTH } from '@canopy/execution-engine/node/pipelines/executor/nesting-limit';
 import type { ExecutionOptions } from '@canopy/execution-engine/node/pipelines/executor/types';
-import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
+import type {
+  Pipeline,
+  PipelinePreferenceLocator,
+} from '@canopy/execution-engine/types/pipeline';
 import {
   WorkerPipelineHostLaunchSchema,
   type WorkerPipelineHostLaunch,
@@ -151,6 +156,12 @@ export async function checkDesktopPipelineChildren(
           executionContext,
         );
       }
+      // CAN-9910: a rollback can hold a saved workflow while its parent
+      // runs, and only the app checks the hold as a child starts; a run with
+      // one, by ID or by its saved file, stays in the app, as does a child
+      // whose stored source could not be read.
+      if (await keepsChildInApp(child.pipelineId, child.preferenceLocator))
+        return false;
       if (
         child.pipeline.model_aliases?.length ||
         child.pipeline.plugin_collections?.length
@@ -190,4 +201,27 @@ export async function checkDesktopPipelineChildren(
   return (await visit(pipeline, options, options.depth ?? 0))
     ? { eligible: true, requiresNodeRuntime }
     : { eligible: false };
+}
+
+/**
+ * CAN-9910: whether a child stays in the app for the rollback-hold check: a
+ * saved user workflow, named by ID or by its saved file, or one whose stored
+ * source lookup failed for any reason other than not finding it.
+ */
+async function keepsChildInApp(
+  pipelineId: string,
+  preferenceLocator?: PipelinePreferenceLocator,
+): Promise<boolean> {
+  try {
+    if (
+      (await savedUserChildWorkflowId(pipelineId, preferenceLocator)) !==
+      undefined
+    )
+      return true;
+  } catch {
+    return true;
+  }
+  if (preferenceLocator?.type === 'file') return false;
+  const lookup = getStoredPipelinePathWithSource(pipelineId);
+  return !lookup.success && !lookup.error?.startsWith('Workflow not found:');
 }

@@ -74,16 +74,27 @@ jest.mock('../../ipc/standalone-chat', () => ({
 jest.mock('../../ipc/work-entries', () => ({
   assertWorkEntryWorkspace: (projectId: string): string => projectId,
 }));
+const mockReadMcpIndex = jest.fn<Promise<object>, []>();
 jest.mock('../../ipc/mcp-servers', () => ({
-  readMcpServersIndexForPresentation: (): Promise<object> =>
-    Promise.resolve({ servers: [] }),
+  readMcpServersIndexForPresentation: (): Promise<object> => mockReadMcpIndex(),
 }));
 jest.mock('../../plugins/plugin-service', () => ({
   loadMarketplacesForPresentation: (): Promise<object> =>
     Promise.resolve({ success: true, data: { marketplaces: [] } }),
 }));
+const mockSkill = { sourceId: 'user', name: 'review', description: 'Reviews' };
 jest.mock('../../skills/skill-service', () => ({
-  loadSkills: (): object => ({ success: true, data: [] }),
+  loadSkills: (): object => ({ success: true, data: [mockSkill] }),
+}));
+jest.mock('../../skills/skill-install-context', () => ({
+  annotateSharedSkillInstalls: <T>(rows: T[]): Promise<T[]> =>
+    Promise.resolve(rows),
+  filterStoredSkillContexts: <T>(rows: T[]): Promise<T[]> =>
+    Promise.resolve(rows),
+}));
+jest.mock('../../collections/collection-store', () => ({
+  readCollectionIndex: (): Promise<object> =>
+    Promise.resolve({ collections: [] }),
 }));
 import type * as AgentSessionModule from '@canopy/core-runtime/node/agent/session';
 jest.mock('@canopy/core-runtime/node/agent/session', () => ({
@@ -134,6 +145,7 @@ import {
   mainAdvisorChatReadHost,
   resolvePipelineAssistantTarget,
 } from '../advisor-chat-read-host';
+import { dispatchAdvisorChatRead } from '../advisor-chat-reads';
 
 function host(): ReturnType<typeof mainAdvisorChatReadHost> {
   return mainAdvisorChatReadHost({
@@ -156,6 +168,7 @@ beforeEach(() => {
   mockResolveWorkflowScope.mockClear();
   mockListWorkflowScopes.mockReset();
   mockWorkflowTabs.mockReset();
+  mockReadMcpIndex.mockReset().mockResolvedValue({ servers: [] });
 });
 
 describe('App Advisor chat read host (CAN-5999)', () => {
@@ -452,5 +465,45 @@ describe('App Advisor chat read host (CAN-5999)', () => {
       ['list', caller, 'prompt', 'cw'],
       ['attachments', caller, 'cw', 'home'],
     ]);
+  });
+
+  it('lists skills, plugins and collections without the MCP read, which an outage refuses (CAN-10242)', async () => {
+    mockReadMcpIndex.mockRejectedValue(new Error('daemon outage'));
+    const listed = [
+      ['skill', [{ kind: 'skill', key: 'user/review' }]],
+      ['plugin', []],
+      ['collection', []],
+    ] as const;
+    for (const [kind, rows] of listed) {
+      await expect(
+        dispatchAdvisorChatRead(
+          { type: 'worktree-chat.list_plugins', kind },
+          host(),
+          kind,
+        ),
+      ).resolves.toMatchObject({
+        ok: true,
+        result: { kind, totalMatches: rows.length, rows },
+      });
+    }
+    expect(mockReadMcpIndex).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unfiltered or MCP plugin list with the MCP read’s refusal, never a list without MCP (CAN-10242)', async () => {
+    mockReadMcpIndex.mockRejectedValue(new Error('daemon outage'));
+    for (const kind of [undefined, 'mcp'] as const) {
+      await expect(
+        dispatchAdvisorChatRead(
+          { type: 'worktree-chat.list_plugins', ...(kind ? { kind } : {}) },
+          host(),
+          String(kind),
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        error: { code: 'execution_failed', message: 'daemon outage' },
+        requestId: String(kind),
+      });
+    }
+    expect(mockReadMcpIndex).toHaveBeenCalledTimes(2);
   });
 });

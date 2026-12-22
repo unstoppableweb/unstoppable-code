@@ -16,7 +16,11 @@ import {
   type PreferencesData,
 } from '../../types';
 import { clampUiScale } from '../../lib/ui-scale';
-import { normalizeSidebarSectionLayout } from '@canopy/protocol/sidebar';
+import {
+  normalizeSidebarBotOrder,
+  normalizeSidebarPinnedChatOrder,
+  normalizeSidebarSectionLayout,
+} from '@canopy/protocol/sidebar';
 import { DEFAULT_CLIENT_LOCAL_PREFERENCES } from './defaults';
 import {
   isColorMode,
@@ -53,6 +57,10 @@ export function normalizeClientLocalPreferences(
   const sidebarSectionLayout = normalizeSidebarSectionLayout(
     data?.sidebarSectionLayout,
   );
+  const sidebarPinnedChatOrder = normalizeSidebarPinnedChatOrder(
+    data?.sidebarPinnedChatOrder,
+  );
+  const sidebarBotOrder = normalizeSidebarBotOrder(data?.sidebarBotOrder);
   return {
     windowBounds: normalizeWindowBounds(data?.windowBounds),
     windowMaximized:
@@ -113,6 +121,11 @@ export function normalizeClientLocalPreferences(
     // Optional: only persisted once the user customizes the sections
     // (absent = the default order with every section shown).
     ...(sidebarSectionLayout === null ? {} : { sidebarSectionLayout }),
+    ...(sidebarPinnedChatOrder === null ? {} : { sidebarPinnedChatOrder }),
+    // Optional: only persisted once the person drags a Bot (CAN-10632).
+    ...(sidebarBotOrder.length === 0
+      ? {}
+      : { sidebarBotOrder: [...sidebarBotOrder] }),
     worktreePanelPercent: layout.worktreePanelPercent,
     kanbanWorktreePanelPercent: layout.kanbanWorktreePanelPercent,
     activityPanelExpanded:

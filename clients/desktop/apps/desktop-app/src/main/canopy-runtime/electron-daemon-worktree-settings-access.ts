@@ -63,10 +63,12 @@ async function session(): Promise<DaemonWorktreeSettingsClient> {
     interfaceKind: 'desktop',
     grants: [
       'core.worktree.write',
+      'core.workEntry.write',
       'core.sidebar.write',
       'core.workspace.write',
       'core.workspace.retention.write',
       'core.workspace.cowork.write',
+      'core.workspace.repository.write',
     ],
   };
   return (await getElectronDaemonConnections().get(caller, owner.signal))
@@ -88,6 +90,15 @@ export function afterSave({
   workspaceId,
   mayChangePluginDefaults,
 }: DaemonWorktreeSettingsSave): Promise<void> {
+  if (operation === 'core.workspace.create' && workspaceId) {
+    markDesktopW5ReadCacheDirty([
+      { kind: 'index' },
+      { kind: 'manifest', workspaceId },
+      { kind: 'worktrees', workspaceId },
+    ]);
+    scheduleDesktopStructureChanged('structural.workspace-metadata');
+    return Promise.resolve();
+  }
   // A Cowork create (CAN-9912 L6 S2): the index re-capture finds its manifest.
   if (operation === 'core.workspace.create') {
     markDesktopW5ReadCacheDirty([{ kind: 'index' }]);

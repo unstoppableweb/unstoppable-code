@@ -1,3 +1,4 @@
+import { registerDaemonClaudeTerminalHookRouteGolden } from '../../terminal/__tests__/daemon-claude-terminal-hook-route-suite';
 import {
   OperationLedgerError,
   RemoteOperationService,
@@ -306,3 +307,7 @@ describe('a scheduled run waits for the background service to take admissions (C
 
 registerSkillShareNudgeClientSuite();
 registerSkillSuggestionClientSuite();
+
+// Kept out of main-terminal-routing.golden.test.ts: with this suite added, that
+// file's Jest worker ran out of memory.
+registerDaemonClaudeTerminalHookRouteGolden();

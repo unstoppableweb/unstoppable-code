@@ -274,7 +274,9 @@ export function ownedPipelineAuthority(
 
 /** What the grant check reads; injected in tests. */
 export interface NativeGrantRunFacts {
-  metadata: (pipelineId: string) => PipelineLocalMetadata;
+  metadata: (
+    pipelineId: string,
+  ) => PipelineLocalMetadata | Promise<PipelineLocalMetadata | undefined>;
   /** The stored user pipeline as it is now. */
   stored: (
     pipelineId: string,
@@ -307,7 +309,7 @@ export interface NativeGrantRunFacts {
 async function defaultFacts(): Promise<NativeGrantRunFacts> {
   const { getDataDir } = await import('../lib/paths');
   const [
-    { readPipelineLocalMetadata },
+    { readUserPipelineMetadata },
     { getStoredPipelineBySource },
     { loadExecutionState },
     { normalizePipeline },
@@ -324,12 +326,7 @@ async function defaultFacts(): Promise<NativeGrantRunFacts> {
     import('./workflow-schedules'),
   ]);
   return {
-    metadata: (pipelineId) =>
-      readPipelineLocalMetadata({
-        type: 'stored',
-        source: 'user',
-        value: pipelineId,
-      }),
+    metadata: readUserPipelineMetadata,
     stored: (pipelineId) => {
       const read = getStoredPipelineBySource('user', pipelineId);
       return read.success && read.data
@@ -401,7 +398,8 @@ export async function resolvePipelineNativeGrant(
     return undefined;
   try {
     const read: NativeGrantRunFacts = { ...(await defaultFacts()), ...facts };
-    const metadata = read.metadata(pipelineId);
+    const metadata = await read.metadata(pipelineId);
+    if (!metadata) return undefined;
     const grant = metadata.nativeGrant;
     if (grant === undefined || metadata.agentAuthor === undefined)
       return undefined;

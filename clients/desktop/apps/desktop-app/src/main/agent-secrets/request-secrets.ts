@@ -1,7 +1,13 @@
+import {
+  declineInBroker,
+  SecretBrokerError,
+  secretForm,
+  submitToBroker,
+} from './daemon-broker';
+import { rejectRequest, resolveRequest } from '../mcp/pending-requests';
 import { randomUUID } from 'node:crypto';
 import { settleAmbientSecretEnv } from './ambient-env';
 import {
-  AGENT_SECRET_VALUE_MAX_LENGTH,
   type RequestSecretsInput,
   type RequestSecretsResult,
   type RequestSecretsStatus,
@@ -315,6 +321,7 @@ function answeredFrom(options: SecretRequestAnswerOptions): {
 const ENDED = 'This request is no longer waiting.';
 const UNREACHABLE = "Couldn't reach this chat. Try again.";
 const ANSWERED = 'This request was already answered.';
+const CHECK_SECRETS = 'Check the secrets and try again.';
 
 type ClosedReason = 'ended' | 'answered';
 
@@ -336,9 +343,24 @@ async function pendingSecretRequest(requestId: string): Promise<
     }
   | { error: string; reason?: ClosedReason }
 > {
+  const form = secretForm(requestId);
+  if (!form) return { error: ENDED, reason: 'ended' };
+  if (form.answered) return { error: ANSWERED, reason: 'answered' };
+  if (form.daemonScope)
+    return {
+      scope: form.binding.scope,
+      request: form.request,
+      questionText: form.questionText,
+    };
   const live = chatQuestionScope(requestId);
   const port = getChatStateCommandPort();
-  if (!live) return { error: ENDED, reason: 'ended' };
+  if (
+    !live ||
+    live.workspaceId !== form.binding.scope.projectId ||
+    live.worktreeId !== form.binding.scope.worktreeId ||
+    live.chatId !== form.binding.scope.chatId
+  )
+    return { error: ENDED, reason: 'ended' };
   if (!port) return { error: UNREACHABLE };
   const scope: ChatSecretScope = {
     projectId: live.workspaceId,
@@ -370,39 +392,6 @@ async function pendingSecretRequest(requestId: string): Promise<
   };
 }
 
-function validateSubmission(
-  request: McpSecretRequest,
-  submission: SecretRequestSubmitRequest,
-  held: ReadonlySet<string>,
-): string | undefined {
-  const requested = new Map(request.secrets.map((s) => [s.name, s]));
-  const entered = Object.keys(submission.values);
-  for (const name of entered) {
-    if (!requested.has(name))
-      return 'A value names a secret this request did not ask for.';
-    const value = submission.values[name];
-    if (typeof value !== 'string' || value.trim().length === 0)
-      return 'A secret value is empty.';
-    if (value.length > AGENT_SECRET_VALUE_MAX_LENGTH)
-      return `A secret value is longer than ${AGENT_SECRET_VALUE_MAX_LENGTH} characters.`;
-  }
-  for (const name of submission.useHeld) {
-    if (!requested.has(name) || !held.has(name))
-      return "This chat doesn't hold a value for one of the kept secrets.";
-    if (Object.prototype.hasOwnProperty.call(submission.values, name))
-      return 'A secret is both entered and kept.';
-  }
-  for (const secret of request.secrets) {
-    if (
-      secret.required !== false &&
-      !Object.prototype.hasOwnProperty.call(submission.values, secret.name) &&
-      !submission.useHeld.includes(secret.name)
-    )
-      return `Enter ${secret.label ?? secret.name} before providing.`;
-  }
-  return undefined;
-}
-
 async function settle(
   requestId: string,
   scope: ChatSecretScope,
@@ -411,6 +400,16 @@ async function settle(
   /** Aborted when the caller stops waiting: the observer goes with it. */
   signal?: AbortSignal,
 ): Promise<'applied' | 'refused' | 'unavailable'> {
+  const answers = [
+    {
+      questionId: 'secret-request',
+      question: questionText,
+      selectedOptions: [],
+      freeformText: JSON.stringify(outcome),
+    },
+  ];
+  if (secretForm(requestId)?.daemonScope)
+    return resolveRequest(requestId, answers) ? 'applied' : 'refused';
   // The answer command resolves the wait as it commits. The wait can time
   // out between the open check and that commit; the command still applies,
   // but the agent got the expired result, so only a wait settled as
@@ -430,14 +429,7 @@ async function settle(
     questionId: requestId,
     response: {
       kind: 'answer',
-      answers: [
-        {
-          questionId: 'secret-request',
-          question: questionText,
-          selectedOptions: [],
-          freeformText: JSON.stringify(outcome),
-        },
-      ],
+      answers,
     },
     commandId: randomUUID(),
     executionOptions: { answeredByPerson: true, secretRequestSettlement: true },
@@ -464,54 +456,66 @@ export async function submitSecretRequest(
     if ('error' in pending) return refused(pending.error, pending.reason);
     const { scope, request, questionText } = pending;
     const store = getChatSecretStore();
+    const revision = store.valuesRevision(scope);
     const held = new Set(
       await store.heldNames(
         scope,
         request.secrets.map((s) => s.name),
       ),
     );
-    const invalid = validateSubmission(request, submission, held);
-    if (invalid !== undefined) return refused(invalid);
     if (!getDesktopChatWaits().isOpen(requestId))
       return refused(ENDED, 'ended');
-    const entered = Object.keys(submission.values);
-    // Stored before the agent resumes, so its next command can use them.
+    // Once the ticket is redeemed the same wait can never deliver twice.
+    // On a native failure end that wait so the tool can ask afresh.
+    const endDelivery = (): SecretRequestSettleResponse => {
+      if (getDesktopChatWaits().isOpen(requestId))
+        rejectRequest(requestId, 'ask_user_cancelled');
+      return refused(ENDED, 'ended');
+    };
+    let delivery: Awaited<ReturnType<typeof submitToBroker>>;
+    try {
+      delivery = await submitToBroker(submission, scope, [...held]);
+    } catch (error) {
+      if (!(error instanceof SecretBrokerError)) return refused(UNREACHABLE);
+      if (error.failure === 'invalid') return refused(CHECK_SECRETS);
+      // The broker lost this form (its lease ended or the daemon restarted),
+      // or a `take` whose reply was lost may have redeemed the answer: no
+      // answer can land on this wait again, so it ends and the tool may ask
+      // afresh. A submit the daemon didn't answer stays open: a retry
+      // replaces an answer it staged but never handed over.
+      if (error.failure === 'refused' || error.taking) return endDelivery();
+      return refused(UNREACHABLE);
+    }
+    if (
+      !getDesktopChatWaits().isOpen(requestId) ||
+      revision !== store.valuesRevision(scope)
+    )
+      return endDelivery();
     let undo: () => Promise<void>;
     try {
-      // Kept as the form said when it opened: a session-only request stays
-      // in memory even if secure storage has come back since.
-      undo = await store.put(scope, submission.values, {
-        sessionOnly: request.storage === 'session',
+      undo = await store.put(scope, delivery.values, {
+        sessionOnly: delivery.sessionOnly,
       });
     } catch {
-      return refused("Couldn't store the secrets. Try again.");
+      return endDelivery();
     }
-    // In Full access the chat's own commands get them too: the values file
-    // is rewritten before the agent resumes, so its next command has them.
-    await settleAmbientSecretEnv(scope);
-    const outcome: McpSecretRequestOutcome = {
-      action: 'provide',
-      secrets: request.secrets.map((secret) =>
-        entered.includes(secret.name)
-          ? { name: secret.name, state: 'provided', source: 'entered' }
-          : submission.useHeld.includes(secret.name)
-            ? { name: secret.name, state: 'provided', source: 'chat' }
-            : { name: secret.name, state: 'skipped' },
-      ),
-    };
-    const settled = await settle(requestId, scope, questionText, outcome);
-    if (settled !== 'applied') {
-      // The agent never got these: restore what the chat held before.
-      // A failed write keeps the undo in memory; the next write retries it.
-      await undo().catch(() => {
-        logMainProcessWarn(
-          "[agent-secrets] Couldn't write back a refused secret submission",
-        );
-      });
-      return settled === 'unavailable'
-        ? refused(UNREACHABLE)
-        : refused(ENDED, 'ended');
+    let outcome: McpSecretRequestOutcome;
+    try {
+      await settleAmbientSecretEnv(scope);
+      outcome = await delivery.commit();
+      const settled = await settle(requestId, scope, questionText, outcome);
+      if (settled !== 'applied') {
+        await undo().catch(() => undefined);
+        await settleAmbientSecretEnv(scope);
+        return endDelivery();
+      }
+    } catch {
+      await undo().catch(() => undefined);
+      await settleAmbientSecretEnv(scope);
+      return endDelivery();
     }
+    const form = secretForm(requestId);
+    if (form) form.answered = true;
     const sources: Record<string, 'entered' | 'chat'> = {};
     for (const entry of outcome.secrets)
       if (entry.state === 'provided' && entry.source)
@@ -525,18 +529,21 @@ export async function submitSecretRequest(
       ...answeredFrom(options),
     });
     return { accepted: true };
+  } catch {
+    return refused(UNREACHABLE);
   } finally {
     endSettlingSecretRequest(requestId);
   }
 }
 
 /**
- * How long a decline waits on the chat state before it ends the wait itself:
+ * How long a decline waits on the broker and chat state together:
  * settling normally takes milliseconds, and a stuck read or commit must not
  * leave the person with Stop as the only way out.
  */
 export const SECRET_REQUEST_DECLINE_SETTLE_MS = 10_000;
 
+const declines = new Map<string, AbortController>();
 const ALREADY_ANSWERING = 'This request is already being answered.';
 
 /** `secretRequest.decline`: settles the wait as declined. */
@@ -544,42 +551,42 @@ export async function declineSecretRequest(
   requestId: string,
   options: SecretRequestAnswerOptions = {},
 ): Promise<SecretRequestSettleResponse> {
+  if (secretForm(requestId)?.answered) return refused(ANSWERED, 'answered');
   const began = beginSettlingSecretRequest(requestId, 'decline');
   if (began === 'stopping') return refused(ENDED, 'ended');
-  // An earlier decline is still settling, so its chat state is stuck: this
-  // one ends the wait. A submission settling first still wins.
-  if (began === 'declining')
-    return declineThroughWait(requestId, options, ALREADY_ANSWERING);
+  if (began === 'declining') {
+    // No values are at stake. End the wait even if the first RPC is stuck.
+    const result = declineThroughWait(requestId, options, ALREADY_ANSWERING);
+    if (result.accepted) declines.get(requestId)?.abort();
+    return result;
+  }
   if (began === 'busy') return refused(ALREADY_ANSWERING);
-  // Ended once: by the settlement, or when it is stuck, by the fallback,
-  // so a late settlement never releases a later answer's hold.
-  let held = true;
-  const release = (): void => {
-    if (held) endSettlingSecretRequest(requestId);
-    held = false;
-  };
+
   const attempt = new AbortController();
-  const settling = settleDecline(requestId, options, attempt.signal).finally(
-    release,
-  );
+  declines.set(requestId, attempt);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const stuck = new Promise<'stuck'>((resolve) => {
+  const fallback = new Promise<SecretRequestSettleResponse>((resolve) => {
     timer = setTimeout(
-      () => resolve('stuck'),
+      () => resolve(declineThroughWait(requestId, options, UNREACHABLE)),
       SECRET_REQUEST_DECLINE_SETTLE_MS,
+    );
+    attempt.signal.addEventListener(
+      'abort',
+      () => resolve(refused(ENDED, 'ended')),
+      { once: true },
     );
   });
   try {
-    const outcome = await Promise.race([settling, stuck]);
-    if (outcome !== 'stuck') return outcome;
+    return await Promise.race([
+      settleDecline(requestId, options, attempt.signal),
+      fallback,
+    ]);
   } finally {
     clearTimeout(timer);
+    attempt.abort();
+    declines.delete(requestId);
+    endSettlingSecretRequest(requestId);
   }
-  // The late settlement finds the wait closed and commits nothing.
-  attempt.abort();
-  const outcome = declineThroughWait(requestId, options, UNREACHABLE);
-  release();
-  return outcome;
 }
 
 async function settleDecline(
@@ -587,6 +594,10 @@ async function settleDecline(
   options: SecretRequestAnswerOptions,
   signal: AbortSignal,
 ): Promise<SecretRequestSettleResponse> {
+  const outcome = await declineInBroker(requestId).catch(() => undefined);
+  if (signal.aborted || !getDesktopChatWaits().isOpen(requestId))
+    return refused(ENDED, 'ended');
+  if (!outcome) return declineThroughWait(requestId, options, UNREACHABLE);
   const pending = await pendingSecretRequest(requestId);
   // The fallback already ended this attempt: a late read answers nothing.
   if (signal.aborted) return refused(ENDED, 'ended');
@@ -598,15 +609,10 @@ async function settleDecline(
     requestId,
     pending.scope,
     pending.questionText,
-    {
-      action: 'decline',
-      secrets: pending.request.secrets.map((secret) => ({
-        name: secret.name,
-        state: 'skipped',
-      })),
-    },
+    outcome,
     signal,
   );
+  if (signal.aborted) return refused(ENDED, 'ended');
   if (settled === 'unavailable')
     return declineThroughWait(requestId, options, UNREACHABLE);
   if (settled !== 'applied') return refused(ENDED, 'ended');

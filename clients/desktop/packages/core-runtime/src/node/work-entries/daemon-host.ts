@@ -27,6 +27,7 @@ import {
 } from '../sidebar-groups/sidecar-store';
 import { isErrnoException } from '../type-guards';
 import { parseWorkEntriesFile, type WorkEntryRegistryCodecRow } from './codec';
+import { createWorkEntryFullUpdateHandler } from './daemon-lifecycle-writes';
 import { streamWorkEntriesForSidebarGroups } from './streaming-sidebar-projection';
 import { workEntryProjectDeletedError } from './registry';
 import {
@@ -44,12 +45,12 @@ import {
   type WorkEntryRepository,
 } from './repository';
 
-// core-daemon's Work Entry reorder and pin for the proven peer (CAN-9912 L6
+// core-daemon's Work Entry reorder and update for the proven peer (CAN-9912 L6
 // W5) and the Cowork Auto Delete baseline (CAN-10387): a co-writer beside
 // main, under the registry lockfile and retired marker. Its read-only list
 // reads the same file without the lock, as main does: every install is an
-// atomic rename. A title or status update stays in main, under the
-// runtime-start reservation and the archive lock.
+// atomic rename. Main holds the runtime-start reservation and archive lock
+// across a title or status update.
 
 export const W5_HOSTED_WORK_ENTRY_OPERATIONS = [
   'core.workEntry.reorder',
@@ -84,6 +85,7 @@ export interface W5WorkEntryHostOptions extends W5WorkEntryHostDeps {
   orderGroups(state: {
     groups: SidebarItemGroup[];
     order: string[];
+    pinnedIds?: ReadonlySet<string>;
   }): SidebarItemGroup[];
 }
 
@@ -92,24 +94,6 @@ const orMissing = <T>(read: Promise<T>, missing: T): Promise<T> =>
     if (isErrnoException(error) && error.code === 'ENOENT') return missing;
     throw error;
   });
-
-/**
- * Refuses a pin past its deadline: the call's signal, or the clock against
- * the absolute deadline, as the signal's timer may run late.
- */
-export function assertPinInTime(
-  call: { signal: AbortSignal; deadlineAt?: string } | undefined,
-  now = Date.now(),
-): void {
-  const deadline =
-    call?.deadlineAt === undefined ? Number.NaN : Date.parse(call.deadlineAt);
-  if (call?.signal.aborted || now >= deadline)
-    throw new CanopyOperationError({
-      kind: 'deadline_exceeded',
-      message: 'The pin ran out of time before its write.',
-      retry: { kind: 'same_idempotency_key' },
-    });
-}
 
 /** A list refusal, typed; main then reads the registry itself. */
 function listRefusal(error: unknown): never {
@@ -160,6 +144,17 @@ export interface W5WorkEntryHost {
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<readonly SidebarGroupWorkEntryRow[]>;
+  /**
+   * Main's `removeUnstartedWorkEntry`: removes only the matching incarnation
+   * when `isEmpty()` confirms the entry's chat scope holds no live or archived
+   * chats, under the registry lock and retired marker (CAN-9912 L6).
+   */
+  removeIfUnstarted(
+    workspaceId: string,
+    entryId: string,
+    createdAt: string,
+    options: { readonly isEmpty: () => Promise<boolean> },
+  ): Promise<boolean>;
 }
 
 export function createW5WorkEntryHost(
@@ -228,6 +223,15 @@ export function createW5WorkEntryHost(
     requireAppliedInventory: () => Promise.resolve(),
     stackUnits: () => [],
   });
+  // The work_entries row must still name the daemon a co-writer.
+  const assertWriteAdmitted = (): void => {
+    const row = ROWS.find(({ id }) => id === 'work_entries');
+    if (
+      !row?.currentWriters.includes('daemon') ||
+      !row.admittedWriters?.includes(MODULE)
+    )
+      throw new Error('core-daemon is not an admitted Work Entry writer');
+  };
   const repository: WorkEntryRepository<WorkEntryRegistryCodecRow> =
     createWorkEntryRepository({
       registryPath,
@@ -254,15 +258,7 @@ export function createW5WorkEntryHost(
         serialize: (file) => JSON.stringify(file, null, 2),
       },
       reconciler: () => reconcilers.workEntries,
-      // The work_entries row must still name the daemon a co-writer.
-      assertWriter: () => {
-        const row = ROWS.find(({ id }) => id === 'work_entries');
-        if (
-          !row?.currentWriters.includes('daemon') ||
-          !row.admittedWriters?.includes(MODULE)
-        )
-          throw new Error('core-daemon is not an admitted Work Entry writer');
-      },
+      assertWriter: assertWriteAdmitted,
       async lock(workspaceId, work) {
         try {
           await guard(registryPath(workspaceId));
@@ -317,57 +313,23 @@ export function createW5WorkEntryHost(
       repository.reorderWithRevision(workspaceId, entryIds, reorderOptions),
     assertWritableScope: unserved,
     delete: unserved,
-    // Main's pin-only `updateWorkEntryWithoutActivity`, key order included:
-    // one registry write, no activity watermark. A missing row (or registry)
-    // writes nothing, and so does a call past its deadline once it holds the
-    // lock: main's settle window ends after that deadline.
-    update: (workspaceId, entryId, { pinned }, call) =>
-      repository.transact(workspaceId, async (tx) => {
-        const file = await tx.read();
-        let updated = false;
-        const entries = file.entries.map((entry) => {
-          if (entry.id !== entryId) return entry;
-          updated = true;
-          const next: WorkEntryRegistryCodecRow = {
-            ...entry,
-            hasUserChanges: true,
-          };
-          if (pinned === true) next.pinned = true;
-          else delete next.pinned;
-          return next;
-        });
-        if (!updated) return false;
-        // Before the write and again before the rename and each retry: an
-        // expired pin installs nothing, and its group change rolls back.
-        const assertCanCommit = (): void => assertPinInTime(call);
-        assertCanCommit();
-        await tx.write({ ...file, entries }, { assertCanCommit });
-        return true;
-      }),
+    update: unserved,
     isRetired: async (workspaceId) => (await liveness(workspaceId)) === false,
     // Electron main signals its list after the daemon answers.
     onListChanged: () => undefined,
   };
-  const { 'core.workEntry.reorder': reorder, 'core.workEntry.update': update } =
+  const { 'core.workEntry.reorder': reorder } =
     createWorkEntryLifecycleHandlers(host);
   return {
     handlers: {
       'core.workEntry.reorder': reorder,
-      // A pin only. A title or status is refused before the key is taken.
-      'core.workEntry.update': async (params, context) => {
-        if (
-          params.pinned === undefined ||
-          params.title !== undefined ||
-          params.status !== undefined
-        )
-          throw new CanopyOperationError({
-            kind: 'failed_precondition',
-            message:
-              'core-daemon updates only a Work Entry pin; Electron main updates its title and status.',
-            retry: { kind: 'never' },
-          });
-        return update(params, context);
-      },
+      // One W5 registration and replay table for every patch, including pins.
+      'core.workEntry.update': createWorkEntryFullUpdateHandler({
+        repository,
+        assertWriteAdmitted,
+        resolveWorkspace: (workspaceId) => host.resolveWorkspace(workspaceId),
+        isRetired: (workspaceId) => host.isRetired(workspaceId),
+      }),
       // A missing registry lists empty; an unreadable one refuses.
       async 'core.workEntry.list'({ workspaceId }) {
         const read = await host
@@ -408,5 +370,9 @@ export function createW5WorkEntryHost(
     },
     readEntries: (workspaceId, signal) =>
       streamWorkEntriesForSidebarGroups(registryPath(workspaceId), signal),
+    removeIfUnstarted: (workspaceId, entryId, createdAt, removeOptions) =>
+      repository.removeIfUnstarted(workspaceId, entryId, createdAt, {
+        isEmpty: removeOptions.isEmpty,
+      }),
   };
 }

@@ -36,8 +36,17 @@ import {
 } from '@canopy/protocol/canopy-core/core/bots/record';
 import {
   BOT_WORK_AT_ONCE_DEFAULT,
+  BotActiveHoursSchema,
+  DEFAULT_BOT_ACTIVE_HOURS,
+  DEFAULT_BOT_SUGGESTIONS_PER_DAY,
+  defaultBotActiveHours,
   normalizeBotWorkAtOnce,
+  type BotActiveHours,
+  type BotCheckInsSetting,
+  type BotSuggestionsPerDay,
+  type BotSettingsSaveParams,
   type BotSharedUpdateState,
+  type BotTriggersGetResult,
   type BotWorkAtOnce,
 } from '@canopy/protocol/canopy-core';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
@@ -222,6 +231,10 @@ export interface BotHomeService {
   customBotFolder(botId: BotId): string;
   customBotHomeDir(botId: BotId): string;
   customBotSettingsFilePath(botId: BotId): string;
+  /** CAN-10646: the default Bot's own Bot settings, beside the Orchestrator's. */
+  defaultBotSettingsFilePath(): string;
+  /** CAN-10646: the default Bot's settings are read and written with Bots on. */
+  assertDefaultBotSettingsAvailable(): void;
   customHomeQueue(botId: BotId): ReturnType<typeof createSerialQueue>;
   assertCustomBotHomeAvailable(
     botId: BotId,
@@ -740,6 +753,14 @@ export function createBotHomeService(
     join(customBotFolder(botId), 'settings.json');
   const customBotInstructionSavePath = (botId: BotId): string =>
     join(customBotFolder(botId), 'instruction-save.json');
+  // Not the Orchestrator's `settings.json`: `core.appAdvisor.settings` owns
+  // that file (description, retention).
+  const defaultBotSettingsFilePath = (): string =>
+    join(appWorkspacesRoot, APP_ADVISOR_PROJECT_ID, 'bot-settings.json');
+  const assertDefaultBotSettingsAvailable = (): void => {
+    if (!dependencies.isEnabled())
+      throw new BotHomeUnavailableError('experiment_off');
+  };
 
   const customHomeQueue = (
     botId: BotId,
@@ -1178,6 +1199,8 @@ export function createBotHomeService(
     customBotFolder,
     customBotHomeDir,
     customBotSettingsFilePath,
+    defaultBotSettingsFilePath,
+    assertDefaultBotSettingsAvailable,
     customHomeQueue,
     assertCustomBotHomeAvailable,
     assertCustomBotHomeAvailableForShareRecord,
@@ -1510,6 +1533,23 @@ export interface BotSettingsFile {
    * keeps it as stored.
    */
   readonly createdFromTemplate: BotTemplateProvenance | null;
+  /**
+   * Whether the Bot checks in on its own when a work item is due, and when
+   * the person chose Not now on the chat's offer. Off until the person turns
+   * it on. Written only when on or dismissed.
+   */
+  readonly checkIns: BotCheckInsSetting;
+  /**
+   * When the Bot may check in or offer a suggestion; `null` is any time. A
+   * missing or unreadable value reads as weekdays, 9:00 AM to 6:00 PM.
+   * Written only when it differs from that default.
+   */
+  readonly activeHours: BotActiveHours | null;
+  /**
+   * How many unprompted suggestions a check-in may offer per rolling 24
+   * hours: 0, 1 or 3. Anything else reads as 1. Written only when not 1.
+   */
+  readonly suggestionsPerDay: BotSuggestionsPerDay;
 }
 
 export type BotShareCleanupRead =
@@ -1528,7 +1568,18 @@ export type BotSettingsPatch = Partial<
     | 'botMode'
     | 'resumeAfterUsageLimits'
     | 'answersTelegram'
+    | 'activeHours'
+    | 'suggestionsPerDay'
   > & {
+    /**
+     * A change to check-ins, applied inside the write: turn them on or off,
+     * or record Not now on the chat's offer (stamped with the writer's
+     * clock; the first time stays).
+     */
+    readonly checkInsChange: {
+      readonly enabled?: boolean;
+      readonly dismissOffer?: true;
+    };
     /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
     /**
@@ -2143,7 +2194,52 @@ export function normalizeBotSettings(
     createdFromTemplate: parseBotTemplateProvenance(
       isRecord(value) ? value.createdFromTemplate : undefined,
     ),
+    checkIns: parseBotCheckIns(isRecord(value) ? value.checkIns : undefined),
+    activeHours: parseBotActiveHours(
+      isRecord(value) ? value.activeHours : undefined,
+    ),
+    suggestionsPerDay: parseBotSuggestionsPerDay(
+      isRecord(value) ? value.suggestionsPerDay : undefined,
+    ),
   };
+}
+
+function parseBotCheckIns(value: unknown): BotCheckInsSetting {
+  if (!isRecord(value) || typeof value.enabled !== 'boolean')
+    return { enabled: false, offerDismissedAt: null };
+  const dismissed = value.offerDismissedAt;
+  return {
+    enabled: value.enabled,
+    offerDismissedAt:
+      typeof dismissed === 'string' && !Number.isNaN(Date.parse(dismissed))
+        ? new Date(dismissed).toISOString()
+        : null,
+  };
+}
+
+/** A stored `null` is any time; a missing or unreadable value, the default. */
+function parseBotActiveHours(value: unknown): BotActiveHours | null {
+  if (value === null) return null;
+  const parsed = BotActiveHoursSchema.safeParse(value);
+  return parsed.success ? parsed.data : defaultBotActiveHours();
+}
+
+function parseBotSuggestionsPerDay(value: unknown): BotSuggestionsPerDay {
+  return value === 0 || value === 1 || value === 3
+    ? value
+    : DEFAULT_BOT_SUGGESTIONS_PER_DAY;
+}
+
+function isDefaultBotActiveHours(value: BotActiveHours | null): boolean {
+  return (
+    value !== null &&
+    value.start === DEFAULT_BOT_ACTIVE_HOURS.start &&
+    value.end === DEFAULT_BOT_ACTIVE_HOURS.end &&
+    value.days.length === DEFAULT_BOT_ACTIVE_HOURS.days.length &&
+    [...value.days]
+      .sort()
+      .every((day, index) => day === DEFAULT_BOT_ACTIVE_HOURS.days[index])
+  );
 }
 
 export function parseBotShareForCleanup(raw: string): BotShareCleanupRead {
@@ -2252,11 +2348,25 @@ export function botSettingsForWrite(
         storedProvenance === undefined
           ? patch.createdFromTemplate
           : storedProvenance,
+      checkIns: {
+        enabled: patch.checkInsChange?.enabled ?? current.checkIns.enabled,
+        // Not now is recorded once: the first time stays.
+        offerDismissedAt:
+          current.checkIns.offerDismissedAt ??
+          (patch.checkInsChange?.dismissOffer === true
+            ? now.toISOString()
+            : null),
+      },
+      activeHours:
+        patch.activeHours !== undefined
+          ? patch.activeHours
+          : current.activeHours,
+      suggestionsPerDay: patch.suggestionsPerDay ?? current.suggestionsPerDay,
     },
     brandInternalName,
   );
   // A Bot left at the defaults keeps its file as it was (CAN-10100,
-  // CAN-10151, CAN-10161, CAN-10174, CAN-10495).
+  // CAN-10151, CAN-10161, CAN-10174, CAN-10495, and the check-in settings).
   const {
     workAtOnce,
     botMode,
@@ -2265,6 +2375,9 @@ export function botSettingsForWrite(
     triggers,
     answersTelegram,
     createdFromTemplate,
+    checkIns,
+    activeHours,
+    suggestionsPerDay,
     ...rest
   } = settings;
   // A new record is written as read; a stored one, byte for byte.
@@ -2289,6 +2402,13 @@ export function botSettingsForWrite(
     ...(writtenProvenance === undefined
       ? {}
       : { createdFromTemplate: writtenProvenance }),
+    ...(checkIns.enabled || checkIns.offerDismissedAt !== null
+      ? { checkIns }
+      : {}),
+    ...(isDefaultBotActiveHours(activeHours) ? {} : { activeHours }),
+    ...(suggestionsPerDay === DEFAULT_BOT_SUGGESTIONS_PER_DAY
+      ? {}
+      : { suggestionsPerDay }),
   };
   const written =
     patch.share === undefined &&
@@ -2796,6 +2916,47 @@ export async function saveBotTemplateProvenance(
   return saved.createdFromTemplate;
 }
 
+/**
+ * CAN-10646: the one read of a Bot's triggers for display
+ * (`core.bots.triggers.get`), every live Bot's, the default Bot's included.
+ * The store decides whether it can be read now (the Bots gate; an active
+ * custom home). Only what every Bot owns in its Bot settings file is
+ * answered: the default Bot's other settings have their own owners, and it
+ * has no Answer Telegram switch (it answers every Telegram message no other
+ * Bot takes), so `answersTelegram` is absent for it.
+ */
+export async function readBotTriggerView(
+  store: Pick<BotSettingsStore, 'read'>,
+  botId: BotId,
+): Promise<BotTriggersGetResult> {
+  const stored = await store.read(botId);
+  return {
+    triggers: stored.triggers,
+    ...(botId === APP_ADVISOR_BOT_ID
+      ? {}
+      : { answersTelegram: stored.answersTelegram }),
+    createdFromTemplate: stored.createdFromTemplate,
+  };
+}
+
+/**
+ * CAN-10646: what `core.bots.settings.save` writes for the default Bot. Its
+ * instructions, plugins, mode and retention have their own owners (its
+ * Defaults tab), so its own Bot settings are only these: its triggers and
+ * its check-in settings (every Bot has a work record and check-ins).
+ */
+const DEFAULT_BOT_SETTINGS_KINDS: ReadonlySet<BotSettingsSaveParams['kind']> =
+  new Set(['triggers', 'checkIns', 'activeHours', 'suggestionsPerDay']);
+
+/** The one check every `core.bots.settings.save` host runs first. */
+export function assertBotSettingsKindWritable(
+  botId: BotId,
+  kind: BotSettingsSaveParams['kind'],
+): void {
+  if (botId === APP_ADVISOR_BOT_ID && !DEFAULT_BOT_SETTINGS_KINDS.has(kind))
+    throw new BotRegistryError('default_bot_protected');
+}
+
 export interface BotSettingsStoreDependencies {
   readonly home: BotHomeService;
   readonly brandInternalName?: string;
@@ -2815,9 +2976,23 @@ export function createBotSettingsStore(
 ): BotSettingsStore {
   const { home, brandInternalName, syncDirectory } = dependencies;
   const clock = dependencies.now ?? ((): Date => new Date());
-  const settingsFilePath =
+  const customSettingsFilePath =
     dependencies.settingsFilePath ??
     ((botId: BotId): string => home.customBotSettingsFilePath(botId));
+  // CAN-10646: the one place that says where a Bot's settings live and
+  // whether they can be read or written now. The default Bot can't be
+  // archived or deleted, so only the Bots gate applies to it.
+  const settingsFilePath = (botId: BotId): string =>
+    botId === APP_ADVISOR_BOT_ID
+      ? home.defaultBotSettingsFilePath()
+      : customSettingsFilePath(botId);
+  const assertAvailable = async (
+    botId: BotId,
+    options?: BotHomeAvailabilityOptions,
+  ): Promise<void> => {
+    if (botId === APP_ADVISOR_BOT_ID) home.assertDefaultBotSettingsAvailable();
+    else await home.assertCustomBotHomeAvailable(botId, options);
+  };
   const writeAtomically =
     dependencies.writeAtomically ??
     ((
@@ -3032,13 +3207,15 @@ export function createBotSettingsStore(
 
   return {
     read: async (botId) => {
-      await home.assertCustomBotHomeAvailable(botId);
+      await assertAvailable(botId);
       return home.customHomeQueue(botId)(() => readStoredBotSettings(botId));
     },
     readForArchive: async (botId, options) => {
-      await home.guardCustomBotStorage(projectIdForBotId(botId), [
-        settingsFilePath(botId),
-      ]);
+      if (botId === APP_ADVISOR_BOT_ID) await assertAvailable(botId);
+      else
+        await home.guardCustomBotStorage(projectIdForBotId(botId), [
+          settingsFilePath(botId),
+        ]);
       return home.customHomeQueue(botId)(() =>
         readStoredBotSettings(botId, {
           strict: options?.strictRead === true,
@@ -3071,7 +3248,7 @@ export function createBotSettingsStore(
       writeBotSettings(
         botId,
         patch,
-        () => home.assertCustomBotHomeAvailable(botId, options),
+        () => assertAvailable(botId, options),
         options?.durable === true,
       ),
     recordBotModeIntroSeen: async (botId, now = new Date()) => {

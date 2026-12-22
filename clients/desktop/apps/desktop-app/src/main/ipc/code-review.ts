@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { BrowserWindow, WebContents } from 'electron';
+import type { BrowserWindow } from 'electron';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   REVIEW_GRANTS,
@@ -33,10 +33,14 @@ import {
 } from '../canopy-runtime/core-review-scheduler';
 import { CodeReviewStateAdmissionError } from '../lib/code-review-persistence';
 import {
+  createReviewInDaemon,
   getReviewInDaemon,
+  serveCodeReviewOwnerRequests,
+  setReviewViewOpenInDaemon,
   type DaemonReviewGetResult,
   type DaemonReviewRouteSender,
 } from '../lib/daemon-review-route';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 
 type ReviewDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
 
@@ -203,13 +207,116 @@ export async function saveCodeReviewCommentsForIpc(
   return desktopReview(review);
 }
 
-const visibilityLeases = new WeakMap<WebContents, Map<string, () => void>>();
+const visibilityLeases = new WeakMap<object, Map<string, () => void>>();
+
+async function generateCodeReviewForIpc(
+  caller: CanopyCallerDescriptor,
+  request: CodeReviewGenerateRequest,
+  sender: DaemonReviewRouteSender,
+  getWindow: () => BrowserWindow | null,
+): Promise<CodeReviewGenerationResult> {
+  const scope = validateScope(request);
+  return createReviewInDaemon(scope, caller, sender, () =>
+    requestManualCodeReviewRefresh(scope, getWindow),
+  );
+}
+
+async function setCodeReviewModalOpenForIpc(
+  caller: CanopyCallerDescriptor,
+  request: CodeReviewModalOpenRequest,
+  sender:
+    | (DaemonReviewRouteSender & {
+        once?: (event: 'destroyed', listener: () => void) => unknown;
+      })
+    | undefined,
+  getWindow: () => BrowserWindow | null,
+): Promise<void> {
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+  if (typeof request.open !== 'boolean')
+    throw new Error('open must be a boolean');
+  if (request.consumerId !== undefined)
+    validateId(request.consumerId, 'consumerId');
+  const key = `${request.projectId}/${request.worktreeId}/${request.consumerId !== undefined ? `id:${request.consumerId}` : 'legacy'}`;
+  let leases: Map<string, () => void> | undefined;
+  let registeredClose: (() => void) | undefined;
+  let priorClose: (() => void) | undefined;
+  if (sender) {
+    leases = visibilityLeases.get(sender);
+    if (!leases) {
+      leases = new Map();
+      visibilityLeases.set(sender, leases);
+      const ownedLeases = leases;
+      const release = (): void => {
+        for (const close of Array.from(ownedLeases.values())) close();
+        ownedLeases.clear();
+      };
+      if (typeof sender.once === 'function') sender.once('destroyed', release);
+      if (typeof sender.on === 'function')
+        sender.on('render-process-gone', release);
+    }
+    if (request.open) {
+      const closeRequest: CodeReviewModalOpenRequest = {
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        open: false,
+        ...(request.consumerId !== undefined
+          ? { consumerId: request.consumerId }
+          : {}),
+      };
+      registeredClose = (): void => {
+        void setReviewViewOpenInDaemon(closeRequest, caller, sender, () => {
+          setCodeReviewModalOpen(
+            closeRequest,
+            false,
+            getWindow,
+            closeRequest.consumerId,
+          );
+        }).catch((error: unknown) => {
+          logMainProcessWarn('[review-control] modal close lease failed', {
+            error: error instanceof Error ? error.name : 'unknown',
+          });
+        });
+      };
+      leases.set(key, registeredClose);
+    } else {
+      priorClose = leases.get(key);
+    }
+  }
+  try {
+    if (sender) {
+      await setReviewViewOpenInDaemon(request, caller, sender, () => {
+        setCodeReviewModalOpen(
+          request,
+          request.open,
+          getWindow,
+          request.consumerId,
+        );
+      });
+    } else {
+      setCodeReviewModalOpen(
+        request,
+        request.open,
+        getWindow,
+        request.consumerId,
+      );
+    }
+    if (!request.open && leases && priorClose && leases.get(key) === priorClose)
+      leases.delete(key);
+  } catch (error) {
+    if (leases && registeredClose && leases.get(key) === registeredClose)
+      leases.delete(key);
+    throw error;
+  }
+}
 
 export function registerCodeReviewHandlers(
   getWindow: () => BrowserWindow | null,
   dispatcher: ReviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
 ): void {
+  serveCodeReviewOwnerRequests();
+
   registerIpcHandler<[CodeReviewGetRequest], CodeReviewGetResponse>(
     IPC_CHANNELS.codeReviewGet,
     (event, request) =>
@@ -231,11 +338,13 @@ export function registerCodeReviewHandlers(
 
   registerIpcHandler<[CodeReviewGenerateRequest], CodeReviewGenerationResult>(
     IPC_CHANNELS.codeReviewGenerate,
-    async (_event, request) => {
-      validateId(request.projectId, 'projectId');
-      validateId(request.worktreeId, 'worktreeId');
-      return requestManualCodeReviewRefresh(request, getWindow);
-    },
+    (event, request) =>
+      generateCodeReviewForIpc(
+        resolveCaller(event),
+        request,
+        event.sender,
+        getWindow,
+      ),
   );
 
   registerIpcHandler<[CodeReviewSaveCommentsRequest], CodeReviewFile | null>(
@@ -246,44 +355,12 @@ export function registerCodeReviewHandlers(
 
   registerIpcHandler<[CodeReviewModalOpenRequest], void>(
     IPC_CHANNELS.codeReviewModalOpen,
-    (_event, request) => {
-      validateId(request.projectId, 'projectId');
-      validateId(request.worktreeId, 'worktreeId');
-      if (typeof request.open !== 'boolean')
-        throw new Error('open must be a boolean');
-      if (request.consumerId !== undefined)
-        validateId(request.consumerId, 'consumerId');
-      if (_event.sender) {
-        let leases = visibilityLeases.get(_event.sender);
-        if (!leases) {
-          leases = new Map();
-          visibilityLeases.set(_event.sender, leases);
-          const ownedLeases = leases;
-          const release = (): void => {
-            for (const close of Array.from(ownedLeases.values())) close();
-            ownedLeases.clear();
-          };
-          _event.sender.once('destroyed', release);
-          _event.sender.on('render-process-gone', release);
-        }
-        const key = `${request.projectId}/${request.worktreeId}/${request.consumerId ?? 'legacy'}`;
-        if (request.open)
-          leases.set(key, () =>
-            setCodeReviewModalOpen(
-              request,
-              false,
-              getWindow,
-              request.consumerId,
-            ),
-          );
-        else leases.delete(key);
-      }
-      setCodeReviewModalOpen(
+    (event, request) =>
+      setCodeReviewModalOpenForIpc(
+        resolveCaller(event),
         request,
-        request.open,
+        event.sender,
         getWindow,
-        request.consumerId,
-      );
-    },
+      ),
   );
 }

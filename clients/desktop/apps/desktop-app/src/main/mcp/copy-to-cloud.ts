@@ -1,16 +1,14 @@
 import {
+  mcpAccountConnectionSummary,
   planMcpAccountCopySlots,
+  type DaemonMcpAccountConnectParams,
+  type DaemonMcpAccountConnectResult,
   type McpAccountConnectParams,
   type McpAccountConnectResult,
   type McpAccountCopyDeviceServerParams,
   type McpAccountCopyDeviceServerResult,
 } from '@canopy/protocol/canopy-core';
-import type { AccountMcpConnection } from '@canopy/protocol/mcp-servers';
-import {
-  AccountMcpConnectionError,
-  type StartAccountMcpConnectionRequest,
-  type StartAccountMcpConnectionResponse,
-} from '@canopy/execution-engine/types/mcp-servers';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   SecretsLeaveApproval,
@@ -19,28 +17,24 @@ import type {
 
 /**
  * `core.integration.mcpAccount.connect` on the desktop core (CAN-6176 PR 4a,
- * D15 to D17): starts or reconnects an MCP account connection on Canopy Cloud
- * through the existing cloud start. With `fromDeviceServer`, the server this
- * desktop already has is copied on the daemon (CAN-10237): main sends which
- * server, configuration and slots the person agreed to copy, and the daemon
- * reads their values from its own MCP server store, sends them only to that
- * server's own URL, and starts the connection with its own Cloud account. No
- * secret value reaches main or the renderer; the renderer names slots.
- *
- * What leaves this computer, and only on this call: the URL, display name and
- * config id; and for a copy, the consented headers and bearer token, to the
- * signed-in account's Canopy Cloud (`POST /api/v1/mcp-connections`), which
- * stores them encrypted for that account's own proxy. OAuth tokens, an OAuth
- * client secret and a command server's environment never do (D16, 3.7).
+ * D15 to D17). The daemon starts the connection with its own cloud
+ * credential. A typed header, bearer token or OAuth client secret travels
+ * once in the local request. For a device server only consented slot names
+ * travel. The daemon resolves them against its own store and the exact URL.
  *
  * Before any secret leaves, main asks the person itself with a native dialog
  * that names each secret, the destination origin and the cloud account
  * (`confirmSecretsLeave`). The renderer's consent screen comes first, but
  * only this answer lets a secret go, so a renderer can't consent for them,
  * and only to the account the dialog named: the start refuses to send under
- * any other. A copy has no in-process path (q-69): while the daemon is down
- * it refuses with the service's outage, and nothing is sent.
+ * any other. Neither start has an in-process path. While the daemon is down
+ * nothing is sent.
  */
+
+export type McpAccountHandoff = Pick<
+  CanopyHandlerContext,
+  'signal' | 'markDispatched'
+>;
 
 export interface CopyToCloudDeps {
   readonly accountEnabled: () => boolean;
@@ -51,19 +45,22 @@ export interface CopyToCloudDeps {
   readonly copyOnDaemon: (
     params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
     expectedCloudAccountId: string,
+    handoff: McpAccountHandoff,
   ) => Promise<McpAccountCopyDeviceServerResult>;
-  /** The signed-in Canopy account a copy without secrets is bound to. */
+  /** The signed-in account the daemon must hold for this start. */
   readonly signedInAccountId: () => Promise<string | null>;
-  /** Opens a copy's OAuth sign-in in the browser for `accountId`. */
+  /** Opens the connection's OAuth sign-in in the browser for `accountId`. */
   readonly openSignIn: (
     answer: { authorizationUrl: string; signInPath?: string },
     accountId: string,
   ) => Promise<void>;
-  /** Drops main's cached account connections after a copy started one. */
+  /** Drops main's cached account connections after a start. */
   readonly connectionsChanged: () => void;
-  readonly start: (
-    request: StartAccountMcpConnectionRequest,
-  ) => Promise<StartAccountMcpConnectionResponse>;
+  readonly connectOnDaemon: (
+    params: DaemonMcpAccountConnectParams,
+    expectedCloudAccountId: string,
+    handoff: McpAccountHandoff,
+  ) => Promise<DaemonMcpAccountConnectResult>;
   /**
    * A curated server as main's own catalog lists it: its name, its fixed
    * endpoint and the endpoints a person may choose. Null when the catalog
@@ -120,69 +117,6 @@ function origin(url: string | undefined): string | null {
     return new URL(url).origin;
   } catch {
     return null;
-  }
-}
-
-const STATES = {
-  PENDING: 'pending',
-  CONNECTED: 'connected',
-  REAUTH_REQUIRED: 'reauthRequired',
-  DISCONNECTED: 'disconnected',
-} as const;
-
-function summary(
-  connection: Pick<
-    AccountMcpConnection,
-    'id' | 'serverKey' | 'status' | 'hasExtraHeaders'
-  >,
-): McpAccountConnectResult {
-  return {
-    connection: {
-      connectionId: connection.id,
-      serverKey: connection.serverKey,
-      state: STATES[connection.status],
-      ...(connection.hasExtraHeaders === undefined
-        ? {}
-        : { hasStoredHeaders: connection.hasExtraHeaders }),
-    },
-  };
-}
-
-/** The account start's typed failures as operation errors; never a value. */
-function mapped(error: AccountMcpConnectionError): CanopyOperationError {
-  switch (error.code) {
-    case 'account-changed':
-      return refused('conflict', CODES.accountChanged, error.message);
-    case 'oauth-client-required':
-      return refused(
-        'failed_precondition',
-        CODES.oauthClientRequired,
-        error.message,
-      );
-    case 'connection-limit-reached':
-      return new CanopyOperationError({
-        kind: 'resource_exhausted',
-        code: CODES.connectionLimitReached,
-        message: error.message,
-        retry: {
-          kind: 'after_refresh',
-          resource: 'core.integration.mcpAccount',
-        },
-      });
-    case 'invalid-headers':
-      return refused('invalid_argument', CODES.invalidHeaders, error.message);
-    case 'invalid-url':
-      return refused('invalid_argument', CODES.invalidUrl, error.message);
-    case 'connect-refused':
-      return error.details.serverCode === 'connection_busy'
-        ? refused('conflict', CODES.busy, error.message)
-        : refused('failed_precondition', CODES.connectRefused, error.message);
-    default:
-      return new CanopyOperationError({
-        kind: 'unavailable',
-        message: error.message,
-        retry: { kind: 'never' },
-      });
   }
 }
 
@@ -297,7 +231,7 @@ const sameNames = (
   left.length === right.length &&
   [...left].sort().every((name, index) => name === [...right].sort()[index]);
 
-/** A copy's typed daemon refusals under this operation's own codes. */
+/** A start's typed daemon refusals under this operation's own codes. */
 const COPY_CODES: Readonly<
   Record<
     string,
@@ -307,6 +241,10 @@ const COPY_CODES: Readonly<
     }
   >
 > = {
+  'core.catalog.mcpAccount.invalidUrl': {
+    kind: 'conflict',
+    code: CODES.invalidUrl,
+  },
   'core.catalog.mcpAccount.secretSlotRefused': {
     kind: 'failed_precondition',
     code: CODES.secretSlotRefused,
@@ -331,10 +269,10 @@ const COPY_CODES: Readonly<
 };
 
 /**
- * A copy that may have reached the cloud: its fixed "may have completed" copy
- * is kept, so the person refreshes instead of copying again.
+ * Either start may have reached the cloud. Invalidate once and keep the
+ * refresh-first message even when main lost the reply.
  */
-const UNCERTAIN_COPY_CODES: ReadonlySet<string> = new Set([
+const UNCERTAIN_START_CODES: ReadonlySet<string> = new Set([
   'core.catalog.mcpAccount.outcomeUnknown',
   'core.catalog.mcpAccount.daemonUnavailable',
 ]);
@@ -348,17 +286,29 @@ function unreachable(): CanopyOperationError {
 }
 
 /**
- * The daemon's refusal as this operation's: a copy's typed refusals keep
+ * The daemon's refusal as this operation's: a start's typed refusals keep
  * their meaning and fixed copy under this operation's codes, an uncertain
  * outcome keeps its kind and fixed copy, and the outage passes as is
  * (code-free and classified). Any other refusal is worded as main's own start
  * answered it, since the renderer shows the message and the daemon's own
  * wording is not written for people. Never a secret.
  */
-function copyFailure(error: unknown): CanopyOperationError {
+function startFailure(
+  deps: CopyToCloudDeps,
+  error: unknown,
+): CanopyOperationError {
   if (!(error instanceof CanopyOperationError)) return unreachable();
   const { kind, code, message } = error.payload;
-  if (code === undefined) return kind === 'unavailable' ? error : unreachable();
+  if (code === undefined)
+    return kind === 'unavailable' || kind === 'cancelled'
+      ? error
+      : unreachable();
+  if (code === 'core.catalog.mcpAccount.keyReused')
+    return new CanopyOperationError({
+      kind: 'conflict',
+      message,
+      retry: { kind: 'never' },
+    });
   if (code === 'core.catalog.mcpAccount.connectionLimitReached')
     return new CanopyOperationError({
       kind: 'resource_exhausted',
@@ -366,12 +316,14 @@ function copyFailure(error: unknown): CanopyOperationError {
       message,
       retry: { kind: 'after_refresh', resource: 'core.integration.mcpAccount' },
     });
-  if (UNCERTAIN_COPY_CODES.has(code))
+  if (UNCERTAIN_START_CODES.has(code)) {
+    deps.connectionsChanged();
     return new CanopyOperationError({
       kind: 'unavailable',
       message,
       retry: { kind: 'never' },
     });
+  }
   const mapped = COPY_CODES[code];
   return mapped === undefined
     ? unreachable()
@@ -388,6 +340,7 @@ async function copyDeviceServer(
   deps: CopyToCloudDeps,
   params: McpAccountConnectParams,
   copy: NonNullable<McpAccountConnectParams['fromDeviceServer']>,
+  handoff: McpAccountHandoff,
 ): Promise<McpAccountConnectResult> {
   // The secrets are the connection's own config's, never another's.
   if (copy.configId !== params.configId)
@@ -463,12 +416,16 @@ async function copyDeviceServer(
           : { displayName: params.displayName }),
       },
       accountId,
+      handoff,
     );
   } catch (error) {
-    throw copyFailure(error);
+    throw startFailure(deps, error);
   }
   deps.connectionsChanged();
-  if ('connection' in answer) return summary(answer.connection);
+  if ('connection' in answer)
+    return 'connectionId' in answer.connection
+      ? { connection: answer.connection }
+      : mcpAccountConnectionSummary(answer.connection);
   // D16: an OAuth server signs in on the cloud's own page, through an auth
   // link for the account the copy ran under. No token is copied.
   // A browser that can't be opened answers as main's own start did: a fixed
@@ -482,6 +439,7 @@ async function copyDeviceServer(
 export async function connectMcpAccount(
   deps: CopyToCloudDeps,
   params: McpAccountConnectParams,
+  handoff: McpAccountHandoff,
 ): Promise<McpAccountConnectResult> {
   if (!deps.accountEnabled())
     throw refused(
@@ -490,7 +448,7 @@ export async function connectMcpAccount(
       'Cloud MCP connections are unavailable on this computer.',
     );
   if (params.fromDeviceServer !== undefined)
-    return copyDeviceServer(deps, params, params.fromDeviceServer);
+    return copyDeviceServer(deps, params, params.fromDeviceServer, handoff);
   let { headers, bearerToken, secretNames } = outgoing(params);
   let expectedAccountId = params.expectedAccountId;
   let endpointUrl = params.endpointUrl;
@@ -557,67 +515,58 @@ export async function connectMcpAccount(
     endpointUrl = destination.endpointUrl;
     tokenEndpoint = destination.tokenEndpoint;
   }
-  let response: StartAccountMcpConnectionResponse;
+  const accountId = await deps.signedInAccountId();
+  if (expectedAccountId !== undefined && expectedAccountId !== accountId)
+    throw refused(
+      'conflict',
+      CODES.accountChanged,
+      'Nothing was sent: the cloud account changed. Try again.',
+    );
+  if (!accountId) throw unreachable();
+  let response: DaemonMcpAccountConnectResult;
   try {
-    response = await deps.start({
-      ...(params.serverKey !== undefined
-        ? {
-            serverKey: params.serverKey,
-            ...(endpointUrl === undefined ? {} : { endpointUrl }),
-          }
-        : {
-            customUrl: params.customUrl ?? '',
-            ...(params.displayName === undefined
-              ? {}
-              : { displayName: params.displayName }),
-            ...(headers === undefined || Object.keys(headers).length === 0
-              ? {}
-              : { headers }),
-          }),
-      configId: params.configId,
-      ...(bearerToken === undefined ? {} : { bearerToken }),
-      ...(params.oauthClient === undefined
-        ? {}
-        : {
-            oauthClient: {
-              ...params.oauthClient,
-              // The token endpoint the dialog showed for the client secret.
-              ...(tokenEndpoint === undefined ? {} : { tokenEndpoint }),
-            },
-          }),
-      ...(expectedAccountId === undefined ? {} : { expectedAccountId }),
-    });
+    response = await deps.connectOnDaemon(
+      {
+        _meta: {
+          idempotencyKey: params._meta.idempotencyKey,
+          deadlineAt: params._meta.deadlineAt,
+        },
+        ...(params.serverKey !== undefined
+          ? {
+              serverKey: params.serverKey,
+              ...(endpointUrl === undefined ? {} : { endpointUrl }),
+            }
+          : {
+              customUrl: params.customUrl ?? '',
+              ...(params.displayName === undefined
+                ? {}
+                : { displayName: params.displayName }),
+              ...(headers === undefined || Object.keys(headers).length === 0
+                ? {}
+                : { headers }),
+            }),
+        configId: params.configId,
+        ...(bearerToken === undefined ? {} : { bearerToken }),
+        ...(params.oauthClient === undefined
+          ? {}
+          : {
+              oauthClient: {
+                ...params.oauthClient,
+                // The token endpoint the dialog showed for the client secret.
+                ...(tokenEndpoint === undefined ? {} : { tokenEndpoint }),
+              },
+            }),
+      },
+      accountId,
+      handoff,
+    );
   } catch (error) {
-    // A pinned curated endpoint the cloud no longer lists: its catalog
-    // changed, and nothing was stored or sent.
-    // The start adapter answers the cloud's invalid_url as a refused connect.
-    const pinnedRefused =
-      error instanceof AccountMcpConnectionError &&
-      (error.code === 'invalid-url' ||
-        (error.code === 'connect-refused' &&
-          error.details.serverCode === 'invalid_url'));
-    if (
-      pinnedRefused &&
-      params.serverKey !== undefined &&
-      (endpointUrl !== undefined || tokenEndpoint !== undefined)
-    )
-      throw refused(
-        'conflict',
-        CODES.invalidUrl,
-        'This server’s endpoints changed. Try again.',
-      );
-    if (error instanceof AccountMcpConnectionError) throw mapped(error);
-    // Never forward or keep a raw failure: it could name what was sent. A
-    // failure stays recorded under its key, so trying again is a new request.
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      message: "Your cloud account couldn't be reached. Try again.",
-      retry: { kind: 'never' },
-    });
+    throw startFailure(deps, error);
   }
-  // D16: an OAuth server signs in on the cloud's own page, which the start
-  // opened through an auth link for this account. No token is copied.
-  return 'connection' in response
-    ? summary(response.connection)
-    : { authorizationUrl: response.authorizationUrl };
+  deps.connectionsChanged();
+  if ('connection' in response) return response;
+  await deps.openSignIn(response, accountId).catch(() => {
+    throw unreachable();
+  });
+  return { authorizationUrl: response.authorizationUrl };
 }

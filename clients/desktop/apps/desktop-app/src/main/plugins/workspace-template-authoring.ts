@@ -3,7 +3,6 @@ import {
   getShareablePluginRefKey,
   normalizePinnedShareablePluginRef,
   normalizeShareablePluginRef,
-  MAX_WORKSPACE_TEMPLATE_MCP_SERVER_REFS,
   serializeSharedWorkspaceTemplateForHash,
   SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
   validateSharedWorkspaceTemplateDocument,
@@ -14,14 +13,11 @@ import {
   type PublicWorkspaceTemplateShareSnapshot,
   type ShareablePluginRef,
   type SharedPluginPublicShareInfo,
-  type SharedWorkspaceTemplateCustomSkill,
   type SharedWorkspaceTemplateDocument,
-  type WorkspaceTemplateMcpServerRef,
 } from '@canopy/protocol';
-import type { AccountMcpConnection } from '@canopy/execution-engine/types/mcp-servers';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { computePluginShareableRef } from '@canopy/execution-engine/plugin-refs';
-import { accountMcpConnectionForRef } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { loadAccountMcpRefConnections } from '../mcp/account-catalog';
+import type { CoreTemplateShareDocumentBuildSelections } from '@canopy/protocol/canopy-core';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
 import type {
   ChatProjectData,
@@ -29,8 +25,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { CollectionConfig } from '@canopy/desktop-shared/types/collections';
 import { readCollectionConfig } from '../collections/collection-store';
-import { readRawSkill } from '../skills/skill-service';
-import { CUSTOM_SOURCE_ID } from '../skills/paths';
 import {
   loadShareablePluginCatalog,
   portablePluginRef,
@@ -41,12 +35,14 @@ import {
   mcpSelectionToPortableIdentity,
   portableMcpMetadataLookupOnce,
 } from '../mcp/share-requirement';
+import {
+  buildWorkspaceTemplateDocumentInDaemon,
+  resolveReviewedTemplatePinsInDaemon,
+} from '../lib/daemon-cowork-chat-project-route';
 
 export interface WorkspaceTemplateAuthoringDependencies {
   loadCatalog(): Promise<ShareablePluginCatalog>;
   loadCollection(id: string): Promise<CollectionConfig | null>;
-  readRawSkill(id: string): Promise<string>;
-  loadAccountConnections(): Promise<AccountMcpConnection[] | null>;
 }
 
 export interface BuiltDesktopWorkspaceTemplateDocument {
@@ -159,129 +155,49 @@ export async function mapPluginSelectionsToPortable(
   };
 }
 
+function projectTemplateBuildSelections(
+  selections: ChatTabPluginSelections,
+): CoreTemplateShareDocumentBuildSelections {
+  const normalized = normalizePluginSelections(selections);
+  return {
+    collectionIds: normalized.collectionIds,
+    skillRefs: normalized.skillRefs.map(({ sourceId, skillName }) => ({
+      sourceId,
+      skillName,
+    })),
+    pluginRefs: normalized.pluginRefs.map(({ marketplaceId, pluginName }) => ({
+      marketplaceId,
+      pluginName,
+    })),
+    ...(normalized.mcpServerRefs !== undefined && {
+      mcpServerRefs: normalized.mcpServerRefs.map(({ serverId, configId }) => ({
+        serverId,
+        configId,
+      })),
+    }),
+  };
+}
+
 export async function buildDesktopWorkspaceTemplateDocument(
   project: ChatProjectData,
   instructions: string,
-  dependencies: WorkspaceTemplateAuthoringDependencies = defaultDependencies,
 ): Promise<BuiltDesktopWorkspaceTemplateDocument> {
-  const selections = project.defaultPluginSelections ?? {
-    collectionIds: [],
-    skillRefs: [],
-    pluginRefs: [],
-    mcpServerRefs: [],
-  };
-  const collections = await Promise.all(
-    selections.collectionIds.map(async (id) => ({
-      id,
-      collection: await dependencies.loadCollection(id),
-    })),
-  );
-  const skillSelections = new Map(
-    selections.skillRefs.map((ref) => [
-      `${ref.sourceId}/${ref.skillName}`,
-      ref,
-    ]),
-  );
-  const pluginSelections = new Map(
-    selections.pluginRefs.map((ref) => [
-      `${ref.marketplaceId}/${ref.pluginName}`,
-      ref,
-    ]),
-  );
-  const unresolved = new Set<string>();
-  const selectedMcpServers = [...(selections.mcpServerRefs ?? [])];
-  for (const { id, collection } of collections) {
-    if (!collection) {
-      unresolved.add(`collection:${id}`);
-      continue;
-    }
-    for (const ref of collection.skills) {
-      skillSelections.set(`${ref.sourceId}/${ref.skillName}`, ref);
-    }
-    for (const ref of collection.plugins) {
-      pluginSelections.set(`${ref.marketplaceId}/${ref.pluginName}`, ref);
-    }
-    selectedMcpServers.push(...collection.mcpServers);
-  }
-  // Account servers travel by server key; device servers stay on the device.
-  const accountConnections =
-    selectedMcpServers.length > 0
-      ? ((await dependencies.loadAccountConnections()) ?? [])
-      : [];
-  const mcpServerRefs = new Map<string, WorkspaceTemplateMcpServerRef>();
-  let deviceMcpServers = false;
-  for (const ref of selectedMcpServers) {
-    const connection = accountMcpConnectionForRef(ref, accountConnections);
-    if (
-      !connection ||
-      (!mcpServerRefs.has(connection.id) &&
-        mcpServerRefs.size >= MAX_WORKSPACE_TEMPLATE_MCP_SERVER_REFS)
-    ) {
-      deviceMcpServers = true;
-      continue;
-    }
-    mcpServerRefs.set(connection.id, {
-      serverId: connection.serverKey,
-      configId: connection.configId,
-    });
-  }
-
-  const catalog = await dependencies.loadCatalog();
-  const plugins = new Map<string, ShareablePluginRef>();
-  const customSkills = new Map<string, SharedWorkspaceTemplateCustomSkill>();
-  for (const ref of Array.from(skillSelections.values())) {
-    const localKey = `${ref.sourceId}/${ref.skillName}`;
-    if (ref.sourceId === CUSTOM_SOURCE_ID) {
-      try {
-        customSkills.set(localKey, {
-          clientKey: localKey,
-          name: ref.skillName,
-          rawSkill: await dependencies.readRawSkill(localKey),
-        });
-      } catch {
-        unresolved.add(`skill:${localKey}`);
-      }
-      continue;
-    }
-    const portable = portableSkillRef(ref, catalog);
-    if (!portable) {
-      unresolved.add(`skill:${localKey}`);
-      continue;
-    }
-    plugins.set(getShareablePluginRefKey(portable), portable);
-  }
-
-  for (const ref of Array.from(pluginSelections.values())) {
-    const portable = portablePluginRef(ref, catalog);
-    if (!portable || portable.type === 'codex_plugin') {
-      unresolved.add(`plugin:${ref.marketplaceId}/${ref.pluginName}`);
-      continue;
-    }
-    plugins.set(getShareablePluginRefKey(portable), portable);
-  }
-
-  return {
-    document: {
-      version: 2,
-      name: project.name,
-      description: project.description ?? '',
-      ...(project.color === undefined ? {} : { color: project.color }),
-      instructions,
-      plugins: Array.from(plugins.values()),
-      customSkills: Array.from(customSkills.values()),
-      starterPrompts: [],
-      ...(project.startPage === undefined
-        ? {}
-        : { startPage: project.startPage }),
-      ...(mcpServerRefs.size > 0
-        ? { mcpServerRefs: Array.from(mcpServerRefs.values()) }
-        : {}),
-    },
-    omitted: {
-      mcpServers: deviceMcpServers,
-      unresolvedRefs: Array.from(unresolved),
-    },
-  };
+  return buildWorkspaceTemplateDocumentInDaemon({
+    name: project.name,
+    ...(project.description !== undefined && {
+      description: project.description,
+    }),
+    ...(project.color !== undefined && { color: project.color }),
+    ...(project.startPage !== undefined && {
+      startPage: project.startPage,
+    }),
+    instructions,
+    ...(project.defaultPluginSelections !== undefined && {
+      defaultPluginSelections: projectTemplateBuildSelections(
+        project.defaultPluginSelections,
+      ),
+    }),
+  });
 }
 
 function isGitHubPluginRef(
@@ -305,16 +221,13 @@ function isGitHubPluginRef(
  */
 export async function withReviewedTemplatePins(
   document: SharedWorkspaceTemplateDocument,
-  dependencies: Pick<
-    WorkspaceTemplateAuthoringDependencies,
-    'loadCatalog'
-  > = defaultDependencies,
+  dependencies?: Pick<WorkspaceTemplateAuthoringDependencies, 'loadCatalog'>,
 ): Promise<SharedWorkspaceTemplateDocument> {
   return {
     ...document,
     plugins: await withReviewedPluginPins(
       document.plugins,
-      dependencies.loadCatalog,
+      dependencies?.loadCatalog,
     ),
   };
 }
@@ -327,10 +240,12 @@ export async function withReviewedTemplatePins(
  */
 export async function withReviewedPluginPins(
   refs: readonly PinnedShareablePluginRef[],
-  loadCatalog: () => Promise<ShareablePluginCatalog> = () =>
-    defaultDependencies.loadCatalog(),
+  loadCatalog?: () => Promise<ShareablePluginCatalog>,
 ): Promise<PinnedShareablePluginRef[]> {
   if (!refs.some(isGitHubPluginRef)) return [...refs];
+  if (loadCatalog === undefined) {
+    return resolveReviewedTemplatePinsInDaemon(refs);
+  }
   const catalog = await loadCatalog();
   // Each key's agreed commit; `undefined` when a row has none or rows differ.
   const revisions = new Map<string, string | undefined>();
@@ -388,10 +303,7 @@ export async function workspaceTemplateShareUpToDate(
   >,
   pinnedContentHash: string,
   document: SharedWorkspaceTemplateDocument,
-  dependencies: Pick<
-    WorkspaceTemplateAuthoringDependencies,
-    'loadCatalog'
-  > = defaultDependencies,
+  dependencies?: Pick<WorkspaceTemplateAuthoringDependencies, 'loadCatalog'>,
 ): Promise<boolean> {
   if (snapshot.contentHash !== pinnedContentHash) return false;
   const served = validateSharedWorkspaceTemplateDocument(snapshot.template, {
@@ -551,6 +463,4 @@ const defaultDependencies: WorkspaceTemplateAuthoringDependencies = {
   async loadCollection(id) {
     return (await readCollectionConfig(id))?.collection ?? null;
   },
-  readRawSkill,
-  loadAccountConnections: () => loadAccountMcpRefConnections(),
 };

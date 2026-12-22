@@ -2507,6 +2507,8 @@ static napi_value socket_peer(napi_env env, napi_callback_info info) {
   return out;
 }
 
+#include "transcript_fs_posix.h"
+
 NAPI_MODULE_INIT() {
   instance *inst = calloc(1, sizeof *inst);
   if (!inst || napi_add_env_cleanup_hook(env, env_cleanup, inst) != napi_ok) {
@@ -2543,6 +2545,14 @@ NAPI_MODULE_INIT() {
        napi_enumerable, inst},
       {"socketPeer", NULL, socket_peer, NULL, NULL, NULL, napi_enumerable,
        inst},
+      {"transcriptOpenAt", NULL, transcript_open_at, NULL, NULL, NULL,
+       napi_enumerable, inst},
+      {"transcriptStatAt", NULL, transcript_stat_at, NULL, NULL, NULL,
+       napi_enumerable, inst},
+      {"transcriptFstat", NULL, transcript_fstat, NULL, NULL, NULL,
+       napi_enumerable, inst},
+      {"transcriptLstat", NULL, transcript_lstat, NULL, NULL, NULL,
+       napi_enumerable, inst},
 #ifdef __linux__
       {"linuxMigrationImage", NULL, linux_migration_image, NULL, NULL, NULL, napi_enumerable, inst},
       {"linuxMigrationCurrent", NULL, linux_migration_current, NULL, NULL, NULL, napi_enumerable, inst},

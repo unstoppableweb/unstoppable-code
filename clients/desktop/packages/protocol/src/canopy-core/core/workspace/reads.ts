@@ -12,6 +12,7 @@ import {
   defineCanopyStreamRegistry,
 } from '../../definitions';
 import { CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS } from './local-repositories';
+import { InvocableInventorySelectionsSchema } from '../catalog/invocable-inventory';
 import { CloudProjectBindingSchema } from '../../../memory-sync/projects';
 import { MODEL_LIBRARY_ACCESS_VALUES } from '../../../models/model-library-access';
 import {
@@ -446,6 +447,130 @@ export const CoreWorkspaceProjectFactsReadResultSchema = z.strictObject({
 export type CoreWorkspaceProjectFactsReadResult = z.output<
   typeof CoreWorkspaceProjectFactsReadResultSchema
 >;
+/**
+ * Target for Home composer environment discovery (`core.workspace.homeEnvironment.discover`, CAN-9912).
+ * Carries workspace and worktree/repo identifiers only; never a host path.
+ */
+export const HomeDiscoveryTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('worktree'),
+    worktreeId: id,
+    repoId: id.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('cowork'),
+  }),
+  z.strictObject({
+    kind: z.literal('baseline'),
+    repoId: id.optional(),
+  }),
+]);
+export type CoreWorkspaceHomeDiscoveryTarget = z.output<
+  typeof HomeDiscoveryTargetSchema
+>;
+export const HomeEnvironmentSlashCommandSchema = z.strictObject({
+  name: z.string().min(1).max(2_048),
+  description: z.string().max(16_384),
+  argumentHint: z.string().max(4_096).optional(),
+  displayName: z.string().max(2_048).optional(),
+  insertText: z.string().max(4_096).optional(),
+});
+export type CoreWorkspaceHomeEnvironmentSlashCommand = z.output<
+  typeof HomeEnvironmentSlashCommandSchema
+>;
+export const HomeEnvironmentMcpServerStatusSchema = z.strictObject({
+  name: z.string().min(1).max(1_024),
+  status: z.enum(['connected', 'failed', 'needs-auth', 'pending', 'disabled']),
+  serverInfo: z
+    .strictObject({
+      name: z.string().max(1_024),
+      version: z.string().max(256),
+    })
+    .optional(),
+  error: z.string().max(8_192).optional(),
+  scope: z.string().max(256).optional(),
+  tools: z
+    .array(
+      z.strictObject({
+        name: z.string().min(1).max(1_024),
+        description: z.string().max(16_384).optional(),
+      }),
+    )
+    .max(4_096)
+    .optional(),
+});
+export type CoreWorkspaceHomeEnvironmentMcpServerStatus = z.output<
+  typeof HomeEnvironmentMcpServerStatusSchema
+>;
+export const HomeEnvironmentSkippedModSchema = z.strictObject({
+  pluginId: z.string().min(1).max(512),
+  reason: z.enum([
+    'not-admitted',
+    'digest-changed',
+    'kill-switch',
+    'authority-unreadable',
+    'inspection-failed',
+    'install-list-unreadable',
+    'projection-failed',
+  ]),
+});
+export type CoreWorkspaceHomeEnvironmentSkippedMod = z.output<
+  typeof HomeEnvironmentSkippedModSchema
+>;
+export const HomeEnvironmentDiscoverySchema = z.strictObject({
+  slashCommands: z.array(HomeEnvironmentSlashCommandSchema).max(4_096),
+  mcpServers: z.array(HomeEnvironmentMcpServerStatusSchema).max(1_024),
+  discoveredAt: timestamp,
+  providerType: z.enum(['claude', 'codex', 'ollama']).optional(),
+  skippedMods: z.array(HomeEnvironmentSkippedModSchema).max(512).optional(),
+});
+export type CoreWorkspaceHomeEnvironmentDiscovery = z.output<
+  typeof HomeEnvironmentDiscoverySchema
+>;
+/**
+ * Connection-local JSON-RPC notifications `{ requestId }` (CAN-9912), never
+ * operations: a caller that abandons a discovery tells the core to stop its
+ * provider. A read drains nothing, so the caller settles at once.
+ */
+export const CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL =
+  'core.workspace.homeEnvironment.discover.cancel';
+export const CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL =
+  'core.workspace.worktreeEnvironment.discover.cancel';
+export const CoreWorkspaceHomeEnvironmentDiscoverParamsSchema = z.strictObject({
+  workspaceId: id,
+  target: HomeDiscoveryTargetSchema,
+  providerType: z.enum(['claude', 'codex']).optional(),
+  pluginSelections: InvocableInventorySelectionsSchema.optional(),
+  force: z.boolean().optional(),
+});
+export type CoreWorkspaceHomeEnvironmentDiscoverParams = z.output<
+  typeof CoreWorkspaceHomeEnvironmentDiscoverParamsSchema
+>;
+export const CoreWorkspaceHomeEnvironmentDiscoverResultSchema = z.strictObject({
+  discovery: HomeEnvironmentDiscoverySchema.nullable(),
+});
+export type CoreWorkspaceHomeEnvironmentDiscoverResult = z.output<
+  typeof CoreWorkspaceHomeEnvironmentDiscoverResultSchema
+>;
+export const CoreWorkspaceWorktreeEnvironmentDiscoverParamsSchema =
+  z.strictObject({
+    workspaceId: id,
+    worktreeId: id,
+    chatId: id.optional(),
+    providerType: z.enum(['claude', 'codex', 'ollama']).optional(),
+    selectedRepoId: id.optional(),
+    pluginSelections: InvocableInventorySelectionsSchema.optional(),
+  });
+export type CoreWorkspaceWorktreeEnvironmentDiscoverParams = z.output<
+  typeof CoreWorkspaceWorktreeEnvironmentDiscoverParamsSchema
+>;
+export const CoreWorkspaceWorktreeEnvironmentDiscoverResultSchema =
+  z.strictObject({
+    discovery: HomeEnvironmentDiscoverySchema.nullable(),
+  });
+export type CoreWorkspaceWorktreeEnvironmentDiscoverResult = z.output<
+  typeof CoreWorkspaceWorktreeEnvironmentDiscoverResultSchema
+>;
 export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.workspace.settings.get': defineCanopyQuery({
@@ -485,6 +610,27 @@ export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
       requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
       params: CoreWorkspaceProjectFactsReadParamsSchema,
       result: CoreWorkspaceProjectFactsReadResultSchema,
+    }),
+    // CAN-9912: Home composer environment discovery (slash commands, MCP
+    // server statuses, and skipped Claude Mods) for worktree, cowork, and
+    // baseline targets on core-daemon. Baseline shadow targets also require
+    // `worker.git.write`.
+    'core.workspace.homeEnvironment.discover': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: CoreWorkspaceHomeEnvironmentDiscoverParamsSchema,
+      result: CoreWorkspaceHomeEnvironmentDiscoverResultSchema,
+    }),
+    // CAN-9912: Worktree/advisor provider environment discovery on core-daemon
+    // (`worktree:discover` and `runProviderDiscovery` callers, including App
+    // Advisor and custom Bots). Supports Claude, Codex, and Ollama.
+    'core.workspace.worktreeEnvironment.discover': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: CoreWorkspaceWorktreeEnvironmentDiscoverParamsSchema,
+      result: CoreWorkspaceWorktreeEnvironmentDiscoverResultSchema,
     }),
   });
 export const CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS =

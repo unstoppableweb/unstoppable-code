@@ -105,7 +105,10 @@ import {
   type TrustedChatCommandExecutionOptions,
 } from '../services/chat-state-service';
 import type { ChatStateCommandPort } from '@canopy/desktop-shared/types';
-import { createChatScopeRoute } from '../canopy-runtime/daemon-chat-scope-route';
+import {
+  createChatScopeRoute,
+  flushDaemonChatScope,
+} from '../canopy-runtime/daemon-chat-scope-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { registerLedgerChatArchivedSource } from '../ledger/session-end-sweep-ports';
 import {
@@ -404,7 +407,10 @@ export function registerChatPersistenceHandlers(
       }
       const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
       flushRoute ??= createChatScopeRoute();
-      if (flushRoute.isDaemon(scope)) await flushRoute.flush(scope);
+      // CAN-9908: a scope the daemon serves flushes there, never in main;
+      // main's repository flushes only the kinds the daemon refuses, which
+      // main alone writes (daemon-chat-scope-route.ts).
+      if (flushRoute.isDaemon(scope)) await flushDaemonChatScope(scope);
       else
         await getChatStateService().flushScope(
           scope.projectId,

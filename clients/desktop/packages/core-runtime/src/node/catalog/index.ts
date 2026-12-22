@@ -16,6 +16,7 @@ export {
   type GitHubRepositoryParser,
 } from './plugin-cache-sources';
 export {
+  computeMcpAccountConnectionRevision,
   computeMcpToolsSourceFingerprint,
   type ComputeMcpToolsSourceFingerprintInput,
   type FindMcpAccountConnection,

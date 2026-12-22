@@ -12,9 +12,14 @@ import {
 import { LOOPBACK_BROKER_SECRET_HEADER } from './broker-routes';
 import { flattenOpenCodeInferenceTools } from './inference-tool-schemas';
 import {
+  presentedKeyScrubber,
+  type PresentedKeyScrubber,
+} from './presented-key-scrub';
+import {
   adaptBobResponse,
   bobClientRequestForPath,
   bobUpstreamPathForClientPath,
+  classifyBobFailure,
   moveBearerToApiKeyHeader,
   prepareBobRequest,
   type BobPreparedRequest,
@@ -29,6 +34,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   AI_CREDITS_CONCURRENCY_GUARD,
   AI_CREDITS_CORRELATION_HEADER,
@@ -389,6 +395,7 @@ interface CodexGatewayRouteFields {
   extraHeaders: Readonly<Record<string, string>>;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   inferenceAdapter?: GatewayInferenceAdapter;
+  scrubPresentedKey?: boolean;
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
   prepareRequest?: GatewayRequestPreparer;
@@ -464,6 +471,12 @@ export interface GatewayDaemonRoutePolicy {
   settled(): Promise<void>;
   /** A marked hosted policy 403, before its body is relayed. */
   onPolicyRefusal(code: HostedPolicyRefusalCode): Promise<void>;
+  /**
+   * The route's withdrawal cuts off a 401 or 403 relay as it does a 200's,
+   * except the revocation a 401's own hook makes. Absent (the Cloud's), a
+   * refusal's body outlives its route.
+   */
+  readonly withdrawalCutsRefusals?: true;
   onCredentialRejected(status: 401, credentialVersion?: string): Promise<void>;
 }
 
@@ -549,8 +562,9 @@ export interface GatewayInferenceAdapter {
 interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   daemon?: undefined;
   resolveToken: () => Promise<CodexGatewayResolvedToken | string | null>;
-  /** Organization and Personal gateways only; never a daemon route. */
+  /** Organization and Personal gateways only. */
   inferenceAdapter?: GatewayInferenceAdapter;
+  scrubPresentedKey?: never;
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
   /**
    * Called with each request's body once it is read, and again after a
@@ -583,11 +597,26 @@ interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   resolveToken?: never;
   waitForQuotaRecovery?: never;
   inferencePolicy?: never;
-  inferenceAdapter?: never;
+  /**
+   * A gateway route's adapter: each attempt's lease is presented in the
+   * adapter's own header, and released from it.
+   */
+  inferenceAdapter?: GatewayInferenceAdapter;
+  /**
+   * Removes each attempt's presented key from every response the child gets,
+   * body and relayed headers, at any status. Routes without it relay as before.
+   */
+  scrubPresentedKey?: boolean;
   onCredentialRejected?: never;
   prepareRequest?: never;
   beforeDispatch?: never;
 }
+
+/** One read of a relayed body; `withheld` when it can't reach the child. */
+type RelayChunk =
+  | { readonly kind: 'bytes'; readonly bytes: Buffer }
+  | { readonly kind: 'done' }
+  | { readonly kind: 'withheld' };
 
 /** One daemon attempt's last check; `ready` means its lease is applied. */
 type DaemonCommit = 'ready' | 'gone' | 'revoked' | 'stale';
@@ -669,6 +698,57 @@ function readRequestModel(body: Buffer): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * A daemon lease presented where an adapted gateway reads its key. Its
+ * release strips that header, as a lease's own release strips
+ * `authorization`. Synchronous, so the send's same-tick fence still holds.
+ */
+function presentAsApiKey(
+  lease: CloudAccountHeaderAuthorization,
+): CloudAccountHeaderAuthorization {
+  let presented: Headers | undefined;
+  return {
+    ...(lease.credentialVersion === undefined
+      ? {}
+      : { credentialVersion: lease.credentialVersion }),
+    apply: (headers: Headers): void => {
+      headers.delete('x-api-key');
+      lease.apply(headers);
+      presented = headers;
+      moveBearerToApiKeyHeader(headers);
+    },
+    release: (): void => {
+      lease.release();
+      presented?.delete('x-api-key');
+      presented = undefined;
+    },
+  };
+}
+
+/** In place of a scrubbed route's response that held its key unreplaceably. */
+function writeWithheldGatewayError(
+  response: ServerResponse,
+  status: number,
+  headers: Readonly<Record<string, string>>,
+): void {
+  // Unmarked, so children render it as the gateway's own error; both the
+  // Messages and Responses clients read `error.message`.
+  response.writeHead(status, {
+    ...headers,
+    'content-type': 'application/json',
+  });
+  response.end(
+    JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message:
+          "Couldn't show the AI gateway's response. It may contain the gateway key.",
+      },
+    }),
+  );
 }
 
 /**
@@ -2164,6 +2244,10 @@ export class CodexGatewayProxyService {
     legacyAuthorization?.apply(headers);
     headers.set('content-type', contentType);
     const adapter = route.inferenceAdapter;
+    // The key last presented to an adapted or daemon upstream, captured as it
+    // is applied: a daemon lease retired mid-flight strips the header, and the
+    // key must still be redacted from the reply.
+    let presentedApiKey: string | null = null;
     // An adapted upstream gets only its own headers: the key where it reads
     // it and the client identity it admits. The harness's headers, the
     // route's `extraHeaders` and an inference policy's attribution headers
@@ -2174,6 +2258,7 @@ export class CodexGatewayProxyService {
       // Bob reads the key only from `x-api-key`. This request's headers then
       // hold the key until it settles, when the finally block below clears it.
       moveBearerToApiKeyHeader(headers);
+      presentedApiKey = headers.get('x-api-key') ?? presentedApiKey;
       headers.set('content-type', 'application/json');
       headers.set('accept', 'application/json, text/event-stream');
       headers.set('user-agent', adapter.userAgent);
@@ -2247,8 +2332,9 @@ export class CodexGatewayProxyService {
       daemon && admittedModel !== undefined
         ? {
             prepare: () => daemon.prepare(admittedModel),
-            commit: (lease): DaemonCommit => {
+            commit: (leased): DaemonCommit => {
               attemptLease?.release();
+              const lease = adapter ? presentAsApiKey(leased) : leased;
               attemptLease = lease;
               // `request.destroyed` is set once the body is read, so only
               // the response tells a departed child apart.
@@ -2264,6 +2350,10 @@ export class CodexGatewayProxyService {
               } catch {
                 return 'stale';
               }
+              presentedApiKey = adapter
+                ? headers.get('x-api-key')
+                : (headers.get('authorization')?.replace(/^Bearer\s+/i, '') ??
+                  null);
               credentialVersion = lease.credentialVersion;
               return 'ready';
             },
@@ -2456,14 +2546,29 @@ export class CodexGatewayProxyService {
       // and a 403 from the gateway's network edge reads as a refusal.
       // The key is redacted from Bob's error text before it reaches the
       // harness and its transcript, as the cloud forward does.
-      const bobKey = adapted ? headers.get('x-api-key') : null;
-      const upstream = adapted
-        ? (
+      let upstream = outcome.response;
+      if (adapted) {
+        try {
+          upstream = (
             await adaptBobResponse(adapted, outcome.response, {
-              redact: bobKey ? [bobKey] : [],
+              redact: presentedApiKey ? [presentedApiKey] : [],
             })
-          ).response
-        : outcome.response;
+          ).response;
+        } catch (error) {
+          // A 401 whose body can't be read still rejected the key, unless
+          // its headers already name the edge's HTML page.
+          if (
+            daemon &&
+            classifyBobFailure(
+              upstream.status,
+              upstream.headers.get('content-type'),
+              '',
+            ) === 'credential'
+          )
+            await daemon.onCredentialRejected(401, credentialVersion);
+          throw error;
+        }
+      }
       if (tracking) {
         const status = outcome.response.status;
         tracking.outcome =
@@ -2488,10 +2593,17 @@ export class CodexGatewayProxyService {
           // Revocation must stop other inference, not erase this terminal
           // refusal body and turn an actionable 401/403 into a fabricated
           // 502. Downstream disconnect still cancels it via abortUpstream.
-          upstreamSignal?.removeEventListener('abort', abortWithdrawn);
+          if (upstream.status === 401 || !daemon.withdrawalCutsRefusals)
+            upstreamSignal?.removeEventListener('abort', abortWithdrawn);
           // A 403 policy refusal is classified from its buffered body below.
-          if (upstream.status === 401)
+          if (upstream.status === 401) {
             await daemon.onCredentialRejected(401, credentialVersion);
+            // Left open, the route's later withdrawal isn't this refusal's.
+            if (daemon.withdrawalCutsRefusals && daemon.current())
+              upstreamSignal?.addEventListener('abort', abortWithdrawn, {
+                once: true,
+              });
+          }
         } else {
           await route.onCredentialRejected?.(
             upstream.status,
@@ -2499,8 +2611,32 @@ export class CodexGatewayProxyService {
           );
         }
       }
-      const correlationId =
-        upstream.headers.get(AI_CREDITS_CORRELATION_HEADER) ?? undefined;
+      // A gateway can echo the key it was sent, in any reply: the child and
+      // the diagnostics get it without the key, or a generic error in its
+      // place. Every daemon reply follows an applied lease, so a scrubbed
+      // route without a captured key relays none of it rather than all of it.
+      if (route.scrubPresentedKey && !presentedApiKey) {
+        await upstream.body?.cancel().catch(() => {});
+        completed = true;
+        writeWithheldGatewayError(
+          response,
+          upstream.ok ? 502 : upstream.status,
+          {},
+        );
+        return;
+      }
+      const scrubber =
+        route.scrubPresentedKey && presentedApiKey
+          ? presentedKeyScrubber(
+              presentedApiKey,
+              upstream.headers.get('content-type'),
+            )
+          : null;
+      const relayed = (name: string): string | null => {
+        const value = upstream.headers.get(name);
+        return value !== null && scrubber?.holds(value) ? null : value;
+      };
+      const correlationId = relayed(AI_CREDITS_CORRELATION_HEADER) ?? undefined;
       if (outcome.attempts > 1) {
         this.emitDiagnostic(routeId, route, {
           kind: 'codex_gateway_proxy_retry',
@@ -2539,15 +2675,14 @@ export class CodexGatewayProxyService {
         });
       }
       const responseHeaders: Record<string, string> = {
-        'content-type':
-          upstream.headers.get('content-type') ?? 'application/json',
+        'content-type': relayed('content-type') ?? 'application/json',
       };
       for (const name of [
         'retry-after',
         AI_CREDITS_CONCURRENCY_GUARD.markerHeader,
         AI_CREDITS_CORRELATION_HEADER,
       ]) {
-        const value = upstream.headers.get(name);
+        const value = relayed(name);
         if (value !== null) responseHeaders[name] = value;
       }
       const upstreamBody = upstream.body;
@@ -2558,6 +2693,60 @@ export class CodexGatewayProxyService {
         return;
       }
       reader = upstreamBody.getReader();
+      const bodyReader = reader;
+      let bodyEnded = false;
+      /**
+       * A chunk scrubbed a slice per event-loop turn: scrubbing a large one
+       * at once (a Bob reply arrives whole) would stall the daemon. It is
+       * still relayed, or withheld, whole.
+       */
+      const scrubChunk = async (
+        active: PresentedKeyScrubber,
+        chunk: Uint8Array,
+      ): Promise<Buffer | null> => {
+        const slices = active.push(chunk);
+        const parts: Buffer[] = [];
+        for (;;) {
+          const step = slices.next();
+          if (step.done)
+            return step.value === null
+              ? null
+              : Buffer.concat([...parts, step.value]);
+          parts.push(step.value);
+          await nextTurn();
+          abortController.signal.throwIfAborted();
+        }
+      };
+      const readRelayChunk = async (): Promise<RelayChunk> => {
+        while (!bodyEnded) {
+          const chunk = await bodyReader.read();
+          if (chunk.done) bodyEnded = true;
+          if (!scrubber) {
+            if (chunk.done) break;
+            return { kind: 'bytes', bytes: Buffer.from(chunk.value) };
+          }
+          const clean = chunk.done
+            ? scrubber.end()
+            : await scrubChunk(scrubber, chunk.value);
+          if (clean === null) return { kind: 'withheld' };
+          if (clean.length > 0) return { kind: 'bytes', bytes: clean };
+        }
+        return { kind: 'done' };
+      };
+      const withhold = async (): Promise<void> => {
+        await bodyReader.cancel().catch(() => {});
+        // Mid-stream, the child gets a cut stream rather than the key.
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        completed = true;
+        writeWithheldGatewayError(
+          response,
+          upstream.ok ? 502 : upstream.status,
+          responseHeaders,
+        );
+      };
       // Classify a no-billing-source rejection HERE, while the marked hosted
       // body is still intact. Codex discards it: as of the bundled 0.148.0 it
       // parses the JSON and renders only `error.message`, dropping the marker
@@ -2576,13 +2765,17 @@ export class CodexGatewayProxyService {
         let bufferedBytes = 0;
         let readWholeBody = false;
         while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) {
+          const chunk = await readRelayChunk();
+          if (chunk.kind === 'withheld') {
+            await withhold();
+            return;
+          }
+          if (chunk.kind === 'done') {
             readWholeBody = true;
             break;
           }
-          chunks.push(Buffer.from(chunk.value));
-          bufferedBytes += chunk.value.length;
+          chunks.push(chunk.bytes);
+          bufferedBytes += chunk.bytes.length;
           if (bufferedBytes > MAX_BUFFERED_ERROR_BYTES) break;
         }
         bufferedPrefix = Buffer.concat(chunks);
@@ -2629,26 +2822,41 @@ export class CodexGatewayProxyService {
           return;
         }
       }
-      response.writeHead(upstream.status, responseHeaders);
-      relayStartedAt = this.now();
-      lastUpstreamBytesAt = relayStartedAt;
-      relayStatus = upstream.status;
-      relayCorrelationId = correlationId;
+      let relaying = false;
+      const startRelay = (): void => {
+        if (relaying) return;
+        relaying = true;
+        response.writeHead(upstream.status, responseHeaders);
+        relayStartedAt = this.now();
+        lastUpstreamBytesAt = relayStartedAt;
+        relayStatus = upstream.status;
+        relayCorrelationId = correlationId;
+      };
+      // A scrubbed reply's headers wait for its first clean bytes, so a key
+      // found before them is still answered with an error.
+      if (!scrubber) startRelay();
       if (bufferedPrefix !== null && bufferedPrefix.length > 0) {
+        startRelay();
         bytesRelayed += bufferedPrefix.length;
         if (!response.write(bufferedPrefix)) {
           await waitForResponseDrain(response);
         }
       }
       while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
+        const chunk = await readRelayChunk();
+        if (chunk.kind === 'done') break;
+        if (chunk.kind === 'withheld') {
+          await withhold();
+          return;
+        }
+        startRelay();
         lastUpstreamBytesAt = this.now();
-        bytesRelayed += chunk.value.length;
-        if (!response.write(Buffer.from(chunk.value))) {
+        bytesRelayed += chunk.bytes.length;
+        if (!response.write(chunk.bytes)) {
           await waitForResponseDrain(response);
         }
       }
+      startRelay();
       completed = true;
       response.end();
     } finally {

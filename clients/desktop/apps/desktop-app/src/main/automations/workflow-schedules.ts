@@ -51,6 +51,7 @@ import {
   personTakeoverHolds,
   pipelineMarkerRefusalMessage,
   readPipelineLocalMetadata,
+  readUserPipelineMetadata,
   releaseUserPipelineOwnerAutomation,
   setUserPipelineOwnerAutomation,
   type PipelineLocalMetadata,
@@ -459,10 +460,11 @@ export async function hideOrchestratorPipelineForSchedule(
   activities: readonly ScheduledActivity[],
   pipelineId: string,
 ): Promise<boolean> {
-  const metadata = userPipelineMetadata(pipelineId);
+  const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+  if (!metadata) return false;
   if (metadata.agentHidden === true) return true;
   const owner = pipelineOwnerRecord(activities, pipelineId, metadata);
-  if (owner === undefined || !ownsOrchestratorPromptPipeline(owner))
+  if (owner === undefined || !ownsOrchestratorPromptPipeline(owner, metadata))
     return true;
   return markUserPipelineAgentHidden(pipelineId);
 }
@@ -518,7 +520,10 @@ export async function handOffInstall(
     await setUserPipelineOwnerAutomation(pipelineId, owner.id);
     await dropCopy();
   };
-  if (userPipelineMetadata(pipelineId).ownerAutomationId !== successor.id) {
+  if (
+    (await readUserPipelineMetadata(pipelineId, 'ownership'))
+      ?.ownerAutomationId !== successor.id
+  ) {
     await undo();
     return undefined;
   }
@@ -558,7 +563,13 @@ export async function claimInstalledPipeline(
     activity.installedFrom?.bundledPipelineLocalId !== action.pipelineId
   )
     return false;
-  return claimPipelineForSchedule(activities, activity, action.pipelineId);
+  return (
+    (await claimPipelineForSchedule(
+      activities,
+      activity,
+      action.pipelineId,
+    )) === 'claimed'
+  );
 }
 
 /**
@@ -568,10 +579,11 @@ export async function claimInstalledPipeline(
  * already owns, one kept as a workflow page or hidden from agents, one
  * another record also runs, and one not stored.
  */
-export function pipelineClaimSettled(
+function pipelineClaimSettled(
   activities: readonly ScheduledActivity[],
   activity: ScheduledActivity,
   pipelineId: string,
+  metadata: PipelineLocalMetadata,
 ): boolean {
   const { action } = activity;
   if (
@@ -580,7 +592,6 @@ export function pipelineClaimSettled(
     action.pipelineId !== pipelineId
   )
     return true;
-  const metadata = userPipelineMetadata(pipelineId);
   return (
     metadata.ownerAutomationId === activity.id ||
     metadata.workflowPage === true ||
@@ -603,17 +614,21 @@ export function pipelineClaimSettled(
 /**
  * Records `activity` as the owner of the user pipeline `pipelineId` it runs,
  * so the Library hides the pipeline and deleting the activity deletes it,
- * unless {@link pipelineClaimSettled}. Returns whether this call recorded
- * the marker.
+ * unless {@link pipelineClaimSettled}. Only an authoritative read can
+ * distinguish an already settled claim from an unconfirmed one.
  */
 export async function claimPipelineForSchedule(
   activities: readonly ScheduledActivity[],
   activity: ScheduledActivity,
   pipelineId: string,
-): Promise<boolean> {
-  if (pipelineClaimSettled(activities, activity, pipelineId)) return false;
+): Promise<'claimed' | 'settled' | 'failed'> {
+  const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+  if (!metadata) return 'failed';
+  if (pipelineClaimSettled(activities, activity, pipelineId, metadata))
+    return 'settled';
   await setUserPipelineOwnerAutomation(pipelineId, activity.id);
-  return userPipelineMetadata(pipelineId).ownerAutomationId === activity.id;
+  const recorded = await readUserPipelineMetadata(pipelineId, 'ownership');
+  return recorded?.ownerAutomationId === activity.id ? 'claimed' : 'failed';
 }
 
 /**
@@ -1110,7 +1125,11 @@ export async function workflowPageDuplicateRefusal(
   pipelineId: string,
 ): Promise<string | undefined> {
   const activities = await storedActivities();
-  const owner = pipelineOwnerRecord(activities, pipelineId);
+  // copyWorkflowPageFacts needs retained inputs as well as hiding facts.
+  // Refuse an unreadable full entry before the copy can be published.
+  const metadata = await readUserPipelineMetadata(pipelineId);
+  if (!metadata) return WORKFLOW_DUPLICATE_FAILED;
+  const owner = pipelineOwnerRecord(activities, pipelineId, metadata);
   return owner?.installedFrom?.capabilityPackage !== undefined
     ? INSTALLED_WORKFLOW_DUPLICATE_REFUSED
     : undefined;
@@ -1127,7 +1146,8 @@ export async function copyWorkflowPageFacts(
   copyId: string,
 ): Promise<boolean> {
   const activities = await storedActivities();
-  const metadata = userPipelineMetadata(sourceId);
+  const metadata = await readUserPipelineMetadata(sourceId);
+  if (!metadata) return false;
   const owner = pipelineOwnerRecord(activities, sourceId, metadata);
   const first = owner ?? pipelineSchedules(activities, sourceId)[0];
   const lastScheduleValues =
@@ -1137,7 +1157,7 @@ export async function copyWorkflowPageFacts(
   const recorded = await releaseUserPipelineOwnerAutomation(copyId, {
     agentHidden:
       metadata.agentHidden === true ||
-      (owner !== undefined && ownsOrchestratorPromptPipeline(owner)),
+      (owner !== undefined && ownsOrchestratorPromptPipeline(owner, metadata)),
     ...(lastScheduleValues ? { lastScheduleValues } : {}),
   });
   // An Orchestrator copy without its hiding fact would show its prompt.

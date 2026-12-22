@@ -15,6 +15,16 @@ import {
   raiseMarker,
 } from '@canopy/core-runtime/node/chat/state/services/chat-markers';
 import { projectChatFork } from '@canopy/core-runtime/node/chat/state/lib/chat-fork-projection';
+import {
+  CHAT_SET_MODEL_REJECTION_REASONS,
+  ChatSetModelRejectedError,
+  assertChatSetModelGuards,
+  hasChatPersistentEffort,
+  isTerminalBackedChatInterfaceMode,
+  reduceChatSetModelTab,
+  type ChatSetModelNoticeInput,
+  type ModelHarness,
+} from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
 import { ChatStateRevisionConflictError } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import { withChatArchiveEffects } from '@canopy/core-runtime/node/chat/archive-effects';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
@@ -49,7 +59,10 @@ import {
   codexSpeedFastMode,
 } from '@canopy/protocol/codex-speed';
 import { stableStringify } from '@canopy/protocol/plans';
-import { isThinkingLevel } from '@canopy/protocol/thinking';
+import {
+  isChatThinkingLevel,
+  isThinkingLevel,
+} from '@canopy/protocol/thinking';
 import {
   archiveActionIds,
   archiveRevokesSecrets,
@@ -94,8 +107,13 @@ import {
   daemonChatExecutionUncomposed,
   type DaemonChatLiveSessions,
 } from './chat-host-sessions';
+import type { DaemonChatModelChangeHooks } from './chat-host-model-change-hooks';
 import { normalizeChatTabPluginSelections } from '@canopy/core-runtime/node/preferences/domain';
-import { CORE_CHAT_DAEMON_SEED_FIELDS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_CHAT_DAEMON_SEED_FIELDS,
+  CoreChatSourceBannerSeedSchema,
+  isCoreChatDaemonSeedTranscript,
+} from '@canopy/protocol/canopy-core';
 
 /**
  * The chat lifecycle writes (CAN-9199 S20) on the daemon chat host:
@@ -250,6 +268,7 @@ const REASON_FORK_TOMBSTONED = 'The fork target id is tombstoned';
 const PORTABLE_REASONS: ReadonlySet<string> = new Set([
   ...DAEMON_CHAT_ARCHIVE_REASONS,
   ...DAEMON_CHAT_PATCH_GUARD_REASONS,
+  ...Object.values(CHAT_SET_MODEL_REJECTION_REASONS),
   REASON_CHAT_CHANGED,
   REASON_NOT_SAVED,
   REASON_KEY_REUSED,
@@ -337,6 +356,8 @@ export interface DaemonChatLifecycleModuleOptions {
   readonly commandFingerprints?: DaemonChatCommandFingerprints;
   /** Live provider sessions (CAN-9909 8-C C/D); none in this build. */
   readonly liveSessions?: DaemonChatLiveSessions;
+  /** Owner-channel model-change pre/post hooks (CAN-9908). */
+  readonly modelChangeHooks?: DaemonChatModelChangeHooks;
   /** The scopes' file-root catalog, for file references (CAN-9199 B2-B). */
   readonly fileRoots?: DaemonChatFileRoots;
   /**
@@ -400,8 +421,10 @@ const SECRET_FIELD = /secret/i;
 
 /**
  * A create's seed fields the daemon does not serve. A plain seed carries only
- * `CORE_CHAT_DAEMON_SEED_FIELDS` with an empty transcript: a seeded
- * transcript or provider session is admitted only by Electron main.
+ * `CORE_CHAT_DAEMON_SEED_FIELDS` with an empty transcript, or with a PR
+ * status bar chat's one source banner message (CAN-9912 L6,
+ * `isCoreChatDaemonSeedTranscript`): any other seeded transcript or provider
+ * session is admitted only by Electron main.
  */
 function unservedSeedFields(action: CreateTabAction): string[] {
   const seed = action.seedTab;
@@ -419,7 +442,7 @@ function unservedSeedFields(action: CreateTabAction): string[] {
     .filter(
       ([key, value]) =>
         !(CORE_CHAT_DAEMON_SEED_FIELDS as readonly string[]).includes(key) ||
-        (key === 'messages' && !(Array.isArray(value) && value.length === 0)) ||
+        (key === 'messages' && !isCoreChatDaemonSeedTranscript(value)) ||
         (key === 'title' && typeof value !== 'string') ||
         (key === 'id' && value !== action.tabId),
     )
@@ -458,7 +481,7 @@ function surfaceAdmitsDaemonArchive(projectId: string): boolean {
 }
 
 /** Workflow assistant scopes are managed only where their owner check runs. */
-function assertScopeServed(scope: ScopeKey): void {
+export function assertScopeServed(scope: ScopeKey): void {
   const project = scope.projectId.toLowerCase();
   const worktree = scope.worktreeId.toLowerCase();
   if (
@@ -573,6 +596,15 @@ function assertNewChatIdWithinCap(field: string, value: string): void {
     });
 }
 
+/** A model change's effort level; one this host does not know is refused, never coerced. */
+function readSetModelThinkingLevel(
+  value: string,
+): NonNullable<PersistedTab['thinkingLevel']> {
+  if (!isChatThinkingLevel(value))
+    throw invalid('action.settings.thinkingLevel is unsupported.');
+  return value;
+}
+
 function validateCreate(action: CreateTabAction): void {
   assertNewChatIdWithinCap('tabId', action.tabId);
   readId(action.tabId, 'action.tabId');
@@ -609,6 +641,13 @@ function createdTab(action: CreateTabAction, createdAt: string): PersistedTab {
     ? canonicalizeAgentModelConfig(normalized)
     : undefined;
   const seedTitle = (action.seedTab as { title?: unknown } | undefined)?.title;
+  // A served seed's transcript is empty or one source banner (CAN-9912 L6).
+  const seed: unknown = action.seedTab;
+  const banner = CoreChatSourceBannerSeedSchema.safeParse(
+    typeof seed === 'object' && seed !== null && 'messages' in seed
+      ? seed.messages
+      : undefined,
+  );
   const tab: PersistedTab = {
     id: action.tabId,
     title:
@@ -616,7 +655,7 @@ function createdTab(action: CreateTabAction, createdAt: string): PersistedTab {
       (typeof seedTitle === 'string' && seedTitle.trim()) ||
       'New chat',
     createdAt,
-    messages: [],
+    messages: banner.success ? [...banner.data] : [],
     ...(action.providerType && { providerType: action.providerType }),
     ...(action.model && { model: action.model }),
     ...(action.defaultStampModel && {
@@ -686,6 +725,12 @@ function validateUpdate(action: UpdateAction): void {
     case 'chat.set_model':
       readId(action.tabId, 'action.tabId');
       readBounded(action.model ?? undefined, 'action.model');
+      if (action.autoRoutedMessageId !== undefined)
+        readId(action.autoRoutedMessageId, 'action.autoRoutedMessageId');
+      if (action.publishGuardId !== undefined)
+        readId(action.publishGuardId, 'action.publishGuardId');
+      if (action.settings)
+        readSetModelThinkingLevel(action.settings.thinkingLevel);
       return;
     case 'chat.reject_plan_implementation_delivery':
       readId(action.chatId, 'action.chatId');
@@ -975,12 +1020,57 @@ export function createDaemonChatLifecycleModule(
     }
   };
 
+  const toModelHarness = (
+    value: string | undefined,
+  ): ModelHarness | undefined => {
+    switch (value) {
+      case 'claude':
+      case 'codex':
+      case 'cursor':
+      case 'copilot':
+      case 'opencode':
+      case 'antigravity':
+        return value;
+      default:
+        return undefined;
+    }
+  };
+
+  const parseModelChangeNotice = (
+    raw: unknown,
+  ): ChatSetModelNoticeInput | null => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+      return null;
+    if (!('id' in raw) || !('timestamp' in raw) || !('text' in raw))
+      return null;
+    const { id, timestamp, text } = raw;
+    if (
+      typeof id !== 'string' ||
+      !isValidId(id) ||
+      typeof timestamp !== 'number' ||
+      !Number.isFinite(timestamp) ||
+      typeof text !== 'string' ||
+      !text.trim()
+    )
+      return null;
+    return { id, timestamp, text };
+  };
+
+  const hasContinuationSession = (tab: PersistedTab): boolean =>
+    Boolean(tab.sdkSessionId) &&
+    !(
+      isTerminalBackedChatInterfaceMode(tab.interfaceMode) &&
+      (tab.executionHarness ?? tabProvider(tab)) === 'claude'
+    );
+
   /**
-   * `chat.set_model` over the live session port: the chat must exist, the
-   * live session takes the model first, then the commit records it, as the
-   * desktop's `setModel` for a same-provider change. A provider move or a
-   * pinned harness keeps Electron main's session parking and harness rules
-   * (CAN-6445), so it refuses until the agent host composes them.
+   * `chat.set_model`: when owner model-change hooks are composed (production
+   * `core-daemon`), checks main's pairing/publication guards and live turn
+   * state via `owner.chat.modelChange.prepare`, commits atomically through
+   * the shared `reduceChatSetModelTab` reducer, and triggers main's live
+   * session/hook-queue effects via `owner.chat.modelChange.apply` exactly
+   * once on an `applied` commit. When hooks are absent (direct unit tests
+   * composing `liveSessions`), preserves the direct `live.syncModel` path.
    */
   const setModel = async (
     repository: ChatStateV2Repository,
@@ -989,12 +1079,230 @@ export function createDaemonChatLifecycleModule(
     transact: TransactOptions,
     action: SetModelAction,
   ): Promise<LifecycleResult> => {
+    let parsedNotice: ChatSetModelNoticeInput | undefined;
+    if (action.notice !== undefined) {
+      const checked = parseModelChangeNotice(action.notice);
+      if (!checked) {
+        return result(params, await repository.getRevision(scope), 'rejected', {
+          reason: CHAT_SET_MODEL_REJECTION_REASONS.invalidNotice,
+        });
+      }
+      parsedNotice = checked;
+    }
+    const settingsThinkingLevel = action.settings
+      ? readSetModelThinkingLevel(action.settings.thinkingLevel)
+      : undefined;
     const state = await repository.getState(scope, {
       chatIds: [action.tabId],
     });
     const tab = state.tabsFile.tabs.find(({ id }) => id === action.tabId);
     if (!tab || tab.kind === 'file')
       return result(params, await repository.getRevision(scope), 'not_found');
+
+    const modelChangeHooks = options.modelChangeHooks;
+    // Without a desktop owner serving the hooks (a headless daemon), a plain
+    // same-provider pick keeps the live-session path below. Anything only
+    // the hooks and the shared reducer honour fails closed in `prepare`.
+    const needsHooks =
+      action.settings !== undefined ||
+      action.executionHarness !== undefined ||
+      action.notice !== undefined ||
+      action.autoRoutedMessageId !== undefined ||
+      action.preserveModelSelectionMode !== undefined ||
+      action.expectedProviderType !== undefined ||
+      action.requireProviderSwitchConfirmation !== undefined ||
+      action.legacyCodexEffort !== undefined ||
+      action.publishGuardId !== undefined;
+    if (
+      modelChangeHooks &&
+      (needsHooks || modelChangeHooks.available() || !live?.syncModel)
+    ) {
+      const currentProvider = tabProvider(tab);
+      const prepared = await modelChangeHooks.prepare({
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        chatId: tab.id,
+        model: action.model,
+        providerType: action.providerType,
+        ...(action.executionHarness !== undefined
+          ? { executionHarness: action.executionHarness }
+          : {}),
+        ...(tab.model !== undefined ? { currentModel: tab.model } : {}),
+        ...(currentProvider !== undefined ? { currentProvider } : {}),
+        ...(tab.executionHarness !== undefined
+          ? { currentHarness: tab.executionHarness }
+          : {}),
+        ...(tab.executionHarnessExplicitlyChosen === true
+          ? { currentHarnessExplicitlyChosen: true }
+          : {}),
+        ...(action.legacyCodexEffort !== undefined
+          ? { legacyCodexEffort: action.legacyCodexEffort }
+          : {}),
+        ...(action.publishGuardId !== undefined
+          ? { publishGuardId: action.publishGuardId }
+          : {}),
+      });
+      if (!prepared.allowed) {
+        return result(params, await repository.getRevision(scope), 'rejected', {
+          reason:
+            prepared.reason && PORTABLE_REASONS.has(prepared.reason)
+              ? prepared.reason
+              : REASON_NOT_SAVED,
+        });
+      }
+      let outcome: LifecycleResult['outcome'] = 'applied';
+      let committed: Awaited<ReturnType<ChatStateV2Repository['transactWith']>>;
+      try {
+        committed = await repository.transactWith(
+          scope,
+          (current) => {
+            outcome = 'applied';
+            const currentTab = current.tabsFile.tabs.find(
+              ({ id }) => id === tab.id,
+            );
+            if (!currentTab || currentTab.kind === 'file') {
+              outcome = 'not_found';
+              return [];
+            }
+            const currentRuntime = current.runtimeByChatId[currentTab.id];
+            const guards = {
+              ...(action.expectedProviderType !== undefined
+                ? { expectedProviderType: action.expectedProviderType }
+                : {}),
+              ...(action.requireProviderSwitchConfirmation !== undefined
+                ? {
+                    requireProviderSwitchConfirmation:
+                      action.requireProviderSwitchConfirmation,
+                  }
+                : {}),
+              ...(action.legacyCodexEffort !== undefined
+                ? { legacyCodexEffort: action.legacyCodexEffort }
+                : {}),
+            };
+            const runtime = {
+              hasActiveTurn:
+                prepared.hasActiveTurn ||
+                currentRuntime?.activeTurn !== undefined,
+              hasQueuedMessages:
+                (currentRuntime?.queuedMessageIds.length ?? 0) > 0,
+              ...(currentRuntime?.status !== undefined
+                ? { status: currentRuntime.status }
+                : {}),
+            };
+            if (action.model === null) {
+              // A pick that clears the model skips the reducer, but never
+              // its remote guards.
+              assertChatSetModelGuards({
+                tab: currentTab,
+                command: { providerType: action.providerType },
+                guards,
+                runtime,
+                policy: { getProviderForModel, hasContinuationSession },
+              });
+              const next: PersistedTab = {
+                ...currentTab,
+                providerType: action.providerType,
+                modelExplicitlyChosen: true,
+              };
+              delete next.model;
+              delete next.modelSelectionMode;
+              return [{ type: 'tab.created', tab: next }];
+            }
+            const actionHarness = toModelHarness(action.executionHarness);
+            const normalizedSettings = action.settings
+              ? {
+                  thinkingLevel: settingsThinkingLevel,
+                  modelConfig: {
+                    ...(normalizeAgentModelConfig(
+                      action.settings.modelConfig,
+                      'chat',
+                    ) ?? {}),
+                  },
+                  codexFastModeEnabled: action.settings.codexFastModeEnabled,
+                  interfaceMode: action.settings.interfaceMode,
+                }
+              : undefined;
+            const next = reduceChatSetModelTab({
+              tab: currentTab,
+              command: {
+                model: action.model,
+                providerType: action.providerType,
+                ...(actionHarness !== undefined
+                  ? { executionHarness: actionHarness }
+                  : {}),
+                ...(normalizedSettings !== undefined
+                  ? { settings: normalizedSettings }
+                  : {}),
+                ...(parsedNotice !== undefined ? { notice: parsedNotice } : {}),
+                ...(action.preserveModelSelectionMode !== undefined
+                  ? {
+                      preserveModelSelectionMode:
+                        action.preserveModelSelectionMode,
+                    }
+                  : {}),
+                ...(action.autoRoutedMessageId !== undefined
+                  ? { autoRoutedMessageId: action.autoRoutedMessageId }
+                  : {}),
+              },
+              guards,
+              runtime,
+              policy: {
+                getProviderForModel,
+                hasContinuationSession,
+                currentHarness: toModelHarness(prepared.currentHarness),
+                targetHarness: toModelHarness(prepared.targetHarness),
+                resolveSavedTargetHarness: () =>
+                  toModelHarness(prepared.savedTargetHarness),
+                supportsHarnessChoice: prepared.supportsHarnessChoice,
+                isNativeOpenCodeCurrent: prepared.isNativeOpenCodeCurrent,
+                isNativeOpenCodeNext: prepared.isNativeOpenCodeNext,
+                // Choosing persistent effort needs main's Codex account and
+                // route proof, which core-daemon cannot give: refuse it, as
+                // main does when chat messaging routes to core-daemon. A
+                // pick that only keeps the tab's saved persistent effort
+                // names no new effort, so it goes through.
+                verifyPersistent: () => {
+                  if (hasChatPersistentEffort(action.settings))
+                    throw new ChatSetModelRejectedError(
+                      CHAT_SET_MODEL_REJECTION_REASONS.persistentUnconfirmed,
+                    );
+                },
+              },
+            });
+            return [{ type: 'tab.created', tab: next }];
+          },
+          { ...forEntity(params, transact, tab.id), chatIds: [tab.id] },
+        );
+      } catch (error) {
+        if (error instanceof ChatSetModelRejectedError) {
+          return result(
+            params,
+            await repository.getRevision(scope),
+            'rejected',
+            { reason: error.message },
+          );
+        }
+        throw error;
+      }
+      if (!committed.applied && outcome === 'applied')
+        outcome = 'already_applied';
+      if (outcome === 'applied') {
+        await modelChangeHooks.apply({
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: tab.id,
+          model: action.model,
+          providerType: action.providerType,
+          ...(action.publishGuardId !== undefined
+            ? { publishGuardId: action.publishGuardId }
+            : {}),
+        });
+      }
+      return result(params, committed.revision, outcome, {
+        entityId: tab.id,
+      });
+    }
+
     const sync = live?.syncModel;
     if (!sync)
       throw daemonChatExecutionUncomposed(
@@ -1440,7 +1748,7 @@ export function createDaemonChatLifecycleModule(
     fingerprint: string,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
-      const { sourceTabId, targetTabId, atMessageId } = params.action;
+      const { sourceTabId, targetTabId, atMessageId, activate } = params.action;
       let workspaceId: string;
       try {
         workspaceId = await readCoworkWorkspaceId(
@@ -1488,7 +1796,10 @@ export function createDaemonChatLifecycleModule(
           }
           return [
             { type: 'tab.created', tab, transcriptSourceChatId: source.id },
-            { type: 'tab.active_changed', activeTabId: tab.id },
+            // CAN-10546: a background fork keeps the scope's active tab.
+            ...(activate === false
+              ? []
+              : [{ type: 'tab.active_changed' as const, activeTabId: tab.id }]),
           ];
         },
         {
@@ -1871,8 +2182,12 @@ export function createDaemonChatLifecycleModule(
               'The daemon does not change chats in this scope.',
               { action: params.action.type },
             );
+          // CAN-9908: with the owner model-change hooks composed, the
+          // shared reducer serves every `chat.set_model` field; without
+          // them only a plain model pick is served.
           const unservedModel =
-            params.action.type === 'chat.set_model'
+            params.action.type === 'chat.set_model' &&
+            options.modelChangeHooks === undefined
               ? (
                   [
                     'executionHarness',
@@ -1880,6 +2195,10 @@ export function createDaemonChatLifecycleModule(
                     'preserveModelSelectionMode',
                     'autoRoutedMessageId',
                     'notice',
+                    'expectedProviderType',
+                    'requireProviderSwitchConfirmation',
+                    'legacyCodexEffort',
+                    'publishGuardId',
                   ] as const
                 )
                   .filter(

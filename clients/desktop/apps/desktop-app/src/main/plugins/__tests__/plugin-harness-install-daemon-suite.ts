@@ -21,6 +21,15 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { createDaemonPluginHarnessInstallHost } from '../../../../../core-daemon/src/plugin-harness-install-host';
 
+// The MCP proxy golden also finishes saved uninstalls through the real
+// installed-item service. Its removal dispatcher has no admission endpoint.
+import type * as MutationPeer from './plugin-mutation-peer';
+jest.mock('../../lib/daemon-plugin-mutation-route', () =>
+  jest
+    .requireActual<typeof MutationPeer>('./plugin-mutation-peer')
+    .pluginMutationPeer(),
+);
+
 /**
  * CAN-9911: One Add for every harness on the core daemon, the one writer of
  * `plugin-harness-installs.json` and `plugin-stand-ins.json`. Drives

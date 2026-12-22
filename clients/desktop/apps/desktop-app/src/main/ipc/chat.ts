@@ -391,6 +391,9 @@ import {
   readDaemonChatSessionContextUsage,
   updateDaemonChatPlugins,
 } from '../canopy-runtime/daemon-chat-sessions-route';
+import { registerChatModelChangePublishGuard } from '../canopy-runtime/chat-model-change-owner-responder';
+import { getDaemonDeferredToolsRoute } from '../canopy-runtime/daemon-deferred-tools-route';
+import { getChatStateCommandPort } from './chat-state';
 import { resetDaemonChatToPoint } from '../canopy-runtime/daemon-chat-lifecycle-instructions-route';
 import { getStoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import { recordedChatInterest } from './chat-interest-registry';
@@ -430,9 +433,6 @@ import { buildPlanFileSystemInstruction } from '../lib/plan-system-instructions'
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { holdDispatchForDeferredReload } from '../services/deferred-reload-dispatch-hold';
 import {
-  cancelQueuedHookChat,
-  forceQueuedHookChat,
-  updateQueuedHookChatInterfaceMode,
   hasQueuedHookChat,
   updateQueuedHookChatApprovalMode,
   updateQueuedHookChatModel,
@@ -441,6 +441,11 @@ import {
   updateQueuedHookChatPluginSelections,
   updateQueuedHookChatThinkingLevel,
 } from '../lib/hook-chat';
+import {
+  cancelQueuedHookChatInDaemon,
+  forceQueuedHookChatInDaemon,
+  setQueuedHookChatInterfaceModeInDaemon,
+} from '../canopy-runtime/daemon-hook-queue-chat-controls-route';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { buildWorktreeInjectedToolPrompt } from '../canopy-tools/prompting';
 import { buildCoworkDispatchSystemPromptAppend } from '../lib/cowork-chat-system-prompt';
@@ -617,6 +622,10 @@ export function dispatchCanonicalChatCommand(
   request: ChatCommandRequest,
   executionOptions?: ChatCommandExecutionOptions,
   throughSettingsHost = false,
+  daemonHooks?: {
+    readonly publishGuardId?: string;
+    readonly onDaemonRouted?: () => void;
+  },
 ): Promise<ChatCommandResult> {
   if (!chatCommandRuntime) {
     const state = getChatStateService();
@@ -624,7 +633,10 @@ export function dispatchCanonicalChatCommand(
       ? state.command(request, executionOptions)
       : state.command(request);
   }
-  const port = getChatStateService();
+  const port =
+    getAdmittedChatStateService() ??
+    chatCommandRuntime.dispatcher.daemonChatStatePort ??
+    getChatStateService();
   return dispatchTrustedChatCommand(request, {
     ...createChatCommandDispatchOptions(port, chatCommandRuntime.dispatcher, {
       principalId: 'local-desktop-user',
@@ -635,6 +647,12 @@ export function dispatchCanonicalChatCommand(
     }),
     ...(executionOptions ? { executionOptions } : {}),
     ...(throughSettingsHost ? { throughSettingsHost: true } : {}),
+    ...(daemonHooks?.publishGuardId !== undefined
+      ? { publishGuardId: daemonHooks.publishGuardId }
+      : {}),
+    ...(daemonHooks?.onDaemonRouted !== undefined
+      ? { onDaemonRouted: daemonHooks.onDaemonRouted }
+      : {}),
   });
 }
 const codexCapabilityTransitionLocks = new Map<string, Promise<void>>();
@@ -1696,7 +1714,8 @@ async function commitCanonicalModelChange(
   /** A remote caller's change that wasn't confirmed as a provider switch. */
   requireProviderSwitchConfirmation = false,
   legacyCodexEffort = false,
-): Promise<ChatCommandResult> {
+  getWindow?: () => BrowserWindow | null,
+): Promise<{ result: ChatCommandResult; daemonRouted: boolean }> {
   const request: ChatCommandRequest = {
     schemaVersion: 1,
     commandId: core?.commandId ?? `model-${randomUUID()}`,
@@ -1726,7 +1745,7 @@ async function commitCanonicalModelChange(
   if (core) {
     const result = await core.commit(request);
     core.onCommitted(result);
-    return result;
+    return { result, daemonRouted: false };
   }
   const remoteGuards: ChatCommandExecutionOptions = {
     ...(legacyCodexEffort ? { legacyCodexEffort: true } : {}),
@@ -1737,12 +1756,32 @@ async function commitCanonicalModelChange(
       : {}),
   };
   const guarded = Object.keys(remoteGuards).length > 0;
-  const result = await dispatchCanonicalChatCommand(
-    request,
-    guarded ? remoteGuards : undefined,
-  );
+  let daemonRouted = false;
+  const publishGuard =
+    canCommitSettings || getWindow
+      ? registerChatModelChangePublishGuard({
+          ...(canCommitSettings ? { canCommit: canCommitSettings } : {}),
+          ...(getWindow ? { getWindow } : {}),
+        })
+      : undefined;
+  let result: ChatCommandResult;
+  try {
+    result = await dispatchCanonicalChatCommand(
+      request,
+      guarded ? remoteGuards : undefined,
+      false,
+      {
+        ...(publishGuard ? { publishGuardId: publishGuard.id } : {}),
+        onDaemonRouted: () => {
+          daemonRouted = true;
+        },
+      },
+    );
+  } finally {
+    publishGuard?.dispose();
+  }
   // A remote caller's guarded refusal is its answer, not a failure.
-  if (guarded && result.outcome === 'rejected') return result;
+  if (guarded && result.outcome === 'rejected') return { result, daemonRouted };
   if (
     result.outcome !== 'applied' &&
     result.outcome !== 'already_applied' &&
@@ -1752,7 +1791,7 @@ async function commitCanonicalModelChange(
       `Canonical model change was ${result.outcome}: ${result.reason ?? 'unknown reason'}`,
     );
   }
-  return result;
+  return { result, daemonRouted };
 }
 
 async function readCanonicalChatTab(
@@ -1764,13 +1803,22 @@ async function readCanonicalChatTab(
   failClosed = false,
 ): Promise<PersistedChatTab | undefined> {
   try {
-    const tabs = await getChatStateService().getCompatibilityTabs(
-      { projectId, worktreeId },
-      includeTranscript
-        ? { chatIds: [chatId], fullTranscript: true }
-        : undefined,
-    );
-    return tabs.tabs.find((tab) => tab.id === chatId);
+    const admitted = getAdmittedChatStateService();
+    if (admitted) {
+      const tabs = await admitted.getCompatibilityTabs(
+        { projectId, worktreeId },
+        includeTranscript
+          ? { chatIds: [chatId], fullTranscript: true }
+          : undefined,
+      );
+      return tabs.tabs.find((tab) => tab.id === chatId);
+    }
+    const port =
+      getChatStateCommandPort() ??
+      chatCommandRuntime?.dispatcher.daemonChatStatePort;
+    if (!port) return undefined;
+    const snapshot = await port.getState({ projectId, worktreeId });
+    return snapshot.tabsFile.tabs.find((tab) => tab.id === chatId);
   } catch (error) {
     if (failClosed) throw error;
     return undefined;
@@ -2506,7 +2554,7 @@ async function changeChatModelLocked(
   )
     return false;
   if (options.canCommit && !options.canCommit()) return false;
-  const committed = await commitCanonicalModelChange(
+  const { result: committed, daemonRouted } = await commitCanonicalModelChange(
     req.projectId,
     req.worktreeId,
     req.chatId,
@@ -2522,6 +2570,7 @@ async function changeChatModelLocked(
     options.remote ? previousProvider : undefined,
     options.remote && req.providerSwitchConfirmed !== true,
     options.legacyCodexEffort,
+    getWindow,
   );
   // A remote caller's change refused as it published (its pairing went, or
   // the chat moved or started meanwhile) answers false, as any refusal does.
@@ -2542,6 +2591,9 @@ async function changeChatModelLocked(
     )
       return true;
   }
+  // When core-daemon committed this `chat.set_model`, its `owner.chat.modelChange.apply`
+  // hook already ran the post-commit live-session and hook-queue effects once on `applied`.
+  if (daemonRouted) return true;
   await updateQueuedHookChatModel({
     projectId: req.projectId,
     worktreeId: req.worktreeId,
@@ -2845,22 +2897,26 @@ function withChatScopeActivity(
     assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
     await assertCoworkChatRootPresent(request.projectId, request.worktreeId);
     assertChatPairingAuthorized(resolvedCanCommit);
+    const run = (): Promise<ChatSendMessageResult> =>
+      handler(
+        event,
+        request,
+        authorization,
+        resolvedCanCommit,
+        remoteSend,
+        onTurnAccepted,
+        prompt,
+        keptBotModeOrigins,
+      );
+    // CAN-6995: under the daemon chat route core-daemon holds the scope for
+    // the send and its turn; main never builds its chat state service.
+    if (resolveChatMessagingRoute()() === 'daemon') return run();
     return getChatStateService().runWithScopeActivity(
       {
         projectId: request.projectId,
         worktreeId: request.worktreeId,
       },
-      () =>
-        handler(
-          event,
-          request,
-          authorization,
-          resolvedCanCommit,
-          remoteSend,
-          onTurnAccepted,
-          prompt,
-          keptBotModeOrigins,
-        ),
+      run,
     );
   };
 }
@@ -3673,7 +3729,13 @@ export function registerChatHandlers(
         resourceGuard =
           await getResourceMonitorService().reserveChatTurnStart();
         const chatStateService = getChatStateService();
-        await chatStateService.ensureChatForTrustedSend(req, canCommit);
+        const beforeCommit = authorization?.beforeCommit;
+        await chatStateService.ensureChatForTrustedSend(
+          req,
+          canCommit,
+          undefined,
+          beforeCommit,
+        );
         // A guarded send's prompt commits only with `:accepted`, in one
         // transaction; `commitCoworkAcceptanceOnce` is that write.
         let coworkTurnHandoffAccepted = false;
@@ -3693,12 +3755,19 @@ export function registerChatHandlers(
             return { disposition: 'already_accepted' };
           }
         } else {
+          const verifyPrompt = persistentPromptProof(req);
           const promptCommitted = await chatStateService.ingestProviderEvent({
             projectId,
             worktreeId,
             chatId,
             data: buildTrustedUserPromptEvent(req),
-            beforePublish: persistentPromptProof(req),
+            beforePublish:
+              verifyPrompt || beforeCommit
+                ? (): void => {
+                    beforeCommit?.();
+                    verifyPrompt?.();
+                  }
+                : undefined,
             mutationId: `${chatId}:${userMessageId}:user-prompt`,
             providerType: effectiveProviderType,
             turnUserMessageId: userMessageId,
@@ -4716,6 +4785,7 @@ export function registerChatHandlers(
         const dispatchStartedAt = Date.now();
         try {
           assertChatPairingAuthorized(canCommit);
+          beforeCommit?.();
           assertPersistentPromptDispatch(
             req,
             runtimeModel,
@@ -5185,7 +5255,9 @@ export function registerChatHandlers(
               isCodexPersistentSendRoute(req)))
         )
           throw canopyCapabilityUnavailableError();
-        const chatState = getChatStateService();
+        // CAN-6995: in process only; under the daemon route main builds no
+        // chat state (its rows are daemon-owned).
+        const chatState = daemonRoute ? null : getChatStateService();
         // CAN-10119: a live share message the owner attached must still be
         // in this chat's store; the turn resolves it from core by id. A retry
         // of a send already accepted is answered as accepted below, even if
@@ -5200,7 +5272,7 @@ export function registerChatHandlers(
           await assertLiveShareQuoteAvailable(req, {
             daemonRoute,
             alreadyAccepted:
-              !daemonRoute &&
+              chatState !== null &&
               (await chatState.hasMutation(
                 req,
                 `${req.chatId}:${req.userMessageId}:accepted`,
@@ -5228,6 +5300,8 @@ export function registerChatHandlers(
             })
           : undefined;
         if (routed) return routed;
+        // The daemon route answered or threw above; nothing below runs there.
+        if (chatState === null) throw canopyCapabilityUnavailableError();
         const remoteSender = event
           ? resolveRemoteBridgeSender(event.sender)
           : null;
@@ -5908,14 +5982,14 @@ export function registerChatHandlers(
     CancelQueuedHookChatResponse
   >(IPC_CHANNELS.chatCancelQueuedHookChat, (_event, req) => {
     validateId(req.queueId, 'queueId');
-    return cancelQueuedHookChat(req.queueId);
+    return cancelQueuedHookChatInDaemon(req.queueId);
   });
 
   registerIpcHandler<[ForceQueuedHookChatRequest], ForceQueuedHookChatResponse>(
     IPC_CHANNELS.chatForceQueuedHookChat,
     (_event, req) => {
       validateId(req.queueId, 'queueId');
-      return forceQueuedHookChat(req.queueId);
+      return forceQueuedHookChatInDaemon(req.queueId);
     },
   );
 
@@ -5934,7 +6008,7 @@ export function registerChatHandlers(
     ) {
       throw new Error('Unsupported interface mode.');
     }
-    return { updated: updateQueuedHookChatInterfaceMode(req) };
+    return setQueuedHookChatInterfaceModeInDaemon(req);
   });
 
   registerIpcHandler<[ChatLoadTabsRequest], ChatActiveSessions>(
@@ -6767,12 +6841,21 @@ export function registerChatHandlers(
 
   registerIpcHandler<
     [DeferredToolsReloadCancelRequest],
-    DeferredToolsReloadAck
-  >(IPC_CHANNELS.chatDeferredToolsReloadCancel, (_event, req) => {
+    Promise<DeferredToolsReloadAck>
+  >(IPC_CHANNELS.chatDeferredToolsReloadCancel, async (_event, req) => {
     assertWritableScope(req.scope.projectId);
     validateId(req.scope.projectId, 'projectId');
     validateId(req.scope.worktreeId, 'worktreeId');
     validateId(req.scope.chatId, 'chatId');
-    return deferredToolsReloadCoordinator.cancel(req);
+    return getDaemonDeferredToolsRoute().reloadCancel({
+      recipient: {
+        workspaceId: req.scope.projectId,
+        worktreeId: req.scope.worktreeId,
+        chatId: req.scope.chatId,
+      },
+      toolCallId: req.toolCallId,
+      requestId: req.requestId,
+      ...(req.reason !== undefined ? { reason: req.reason } : {}),
+    });
   });
 }

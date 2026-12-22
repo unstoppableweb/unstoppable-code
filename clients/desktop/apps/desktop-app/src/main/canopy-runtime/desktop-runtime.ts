@@ -55,6 +55,8 @@ import { InterfaceToolRegistry } from '@canopy/core-runtime/node/client';
 import { setSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns/core-chat-turn-runs';
 import { CoreSubagentRuns } from '@canopy/core-runtime/node/agent/turns/core-subagent-runs';
+import { withoutDaemonChatHostClaims } from '@canopy/core-runtime/node/agent/turns/daemon-chat-host-claims';
+import { isAgentDaemonHostingRequired } from '@canopy/core-runtime/node/agent/hosting';
 import { type CoreChatTurnApprovalAuthority } from '@canopy/core-runtime/node/agent/turns';
 import {
   CoreDeferredToolReloads,
@@ -63,7 +65,7 @@ import {
 import { createWorkerAgentAdapter } from './worker-agent-adapter';
 import { stopChatTurnExactly } from './chat-turn-stop';
 import { desktopDispatchTagsForPrincipal } from './desktop-dispatch-tag-bounds';
-import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary';
+import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary/core-summary-schedule';
 import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename, join, sep } from 'node:path';
@@ -90,6 +92,7 @@ import {
   type CanopyStreamEnd,
   type WorkerFilesystemDirectoryListParams,
   type WorkerFilesystemDirectoryListResult,
+  type WorkerFilesystemDocumentBytesQueryParams,
   type WorkerFilesystemFileReadResult,
   type WorkerFilesystemLinkResolveMode,
   type WorkerFilesystemLinkResolveResult,
@@ -113,6 +116,7 @@ import {
 import {
   createFilesystemSearchEngine,
   fileWriteLockDirectory,
+  readFilesystemDocumentBytesChunk,
   type FilesystemSearchPage,
 } from '@canopy/core-runtime/node';
 import { getDataDir } from '../lib/paths';
@@ -222,6 +226,7 @@ import {
   routeChatResetToPoint,
 } from './daemon-chat-lifecycle-instructions-route';
 import { routeChatBotDecisionOverride } from './daemon-chat-bot-decision-route';
+import { commitChatTurnPause } from './daemon-chat-ingest-route';
 import { assertAutoArchivePatchOnly } from './auto-archive-principal-guard';
 import {
   createChatArchiveEffects,
@@ -229,6 +234,7 @@ import {
   type CoreChatArchiveEffects,
 } from '@canopy/core-runtime/node/chat/archive-effects';
 import { revokeClosedChatSecrets } from '../agent-secrets/lifecycle';
+import { answerElectronChatModelChangeOwnerRequest } from './chat-model-change-owner-responder';
 import { ChatCommandKeyFingerprints } from './chat-command-key-fingerprints';
 import {
   createCoreChatLocateAdapter,
@@ -255,11 +261,18 @@ import {
   withDaemonWorktreeSummaryRead,
 } from './daemon-worktree-read-route';
 import { daemonOperationReads } from '../lib/daemon-operation-read-route';
+import { daemonOperationCancel } from '../lib/daemon-operation-cancel-route';
+import { registerDesktopDaemonWorktreeRepairRoute } from './electron-daemon-worktree-repair-access';
+import { registerDesktopDaemonWorktreeRepoMembershipRoute } from './electron-daemon-worktree-repo-membership-access';
 import { registerDesktopDaemonWorkspaceMetadataRoute } from './electron-daemon-workspace-metadata-access';
 import { registerDesktopDaemonWorkspaceScriptsRoute } from './electron-daemon-workspace-scripts-access';
+import { registerDesktopDaemonSourceRepoInitRoute } from './electron-daemon-source-repo-init-access';
 import { registerDesktopDaemonWorkspaceTypeConvertRoute } from './electron-daemon-workspace-type-convert-access';
 import { registerDesktopDaemonWorkspaceRepoRulesRoute } from './electron-daemon-repo-rules-access';
+import { registerDesktopDaemonWorkspaceCompositionRoute } from './electron-daemon-workspace-composition-access';
+import { registerDesktopDaemonWorkspaceImportRoute } from './electron-daemon-workspace-import-access';
 import { registerDesktopDaemonWorktreeSettingsRoute } from './electron-daemon-worktree-settings-access';
+import { registerDesktopDaemonWorktreeCreateRoute } from './electron-daemon-worktree-create-access';
 import type { CoreReadSnapshotLimits } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
 import { createDesktopLedgerAdapter } from '../ledger/core-ledger-adapter';
 import { createCoreCostAdapter } from './core-cost-adapter';
@@ -407,6 +420,7 @@ import {
 import { createDaemonPublicationCommentHandlers } from '../lib/daemon-publication-comment-route';
 import {
   setLocalSummaryOperationCanceller,
+  cancelLocalSummaryOperation,
   type CoreOperationAdapter,
 } from './core-operation-adapter';
 import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations/local-worker';
@@ -486,6 +500,16 @@ import type {
   DaemonFilesRouteRequest,
   DaemonFilesSearchWalk,
 } from './daemon-files-route';
+import {
+  getDesktopDaemonDocumentBytesRoute,
+  readDocumentBytesChunkOutcome,
+  readDocumentBytesWithChunks,
+  resolveDocumentBytesIdentity,
+  type DaemonDocumentBytesRoute,
+  type DocumentBytesChunkOutcome,
+  type DocumentBytesChunkRequest,
+  type DocumentBytesReadOutcome,
+} from './daemon-document-bytes-route';
 import type { DaemonEntryRouteOptions } from './daemon-entry-route';
 import {
   routedEntryMutation,
@@ -828,6 +852,13 @@ export interface CreateDesktopRuntimeOptions {
    * request; absent keeps every read on the direct reader.
    */
   daemonFilesRoute?: () => DaemonFilesRoute;
+  /**
+   * Test seam for the document bytes route. `file:read-range` always uses it
+   * (the production singleton when absent), whatever `daemonFilesRoute` is.
+   * `file:read-document-bytes` uses it when this seam or `daemonFilesRoute`
+   * is set, and otherwise reads directly.
+   */
+  daemonDocumentBytesRoute?: () => DaemonDocumentBytesRoute;
   /**
    * The daemon route for file-tree mutations and text saves,
    * used only for an operation its production selection selects, built per
@@ -1326,6 +1357,31 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
     canonicalResult: WorkerFilesystemFileReadResult | null;
     legacyResult: FileContentResponse;
   }>;
+  /**
+   * Scoped `file:read-document-bytes` over `worker.filesystem.documentBytes.read`
+   * (CAN-9912 L6).
+   */
+  queryDocumentBytesForLegacyIpc(
+    request: {
+      readonly scope: {
+        readonly workspaceId: string;
+        readonly worktreeId: string;
+      };
+      readonly absolutePath: string;
+      readonly maxFileBytes: number;
+    },
+    options: CanopyQueryOptions,
+    route?: DaemonFilesRouteRequest,
+  ): Promise<DocumentBytesReadOutcome>;
+  /**
+   * Scoped `file:read-range` over `worker.filesystem.documentBytes.read`:
+   * one chunk of a paired phone's download.
+   */
+  queryDocumentBytesChunkForLegacyIpc(
+    request: DocumentBytesChunkRequest,
+    options: CanopyQueryOptions,
+    route: DaemonFilesRouteRequest,
+  ): Promise<DocumentBytesChunkOutcome>;
   /**
    * `file-index:get` over `worker.filesystem.search`: one search per root,
    * paged, inside the shared index coalescer. The response is the legacy
@@ -1872,6 +1928,19 @@ export function createDesktopRuntime(
     ...options.chatLifecycleRoute,
     fingerprints: chatCommandKeys,
   };
+  void import('../pipelines/daemon-pipeline-owner')
+    .then(({ setDaemonPipelineOwnerScopeHandler }) => {
+      setDaemonPipelineOwnerScopeHandler(
+        'core:chat-model-change',
+        answerElectronChatModelChangeOwnerRequest,
+      );
+    })
+    .catch((error: unknown) =>
+      logMainProcessError(
+        '[chat-model-change-owner] failed to register scope handler',
+        error,
+      ),
+    );
   setChatLifecycleDaemonProbe(chatLifecycleRoutesToDaemon(chatLifecycleRoute));
   const chatLifecycle = routeChatLifecycleInstructions(
     {
@@ -2045,9 +2114,7 @@ export function createDesktopRuntime(
   const sharedMultiRepoAdapter = createCoreSharedMultiRepoHandlers(
     options.sharedMultiRepoHost ?? {
       load: async (): Promise<SharedMultiRepoCoordinator> =>
-        (
-          await import('./core-shared-multi-repo-host')
-        ).desktopSharedMultiRepoHost.load(),
+        (await import('./shared-multi-repo-client')).sharedMultiRepoClient,
     },
   );
   // The daemon holds the definitions on macOS, Linux and Windows (CAN-9910),
@@ -2182,9 +2249,22 @@ export function createDesktopRuntime(
         'core.operation.events': routedOperationReads.events,
       }
     : operationAdapter.streams;
+  // CAN-9907: the desktop cancel goes to core-daemon, which owns admission.
+  const routedOperationCancel = options.operationAdapter
+    ? null
+    : daemonOperationCancel(
+        operationAdapter.service,
+        operationAdapter.instructions['core.operation.cancel'],
+        { localFirst: cancelLocalSummaryOperation },
+      );
   const operationQueriesAndInstructions: DesktopDomainAdapter = {
     queries: operationQueries,
-    instructions: operationAdapter.instructions,
+    instructions: routedOperationCancel
+      ? {
+          ...operationAdapter.instructions,
+          'core.operation.cancel': routedOperationCancel.cancel,
+        }
+      : operationAdapter.instructions,
   };
   const defaultChatScopesForChat = async (
     chatId: string,
@@ -2712,8 +2792,14 @@ export function createDesktopRuntime(
   // Startup failure is reported through runtime health.
   void runtime.start().catch(() => undefined);
   const dispatcher = runtime.dispatcher;
+  // CAN-6995: one claimant per kind. When the compiled rows hand chats to
+  // core-daemon, its chat host alone claims the chat turn and subagent runs
+  // and their worker.agent.* children; main claims none of them.
+  const agentRunOperations = isAgentDaemonHostingRequired()
+    ? withoutDaemonChatHostClaims(operationAdapter.service)
+    : operationAdapter.service;
   const localWorker = new LocalWorkerExecution({
-    operations: operationAdapter.service,
+    operations: agentRunOperations,
     transport: createDirectLocalWorkerTransport({
       dispatcher,
       instructions: workerInstructions,
@@ -2797,7 +2883,7 @@ export function createDesktopRuntime(
   }
   const chatTurnApprovals = createChatTurnApprovalAuthority();
   const chatTurnRuns = new CoreChatTurnRuns({
-    operations: operationAdapter.service,
+    operations: agentRunOperations,
     localWorker,
     approvals: chatTurnApprovals,
     onError: (error, context): void =>
@@ -2805,11 +2891,14 @@ export function createDesktopRuntime(
   });
   chatTurnRunsRef.current = chatTurnRuns;
   installQuestionTurnWaits(getDesktopChatWaits());
+  // CAN-9909 Z-ING-b: under the daemon route the daemon chat host commits it.
   installApprovalTurnWaits(getDesktopChatWaits(), (pause) =>
-    getChatStateService().commitTurnPause(pause),
+    commitChatTurnPause(pause, (inProcess) =>
+      getChatStateService().commitTurnPause(inProcess),
+    ),
   );
   const subagentRuns = new CoreSubagentRuns({
-    operations: operationAdapter.service,
+    operations: agentRunOperations,
     localWorker,
     onError: (error, context): void =>
       logMainProcessWarn(`[subagent-runs] ${context} failed`, error),
@@ -3241,6 +3330,138 @@ export function createDesktopRuntime(
       canonicalResult,
       legacyResult: projectLegacyFileContent(context.read),
     };
+  };
+  const queryDocumentBytesForLegacyIpc = async (
+    request: {
+      readonly scope: {
+        readonly workspaceId: string;
+        readonly worktreeId: string;
+      };
+      readonly absolutePath: string;
+      readonly maxFileBytes: number;
+    },
+    queryOptions: CanopyQueryOptions,
+    route?: DaemonFilesRouteRequest,
+  ): Promise<DocumentBytesReadOutcome> => {
+    const { workspaceId: projectId, worktreeId } = request.scope;
+    const roots = await fileReadServices.getFileBrowserRoots(
+      projectId,
+      worktreeId,
+    );
+    const identity = await resolveDocumentBytesIdentity(
+      roots,
+      request.absolutePath,
+    );
+    if (identity.kind === 'outside-missing') {
+      return { status: 'missing' };
+    }
+    const direct = (): Promise<DocumentBytesReadOutcome> =>
+      readDocumentBytesWithChunks(
+        {
+          scope: request.scope,
+          fileRootId: identity.fileRootId,
+          relativePath: identity.relativePath,
+          maxFileBytes: request.maxFileBytes,
+          ...(identity.kind === 'found' && {
+            canonicalPath: identity.canonicalPath,
+          }),
+        },
+        (chunkParams) =>
+          readFilesystemDocumentBytesChunk({
+            roots: roots.roots.map((root) => ({
+              id: root.repoId,
+              absolutePath: root.absolutePath,
+            })),
+            fileRootId: chunkParams.fileRootId,
+            relativePath: chunkParams.relativePath,
+            offset: chunkParams.offset,
+            maxChunkBytes: chunkParams.maxChunkBytes,
+            maxFileBytes: chunkParams.maxFileBytes,
+            ...(chunkParams.expectedVersion !== undefined && {
+              expectedVersion: chunkParams.expectedVersion,
+            }),
+          }),
+      );
+    const daemonRouteFactory =
+      options.daemonDocumentBytesRoute ??
+      (options.daemonFilesRoute
+        ? getDesktopDaemonDocumentBytesRoute
+        : undefined);
+    if (!route || !daemonRouteFactory) {
+      return direct();
+    }
+    return daemonRouteFactory().readDocumentBytes(
+      {
+        operation: 'worker.filesystem.documentBytes.read',
+        scope: request.scope,
+        fileRootId: identity.fileRootId,
+        relativePath: identity.relativePath,
+        maxFileBytes: request.maxFileBytes,
+        ...(identity.kind === 'found' && {
+          canonicalPath: identity.canonicalPath,
+        }),
+      },
+      {
+        caller: queryOptions.caller,
+        signal: queryOptions.signal ?? new AbortController().signal,
+      },
+      route,
+      direct,
+    );
+  };
+  const queryDocumentBytesChunkForLegacyIpc = async (
+    request: DocumentBytesChunkRequest,
+    queryOptions: CanopyQueryOptions,
+    route: DaemonFilesRouteRequest,
+  ): Promise<DocumentBytesChunkOutcome> => {
+    const { workspaceId: projectId, worktreeId } = request.scope;
+    const roots = await fileReadServices.getFileBrowserRoots(
+      projectId,
+      worktreeId,
+    );
+    const identity = await resolveDocumentBytesIdentity(
+      roots,
+      request.absolutePath,
+    );
+    if (identity.kind === 'outside-missing') return { status: 'missing' };
+    const chunk = {
+      scope: request.scope,
+      fileRootId: identity.fileRootId,
+      relativePath: identity.relativePath,
+      offset: request.offset,
+      maxChunkBytes: request.maxChunkBytes,
+      maxFileBytes: request.maxFileBytes,
+      ...(request.expectedVersion !== undefined && {
+        expectedVersion: request.expectedVersion,
+      }),
+    } satisfies WorkerFilesystemDocumentBytesQueryParams<'worker.filesystem.documentBytes.read'>;
+    const daemonRouteFactory =
+      options.daemonDocumentBytesRoute ?? getDesktopDaemonDocumentBytesRoute;
+    return readDocumentBytesChunkOutcome(
+      () =>
+        daemonRouteFactory().readDocumentBytesChunk(
+          chunk,
+          {
+            caller: queryOptions.caller,
+            signal: queryOptions.signal ?? new AbortController().signal,
+          },
+          route,
+          // Only for an admitted Bot or excluded scope the daemon cannot
+          // resolve yet; the route refuses every other non-daemon read.
+          async () =>
+            (
+              await readFilesystemDocumentBytesChunk({
+                ...chunk,
+                roots: roots.roots.map((root) => ({
+                  id: root.repoId,
+                  absolutePath: root.absolutePath,
+                })),
+              })
+            ).result,
+        ),
+      request.maxFileBytes,
+      identity.kind === 'found' ? identity.canonicalPath : undefined,
+    );
   };
   /**
    * One root of `file-index:get`: pages at the largest limit until the walk
@@ -3683,15 +3904,20 @@ export function createDesktopRuntime(
   // saves are decided by the daemon where selected; shutdown waits them out
   // with the file mutations.
   const routedSettingsSaves = new Set<Promise<unknown>>();
+  const trackRoutedSettingsSave = (pending: Promise<unknown>): void => {
+    routedSettingsSaves.add(pending);
+    const forget = (): void => {
+      routedSettingsSaves.delete(pending);
+    };
+    pending.then(forget, forget);
+  };
   const unregisterSettingsRoute = registerDesktopDaemonWorktreeSettingsRoute(
-    (pending) => {
-      routedSettingsSaves.add(pending);
-      const forget = (): void => {
-        routedSettingsSaves.delete(pending);
-      };
-      pending.then(forget, forget);
-    },
+    trackRoutedSettingsSave,
   );
+  // Registered here, not inside the settings route: modules that import the
+  // settings access for `afterSave` must not load the worktree create graph.
+  const unregisterWorktreeCreateRoute =
+    registerDesktopDaemonWorktreeCreateRoute(trackRoutedSettingsSave);
   // CAN-9912: the local window's own W5 metadata saves are decided by the
   // daemon where selected; shutdown waits them out with the file mutations.
   const routedMetadataSaves = new Set<Promise<unknown>>();
@@ -3702,10 +3928,18 @@ export function createDesktopRuntime(
     };
     pending.then(forget, forget);
   };
+  const unregisterRepairRoute = registerDesktopDaemonWorktreeRepairRoute(
+    trackRoutedMetadataSave,
+  );
+  const unregisterMembershipRoute =
+    registerDesktopDaemonWorktreeRepoMembershipRoute(trackRoutedMetadataSave);
   const unregisterMetadataRoute = registerDesktopDaemonWorkspaceMetadataRoute(
     trackRoutedMetadataSave,
   );
-  // CAN-9912: and the window's conversion to single-repo, drained with them.
+  // CAN-9912: drain source writes and single-repo conversions with metadata.
+  const unregisterSourceRoute = registerDesktopDaemonSourceRepoInitRoute(
+    trackRoutedMetadataSave,
+  );
   const unregisterTypeConvertRoute =
     registerDesktopDaemonWorkspaceTypeConvertRoute(trackRoutedMetadataSave);
   // CAN-9912: repository rules, whose policy and reviews the daemon owns.
@@ -3717,6 +3951,12 @@ export function createDesktopRuntime(
   const unregisterScriptsRoute = registerDesktopDaemonWorkspaceScriptsRoute(
     trackRoutedMetadataSave,
   );
+  // CAN-9912: combine, retry and split, which the daemon refuses as main did.
+  const unregisterCompositionRoute =
+    registerDesktopDaemonWorkspaceCompositionRoute();
+  // CAN-9912: non-projected core.workspace.import wire calls, refused on core-daemon.
+  const unregisterWorkspaceImportRoute =
+    registerDesktopDaemonWorkspaceImportRoute();
   const desktopDispatcher: DesktopCanopyDispatcher = Object.assign(dispatcher, {
     isShuttingDown: (): boolean => shuttingDown,
     localWorker,
@@ -3752,10 +3992,16 @@ export function createDesktopRuntime(
       // refuses it; one already routed settles in the drain below. Both
       // commit through the daemon's record port, whose fingerprints fence
       // them, so neither can overwrite the other.
+      unregisterRepairRoute();
+      unregisterMembershipRoute();
       unregisterMetadataRoute();
+      unregisterSourceRoute();
       unregisterTypeConvertRoute();
       unregisterRepoRulesRoute();
       unregisterScriptsRoute();
+      unregisterCompositionRoute();
+      unregisterWorkspaceImportRoute();
+      unregisterWorktreeCreateRoute();
       unregisterSettingsRoute();
       releaseLocalGitMutationDispatcher();
       deferredToolReloads.close();
@@ -3803,6 +4049,7 @@ export function createDesktopRuntime(
       }
       await summarySchedule.close();
       hookQueueRoute.close();
+      routedOperationCancel?.close();
       operationAdapter.close();
     },
     queryChatStateForLegacyIpc: refuseOnceShuttingDown(
@@ -3854,6 +4101,12 @@ export function createDesktopRuntime(
     ),
     queryFileContentForLegacyIpc: refuseOnceShuttingDown(
       queryFileContentForLegacyIpc,
+    ),
+    queryDocumentBytesForLegacyIpc: refuseOnceShuttingDown(
+      queryDocumentBytesForLegacyIpc,
+    ),
+    queryDocumentBytesChunkForLegacyIpc: refuseOnceShuttingDown(
+      queryDocumentBytesChunkForLegacyIpc,
     ),
     queryFileIndexForLegacyIpc: refuseOnceShuttingDown(
       queryFileIndexForLegacyIpc,

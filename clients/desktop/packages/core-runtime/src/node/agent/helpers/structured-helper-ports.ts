@@ -45,6 +45,8 @@ export interface StructuredHelperOutcome<T> {
 
 /** How routing may treat the requested model. */
 export interface StructuredHelperRoutingOptions {
+  /** One-use owner route, only for the daemon's generators, Split PR and New Bot jobs. */
+  proxyTicket?: string;
   /**
    * Only an on-device model may run this helper (bot memory). The route is
    * resolved with the selection preserved and then checked for a local
@@ -58,12 +60,17 @@ export interface StructuredHelperRoutingOptions {
   allowNoNativeAuthFallback?: boolean;
 }
 
+/** Await preparation, then call the returned check in the posting turn. */
+export type ConnectorReadDispatchGuard = () => Promise<() => void>;
+
 /**
  * A connector read (CAN-10503): the helper may call exactly one tool of a
  * claude.ai account connector, and its raw events go to `onEvent` only. The
  * launch posture is execution-engine's `connector-read-helper-launch.ts`.
  */
 export interface StructuredHelperConnectorRead {
+  /** Local to the serving worker, never serialized onto a host request. */
+  readonly beforeDispatch?: ConnectorReadDispatchGuard;
   /** `mcp__<server>__<tool>`, exactly as the init event lists it. */
   readonly tool: string;
   /** Tools and `mcp__<server>` rules kept out of the model's context. */

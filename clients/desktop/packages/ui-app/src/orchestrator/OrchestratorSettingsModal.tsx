@@ -13,11 +13,7 @@ import {
   TabBar,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import {
-  BOT_SCHEDULES_COPY,
-  BOT_TRIGGERS_COPY,
-  BOTS_COPY,
-} from '../bots/bots-copy';
+import { BOT_TRIGGERS_COPY, BOTS_COPY } from '../bots/bots-copy';
 import {
   SLACK_INTEREST_COPY,
   SlackInterestTermsPanel,
@@ -29,6 +25,7 @@ export type OrchestratorSettingsTab =
   | 'instructions'
   | 'slack'
   | 'triggers'
+  /** No tab of its own: schedules are in Triggers, so this opens Triggers. */
   | 'schedules'
   | 'advanced';
 type SettingsTab = OrchestratorSettingsTab;
@@ -70,8 +67,8 @@ export interface OrchestratorSettingsModalProps {
    */
   readonly slackPlacement?: 'tab' | 'triggers';
   /**
-   * A custom Bot's Schedules tab (CAN-10513), after Triggers. Absent, no
-   * Schedules tab.
+   * A custom Bot's schedules (CAN-10513), shown in Triggers before what
+   * `triggers` renders (CAN-10653: there is no Schedules tab).
    */
   readonly schedules?: () => ReactNode;
   /** More under Advanced, after retention (a custom Bot's Delete). */
@@ -117,7 +114,6 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: 'instructions', label: 'Instructions' },
   { id: 'slack', label: SLACK_INTEREST_COPY.tab },
   { id: 'triggers', label: BOT_TRIGGERS_COPY.tab },
-  { id: 'schedules', label: BOT_SCHEDULES_COPY.tab },
   { id: 'advanced', label: 'Advanced' },
 ];
 const DEFAULT_DAYS = 7;
@@ -182,8 +178,10 @@ export function OrchestratorSettingsModal({
   const tabs = TABS.filter(
     (tab) =>
       (sections === undefined || sections.includes(tab.id)) &&
-      (tab.id !== 'triggers' || triggers !== undefined || slackInTriggers) &&
-      (tab.id !== 'schedules' || schedules !== undefined) &&
+      (tab.id !== 'triggers' ||
+        triggers !== undefined ||
+        schedules !== undefined ||
+        slackInTriggers) &&
       (tab.id !== 'slack' || (slackPlacement === 'tab' && slackShown)),
   ).map((tab) =>
     tab.id === 'defaults' && defaultsLabel !== undefined
@@ -191,7 +189,9 @@ export function OrchestratorSettingsModal({
       : tab,
   );
   const [chosenTab, setActiveTab] = useState<SettingsTab>(
-    initialTab ?? tabs[0]?.id ?? 'defaults',
+    (initialTab === 'schedules' ? 'triggers' : initialTab) ??
+      tabs[0]?.id ??
+      'defaults',
   );
   const activeTab = tabs.some((tab) => tab.id === chosenTab)
     ? chosenTab
@@ -277,14 +277,16 @@ export function OrchestratorSettingsModal({
             ))
           : null}
         {contentReady && activeTab === 'slack' ? slackPanel : null}
-        {contentReady && activeTab === 'triggers'
-          ? triggers === undefined
-            ? slackPanel
-            : triggers(slackInTriggers ? slackPanel : null)
-          : null}
-        {contentReady && activeTab === 'schedules' && schedules !== undefined
-          ? schedules()
-          : null}
+        {contentReady && activeTab === 'triggers' ? (
+          <Stack gap="section">
+            {schedules?.()}
+            {triggers === undefined
+              ? slackInTriggers
+                ? slackPanel
+                : null
+              : triggers(slackInTriggers ? slackPanel : null)}
+          </Stack>
+        ) : null}
         {contentReady && activeTab === 'advanced' ? (
           <Stack gap="group">
             <OrchestratorRetentionCard

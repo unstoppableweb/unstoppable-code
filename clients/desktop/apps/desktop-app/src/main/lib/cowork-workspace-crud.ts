@@ -26,7 +26,14 @@ import { reconcileManifestPluginDefaults } from './workspace-plugin-defaults';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { logMainProcessWarn } from './main-process-logging';
 import {
+  CoreCoworkTemplateInstallApplyParamsSchema,
+  type CanopyJsonValue,
+  type CoreCoworkTemplateInstallSeed,
+} from '@canopy/protocol/canopy-core';
+import { requireCoworkTemplateInstallDaemon } from './daemon-cowork-chat-project-route';
+import {
   admitCoworkSettingsChange,
+  applyCoworkTemplateInstall,
   CoworkWorkspaceRecordRefusedError,
   DEFAULT_COWORK_WORKSPACE_NAME,
   recordCoworkTemplateShare,
@@ -501,11 +508,140 @@ async function createAdmittedCoworkWorkspace(
   return toChatProjectData(newItem);
 }
 
+/**
+ * CAN-9908: the fields a template or Blueprint seeds into a project, as
+ * core-daemon's `core.workspace.cowork.templateInstall.apply` takes them.
+ */
+function templateInstallSeed(
+  template: SharedWorkspaceTemplateDocument,
+): CoreCoworkTemplateInstallSeed {
+  return {
+    description: template.description,
+    ...(template.color === undefined ? {} : { color: template.color }),
+    instructions: template.instructions,
+    starterPrompts: template.starterPrompts,
+    ...(template.startPage === undefined
+      ? {}
+      : { startPage: template.startPage }),
+  };
+}
+
+/**
+ * Plugin selections as the wire's JSON object, dropping undefined fields,
+ * checked against the operation's own bounds.
+ */
+function selectionsWire(
+  selections: ChatTabPluginSelections,
+): Record<string, CanopyJsonValue> {
+  const json: unknown = JSON.parse(JSON.stringify(selections));
+  return CoreCoworkTemplateInstallApplyParamsSchema.shape.defaultPluginSelections.parse(
+    json,
+  );
+}
+
+/**
+ * CAN-9908: the empty project an install created whose seed has not
+ * committed yet, by `template:<externalId>` / `blueprint:<externalId>`. A
+ * retry after a failed seed reseeds that project instead of creating
+ * another; it is forgotten once a seed commits. Installs run one at a time
+ * (the chat project operation queue).
+ */
+const unseededInstallProjects = new Map<string, string>();
+
+interface InstallOrigin {
+  readonly kind: 'template' | 'blueprint';
+  readonly externalId: string;
+}
+
+function unseededInstallKey(origin: InstallOrigin): string {
+  return `${origin.kind}:${origin.externalId}`;
+}
+
+async function createOrReuseUnseededProject(
+  origin: InstallOrigin,
+  name: string,
+  create: CreateEmptyCoworkWorkspace,
+): Promise<ChatProjectData> {
+  const key = unseededInstallKey(origin);
+  const pendingId = unseededInstallProjects.get(key);
+  if (pendingId !== undefined) {
+    const { items } = await readAllSidebarItems();
+    const pending = items.find(
+      (item): item is CoworkSidebarItem =>
+        isCoworkSidebarItem(item) && item.id === pendingId,
+    );
+    // Only while no other install's seed committed into it; a seed of this
+    // one whose answer was lost is reseeded in place.
+    const committedOrigin =
+      pending?.installedFromTemplateExternalId !== undefined
+        ? {
+            kind: 'template',
+            externalId: pending.installedFromTemplateExternalId,
+          }
+        : pending?.seededFromBlueprintExternalId !== undefined
+          ? {
+              kind: 'blueprint',
+              externalId: pending.seededFromBlueprintExternalId,
+            }
+          : undefined;
+    if (
+      pending !== undefined &&
+      (committedOrigin === undefined ||
+        (committedOrigin.kind === origin.kind &&
+          committedOrigin.externalId === origin.externalId))
+    )
+      return toChatProjectData(pending);
+    unseededInstallProjects.delete(key);
+  }
+  // Refused with the seed's typed error before anything is created when
+  // core-daemon can't seed the project.
+  await requireCoworkTemplateInstallDaemon();
+  const project = await create(name);
+  unseededInstallProjects.set(key, project.id);
+  return project;
+}
+
+/** The project a seed returns, with what the template seeded into it. */
+function seededProject(
+  project: ChatProjectData,
+  template: SharedWorkspaceTemplateDocument,
+  defaultPluginSelections: ChatTabPluginSelections,
+): ChatProjectData {
+  return {
+    ...project,
+    description: template.description,
+    ...(template.color === undefined ? {} : { color: template.color }),
+    defaultPluginSelections,
+    starterPrompts: template.starterPrompts,
+    ...(template.startPage === undefined
+      ? {}
+      : { startPage: template.startPage }),
+  };
+}
+
+/**
+ * Creates the empty Cowork workspace a template or Blueprint seeds: the IPC
+ * handler's `core.workspace.create` route for its caller.
+ */
+export type CreateEmptyCoworkWorkspace = (
+  name: string,
+) => Promise<ChatProjectData>;
+
+/**
+ * Installs a shared template: an empty workspace from `create` (or the
+ * earlier install still completing its packages), then one core-daemon
+ * commit seeds its settings, plugin defaults, template origin and
+ * instructions (CAN-9908). Main writes no W5 record or CLAUDE.md for it.
+ */
 export async function createCoworkWorkspaceFromTemplate(
   template: SharedWorkspaceTemplateDocument,
   defaultPluginSelections: ChatTabPluginSelections,
   sourceTemplate: { externalId: string; contentHash: string },
-  options: { deferInstallCompletion?: boolean; name?: string } = {},
+  options: {
+    create: CreateEmptyCoworkWorkspace;
+    deferInstallCompletion?: boolean;
+    name?: string;
+  },
 ): Promise<ChatProjectData> {
   const existingInstall = await findCoworkWorkspaceTemplateInstall(
     sourceTemplate.externalId,
@@ -513,89 +649,75 @@ export async function createCoworkWorkspaceFromTemplate(
   if (existingInstall?.installedFromTemplateContentHash !== undefined) {
     return existingInstall;
   }
+  const origin: InstallOrigin = {
+    kind: 'template',
+    externalId: sourceTemplate.externalId,
+  };
   const project =
     existingInstall ??
-    (await createCoworkWorkspace(
+    (await createOrReuseUnseededProject(
+      origin,
       options.name ?? template.name,
-      undefined,
-      sourceTemplate.externalId,
+      options.create,
     ));
-  await updateCoworkWorkspace({
-    projectId: project.id,
-    description: template.description,
-    ...(template.color === undefined ? {} : { color: template.color }),
-    defaultPluginSelections,
-    starterPrompts: template.starterPrompts,
-    ...(template.startPage === undefined
-      ? {}
-      : { startPage: template.startPage }),
+  const complete = options.deferInstallCompletion !== true;
+  await applyCoworkTemplateInstall({
+    workspaceId: project.id,
+    defaultPluginSelections: selectionsWire(defaultPluginSelections),
+    change: {
+      kind: 'seed',
+      origin: {
+        kind: 'template',
+        externalId: sourceTemplate.externalId,
+        contentHash: sourceTemplate.contentHash,
+        complete,
+      },
+      seed: templateInstallSeed(template),
+    },
   });
-  await writeFile(
-    join(getCoworkWorkspaceRootDir(project.id), 'CLAUDE.md'),
-    template.instructions,
-    'utf8',
-  );
-  // Template seeding retains the managed-home CLAUDE.md pairing convention:
-  // a CLAUDE.md write is only half the contract. Without the AGENTS.md
-  // symlink/copy, an installed template's instructions never reach a Codex
-  // session in the new workspace until the user re-saves them by hand.
-  await syncChatProjectAgentsMd(project.id);
-  if (!options.deferInstallCompletion) {
-    await setCoworkWorkspaceTemplateInstallMetadata(project.id, sourceTemplate);
-  }
+  unseededInstallProjects.delete(unseededInstallKey(origin));
+  if (complete) recordTemplateInstallSubscription(project.id, sourceTemplate);
   return {
-    ...project,
-    description: template.description,
-    ...(template.color === undefined ? {} : { color: template.color }),
-    defaultPluginSelections,
-    starterPrompts: template.starterPrompts,
-    ...(template.startPage === undefined
-      ? {}
-      : { startPage: template.startPage }),
+    ...seededProject(project, template, defaultPluginSelections),
     installedFromTemplateExternalId: sourceTemplate.externalId,
-    ...(options.deferInstallCompletion
-      ? {}
-      : { installedFromTemplateContentHash: sourceTemplate.contentHash }),
+    ...(complete
+      ? { installedFromTemplateContentHash: sourceTemplate.contentHash }
+      : {}),
   };
 }
 
+/**
+ * Seeds a new workspace from a curated Blueprint: `create`, then one
+ * core-daemon commit of its settings, plugin defaults, Blueprint origin and
+ * instructions (CAN-9908).
+ */
 export async function createCoworkWorkspaceFromBlueprint(
   template: SharedWorkspaceTemplateDocument,
   defaultPluginSelections: ChatTabPluginSelections,
   sourceTemplate: { externalId: string; contentHash: string },
-  name?: string,
+  options: { create: CreateEmptyCoworkWorkspace; name?: string },
 ): Promise<ChatProjectData> {
-  const project = await createCoworkWorkspace(name ?? template.name);
-  await updateCoworkWorkspace({
-    projectId: project.id,
-    description: template.description,
-    ...(template.color === undefined ? {} : { color: template.color }),
-    defaultPluginSelections,
-    starterPrompts: template.starterPrompts,
-    ...(template.startPage === undefined
-      ? {}
-      : { startPage: template.startPage }),
-  });
-  await writeFile(
-    join(getCoworkWorkspaceRootDir(project.id), 'CLAUDE.md'),
-    template.instructions,
-    'utf8',
+  const origin: InstallOrigin = {
+    kind: 'blueprint',
+    externalId: sourceTemplate.externalId,
+  };
+  const project = await createOrReuseUnseededProject(
+    origin,
+    options.name ?? template.name,
+    options.create,
   );
-  await syncChatProjectAgentsMd(project.id);
-  await recordCoworkWorkspaceMetadata({
-    source: 'blueprint_create',
+  await applyCoworkTemplateInstall({
     workspaceId: project.id,
-    change: { kind: 'blueprint', externalId: sourceTemplate.externalId },
+    defaultPluginSelections: selectionsWire(defaultPluginSelections),
+    change: {
+      kind: 'seed',
+      origin: { kind: 'blueprint', externalId: sourceTemplate.externalId },
+      seed: templateInstallSeed(template),
+    },
   });
+  unseededInstallProjects.delete(unseededInstallKey(origin));
   return {
-    ...project,
-    description: template.description,
-    ...(template.color === undefined ? {} : { color: template.color }),
-    defaultPluginSelections,
-    starterPrompts: template.starterPrompts,
-    ...(template.startPage === undefined
-      ? {}
-      : { startPage: template.startPage }),
+    ...seededProject(project, template, defaultPluginSelections),
     seededFromBlueprintExternalId: sourceTemplate.externalId,
   };
 }
@@ -612,15 +734,32 @@ export async function findCoworkWorkspaceTemplateInstall(
   return installed ? toChatProjectData(installed) : null;
 }
 
-export async function setCoworkWorkspaceTemplateInstallMetadata(
+/**
+ * Completes a template install once its packaged capabilities installed:
+ * the final plugin defaults and the content hash, as one core-daemon commit
+ * (CAN-9908), then the install subscription.
+ */
+export async function completeCoworkWorkspaceTemplateInstall(
   projectId: string,
   sourceTemplate: { externalId: string; contentHash: string },
+  defaultPluginSelections: ChatTabPluginSelections,
 ): Promise<void> {
-  await recordCoworkWorkspaceMetadata({
-    source: 'template_install',
+  await applyCoworkTemplateInstall({
     workspaceId: projectId,
-    change: { kind: 'install', ...sourceTemplate },
+    defaultPluginSelections: selectionsWire(defaultPluginSelections),
+    change: {
+      kind: 'complete',
+      externalId: sourceTemplate.externalId,
+      contentHash: sourceTemplate.contentHash,
+    },
   });
+  recordTemplateInstallSubscription(projectId, sourceTemplate);
+}
+
+function recordTemplateInstallSubscription(
+  projectId: string,
+  sourceTemplate: { externalId: string; contentHash: string },
+): void {
   // Templates are addressed by their share id; the server ignores the kind.
   recordSharedItemInstall({
     kind: 'workspace-template',

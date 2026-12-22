@@ -2,20 +2,26 @@ import {
   IPC_CHANNELS,
   type CloneJobSnapshot,
 } from '@canopy/desktop-shared/types';
-import { getCloneJobs } from '../services/clone-jobs-host';
+import {
+  backgroundCloneJobInDaemon,
+  cancelCloneJobInDaemon,
+  dismissCloneJobInDaemon,
+  listCloneJobsInDaemon,
+} from '../lib/daemon-clone-jobs-route';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
 export function registerCloneJobHandlers(): void {
-  registerIpcHandler(IPC_CHANNELS.cloneJobsList, (): CloneJobSnapshot[] =>
-    getCloneJobs().list(),
+  registerIpcHandler(
+    IPC_CHANNELS.cloneJobsList,
+    (): Promise<CloneJobSnapshot[]> => listCloneJobsInDaemon(),
   );
 
   registerIpcHandler(
     IPC_CHANNELS.cloneJobsBackground,
-    (_event, jobId: string): boolean => {
+    (_event, jobId: string): Promise<boolean> => {
       validateId(jobId, 'jobId');
-      return getCloneJobs().background(jobId);
+      return backgroundCloneJobInDaemon(jobId);
     },
   );
 
@@ -23,15 +29,15 @@ export function registerCloneJobHandlers(): void {
     IPC_CHANNELS.cloneJobsCancel,
     async (_event, jobId: string): Promise<void> => {
       validateId(jobId, 'jobId');
-      await getCloneJobs().cancel(jobId);
+      await cancelCloneJobInDaemon(jobId);
     },
   );
 
   registerIpcHandler(
     IPC_CHANNELS.cloneJobsDismiss,
-    (_event, jobId: string): void => {
+    async (_event, jobId: string): Promise<void> => {
       validateId(jobId, 'jobId');
-      getCloneJobs().dismiss(jobId);
+      await dismissCloneJobInDaemon(jobId);
     },
   );
 }

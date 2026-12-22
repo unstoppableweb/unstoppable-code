@@ -270,6 +270,7 @@ import {
 } from '../electron-daemon-connection';
 import { isProviderPlatformSupportedThroughWorker } from '../../agent-providers/provider-platform-projection';
 import { remoteBridgeCaller } from '../desktop-ipc-caller';
+import { releaseMocks } from './release-isolated-mocks';
 import * as electronDaemonAccess from '../electron-daemon-access';
 import * as electronDaemonHealth from '../electron-daemon-health';
 import * as desktopPaths from '../../lib/paths';
@@ -324,29 +325,15 @@ const mockCreatePipelineRoute =
     typeof createPipelineDaemonRoute
   >;
 
-const releasedFactory = (): object => ({});
-/**
- * Unmocks each path and drops the factory a test registered for it.
- * jest.dontMock keeps the factory for the rest of the file, and a factory
- * made inside a test's isolate callback holds that callback's scope and,
- * through it, the isolated module graph the test imported: about 360 MB for
- * each such test until a later doMock replaces it. The paths stay unmocked,
- * so the replacement factory is never called.
- */
-function releaseMocks(paths: readonly string[]): void {
-  for (const path of paths) {
-    jest.doMock(path, releasedFactory);
-    jest.dontMock(path);
-  }
-}
-
 beforeAll(() => {
   // Route fixtures need isolated host state, but share the real protocol
   // catalog so each fixture doesn't retain another copy of its schemas.
   const protocol = jest.requireActual<typeof ProtocolCanopyCoreModule>(
     '@canopy/protocol/canopy-core',
   );
+  const core = jest.requireActual<object>('@canopy/protocol/canopy-core/core');
   jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+  jest.doMock('@canopy/protocol/canopy-core/core', () => core);
 });
 
 beforeEach(() => {
@@ -625,7 +612,6 @@ describe('electron-daemon-access onSession cloud-account route (CAN-9913)', () =
   ): Promise<void> {
     let onSession: OnSession | undefined;
     const logError = jest.fn();
-    let dispose: () => Promise<void> = () => Promise.resolve();
     const noop = (): void => undefined;
 
     await jest.isolateModulesAsync(async () => {
@@ -676,23 +662,25 @@ describe('electron-daemon-access onSession cloud-account route (CAN-9913)', () =
           options.registerRoute,
         );
       const access = await import('../electron-daemon-access');
-      access.getElectronDaemonConnections();
-      dispose = access.disposeElectronDaemonConnections;
+      // Run and dispose inside the block. Once it returns, the graph's own
+      // imports resolve against the file's registry and cache the doMock
+      // results above there, which keeps this graph for the rest of the file
+      // (see release-isolated-mocks.ts).
+      try {
+        access.getElectronDaemonConnections();
+        const session = { signal: new AbortController().signal };
+        if (!onSession) throw new Error('onSession was not registered');
+        const captured = onSession;
+        run({
+          session,
+          logError,
+          invoke: () => captured(session, { clientInstanceId: 'client-1' }),
+        });
+      } finally {
+        await access.disposeElectronDaemonConnections();
+        releaseMocks(ON_SESSION_MOCKS);
+      }
     });
-
-    const session = { signal: new AbortController().signal };
-    try {
-      if (!onSession) throw new Error('onSession was not registered');
-      const captured = onSession;
-      run({
-        session,
-        logError,
-        invoke: () => captured(session, { clientInstanceId: 'client-1' }),
-      });
-    } finally {
-      await dispose();
-      releaseMocks(ON_SESSION_MOCKS);
-    }
   }
 
   it('does not throw or observe when selection is off', async () => {
@@ -940,6 +928,13 @@ describe('local-memory:list-snapshots IPC handler via core.memory.snapshot.list 
 
   afterAll(() => {
     releaseMocks(MOCKED_MODULES);
+    // The test closures keep this describe's scope until the file ends.
+    registeredHandlers.clear();
+    registerLocalMemoryHandlers = undefined as never;
+    IPC_CHANNELS = undefined as never;
+    isDaemonRoutableCaller = undefined as never;
+    LOCAL_DESKTOP_AUTHORITY_ID = undefined as never;
+    CanopyOperationError = undefined as never;
   });
 
   function makeEvent(
@@ -7266,12 +7261,11 @@ describe('CAN-10106 desktop daemon socket budget', () => {
     }
 
     afterEach(() => {
-      for (const path of [
+      releaseMocks([
         '../electron-daemon-access',
         '../electron-daemon-health',
         '../../lib/paths',
-      ])
-        jest.dontMock(path);
+      ]);
     });
 
     it('replaces the pre-takeover shared handshake once after a verified adoption, then publishes on the fresh one', async () => {
@@ -7323,7 +7317,7 @@ describe('CAN-10106 desktop daemon socket budget', () => {
  * handlers call these generators. Each sends one plain-data
  * worker.agent.helper.request on main's owner connection, through the real
  * portable helper route, on macOS, Linux and Windows; main checks the answer
- * and runs nothing itself, except on a route whose loopback env stays in main.
+ * and runs nothing itself, including on leased proxy routes.
  */
 describe('automation generators on worker.agent.helper.request (CAN-9910)', () => {
   const instruction = jest.fn<
@@ -7396,8 +7390,12 @@ describe('automation generators on worker.agent.helper.request (CAN-9910)', () =
         ifCommand: await import('../../automations/if-command-generator'),
       };
     });
-    if (!loaded) throw new Error('generators did not load');
-    return loaded;
+    // The owner functions and factories above share this scope; drop the
+    // graph from it so only the caller holds it.
+    const generators = loaded;
+    loaded = undefined;
+    if (!generators) throw new Error('generators did not load');
+    return generators;
   }
 
   beforeEach(() => {
@@ -7521,13 +7519,61 @@ describe('automation generators on worker.agent.helper.request (CAN-9910)', () =
     expect(inMain).not.toHaveBeenCalled();
   });
 
-  it('runs on main’s own helper host on an AI Credits route, and sends nothing to the daemon', async () => {
-    routed.aiCreditsRouted = true;
-    const { ifCommand } = await load();
-    inMain.mockResolvedValueOnce({
-      value: { command: 'exit 0' },
-      usage: { outputTokens: 5, totalCostUsd: 0.01 },
+  it('redeems a ticket only once in the bound scope and revokes an abandoned invocation', async () => {
+    const { withHelperProxyTicket, takeHelperProxyTicket } =
+      await import('../../lib/helper-proxy-ticket');
+    const dispose = jest.fn();
+    const request = {
+      model: 'haiku',
+      workspaceId: 'one',
+      workOwner: null,
+      routing: { onDeviceOnly: false },
+    };
+    const invocation = {
+      harness: 'claude',
+      providerType: 'claude',
+      source: 'claude-managed',
+      aiCreditsRouted: true,
+      dispose,
+      envOverride: {
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:8000/codex-gateway/${'a'.repeat(48)}`,
+        ANTHROPIC_AUTH_TOKEN: 'canopy-loopback-broker',
+        ANTHROPIC_API_KEY: '',
+      },
+    } as const;
+    await withHelperProxyTicket(request, invocation, (proxyTicket) => {
+      const claim = {
+        ...request,
+        routing: { ...request.routing, proxyTicket },
+      };
+      expect(() =>
+        takeHelperProxyTicket({ ...claim, workspaceId: 'two' }),
+      ).toThrow();
+      expect(takeHelperProxyTicket(claim).route.leaseId).toBe(proxyTicket);
+      expect(() => takeHelperProxyTicket(claim)).toThrow();
+      return Promise.resolve();
     });
+    expect(dispose).toHaveBeenCalledTimes(1);
+    await expect(
+      withHelperProxyTicket(request, invocation, () =>
+        Promise.reject(new Error('lost')),
+      ),
+    ).rejects.toThrow('lost');
+    expect(dispose).toHaveBeenCalledTimes(2);
+  });
+
+  it('leases a proxy to the daemon and records its route and usage for both generators', async () => {
+    routed.aiCreditsRouted = true;
+    const { ifCommand, cron } = await load();
+    instruction
+      .mockResolvedValueOnce({
+        candidates: [{ command: 'exit 0' }],
+        usage: { outputTokens: 5, totalCostUsd: 0.01 },
+      })
+      .mockResolvedValueOnce({
+        candidates: [{ expression: '0 0 * * *' }],
+        usage: {},
+      });
     await expect(
       ifCommand.generateAutomationIfCommand({
         description: 'always',
@@ -7535,15 +7581,22 @@ describe('automation generators on worker.agent.helper.request (CAN-9910)', () =
         thinkingLevel: 'medium',
       }),
     ).resolves.toEqual({ command: 'exit 0' });
-    expect(instruction).not.toHaveBeenCalled();
-    expect(inMain).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: 'automation_if_command_generation',
-        isolated: true,
-        cwd: '/data',
+    await expect(
+      cron.generateCronExpression({
+        description: 'daily',
+        model: 'claude-haiku',
+        thinkingLevel: 'medium',
       }),
-    );
-    // The AI Credits route and main's usage reach the Audit Trail row.
+    ).resolves.toEqual({ expression: '0 0 * * *' });
+    expect(inMain).not.toHaveBeenCalled();
+    expect(instruction).toHaveBeenCalledTimes(2);
+    for (const [operation, request] of instruction.mock.calls) {
+      expect(operation).toEqual('worker.agent.helper.request');
+      expect(request.routing).toMatchObject({ onDeviceOnly: false });
+      expect(request.routing).toHaveProperty('proxyTicket', expect.any(String));
+      expect(request).not.toHaveProperty('envOverride');
+    }
+    // The AI Credits route and the daemon's usage reach the Audit Trail row.
     const [taskKey] = finalize.mock.calls[0] ?? [];
     expect(markRouted).toHaveBeenCalledWith(taskKey, true, false);
     expect(finalize).toHaveBeenCalledWith(taskKey, 'success', undefined, {
@@ -7558,3 +7611,15 @@ registerWorkerCatalogAdapterSuite();
 
 import { registerSharedMultiRepoPrepareRouteSuite } from './shared-multi-repo-prepare-route-suite';
 registerSharedMultiRepoPrepareRouteSuite();
+
+import { registerPrSplitPlannerDaemonHelperSuite } from './pr-split-planner-daemon-helper-suite';
+registerPrSplitPlannerDaemonHelperSuite();
+
+import { registerGmailTriggerPollDaemonHelperSuite } from './gmail-trigger-poll-daemon-helper-suite';
+registerGmailTriggerPollDaemonHelperSuite();
+
+import { registerDaemonDocumentBytesRouteSuite } from './daemon-document-bytes-route-suite';
+registerDaemonDocumentBytesRouteSuite();
+
+import { registerElectronDaemonHostPrepareRuntimeSuite } from './electron-daemon-host-prepare-runtime-suite';
+registerElectronDaemonHostPrepareRuntimeSuite();

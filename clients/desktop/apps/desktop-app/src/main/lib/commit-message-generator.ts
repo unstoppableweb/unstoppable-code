@@ -289,12 +289,12 @@ function classifyUsageLimit(
  * through AI Credits routing says nothing about the native login and must not
  * mark it.
  */
-function recordNativeUsageLimit(
+async function recordNativeUsageLimit(
   invocation: HelperInvocation,
   model: ChatModel,
   events: readonly unknown[],
   error: unknown,
-): void {
+): Promise<void> {
   // A pooled account-proxy account's limit is not the user's own native
   // quota (CAN-4020); chat sessions never mark it either.
   if (invocation.accountProxyRouted === true) {
@@ -308,7 +308,7 @@ function recordNativeUsageLimit(
   const resetsAt = classification.resets_at
     ? Date.parse(classification.resets_at)
     : undefined;
-  markProviderQuotaReached(provider, resetsAt, startQuotaObservation());
+  await markProviderQuotaReached(provider, resetsAt, startQuotaObservation());
 }
 
 async function attemptCommitMessageWithModel(
@@ -557,7 +557,7 @@ async function attemptCommitMessageWithModel(
         fallbackUsage,
       );
       if (!deadline.timedOut()) {
-        recordNativeUsageLimit(
+        await recordNativeUsageLimit(
           resolvedInvocation,
           model,
           events,
@@ -589,7 +589,7 @@ async function attemptCommitMessageWithModel(
     // No provider to attribute a limit to when invocation never resolved, and
     // a timeout says nothing about quota.
     if (invocation && !timedOut) {
-      recordNativeUsageLimit(invocation, model, events, error);
+      await recordNativeUsageLimit(invocation, model, events, error);
     }
     return { outcome: 'failed' };
   } finally {

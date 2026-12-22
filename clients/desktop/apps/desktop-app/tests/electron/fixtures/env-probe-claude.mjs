@@ -3,9 +3,8 @@
 //
 // It runs in two places:
 // - as the Claude CLI (the spec sets CLAUDE_CODE_EXECUTABLE to this file),
-//   so the app's Claude process host, an Electron utility process, starts it
-//   for SDK discovery. It then also reads its parent's environment: that is
-//   the real utility fork.
+//   so the daemon starts it for SDK discovery. It also checks its parent
+//   against the daemon descriptor and reads the parent's environment.
 // - as an Electron utility process the spec forks from main with no `env`
 //   option, as the app's execution host does.
 //
@@ -33,16 +32,25 @@ const facts = (get, readable = true) =>
  * The parent's environment as a name lookup, or null where it cannot be
  * read. Values stay in this process; only facts leave it.
  */
+// Still record the probe when the daemon descriptor is missing or unreadable.
+function coreDaemonPid() {
+  try {
+    return JSON.parse(
+      readFileSync(path.join(ROOT, 'runtime', 'core.json'), 'utf8'),
+    ).pid;
+  } catch {
+    return undefined;
+  }
+}
+
 function parentEnvironment() {
   const ppid = process.ppid;
   try {
     if (process.platform === 'linux') {
       const text = readFileSync(`/proc/${ppid}/environ`, 'latin1');
-      const command = readFileSync(`/proc/${ppid}/cmdline`, 'latin1');
       return {
         get: environFromProcBlock(text),
         readable: isEnvironmentBlock(text),
-        command,
       };
     }
     if (process.platform === 'darwin') {
@@ -57,7 +65,7 @@ function parentEnvironment() {
         const match = new RegExp(`(?:^|\\s)${name}=(\\S*)`).exec(line);
         return match ? match[1] : undefined;
       };
-      return { get, command: line };
+      return { get };
     }
   } catch {
     return null;
@@ -76,7 +84,7 @@ if (!utility) {
   if (parent) {
     record.parent = {
       ...facts(parent.get, parent.readable),
-      isUtilityProcess: parent.command.includes('--type=utility'),
+      isCoreDaemon: coreDaemonPid() === process.ppid,
     };
   }
 }

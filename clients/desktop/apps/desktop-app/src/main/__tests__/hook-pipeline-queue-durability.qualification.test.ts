@@ -16,13 +16,25 @@ import type * as HookPipelineModule from '../lib/hook-pipeline';
 import type * as PathsModule from '../lib/paths';
 import type * as RecoveryModule from '../lib/hook-recovery';
 import type * as CarryoverModule from '../services/foreign-activity-carryover-service';
-import { ForeignActivityLedger } from '../services/foreign-activity-ledger';
+import type * as SourcesModule from '../services/foreign-activity-sources';
 import {
   createTestInitiatedWork,
   type TestInitiatedWork,
 } from './helpers/initiated-work-runtime';
 
-jest.setTimeout(30_000);
+/**
+ * Budget for every case and hook. A restart, or the first foreign activity
+ * hydrate (it imports the chat state service), evaluates a large part of the
+ * main-process module graph, and the case with that hydrate has passed 30 s on
+ * a loaded CI shard. A case that times out keeps running into the next one and
+ * restores the spies they share, so one slow case fails two.
+ */
+jest.setTimeout(60_000);
+/**
+ * How long one wait may take. It stays below the case budget, so a wait that
+ * hangs fails with its label instead of the bare Jest timeout.
+ */
+const SETTLE_TIMEOUT_MS = 20_000;
 
 let mockRuntime: TestInitiatedWork;
 let mockActive = true;
@@ -30,6 +42,10 @@ let mockStored = true;
 let mockExecutionState = false;
 let mockBeforeAuthorization: (() => Promise<void>) | undefined;
 const mockReservations = new Set<string>();
+let mockActivePipelineHandles: Array<{
+  id: string;
+  cancel: () => Promise<void>;
+}> = [];
 let mockBeforeStart: (() => Promise<void>) | undefined;
 const mockStarts: Array<{
   options: {
@@ -131,7 +147,14 @@ jest.mock('../pipelines/pipeline-execution-registry', () => ({
   },
   isExecutionReservedBy: (executionId: string): boolean =>
     mockReservations.has(executionId),
-  getActiveExecutionHandle: (): undefined => undefined,
+  getActiveExecutionHandle: (
+    executionId: string,
+  ): { id: string; cancel: () => Promise<void> } | undefined =>
+    mockActivePipelineHandles.find((handle) => handle.id === executionId),
+  getActivePipelineExecutionHandles: (): Array<{
+    id: string;
+    cancel: () => Promise<void>;
+  }> => mockActivePipelineHandles,
 }));
 jest.mock('../pipelines/pipeline-service', () => ({
   getStoredPipelineBySource: (): unknown =>
@@ -160,9 +183,20 @@ jest.mock('../services/background-execution-context', () => ({
 }));
 jest.mock('../services/foreign-activity-sources', () => ({
   publishForeignPipelineQueueActivity: jest.fn(),
+  subscribeForeignActivitySources: jest.fn(() => (): void => undefined),
+  foreignActivitySourceSnapshot: jest.fn(() => ({
+    sequence: 0,
+    operations: [],
+  })),
+  publishForeignChatRetryActivity: jest.fn(),
+  resetForeignActivitySources: jest.fn(),
 }));
 const mockSendToWindow = jest.fn<void, [unknown, string, { type: string }]>();
-jest.mock('../lib/window-send', () => ({ sendToWindow: mockSendToWindow }));
+const mockSendToAllWindows = jest.fn<void, [string, unknown]>();
+jest.mock('../lib/window-send', () => ({
+  sendToWindow: mockSendToWindow,
+  sendToAllWindows: mockSendToAllWindows,
+}));
 jest.mock('../lib/preferences-store', () => ({
   readPreferencesFile: (): Promise<unknown> => Promise.resolve({}),
 }));
@@ -251,12 +285,19 @@ async function queueOperation(id: string): Promise<OperationRecord> {
   if (!found) throw new Error('Queue operation missing');
   return found;
 }
-async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (await check()) return;
+/** Waits for `check`, up to a deadline. A stall names what it waited for. */
+async function until(
+  check: () => boolean | Promise<boolean>,
+  label = 'the hook pipeline queue',
+): Promise<void> {
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  while (!(await check())) {
+    if (Date.now() > deadline)
+      throw new Error(
+        `Hook pipeline queue did not settle: waiting for ${label}`,
+      );
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
   }
-  throw new Error('Hook pipeline queue did not settle');
 }
 async function restart(): Promise<void> {
   mockRuntime.operations.close();
@@ -771,30 +812,27 @@ it('reports a busy foreign stop when a queued hook workflow is reserved for star
     worktreeId: 'w',
     resultToken: null,
   };
-  const file = jest
-    .spyOn(ForeignActivityLedger.prototype, 'file')
-    .mockReturnValue({
-      version: 1,
-      accountId: 'account',
-      epoch: 'epoch',
-      entries: [],
-    });
-  const entries = jest
-    .spyOn(ForeignActivityLedger.prototype, 'entries')
-    .mockReturnValue([
-      {
-        operation: {
-          ...target,
-          context: { kind: 'personal' },
-          active: true,
-          unreadToken: null,
-        },
-        baselineToken: null,
-        state: 'FOREIGN_ACTIVE',
-        changedAt: Date.now(),
-      },
-    ]);
   const service = new ForeignActivityCarryoverService();
+  const getProjection = jest.spyOn(service, 'getProjection').mockResolvedValue({
+    epoch: 'epoch',
+    sequence: 1,
+    groups: [
+      {
+        context: { kind: 'personal' },
+        workspaces: [
+          {
+            workspaceId: target.workspaceId,
+            name: 'Project',
+            running: 1,
+            unread: 0,
+            interrupted: false,
+            latestTarget: target,
+            stopTargets: [target],
+          },
+        ],
+      },
+    ],
+  });
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -819,8 +857,7 @@ it('reports a busy foreign stop when a queued hook workflow is reserved for star
   } finally {
     release();
     service.dispose();
-    file.mockRestore();
-    entries.mockRestore();
+    getProjection.mockRestore();
   }
   await until(
     async () =>
@@ -869,4 +906,970 @@ it('CAN-9913 H3a: a hook run stopped while its workflow is authorized starts not
   // Stopped before it was prepared: nothing is reserved either.
   await expect(launch(await runIdentity(), stop.signal)).rejects.toThrow();
   expect(mockStarts).toHaveLength(0);
+});
+
+it('CAN-9912 L6: routes foreign-activity:get and foreign-activity:changed through core.workspace.foreignActivity.{get,sync,events} and fails closed when latched', async () => {
+  const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+  const daemonAccess = await import('../canopy-runtime/electron-daemon-access');
+  const daemonHealth = await import('../canopy-runtime/electron-daemon-health');
+  const ipcRegister = await import('../ipc/register');
+  const pathsModule = await import('../lib/paths');
+  const routeModule =
+    await import('../canopy-runtime/daemon-foreign-activity-route');
+  const { registerForeignActivityHandlers } =
+    await import('../ipc/foreign-activity');
+
+  const sampleProjection = {
+    epoch: 'epoch-daemon-1',
+    sequence: 3,
+    groups: [
+      {
+        context: { kind: 'organization' as const, organizationId: 'org-1' },
+        workspaces: [
+          {
+            workspaceId: 'ws-1',
+            name: 'Daemon Project',
+            running: 1,
+            unread: 0,
+            interrupted: false,
+            latestTarget: {
+              source: 'pipeline' as const,
+              operationId: 'run-1',
+              workspaceId: 'ws-1',
+              worktreeId: 'wt-1',
+              resultToken: null,
+            },
+            stopTargets: [
+              {
+                source: 'pipeline' as const,
+                operationId: 'run-1',
+                workspaceId: 'ws-1',
+                worktreeId: 'wt-1',
+                resultToken: null,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const query = jest.fn().mockResolvedValue(sampleProjection);
+  const instruction = jest.fn().mockResolvedValue({
+    generation: 1,
+    projection: sampleProjection,
+  });
+  const openStream = jest.fn().mockResolvedValue({
+    frames: (async function* (): AsyncGenerator<{
+      kind: 'item';
+      item: typeof sampleProjection;
+    }> {
+      await Promise.resolve();
+      yield { kind: 'item' as const, item: sampleProjection };
+    })(),
+    close: jest.fn(),
+  });
+  const fakeClient = {
+    manifest: { has: (): boolean => true },
+    query,
+    instruction,
+    openStream,
+  };
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const registerSpy = jest
+    .spyOn(ipcRegister, 'registerIpcHandler')
+    .mockImplementation(((
+      channel: string,
+      handler: (...args: unknown[]) => unknown,
+    ) => {
+      handlers.set(channel, handler);
+    }) as typeof ipcRegister.registerIpcHandler);
+  const filesCtxSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+    .mockResolvedValue({
+      canonicalDataRoot: pathsModule.getDataDir(),
+      authorityId: 'auth-test',
+    });
+  const connSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonConnections')
+    .mockReturnValue({
+      get: jest.fn().mockResolvedValue({ client: fakeClient }),
+    } as unknown as ReturnType<
+      typeof daemonAccess.getElectronDaemonConnections
+    >);
+  const healthSpy = jest
+    .spyOn(daemonHealth, 'getElectronDaemonHealth')
+    .mockReturnValue({
+      isLatched: () => false,
+    } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>);
+
+  try {
+    registerForeignActivityHandlers();
+    const getHandler = handlers.get(IPC_CHANNELS.foreignActivityGet);
+    expect(getHandler).toBeDefined();
+    expect(IPC_CHANNELS.foreignActivityGet).toBe('foreign-activity:get');
+    expect(IPC_CHANNELS.foreignActivityChanged).toBe(
+      'foreign-activity:changed',
+    );
+
+    const answer = await getHandler?.();
+    expect(answer).toEqual(sampleProjection);
+    expect(query).toHaveBeenCalledWith(
+      'core.workspace.foreignActivity.get',
+      {},
+      expect.any(Object),
+    );
+
+    const syncAction = {
+      kind: 'sourceUpdate' as const,
+      organizationProjectsAvailable: true,
+      organizationIds: ['org-1'],
+      event: {
+        sequence: 1,
+        operation: {
+          source: 'pipeline' as const,
+          operationId: 'run-1',
+          workspaceId: 'ws-1',
+          worktreeId: 'wt-1',
+          active: true,
+          resultToken: null,
+          unreadToken: null,
+        },
+      },
+    };
+    const syncAnswer =
+      await routeModule.syncForeignActivityInDaemon(syncAction);
+    expect(syncAnswer.projection).toEqual(sampleProjection);
+    expect(instruction).toHaveBeenCalledWith(
+      'core.workspace.foreignActivity.sync',
+      { action: syncAction },
+      expect.any(Object),
+    );
+
+    const seen: unknown[] = [];
+    const stopEvents = routeModule.subscribeForeignActivityEventsInDaemon(
+      (projection) => {
+        seen.push(projection);
+      },
+    );
+    await until(() => seen.length > 0, 'a foreign activity event');
+    stopEvents();
+    expect(openStream).toHaveBeenCalledWith(
+      'core.workspace.foreignActivity.events',
+      {},
+      expect.any(Object),
+    );
+    expect(seen[0]).toEqual(sampleProjection);
+
+    // Latched daemon fails closed with no in-process ledger fallback.
+    healthSpy.mockReturnValue({
+      isLatched: () => true,
+    } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>);
+    await expect(getHandler?.()).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.workspace.foreignActivity.unavailable',
+      },
+    });
+  } finally {
+    registerSpy.mockRestore();
+    filesCtxSpy.mockRestore();
+    connSpy.mockRestore();
+    healthSpy.mockRestore();
+  }
+});
+
+it('CAN-9912 L6: re-initializes foreign activity on daemon restart, broadcasts reset sequence projections, and supports stop()', async () => {
+  const { ForeignActivityCarryoverService } = jest.requireActual<
+    typeof CarryoverModule
+  >('../services/foreign-activity-carryover-service');
+  const daemonAccess = await import('../canopy-runtime/electron-daemon-access');
+  const daemonHealth = await import('../canopy-runtime/electron-daemon-health');
+  const pathsModule = await import('../lib/paths');
+  const cloudAccount = await import('../lib/canopy-cloud-account-store');
+  const workspaceContext = await import('../lib/workspace-context-service');
+  const hostedFeatures = await import('../local-only/hosted-features');
+  const retryService = await import('../lib/transient-error-retry-service');
+
+  interface FakeFrame {
+    readonly kind: 'item';
+    readonly item: {
+      readonly epoch: string;
+      readonly sequence: number;
+      readonly groups: Array<{
+        readonly context:
+          | { readonly kind: 'personal' }
+          | { readonly kind: 'organization'; readonly organizationId: string };
+        readonly workspaces: Array<{
+          readonly workspaceId: string;
+          readonly name: string;
+          readonly running: number;
+          readonly unread: number;
+          readonly interrupted: boolean;
+          readonly latestTarget: {
+            readonly source: 'pipeline';
+            readonly operationId: string;
+            readonly workspaceId: string;
+            readonly worktreeId: string;
+            readonly resultToken: null;
+          };
+          readonly stopTargets: Array<{
+            readonly source: 'pipeline';
+            readonly operationId: string;
+            readonly workspaceId: string;
+            readonly worktreeId: string;
+            readonly resultToken: null;
+          }>;
+        }>;
+      }>;
+    };
+  }
+
+  function createFakeStream(): {
+    stream: { frames: AsyncGenerator<FakeFrame>; close: () => void };
+    push: (item: FakeFrame['item']) => void;
+    end: () => void;
+  } {
+    const queued: FakeFrame[] = [];
+    let ended = false;
+    let notify: (() => void) | null = null;
+    const wake = (): void => {
+      const fn = notify;
+      notify = null;
+      fn?.();
+    };
+    const end = (): void => {
+      ended = true;
+      wake();
+    };
+    const frames = (async function* (): AsyncGenerator<FakeFrame> {
+      while (true) {
+        if (queued.length > 0) {
+          const next = queued.shift();
+          if (next) yield next;
+          continue;
+        }
+        if (ended) return;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+    })();
+    return {
+      stream: { frames, close: end },
+      push: (item: FakeFrame['item']): void => {
+        queued.push({ kind: 'item', item });
+        wake();
+      },
+      end,
+    };
+  }
+
+  const restartedTarget = {
+    source: 'pipeline' as const,
+    operationId: 'run-restarted',
+    workspaceId: 'ws-1',
+    worktreeId: 'wt-1',
+    resultToken: null,
+  };
+  const restartedGroup = {
+    context: { kind: 'organization' as const, organizationId: 'org-1' },
+    workspaces: [
+      {
+        workspaceId: 'ws-1',
+        name: 'Restarted Project',
+        running: 1,
+        unread: 0,
+        interrupted: false,
+        latestTarget: restartedTarget,
+        stopTargets: [restartedTarget],
+      },
+    ],
+  };
+
+  const stream1 = createFakeStream();
+  const stream2 = createFakeStream();
+  const instruction1 = jest.fn().mockResolvedValue({
+    generation: 1,
+    projection: { epoch: 'epoch-shared', sequence: 57, groups: [] },
+  });
+  const openStream1 = jest.fn().mockResolvedValue(stream1.stream);
+  const fakeClient1 = {
+    identity: { runtimeId: 'rt-1', daemonEpoch: 'daemon-epoch-1' },
+    manifest: { has: (): boolean => true },
+    query: jest.fn().mockResolvedValue({
+      epoch: 'epoch-shared',
+      sequence: 57,
+      groups: [],
+    }),
+    instruction: instruction1,
+    openStream: openStream1,
+  };
+
+  const instruction2 = jest
+    .fn<Promise<unknown>, [string, { action: { kind: string } }, unknown]>()
+    .mockImplementation((_op, params) => {
+      const action = params.action;
+      if (action.kind === 'initialize') {
+        return Promise.resolve({
+          generation: 1,
+          projection: {
+            epoch: 'epoch-shared',
+            sequence: 1,
+            groups: [restartedGroup],
+          },
+          savedOperations: [
+            {
+              source: 'pipeline' as const,
+              operationId: 'run-restarted',
+              workspaceId: 'ws-1',
+              worktreeId: 'wt-1',
+              context: {
+                kind: 'organization' as const,
+                organizationId: 'org-1',
+              },
+              active: true,
+              resultToken: null,
+              unreadToken: null,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({
+        generation: 1,
+        projection: {
+          epoch: 'epoch-shared',
+          sequence: 2,
+          groups: [restartedGroup],
+        },
+      });
+    });
+  const openStream2 = jest.fn().mockResolvedValue(stream2.stream);
+  const query2 = jest.fn().mockResolvedValue({
+    epoch: 'epoch-shared',
+    sequence: 2,
+    groups: [restartedGroup],
+  });
+  const fakeClient2 = {
+    identity: { runtimeId: 'rt-2', daemonEpoch: 'daemon-epoch-2' },
+    manifest: { has: (): boolean => true },
+    query: query2,
+    instruction: instruction2,
+    openStream: openStream2,
+  };
+
+  let activeClient: typeof fakeClient1 | typeof fakeClient2 = fakeClient1;
+  const cancelPipeline = jest.fn<Promise<void>, []>().mockResolvedValue();
+  mockActivePipelineHandles = [{ id: 'run-restarted', cancel: cancelPipeline }];
+
+  const filesCtxSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+    .mockResolvedValue({
+      canonicalDataRoot: pathsModule.getDataDir(),
+      authorityId: 'auth-test',
+    });
+  const connSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonConnections')
+    .mockReturnValue({
+      get: jest.fn(() => Promise.resolve({ client: activeClient })),
+    } as unknown as ReturnType<
+      typeof daemonAccess.getElectronDaemonConnections
+    >);
+  const healthSpy = jest
+    .spyOn(daemonHealth, 'getElectronDaemonHealth')
+    .mockReturnValue({
+      isLatched: () => false,
+    } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>);
+  const accountSpy = jest
+    .spyOn(cloudAccount, 'readCanopyCloudAccountWithStatus')
+    .mockResolvedValue({
+      status: 'ok',
+      entry: { account: { id: 'acct-restart' } },
+    } as Awaited<
+      ReturnType<typeof cloudAccount.readCanopyCloudAccountWithStatus>
+    >);
+  const accountSubSpy = jest
+    .spyOn(cloudAccount, 'subscribeCanopyCloudAccountChanges')
+    .mockReturnValue(() => undefined);
+  const contextSpy = jest
+    .spyOn(workspaceContext, 'getWorkspaceContextService')
+    .mockReturnValue({
+      getState: () => ({
+        context: { kind: 'personal' as const },
+        organizations: [{ id: 'org-1' }],
+        reason: 'bootstrap' as const,
+      }),
+      subscribe: (): (() => void) => (): void => undefined,
+    } as unknown as ReturnType<
+      typeof workspaceContext.getWorkspaceContextService
+    >);
+  const orgFlagSpy = jest
+    .spyOn(hostedFeatures, 'organizationProjectsAvailable')
+    .mockReturnValue(true);
+  const retrySubSpy = jest
+    .spyOn(retryService, 'subscribeTransientRetryActivity')
+    .mockReturnValue((): void => undefined);
+
+  const service = new ForeignActivityCarryoverService({
+    initRetryInitialDelayMs: 10,
+    initRetryMaxDelayMs: 40,
+    streamReconnectInitialBackoffMs: 10,
+    streamReconnectMaxBackoffMs: 40,
+  });
+  const broadcast: Array<{ epoch: string; sequence: number }> = [];
+  const unsubscribe = service.subscribe((projection) => {
+    broadcast.push({
+      epoch: projection.epoch,
+      sequence: projection.sequence,
+    });
+  });
+
+  try {
+    await service.initialize();
+    await until(
+      () => openStream1.mock.calls.length === 1,
+      'the first event stream',
+    );
+    expect(broadcast).toEqual([{ epoch: 'epoch-shared', sequence: 57 }]);
+
+    // Simulate daemon restart: switch to fresh daemon 2 and end stream 1.
+    activeClient = fakeClient2;
+    stream1.end();
+
+    await until(
+      () =>
+        openStream2.mock.calls.length === 1 &&
+        instruction2.mock.calls.length >= 2 &&
+        broadcast.some((entry) => entry.sequence === 2),
+      'the restarted daemon to initialize and reconcile',
+    );
+
+    expect(instruction2.mock.calls[0]?.[0]).toBe(
+      'core.workspace.foreignActivity.sync',
+    );
+    expect(instruction2.mock.calls[0]?.[1]).toMatchObject({
+      action: {
+        kind: 'initialize',
+        accountId: 'acct-restart',
+        accountStatus: 'ok',
+        organizationProjectsAvailable: true,
+        context: { kind: 'personal' },
+        organizationIds: ['org-1'],
+      },
+    });
+    expect(instruction2.mock.calls[1]?.[0]).toBe(
+      'core.workspace.foreignActivity.sync',
+    );
+    expect(instruction2.mock.calls[1]?.[1]).toMatchObject({
+      action: {
+        kind: 'reconcile',
+        generation: 1,
+        aliveOperations: [
+          {
+            source: 'pipeline',
+            operationId: 'run-restarted',
+          },
+        ],
+      },
+    });
+
+    // Even with the same epoch and reset sequence (1, 2 <= 57), renderer got them.
+    expect(broadcast).toEqual([
+      { epoch: 'epoch-shared', sequence: 57 },
+      { epoch: 'epoch-shared', sequence: 1 },
+      { epoch: 'epoch-shared', sequence: 2 },
+    ]);
+
+    // Subsequent streamed projection from daemon 2 is also broadcast.
+    stream2.push({
+      epoch: 'epoch-shared',
+      sequence: 3,
+      groups: [restartedGroup],
+    });
+    await until(
+      () => broadcast.some((entry) => entry.sequence === 3),
+      'the streamed projection',
+    );
+
+    // stop() works against daemon 2's active projection.
+    await service.stop({ epoch: 'epoch-shared', target: restartedTarget });
+    expect(query2).toHaveBeenCalledWith(
+      'core.workspace.foreignActivity.get',
+      {},
+      expect.any(Object),
+    );
+    expect(cancelPipeline).toHaveBeenCalledTimes(1);
+  } finally {
+    unsubscribe();
+    stream1.end();
+    stream2.end();
+    service.dispose();
+    mockActivePipelineHandles = [];
+    filesCtxSpy.mockRestore();
+    connSpy.mockRestore();
+    healthSpy.mockRestore();
+    accountSpy.mockRestore();
+    accountSubSpy.mockRestore();
+    contextSpy.mockRestore();
+    orgFlagSpy.mockRestore();
+    retrySubSpy.mockRestore();
+  }
+});
+
+it('CAN-9912 L6: retries failed first initialize with bounded backoff until daemon recovers', async () => {
+  const { ForeignActivityCarryoverService } = jest.requireActual<
+    typeof CarryoverModule
+  >('../services/foreign-activity-carryover-service');
+  const daemonAccess = await import('../canopy-runtime/electron-daemon-access');
+  const daemonHealth = await import('../canopy-runtime/electron-daemon-health');
+  const pathsModule = await import('../lib/paths');
+  const cloudAccount = await import('../lib/canopy-cloud-account-store');
+  const workspaceContext = await import('../lib/workspace-context-service');
+  const hostedFeatures = await import('../local-only/hosted-features');
+  const retryService = await import('../lib/transient-error-retry-service');
+
+  let initAttempts = 0;
+  const instruction = jest.fn().mockImplementation(() => {
+    initAttempts += 1;
+    if (initAttempts < 3) {
+      return Promise.reject(new Error('daemon starting up'));
+    }
+    return Promise.resolve({
+      generation: 1,
+      projection: {
+        epoch: 'epoch-recovered',
+        sequence: 1,
+        groups: [],
+      },
+    });
+  });
+  const fakeClient = {
+    identity: { runtimeId: 'rt-retry', daemonEpoch: 'daemon-epoch-retry' },
+    manifest: { has: (): boolean => true },
+    query: jest.fn(),
+    instruction,
+    // Keep stream failing so recovery relies on initialize's bounded backoff.
+    openStream: jest.fn().mockRejectedValue(new Error('stream unavailable')),
+  };
+
+  const filesCtxSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+    .mockResolvedValue({
+      canonicalDataRoot: pathsModule.getDataDir(),
+      authorityId: 'auth-test',
+    });
+  const connSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonConnections')
+    .mockReturnValue({
+      get: jest.fn().mockResolvedValue({ client: fakeClient }),
+    } as unknown as ReturnType<
+      typeof daemonAccess.getElectronDaemonConnections
+    >);
+  const healthSpy = jest
+    .spyOn(daemonHealth, 'getElectronDaemonHealth')
+    .mockReturnValue({
+      isLatched: () => false,
+    } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>);
+  const accountSpy = jest
+    .spyOn(cloudAccount, 'readCanopyCloudAccountWithStatus')
+    .mockResolvedValue({
+      status: 'ok',
+      entry: { account: { id: 'acct-retry' } },
+    } as Awaited<
+      ReturnType<typeof cloudAccount.readCanopyCloudAccountWithStatus>
+    >);
+  const accountSubSpy = jest
+    .spyOn(cloudAccount, 'subscribeCanopyCloudAccountChanges')
+    .mockReturnValue(() => undefined);
+  const contextSpy = jest
+    .spyOn(workspaceContext, 'getWorkspaceContextService')
+    .mockReturnValue({
+      getState: () => ({
+        context: { kind: 'personal' as const },
+        organizations: [{ id: 'org-1' }],
+        reason: 'bootstrap' as const,
+      }),
+      subscribe: (): (() => void) => (): void => undefined,
+    } as unknown as ReturnType<
+      typeof workspaceContext.getWorkspaceContextService
+    >);
+  const orgFlagSpy = jest
+    .spyOn(hostedFeatures, 'organizationProjectsAvailable')
+    .mockReturnValue(true);
+  const retrySubSpy = jest
+    .spyOn(retryService, 'subscribeTransientRetryActivity')
+    .mockReturnValue((): void => undefined);
+
+  const service = new ForeignActivityCarryoverService({
+    initRetryInitialDelayMs: 10,
+    initRetryMaxDelayMs: 40,
+    streamReconnectInitialBackoffMs: 5_000,
+    streamReconnectMaxBackoffMs: 5_000,
+  });
+  const broadcast: Array<{ epoch: string; sequence: number }> = [];
+  const unsubscribe = service.subscribe((projection) => {
+    broadcast.push({
+      epoch: projection.epoch,
+      sequence: projection.sequence,
+    });
+  });
+
+  try {
+    await service.initialize();
+    // First attempt failed; startup did not throw or block.
+    expect(initAttempts).toBe(1);
+    expect(broadcast).toEqual([]);
+
+    await until(
+      () => broadcast.length > 0,
+      'the retried initialize to broadcast',
+    );
+    expect(initAttempts).toBe(3);
+    expect(broadcast).toEqual([{ epoch: 'epoch-recovered', sequence: 1 }]);
+  } finally {
+    unsubscribe();
+    service.dispose();
+    filesCtxSpy.mockRestore();
+    connSpy.mockRestore();
+    healthSpy.mockRestore();
+    accountSpy.mockRestore();
+    accountSubSpy.mockRestore();
+    contextSpy.mockRestore();
+    orgFlagSpy.mockRestore();
+    retrySubSpy.mockRestore();
+  }
+});
+
+interface ForeignActivityHarnessClient {
+  readonly identity: {
+    readonly runtimeId: string;
+    readonly daemonEpoch: string;
+  };
+  readonly manifest: { readonly has: () => boolean };
+  readonly query: jest.Mock;
+  readonly instruction: jest.Mock<
+    Promise<unknown>,
+    [string, { action: { kind: string } }, unknown]
+  >;
+  readonly openStream: jest.Mock;
+}
+
+interface ForeignActivityHarnessStream {
+  readonly stream: {
+    frames: AsyncGenerator<never>;
+    close: () => void;
+  };
+  readonly end: () => void;
+}
+
+function createIdleForeignActivityStream(): ForeignActivityHarnessStream {
+  let ended = false;
+  let notify: (() => void) | null = null;
+  const end = (): void => {
+    ended = true;
+    const fn = notify;
+    notify = null;
+    fn?.();
+  };
+  const frames = (async function* (): AsyncGenerator<never> {
+    // An idle session: it never yields a frame and ends only when closed.
+    yield* [];
+    while (!ended) {
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+    }
+  })();
+  return { stream: { frames, close: end }, end };
+}
+
+type ForeignActivitySourceListener = Parameters<
+  typeof SourcesModule.subscribeForeignActivitySources
+>[0];
+
+async function withForeignActivityHarness(
+  clients: {
+    readonly sync: () => ForeignActivityHarnessClient;
+    readonly events: () => ForeignActivityHarnessClient;
+  },
+  body: (harness: {
+    readonly service: CarryoverModule.ForeignActivityCarryoverService;
+    readonly sourceListener: () => ForeignActivitySourceListener | null;
+  }) => Promise<void>,
+): Promise<void> {
+  const { ForeignActivityCarryoverService } = jest.requireActual<
+    typeof CarryoverModule
+  >('../services/foreign-activity-carryover-service');
+  const daemonAccess = await import('../canopy-runtime/electron-daemon-access');
+  const daemonHealth = await import('../canopy-runtime/electron-daemon-health');
+  const pathsModule = await import('../lib/paths');
+  const cloudAccount = await import('../lib/canopy-cloud-account-store');
+  const workspaceContext = await import('../lib/workspace-context-service');
+  const hostedFeatures = await import('../local-only/hosted-features');
+  const retryService = await import('../lib/transient-error-retry-service');
+  const sources = await import('../services/foreign-activity-sources');
+
+  let sourceListener: ForeignActivitySourceListener | null = null;
+  jest
+    .mocked(sources.subscribeForeignActivitySources)
+    .mockImplementationOnce((listener) => {
+      sourceListener = listener;
+      return (): void => undefined;
+    });
+  const filesCtxSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+    .mockResolvedValue({
+      canonicalDataRoot: pathsModule.getDataDir(),
+      authorityId: 'auth-test',
+    });
+  const connSpy = jest
+    .spyOn(daemonAccess, 'getElectronDaemonConnections')
+    .mockReturnValue({
+      get: jest.fn((caller: { clientInstanceId: string }) =>
+        Promise.resolve({
+          client:
+            caller.clientInstanceId === 'electron-main:foreign-activity-events'
+              ? clients.events()
+              : clients.sync(),
+        }),
+      ),
+    } as unknown as ReturnType<
+      typeof daemonAccess.getElectronDaemonConnections
+    >);
+  const healthSpy = jest
+    .spyOn(daemonHealth, 'getElectronDaemonHealth')
+    .mockReturnValue({
+      isLatched: () => false,
+    } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>);
+  const accountSpy = jest
+    .spyOn(cloudAccount, 'readCanopyCloudAccountWithStatus')
+    .mockResolvedValue({
+      status: 'ok',
+      entry: { account: { id: 'acct-reinit' } },
+    } as Awaited<
+      ReturnType<typeof cloudAccount.readCanopyCloudAccountWithStatus>
+    >);
+  const accountSubSpy = jest
+    .spyOn(cloudAccount, 'subscribeCanopyCloudAccountChanges')
+    .mockReturnValue(() => undefined);
+  const contextSpy = jest
+    .spyOn(workspaceContext, 'getWorkspaceContextService')
+    .mockReturnValue({
+      getState: () => ({
+        context: { kind: 'personal' as const },
+        organizations: [{ id: 'org-1' }],
+        reason: 'bootstrap' as const,
+      }),
+      subscribe: (): (() => void) => (): void => undefined,
+    } as unknown as ReturnType<
+      typeof workspaceContext.getWorkspaceContextService
+    >);
+  const orgFlagSpy = jest
+    .spyOn(hostedFeatures, 'organizationProjectsAvailable')
+    .mockReturnValue(true);
+  const retrySubSpy = jest
+    .spyOn(retryService, 'subscribeTransientRetryActivity')
+    .mockReturnValue((): void => undefined);
+
+  const service = new ForeignActivityCarryoverService({
+    initRetryInitialDelayMs: 10,
+    initRetryMaxDelayMs: 40,
+    streamReconnectInitialBackoffMs: 10,
+    streamReconnectMaxBackoffMs: 40,
+  });
+  try {
+    await body({ service, sourceListener: () => sourceListener });
+  } finally {
+    service.dispose();
+    filesCtxSpy.mockRestore();
+    connSpy.mockRestore();
+    healthSpy.mockRestore();
+    accountSpy.mockRestore();
+    accountSubSpy.mockRestore();
+    contextSpy.mockRestore();
+    orgFlagSpy.mockRestore();
+    retrySubSpy.mockRestore();
+  }
+}
+
+const foreignActivitySourceEvent = {
+  sequence: 1,
+  operation: {
+    source: 'pipeline' as const,
+    operationId: 'run-after-reinit',
+    workspaceId: 'ws-1',
+    worktreeId: 'wt-1',
+    active: true,
+    resultToken: null,
+    unreadToken: null,
+  },
+};
+
+function foreignActivitySyncKinds(
+  client: ForeignActivityHarnessClient,
+): string[] {
+  return client.instruction.mock.calls.map((call) => call[1].action.kind);
+}
+
+it('CAN-9912 L6: re-initializes foreign activity when a session reopens while the restart initialize is in flight', async () => {
+  const streams: ForeignActivityHarnessStream[] = [];
+  let releaseHeldInitialize: (() => void) | null = null;
+  let initializeCalls = 0;
+  const client: ForeignActivityHarnessClient = {
+    identity: { runtimeId: 'rt-reinit', daemonEpoch: 'daemon-epoch-reinit' },
+    manifest: { has: (): boolean => true },
+    query: jest.fn(),
+    instruction: jest.fn<
+      Promise<unknown>,
+      Parameters<ForeignActivityHarnessClient['instruction']>
+    >((_op, params) => {
+      const reply = {
+        generation: 1,
+        projection: { epoch: 'epoch-reinit', sequence: 1, groups: [] },
+      };
+      if (params.action.kind !== 'initialize') return Promise.resolve(reply);
+      initializeCalls += 1;
+      // Hold the restart initialize so another session opens while it runs.
+      if (initializeCalls !== 2) return Promise.resolve(reply);
+      return new Promise((resolve) => {
+        releaseHeldInitialize = (): void => resolve(reply);
+      });
+    }),
+    openStream: jest.fn(() => {
+      const next = createIdleForeignActivityStream();
+      streams.push(next);
+      return Promise.resolve(next.stream);
+    }),
+  };
+
+  await withForeignActivityHarness(
+    { sync: () => client, events: () => client },
+    async ({ service, sourceListener }) => {
+      try {
+        await service.initialize();
+        await until(
+          () => client.openStream.mock.calls.length === 1,
+          'the first event stream',
+        );
+        expect(initializeCalls).toBe(1);
+
+        // Daemon session reopens: the restart initialize is held in flight.
+        streams[0]?.end();
+        await until(
+          () => initializeCalls === 2 && releaseHeldInitialize !== null,
+          'the restart initialize',
+        );
+
+        // A second session opens before that initialize answers.
+        streams[1]?.end();
+        await until(
+          () => client.openStream.mock.calls.length === 3,
+          'the third event stream',
+        );
+        releaseHeldInitialize?.();
+
+        // The superseded attempt must hand off to exactly one new initialize.
+        await until(() => initializeCalls === 3, 'the handed-off initialize');
+
+        const listener = sourceListener();
+        expect(listener).not.toBeNull();
+        listener?.(foreignActivitySourceEvent);
+        await until(
+          () => foreignActivitySyncKinds(client).includes('sourceUpdate'),
+          'the source update',
+        );
+        const update = client.instruction.mock.calls.find(
+          (call) => call[1].action.kind === 'sourceUpdate',
+        );
+        expect(update?.[0]).toBe('core.workspace.foreignActivity.sync');
+        expect(update?.[1]).toMatchObject({
+          action: { kind: 'sourceUpdate', event: foreignActivitySourceEvent },
+        });
+        expect(initializeCalls).toBe(3);
+      } finally {
+        for (const stream of streams) stream.end();
+      }
+    },
+  );
+});
+
+it('CAN-9912 L6: retries foreign activity initialize when the stream and sync reach different daemon instances', async () => {
+  const stream = createIdleForeignActivityStream();
+  let streamOpened: (() => void) | null = null;
+  const streamOpen = new Promise<void>((resolve) => {
+    streamOpened = resolve;
+  });
+  const reply = {
+    generation: 1,
+    projection: { epoch: 'epoch-mismatch', sequence: 1, groups: [] },
+  };
+  const streamClient: ForeignActivityHarnessClient = {
+    identity: { runtimeId: 'rt-new', daemonEpoch: 'daemon-epoch-new' },
+    manifest: { has: (): boolean => true },
+    query: jest.fn(),
+    instruction: jest.fn<
+      Promise<unknown>,
+      Parameters<ForeignActivityHarnessClient['instruction']>
+    >(() => Promise.resolve(reply)),
+    openStream: jest.fn(() => {
+      streamOpened?.();
+      return Promise.resolve(stream.stream);
+    }),
+  };
+  // The first sync reaches the old daemon after the stream opened on the new one.
+  const staleSyncClient: ForeignActivityHarnessClient = {
+    identity: { runtimeId: 'rt-old', daemonEpoch: 'daemon-epoch-old' },
+    manifest: { has: (): boolean => true },
+    query: jest.fn(),
+    instruction: jest.fn<
+      Promise<unknown>,
+      Parameters<ForeignActivityHarnessClient['instruction']>
+    >(async () => {
+      await streamOpen;
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      return reply;
+    }),
+    openStream: jest.fn(),
+  };
+  let syncCalls = 0;
+
+  await withForeignActivityHarness(
+    {
+      sync: () => {
+        syncCalls += 1;
+        return syncCalls === 1 ? staleSyncClient : streamClient;
+      },
+      events: () => streamClient,
+    },
+    async ({ service, sourceListener }) => {
+      try {
+        await service.initialize();
+        expect(foreignActivitySyncKinds(staleSyncClient)).toEqual([
+          'initialize',
+        ]);
+
+        // The mismatch must schedule a fresh initialize against the stream's daemon.
+        await until(
+          () => foreignActivitySyncKinds(streamClient).includes('initialize'),
+          'the fresh initialize',
+        );
+
+        const listener = sourceListener();
+        expect(listener).not.toBeNull();
+        listener?.(foreignActivitySourceEvent);
+        await until(
+          () => foreignActivitySyncKinds(streamClient).includes('sourceUpdate'),
+          'the source update',
+        );
+        expect(foreignActivitySyncKinds(streamClient)).toEqual([
+          'initialize',
+          'sourceUpdate',
+        ]);
+        expect(streamClient.openStream).toHaveBeenCalledTimes(1);
+      } finally {
+        stream.end();
+      }
+    },
+  );
 });

@@ -8,6 +8,12 @@ import {
 } from '@canopy/core-runtime/node/pipeline/store';
 import { pipelineMarkerRefusalMessage } from './pipeline-local-metadata-store';
 import { storedReviewHoldRefusal } from '../automations/workflow-schedules';
+import {
+  assertWorkflowRunNotHeldByRollback,
+  assertWorkflowRunNotHeldNow,
+} from '../automations/schedule-fail-closed-hold';
+import type { PipelinePreferenceLocator } from '@canopy/execution-engine/types/pipeline';
+import { savedUserChildWorkflowId } from './saved-child-workflow';
 import { assertOrganizationPipelineAllowed } from '../organization-capabilities/pipeline-gate';
 import {
   authorizeProjectPipelineRequest,
@@ -156,6 +162,36 @@ async function resolveStoredChildFile(
   return resolveReadyUserChild(id, { filePath, filename });
 }
 
+/**
+ * CAN-9910: a child workflow refuses to start while a rollback holds it or a
+ * schedule a failed rollback saved off still names it.
+ */
+async function assertChildNotHeldByRollback(id: string): Promise<void> {
+  await assertWorkflowRunNotHeldByRollback(id);
+}
+
+/** The IDs a rollback hold can name for a child: its own and its saved ID. */
+async function childHoldIds(
+  pipelineId: string,
+  preferenceLocator?: PipelinePreferenceLocator,
+): Promise<string[]> {
+  const saved = await savedUserChildWorkflowId(pipelineId, preferenceLocator);
+  return saved === undefined || saved === pipelineId
+    ? [pipelineId]
+    : [pipelineId, saved];
+}
+
+function childHoldKey(
+  pipelineId: string,
+  preferenceLocator?: PipelinePreferenceLocator,
+): string {
+  return JSON.stringify([
+    pipelineId,
+    preferenceLocator?.type ?? null,
+    preferenceLocator?.value ?? null,
+  ]);
+}
+
 async function resolveReadyUserChild(
   id: string,
   file?: { filePath: string; filename: string },
@@ -181,6 +217,7 @@ async function resolveReadyUserChild(
   // CAN-9550: asked of the text just read (see `reviewHeldWorkflowRefusal`).
   const held = await storedReviewHoldRefusal(id);
   if (held !== undefined) throw new Error(held);
+  await assertChildNotHeldByRollback(id);
   const { entry, rawContent } = checked.value;
   return {
     pipeline: parsePipelineText(rawContent),
@@ -201,6 +238,9 @@ export function createElectronExecutionRuntime(
     assertTargetOwner: assertPipelineHostTargetOwner,
     ...(getWindow ? { getWindow } : {}),
   });
+  // CAN-9910: the hold IDs each child start resolved (by its saved file
+  // too), for the synchronous check right before it commits.
+  const childHoldIdsByRef = new Map<string, string[]>();
   const runtime: ExecutionRuntime = {
     // A method keeps copying/serializing recovery runtimes independent of Node.
     resolveNodeRuntime: getDesktopNodeRuntime,
@@ -271,99 +311,136 @@ export function createElectronExecutionRuntime(
       target,
       executionContext,
     ) => {
-      // The final target pass authorizes the child the resolver already read.
-      if (!pipelineResourceContextEnabled()) {
-        if (target) return undefined;
-        if (file) return resolveStoredChildFile(file.filePath);
-        if (getStoredPipelinePathWithSource(reference).data?.source === 'user')
-          return resolveReadyUserChild(reference);
-        return undefined;
-      }
-      if (target) {
-        if (!parent)
-          throw new Error('Workflow unavailable (unknown-provenance)');
-        if (
-          target.target.scope === 'directory' &&
-          !target.projectId &&
-          typeof classifyResourceOwner(effectivePipelineOwner(parent), {
-            strict: true,
-          }) === 'object'
-        )
-          throw new Error('Workflow unavailable (unsupported-target)');
-        await assertPipelineContext(parent, target.projectId, executionContext);
-      }
-      if (file) {
-        // Bundled presets resolved by relative file name are system-owned and
-        // live outside every project root, so they never go through the
-        // project resolver.
-        const owner: ResourceContextInput['resource']['owner'] = isPathInside(
-          getBundledPipelinesDir(),
-          file.filePath,
-        )
-          ? { type: 'system' }
-          : (await authorizeProjectPipelineRequest({ id: reference, ...file }))
-              .owner;
-        if (!parent)
-          throw new Error('Workflow unavailable (unknown-provenance)');
-        if (target)
+      const resolved = await (async (): Promise<
+        ResolvedChildPipeline | undefined
+      > => {
+        // The final target pass authorizes the child the resolver already read.
+        if (!pipelineResourceContextEnabled()) {
+          if (target) return undefined;
+          if (file) return resolveStoredChildFile(file.filePath);
+          if (
+            getStoredPipelinePathWithSource(reference).data?.source === 'user'
+          )
+            return resolveReadyUserChild(reference);
+          return undefined;
+        }
+        if (target) {
+          if (!parent)
+            throw new Error('Workflow unavailable (unknown-provenance)');
+          if (
+            target.target.scope === 'directory' &&
+            !target.projectId &&
+            typeof classifyResourceOwner(effectivePipelineOwner(parent), {
+              strict: true,
+            }) === 'object'
+          )
+            throw new Error('Workflow unavailable (unsupported-target)');
           await assertPipelineContext(
-            { owner },
+            parent,
             target.projectId,
             executionContext,
           );
+        }
+        if (file) {
+          // Bundled presets resolved by relative file name are system-owned and
+          // live outside every project root, so they never go through the
+          // project resolver.
+          const owner: ResourceContextInput['resource']['owner'] = isPathInside(
+            getBundledPipelinesDir(),
+            file.filePath,
+          )
+            ? { type: 'system' }
+            : (
+                await authorizeProjectPipelineRequest({
+                  id: reference,
+                  ...file,
+                })
+              ).owner;
+          if (!parent)
+            throw new Error('Workflow unavailable (unknown-provenance)');
+          if (target)
+            await assertPipelineContext(
+              { owner },
+              target.projectId,
+              executionContext,
+            );
+          await assertPipelineContext(parent, undefined, executionContext);
+          const decision = validateDependencyGraph(
+            effectivePipelineOwner(parent),
+            [{ owner: effectivePipelineOwner({ owner }), available: true }],
+          );
+          if (!decision.allow)
+            throw new Error(`Workflow unavailable (${decision.reason})`);
+          return target ? undefined : resolveStoredChildFile(file.filePath);
+        }
+        const shared = parseSharedPipelineLocalId(reference);
+        if (!shared && !getStoredPipelinePathWithSource(reference).success)
+          return undefined;
+        // A child pipeline aimed at a project is admitted there (CAN-6237); an
+        // untargeted child names no workspace at this hook.
+        if (shared)
+          await assertOrganizationPipelineAllowed(
+            target?.projectId,
+            shared.remoteId,
+          );
+        const detail = shared
+          ? await (executionContext !== undefined
+              ? getSharedPipelineForExecutionContext(shared.remoteId)
+              : getSharedPipeline(shared.remoteId))
+          : undefined;
+        let child: ResourceContextInput['resource'] = detail
+          ? { owner: detail.owner }
+          : await readStoredPipelineContext(reference, executionContext);
+        if (!shared && !child.provenance) {
+          const stored = getStoredPipelinePathWithSource(reference);
+          if (stored.success && stored.data?.source === 'bundled')
+            child = { owner: { type: 'system' } };
+        }
+        await assertPipelineContext(child, target?.projectId, executionContext);
+        if (!parent)
+          throw new Error('Workflow unavailable (unknown-provenance)');
         await assertPipelineContext(parent, undefined, executionContext);
         const decision = validateDependencyGraph(
           effectivePipelineOwner(parent),
-          [{ owner: effectivePipelineOwner({ owner }), available: true }],
+          [{ owner: effectivePipelineOwner(child), available: true }],
         );
         if (!decision.allow)
           throw new Error(`Workflow unavailable (${decision.reason})`);
-        return target ? undefined : resolveStoredChildFile(file.filePath);
-      }
-      const shared = parseSharedPipelineLocalId(reference);
-      if (!shared && !getStoredPipelinePathWithSource(reference).success)
+        if (target) return undefined;
+        if (
+          !shared &&
+          getStoredPipelinePathWithSource(reference).data?.source === 'user'
+        )
+          return resolveReadyUserChild(reference);
+        if (detail) {
+          return {
+            pipeline: parsePipelineText(detail.rawPipeline),
+            pipelineId: reference,
+          };
+        }
         return undefined;
-      // A child pipeline aimed at a project is admitted there (CAN-6237); an
-      // untargeted child names no workspace at this hook.
-      if (shared)
-        await assertOrganizationPipelineAllowed(
-          target?.projectId,
-          shared.remoteId,
-        );
-      const detail = shared
-        ? await (executionContext !== undefined
-            ? getSharedPipelineForExecutionContext(shared.remoteId)
-            : getSharedPipeline(shared.remoteId))
-        : undefined;
-      let child: ResourceContextInput['resource'] = detail
-        ? { owner: detail.owner }
-        : await readStoredPipelineContext(reference, executionContext);
-      if (!shared && !child.provenance) {
-        const stored = getStoredPipelinePathWithSource(reference);
-        if (stored.success && stored.data?.source === 'bundled')
-          child = { owner: { type: 'system' } };
-      }
-      await assertPipelineContext(child, target?.projectId, executionContext);
-      if (!parent) throw new Error('Workflow unavailable (unknown-provenance)');
-      await assertPipelineContext(parent, undefined, executionContext);
-      const decision = validateDependencyGraph(effectivePipelineOwner(parent), [
-        { owner: effectivePipelineOwner(child), available: true },
-      ]);
-      if (!decision.allow)
-        throw new Error(`Workflow unavailable (${decision.reason})`);
-      if (target) return undefined;
-      if (
-        !shared &&
-        getStoredPipelinePathWithSource(reference).data?.source === 'user'
-      )
-        return resolveReadyUserChild(reference);
-      if (detail) {
-        return {
-          pipeline: parsePipelineText(detail.rawPipeline),
-          pipelineId: reference,
-        };
-      }
-      return undefined;
+      })();
+      // CAN-9910: a rollback can have held the child since the resolver read
+      // it, or during this pass's authorization: check again last.
+      if (target) await assertChildNotHeldByRollback(reference);
+      return resolved;
+    },
+    // CAN-9910: checked last at child start and resume, after the target
+    // hook and the parent step's patch, so a rollback hold taken meanwhile
+    // still refuses the child.
+    assertChildPipelineStart: async (id, preferenceLocator) => {
+      const ids = await childHoldIds(id, preferenceLocator);
+      if (childHoldIdsByRef.size >= 256) childHoldIdsByRef.clear();
+      childHoldIdsByRef.set(childHoldKey(id, preferenceLocator), ids);
+      for (const held of ids) await assertChildNotHeldByRollback(held);
+    },
+    // The synchronous last check, inside the executor right before the
+    // child's start or resume commits, over the IDs resolved just before.
+    assertChildPipelineStartNow: (id, preferenceLocator) => {
+      for (const held of childHoldIdsByRef.get(
+        childHoldKey(id, preferenceLocator),
+      ) ?? [id])
+        assertWorkflowRunNotHeldNow(held);
     },
     executionsDir: path.join(getDataDir(), 'pipeline-executions'),
     tempRootDir: path.join(os.tmpdir(), 'canopy-exec'),

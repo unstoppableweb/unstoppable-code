@@ -1,5 +1,12 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
+import {
+  captureDaemonDryRunEvidence,
+  closeCanopy,
+  launchCanopy,
+} from './launchCanopy.mjs';
+import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
 
 /**
  * The E2E override snapshot hides Bots, and the suite defaults do not pin
@@ -225,6 +232,235 @@ test('an open live share replaces the page, the Orchestrator page included', asy
     await page.getByTestId('sidebar-bot-app_advisor').click();
     await expect(share).toHaveCount(0, { timeout: 15_000 });
     await expect(slot).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * Records, from the Orchestrator page's first DOM on, each distinct state its
+ * chat passes through: the Bot's empty-state card, the prompt, the starting
+ * status and the live work header. Hooked in main before the page exists, so
+ * a cold open is seen from its start.
+ */
+function recordOrchestratorFrames(electronApp, prompt) {
+  return electronApp.evaluate(({ app }, text) => {
+    app.on('web-contents-created', (_event, contents) => {
+      contents.on('dom-ready', () => {
+        if (!contents.getURL().includes('app-advisor')) return;
+        void contents.executeJavaScript(`(() => {
+          const prompt = ${JSON.stringify(text)};
+          const states = (window.__orchestratorFrames = []);
+          const read = () => ({
+            card: !!document.querySelector('[data-testid="bot-empty-state"]'),
+            prompt: document.body.innerText.includes(prompt),
+            starting: !!document.querySelector('[data-testid="turn-starting-status"]'),
+            // "Working for 0s" while the turn runs, "Worked for 1s" once done.
+            header: (document.querySelector('[data-testid="turn-work-header"]')
+              ?.textContent ?? '').trim().split(' ')[0],
+          });
+          const note = () => {
+            const state = read();
+            const last = states[states.length - 1];
+            if (!last || JSON.stringify(last) !== JSON.stringify(state)) states.push(state);
+          };
+          new MutationObserver(note).observe(document, {
+            subtree: true, childList: true, characterData: true, attributes: true,
+          });
+          note();
+        })()`);
+      });
+    });
+  }, prompt);
+}
+
+/**
+ * A quick prompt, as the end of onboarding sends the first job (CAN-10444),
+ * opens the Orchestrator docked on a new chat that shows the prompt from its
+ * first frame: never the Bot's empty-state card while the tab commits, and a
+ * starting turn that only moves forward, never back from Working to
+ * Starting….
+ */
+test('a quick prompt opens the docked Orchestrator on its prompt, without a flicker', async () => {
+  test.setTimeout(180_000);
+  const { electronApp, userDataDir } = await withBundledBinaryOverridesScrubbed(
+    () => launchCanopy({ env: BOTS_ON_ENV }),
+  );
+  try {
+    const page = await electronApp.firstWindow();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByTestId('app-sidebar')).toBeVisible();
+
+    const prompt = 'What is 5 + 3?';
+    await recordOrchestratorFrames(electronApp, prompt);
+    await page.evaluate(
+      (text) =>
+        window.api.appAdvisor.openWindow({
+          botId: 'app_advisor',
+          layout: 'docked',
+          focus: true,
+          focusComposer: true,
+          quickPrompt: text,
+          quickPromptChatId: crypto.randomUUID(),
+          quickPromptUserMessageId: crypto.randomUUID(),
+        }),
+      prompt,
+    );
+
+    let advisor;
+    await expect
+      .poll(
+        () => {
+          advisor = electronApp
+            .windows()
+            .find((window) => window.url().includes('app-advisor'));
+          return advisor !== undefined;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(true);
+    const readFrames = () =>
+      advisor.evaluate(() => window.__orchestratorFrames ?? null);
+    // The turn runs against the suite's mock model and finishes: the flicker
+    // this guards happens between the open and the turn's first output.
+    await expect
+      .poll(
+        async () => {
+          const seen = (await readFrames()) ?? [];
+          return seen.some((frame) => frame.header === 'Worked');
+        },
+        { timeout: 120_000 },
+      )
+      .toBe(true);
+
+    const frames = await readFrames();
+    // The sequence, for a failure's report.
+    console.log(`Orchestrator frames: ${JSON.stringify(frames)}`);
+    expect(frames.some((frame) => frame.prompt)).toBe(true);
+    // The new chat never paints as an empty Bot chat.
+    expect(frames.filter((frame) => frame.card)).toEqual([]);
+    // Once the turn shows as working, it never goes back to Starting….
+    const working = frames.findIndex((frame) => frame.header === 'Working');
+    expect(working).toBeGreaterThanOrEqual(0);
+    expect(frames.slice(working).filter((frame) => frame.starting)).toEqual([]);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * Quit after a layout change in the Orchestrator's page exits at once
+ * (CAN-10658). The page lives in a view, not in its window's own page, which
+ * never loads: the quit-time panel-layout flush must ask the view, so it
+ * confirms the change instead of waiting out a page that never answers and
+ * holding Quit behind the unsaved-layout prompt. The change itself reaches
+ * disk before the app exits.
+ */
+test('Quit after a layout change in the Orchestrator page exits without a prompt', async () => {
+  test.setTimeout(120_000);
+  const { electronApp, userDataDir } = await launchCanopy({
+    env: BOTS_ON_ENV,
+  });
+  try {
+    const page = await electronApp.firstWindow();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByTestId('app-sidebar')).toBeVisible();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
+    await expect(page.getByTestId('app-advisor-dock-slot')).toBeVisible({
+      timeout: 30_000,
+    });
+    let advisor;
+    await expect
+      .poll(
+        () => {
+          advisor = electronApp
+            .windows()
+            .find((window) => window.url().includes('app-advisor'));
+          return advisor !== undefined;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(true);
+
+    // A normal layout change: a new chat tab beside the Primary chat.
+    const chatTabIds = () =>
+      advisor
+        .locator('[data-testid^="panel-tab-panel-chat-"]')
+        .evaluateAll((nodes) =>
+          nodes
+            .map((node) => node.getAttribute('data-testid') ?? '')
+            .filter((id) => !id.includes('panel-tab-close'))
+            .map((id) => id.replace('panel-tab-panel-chat-', '')),
+        );
+    await expect
+      .poll(async () => (await chatTabIds()).length, { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    const before = new Set(await chatTabIds());
+    await advisor.getByTestId('panel-add-tab-group-chat').click();
+    await advisor.getByTestId('panel-add-menu-item-new-chat').click();
+    let created = null;
+    await expect
+      .poll(async () => {
+        created = (await chatTabIds()).find((id) => !before.has(id)) ?? null;
+        return created;
+      })
+      .not.toBeNull();
+
+    // Any message box from here on is the quit prompt: record it and leave
+    // it unanswered, as a person who walked away would.
+    await electronApp.evaluate(({ dialog }) => {
+      globalThis.__quitPrompts = [];
+      const record = (...args) => {
+        const options = args[args.length - 1];
+        globalThis.__quitPrompts.push(String(options?.message ?? ''));
+        return new Promise(() => undefined);
+      };
+      dialog.showMessageBox = record;
+    });
+    // This spec ends the app itself, so it records the daemon evidence first.
+    await captureDaemonDryRunEvidence(electronApp);
+    const exited = new Promise((resolve) => {
+      electronApp.once('close', () => resolve('exited'));
+    });
+    await electronApp
+      .evaluate(({ app }) => {
+        app.quit();
+      })
+      .catch(() => undefined);
+    let settled = false;
+    const prompted = (async () => {
+      while (!settled) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const prompts = await electronApp
+          .evaluate(() => globalThis.__quitPrompts ?? [])
+          .catch(() => []);
+        if (prompts.length > 0) return `prompted: ${prompts.join(' | ')}`;
+      }
+      return 'settled';
+    })();
+    let stillRunningTimer;
+    const stillRunning = new Promise((resolve) => {
+      stillRunningTimer = setTimeout(() => resolve('still running'), 60_000);
+    });
+    const outcome = await Promise.race([exited, prompted, stillRunning]);
+    settled = true;
+    clearTimeout(stillRunningTimer);
+    expect(outcome).toBe('exited');
+
+    // The default Bot's Primary chat layout: core-daemon writes it under the
+    // app-managed container, `<data>/app-workspaces/<workspace>/worktree-data/
+    // <worktree>/panel-layout.json` (buildWorktreeTarget in
+    // packages/core-runtime/src/node/panels/daemon-panel-layout.ts).
+    const layoutPath = path.join(
+      userDataDir,
+      'app-workspaces',
+      'app-advisor',
+      'worktree-data',
+      'home',
+      'panel-layout.json',
+    );
+    expect(existsSync(layoutPath)).toBe(true);
+    expect(readFileSync(layoutPath, 'utf8')).toContain(created);
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

@@ -1,11 +1,19 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type ChatTabPluginSelections,
+  type SidebarItem,
+} from '@canopy/desktop-shared/types';
 import type {
   CoreWorkspaceBaselineFileIndexGetResult,
   CoreWorkspaceCoworkFileIndexGetResult,
+  CoreWorkspaceHomeEnvironmentDiscoverParams,
+  CoreWorkspaceHomeEnvironmentDiscoverResult,
   CoreWorkspaceProjectFactsReadResult,
   CoreWorkspaceSettingsGetResult,
+  CoreWorkspaceWorktreeEnvironmentDiscoverParams,
+  CoreWorkspaceWorktreeEnvironmentDiscoverResult,
   WorkerGitRepoShadowEnsureResult,
   WorkerGitRepoShadowPurpose,
 } from '@canopy/protocol/canopy-core';
@@ -143,6 +151,148 @@ export function readLocalProjectFactsInDaemon(
         { workspaceIds: [...workspaceIds] },
         { signal },
       ),
+    false,
+    requestSignal,
+  );
+}
+
+function toWireDiscoveryPluginSelections(
+  selections: ChatTabPluginSelections | undefined,
+): CoreWorkspaceHomeEnvironmentDiscoverParams['pluginSelections'] {
+  if (!selections) return undefined;
+  return {
+    collectionIds: [...(selections.collectionIds ?? [])],
+    ...(selections.bundleIds ? { bundleIds: [...selections.bundleIds] } : {}),
+    skillRefs: [...(selections.skillRefs ?? [])],
+    pluginRefs: [...(selections.pluginRefs ?? [])],
+    ...(selections.mcpServerRefs
+      ? { mcpServerRefs: [...selections.mcpServerRefs] }
+      : {}),
+    ...(selections.mcpHttpAuthPreferences
+      ? { mcpHttpAuthPreferences: [...selections.mcpHttpAuthPreferences] }
+      : {}),
+    ...(selections.unresolvedCapabilities
+      ? { unresolvedCapabilities: [...selections.unresolvedCapabilities] }
+      : {}),
+  };
+}
+
+/**
+ * Discovery reads a chat's plugin selection layers through main's answer to
+ * the daemon's `owner.catalog.mainFacts` (CAN-9911). Register that answer and
+ * open the owner subscription that delivers it before the first discovery,
+ * which can precede any catalog route call; without them the daemon refuses
+ * every selection read. A subscription that can't open fails nothing here:
+ * the daemon then refuses the selection read itself, and its own answer
+ * (including any other refusal) reaches the caller unchanged.
+ */
+async function answerDiscoveryCatalogFacts(): Promise<void> {
+  const [
+    { registerDaemonCatalogOwnerHandler },
+    { ensureDaemonPipelineOwnerSettlement },
+  ] = await Promise.all([
+    import('./daemon-catalog-selection-route'),
+    import('../pipelines/daemon-pipeline-owner'),
+  ]);
+  registerDaemonCatalogOwnerHandler();
+  await ensureDaemonPipelineOwnerSettlement().catch(() => undefined);
+}
+
+/**
+ * `home:discover-environment` (CAN-9912): core-daemon resolves the target
+ * working directory, owns the 5-minute TTL cache, ensures baseline shadows
+ * when needed, and runs Claude/Codex provider discovery. Nothing spawns in
+ * Electron main.
+ */
+export function discoverHomeEnvironmentInDaemon(
+  params: {
+    readonly workspaceId: string;
+    readonly target: CoreWorkspaceHomeEnvironmentDiscoverParams['target'];
+    readonly providerType?: 'claude' | 'codex';
+    readonly pluginSelections?: ChatTabPluginSelections;
+    readonly force?: boolean;
+  },
+  requestSignal?: AbortSignal,
+): Promise<CoreWorkspaceHomeEnvironmentDiscoverResult> {
+  const wirePluginSelections = toWireDiscoveryPluginSelections(
+    params.pluginSelections,
+  );
+  const wireParams: CoreWorkspaceHomeEnvironmentDiscoverParams = {
+    workspaceId: params.workspaceId,
+    target: params.target,
+    ...(params.providerType !== undefined && {
+      providerType: params.providerType,
+    }),
+    ...(wirePluginSelections !== undefined && {
+      pluginSelections: wirePluginSelections,
+    }),
+    ...(params.force !== undefined && { force: params.force }),
+  };
+  return sendShadow(
+    'core.workspace.homeEnvironment.discover',
+    // After sendStrict's abort, selection and latch guards.
+    async (client, _authorityId, signal) => {
+      await answerDiscoveryCatalogFacts();
+      return client.query(
+        'core.workspace.homeEnvironment.discover',
+        wireParams,
+        {
+          signal,
+        },
+      );
+    },
+    false,
+    requestSignal,
+  );
+}
+
+/**
+ * `worktree:discover` and `runProviderDiscovery` (CAN-9912): core-daemon
+ * resolves the worktree/Bot/App Advisor scope and runs Claude/Codex/Ollama
+ * provider discovery; it writes nothing. The caller records a worktree-level
+ * result in the worktree's discovery sidecar. Nothing spawns in Electron main.
+ */
+export function discoverWorktreeEnvironmentInDaemon(
+  params: {
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+    readonly chatId?: string;
+    readonly providerType?: 'claude' | 'codex' | 'ollama';
+    readonly selectedRepoId?: string;
+    readonly pluginSelections?: ChatTabPluginSelections;
+  },
+  requestSignal?: AbortSignal,
+): Promise<CoreWorkspaceWorktreeEnvironmentDiscoverResult> {
+  const wirePluginSelections = toWireDiscoveryPluginSelections(
+    params.pluginSelections,
+  );
+  const wireParams: CoreWorkspaceWorktreeEnvironmentDiscoverParams = {
+    workspaceId: params.workspaceId,
+    worktreeId: params.worktreeId,
+    ...(params.chatId !== undefined && { chatId: params.chatId }),
+    ...(params.providerType !== undefined && {
+      providerType: params.providerType,
+    }),
+    ...(params.selectedRepoId !== undefined && {
+      selectedRepoId: params.selectedRepoId,
+    }),
+    ...(wirePluginSelections !== undefined && {
+      pluginSelections: wirePluginSelections,
+    }),
+  };
+  return sendShadow(
+    'core.workspace.worktreeEnvironment.discover',
+    // After sendStrict's abort, selection and latch guards.
+    async (client, _authorityId, signal) => {
+      await answerDiscoveryCatalogFacts();
+      return client.query(
+        'core.workspace.worktreeEnvironment.discover',
+        wireParams,
+        {
+          signal,
+        },
+      );
+    },
     false,
     requestSignal,
   );

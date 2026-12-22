@@ -27,7 +27,13 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
+import type {
+  CoreChatHistoryArchiveGetParams,
+  CoreChatHistoryArchiveGetResult,
+} from '@canopy/protocol/canopy-core/core/chat/history-archive';
 import { isPersistedChatTab } from '../lib/chat-tabs-reader';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import { daemonSession, resolveChatStateReadRoute } from './daemon-chat-route';
 import { refuseUnservedChatReader } from './daemon-routable-caller';
 
@@ -222,6 +228,20 @@ export function routesBotChatRead(projectId: string): boolean {
   );
 }
 
+/**
+ * CAN-9908: on a daemon-owned build every Cowork project's history list is
+ * served by core-daemon, not only a Bot's: main builds no chat state there,
+ * so its own archive read would refuse as daemon_owned.
+ */
+export function routesCoworkHistoryRead(projectId: string): boolean {
+  return (
+    !isChatStateConstructionAdmitted() &&
+    isValidId(projectId) &&
+    selectAgentHostRoute() === 'daemon' &&
+    DAEMON_CHAT_ARCHIVE_GET_PLATFORMS[hostPlatformOperatingSystem()] === true
+  );
+}
+
 export async function listBotHistoryOnDaemon(
   params: CanopyQueryParams<'core.chat.history.list'>,
 ): Promise<CanopyQueryResult<'core.chat.history.list'>> {
@@ -271,4 +291,101 @@ export async function listChatArchivesOnDaemon(
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
+}
+
+/**
+ * CAN-6995 (boss ruling 2b, option B): where a legacy standalone archive
+ * (`chat-history/{chatId}`) is read and migrated. Under the daemon agent
+ * host route every platform sends `core.chat.history.archive.get` to
+ * core-daemon, which migrates an old-format archive lazily on first access
+ * and fails closed on a corrupt one. Electron main never opens that storage
+ * to write it, and never falls back to its own reader.
+ */
+export const DAEMON_CHAT_HISTORY_ARCHIVE_GET_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+
+/** Whether standalone archive reads go to core-daemon on this host. */
+export function routesStandaloneHistoryToDaemon(): boolean {
+  let platform: PlatformOperatingSystem;
+  try {
+    platform = hostPlatformOperatingSystem();
+  } catch {
+    return false;
+  }
+  return (
+    DAEMON_CHAT_HISTORY_ARCHIVE_GET_PLATFORMS[platform] === true &&
+    selectAgentHostRoute() === 'daemon'
+  );
+}
+
+/**
+ * `core.chat.history.archive.get` on Electron main's own daemon session. A
+ * daemon that was never reached throws typed; nothing falls back to main.
+ */
+export async function readStandaloneHistoryArchiveOnDaemon(
+  params: CoreChatHistoryArchiveGetParams,
+): Promise<CoreChatHistoryArchiveGetResult> {
+  try {
+    return await runAgentHostRead({
+      operation: 'core.chat.history.archive.get',
+      daemon: async (attempt) => {
+        const client = await daemonSession();
+        attempt.markReached();
+        return client.query('core.chat.history.archive.get', params);
+      },
+    });
+  } catch (error) {
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+}
+
+/**
+ * Has core-daemon migrate one legacy standalone archive, through the same
+ * read: its first access migrates the archive in the daemon. The five main
+ * readers (chat search twice, skill backfill, the chat state service's
+ * archive transcript and resume) reach it through `getStandaloneHistoryStorage`.
+ */
+export async function migrateStandaloneHistoryOnDaemon(
+  params: CoreChatHistoryArchiveGetParams,
+): Promise<void> {
+  await readStandaloneHistoryArchiveOnDaemon(params);
+}
+
+/**
+ * The daemon's read as the desktop `standalone-chat:read-archive` response:
+ * the portable tab with the display stand-ins the archive viewer expects. A
+ * tab that does not fit the viewer's contract fails closed.
+ */
+export function standaloneArchiveForDisplay(
+  result: CoreChatHistoryArchiveGetResult,
+): {
+  snapshot: {
+    version: 1;
+    projectId: string;
+    chatId: string;
+    archivedAt: string;
+    tab: PersistedChatTab;
+  } | null;
+  transcriptScope: CoreChatHistoryArchiveGetResult['transcriptScope'];
+  summary: string;
+  legacySummaryOnly: boolean;
+} {
+  const { snapshot, ...rest } = result;
+  if (!snapshot) return { snapshot: null, ...rest };
+  const tab = archivedTabForDisplay(snapshot.tab);
+  if (!tab)
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'core.chat.history.archive.get.invalidState',
+      message: 'The archived chat could not be loaded.',
+      retry: { kind: 'never' },
+    });
+  return { snapshot: { ...snapshot, tab }, ...rest };
 }

@@ -41,16 +41,18 @@ import {
   logMainProcessWarn,
 } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
+import { pluginWriteOutageError } from '../plugins/plugin-write-outage';
 import { syncDaemonCatalogToken } from '../plugins/plugin-catalog-store';
 
 /**
  * Electron main's `core.catalog.*` plugin/marketplace write route (CAN-3166 S9).
  * Routes all 12 write instructions, and the catalog install alias (CAN-9911
  * I3), on macOS, Linux, and Windows over main's proven
- * peer (`core.catalog.pluginWrite.local`). Validation/security refusals never fall
- * back; only pre-send unreachable/data-root mismatch, unadvertised ops on an
- * attached non-proven peer, `hostUnattached`, or a lapsed lease falls back in
- * process. Post-send lost connections throw `same_idempotency_key` unless the
+ * peer (`core.catalog.pluginWrite.local`).
+ * Session setup failures, another data folder and expired leases refuse
+ * before local execution. A preselection hand-back or explicit host decline
+ * still requires daemon admission at the service writer. A lost connection
+ * after sending throws `same_idempotency_key` unless the
  * session already declined `hostUnattached` for that same operation (CAN-9911
  * T06 D2: the daemon attaches hosts per operation). The harness install
  * writes (`installForHarnesses`, `retryHarnessInstall`,
@@ -64,10 +66,7 @@ export const DAEMON_PLUGIN_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-export type PluginWriteFallbackCode =
-  | 'data_root_mismatch'
-  | 'daemon_unreachable'
-  | 'daemon_declined';
+export type PluginWriteFallbackCode = 'daemon_declined';
 
 export interface DaemonPluginWriteClient {
   readonly instruction: ElectronDaemonClient['instruction'];
@@ -89,11 +88,7 @@ export interface DaemonPluginWriteRouteOptions {
   readonly unreachableReason?: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
-  readonly onFallback?: (
-    code: PluginWriteFallbackCode,
-    reason: string,
-    unreachable?: BackgroundServiceUnreachableReason,
-  ) => void;
+  readonly onFallback?: (code: PluginWriteFallbackCode, reason: string) => void;
   /**
    * Runs once a send reached the daemon, whatever it answered, before the
    * caller sees the outcome (never after a pre-effect decline). The daemon
@@ -143,7 +138,13 @@ export type RoutedOutcome<TDaemon, TInProcess> =
 type ProgressSink = (progress: CatalogMarketplaceOperationProgress) => void;
 
 type OpMethod<K extends PluginWriteOp> = <TInProcess>(
-  input: StripMeta<OpParams<K>>,
+  input: StripMeta<OpParams<K>> &
+    (K extends 'core.catalog.recommendedPlugins.apply'
+      ? {
+          readonly pluginDefaultsPreimage: string;
+          readonly expectedCloudAccountId?: string;
+        }
+      : unknown),
   inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
   /** Add and refresh only: the daemon's frames for this write's key. */
   onProgress?: ProgressSink,
@@ -168,9 +169,7 @@ export interface DaemonPluginWriteRoute {
 
 const owner = new AbortController();
 const IN_PROCESS = Symbol('in process');
-/** CAN-9913: the daemon serves another folder, not this data dir. */
-const OTHER_DATA_ROOT = Symbol('other data root');
-type InProcessSession = typeof IN_PROCESS | typeof OTHER_DATA_ROOT;
+type InProcessSession = typeof IN_PROCESS;
 const PROGRESS_STREAM = 'core.catalog.pluginMarketplace.progress';
 /** One relay for every routed add and refresh: main reads its refresh state. */
 export const marketplaceProgressRelay = new MarketplaceProgressRelay();
@@ -216,14 +215,7 @@ export function selectDaemonPluginWrites(): boolean {
 function defaultNoteFallback(
   code: PluginWriteFallbackCode,
   reason: string,
-  unreachable?: BackgroundServiceUnreachableReason,
 ): void {
-  if (unreachable !== undefined) {
-    getElectronDaemonHealth().noteFallback(
-      'catalog_plugin_writes',
-      unreachable,
-    );
-  }
   const log =
     reason === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached
       ? logMainProcessDebug
@@ -234,7 +226,7 @@ function defaultNoteFallback(
 async function defaultAskSession(
   /**
    * Whether a daemon on another spelling of this data folder still serves
-   * the write: the harness install writes, which have no in-process path.
+   * the write: harness installs and recommendation saves both require the daemon.
    */
   sameRootServes = false,
 ): Promise<DaemonPluginWriteClient | InProcessSession> {
@@ -247,16 +239,10 @@ async function defaultAskSession(
   }
   const dataDir = getDataDir();
   if (context.canonicalDataRoot !== dataDir) {
-    // CAN-9913: only another folder is an outage; another spelling of this
-    // one stays the untagged hand-back it was for every caller.
-    const same = await isSameDataRoot(context.canonicalDataRoot, dataDir);
-    if (!(same && sameRootServes)) {
-      defaultNoteFallback(
-        'data_root_mismatch',
-        same ? 'another data root spelling' : 'another data folder',
-      );
-      return same ? IN_PROCESS : OTHER_DATA_ROOT;
-    }
+    if (!(await isSameDataRoot(context.canonicalDataRoot, dataDir)))
+      throw pluginWriteOutageError('data_root_mismatch');
+    // Keep the existing hand-back for an alias of the same directory.
+    if (!sameRootServes) return IN_PROCESS;
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -363,7 +349,7 @@ export function createDaemonPluginWriteRoute(
   };
 
   async function acquireSession(
-    operation: string,
+    operation: PluginWriteOp,
     minimumRevision = CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS[operation] ??
       1,
   ): Promise<DaemonPluginWriteClient | InProcessFallback> {
@@ -381,16 +367,16 @@ export function createDaemonPluginWriteRoute(
     let client: DaemonPluginWriteClient | InProcessSession;
     try {
       client = await getSession(
-        NO_CATALOG_EFFECT.has(operation as PluginWriteOp),
+        NO_CATALOG_EFFECT.has(operation) ||
+          operation === 'core.catalog.recommendedPlugins.apply',
       );
     } catch (error) {
       const reason = getUnreachableReason(error);
       if (reason === null) throw error;
-      noteFallback('daemon_unreachable', reason, reason);
-      return outage(reason);
+      getElectronDaemonHealth().noteFallback('catalog_plugin_writes', reason);
+      throw pluginWriteOutageError(reason);
     }
     if (client === IN_PROCESS) return NOT_DECLINED;
-    if (client === OTHER_DATA_ROOT) return outage('data_root_mismatch');
     // A daemon before CAN-9911 refuses `origin`: those stay in process.
     if (
       !client.manifest.has('operations', operation) ||
@@ -459,6 +445,8 @@ export function createDaemonPluginWriteRoute(
       if (declined === null) await afterSend();
       if (payload !== null) {
         if (declined !== null) {
+          if (declined === 'not_found')
+            throw pluginWriteOutageError('lease_lapsed');
           const unattached =
             declined === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached;
           if (unattached) hostless.declined(client, operation);
@@ -474,11 +462,7 @@ export function createDaemonPluginWriteRoute(
           return {
             routed: false,
             result: await inProcess(
-              unattached
-                ? DAEMON_DECLINED
-                : declined === 'not_found'
-                  ? outage('lease_lapsed')
-                  : NOT_DECLINED,
+              unattached ? DAEMON_DECLINED : NOT_DECLINED,
             ),
           };
         }
@@ -572,8 +556,27 @@ export function createDaemonPluginWriteRoute(
         fb,
         ipcFailure,
       ),
-    applyRecommendedPlugins: (req, fb) =>
-      send('core.catalog.recommendedPlugins.apply', withMeta(req), fb),
+    applyRecommendedPlugins: (
+      { pluginDefaultsPreimage, expectedCloudAccountId, ...req },
+      fb,
+    ) => {
+      const prepared = withMeta(req);
+      return send(
+        'core.catalog.recommendedPlugins.apply',
+        {
+          ...prepared,
+          params: {
+            ...prepared.params,
+            _meta: {
+              ...prepared.params._meta,
+              pluginDefaultsPreimage,
+              ...(expectedCloudAccountId && { expectedCloudAccountId }),
+            },
+          },
+        },
+        fb,
+      );
+    },
     catalogInstall: (req, fb) =>
       send('core.catalog.plugin.install', withMeta(req), fb),
   };

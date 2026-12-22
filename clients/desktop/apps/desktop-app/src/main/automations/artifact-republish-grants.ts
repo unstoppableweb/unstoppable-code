@@ -66,7 +66,9 @@ export const DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS: ArtifactRepublishGrantDeps =
 /**
  * Actions whose runs can republish: the native chat automations and the
  * pipeline action a chat automation converts to. Orchestrator automations
- * (`app_advisor_prompt`) have no project chat to resolve a source in (A7).
+ * (`app_advisor_prompt`) have no project chat to resolve a source in (A7);
+ * a Bot keeps an artifact updated with a workflow schedule in its own home
+ * instead (CAN-10644, `bot-home-schedule.ts`).
  */
 const ELIGIBLE_ACTION_TYPES: ReadonlySet<string> = new Set([
   'worktree_prompt',

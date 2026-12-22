@@ -12,9 +12,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { BrowserWindow as ElectronBrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
   WORKSPACE_ROOT_REPO_ID,
+  type ConfigurationComposerAdvisorEnvironmentResponse,
   type WorkspaceType,
 } from '@canopy/desktop-shared/types';
 
@@ -38,6 +40,16 @@ jest.mock('../remote-control/host/bridge-window', () => ({
     mockBridgeMayCommit === undefined
       ? undefined
       : () => mockBridgeMayCommit === true,
+}));
+// CAN-9912: a worktree-level discovery is recorded by main's worktree list
+// writer (the discovery sidecar), never by the daemon query.
+const mockRecordWorktreeDiscovery = jest.fn<Promise<unknown>, [unknown]>(() =>
+  Promise.resolve({ status: 'recorded' }),
+);
+jest.mock('../lib/worktree-repair', () => ({
+  ...jest.requireActual<object>('../lib/worktree-repair'),
+  recordWorktreeDiscovery: (record: unknown): Promise<unknown> =>
+    mockRecordWorktreeDiscovery(record),
 }));
 import { createBranchAndCheckout, runGitStatusCoalesced } from '../lib/git';
 import * as gitExecutable from '../lib/git-executable';
@@ -98,6 +110,7 @@ import { markUnreachable } from '../canopy-runtime/electron-daemon-connection';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import * as fileSystemListing from '../lib/file-system-listing';
 import * as filesService from '../services/files-service';
+import * as appAdvisorRoute from '../lib/daemon-app-advisor-route';
 import { buildFileGlobMatcher } from '../lib/file-glob-matcher';
 import { listIgnoredPathEntries } from '../lib/git';
 import {
@@ -270,6 +283,123 @@ function baselineIndexHandler(
     });
   };
 }
+function homeDiscoveryHandlers(
+  config: () => unknown,
+  ensure: (scope: { workspaceId: string; repoId?: string }) => Promise<unknown>,
+): {
+  home: (params: object, caller?: CanopyCallerDescriptor) => Promise<unknown>;
+  worktree: (
+    params: object,
+    caller?: CanopyCallerDescriptor,
+  ) => Promise<unknown>;
+} {
+  let handlers:
+    | {
+        discoverHomeEnvironment: (
+          params: object,
+          context: object,
+        ) => Promise<unknown>;
+        discoverWorktreeEnvironment: (
+          params: object,
+          context: object,
+        ) => Promise<unknown>;
+      }
+    | undefined;
+  const recorded = (): RecordedConfig & { repos: [] } =>
+    ({ repos: [], ...(config() as RecordedConfig) }) as never;
+  const peerCaller: CanopyCallerDescriptor = {
+    ...daemonIndexCaller,
+    dispatchTagPrincipal: 'local-desktop',
+  };
+  const ensureHandlers = (): NonNullable<typeof handlers> => {
+    handlers ??= jest
+      .requireActual<{
+        createHomeEnvironmentDiscoveryHandlers: (ports: object) => {
+          discoverHomeEnvironment: (
+            params: object,
+            context: object,
+          ) => Promise<unknown>;
+          discoverWorktreeEnvironment: (
+            params: object,
+            context: object,
+          ) => Promise<unknown>;
+        };
+      }>('@canopy/core-runtime/node/workspace/home-environment-discover')
+      .createHomeEnvironmentDiscoveryHandlers({
+        guardBotEntry: () => Promise.resolve(),
+        ensureAppAdvisorHomeScaffold: () => Promise.resolve(),
+        resolveBotWorktreeCwd: () => Promise.resolve(root),
+        resolveWorktreeCwd: () => Promise.resolve(root),
+        isWorktreeAvailable: () => Promise.resolve(true),
+        resolveCoworkRoot: () => Promise.resolve(root),
+        resolveBaselineConfig: () => Promise.resolve(recorded()),
+        referenceRoot: (configured: string) =>
+          Promise.resolve().then(() => {
+            try {
+              return join(
+                configured,
+                git(configured, ['rev-parse', '--git-common-dir']),
+                '..',
+              );
+            } catch {
+              return configured;
+            }
+          }),
+        probeOrigin: (scope: { repoId?: string }) => {
+          const cfg = recorded() as RecordedConfig;
+          const repoPath =
+            scope.repoId === undefined
+              ? (cfg.repoPath ?? cfg.sourceRepoPath ?? '')
+              : (cfg.repos?.find(({ id }) => id === scope.repoId)?.repoPath ??
+                '');
+          try {
+            git(repoPath, ['rev-parse', '--git-dir']);
+          } catch {
+            return Promise.resolve('notRepository');
+          }
+          try {
+            git(repoPath, ['config', '--get', 'remote.origin.url']);
+            return Promise.resolve('present');
+          } catch {
+            return Promise.resolve('absent');
+          }
+        },
+        ensureShadow: ensure,
+        checkWorkingDirectory: () => Promise.resolve(true),
+        computeDefaultsRevision: () => Promise.resolve('rev-0'),
+        discoverProvider: ({ providerType }: { providerType: string }) =>
+          Promise.resolve({
+            slashCommands: [
+              {
+                name: 'daemon-cmd',
+                description: 'Discovered on core-daemon',
+              },
+            ],
+            mcpServers: [],
+            discoveredAt: new Date().toISOString(),
+            providerType,
+          }),
+      });
+    return handlers;
+  };
+  return {
+    home: (params, caller = peerCaller) =>
+      ensureHandlers().discoverHomeEnvironment(params, {
+        requestId: 'golden-home-discover',
+        caller,
+        metadata: {},
+        signal: new AbortController().signal,
+      }),
+    worktree: (params, caller = peerCaller) =>
+      ensureHandlers().discoverWorktreeEnvironment(params, {
+        requestId: 'golden-worktree-discover',
+        caller,
+        metadata: {},
+        signal: new AbortController().signal,
+      }),
+  };
+}
+
 /** Desktop main's baseline walk of `path`, as develop answered it. */
 async function developBaselineFiles(
   path: string,
@@ -476,12 +606,7 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
     purpose: string;
   }
   let recorded: unknown = {};
-  // Provider discovery is L3's; only the baseline's checkout is pinned here.
-  let providerDiscovery: jest.SpyInstance | undefined;
   beforeAll(() => {
-    providerDiscovery = jest
-      .spyOn(worktreeDiscovery, 'runProviderDiscovery')
-      .mockResolvedValue(null);
     registerHomeSurfaceHandlers({
       // The recorded config main's W5 read would return.
       dispatcher: {
@@ -498,7 +623,6 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
       resolveCaller: (event) => Reflect.get(event, 'caller') as never,
     });
   });
-  afterAll(() => providerDiscovery?.mockRestore());
   /** A repository with an origin, so its baseline needs a shadow. */
   function originRepository(): { path: string; checkout: string } {
     const path = repository();
@@ -529,30 +653,38 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
     // CAN-9912 G3: the baseline file index is the daemon's query; its
     // shadow ensures are the daemon's own, recorded in `sent` as before.
     const queried: object[] = [];
-    const ensure = (scope: Sent['scope']): Promise<unknown> => {
-      sent.push({
-        name: 'worker.git.checkout.repoShadow.ensure',
-        scope,
-        purpose: 'index',
-      });
-      const refusal = daemon.refuse?.(scope.repoId);
-      if (refusal) return Promise.reject(new CanopyOperationError(refusal));
-      return Promise.resolve({
-        outcome: 'ready',
-        checkoutPath: checkouts[scope.repoId ?? ''],
-        defaultBranch: 'main',
-        lastSyncAt: new Date().toISOString(),
-      });
-    };
+    const ensureWithPurpose =
+      (purpose: 'index' | 'discovery') =>
+      (scope: Sent['scope']): Promise<unknown> => {
+        sent.push({
+          name: 'worker.git.checkout.repoShadow.ensure',
+          scope,
+          purpose,
+        });
+        const refusal = daemon.refuse?.(scope.repoId);
+        if (refusal) return Promise.reject(new CanopyOperationError(refusal));
+        return Promise.resolve({
+          outcome: 'ready',
+          checkoutPath: checkouts[scope.repoId ?? ''],
+          defaultBranch: 'main',
+          lastSyncAt: new Date().toISOString(),
+        });
+      };
     const daemonIndex = baselineIndexHandler(
       () => recorded,
-      ensure,
+      ensureWithPurpose('index'),
       undefined,
       daemon.pageFiles === undefined ? {} : { pageFiles: daemon.pageFiles },
+    );
+    const daemonDiscovery = homeDiscoveryHandlers(
+      () => recorded,
+      ensureWithPurpose('discovery'),
     );
     const queries: Record<string, (params: object) => Promise<unknown>> = {
       'core.workspace.baselineFileIndex.get': daemonIndex,
       'core.workspace.coworkFileIndex.get': coworkIndexHandler(daemon),
+      'core.workspace.homeEnvironment.discover': daemonDiscovery.home,
+      'core.workspace.worktreeEnvironment.discover': daemonDiscovery.worktree,
     };
     const client = {
       query: async (
@@ -725,9 +857,12 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
           },
         ],
       });
-      // G3: each index is one daemon query; its ensures are the daemon's.
+      // G3 + CAN-9912: each discovery and file index is one daemon query; its
+      // shadow ensures are the daemon's own.
       expect(queried).toEqual([
+        { workspaceId: id, target: baseline },
         { workspaceId: id },
+        { workspaceId: id, target: { kind: 'baseline', repoId: 'child' } },
         { workspaceId: id, repoId: 'child' },
       ]);
       noInProcessShadow();
@@ -876,7 +1011,10 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
         multi.restore();
       }
       expect(multi.queried).toEqual([{ workspaceId: id }]);
-      expect(r3.queried).toEqual([{ workspaceId: id }]);
+      expect(r3.queried).toEqual([
+        { workspaceId: id, target: baseline },
+        { workspaceId: id },
+      ]);
       expect(
         (
           index as { repos: { repoId: string; absolutePath: string }[] }
@@ -894,16 +1032,23 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
     }
   });
 
-  // G3 (Ruling 08:12 Q7, moved from G2b): a local-only baseline's index is
-  // the daemon's too, so it is admitted like any baseline; discovery of a
-  // local-only checkout still needs no shadow leg.
-  it('serves a local-only baseline index from the daemon after admission, sending no shadow', async () => {
+  // G3 + CAN-9912: both a local-only baseline's discovery and index are the
+  // daemon's, so both are admitted like any baseline and need no shadow leg.
+  it('serves a local-only baseline discovery and index from the daemon after admission, sending no shadow', async () => {
     const path = repository();
     const id = workspace;
     record(id, { type: 'single-repo', repoPath: path, repos: [] });
     const { sent, queried, restore } = fakeDaemon({}, {});
     try {
-      await expect(discover(bridge, 8, id)).resolves.toBeDefined();
+      await expect(discover(bridge, 7, id)).resolves.toMatchObject({
+        discovery: {
+          slashCommands: [{ name: 'daemon-cmd' }],
+          providerType: 'claude',
+        },
+      });
+      await expect(discover(bridge, 8, id)).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
       await expect(fileIndex(bridge, 7, id)).resolves.toEqual({
         repos: [
           {
@@ -922,9 +1067,15 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
       restore();
     }
     expect(sent).toEqual([]);
-    expect(queried).toEqual([{ workspaceId: id }]);
+    expect(queried).toEqual([
+      { workspaceId: id, target: baseline },
+      { workspaceId: id },
+    ]);
     const latched = fakeDaemon({ latched: true }, {});
     try {
+      await expect(discover(window, 7, id)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
       await expect(fileIndex(window, 7, id)).rejects.toMatchObject({
         payload: { kind: 'unavailable' },
       });
@@ -932,6 +1083,243 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
       latched.restore();
     }
     expect(latched.queried).toEqual([]);
+  });
+
+  // CAN-9912: worktree:discover and runProviderDiscovery route through
+  // core-daemon (`core.workspace.worktreeEnvironment.discover`) with zero
+  // Electron-main provider spawning and fail closed when the daemon is latched.
+  it('routes worktree:discover and runProviderDiscovery through core.workspace.worktreeEnvironment.discover and fails closed when latched', async () => {
+    const emitted: unknown[] = [];
+    const fakeWindow = {
+      isDestroyed: (): boolean => false,
+      webContents: {
+        isDestroyed: (): boolean => false,
+        isCrashed: (): boolean => false,
+        mainFrame: {
+          isDestroyed: (): boolean => false,
+          detached: false,
+        },
+        send: (_channel: string, payload: unknown): void => {
+          emitted.push(payload);
+        },
+      },
+    };
+    worktreeDiscovery.registerWorktreeDiscoveryHandlers(
+      () => fakeWindow as never,
+    );
+    const ipcHandler = mockHandlers.get(IPC_CHANNELS.worktreeDiscover);
+    expect(ipcHandler).toBeDefined();
+    if (!ipcHandler) throw new Error('missing worktree:discover handler');
+
+    const { queried, restore } = fakeDaemon({}, {});
+    const previousFromWebContents = Object.getOwnPropertyDescriptor(
+      ElectronBrowserWindow,
+      'fromWebContents',
+    );
+    Object.defineProperty(ElectronBrowserWindow, 'fromWebContents', {
+      configurable: true,
+      writable: true,
+      value: () => fakeWindow,
+    });
+    try {
+      const result = await worktreeDiscovery.runProviderDiscovery({
+        cwd: root,
+        providerType: 'codex',
+        projectId: workspace,
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+        signal: new AbortController().signal,
+      });
+      expect(result).toMatchObject({
+        slashCommands: [{ name: 'daemon-cmd' }],
+        providerType: 'codex',
+      });
+
+      await ipcHandler(
+        { sender: {} },
+        { projectId: workspace, worktreeId: 'wt-1', providerType: 'claude' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } finally {
+      if (previousFromWebContents) {
+        Object.defineProperty(
+          ElectronBrowserWindow,
+          'fromWebContents',
+          previousFromWebContents,
+        );
+      } else {
+        Reflect.deleteProperty(ElectronBrowserWindow, 'fromWebContents');
+      }
+      restore();
+    }
+    expect(queried).toEqual([
+      {
+        workspaceId: workspace,
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+        providerType: 'codex',
+      },
+      {
+        workspaceId: workspace,
+        worktreeId: 'wt-1',
+        providerType: 'claude',
+      },
+    ]);
+    // Only the worktree-level run is recorded, in main, without the Mod
+    // forecast; the chat-scoped run is not.
+    expect(mockRecordWorktreeDiscovery).toHaveBeenCalledTimes(1);
+    const recorded: unknown = mockRecordWorktreeDiscovery.mock.calls[0]?.[0];
+    expect(recorded).toMatchObject({
+      kind: 'environment',
+      workspaceId: workspace,
+      worktreeId: 'wt-1',
+      discovery: { slashCommands: [{ name: 'daemon-cmd' }] },
+    });
+    expect(recorded).not.toHaveProperty('discovery.skippedMods');
+    expect(emitted[emitted.length - 1]).toMatchObject({
+      projectId: workspace,
+      worktreeId: 'wt-1',
+      discovery: {
+        slashCommands: [
+          { name: 'daemon-cmd', description: 'Discovered on core-daemon' },
+        ],
+        providerType: 'claude',
+      },
+    });
+    const latched = fakeDaemon({ latched: true }, {});
+    try {
+      await expect(
+        worktreeDiscovery.runProviderDiscovery({
+          cwd: root,
+          providerType: 'claude',
+          projectId: workspace,
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+    } finally {
+      latched.restore();
+    }
+    expect(latched.queried).toEqual([]);
+  });
+
+  // CAN-9909: configuration-composer:advisor-environment joins the daemon
+  // scaffold, the daemon discovery and the daemon's Orchestrator home index;
+  // Electron main walks and spawns nothing.
+  it('serves configuration-composer:advisor-environment from core-daemon only', async () => {
+    const handler = mockHandlers.get(
+      IPC_CHANNELS.configurationComposerAdvisorEnvironment,
+    );
+    expect(handler).toBeDefined();
+    if (!handler) throw new Error('missing advisor environment handler');
+    const walk = jest.spyOn(filesService, 'buildFileIndexes');
+    const pages: (string | undefined)[] = [];
+    let scaffolds = 0;
+    const file = (
+      name: string,
+    ): {
+      relativePath: string;
+      filename: string;
+      absolutePath: string;
+      isIgnored: boolean;
+    } => ({
+      relativePath: name,
+      filename: name,
+      absolutePath: join(root, name),
+      isIgnored: false,
+    });
+    const page = (
+      names: string[],
+      nextCursor: string | null,
+    ): Awaited<
+      ReturnType<
+        appAdvisorRoute.DaemonAppAdvisorWorkspaceSender['readFileIndex']
+      >
+    > => ({
+      repos: [
+        {
+          repoId: 'app-advisor',
+          repoName: 'app-advisor',
+          absolutePath: root,
+          rootKind: 'git-repo',
+          truncated: false,
+          files: names.map(file),
+        },
+      ],
+      nextCursor,
+    });
+    const unused = (): Promise<never> =>
+      Promise.reject(new Error('not part of this flow'));
+    // The App Advisor proven-peer sender: `core.appAdvisor.instructions.scaffold`
+    // and `core.appAdvisor.fileIndex.get` on core-daemon.
+    appAdvisorRoute.setDaemonAppAdvisorWorkspaceSenderForTests({
+      scaffold: () => {
+        scaffolds += 1;
+        return Promise.resolve();
+      },
+      loadInstructions: unused,
+      saveInstructions: unused,
+      loadSettings: unused,
+      viewSettings: unused,
+      readSettings: unused,
+      saveSettings: unused,
+      readFileIndex: (cursor) => {
+        pages.push(cursor);
+        return Promise.resolve(
+          cursor === undefined
+            ? page(['AGENTS.md'], 'page-2')
+            : page(['notes/plan.md'], null),
+        );
+      },
+    });
+    const { queried, restore } = fakeDaemon({}, {});
+    try {
+      const withProvider = (await handler(
+        {},
+        { providerType: 'codex' },
+      )) as ConfigurationComposerAdvisorEnvironmentResponse;
+      expect(withProvider.discovery).toMatchObject({
+        slashCommands: [{ name: 'daemon-cmd' }],
+      });
+      // Every index page comes from core-daemon, joined in main.
+      expect(pages).toEqual([undefined, 'page-2']);
+      expect(withProvider.repos).toHaveLength(1);
+      expect(
+        withProvider.repos[0]?.files.map(({ relativePath }) => relativePath),
+      ).toEqual(['AGENTS.md', 'notes/plan.md']);
+      expect(queried).toEqual([
+        {
+          workspaceId: 'app-advisor',
+          worktreeId: 'global',
+          chatId: 'configuration-composer-discovery',
+          providerType: 'codex',
+        },
+      ]);
+
+      // No provider: no discovery, the index still comes from the daemon.
+      const withoutProvider = (await handler(
+        {},
+        {},
+      )) as ConfigurationComposerAdvisorEnvironmentResponse;
+      expect(withoutProvider.discovery).toBeNull();
+      expect(withoutProvider.repos).toHaveLength(1);
+      expect(queried).toHaveLength(1);
+      expect(scaffolds).toBe(2);
+      expect(walk).not.toHaveBeenCalled();
+
+      // An unsupported provider is refused before any daemon call.
+      await expect(handler({}, { providerType: 'ollama' })).rejects.toThrow(
+        'Unsupported App Advisor discovery provider.',
+      );
+      expect(scaffolds).toBe(2);
+    } finally {
+      restore();
+      walk.mockRestore();
+      appAdvisorRoute.setDaemonAppAdvisorWorkspaceSenderForTests(undefined);
+    }
   });
 
   // G2a: core-daemon is the only shadow writer. With no daemon, a local Home

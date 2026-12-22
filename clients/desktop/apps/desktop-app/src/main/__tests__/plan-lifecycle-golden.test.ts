@@ -320,6 +320,9 @@ const mockOriginChats: Record<
   }
 > = {};
 jest.mock('../services/chat-state-service', () => ({
+  // Chats are the daemon's (the CAN-9908 rows flip): main builds no chat
+  // state service, so a plan explore chat goes by the daemon's route.
+  getAdmittedChatStateService: (): null => null,
   getChatStateService: (): unknown => ({
     // Async, as the real one: a refusal before publishing rejects.
     updateCompatibilityTab: async (
@@ -2286,6 +2289,191 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
     await expect(
       invoke(IPC_CHANNELS.trackedPlansGet, { ...scope, planId }),
     ).resolves.toBeNull();
+  });
+
+  it('refuses to delete a plan whose legacy explore chat no writer serves, keeping the plan, its transcript and its attachments (CAN-9908 fix round 1, S-I3)', async () => {
+    const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
+      await import('@canopy/protocol/chat-targets');
+    const paths = await import('../lib/paths');
+    const { resolveChatTabsFilePath } = await import('../lib/resolve-worktree');
+    const created = await invoke<TrackedPlanData>(
+      IPC_CHANNELS.trackedPlansCreate,
+      { ...scope, source: 'claude', content: '# Legacy explore\n\nKept.' },
+    );
+    // A registered plan whose explore chat is still a legacy tabs file (no
+    // v2 manifest): the daemon's legacy fence refuses it, and main has no
+    // chat state service under the daemon route.
+    writeJson(paths.getPlanExploreRegistryFilePath(), {
+      version: 1,
+      targets: {
+        [created.id]: { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
+      },
+    });
+    const transcript = resolveChatTabsFilePath(
+      PLAN_EXPLORE_CHAT_PROJECT_ID,
+      created.id,
+    );
+    writeJson(transcript, { version: 1, tabs: [{ id: 'explore-chat' }] });
+    const attachment = join(
+      paths.getWorktreeAttachmentsDir(PLAN_EXPLORE_CHAT_PROJECT_ID, created.id),
+      'diagram.png',
+    );
+    mkdirSync(dirname(attachment), { recursive: true });
+    writeFileSync(attachment, 'png');
+    const plansBefore = readFileSync(plansFile(), 'utf8');
+
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansDelete, {
+        ...scope,
+        planId: created.id,
+      }),
+    ).rejects.toThrow('not available from the background service yet');
+    // Refused before the plan row went: the plan, its explore registry row,
+    // transcript and attachment all stay.
+    expect(readFileSync(plansFile(), 'utf8')).toBe(plansBefore);
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansGet, { ...scope, planId: created.id }),
+    ).resolves.toMatchObject({ id: created.id });
+    expect(existsSync(transcript)).toBe(true);
+    expect(readFileSync(attachment, 'utf8')).toBe('png');
+    expect(
+      readFileSync(paths.getPlanExploreRegistryFilePath(), 'utf8'),
+    ).toContain(created.id);
+
+    // CAN-9908 fix round 2 (B): the registry row gone while the legacy
+    // transcript's bytes are still present, the chat still counts as this
+    // plan's: the deletion is refused the same way and everything stays.
+    writeJson(paths.getPlanExploreRegistryFilePath(), {
+      version: 1,
+      targets: {},
+    });
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansDelete, {
+        ...scope,
+        planId: created.id,
+      }),
+    ).rejects.toThrow('not available from the background service yet');
+    expect(readFileSync(plansFile(), 'utf8')).toBe(plansBefore);
+    expect(existsSync(transcript)).toBe(true);
+    expect(readFileSync(attachment, 'utf8')).toBe('png');
+
+    // With no explore chat bytes left either, the plan deletes as before.
+    rmSync(transcript, { force: true });
+    await invoke(IPC_CHANNELS.trackedPlansDelete, {
+      ...scope,
+      planId: created.id,
+    });
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansGet, { ...scope, planId: created.id }),
+    ).resolves.toBeNull();
+  });
+
+  // CAN-9908 fix round 2 (B): a worktree created before UUID IDs keeps its
+  // name as its storage key, and a saved registry row or a cleanup owner may
+  // name it either way. Both are normalized through the canonical worktree
+  // identity, so the plan's explore chat stays this worktree's in both
+  // directions: its refused deletion keeps the chat, the plan file and the
+  // registry row (no misclassification as foreign, which would delete them).
+  it.each([
+    ['the row names the storage key, the owner the ID', 'key', 'id'],
+    ['the row names the ID, the owner the storage key', 'id', 'key'],
+  ] as const)(
+    'keeps a legacy-keyed plan explore chat its own when %s (CAN-9908 fix round 2)',
+    async (_, rowNames, ownerNames) => {
+      const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
+        await import('@canopy/protocol/chat-targets');
+      const paths = await import('../lib/paths');
+      const { resolveChatTabsFilePath } =
+        await import('../lib/resolve-worktree');
+      const { removePlanExploreChat } =
+        await import('../lib/plan-explore-cleanup');
+      const planId = `alias-${rowNames}-${ownerNames}`;
+      // The seeded version-1 row: WORKTREE_ID is its storage key,
+      // WORKTREE_UUID its ID.
+      const name = (side: 'id' | 'key'): string =>
+        side === 'id' ? WORKTREE_UUID : WORKTREE_ID;
+      writeJson(paths.getPlanExploreRegistryFilePath(), {
+        version: 1,
+        targets: {
+          [planId]: { projectId: WORKSPACE_ID, worktreeId: name(rowNames) },
+        },
+      });
+      const transcript = resolveChatTabsFilePath(
+        PLAN_EXPLORE_CHAT_PROJECT_ID,
+        planId,
+      );
+      writeJson(transcript, { version: 1, tabs: [{ id: 'explore' }] });
+      const owner = { projectId: WORKSPACE_ID, worktreeId: name(ownerNames) };
+      const planFile = join(
+        paths.getPlanExploreFileDir(owner.projectId, owner.worktreeId, planId),
+        'plan.md',
+      );
+      mkdirSync(dirname(planFile), { recursive: true });
+      writeFileSync(planFile, '# Explored');
+
+      const warnings = await removePlanExploreChat(planId, owner);
+
+      // The chat deletion was this owner's to try (and is refused here):
+      // the chat, the plan file it works on and the row all stay.
+      expect({
+        warnings,
+        transcript: existsSync(transcript),
+        planFile: existsSync(planFile),
+      }).toEqual({
+        warnings: expect.arrayContaining([
+          expect.stringContaining('chat state'),
+        ]) as unknown,
+        transcript: true,
+        planFile: true,
+      });
+      expect(readFileSync(planFile, 'utf8')).toBe('# Explored');
+      expect(
+        readFileSync(paths.getPlanExploreRegistryFilePath(), 'utf8'),
+      ).toContain(planId);
+    },
+  );
+
+  it("never claims another worktree's same-id plan explore chat (CAN-9908 fix round 2)", async () => {
+    const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
+      await import('@canopy/protocol/chat-targets');
+    const paths = await import('../lib/paths');
+    const { resolveChatTabsFilePath } = await import('../lib/resolve-worktree');
+    const { removePlanExploreChat } =
+      await import('../lib/plan-explore-cleanup');
+    const planId = 'foreign-same-id';
+    writeJson(paths.getPlanExploreRegistryFilePath(), {
+      version: 1,
+      targets: {
+        [planId]: { projectId: WORKSPACE_ID, worktreeId: 'golden-wt-other' },
+      },
+    });
+    const transcript = resolveChatTabsFilePath(
+      PLAN_EXPLORE_CHAT_PROJECT_ID,
+      planId,
+    );
+    writeJson(transcript, { version: 1, tabs: [{ id: 'theirs' }] });
+    const ownPlanFile = join(
+      paths.getPlanExploreFileDir(WORKSPACE_ID, WORKTREE_ID, planId),
+      'plan.md',
+    );
+    mkdirSync(dirname(ownPlanFile), { recursive: true });
+    writeFileSync(ownPlanFile, '# Mine');
+
+    // The owner reclaims only its own plan file; the other worktree keeps
+    // its explore chat and its registry row.
+    await expect(removePlanExploreChat(planId, scope)).resolves.toEqual([]);
+    expect(existsSync(ownPlanFile)).toBe(false);
+    expect(existsSync(transcript)).toBe(true);
+    expect(
+      JSON.parse(
+        readFileSync(paths.getPlanExploreRegistryFilePath(), 'utf8'),
+      ) as unknown,
+    ).toEqual({
+      version: 1,
+      targets: {
+        [planId]: { projectId: WORKSPACE_ID, worktreeId: 'golden-wt-other' },
+      },
+    });
   });
 });
 

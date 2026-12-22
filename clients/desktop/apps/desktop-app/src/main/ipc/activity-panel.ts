@@ -104,7 +104,6 @@ import {
 import {
   agentSessionRuntime,
   getLiveBackgroundTasksForChat,
-  isSessionUnavailableForTaskStopError,
   subscribeLiveBackgroundTasks,
 } from '@canopy/core-runtime/node/agent/session';
 import { parseDelegationSessionKey } from '@canopy/core-runtime/node/agent/session';
@@ -159,6 +158,12 @@ import {
   startActivityOutputPollingInDaemon,
   stopActivityOutputPollingInDaemon,
 } from '../lib/daemon-activity-output-polling-route';
+import {
+  handleActivityBgTasksHostRequest,
+  listLiveBgTasksInDaemon,
+  readTaskOutputInDaemon,
+  stopBgProcessInDaemon,
+} from '../lib/daemon-activity-bg-tasks-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -1160,26 +1165,25 @@ export function registerActivityPanelHandlers(
     // A task that is already dead is a success, not a failure. It will not
     // produce a provider terminal notification, so Canopy emits a synthetic
     // one. A running task is reconciled only by the provider notification.
-    // Genuine provider failures still reject.
-    let deadTaskOutcome: 'none' | 'session-ended' | 'already-finished';
-    try {
-      deadTaskOutcome =
-        (await agentSessionRuntime().stopTaskForSession(
-          request.projectId,
-          request.worktreeId,
-          request.chatId,
-          request.taskId,
-        )) === 'already-finished'
-          ? 'already-finished'
-          : 'none';
-    } catch (error: unknown) {
-      if (!isSessionUnavailableForTaskStopError(error)) {
-        throw error;
-      }
-      deadTaskOutcome = 'session-ended';
-    }
+    // Genuine provider failures still reject. core-daemon hosts the stop and
+    // asks this process's agent session host for the effect (CAN-9912).
+    const ids = {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+      taskId: request.taskId,
+    };
+    const deadTaskOutcome = await stopBgProcessInDaemon(ids, async () => {
+      const answered = await handleActivityBgTasksHostRequest({
+        action: 'task.stop',
+        ...ids,
+      });
+      if (answered.action !== 'task.stop')
+        throw new Error('Unexpected background task stop answer');
+      return answered.outcome;
+    });
 
-    if (deadTaskOutcome !== 'none') {
+    if (deadTaskOutcome !== 'stopped') {
       emitSessionEndedBackgroundTaskNotification(
         {
           projectId: request.projectId,
@@ -1208,12 +1212,17 @@ export function registerActivityPanelHandlers(
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
 
-      return {
-        chats: agentSessionRuntime().getLiveBackgroundTaskSnapshot(
-          request.projectId,
-          request.worktreeId,
-        ),
-      };
+      // core-daemon hosts the list over this process's agent sessions
+      // (CAN-9912).
+      return listLiveBgTasksInDaemon(
+        { projectId: request.projectId, worktreeId: request.worktreeId },
+        () => ({
+          chats: agentSessionRuntime().getLiveBackgroundTaskSnapshot(
+            request.projectId,
+            request.worktreeId,
+          ),
+        }),
+      );
     },
   );
 
@@ -1362,39 +1371,71 @@ export function registerActivityPanelHandlers(
     // (CAN-9286): checked here and again once the read is done.
     if (await chatClosedForPairedWindow(event.sender, request))
       return { status: 'not_found' };
-    const recorded = agentSessionRuntime().getRecordedTaskOutput(
-      request.projectId,
-      request.worktreeId,
-      request.chatId,
-      request.taskId,
-    );
+    // A paired window's output is screened page by page, so a page cut
+    // inside a line could hold part of a value unredacted (CAN-8752).
+    const pairedWindow = remoteBridgeIsOneWindow(event.sender);
     const claudeRoot = claudeTmpdirOutputRoot();
-    const slice = recorded
-      ? await readTaskOutputFile(
-          recorded.outputFile,
-          request.fromOffset,
-          !recorded.live,
-          claudeRoot ? [claudeRoot] : [],
-          remoteBridgeIsOneWindow(event.sender),
-          request.generation,
-        ).catch(() => null)
-      : null;
+    const readInProcess = async (): Promise<ActivityReadTaskOutputResponse> => {
+      const recorded = agentSessionRuntime().getRecordedTaskOutput(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        request.taskId,
+      );
+      const slice = recorded
+        ? await readTaskOutputFile(
+            recorded.outputFile,
+            request.fromOffset,
+            !recorded.live,
+            claudeRoot ? [claudeRoot] : [],
+            pairedWindow,
+            request.generation,
+          ).catch(() => null)
+        : null;
+      if (!recorded || !slice) return { status: 'not_found' };
+      const { atEnd, wholeLines, ...read } = slice;
+      if (!wholeLines && pairedWindow) return { status: 'not_found' };
+      return {
+        status: 'ok',
+        ...read,
+        done: !recorded.live && atEnd,
+      };
+    };
+    // core-daemon resolves the task's recorded output from the agent session
+    // host and reads it confined below its own temp folders (CAN-9912). A
+    // CLAUDE_CODE_TMPDIR file, which the daemon never opens, stays in
+    // process (CAN-8398).
+    let readInProcessOnly = false;
+    let result = await readTaskOutputInDaemon(
+      {
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        taskId: request.taskId,
+        ...(request.fromOffset !== undefined
+          ? { fromOffset: request.fromOffset }
+          : {}),
+        ...(request.generation !== undefined
+          ? { generation: request.generation }
+          : {}),
+        ...(pairedWindow ? { requireWholeLines: true } : {}),
+      },
+      () => {
+        readInProcessOnly = true;
+        return readInProcess();
+      },
+    );
+    // Only a daemon answer is retried in process, and only for a
+    // CLAUDE_CODE_TMPDIR root: a second in-process read could page a file
+    // rewritten since the first (CAN-8752).
+    if (result.status === 'not_found' && claudeRoot && !readInProcessOnly)
+      result = await readInProcess();
     if (
-      !recorded ||
-      !slice ||
+      result.status !== 'ok' ||
       (await chatClosedForPairedWindow(event.sender, request))
     )
       return { status: 'not_found' };
-    const { atEnd, wholeLines, ...read } = slice;
-    // A paired window's output is screened page by page, so a page cut
-    // inside a line could hold part of a value unredacted (CAN-8752).
-    if (!wholeLines && remoteBridgeIsOneWindow(event.sender))
-      return { status: 'not_found' };
-    return {
-      status: 'ok',
-      ...read,
-      done: !recorded.live && atEnd,
-    };
+    return result;
   });
 
   registerIpcHandler<[ActivityReadWorkflowRunRequest], WorkflowRunState | null>(

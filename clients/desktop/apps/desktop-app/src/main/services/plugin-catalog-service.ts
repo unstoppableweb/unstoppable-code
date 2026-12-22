@@ -104,7 +104,6 @@ import {
   readMcpServerIndexStrict,
   readMcpServerToolsFromDaemon,
   readMcpServerViewFromDaemon,
-  type McpServerCallOptions,
 } from '../lib/daemon-mcp-server-route';
 import {
   lookupMcpAccountIndexEntry,
@@ -153,6 +152,24 @@ export async function buildPluginCatalog(): Promise<RemoteControlPluginCatalog> 
     plugins,
     mcpServers,
   };
+}
+
+/**
+ * The settings picker tolerates unavailable skills, plugins and hosted
+ * accounts. The daemon reads the device index and suppresses hosted rows
+ * for every device server, including those with no enabled configs.
+ */
+export async function readAdvisorInventoryFacts(): Promise<{
+  skills: RemoteControlPluginCatalogSkill[];
+  plugins: RemoteControlPluginCatalogPlugin[];
+  accountMcpServers: RemoteControlPluginCatalogMcpServer[];
+}> {
+  const [skills, plugins, accountMcpServers] = await Promise.all([
+    readCatalogSkills(),
+    readCachedCatalogPlugins(),
+    withCatalogAccountMcpServers([], []),
+  ]);
+  return { skills, plugins, accountMcpServers };
 }
 
 /** The core read of the catalog: collections are null when they can't be read. */
@@ -2095,7 +2112,7 @@ async function withCatalogAccountMcpServers(
 // docs/planning/2026-08-27-portal-plugins-section/design.md, phase B).
 //
 // Unlike everything above, these entry points DO mutate local state — but
-// only through the SAME `plugin-service` / `saveMcpServer` functions the
+// only through the SAME `plugin-service` / device MCP functions the
 // renderer IPC handlers call, wrapped in the shared `refreshAfterSuccess`
 // helper so the invocable inventory refreshes identically. Results are
 // projected through the same reduced row builders as the read commands, so
@@ -2115,43 +2132,10 @@ async function pluginMutationDeps() {
   return { service, handlers };
 }
 
-/**
- * In-process serialization for portal plugin/marketplace mutations.
- *
- * Portal mutations run DETACHED from the serial command loop (so a minutes-long
- * install never stalls chat — see `completeOffLoop` in the adapter), which
- * means several can be in flight in this process at once. The underlying
- * services guard only their own inner steps — `withCacheLock` serializes a
- * single cache read-modify-write, `withMarketplaceRefreshLock` only wraps
- * update/refresh — so a bare external install does an UNLOCKED read-modify-
- * write of the cache index and plugin-cache dir, and a concurrent add/remove
- * on the same marketplace could drop entries or orphan directories.
- *
- * This chain restores the lost ordering guarantee: every mutating portal
- * operation (install_builtin, install_external, add, update, remove, and the
- * fire-and-forget refresh_all) runs one-at-a-time, in submission order, across
- * the WHOLE operation (scan + clone + cache write), not just the inner cache
- * write. It is intentionally a single unkeyed queue so unrelated marketplaces
- * still mutually exclude — the shared plugin cache file is one document.
- *
- * The off-loop return property is preserved: callers still return the pending
- * promise immediately; only its BODY is deferred until the queue drains. The
- * tail swallows errors so one failed mutation never wedges the queue.
- */
-import {
-  runSerializedPluginMutation,
-  resetPluginMutationQueueForTests,
-} from '../plugins/plugin-mutation-queue';
-export { runSerializedPluginMutation } from '../plugins/plugin-mutation-queue';
-
-/**
- * Reset the serialization chain to idle. TEST-ONLY: keeps one test's pending
- * mutation from serializing (and thus stalling) the next test's mutations,
- * since the chain is a module singleton.
- */
-export function __resetPluginMutationChainForTests(): void {
-  resetPluginMutationQueueForTests();
-}
+// Portal work runs off the command loop. The daemon orders the entire
+// scan, clone and publication against every other plugin mutation.
+import { runSerializedPluginMutation } from '../plugins/plugin-mutation-queue';
+export { runSerializedPluginMutation };
 
 function unwrapIpcResult<T>(result: IPCResult<T>, fallbackMessage: string): T {
   if (!result.success || result.data === undefined) {
@@ -2455,15 +2439,13 @@ export async function addRemoteControlMarketplace(
  * `setInstalledMcpConfigEnabled`, which saves through the renderer's
  * validation/save path (including the trailing portal MCP projection
  * refresh), because the browser's copy of the server is redacted and must
- * never round-trip back. `options` carries the IPC caller kind to the
- * background service's route.
+ * never round-trip back. The toggle runs only on the background service.
  */
 export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
-  options?: McpServerCallOptions,
 ): Promise<void> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
@@ -2489,7 +2471,6 @@ export async function setRemoteControlMcpConfigEnabled(
       configId,
       enabled,
       validateCurrent,
-      options,
     );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {

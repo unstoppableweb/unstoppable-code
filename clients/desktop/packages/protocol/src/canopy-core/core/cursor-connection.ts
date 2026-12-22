@@ -122,21 +122,6 @@ const cursorAccountQueryError = inherentOperationErrorSchema([
 
 export const CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
-    // Cheap core-owned status: reads `cursorEnabled` from the daemon
-    // preferences document and whether a setup/disconnect slot is active.
-    'core.cursor.connection.status.get': defineCanopyQuery({
-      plane: 'core',
-      domain: 'cursor',
-      version: 1,
-      placement: 'core-only',
-      requiredGrants: [CORE_CURSOR_CONNECTION_GRANT],
-      idempotency: 'inherent',
-      params: z.strictObject({
-        _meta: CanopyQueryRequestMetadataSchema.optional(),
-      }),
-      result: CoreCursorConnectionStatusSchema,
-      error: cursorQueryError,
-    }),
     // Full runtime status: combines daemon `cursorEnabled` and setup slot
     // state with pinned artifact metadata and local install inspection.
     'core.cursor.connection.runtimeStatus.get': defineCanopyQuery({
@@ -171,7 +156,7 @@ export const CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS =
   });
 
 // Every write is idempotency `none`: a lost reply is never replayed, and the
-// next `status.get` shows whether it landed.
+// next `runtimeStatus.get` shows whether it landed.
 export const CORE_CURSOR_CONNECTION_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     // Admits and reserves a setup slot and sets `cursorEnabled: false` before

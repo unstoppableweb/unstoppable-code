@@ -1,3 +1,7 @@
+import {
+  assertScheduleLaunchAllowed,
+  whenRollbackDisabledLoaded,
+} from '../automations/schedule-fail-closed-hold';
 import type { RedeemedExecutionSecrets } from '@canopy/core-runtime/node/execution-secrets';
 import {
   PipelineDrainTimeoutError,
@@ -817,10 +821,23 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
       return projectPipelineExecution(handle.getState());
     }
     try {
+      // The failed-rollback records are read before admission checks them.
+      await whenRollbackDisabledLoaded();
+      const admitStart = (): void => {
+        assertScheduleLaunchAllowed(
+          launch.options.initiator,
+          launch.options.pipelinePreferenceLocator?.type === 'file'
+            ? undefined
+            : launch.options.pipelineId,
+        );
+        launch.options.admitStart?.();
+      };
+      admitStart();
       handle = await executePipeline(
         launch.pipeline,
         withFanOut({
           ...launch.options,
+          admitStart,
           secretEnv: Object.keys(secrets.env).length ? secrets.env : undefined,
         }),
       );

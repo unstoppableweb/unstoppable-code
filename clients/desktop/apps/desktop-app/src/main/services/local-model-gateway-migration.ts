@@ -16,6 +16,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
+import { readGatewayChoiceOnDaemon } from '../canopy-runtime/daemon-local-model-gateway-route';
 import { getFeatureFlagService } from '../feature-flags';
 import {
   readCanopyCloudAccountWithStatus,
@@ -307,25 +308,41 @@ async function reconcileLocalModelGateway(): Promise<ReconcileOutcome> {
  * the account's gateway can't be read right now).
  */
 export async function readLocalModelGatewayMigrationChoice(): Promise<LocalModelGatewayMigrationChoice | null> {
-  const local = await readLocalModelGateway();
-  const account = await currentMigrationAccount();
-  if (!local?.baseUrl || !account) return null;
-  if (
-    (await readLocalModelGatewayKeptAccountChoice(account.accountId)) ===
-    local.revision
-  )
-    return null;
-  const read = await readHostedForMigration(account);
-  if ('outcome' in read) return null;
-  const hosted = read.hosted;
-  if (!hosted?.baseUrl || sameEndpoint(hosted, local.baseUrl)) return null;
-  return {
-    deviceBaseUrl: local.baseUrl,
-    deviceDisplayName: local.displayName ?? null,
-    accountBaseUrl: hosted.baseUrl,
-    accountDisplayName: hosted.displayName ?? null,
-    accountRevision: hosted.revision,
-  };
+  // Only the isolated settings bridge can supply the fresh hosted fact.
+  // Fence the whole exchange, including a sign-out and back in mid-read.
+  let changed = false;
+  const unsubscribe = subscribeCanopyCloudAccountChanges(() => {
+    changed = true;
+  });
+  try {
+    const account = await currentMigrationAccount();
+    const eligibility = await readGatewayChoiceOnDaemon({
+      accountId: account?.accountId ?? null,
+    });
+    if (changed || !account || !eligibility.needsHosted) return null;
+    const read = await readHostedForMigration(account);
+    if (changed || 'outcome' in read) return null;
+    const hosted = read.hosted;
+    if (
+      hosted &&
+      normalizeUuid(hosted.organizationId) !== account.personalOrganizationId
+    )
+      return null;
+    const { choice } = await readGatewayChoiceOnDaemon({
+      accountId: account.accountId,
+      hosted: hosted?.baseUrl
+        ? {
+            baseUrl: hosted.baseUrl,
+            displayName: hosted.displayName,
+            revision: hosted.revision,
+          }
+        : null,
+    });
+    const current = await currentMigrationAccount();
+    return !changed && sameAccount(current, account) ? choice : null;
+  } finally {
+    unsubscribe();
+  }
 }
 
 /**

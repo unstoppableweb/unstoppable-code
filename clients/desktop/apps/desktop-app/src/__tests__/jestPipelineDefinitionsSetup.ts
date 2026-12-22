@@ -55,13 +55,16 @@ jest.mock('../main/canopy-runtime/local-pipeline-definition-adapter', () => {
     > => createCorePipelineDefinitionAdapter(),
   };
 });
-// The daemon writes main's standalone workflow markers (CAN-9910 O3a); with
+// The daemon serves main's standalone workflow markers (CAN-9910 O3a-R). With
 // no daemon here, its service runs in process over the test's data root.
 jest.mock('../main/pipelines/pipeline-local-metadata-client', (): object => ({
   __esModule: true,
   ...jest.requireActual<object>(
     '../main/pipelines/pipeline-local-metadata-client',
   ),
+  queryUserPipelineMetadata: jest.requireActual<typeof InProcessLocalMetadata>(
+    '../main/pipelines/__tests__/fixtures/in-process-local-metadata',
+  ).inProcessUserPipelineMetadataRead,
   updateUserPipelineMetadata: jest.requireActual<typeof InProcessLocalMetadata>(
     '../main/pipelines/__tests__/fixtures/in-process-local-metadata',
   ).inProcessUserPipelineMetadataUpdate,

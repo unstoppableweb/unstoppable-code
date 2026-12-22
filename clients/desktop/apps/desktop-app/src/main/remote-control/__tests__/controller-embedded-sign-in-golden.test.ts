@@ -3,7 +3,7 @@
  * link for this computer's cloud account and returns it. Drives the real host
  * session over an encrypted session pair, with the bridge answering
  * `mcp-servers:start-account` through the real `startAccountMcpConnection`;
- * only the cloud client, the portal link minting and the external browser are
+ * only the daemon response, the cloud client, the portal link minting and the external browser are
  * fakes. No controller kind gets a minted link, the external sign-in still
  * works from a controller, and the local window still gets its link.
  */
@@ -22,6 +22,18 @@ jest.mock('../../canopy-cloud/authenticated-cloud-page', () => ({
   openAuthenticatedCloudPage: jest.fn(),
 }));
 jest.mock('../../mcp/oauth-client', () => ({ openExternalUrl: jest.fn() }));
+jest.mock('../../lib/daemon-mcp-account-route', () => ({
+  setAccountMcpEnabledInDaemon: jest.fn(),
+}));
+import { setAccountMcpEnabledInDaemon } from '../../lib/daemon-mcp-account-route';
+jest.mock('../../lib/daemon-mcp-management-route', () => ({
+  startAccountInDaemon: jest.fn(),
+  updateAccountInDaemon: jest.fn(),
+}));
+import {
+  startAccountInDaemon,
+  updateAccountInDaemon,
+} from '../../lib/daemon-mcp-management-route';
 jest.mock('../../canopy-cloud/client', () => ({
   ...jest.requireActual<object>('../../canopy-cloud/client'),
   assertCanopyCloudCapability: jest.fn(),
@@ -36,7 +48,10 @@ import {
   requestCanopyCloudJson,
   resolveCanopyCloudCredentialContext,
 } from '../../canopy-cloud/client';
-import { startAccountMcpConnection } from '../../canopy-cloud/mcp-connections';
+import {
+  startAccountMcpConnection,
+  updateAccountMcpConnection,
+} from '../../canopy-cloud/mcp-connections';
 import type { HostBridge } from '../host/bridge-window';
 import {
   CONTROLLER_EMBEDDED_SIGN_IN_REFUSAL,
@@ -176,7 +191,7 @@ beforeEach(() => {
   jest
     .mocked(resolveCanopyCloudCredentialContext)
     .mockResolvedValue(CREDENTIALS);
-  cloudRequest.mockResolvedValue({
+  jest.mocked(startAccountInDaemon).mockResolvedValue({
     authorizationUrl: AUTHORIZATION_URL,
     signInPath: '/api/mcp-connections/authorize?state=abc',
   });
@@ -208,6 +223,7 @@ describe('embedded account sign-in from a controller (CAN-7030)', () => {
       );
       expect(current.bridgeCalls).toEqual([]);
       expect(cloudRequest).not.toHaveBeenCalled();
+      expect(startAccountInDaemon).not.toHaveBeenCalled();
       expect(mint).not.toHaveBeenCalled();
     },
   );
@@ -262,6 +278,46 @@ describe('embedded account sign-in from a controller (CAN-7030)', () => {
       embeddedUrl: MINTED_URL,
     });
     expect(mint).toHaveBeenCalledTimes(1);
+    expect(startAccountInDaemon).toHaveBeenCalledWith(
+      { serverKey: 'linear', configId: 'config-1' },
+      'account-1',
+    );
+    expect(cloudRequest).not.toHaveBeenCalled();
+  });
+
+  it('uses the dedicated toggle without retrying an uncertain write as an editor update', async () => {
+    jest
+      .mocked(setAccountMcpEnabledInDaemon)
+      .mockRejectedValueOnce(new Error('uncertain'));
+    await expect(
+      updateAccountMcpConnection('connection-1', { enabled: false }),
+    ).rejects.toThrow('uncertain');
+    expect(setAccountMcpEnabledInDaemon).toHaveBeenCalledWith(
+      'connection-1',
+      false,
+      undefined,
+    );
+    expect(updateAccountInDaemon).not.toHaveBeenCalled();
+    expect(cloudRequest).not.toHaveBeenCalled();
+  });
+
+  it('never retries an uncertain account edit through the cloud client', async () => {
+    jest
+      .mocked(updateAccountInDaemon)
+      .mockRejectedValueOnce(new Error('uncertain'));
+    await expect(
+      updateAccountMcpConnection('connection-1', {
+        label: 'Work',
+        enabled: false,
+      }),
+    ).rejects.toThrow('uncertain');
+    expect(updateAccountInDaemon).toHaveBeenCalledWith(
+      'connection-1',
+      { label: 'Work', enabled: false },
+      'account-1',
+      undefined,
+    );
+    expect(cloudRequest).not.toHaveBeenCalled();
   });
 
   it('records exactly the refused calls in remote-url-fields.json', () => {

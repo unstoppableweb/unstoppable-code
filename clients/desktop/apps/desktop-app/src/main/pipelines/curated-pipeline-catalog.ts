@@ -68,7 +68,6 @@ import { sharedPipelineDaemon } from './daemon-shared-route';
 import { cloudAccountCredentialDigest } from '../canopy-cloud/daemon-account-route';
 import {
   getCuratedPipelinesCatalogFilePath,
-  getPipelinePackageInstallStorePath,
   getPipelinePackagesDir,
 } from '../lib/paths';
 import {
@@ -78,7 +77,8 @@ import {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { recordUserPipelineOwner } from './pipeline-local-metadata-store';
 import { selectedOwnerContext } from './pipeline-owner-policy';
-import { upsertPipelinePackageInstall } from './pipeline-package-install-store';
+import { pipelineInstallAsCapabilityRecord } from './pipeline-package-install-store';
+import { upsertPackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
 import { beginPipelineInstallIntent } from './pipeline-install-intents';
 import {
   withPackageVersionNegotiation,
@@ -512,9 +512,8 @@ export async function readCuratedPipelineRemote(
           };
           await intent.noteInstallRecord(saved.id, record);
           try {
-            await upsertPipelinePackageInstall(
-              getPipelinePackageInstallStorePath(),
-              record,
+            await upsertPackageInstallInDaemon(
+              pipelineInstallAsCapabilityRecord(record),
             );
           } catch (error) {
             if (saved.revision !== undefined)

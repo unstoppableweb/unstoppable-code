@@ -226,6 +226,64 @@ function sanitizeToken(value: unknown): string | undefined {
   return SAFE_TOKEN_PATTERN.test(trimmed) ? trimmed : undefined;
 }
 
+function extractSafeErrnoSummary(error: unknown): {
+  readonly code?: string;
+  readonly syscall?: string;
+} | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const code =
+    'code' in error ? sanitizeToken(Reflect.get(error, 'code')) : undefined;
+  const syscall =
+    'syscall' in error
+      ? sanitizeToken(Reflect.get(error, 'syscall'))
+      : undefined;
+  if (!code && !syscall) return null;
+  return {
+    ...(code ? { code } : {}),
+    ...(syscall ? { syscall } : {}),
+  };
+}
+
+function describeLocalFinishError(error: unknown): {
+  readonly category: string;
+  readonly summary: string;
+} {
+  if (error instanceof CanopyOperationError) {
+    const kind = sanitizeToken(error.payload.kind) ?? 'error';
+    const code = sanitizeToken(error.payload.code);
+    const innerErrno = extractSafeErrnoSummary(error.runtimeCause);
+    const innerName =
+      !innerErrno && error.runtimeCause instanceof Error
+        ? sanitizeToken(error.runtimeCause.name)
+        : undefined;
+    const parts = [`kind=${kind}`];
+    if (code) parts.push(`code=${code}`);
+    if (innerErrno?.code) parts.push(`errno=${innerErrno.code}`);
+    if (innerErrno?.syscall) parts.push(`syscall=${innerErrno.syscall}`);
+    if (innerName) parts.push(`cause=${innerName}`);
+    const category =
+      code && innerErrno?.code
+        ? `${code}:${innerErrno.code}`
+        : (code ?? innerErrno?.code ?? kind);
+    return { category, summary: parts.join(' ') };
+  }
+  const errno = extractSafeErrnoSummary(error);
+  if (errno) {
+    const parts: string[] = [];
+    if (errno.code) parts.push(`code=${errno.code}`);
+    if (errno.syscall) parts.push(`syscall=${errno.syscall}`);
+    return {
+      category: errno.code ?? errno.syscall ?? 'errno',
+      summary: parts.join(' '),
+    };
+  }
+  if (error instanceof Error) {
+    const name = sanitizeToken(error.name) ?? 'Error';
+    return { category: name, summary: `name=${name}` };
+  }
+  return { category: 'unknown', summary: 'unknown' };
+}
+
 function shareError(
   kind: CanopyErrorKind,
   message: string,
@@ -850,6 +908,26 @@ export function createSharedPlanSyncCoordinator(
       : undefined;
   }
 
+  function logFinishStageError(
+    operation: string,
+    planId: string,
+    error: unknown,
+  ): void {
+    const { category, summary } = describeLocalFinishError(error);
+    const safePlanId = sanitizeToken(planId) ?? 'invalid-id';
+    const message = `Plan share finish-stage local persistence failed (${operation}, plan ${safePlanId}): ${summary}`;
+    try {
+      if (sources.logError) {
+        sources.logError(message, category);
+        return;
+      }
+      // eslint-disable-next-line no-console -- surface finish-stage local persistence cause when no logger is injected
+      console.warn(message);
+    } catch {
+      // Logging must never replace the user-facing operation error.
+    }
+  }
+
   function disposedError(): CanopyOperationError {
     return shareError('unavailable', 'Plan sharing stopped. Try again.', {
       writeSent: false,
@@ -1379,6 +1457,7 @@ export function createSharedPlanSyncCoordinator(
       return result.plan;
     } catch (error) {
       if (error instanceof CommentMergeSkipped) return null;
+      logFinishStageError('mergePushedComments', lane.ref.planId, error);
       throw shareError(
         'unavailable',
         'The plan was synced to Canopy Cloud, but returned comments could not be saved. Try again.',
@@ -1434,6 +1513,7 @@ export function createSharedPlanSyncCoordinator(
       if (pulled.plan && remoteThreads)
         adoptMergedComments(lane, pulled.plan, remoteThreads);
     } catch (cause) {
+      logFinishStageError('readCommentsBack', lane.ref.planId, cause);
       const error = shareError(
         'unavailable',
         'The plan was synced to Canopy Cloud, but its comments could not be read back. Try again.',
@@ -1561,6 +1641,7 @@ export function createSharedPlanSyncCoordinator(
         fenceHeld ? { fenceHeld: true } : undefined,
       );
     } catch (cause) {
+      logFinishStageError('markSyncedIfCurrent', ref.planId, cause);
       const error = shareError(
         'unavailable',
         'The plan was synced to Canopy Cloud, but its sync status could not be saved. Try again.',
@@ -2026,6 +2107,7 @@ export function createSharedPlanSyncCoordinator(
           { fenceHeld: true },
         );
       } catch (localError) {
+        logFinishStageError('core.plan.share.sync', ref.planId, localError);
         throw shareError(
           'unavailable',
           'The plan was synced to Canopy Cloud, but local share state could not be saved. Try again.',
@@ -2351,6 +2433,7 @@ export function createSharedPlanSyncCoordinator(
             { fenceHeld: true },
           );
         } catch (localError) {
+          logFinishStageError('core.plan.share', ref.planId, localError);
           throw shareError(
             'unavailable',
             'The plan was published to Canopy Cloud, but local share state could not be saved. Try again.',
@@ -2569,6 +2652,7 @@ export function createSharedPlanSyncCoordinator(
             { fenceHeld: true },
           );
         } catch (localError) {
+          logFinishStageError('core.plan.unshare', ref.planId, localError);
           throw shareError(
             'unavailable',
             'The plan was unshared in Canopy Cloud, but local share state could not be cleared. Try again.',

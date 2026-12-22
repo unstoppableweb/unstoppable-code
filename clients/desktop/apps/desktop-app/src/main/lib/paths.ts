@@ -423,6 +423,11 @@ export function getBotMonitorsFilePath(): string {
   return join(getDataDir(), 'bot-monitors.json');
 }
 
+/** The Bots paused with Hide and pause, owned by main (CAN-10682). */
+export function getBotPausesFilePath(): string {
+  return join(getDataDir(), 'bot-pauses.json');
+}
+
 /** Task results owed to the Bot chats that started the work (CAN-8875). */
 export function getBotTaskResultsFilePath(): string {
   return join(getDataDir(), 'bot-task-results.json');
@@ -551,6 +556,15 @@ export function getAppAdvisorWatchersFilePath(): string {
 
 export function getAutomationsFilePath(): string {
   return join(getDataDir(), 'automations.json');
+}
+
+/**
+ * Schedules a failed shared update saved off because its package pin could not
+ * be put back (CAN-9910). Kept on disk so a restart does not let their manual
+ * runs, sibling schedules or workflows run the unconfirmed package.
+ */
+export function getAutomationRollbackHoldsFilePath(): string {
+  return join(getDataDir(), 'automation-rollback-holds.json');
 }
 
 function getAutomationRunsDir(): string {
@@ -2395,10 +2409,6 @@ export function getOrgProjectSetupsDir(): string {
 /** Journals for cloud project setups on this device (CAN-5192). */
 export function getProjectSetupsDir(): string {
   return join(getDataDir(), 'project-setups');
-}
-
-export function getOrgSharedMultiRepoCreationsDir(): string {
-  return join(getDataDir(), 'org-shared-multi-repo-creations');
 }
 
 /** The device's fencing generation for organization project claims. */

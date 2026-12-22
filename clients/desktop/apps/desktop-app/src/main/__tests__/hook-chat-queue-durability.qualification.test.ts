@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, access } from 'node:fs/promises';
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -11,11 +11,17 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type * as SharedTypes from '@canopy/desktop-shared/types';
 import type * as HookChatModule from '../lib/hook-chat';
+import type * as ChatControlsRouteModule from '../canopy-runtime/daemon-hook-queue-chat-controls-route';
 import type * as RecoveryModule from '../lib/hook-recovery';
 import type * as PlaceholderModule from '../lib/hook-chat-placeholders';
 import type * as PathsModule from '../lib/paths';
 import type { OperationRecord } from '@canopy/protocol/canopy-core';
-import type { HookQueueSavedEntry } from '@canopy/core-runtime/node/initiated-work';
+import {
+  HookQueueChatControls,
+  HookQueuePayloadStore,
+  type HookQueueHost,
+  type HookQueueSavedEntry,
+} from '@canopy/core-runtime/node/initiated-work';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   createTestInitiatedWork,
@@ -260,28 +266,71 @@ function preferences(): PreferencesData {
 let replayPlaceholders: typeof PlaceholderModule.replayHookChatPlaceholders;
 let dir: string;
 let hookChat: typeof HookChatModule;
+let chatControlsRoute: typeof ChatControlsRouteModule;
+let registeredChatHost: HookQueueHost | undefined;
+let chatControls: HookQueueChatControls;
 
-function loadChat(): void {
+function loadChat(loadRoute = false): void {
   mockActivityListeners.clear();
-  jest.isolateModules(() => {
-    // Fresh modules have no row source; main installs one at startup.
-    jest
-      .requireActual<typeof PathsModule>('../lib/paths')
-      .installDesktopWorktreeRowSource();
-    const types = jest.requireActual<typeof SharedTypes>(
-      '@canopy/desktop-shared/types',
-    );
-    types.initClaudeModels([{ id: 'claude-sonnet-4-6', label: 'Sonnet' }]);
-    types.initCodexModels([
-      { id: 'gpt-5.5', label: 'GPT 5.5' },
-      { id: 'gpt-5.4', label: 'GPT 5.4' },
-    ]);
-    hookChat = jest.requireActual<typeof HookChatModule>('../lib/hook-chat');
-    replayPlaceholders = jest.requireActual<typeof PlaceholderModule>(
-      '../lib/hook-chat-placeholders',
-    ).replayHookChatPlaceholders;
+  registeredChatHost = undefined;
+  const registerHost = mockRuntime.hookQueue.registerHost.bind(
+    mockRuntime.hookQueue,
+  );
+  const registerSpy = jest
+    .spyOn(mockRuntime.hookQueue, 'registerHost')
+    .mockImplementation((kind, host) => {
+      if (kind === 'chat') registeredChatHost = host;
+      registerHost(kind, host);
+    });
+  try {
+    jest.isolateModules(() => {
+      // Fresh modules have no row source; main installs one at startup.
+      jest
+        .requireActual<typeof PathsModule>('../lib/paths')
+        .installDesktopWorktreeRowSource();
+      const types = jest.requireActual<typeof SharedTypes>(
+        '@canopy/desktop-shared/types',
+      );
+      types.initClaudeModels([{ id: 'claude-sonnet-4-6', label: 'Sonnet' }]);
+      types.initCodexModels([
+        { id: 'gpt-5.5', label: 'GPT 5.5' },
+        { id: 'gpt-5.4', label: 'GPT 5.4' },
+      ]);
+      hookChat = jest.requireActual<typeof HookChatModule>('../lib/hook-chat');
+      if (loadRoute) {
+        chatControlsRoute = jest.requireActual<typeof ChatControlsRouteModule>(
+          '../canopy-runtime/daemon-hook-queue-chat-controls-route',
+        );
+      }
+      replayPlaceholders = jest.requireActual<typeof PlaceholderModule>(
+        '../lib/hook-chat-placeholders',
+      ).replayHookChatPlaceholders;
+    });
+    hookChat.registerHookChatQueueHost(() => null);
+  } finally {
+    registerSpy.mockRestore();
+  }
+  chatControls = new HookQueueChatControls({
+    operations: mockRuntime.operations,
+    payloads: new HookQueuePayloadStore({
+      directory: (): string => join(dir, 'hook-queue'),
+      writeFileAtomically: (path, text): Promise<void> => writeFile(path, text),
+      quarantine: (path): Promise<void> =>
+        rename(path, `${path}.damaged-${Date.now()}`),
+    }),
+    queue: mockRuntime.hookQueue,
+    checkoutDir: (): Promise<string | null> => Promise.resolve('/project'),
+    host: {
+      forceStart: (ref): Promise<{ forced: boolean }> =>
+        registeredChatHost?.forceStart
+          ? registeredChatHost.forceStart(ref)
+          : Promise.resolve({ forced: false }),
+      syncChatEdit: (ref, update): Promise<{ applied: boolean }> =>
+        Promise.resolve({
+          applied: registeredChatHost?.syncChatEdit?.(ref, update) ?? false,
+        }),
+    },
   });
-  hookChat.registerHookChatQueueHost(() => null);
 }
 async function runIdentity(): Promise<HookChatModule.HookChatLaunchIdentity> {
   const run = await mockRuntime.operations.admit({
@@ -327,6 +376,11 @@ async function queueOperation(queueId: string): Promise<OperationRecord> {
   return found;
 }
 /**
+ * How long one wait may take. It stays below the case budget, so a wait that
+ * hangs fails with its label instead of the bare Jest timeout.
+ */
+const SETTLE_TIMEOUT_MS = 20_000;
+/**
  * Waits for `check`, up to a deadline rather than a count of polls: each poll
  * reads the ledger, which takes far longer on a loaded CI shard. A stall
  * names what it waited for.
@@ -334,7 +388,7 @@ async function queueOperation(queueId: string): Promise<OperationRecord> {
 async function until(
   check: () => boolean | Promise<boolean>,
   label = 'the hook queue',
-  timeoutMs = 10_000,
+  timeoutMs = SETTLE_TIMEOUT_MS,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
@@ -352,13 +406,15 @@ async function saved(
   return z.object({ revision: z.number(), payload: z.json() }).parse(value);
 }
 /**
- * Budget for a case whose body restarts: reloading the hook chat module
- * evaluates a large part of the main-process module graph again, about half
- * a second on a quiet machine and near Jest's 5 s default on a loaded CI
- * shard. A case that times out keeps running into the next one and closes
- * that case's runtime.
+ * Budget for every case and hook in this file. Each `beforeEach` loads the hook
+ * chat module and `restart()` and `loadChat()` load it again, which evaluates a
+ * large part of the main-process module graph: about half a second on a quiet
+ * machine, but a restarting case has passed 20 s on a loaded CI shard. A case
+ * that times out keeps running into the next one, closes that case's runtime
+ * and fires its activity listeners, so one slow case fails two.
  */
-const RESTART_CASE_TIMEOUT_MS = 20_000;
+const RESTART_CASE_TIMEOUT_MS = 60_000;
+jest.setTimeout(RESTART_CASE_TIMEOUT_MS);
 async function restart(): Promise<void> {
   mockRuntime.operations.close();
   mockRuntime = createTestInitiatedWork(dir);
@@ -552,190 +608,217 @@ it('shares a failed admission and lets the identity retry after settlement', asy
   expect(mockStartedEvents).toHaveLength(0);
   expect(await launch(identity)).toMatchObject({ status: 'queued' });
   expect(enqueue).toHaveBeenCalledTimes(2);
-  expect(await hookChat.cancelQueuedHookChat(queueId(identity))).toEqual({
+  expect(await chatControls.cancel(queueId(identity), 'local')).toEqual({
     cancelled: true,
   });
 });
 
-it('starts a queued hook chat after a restart', async () => {
-  mockFileReferences = [
-    {
-      displayPath: 'review.txt',
-      absolutePath: '/project/review.txt',
-      repoName: 'Project',
-      kind: 'text',
-      textStart: 7,
-    },
-  ];
-  const identity = await runIdentity();
-  expect(await launch(identity)).toMatchObject({
-    status: 'queued',
-    queueId: queueId(identity),
-  });
-  expect((await saved(queueId(identity))).payload).toMatchObject({
-    fileReferences: mockFileReferences,
-  });
-  expect(JSON.stringify(await queueOperation(queueId(identity)))).not.toContain(
-    '/project/review.txt',
-  );
-  await restart();
-  clearActivity();
-  await finished(queueId(identity));
-  expect(mockTrace.filter((line) => line.startsWith('persist '))).toHaveLength(
-    1,
-  );
-  expect(mockDispatches).toHaveLength(1);
-  expect(mockDispatches[0]).toMatchObject({
-    chatId: chatId(identity),
-    fileReferences: mockFileReferences,
-  });
-  expect(await queueOperation(queueId(identity))).toMatchObject({
-    status: 'completed',
-    outcome: { kind: 'chat', result: 'started' },
-  });
-});
-it('keeps all seven queued edits across a restart', async () => {
-  const identity = await runIdentity();
-  await launch(identity);
-  const target = { projectId: 'p', worktreeId: 'w', chatId: chatId(identity) };
-  await hookChat.updateQueuedHookChatModel({
-    ...target,
-    model: 'claude-sonnet-4-6',
-  });
-  expect(
-    hookChat.updateQueuedHookChatInterfaceMode({
-      ...target,
-      interfaceMode: 'claude-code',
-    }),
-  ).toBe(true);
-  hookChat.updateQueuedHookChatCodexFastMode({ ...target, enabled: true });
-  await hookChat.updateQueuedHookChatModel({ ...target, model: 'gpt-5.4' });
-  hookChat.updateQueuedHookChatThinkingLevel({ ...target, level: 'low' });
-  hookChat.updateQueuedHookChatPlanMode({ ...target, enabled: true });
-  hookChat.updateQueuedHookChatApprovalMode({ ...target, mode: 'auto' });
-  const plugins = {
-    collectionIds: ['collection'],
-    skillRefs: [],
-    pluginRefs: [],
-    mcpServerRefs: [],
-  };
-  hookChat.updateQueuedHookChatPluginSelections({
-    ...target,
-    pluginSelections: plugins,
-    deferredToolsAllowed: false,
-  });
-  await until(() =>
-    saved(queueId(identity)).then(
-      (entry) => entry.revision >= 9,
-      () => false,
-    ),
-  );
-  expect((await saved(queueId(identity))).payload).toMatchObject({
-    model: 'gpt-5.4',
-    interfaceMode: 'claude-code',
-    retainedCodexSpeed: 'fast',
-    planMode: true,
-    approvalMode: 'auto',
-    thinkingLevel: 'low',
-    pluginSelections: plugins,
-  });
-  await restart();
-  clearActivity();
-  await finished(queueId(identity));
-  expect(mockDispatches[0]).toMatchObject({
-    model: 'gpt-5.4',
-    planMode: true,
-    approvalMode: 'ask',
-    thinkingLevel: 'low',
-    modelConfig: { speed: 'fast', fastMode: true, thinkingLevel: 'low' },
-    pluginSelections: undefined,
-    deferredToolsAllowed: false,
-  });
-  expect(mockCreatedTabs[0]).toMatchObject({ interfaceMode: 'claude-code' });
-});
-it('CAN-7153 starts a hook chat queued under the old name of a worktree by its UUID after a restart', async () => {
-  const identity = await runIdentity();
-  expect(await launch(identity)).toMatchObject({ status: 'queued' });
-  const listPath = writeLegacyWorktreeRow();
-  try {
+it(
+  'starts a queued hook chat after a restart',
+  async () => {
+    mockFileReferences = [
+      {
+        displayPath: 'review.txt',
+        absolutePath: '/project/review.txt',
+        repoName: 'Project',
+        kind: 'text',
+        textStart: 7,
+      },
+    ];
+    const identity = await runIdentity();
+    expect(await launch(identity)).toMatchObject({
+      status: 'queued',
+      queueId: queueId(identity),
+    });
+    expect((await saved(queueId(identity))).payload).toMatchObject({
+      fileReferences: mockFileReferences,
+    });
+    expect(
+      JSON.stringify(await queueOperation(queueId(identity))),
+    ).not.toContain('/project/review.txt');
     await restart();
     clearActivity();
     await finished(queueId(identity));
-    expect(mockDispatches).toEqual([
-      expect.objectContaining({
-        chatId: chatId(identity),
-        worktreeId: LEGACY_UUID,
-      }),
-    ]);
-    expect(mockStartedEvents).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ worktreeId: LEGACY_UUID }),
-      ]),
-    );
-  } finally {
-    rmSync(listPath, { force: true });
-  }
-});
-it('keeps recovered hook chats ahead of new ones on their worktree', async () => {
-  const first = await runIdentity();
-  const second = await runIdentity();
-  await launch(first);
-  await launch(second);
-  const release = Promise.withResolvers<void>();
-  mockRevalidate.mockImplementation(async () => {
-    await release.promise;
-    return {
-      status: 'valid',
-      cwd: '/project',
-      action: { type: 'chat', prompt: 'Review' },
-      hook: {
-        hookKey: 'project:pr:create',
-        triggerName: 'pr:create',
-        label: 'PR created',
-        target: 'project',
-        actions: [{ type: 'chat', prompt: 'Review' }],
-      },
+    expect(
+      mockTrace.filter((line) => line.startsWith('persist ')),
+    ).toHaveLength(1);
+    expect(mockDispatches).toHaveLength(1);
+    expect(mockDispatches[0]).toMatchObject({
+      chatId: chatId(identity),
+      fileReferences: mockFileReferences,
+    });
+    expect(await queueOperation(queueId(identity))).toMatchObject({
+      status: 'completed',
+      outcome: { kind: 'chat', result: 'started' },
+    });
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
+it(
+  'keeps all seven queued edits across a restart',
+  async () => {
+    const identity = await runIdentity();
+    await launch(identity);
+    const target = {
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: chatId(identity),
     };
-  });
-  mockRuntime.operations.close();
-  mockRuntime = createTestInitiatedWork(dir);
-  loadChat();
-  await mockRuntime.operations.ready();
-  clearActivity();
-  const third = await runIdentity();
-  expect(await launch(third)).toMatchObject({ status: 'queued' });
-  release.resolve();
-  await mockRuntime.operations.whenReconciled();
-  await finished(queueId(third));
-  expect(mockDispatches.map((args) => args.chatId)).toEqual([
-    chatId(first),
-    chatId(second),
-    chatId(third),
-  ]);
-});
-it('returns removed for a cancelled identity after a restart', async () => {
-  const identity = await runIdentity();
-  await launch(identity);
-  expect(await hookChat.cancelQueuedHookChat(queueId(identity))).toEqual({
-    cancelled: true,
-  });
-  await restart();
-  clearActivity();
-  expect(await launch(identity)).toEqual({
-    status: 'removed',
-    chatId: chatId(identity),
-  });
-  expect(mockDispatches).toHaveLength(0);
-});
+    await hookChat.updateQueuedHookChatModel({
+      ...target,
+      model: 'claude-sonnet-4-6',
+    });
+    await hookChat.flushPendingQueuedHookChatWrites(target);
+    expect(
+      await chatControls.setInterfaceMode({
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        interfaceMode: 'claude-code',
+      }),
+    ).toEqual({ updated: true });
+    hookChat.updateQueuedHookChatCodexFastMode({ ...target, enabled: true });
+    await hookChat.updateQueuedHookChatModel({ ...target, model: 'gpt-5.4' });
+    hookChat.updateQueuedHookChatThinkingLevel({ ...target, level: 'low' });
+    hookChat.updateQueuedHookChatPlanMode({ ...target, enabled: true });
+    hookChat.updateQueuedHookChatApprovalMode({ ...target, mode: 'auto' });
+    const plugins = {
+      collectionIds: ['collection'],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [],
+    };
+    hookChat.updateQueuedHookChatPluginSelections({
+      ...target,
+      pluginSelections: plugins,
+      deferredToolsAllowed: false,
+    });
+    await until(() =>
+      saved(queueId(identity)).then(
+        (entry) => entry.revision >= 9,
+        () => false,
+      ),
+    );
+    expect((await saved(queueId(identity))).payload).toMatchObject({
+      model: 'gpt-5.4',
+      interfaceMode: 'claude-code',
+      retainedCodexSpeed: 'fast',
+      planMode: true,
+      approvalMode: 'auto',
+      thinkingLevel: 'low',
+      pluginSelections: plugins,
+    });
+    await restart();
+    clearActivity();
+    await finished(queueId(identity));
+    expect(mockDispatches[0]).toMatchObject({
+      model: 'gpt-5.4',
+      planMode: true,
+      approvalMode: 'ask',
+      thinkingLevel: 'low',
+      modelConfig: { speed: 'fast', fastMode: true, thinkingLevel: 'low' },
+      pluginSelections: undefined,
+      deferredToolsAllowed: false,
+    });
+    expect(mockCreatedTabs[0]).toMatchObject({ interfaceMode: 'claude-code' });
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
+it(
+  'CAN-7153 starts a hook chat queued under the old name of a worktree by its UUID after a restart',
+  async () => {
+    const identity = await runIdentity();
+    expect(await launch(identity)).toMatchObject({ status: 'queued' });
+    const listPath = writeLegacyWorktreeRow();
+    try {
+      await restart();
+      clearActivity();
+      await finished(queueId(identity));
+      expect(mockDispatches).toEqual([
+        expect.objectContaining({
+          chatId: chatId(identity),
+          worktreeId: LEGACY_UUID,
+        }),
+      ]);
+      expect(mockStartedEvents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ worktreeId: LEGACY_UUID }),
+        ]),
+      );
+    } finally {
+      rmSync(listPath, { force: true });
+    }
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
+it(
+  'keeps recovered hook chats ahead of new ones on their worktree',
+  async () => {
+    const first = await runIdentity();
+    const second = await runIdentity();
+    await launch(first);
+    await launch(second);
+    const release = Promise.withResolvers<void>();
+    mockRevalidate.mockImplementation(async () => {
+      await release.promise;
+      return {
+        status: 'valid',
+        cwd: '/project',
+        action: { type: 'chat', prompt: 'Review' },
+        hook: {
+          hookKey: 'project:pr:create',
+          triggerName: 'pr:create',
+          label: 'PR created',
+          target: 'project',
+          actions: [{ type: 'chat', prompt: 'Review' }],
+        },
+      };
+    });
+    mockRuntime.operations.close();
+    mockRuntime = createTestInitiatedWork(dir);
+    loadChat();
+    await mockRuntime.operations.ready();
+    clearActivity();
+    const third = await runIdentity();
+    expect(await launch(third)).toMatchObject({ status: 'queued' });
+    release.resolve();
+    await mockRuntime.operations.whenReconciled();
+    await finished(queueId(third));
+    expect(mockDispatches.map((args) => args.chatId)).toEqual([
+      chatId(first),
+      chatId(second),
+      chatId(third),
+    ]);
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
+it(
+  'returns removed for a cancelled identity after a restart',
+  async () => {
+    const identity = await runIdentity();
+    await launch(identity);
+    expect(await chatControls.cancel(queueId(identity), 'local')).toEqual({
+      cancelled: true,
+    });
+    await restart();
+    clearActivity();
+    expect(await launch(identity)).toEqual({
+      status: 'removed',
+      chatId: chatId(identity),
+    });
+    expect(mockDispatches).toHaveLength(0);
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
 it('keeps the entry queued when its cancel cannot be recorded', async () => {
   const identity = await runIdentity();
   await launch(identity);
   jest
-    .spyOn(mockRuntime.hookQueue, 'finishCancelled')
+    .spyOn(mockRuntime.operations, 'cancel')
     .mockRejectedValueOnce(new Error('Ledger unavailable'));
-  await expect(
-    hookChat.cancelQueuedHookChat(queueId(identity)),
-  ).rejects.toThrow('Ledger unavailable');
+  await expect(chatControls.cancel(queueId(identity), 'local')).rejects.toThrow(
+    'Ledger unavailable',
+  );
   expect(
     hookChat.hasQueuedHookChat({
       projectId: 'p',
@@ -770,6 +853,7 @@ it.each([
     expect(mockCreatedTabs).toHaveLength(0);
     expect(mockDispatches).toHaveLength(0);
   },
+  RESTART_CASE_TIMEOUT_MS,
 );
 it.each([true, false])(
   'distinguishes an unavailable model from damaged saved data (model unavailable: %s)',
@@ -807,6 +891,7 @@ it.each([true, false])(
     clearActivity();
     expect(mockDispatches).toHaveLength(0);
   },
+  RESTART_CASE_TIMEOUT_MS,
 );
 
 it.each([true, false])(
@@ -850,45 +935,66 @@ it.each([true, false])(
   },
   RESTART_CASE_TIMEOUT_MS,
 );
-it('does not confirm a starting cancellation until its ledger write succeeds', async () => {
-  const identity = await runIdentity();
-  await launch(identity);
-  let release: () => void = () => {};
-  const blocked = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const markStarting = mockRuntime.hookQueue.markStarting.bind(
-    mockRuntime.hookQueue,
-  );
-  const mark = jest
-    .spyOn(mockRuntime.hookQueue, 'markStarting')
-    .mockImplementationOnce(async (id) => {
-      const result = await markStarting(id);
-      await blocked;
-      return result;
+it(
+  'does not confirm a starting cancellation until its ledger write succeeds',
+  async () => {
+    const identity = await runIdentity();
+    await launch(identity);
+    let release: () => void = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
     });
-  clearActivity();
-  await until(() => mark.mock.calls.length === 1);
-  await until(
-    async () => (await queueOperation(queueId(identity))).status === 'running',
-  );
-  const finish = jest
-    .spyOn(mockRuntime.hookQueue, 'finishCancelled')
-    .mockRejectedValue(new Error('Cancel write failed'));
-  const cancelling = hookChat.cancelQueuedHookChat(queueId(identity));
-  release();
-  await expect(cancelling).rejects.toThrow('Cancel write failed');
-  expect((await queueOperation(queueId(identity))).status).toBe('running');
-  expect(mockDispatches).toHaveLength(0);
-  finish.mockRestore();
-  expect(await hookChat.cancelQueuedHookChat(queueId(identity))).toEqual({
-    cancelled: true,
-  });
-  await restart();
-  clearActivity();
-  expect((await queueOperation(queueId(identity))).status).toBe('cancelled');
-  expect(mockDispatches).toHaveLength(0);
-});
+    const markStarting = mockRuntime.hookQueue.markStarting.bind(
+      mockRuntime.hookQueue,
+    );
+    const mark = jest
+      .spyOn(mockRuntime.hookQueue, 'markStarting')
+      .mockImplementationOnce(async (id) => {
+        const result = await markStarting(id);
+        await blocked;
+        return result;
+      });
+    const finishCancelled = jest.spyOn(
+      mockRuntime.hookQueue,
+      'finishCancelled',
+    );
+    clearActivity();
+    await until(() => mark.mock.calls.length === 1);
+    const runningOp = await queueOperation(queueId(identity));
+    await until(
+      async () =>
+        (await queueOperation(queueId(identity))).status === 'running',
+    );
+    const ledger = await mockRuntime.operations.ready();
+    const realFinish = ledger.finish.bind(ledger);
+    const finish = jest
+      .spyOn(ledger, 'finish')
+      .mockImplementation((operationId, ...rest) => {
+        if (operationId === runningOp.operationId) {
+          throw new Error('Cancel write failed');
+        }
+        return realFinish(operationId, ...rest);
+      });
+    const cancelling = mockRuntime.operations.cancel(runningOp.operationId, {
+      requestedBy: 'local',
+      reason: 'Queued hook chat cancelled by user.',
+    });
+    release();
+    await expect(cancelling).rejects.toThrow('Cancel write failed');
+    expect(finishCancelled).not.toHaveBeenCalled();
+    expect((await queueOperation(queueId(identity))).status).toBe('running');
+    expect(mockDispatches).toHaveLength(0);
+    finish.mockRestore();
+    expect(await chatControls.cancel(queueId(identity), 'local')).toEqual({
+      cancelled: true,
+    });
+    await restart();
+    clearActivity();
+    expect((await queueOperation(queueId(identity))).status).toBe('cancelled');
+    expect(mockDispatches).toHaveLength(0);
+  },
+  RESTART_CASE_TIMEOUT_MS,
+);
 
 it.each([true, false])(
   'keeps an entry cancellable when marking it running fails (force: %s)',
@@ -899,12 +1005,15 @@ it.each([true, false])(
       .spyOn(mockRuntime.hookQueue, 'markStarting')
       .mockRejectedValueOnce(new Error('Writer unavailable'));
     if (force)
-      await expect(
-        hookChat.forceQueuedHookChat(queueId(identity)),
-      ).rejects.toThrow('Writer unavailable');
+      await expect(chatControls.force(queueId(identity))).rejects.toThrow(
+        'Writer unavailable',
+      );
     else {
       clearActivity();
-      await until(() => mark.mock.calls.length > 0);
+      await until(
+        () => mark.mock.calls.length > 0,
+        'the start to be marked running',
+      );
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     expect((await queueOperation(queueId(identity))).status).toBe('queued');
@@ -915,7 +1024,7 @@ it.each([true, false])(
         chatId: chatId(identity),
       }),
     ).toBe(true);
-    expect(await hookChat.cancelQueuedHookChat(queueId(identity))).toEqual({
+    expect(await chatControls.cancel(queueId(identity), 'local')).toEqual({
       cancelled: true,
     });
     await restart();
@@ -969,10 +1078,10 @@ it('retains a core-cancelled placeholder until the terminal ledger write succeed
   ).toBe(true);
   expect(mockRemovedEvents).toHaveLength(0);
   clearActivity();
-  expect(await hookChat.forceQueuedHookChat(queueId(identity))).toEqual({
+  expect(await chatControls.force(queueId(identity))).toEqual({
     forced: false,
   });
-  expect(await hookChat.cancelQueuedHookChat(queueId(identity))).toEqual({
+  expect(await chatControls.cancel(queueId(identity), 'local')).toEqual({
     cancelled: true,
   });
   expect((await queueOperation(queueId(identity))).status).toBe('cancelled');
@@ -1401,4 +1510,342 @@ describe('saved queued hook chat authority (CAN-8204)', () => {
     },
     RESTART_CASE_TIMEOUT_MS,
   );
+});
+
+describe('CAN-9910 daemon queued hook-chat control routes', () => {
+  it(
+    'routes chat:cancel-queued-hook-chat, chat:force-queued-hook-chat, and chat:set-queued-hook-chat-interface-mode to core.initiatedWork.queue.chat.* after flushing pending model writes',
+    async () => {
+      loadChat(true);
+      const { IPC_CHANNELS } = jest.requireActual<typeof SharedTypes>(
+        '@canopy/desktop-shared/types',
+      );
+      expect([
+        IPC_CHANNELS.chatCancelQueuedHookChat,
+        IPC_CHANNELS.chatForceQueuedHookChat,
+        IPC_CHANNELS.chatSetQueuedHookChatInterfaceMode,
+      ]).toEqual([
+        'chat:cancel-queued-hook-chat',
+        'chat:force-queued-hook-chat',
+        'chat:set-queued-hook-chat-interface-mode',
+      ]);
+      const identity = await runIdentity();
+      await launch(identity);
+      const target = {
+        projectId: 'p',
+        worktreeId: 'w',
+        chatId: chatId(identity),
+      };
+      await hookChat.updateQueuedHookChatModel({
+        ...target,
+        model: 'claude-sonnet-4-6',
+      });
+
+      const instructions: Array<{ name: string; params: unknown }> = [];
+      let savedBeforeSetMode:
+        | Pick<HookQueueSavedEntry, 'revision' | 'payload'>
+        | undefined;
+      const ownerClient = {
+        instruction: jest.fn(
+          async (name: string, params: unknown): Promise<unknown> => {
+            instructions.push({ name, params });
+            if (name === 'core.initiatedWork.queue.chat.setInterfaceMode') {
+              savedBeforeSetMode = await saved(queueId(identity));
+              return { updated: true };
+            }
+            if (name === 'core.initiatedWork.queue.chat.force')
+              return { forced: true };
+            if (name === 'core.initiatedWork.queue.chat.cancel')
+              return { cancelled: true };
+            throw new Error(`Unexpected instruction: ${name}`);
+          },
+        ),
+      };
+      (
+        mockRuntime.hookQueue as unknown as {
+          attachedOwnerClient: () => Promise<typeof ownerClient>;
+        }
+      ).attachedOwnerClient = (): Promise<typeof ownerClient> =>
+        Promise.resolve(ownerClient);
+
+      expect(
+        chatControlsRoute.DAEMON_HOOK_QUEUE_CHAT_CONTROLS_PLATFORMS,
+      ).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+
+      await expect(
+        chatControlsRoute.setQueuedHookChatInterfaceModeInDaemon({
+          projectId: 'p',
+          worktreeId: 'w',
+          chatId: chatId(identity),
+          interfaceMode: 'claude-code',
+        }),
+      ).resolves.toEqual({ updated: true });
+      expect(savedBeforeSetMode?.payload).toMatchObject({
+        model: 'claude-sonnet-4-6',
+        providerType: 'claude',
+      });
+
+      await expect(
+        chatControlsRoute.forceQueuedHookChatInDaemon(queueId(identity)),
+      ).resolves.toEqual({ forced: true });
+      await expect(
+        chatControlsRoute.cancelQueuedHookChatInDaemon(queueId(identity)),
+      ).resolves.toEqual({ cancelled: true });
+
+      expect(instructions).toEqual([
+        {
+          name: 'core.initiatedWork.queue.chat.setInterfaceMode',
+          params: {
+            workspaceId: 'p',
+            worktreeId: 'w',
+            chatId: chatId(identity),
+            interfaceMode: 'claude-code',
+          },
+        },
+        {
+          name: 'core.initiatedWork.queue.chat.force',
+          params: { queueId: queueId(identity) },
+        },
+        {
+          name: 'core.initiatedWork.queue.chat.cancel',
+          params: { queueId: queueId(identity) },
+        },
+      ]);
+    },
+    RESTART_CASE_TIMEOUT_MS,
+  );
+
+  it('drives the real hook-chat host forceStart and syncChatEdit through createDaemonHookQueueRoute', async () => {
+    const { createDaemonHookQueueRoute } =
+      await import('../canopy-runtime/daemon-hook-queue-route');
+    const opened: Array<Record<string, unknown>> = [];
+    const resumed: Array<Record<string, unknown>> = [];
+    let pushFrame: (item: unknown) => void = () => undefined;
+    const client = {
+      signal: new AbortController().signal,
+      manifest: {
+        schemaRevisions: new Map([
+          ['core.initiatedWork.queue.hostRequests', 5],
+          ['core.initiatedWork.queue.resume', 5],
+        ]),
+      },
+      openStream: (
+        _name: string,
+        params: Record<string, unknown>,
+        handlers: { onFrame(frame: unknown): void },
+      ): Promise<{ close(): void }> => {
+        opened.push(params);
+        pushFrame = (item): void => handlers.onFrame({ kind: 'item', item });
+        return Promise.resolve({ close: (): void => undefined });
+      },
+      instruction: (
+        _name: string,
+        params: Record<string, unknown>,
+      ): Promise<unknown> => {
+        resumed.push(params);
+        return Promise.resolve({ status: 'ack' });
+      },
+    };
+    const route = createDaemonHookQueueRoute({
+      client: () => Promise.resolve(client as never),
+      base: () => Promise.resolve('/project'),
+      getOperation: (operationId) => mockRuntime.operations.get(operationId),
+      cancelQueuedPipeline: () => Promise.resolve(false),
+      onError: (): void => undefined,
+    });
+    if (!registeredChatHost)
+      throw new Error(
+        'Expected registerHookChatQueueHost to register chat host',
+      );
+    route.queue.registerHost('chat', registeredChatHost);
+    await until(() => opened.length === 1, 'hostRequests open');
+    expect(opened[0]).toMatchObject({ chatControls: true });
+
+    const identity = await runIdentity();
+    await launch(identity);
+    const target = {
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: chatId(identity),
+    };
+    await hookChat.updateQueuedHookChatModel({
+      ...target,
+      model: 'claude-sonnet-4-6',
+    });
+    await hookChat.flushPendingQueuedHookChatWrites(target);
+
+    // Trigger a failed main edit so persistFailed is true before syncChatEdit runs.
+    const saveEditSpy = jest.spyOn(mockRuntime.hookQueue, 'saveEdit');
+    saveEditSpy.mockRejectedValueOnce(new Error('Transient edit failure'));
+    hookChat.updateQueuedHookChatPlanMode({ ...target, enabled: true });
+    await hookChat.flushPendingQueuedHookChatWrites(target);
+    saveEditSpy.mockClear();
+
+    const op = await queueOperation(queueId(identity));
+
+    // Stale revision is rejected without mutating projection or writing disk.
+    pushFrame({
+      step: 'syncChatEdit',
+      kind: 'chat',
+      operationId: op.operationId,
+      queueId: queueId(identity),
+      operation: op,
+      requestId: 'req-sync-stale',
+      generation: 1,
+      revision: 1,
+      interfaceMode: 'auto',
+    });
+    await until(() => resumed.length === 1, 'stale syncChatEdit answer');
+    expect(resumed[0]).toEqual({
+      requestId: 'req-sync-stale',
+      generation: 1,
+      answer: { status: 'synced', applied: false },
+    });
+
+    // Current revision applies to the real host projection without writing back to disk
+    // and without clearing persistFailed.
+    pushFrame({
+      step: 'syncChatEdit',
+      kind: 'chat',
+      operationId: op.operationId,
+      queueId: queueId(identity),
+      operation: op,
+      requestId: 'req-sync-ok',
+      generation: 1,
+      revision: 4,
+      interfaceMode: 'claude-code',
+    });
+    await until(() => resumed.length === 2, 'applied syncChatEdit answer');
+    expect(resumed[1]).toEqual({
+      requestId: 'req-sync-ok',
+      generation: 1,
+      answer: { status: 'synced', applied: true },
+    });
+    expect(saveEditSpy).not.toHaveBeenCalled();
+
+    // Real forceStart retries the earlier failed persistNow (proving persistFailed
+    // stayed set) carrying both planMode and synced interfaceMode, then launches
+    // the Claude Code terminal and answers forced: true.
+    pushFrame({
+      step: 'forceStart',
+      kind: 'chat',
+      operationId: op.operationId,
+      queueId: queueId(identity),
+      operation: op,
+      requestId: 'req-force-ok',
+      generation: 1,
+    });
+    await until(() => resumed.length === 3, 'forceStart answer');
+    expect(saveEditSpy).toHaveBeenCalledTimes(1);
+    expect(saveEditSpy.mock.calls[0]?.[0]?.payload).toMatchObject({
+      planMode: true,
+      interfaceMode: 'claude-code',
+    });
+    expect(mockTerminalRequests).toEqual([
+      expect.objectContaining({
+        chatId: chatId(identity),
+        interfaceMode: 'claude-code',
+      }),
+    ]);
+    expect(resumed[2]).toEqual({
+      requestId: 'req-force-ok',
+      generation: 1,
+      answer: { status: 'forced', forced: true },
+    });
+
+    // M2: syncChatEdit returns applied: false while an entry is already starting.
+    const startingId = await runIdentity();
+    await launch(startingId);
+    let releaseStart: () => void = () => {};
+    const blockedStart = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    const realMarkStarting = mockRuntime.hookQueue.markStarting.bind(
+      mockRuntime.hookQueue,
+    );
+    const markSpy = jest
+      .spyOn(mockRuntime.hookQueue, 'markStarting')
+      .mockImplementationOnce(async (id) => {
+        await blockedStart;
+        return realMarkStarting(id);
+      });
+    clearActivity();
+    await until(
+      () => markSpy.mock.calls.length === 1,
+      'starting entry blocked',
+    );
+    const startingOp = await queueOperation(queueId(startingId));
+    pushFrame({
+      step: 'syncChatEdit',
+      kind: 'chat',
+      operationId: startingOp.operationId,
+      queueId: queueId(startingId),
+      operation: startingOp,
+      requestId: 'req-sync-starting',
+      generation: 1,
+      revision: 2,
+      interfaceMode: 'claude-code',
+    });
+    await until(() => resumed.length === 4, 'starting syncChatEdit answer');
+    expect(resumed[3]).toEqual({
+      requestId: 'req-sync-starting',
+      generation: 1,
+      answer: { status: 'synced', applied: false },
+    });
+    releaseStart();
+    await finished(queueId(startingId));
+    route.close();
+  });
+
+  it('skips finishQueue on a starting start error when coreCancelPending is set so daemon cancel still returns cancelled: true', async () => {
+    const identity = await runIdentity();
+    await launch(identity);
+    let reachedPersist: () => void = () => {};
+    const persistReached = new Promise<void>((resolve) => {
+      reachedPersist = resolve;
+    });
+    let failPersist: (error: Error) => void = () => {};
+    mockBeforePersist = (): Promise<void> => {
+      reachedPersist();
+      return new Promise<void>((_resolve, reject) => {
+        failPersist = reject;
+      });
+    };
+    const finishFailed = jest.spyOn(mockRuntime.hookQueue, 'finishFailed');
+    if (!registeredChatHost)
+      throw new Error(
+        'Expected registerHookChatQueueHost to register chat host',
+      );
+    let hostCancelEntered: () => void = () => {};
+    const hostCancelReady = new Promise<void>((resolve) => {
+      hostCancelEntered = resolve;
+    });
+    const realHostCancel = registeredChatHost.cancel.bind(registeredChatHost);
+    jest
+      .spyOn(registeredChatHost, 'cancel')
+      .mockImplementation(async (ref): Promise<void> => {
+        const pending = realHostCancel(ref);
+        hostCancelEntered();
+        return pending;
+      });
+    clearActivity();
+    await persistReached;
+    await until(
+      async () =>
+        (await queueOperation(queueId(identity))).status === 'running',
+      'entry running before cancel',
+    );
+    const cancelling = chatControls.cancel(queueId(identity), 'local');
+    await hostCancelReady;
+    failPersist(new Error('Tab persistence failed'));
+    await expect(cancelling).resolves.toEqual({ cancelled: true });
+    expect(finishFailed).not.toHaveBeenCalled();
+    expect(mockTrace).toContain(`remove ${chatId(identity)}`);
+    expect((await queueOperation(queueId(identity))).status).toBe('cancelled');
+    expect(mockDispatches).toHaveLength(0);
+  });
 });

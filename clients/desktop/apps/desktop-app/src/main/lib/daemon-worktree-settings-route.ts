@@ -165,6 +165,8 @@ export type DaemonWorktreeSettingsOperation =
   | DaemonSidebarGroupOperation
   | typeof WORK_ENTRY_REORDER
   | typeof WORK_ENTRY_UPDATE
+  | 'core.workEntry.create'
+  | 'core.workEntry.delete'
   | typeof COWORK_CREATE;
 
 export interface DaemonWorktreeSettingsClient {
@@ -1390,21 +1392,23 @@ export async function routeWorktreeMove(
   }
 }
 
-/**
- * A local window's Work Entry reorder, or its pin with `core.workEntry.update`
- * (CAN-9912 L6 W5); `null`: in process.
- */
+export function workEntryLifecycleRoute(): DaemonWorktreeSettingsRoute {
+  if (!active || coworkCreatesClosed) throw daemonOnlyRouteNotReady();
+  return active;
+}
+
+/** A local window's Work Entry reorder, or null to keep it in process. */
 export function routeWorkEntryReorder(
   workspaceId: string,
   call: DaemonWorktreeSettingsCall,
   idempotencyKey: string,
-  operation:
-    | typeof WORK_ENTRY_REORDER
-    | typeof WORK_ENTRY_UPDATE = WORK_ENTRY_REORDER,
 ): Promise<{ readonly result: unknown } | null> {
   return (
-    active?.send({ operation, workspaceId }, () => call, idempotencyKey) ??
-    Promise.resolve(null)
+    active?.send(
+      { operation: WORK_ENTRY_REORDER, workspaceId },
+      () => call,
+      idempotencyKey,
+    ) ?? Promise.resolve(null)
   );
 }
 
@@ -2356,4 +2360,55 @@ export function routeWorktreePipelineResultsMarkSeen(
       }),
     );
   return sendWorktreePipelineResultsMarkSeen(request);
+}
+
+/** One root grant covers the selection. Only main projects it to local paths. */
+export async function routeTemporaryRepositorySelection(
+  name: string,
+  proposedId: string,
+  repos: { name: string; path: string }[],
+): Promise<{ workspaceId: string; temporary: boolean; kind: string }> {
+  const grantId = randomUUID();
+  const key = randomUUID();
+  const params = CoreWorkspaceCreateParamsSchema.parse({
+    name,
+    source: {
+      kind: 'local_repository',
+      workspaceKind: 'multi_repo',
+      rootGrantId: grantId,
+    },
+    temporary: true,
+    _meta: { idempotencyKey: key },
+  });
+  const sent = await active?.send(
+    { operation: COWORK_CREATE, workspaceId: proposedId },
+    (client) =>
+      client.manifest.has('operations', PEER_ONLY_OPERATION)
+        ? (session, options): Promise<unknown> =>
+            session.instruction('core.workspace.create', params, {
+              ...options,
+              metadata: {
+                ...options.metadata,
+                temporaryRepositorySelection: { grantId, proposedId, repos },
+              },
+            })
+        : null,
+    key,
+  );
+  if (!sent)
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'Temporary project creation is unavailable on this host.',
+      retry: { kind: 'never' },
+    });
+  const parsed = CoreWorkspaceCreateResultSchema.safeParse(sent.result);
+  const workspace = parsed.data?.workspace;
+  if (
+    !workspace ||
+    workspace.kind === 'cowork' ||
+    (workspace.workspaceId === proposedId &&
+      (!workspace.temporary || workspace.kind !== 'multi_repo'))
+  )
+    throw mayHaveCompleted(key);
+  return workspace;
 }

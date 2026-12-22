@@ -2,6 +2,7 @@
 // reached the daemon never runs again in Electron main. Only a failure before
 // the send falls back in process, once.
 import type { listSkillLanes } from '../../skills/resource-lanes';
+import { registerDaemonTempwsRouteSuite } from '../../canopy-runtime/__tests__/daemon-tempws-route-suite';
 import type * as SkillRoute from '../daemon-skill-catalog-route';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import { createCoreMcpServerHandlers } from '@canopy/core-runtime/node/catalog/mcp-servers';
@@ -688,3 +689,5 @@ describe('CAN-9911 skill reads on the Windows desktop route', () => {
     }
   });
 });
+
+registerDaemonTempwsRouteSuite();

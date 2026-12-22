@@ -208,9 +208,10 @@ export function registerCodexLoginHandlers(
       // any cancel, so paused work keeps its grant, and the attempt closes
       // even when the check fails (a signed-out host), since the
       // controller's dialog is done with it. This computer's window keeps
-      // the failed check, to retry or cancel it there.
+      // the failed check, to retry or cancel it there. Either way core-daemon,
+      // which owns the attempt, cancels it (CAN-9909 codex-login flip).
       return isAppWindow(event.sender)
-        ? codexLoginManager.finish('cancelled')
+        ? codexLoginManager.cancel()
         : codexLoginManager.abandon();
     },
   );

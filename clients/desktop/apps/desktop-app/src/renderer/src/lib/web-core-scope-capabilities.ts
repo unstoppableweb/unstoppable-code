@@ -149,8 +149,10 @@ function buildWebCoreScopeCapabilities(
     chatRootTabLifecycle: false,
     chatPluginSelections: true,
     // Edit and Run now on a queued prompt reach Core with its revision (CAN-6651).
+    // Cloud queues do not serve move yet (web-core rejects mutation.kind === 'move').
     chatQueueEdits: true,
     chatQueueCancel: true,
+    chatQueueSteerAndMove: false,
     chatResetToPoint: false,
     chatAttachments: true,
     chatFileMentions: false,

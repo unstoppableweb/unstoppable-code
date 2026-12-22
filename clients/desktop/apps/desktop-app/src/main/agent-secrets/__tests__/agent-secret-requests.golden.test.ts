@@ -1,3 +1,11 @@
+import { registerSecretForm } from '../daemon-broker';
+import {
+  host as daemonHost,
+  replaceLease,
+} from '../../__tests__/helpers/secret-request-daemon';
+jest.mock('../../canopy-runtime/daemon-agent-secret-route', () =>
+  jest.requireActual<object>('../../__tests__/helpers/secret-request-daemon'),
+);
 import {
   existsSync,
   mkdtempSync,
@@ -49,6 +57,7 @@ type WaitObserver = {
 };
 const waitObservers = new Set<WaitObserver>();
 const waits = {
+  cancel: jest.fn(() => true),
   isOpen: jest.fn(() => true),
   observe: (observer: WaitObserver): (() => void) => {
     waitObservers.add(observer);
@@ -259,6 +268,8 @@ function host(mode: 'ask' | 'full-access' = 'ask'): RequestSecretsHost {
 beforeEach(() => {
   auditSpy = jest.spyOn(ChatSecretStore.prototype, 'audit');
   jest.clearAllMocks();
+  // A closed wait can leave a one-shot reply queued for the next form.
+  jest.mocked(respondToChatQuestion).mockReset();
   dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agent-secrets-'));
   now = Date.parse('2026-11-16T12:00:00.000Z');
   encryptionAvailable = true;
@@ -715,8 +726,25 @@ describe('RequestSecrets', () => {
 describe('secretRequest.submit and decline', () => {
   const requestId = '7a4c6e0c-5d0e-4f5a-9b7e-0b3a1e2f4c5d';
   let record: PersistedPendingQuestion;
-
-  beforeEach(() => {
+  let closeForm: (() => void) | undefined;
+  async function openForm(id = requestId): Promise<void> {
+    closeForm?.();
+    const question = record.questions[0];
+    if (!question?.secretRequest) throw new Error('Missing fixture');
+    closeForm = await registerSecretForm(id, scope, {
+      window: null,
+      request: question.secretRequest,
+      questionText: question.question,
+      daemonScope: false,
+    });
+  }
+  afterEach(() => {
+    closeForm?.();
+    closeForm = undefined;
+    daemonHost.online = true;
+    daemonHost.loseReply = undefined;
+  });
+  beforeEach(async () => {
     record = {
       requestId,
       toolUseId: 'codex-call-1',
@@ -740,6 +768,7 @@ describe('secretRequest.submit and decline', () => {
         },
       ],
     };
+    await openForm();
     jest.mocked(chatQuestionScope).mockReturnValue({
       workspaceId: scope.projectId,
       worktreeId: scope.worktreeId,
@@ -885,6 +914,168 @@ describe('secretRequest.submit and decline', () => {
     ]);
   });
 
+  /**
+   * A request waiting on its form, as the live tool wait holds it. Wrapped:
+   * an async function would await the request itself.
+   */
+  async function startWaiting(): Promise<{
+    result: ReturnType<typeof requestSecrets>;
+  }> {
+    let waitSignal: AbortSignal | undefined;
+    jest.mocked(requestAnswersFromRenderer).mockImplementation(
+      (options) =>
+        new Promise((_resolve, reject) => {
+          waitSignal = options.signal;
+          options.signal?.addEventListener('abort', () =>
+            reject(new Error('ask_user_cancelled')),
+          );
+          options.onRequestCreated?.(requestId);
+        }),
+    );
+    const result = requestSecrets(host('ask'), input);
+    for (let tries = 0; !waitSignal && tries < 200; tries += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    return { result };
+  }
+  const ended = {
+    accepted: false,
+    error: 'This request is no longer waiting.',
+    reason: 'ended',
+  };
+
+  it.each(['deadline', 'repeat'])(
+    'ends a decline while the broker reply is stuck (%s)',
+    async (mode) => {
+      setChatSecretStoreForTests(newStore());
+      const request = await startWaiting();
+      const reply = Promise.withResolvers<void>();
+      const sent = Promise.withResolvers<void>();
+      daemonHost.afterDispatch = async (operation): Promise<void> => {
+        if (operation === 'core.agent.secretRequest.decline') {
+          sent.resolve();
+          await reply.promise;
+        }
+      };
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const first = declineSecretRequest(requestId);
+        await sent.promise;
+        if (mode === 'deadline') {
+          await jest.advanceTimersByTimeAsync(
+            SECRET_REQUEST_DECLINE_SETTLE_MS - 1,
+          );
+          expect(beginSettlingSecretRequest(requestId, 'submit')).toBe(
+            'declining',
+          );
+          await jest.advanceTimersByTimeAsync(1);
+          await expect(first).resolves.toEqual({ accepted: true });
+        } else {
+          await expect(declineSecretRequest(requestId)).resolves.toEqual({
+            accepted: true,
+          });
+          await expect(first).resolves.toEqual(ended);
+        }
+        expect((await request.result).status).toBe('declined');
+        expect(beginSettlingSecretRequest(requestId, 'submit')).toBe('started');
+        endSettlingSecretRequest(requestId);
+        reply.resolve();
+        await new Promise<void>((done) => setImmediate(done));
+        expect(getChatStateCommandPort).not.toHaveBeenCalled();
+        expect(respondToChatQuestion).not.toHaveBeenCalled();
+      } finally {
+        reply.resolve();
+        daemonHost.afterDispatch = undefined;
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // CAN-9909 I1: no values are at stake in a decline, so it never depends
+  // on the daemon; a submission stores and settles nothing without it.
+  it('declines without the daemon, and never stores or settles a submission locally', async () => {
+    const store = newStore();
+    setChatSecretStoreForTests(store);
+    const request = await startWaiting();
+    daemonHost.online = false;
+    const result = await submitSecretRequest({
+      requestId,
+      values: { STRIPE_SECRET_KEY: CANARY },
+      useHeld: [],
+    });
+    expect(result.accepted).toBe(false);
+    expectNoCanary(JSON.stringify(result));
+    expect(await declineSecretRequest(requestId)).toEqual({ accepted: true });
+    expect((await request.result).status).toBe('declined');
+    expect(await store.listNames(scope)).toEqual([]);
+    expect(respondToChatQuestion).not.toHaveBeenCalled();
+  });
+
+  // CAN-9909 I1: a daemon restart or lease change drops the broker's
+  // handle; the form must end, never answer "Couldn't reach this chat"
+  // until the 59-minute timeout.
+  it('ends the wait when the daemon lost the form, and declines it locally', async () => {
+    const store = newStore();
+    setChatSecretStoreForTests(store);
+    replaceLease();
+    expect(
+      await submitSecretRequest({
+        requestId,
+        values: { STRIPE_SECRET_KEY: CANARY },
+        useHeld: [],
+      }),
+    ).toEqual(ended);
+    expect(waits.cancel).toHaveBeenCalledWith(
+      requestId,
+      expect.objectContaining({ reason: 'ask_user_cancelled' }),
+    );
+    expect(await store.listNames(scope)).toEqual([]);
+
+    await openForm();
+    const request = await startWaiting();
+    replaceLease();
+    expect(await declineSecretRequest(requestId)).toEqual({ accepted: true });
+    expect((await request.result).status).toBe('declined');
+    expect(respondToChatQuestion).not.toHaveBeenCalled();
+  });
+
+  // CAN-9909 I2: an answer the daemon staged but whose reply or take was
+  // lost must neither strand the wait nor refuse every retry.
+  it('settles an answer whose broker reply was lost', async () => {
+    const store = newStore();
+    setChatSecretStoreForTests(store);
+    jest.mocked(respondToChatQuestion).mockImplementation((request) => {
+      answerWait(request.questionId);
+      return Promise.resolve({ status: 'applied', result: {} as never });
+    });
+    // The submit reply is lost: a retry replaces the staged answer.
+    daemonHost.loseReply = 'core.agent.secretRequest.submit';
+    const submission = {
+      requestId,
+      values: { STRIPE_SECRET_KEY: CANARY },
+      useHeld: [],
+    };
+    expect((await submitSecretRequest(submission)).accepted).toBe(false);
+    expect(await submitSecretRequest(submission)).toEqual({ accepted: true });
+    expect(await store.heldNames(scope, ['STRIPE_SECRET_KEY'])).toEqual([
+      'STRIPE_SECRET_KEY',
+    ]);
+
+    // The take reply is lost: that answer can't be delivered, so the wait
+    // ends and the tool may ask afresh.
+    await store.remove(scope, ['STRIPE_SECRET_KEY']);
+    await openForm();
+    jest.mocked(respondToChatQuestion).mockClear();
+    waits.cancel.mockClear();
+    daemonHost.loseReply = 'core.agent.secretRequest.take';
+    expect(await submitSecretRequest(submission)).toEqual(ended);
+    expect(waits.cancel).toHaveBeenCalledWith(
+      requestId,
+      expect.objectContaining({ reason: 'ask_user_cancelled' }),
+    );
+    expect(await store.listNames(scope)).toEqual([]);
+    expect(respondToChatQuestion).not.toHaveBeenCalled();
+  });
+
   it('stores values before settling the wait with names and states only', async () => {
     const store = newStore();
     setChatSecretStoreForTests(store);
@@ -992,6 +1183,7 @@ describe('secretRequest.submit and decline', () => {
     setChatSecretStoreForTests(store);
     const shown = record.questions[0]?.secretRequest;
     if (shown) shown.storage = 'session';
+    await openForm();
     jest.mocked(respondToChatQuestion).mockImplementation((request) => {
       answerWait(request.questionId);
       return Promise.resolve({ status: 'applied', result: {} as never });
@@ -1026,7 +1218,11 @@ describe('secretRequest.submit and decline', () => {
     ];
     for (const submission of submissions) {
       const response = await submitSecretRequest({ requestId, ...submission });
-      expect(response.accepted).toBe(false);
+      // The person's selection is at fault, not the chat (CAN-9909 m1).
+      expect(response).toEqual({
+        accepted: false,
+        error: 'Check the secrets and try again.',
+      });
       expectNoCanary(JSON.stringify(response));
     }
     expect(respondToChatQuestion).not.toHaveBeenCalled();
@@ -1120,6 +1316,7 @@ describe('secretRequest.submit and decline', () => {
       result: ReturnType<typeof requestSecrets>;
     }> => {
       currentId = id;
+      await openForm(id);
       waitSignal = undefined;
       const result = requestSecrets(
         { ...host('full-access'), getWindow: () => window },
@@ -1197,9 +1394,12 @@ describe('secretRequest.submit and decline', () => {
     const retriedId = '8b5d7f1d-6e1f-4a6b-8c8f-1c4b2f3a5d6e';
     const retried = await start(retriedId);
     hang();
-    void declineSecretRequest(retriedId);
+    const firstDecline = declineSecretRequest(retriedId);
+    // Let the first attempt reach the stalled chat read before retrying.
+    await new Promise<void>((done) => setImmediate(done));
     expect(await declineSecretRequest(retriedId)).toEqual({ accepted: true });
     expect((await retried.result).status).toBe('declined');
+    await expect(firstDecline).resolves.toEqual(ended);
     const timedId = '9c6e8a2e-7f2a-4b7c-9d9a-2d5c3a4b6e7f';
     const timed = await start(timedId);
     // This read answers only after the settle time ran out.

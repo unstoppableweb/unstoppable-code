@@ -259,6 +259,17 @@ export interface AgentSessionRuntimePort {
     worktreeId: string,
     chatId: string,
   ) => SessionTurnSettings | undefined;
+  readonly sessionHasActiveTurnOrNativeWork: (
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ) => boolean;
+  readonly updateSessionTurnSettingsModel: (
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+    model: ChatModel,
+  ) => void;
   readonly updateSessionModel: (key: string, model: ChatModel) => void;
   readonly getSessionSelectedModel: (
     projectId: string,
@@ -562,6 +573,10 @@ export const getSessionGlobalInstructionsSnapshot: AgentSessionRuntimePort['getS
   /* @__PURE__ */ fwd((r) => r.getSessionGlobalInstructionsSnapshot);
 export const getSessionTurnSettings: AgentSessionRuntimePort['getSessionTurnSettings'] =
   /* @__PURE__ */ fwd((r) => r.getSessionTurnSettings);
+export const sessionHasActiveTurnOrNativeWork: AgentSessionRuntimePort['sessionHasActiveTurnOrNativeWork'] =
+  /* @__PURE__ */ fwd((r) => r.sessionHasActiveTurnOrNativeWork);
+export const updateSessionTurnSettingsModel: AgentSessionRuntimePort['updateSessionTurnSettingsModel'] =
+  /* @__PURE__ */ fwd((r) => r.updateSessionTurnSettingsModel);
 export const updateSessionModel: AgentSessionRuntimePort['updateSessionModel'] =
   /* @__PURE__ */ fwd((r) => r.updateSessionModel);
 export const getSessionSelectedModel: AgentSessionRuntimePort['getSessionSelectedModel'] =

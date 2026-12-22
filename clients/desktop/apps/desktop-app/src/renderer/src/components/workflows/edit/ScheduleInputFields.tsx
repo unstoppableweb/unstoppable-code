@@ -16,8 +16,10 @@ import {
   type PipelineProjectKind,
 } from '@canopy/ui-app/workflows';
 import { FormField, TextInput } from '@canopy/ui-shared/components';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
 import {
   useWorkflowTaskChoices,
+  withBotPrimaryTaskChoice,
   workflowTaskProjectId,
 } from '@/lib/workflowTaskChoices';
 import { BotPickerField } from '../../automations/form/AutomationFormBotField';
@@ -58,6 +60,7 @@ function ScheduleValueField({
   required,
   disabled,
   picker,
+  offersPrimaryChat,
   onChange,
 }: {
   readonly name: string;
@@ -67,6 +70,8 @@ function ScheduleValueField({
   readonly required: boolean;
   readonly disabled: boolean;
   readonly picker: SchedulePickerInput | undefined;
+  /** Whether a task picker lists its Bot's Primary chat first (CAN-10659). */
+  readonly offersPrimaryChat: boolean;
   readonly onChange: (value: string) => void;
 }): JSX.Element {
   const projectEntries = usePipelineProjectEntries(
@@ -89,7 +94,12 @@ function ScheduleValueField({
   const taskEntries =
     taskChoices === undefined || taskChoices === null
       ? taskChoices
-      : pipelineTaskEntries(taskChoices, { value, required });
+      : pipelineTaskEntries(
+          offersPrimaryChat
+            ? withBotPrimaryTaskChoice(taskChoices)
+            : taskChoices,
+          { value, required },
+        );
   const testId = `workflow-schedule-input-${name}`;
   const shown =
     picker?.picker === 'project' && projectEntries !== null
@@ -218,16 +228,25 @@ export function ScheduleInputFields({
             />
           );
         }
+        const picker = pickerInputs?.get(key);
+        const value = values.get(key) ?? '';
         return (
           <ScheduleValueField
             key={key}
             name={key}
-            value={values.get(key) ?? ''}
+            value={value}
             values={values}
             required={requiredInputs.has(key)}
             disabled={disabled}
-            picker={pickerInputs?.get(key)}
-            onChange={(value): void => onChange(key, value)}
+            picker={picker}
+            offersPrimaryChat={
+              picker?.picker === 'task' &&
+              picker.place.kind === 'bot' &&
+              'input' in picker.place &&
+              botInputs.has(picker.place.input) &&
+              (bots !== null || value === BOT_PRIMARY_SCOPE_ID)
+            }
+            onChange={(next): void => onChange(key, next)}
           />
         );
       })}

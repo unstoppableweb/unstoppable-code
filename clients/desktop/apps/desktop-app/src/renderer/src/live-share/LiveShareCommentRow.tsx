@@ -9,7 +9,7 @@ import {
 import { useLiveShareCommentActions } from './live-share-comments';
 
 /**
- * A live share message in a chat (CAN-10119): the shared bubble, with the
+ * A live share message in a chat (CAN-10119): the shared row, with the
  * actions the surface showing it allows (the owner's Attach to prompt and
  * Delete, a viewer's Delete on their own). Its author is looked up among the
  * share's people by the email it was recorded under, for their registered
@@ -46,7 +46,7 @@ export function LiveShareCommentRow({
       body={block.body}
       authorRemoved={block.authorRemoved}
       replyTo={block.replyExcerpt}
-      you={byOwner && reading}
+      you={(byOwner && reading) || block.own}
       continued={block.continued === true}
       mentionsReader={
         !block.own &&

@@ -1,7 +1,11 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { readWorkspaceIndex } from '../workspace/read-formats';
+import { isValidId } from '../identifiers';
+import {
+  readWorkspaceIndex,
+  type WorkspaceIndexRead,
+} from '../workspace/read-formats';
 
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' &&
@@ -10,6 +14,30 @@ function errorCode(error: unknown): string | undefined {
     typeof error.code === 'string'
     ? error.code
     : undefined;
+}
+
+const indexPathFor = (dataRoot: string): string =>
+  join(dataRoot, 'workspaces', 'index.json');
+
+async function readProjects(
+  indexPath: string,
+): Promise<WorkspaceIndexRead<string>> {
+  const raw = await readFile(indexPath, 'utf8');
+  return readWorkspaceIndex({ state: 'present', raw }, () => undefined);
+}
+
+/** One snapshot per setup. A partial index can confirm only its readable rows. */
+export async function readSavedSetupPins(
+  dataRoot: string,
+  projectIds: readonly string[],
+): Promise<string[]> {
+  const candidates = [...new Set(projectIds)].filter(
+    (id) => isValidId(id) && !isBotProjectId(id),
+  );
+  if (candidates.length === 0) return [];
+  const index = await readProjects(indexPathFor(dataRoot)).catch(() => null);
+  if (!index) return [];
+  return candidates.filter((id) => index.rawEntriesById.has(id));
 }
 
 /**
@@ -23,7 +51,7 @@ function errorCode(error: unknown): string | undefined {
 export function createSavedLocalProjectExists(
   dataRoot: string,
 ): (projectId: string) => Promise<boolean> {
-  const indexPath = join(dataRoot, 'workspaces', 'index.json');
+  const indexPath = indexPathFor(dataRoot);
   let cachedStamp: string | null = null;
   let cachedIds: ReadonlySet<string> | null = null;
 
@@ -46,9 +74,9 @@ export function createSavedLocalProjectExists(
       return cachedIds.has(projectId);
     }
 
-    let raw: string;
+    let index: WorkspaceIndexRead<string>;
     try {
-      raw = await readFile(indexPath, 'utf8');
+      index = await readProjects(indexPath);
     } catch (error) {
       if (errorCode(error) === 'ENOENT') {
         cachedStamp = null;
@@ -57,10 +85,6 @@ export function createSavedLocalProjectExists(
       }
       throw new Error('Saved project inventory could not be read.');
     }
-    const index = readWorkspaceIndex(
-      { state: 'present', raw },
-      () => undefined,
-    );
     const ids = new Set(index.entries.map((entry) => entry.id));
     if (index.authority === 'unreadable' || index.authority === 'partial') {
       cachedStamp = null;

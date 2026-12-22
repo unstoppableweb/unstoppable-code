@@ -1594,18 +1594,40 @@ function executeState(
   const installSnapshot = async (
     snapshot: ExecutionState,
     expectedRevision?: string,
+    beforeInstall?: () => void,
   ): Promise<boolean> => {
+    let refused = false;
+    const guardedBeforeInstall = beforeInstall
+      ? (): void => {
+          try {
+            beforeInstall();
+          } catch (error) {
+            refused = true;
+            throw error;
+          }
+        }
+      : undefined;
     try {
       if (expectedRevision === undefined) {
-        await saveExecutionState(snapshot, options.runtime.executionsDir);
+        await saveExecutionState(
+          snapshot,
+          options.runtime.executionsDir,
+          guardedBeforeInstall
+            ? { beforeInstall: guardedBeforeInstall }
+            : undefined,
+        );
         return true;
       }
       return await saveExecutionStateIfUnchanged(
         snapshot,
         options.runtime.executionsDir,
         expectedRevision,
+        guardedBeforeInstall
+          ? { beforeInstall: guardedBeforeInstall }
+          : undefined,
       );
     } catch (error) {
+      if (refused) throw error;
       // The first failure is kept: later saves carry it, and the run's
       // settle reports it. A fenced incarnation records nothing.
       if (!fenced)
@@ -2062,121 +2084,184 @@ function executeState(
     portalCommandId?: string,
     authorization?: Pick<
       ExecutionOptions,
-      'executionContext' | 'childPipelineAuthorizations' | 'secretEnv'
+      | 'executionContext'
+      | 'childPipelineAuthorizations'
+      | 'secretEnv'
+      | 'admitStart'
     >,
   ): Promise<ExecutionState> => {
-    const staleStatusReasonId = statusReasonIds.find(
-      (id) => !currentState.status_reasons.some((reason) => reason.id === id),
-    );
-    if (staleStatusReasonId) {
-      throw new Error(
-        `Status reason "${staleStatusReasonId}" is stale or does not belong to execution "${currentState.id}"`,
-      );
-    }
-    const reasonsBeforeResume = [...currentState.status_reasons];
-    const responseLocators = new Set(
-      pauseResponses.map(
-        (response) => `${response.job_id}\0${response.step_id}`,
-      ),
-    );
-    const selectedInputReasonWithoutResponse = statusReasonIds
-      .map((id) =>
-        currentState.status_reasons.find(
-          (reason) => reason.id === id && reason.kind === 'input_required',
-        ),
-      )
-      .find(
-        (reason) =>
-          reason !== undefined &&
-          !responseLocators.has(
-            `${reason.source.job_id}\0${reason.source.step_id}`,
-          ),
-      );
-    if (selectedInputReasonWithoutResponse) {
-      throw new Error(
-        `Cannot resume "${currentState.id}": execution is waiting for input answers`,
-      );
-    }
+    authorization?.admitStart?.();
+    // CAN-9910: every live resume validates and prepares against the state
+    // the resumes queued before it saved, so two overlapping resumes never
+    // both consume one checkpoint or restore one the other consumed.
+    let reasonsBeforeResume: PipelineStatusReason[] = [];
     const selectedJobIds = new Set<string>();
-    // A child's approval resumes with its own reason, not as this run's pause.
-    const pauseReasonIds = new Set(
-      currentState.status_reasons
-        .filter(
-          (reason) =>
-            reason.kind === 'input_required' ||
-            (reason.kind === 'action_paused' && !reason.source.child_reason_id),
+    const saveResume = persistQueue.then(async () => {
+      authorization?.admitStart?.();
+      const staleStatusReasonId = statusReasonIds.find(
+        (id) => !currentState.status_reasons.some((reason) => reason.id === id),
+      );
+      if (staleStatusReasonId) {
+        throw new Error(
+          `Status reason "${staleStatusReasonId}" is stale or does not belong to execution "${currentState.id}"`,
+        );
+      }
+      reasonsBeforeResume = [...currentState.status_reasons];
+      const responseLocators = new Set(
+        pauseResponses.map(
+          (response) => `${response.job_id}\0${response.step_id}`,
+        ),
+      );
+      const selectedInputReasonWithoutResponse = statusReasonIds
+        .map((id) =>
+          currentState.status_reasons.find(
+            (reason) => reason.id === id && reason.kind === 'input_required',
+          ),
         )
-        .map((reason) => reason.id),
-    );
-    const explicitPauseLocators = new Set(
-      pauseResponses.map(
-        (response) => `${response.job_id}\0${response.step_id}`,
-      ),
-    );
-    const implicitActionPauseResponses = statusReasonIds.flatMap((id) => {
-      const reason = currentState.status_reasons.find(
-        (candidate) =>
-          candidate.id === id && candidate.kind === 'action_paused',
-      );
-      if (!reason) return [];
-      const checkpoint = currentState.pending_pauses.find(
-        (candidate) =>
-          candidate.job_id === reason.source.job_id &&
-          candidate.step_id === reason.source.step_id &&
-          candidate.kind === 'action',
-      );
-      if (
-        !checkpoint ||
-        explicitPauseLocators.has(`${checkpoint.job_id}\0${checkpoint.step_id}`)
-      ) {
-        return [];
+        .find(
+          (reason) =>
+            reason !== undefined &&
+            !responseLocators.has(
+              `${reason.source.job_id}\0${reason.source.step_id}`,
+            ),
+        );
+      if (selectedInputReasonWithoutResponse) {
+        throw new Error(
+          `Cannot resume "${currentState.id}": execution is waiting for input answers`,
+        );
       }
-      return [
-        {
-          checkpoint_id: checkpoint.id,
-          job_id: checkpoint.job_id,
-          step_id: checkpoint.step_id,
-        },
-      ];
-    });
-    const allPauseResponses = [
-      ...pauseResponses,
-      ...implicitActionPauseResponses,
-    ];
-    // Answers and reasons are applied to copies, and the run takes them only
-    // once both are, so a refusal of either leaves the run as it was. A job
-    // an answer requeued can still take a reason of the same resume, such as
-    // its child's approval beside its child's input (CAN-6868).
-    let resumed: ExecutionState = currentState;
-    const answeredJobIds = new Set<string>();
-    if (allPauseResponses.length > 0) {
-      const applied = applyPauseResponses(currentState, allPauseResponses);
-      resumed = applied.state;
-      for (const jobId of applied.selectedJobIds) {
-        answeredJobIds.add(jobId);
-        selectedJobIds.add(jobId);
-      }
-    }
-    const providerReasonIds = statusReasonIds.filter(
-      (id) => !pauseReasonIds.has(id),
-    );
-    if (providerReasonIds.length > 0) {
-      resumed = prepareActiveExecutionResume(resumed, {
-        statusReasonIds: providerReasonIds,
-        requeuedJobIds: answeredJobIds,
+      // A child's approval resumes with its own reason, not as this run's pause.
+      const pauseReasonIds = new Set(
+        currentState.status_reasons
+          .filter(
+            (reason) =>
+              reason.kind === 'input_required' ||
+              (reason.kind === 'action_paused' &&
+                !reason.source.child_reason_id),
+          )
+          .map((reason) => reason.id),
+      );
+      const explicitPauseLocators = new Set(
+        pauseResponses.map(
+          (response) => `${response.job_id}\0${response.step_id}`,
+        ),
+      );
+      const implicitActionPauseResponses = statusReasonIds.flatMap((id) => {
+        const reason = currentState.status_reasons.find(
+          (candidate) =>
+            candidate.id === id && candidate.kind === 'action_paused',
+        );
+        if (!reason) return [];
+        const checkpoint = currentState.pending_pauses.find(
+          (candidate) =>
+            candidate.job_id === reason.source.job_id &&
+            candidate.step_id === reason.source.step_id &&
+            candidate.kind === 'action',
+        );
+        if (
+          !checkpoint ||
+          explicitPauseLocators.has(
+            `${checkpoint.job_id}\0${checkpoint.step_id}`,
+          )
+        ) {
+          return [];
+        }
+        return [
+          {
+            checkpoint_id: checkpoint.id,
+            job_id: checkpoint.job_id,
+            step_id: checkpoint.step_id,
+          },
+        ];
       });
-      for (const reason of currentState.status_reasons) {
-        if (providerReasonIds.includes(reason.id))
-          selectedJobIds.add(reason.source.job_id);
+      const allPauseResponses = [
+        ...pauseResponses,
+        ...implicitActionPauseResponses,
+      ];
+      // Answers and reasons are applied to copies, and the run takes them only
+      // once both are, so a refusal of either leaves the run as it was. A job
+      // an answer requeued can still take a reason of the same resume, such as
+      // its child's approval beside its child's input (CAN-6868).
+      let resumed: ExecutionState = currentState;
+      const answeredJobIds = new Set<string>();
+      if (allPauseResponses.length > 0) {
+        const applied = applyPauseResponses(currentState, allPauseResponses);
+        resumed = applied.state;
+        for (const jobId of applied.selectedJobIds) {
+          answeredJobIds.add(jobId);
+          selectedJobIds.add(jobId);
+        }
       }
-    }
-    if (resumed !== currentState) {
-      for (const jobId of selectedJobIds)
-        currentState.jobs[jobId] = resumed.jobs[jobId];
-      currentState.pending_pauses = resumed.pending_pauses;
-      currentState.status_reasons = resumed.status_reasons;
-    }
-    await persistState('execution.updated', () => {
+      const providerReasonIds = statusReasonIds.filter(
+        (id) => !pauseReasonIds.has(id),
+      );
+      if (providerReasonIds.length > 0) {
+        resumed = prepareActiveExecutionResume(resumed, {
+          statusReasonIds: providerReasonIds,
+          requeuedJobIds: answeredJobIds,
+        });
+        for (const reason of currentState.status_reasons) {
+          if (providerReasonIds.includes(reason.id))
+            selectedJobIds.add(reason.source.job_id);
+        }
+      }
+      const snapshot = cloneState(currentState);
+      if (resumed !== currentState) {
+        const clonedResumed = cloneState(resumed);
+        for (const jobId of selectedJobIds)
+          snapshot.jobs[jobId] = clonedResumed.jobs[jobId];
+        snapshot.pending_pauses = clonedResumed.pending_pauses;
+        snapshot.status_reasons = clonedResumed.status_reasons;
+      }
+      if (authorization?.executionContext !== undefined) {
+        snapshot.execution_context = authorization.executionContext;
+      }
+      if (authorization?.childPipelineAuthorizations !== undefined) {
+        snapshot.child_pipeline_authorizations =
+          authorization.childPipelineAuthorizations;
+      }
+      if (initiationSource !== undefined) {
+        snapshot.initiation_source = initiationSource;
+      }
+      recordRemoteControlCommandReceipt(snapshot, portalCommandId);
+      // What this resume consumed and added, taken before the install
+      // yields: a sibling job may record its own pause meanwhile (CAN-9910).
+      const pauseIds = new Set(
+        currentState.pending_pauses.map((pause) => pause.id),
+      );
+      const reasonIds = new Set(
+        currentState.status_reasons.map((reason) => reason.id),
+      );
+      const keptPauseIds = new Set(
+        snapshot.pending_pauses.map((pause) => pause.id),
+      );
+      const keptReasonIds = new Set(
+        snapshot.status_reasons.map((reason) => reason.id),
+      );
+      const addedPauses = snapshot.pending_pauses.filter(
+        (pause) => !pauseIds.has(pause.id),
+      );
+      const addedReasons = snapshot.status_reasons.filter(
+        (reason) => !reasonIds.has(reason.id),
+      );
+      await installSnapshot(snapshot, undefined, authorization?.admitStart);
+      if (resumed !== currentState) {
+        for (const jobId of selectedJobIds)
+          currentState.jobs[jobId] = snapshot.jobs[jobId];
+        currentState.pending_pauses = [
+          ...currentState.pending_pauses.filter(
+            (pause) => !pauseIds.has(pause.id) || keptPauseIds.has(pause.id),
+          ),
+          ...addedPauses,
+        ];
+        currentState.status_reasons = [
+          ...currentState.status_reasons.filter(
+            (reason) =>
+              !reasonIds.has(reason.id) || keptReasonIds.has(reason.id),
+          ),
+          ...addedReasons,
+        ];
+      }
       if (authorization?.executionContext !== undefined) {
         currentState.execution_context = authorization.executionContext;
       }
@@ -2190,7 +2275,10 @@ function executeState(
         currentState.initiation_source = initiationSource;
       }
       recordRemoteControlCommandReceipt(currentState, portalCommandId);
+      if (!fenced) emitEvent('execution.updated', cloneState(snapshot));
     });
+    persistQueue = saveResume.catch(() => undefined);
+    await saveResume;
     // The resume is saved: agents paused on the checkpoints it consumed run
     // again, so the host stops offering them as Ledger owners.
     await notePipelineLedgerResuming(
@@ -3321,8 +3409,14 @@ export async function executePipeline(
     );
   }
   state.plan_hash_before = await hashPlanFile(state);
+  // Checked before entering the save and re-checked under the execution write
+  // lock immediately before each atomic file install attempt (CAN-9910).
+  executionOptions.admitStart?.();
   await saveExecutionState(state, executionOptions.runtime.executionsDir, {
     cancellation: 'clear_before',
+    ...(executionOptions.admitStart
+      ? { beforeInstall: executionOptions.admitStart }
+      : {}),
   });
   await executionOptions.beforeStart?.(cloneState(state));
   return executeState(state, executionOptions);
@@ -3557,6 +3651,9 @@ export async function resumePipeline(
   }
   recordRemoteControlCommandReceipt(recoveredState, options.portalCommandId);
   revokeReplayedSurvival(recoveredState);
+  // Checked before entering the save and re-checked under the execution write
+  // lock immediately before each atomic install / CAS retry attempt (CAN-9910).
+  options.admitStart?.();
   const cancelledFirst = await installUnlessCancelled(
     executionId,
     options.runtime.executionsDir,
@@ -3565,7 +3662,10 @@ export async function resumePipeline(
         recoveredState,
         options.runtime.executionsDir,
         expectedRevision,
-        { cancellation: 'clear_before' },
+        {
+          cancellation: 'clear_before',
+          ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
+        },
       ),
     stored?.revision,
   );
@@ -3693,8 +3793,10 @@ export async function retryPipelineExecution(
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
   revokeReplayedSurvival(retryState);
+  options.admitStart?.();
   await saveExecutionState(retryState, options.runtime.executionsDir, {
     cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
   });
   return executeState(retryState, {
     ...options,
@@ -3773,8 +3875,10 @@ export async function retryMatrixJobExecution(
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
   revokeReplayedSurvival(retryState);
+  options.admitStart?.();
   await saveExecutionState(retryState, options.runtime.executionsDir, {
     cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
   });
   const pipelinePackageOverlay = await loadPipelinePackageExecutionOverlay(
     retryState.pipeline_package_snapshot,
@@ -4111,8 +4215,10 @@ export async function rerunPipelineExecution(
     );
     throw error;
   }
+  options.admitStart?.();
   await saveExecutionState(state, options.runtime.executionsDir, {
     cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
   });
   return executeState(state, {
     ...options,

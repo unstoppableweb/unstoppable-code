@@ -1391,6 +1391,12 @@ export interface PreferenceOutboxPort<
    */
   hostAuthority(): HostAuthority<T> | null;
   /**
+   * Cold-load OS notification offer suppression migration on core-daemon
+   * (CAN-9912), serialized with outbox saves and draining any queued saves
+   * first so pending overrides are overlaid consistently.
+   */
+  migrateNotificationOffer(): Promise<T>;
+  /**
    * Strictly read-only runtime projection of the disk base and the outbox
    * overlay using the owner's parser, replay rules and loaded in-memory state
    * without writing, quarantining or contacting the daemon (CAN-9905).
@@ -2551,6 +2557,29 @@ export function createPreferenceOutboxPort<T extends object>(
       };
     },
     isDaemonOwned: () => true,
+    migrateNotificationOffer: () =>
+      serial(async () => {
+        unavailableCause = undefined;
+        await loaded();
+        await drainNow();
+        if (queued()) {
+          return overlay(baseValue(await readBase()));
+        }
+        if (!client.migrateNotificationOffer) {
+          throw new Error(
+            'Daemon preferences client is missing migrateNotificationOffer.',
+          );
+        }
+        const base = await readBase(() => {
+          if (!client.migrateNotificationOffer) {
+            throw new Error(
+              'Daemon preferences client is missing migrateNotificationOffer.',
+            );
+          }
+          return client.migrateNotificationOffer();
+        });
+        return overlay(baseValue(base));
+      }),
     drain,
     pending: () =>
       state.entries.length + (state.revocations.length > 0 ? 1 : 0),

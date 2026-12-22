@@ -1,3 +1,5 @@
+import { realpath } from 'node:fs/promises';
+import { isErrnoException } from '../type-guards';
 import { isAbsolute, join, resolve, win32 } from 'node:path';
 import {
   CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_QUERY_DEFINITIONS,
@@ -11,6 +13,7 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
 import { isValidId } from '../identifiers';
+import type { CanopyJsonSourcePort } from '../script/canopy-json-port';
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import type {
@@ -18,6 +21,13 @@ import type {
   W5WorktreeListRow,
 } from '../w5/worktree-list-repository';
 import { normalizeCoreWorkspaceActivitySectionOrder } from './core-workspace-projection';
+import {
+  assertCheckoutResolves,
+  readOverlaidRepos,
+  type CheckoutRepo,
+  type CheckoutWorkspaceConfig,
+  type WorkspaceCheckoutReads,
+} from './workspace-checkout-reads';
 import type { WorkspaceConfigNormalizer } from './workspace-config-normalizer';
 
 export const CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_OPERATIONS: readonly string[] = [
@@ -32,6 +42,13 @@ export interface CoreWorkspaceAdhocJoinOptionsModuleOptions {
     WorkspaceConfigNormalizer,
     'normalizeWorkspaceConfig'
   >;
+  /** Source checkout canopy.json reader for applying the source overlay. */
+  readonly canopyJson: CanopyJsonSourcePort;
+  /** Resolves a configured sourceRepoPath to its reference checkout root. */
+  readonly repoRoot?: (
+    sourceRepoPath: string,
+    signal?: AbortSignal,
+  ) => Promise<string>;
   /** Path flavor of the serving host (`win32` folds path comparisons). */
   readonly pathFlavor?: 'posix' | 'win32';
   /** Counts committed archived containers for a workspace; never throws. */
@@ -46,7 +63,7 @@ export interface CoreWorkspaceAdhocJoinOptionsModuleOptions {
   ) => Promise<string | null>;
 }
 
-type RepoIdentity =
+export type RepoIdentity =
   | {
       readonly kind: 'remote';
       readonly remoteUrl: string;
@@ -60,9 +77,11 @@ interface LoadedWorkspace {
   readonly color?: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
   readonly temporary: boolean;
+  readonly temporaryRepoIdentityKeys?: readonly string[] | undefined;
   readonly repoPath?: string;
   readonly repos: readonly {
     readonly id: string;
+    readonly name: string;
     readonly repoPath: string;
     readonly manifestUrl?: string;
   }[];
@@ -91,7 +110,10 @@ function normalizePathIdentity(
   return resolve(repoPath);
 }
 
-function identitiesMatch(left: RepoIdentity, right: RepoIdentity): boolean {
+export function identitiesMatch(
+  left: RepoIdentity,
+  right: RepoIdentity,
+): boolean {
   if (left.kind === 'remote' && right.kind === 'remote') {
     return remoteUrlsMatch(left.remoteUrl, right.remoteUrl);
   }
@@ -127,15 +149,27 @@ function toWireOption(
   };
 }
 
-/**
- * The daemon's `core.workspace.adhocMultiRepoJoinOptions.list` (CAN-9912):
- * lists saved workspaces that add at least one repository not already present
- * in `sourceWorkspaceId`. Uses the daemon's W5 workspace index/manifests and
- * trusted `GitRepositoryReader` (`origin-url`) with zero host paths on the wire.
- */
-export function createCoreWorkspaceAdhocJoinOptionsModule(
+export interface RepositorySelectionReader {
+  list(
+    signal: AbortSignal,
+    includeEmptyTemporary: boolean,
+  ): Promise<LoadedWorkspace[]>;
+  resolveRepoIdentity(
+    repoPath: string,
+    manifestUrl: string | undefined,
+    signal: AbortSignal,
+  ): Promise<RepoIdentity>;
+  resolveWorkspaceIdentities(
+    workspace: LoadedWorkspace,
+    signal: AbortSignal,
+  ): Promise<RepoIdentity[]>;
+}
+
+/** Join and temporary-create must see the same source overlays and exclusions. */
+export function createRepositorySelectionReader(
   options: CoreWorkspaceAdhocJoinOptionsModuleOptions,
-): RuntimeModule {
+  canonicalize = false,
+): RepositorySelectionReader {
   const workspacesRoot = join(options.dataRoot, 'workspaces');
   const pathFlavor = options.pathFlavor ?? 'posix';
   const readers = createW5RecordImageReaders({
@@ -152,7 +186,14 @@ export function createCoreWorkspaceAdhocJoinOptionsModule(
     signal: AbortSignal | undefined,
   ): Promise<RepoIdentity> {
     throwIfAborted(signal);
-    const normalizedPath = normalizePathIdentity(repoPath, pathFlavor);
+    const canonical = canonicalize
+      ? await realpath(repoPath).catch((error: unknown) => {
+          if (isErrnoException(error) && error.code === 'ENOENT')
+            return repoPath;
+          throw error;
+        })
+      : repoPath;
+    const normalizedPath = normalizePathIdentity(canonical, pathFlavor);
     const hint = manifestUrl?.trim();
     if (hint) {
       return { kind: 'remote', remoteUrl: hint, repoPath: normalizedPath };
@@ -185,6 +226,170 @@ export function createCoreWorkspaceAdhocJoinOptionsModule(
     return [];
   }
 
+  async function list(
+    signal: AbortSignal,
+    includeEmptyTemporary: boolean,
+  ): Promise<LoadedWorkspace[]> {
+    throwIfAborted(signal);
+    const index = await indexReader.readStored();
+    if (index.authority !== 'ok' && index.authority !== 'absent') {
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.workspace.invalidState',
+        message: 'Workspace index unavailable',
+        retry: { kind: 'never' },
+      });
+    }
+    throwIfAborted(signal);
+
+    const sorted = [...index.entries].sort(
+      (left, right) => left.order - right.order,
+    );
+    const resolveRepoRoot = options.repoRoot;
+    const repoRootCache = new Map<string, Promise<string>>();
+    const checkout: WorkspaceCheckoutReads = {
+      dataRoot: options.dataRoot,
+      canopyJson: options.canopyJson,
+      ...(resolveRepoRoot
+        ? {
+            repoRoot: (sourceRepoPath: string): Promise<string> => {
+              throwIfAborted(signal);
+              const cached = repoRootCache.get(sourceRepoPath);
+              if (cached) return cached;
+              const pending = resolveRepoRoot(sourceRepoPath, signal);
+              repoRootCache.set(sourceRepoPath, pending);
+              return pending;
+            },
+          }
+        : {}),
+    };
+    const loaded = await Promise.all(
+      sorted.map(async (entry): Promise<LoadedWorkspace | null> => {
+        if (!isValidId(entry.id)) return null;
+        const manifest = await manifestReader.read(entry.id);
+        throwIfAborted(signal);
+        if (manifest.authority === 'unreadable') return null;
+        if (entry.type === 'cowork') {
+          return {
+            id: entry.id,
+            name: entry.name,
+            ...(entry.color !== undefined ? { color: entry.color } : {}),
+            type: 'cowork',
+            temporary: false,
+            repos: [],
+          };
+        }
+        if (manifest.authority !== 'ok') return null;
+        const normalized =
+          options.normalizer.normalizeWorkspaceConfig(manifest);
+        if (normalized.authority !== 'ok') return null;
+        const { config } = normalized;
+        if (
+          entry.type === 'single-repo' &&
+          (typeof config.repoPath !== 'string' ||
+            !isHostAbsolute(config.repoPath, pathFlavor))
+        ) {
+          return null;
+        }
+        const isTemporary =
+          entry.type === 'multi-repo' && config.temporary === true;
+        const alwaysShow = manifest.document.alwaysShow === true;
+        if (isTemporary && !alwaysShow && !includeEmptyTemporary) {
+          const list = await worktreeReader.read(entry.id);
+          throwIfAborted(signal);
+          const hasWorktrees =
+            list.authority === 'ok' && list.worktrees.length > 0;
+          if (!hasWorktrees) {
+            const archived = await options
+              .countArchivedContainers(entry.id)
+              .catch(() => 0);
+            throwIfAborted(signal);
+            if (archived === 0) return null;
+          }
+        }
+        const checkoutConfig: CheckoutWorkspaceConfig = {
+          type: config.type,
+          ...(config.repoPath !== undefined
+            ? { repoPath: config.repoPath }
+            : {}),
+          ...(config.sourceRepoPath !== undefined
+            ? { sourceRepoPath: config.sourceRepoPath }
+            : {}),
+          repos: config.repos,
+          ...(config.scripts !== undefined ? { scripts: config.scripts } : {}),
+          ...(config.suppressedRepoIds !== undefined
+            ? { suppressedRepoIds: config.suppressedRepoIds }
+            : {}),
+        };
+        let overlaid: readonly CheckoutRepo[] = config.repos;
+        try {
+          if (entry.type === 'multi-repo') {
+            overlaid = await readOverlaidRepos(checkoutConfig, checkout);
+            throwIfAborted(signal);
+          }
+          await assertCheckoutResolves(
+            entry.type,
+            checkoutConfig,
+            overlaid,
+            checkout,
+          );
+        } catch {
+          throwIfAborted(signal);
+          // A workspace whose checkout config cannot be read is left out,
+          // matching Electron main's sidebar read.
+          return null;
+        }
+        throwIfAborted(signal);
+        const repos: readonly {
+          readonly id: string;
+          readonly name: string;
+          readonly repoPath: string;
+          readonly manifestUrl?: string;
+        }[] =
+          entry.type === 'multi-repo'
+            ? overlaid
+                .filter((repo) => repo.id !== WORKSPACE_ROOT_REPO_ID)
+                .map((repo) => ({
+                  id: repo.id,
+                  name: repo.name,
+                  repoPath: repo.repoPath,
+                  ...(repo.manifestUrl !== undefined
+                    ? { manifestUrl: repo.manifestUrl }
+                    : {}),
+                }))
+            : [];
+        return {
+          id: entry.id,
+          name: entry.name,
+          ...(entry.color !== undefined ? { color: entry.color } : {}),
+          type: entry.type,
+          temporary: isTemporary,
+          temporaryRepoIdentityKeys: config.temporaryRepoIdentityKeys,
+          ...(entry.type === 'single-repo' && config.repoPath
+            ? { repoPath: config.repoPath }
+            : {}),
+          repos,
+        };
+      }),
+    );
+
+    const items = loaded.filter(
+      (item): item is LoadedWorkspace => item !== null,
+    );
+    return items;
+  }
+  return { list, resolveRepoIdentity, resolveWorkspaceIdentities };
+}
+/**
+ * The daemon's `core.workspace.adhocMultiRepoJoinOptions.list` (CAN-9912):
+ * lists saved workspaces that add at least one repository not already present
+ * in `sourceWorkspaceId`. Uses the daemon's W5 workspace index/manifests and
+ * trusted `GitRepositoryReader` (`origin-url`) with zero host paths on the wire.
+ */
+export function createCoreWorkspaceAdhocJoinOptionsModule(
+  options: CoreWorkspaceAdhocJoinOptionsModuleOptions,
+): RuntimeModule {
+  const reader = createRepositorySelectionReader(options);
   return defineRuntimeModule({
     name: 'core.workspace.adhocJoinOptions',
     plane: 'core',
@@ -208,94 +413,7 @@ export function createCoreWorkspaceAdhocJoinOptionsModule(
               retry: { kind: 'never' },
             });
           }
-          throwIfAborted(context.signal);
-          const index = await indexReader.readStored();
-          if (index.authority !== 'ok' && index.authority !== 'absent') {
-            throw new CanopyOperationError({
-              kind: 'failed_precondition',
-              code: 'core.workspace.invalidState',
-              message: 'Workspace index unavailable',
-              retry: { kind: 'never' },
-            });
-          }
-          throwIfAborted(context.signal);
-
-          const sorted = [...index.entries].sort(
-            (left, right) => left.order - right.order,
-          );
-          const loaded = await Promise.all(
-            sorted.map(async (entry): Promise<LoadedWorkspace | null> => {
-              if (!isValidId(entry.id)) return null;
-              const manifest = await manifestReader.read(entry.id);
-              throwIfAborted(context.signal);
-              if (manifest.authority === 'unreadable') return null;
-              if (entry.type === 'cowork') {
-                return {
-                  id: entry.id,
-                  name: entry.name,
-                  ...(entry.color !== undefined ? { color: entry.color } : {}),
-                  type: 'cowork',
-                  temporary: false,
-                  repos: [],
-                };
-              }
-              if (manifest.authority !== 'ok') return null;
-              const normalized =
-                options.normalizer.normalizeWorkspaceConfig(manifest);
-              if (normalized.authority !== 'ok') return null;
-              const { config } = normalized;
-              if (
-                entry.type === 'single-repo' &&
-                (typeof config.repoPath !== 'string' ||
-                  !isHostAbsolute(config.repoPath, pathFlavor))
-              ) {
-                return null;
-              }
-              const isTemporary =
-                entry.type === 'multi-repo' && config.temporary === true;
-              const alwaysShow = manifest.document.alwaysShow === true;
-              if (isTemporary && !alwaysShow) {
-                const list = await worktreeReader.read(entry.id);
-                throwIfAborted(context.signal);
-                const hasWorktrees =
-                  list.authority === 'ok' && list.worktrees.length > 0;
-                if (!hasWorktrees) {
-                  const archived = await options
-                    .countArchivedContainers(entry.id)
-                    .catch(() => 0);
-                  throwIfAborted(context.signal);
-                  if (archived === 0) return null;
-                }
-              }
-              const repos =
-                entry.type === 'multi-repo'
-                  ? config.repos
-                      .filter((repo) => repo.id !== WORKSPACE_ROOT_REPO_ID)
-                      .map((repo) => ({
-                        id: repo.id,
-                        repoPath: repo.repoPath,
-                        ...(repo.manifestUrl !== undefined
-                          ? { manifestUrl: repo.manifestUrl }
-                          : {}),
-                      }))
-                  : [];
-              return {
-                id: entry.id,
-                name: entry.name,
-                ...(entry.color !== undefined ? { color: entry.color } : {}),
-                type: entry.type,
-                temporary: isTemporary,
-                ...(entry.type === 'single-repo' && config.repoPath
-                  ? { repoPath: config.repoPath }
-                  : {}),
-                repos,
-              };
-            }),
-          );
-
-          const items = loaded.filter(
-            (item): item is LoadedWorkspace => item !== null,
-          );
+          const items = await reader.list(context.signal, false);
           const sourceWorkspace = items.find(
             (item) => item.id === sourceWorkspaceId,
           );
@@ -311,7 +429,7 @@ export function createCoreWorkspaceAdhocJoinOptionsModule(
             return { options: [] };
           }
 
-          const sourceIdentities = await resolveWorkspaceIdentities(
+          const sourceIdentities = await reader.resolveWorkspaceIdentities(
             sourceWorkspace,
             context.signal,
           );
@@ -320,7 +438,7 @@ export function createCoreWorkspaceAdhocJoinOptionsModule(
             if (item.id === sourceWorkspaceId || item.type === 'cowork') {
               continue;
             }
-            const joinIdentities = await resolveWorkspaceIdentities(
+            const joinIdentities = await reader.resolveWorkspaceIdentities(
               item,
               context.signal,
             );

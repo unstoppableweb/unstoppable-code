@@ -17,8 +17,11 @@ import {
 } from '@canopy/core-runtime/node/agent/claude-worker-launch';
 import {
   createClaudeWorkerRunner,
+  ensureClaudeWorkspaceTrust,
+  removeClaudeWorkspaceTrust,
   resolveClaudeWorkerConfigDir,
   type ClaudeWorkerRunner,
+  type ClaudeWorkerRunnerOptions,
   type ClaudeWorkerRunnerPolicyPort,
   type ClaudeWorkerRunnerRoutePort,
   type ClaudeWorkerRunnerTerminalPort,
@@ -33,6 +36,7 @@ import {
   CORE_AGENT_CLAUDE_WORKER_GRANTS,
   CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
+  CORE_AGENT_CLAUDE_WORKER_STREAM_DEFINITIONS,
   WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   WORKER_AGENT_GRANTS,
@@ -75,6 +79,7 @@ export const DAEMON_CLAUDE_WORKER_RUNNER_OWNER_GRANTS = [
 export const DAEMON_CLAUDE_WORKER_RUNNER_OPERATIONS = Object.freeze([
   ...Object.keys(CORE_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS),
+  ...Object.keys(CORE_AGENT_CLAUDE_WORKER_STREAM_DEFINITIONS),
   ...Object.keys(WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS),
   ...Object.keys(WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS),
 ]);
@@ -90,6 +95,10 @@ export interface DaemonClaudeWorkerRunnerOverrides {
   readonly identifyDirectory?: (cwd: string) => Promise<string>;
   readonly policy?: Partial<ClaudeWorkerRunnerPolicyPort>;
   readonly modelPolicy?: ClaudeWorkerModelPolicyPort;
+  readonly workspaceTrust?: (
+    cwd: string,
+    signal?: AbortSignal,
+  ) => Promise<void | (() => Promise<void>)>;
   readonly claudeConfigDir?: string;
   readonly allowedTranscriptRoots?: readonly string[];
   /** Tests only: override compiled storage rows for claude_worker_runtime. */
@@ -99,6 +108,8 @@ export interface DaemonClaudeWorkerRunnerOverrides {
   readonly maxQueuedRuns?: number;
   readonly maxWaitersPerRun?: number;
   readonly transcriptReadTimeoutMs?: number;
+  /** Tests only: transcript ports in place of the owned-child addon's. */
+  readonly transcriptFs?: ClaudeWorkerRunnerOptions['transcriptFs'];
 }
 
 export interface DaemonClaudeWorkerRunnerOptions {
@@ -125,6 +136,10 @@ export interface DaemonClaudeWorkerRunnerOptions {
   readonly identifyDirectory?: (cwd: string) => Promise<string>;
   readonly policy?: Partial<ClaudeWorkerRunnerPolicyPort>;
   readonly modelPolicy?: ClaudeWorkerModelPolicyPort;
+  readonly workspaceTrust?: (
+    cwd: string,
+    signal?: AbortSignal,
+  ) => Promise<void | (() => Promise<void>)>;
   readonly claudeConfigDir?: string;
   readonly allowedTranscriptRoots?: readonly string[];
   readonly runtimeRows?: readonly StorageOwnershipRow[];
@@ -133,6 +148,11 @@ export interface DaemonClaudeWorkerRunnerOptions {
   readonly maxQueuedRuns?: number;
   readonly maxWaitersPerRun?: number;
   readonly transcriptReadTimeoutMs?: number;
+  /**
+   * Native file-system ports for the pinned, handle-anchored transcript
+   * reader (#14856). See the composition note where the runner is created.
+   */
+  readonly transcriptFs?: ClaudeWorkerRunnerOptions['transcriptFs'];
 }
 
 function toLaunchPlatform(os: PlatformOperatingSystem): ClaudeLaunchPlatform {
@@ -476,6 +496,41 @@ export function createDaemonClaudeWorkerRunner(
     throw new Error('No checkout root available for scope.');
   };
 
+  const workspaceTrust =
+    options.workspaceTrust ??
+    (async (
+      cwd: string,
+      signal?: AbortSignal,
+    ): Promise<() => Promise<void>> => {
+      // The same config folder launch and sign-in use: `.claude.json` lives
+      // in `CLAUDE_CONFIG_DIR` when one is resolved, else in the home folder.
+      if (configDirError !== undefined) {
+        throw configDirError instanceof Error
+          ? configDirError
+          : new Error('The Claude worker config folder is invalid.');
+      }
+      const env = options.environment();
+      const homeDir =
+        configDir.homeDirOverride ??
+        (platform === 'win32'
+          ? (env.USERPROFILE ?? env.HOME)
+          : (env.HOME ?? env.USERPROFILE));
+      const target = {
+        platform,
+        ...(configDir.claudeConfigDir !== undefined && {
+          claudeConfigDir: configDir.claudeConfigDir,
+        }),
+        ...(homeDir !== undefined && { homeDir }),
+      };
+      const { addedPaths } = await ensureClaudeWorkspaceTrust(cwd, {
+        ...target,
+        ...(signal !== undefined && { signal }),
+      });
+      return async (): Promise<void> => {
+        await removeClaudeWorkspaceTrust(addedPaths, target);
+      };
+    });
+
   const runner = createClaudeWorkerRunner({
     platform,
     hostEnv: options.environment,
@@ -484,6 +539,7 @@ export function createDaemonClaudeWorkerRunner(
     routes,
     approvals: options.approvals,
     terminals: options.terminals,
+    workspaceTrust,
     scope: {
       resolveCwd,
       scratch: {
@@ -531,6 +587,15 @@ export function createDaemonClaudeWorkerRunner(
     }),
     ...(options.transcriptReadTimeoutMs !== undefined && {
       transcriptReadTimeoutMs: options.transcriptReadTimeoutMs,
+    }),
+    // CAN-9909: daemon.ts passes the owned-child addon's native ports
+    // (claude-worker-transcript-fs.ts): Darwin `openAt`/`statAt`, Linux statx
+    // with STATX_BTIME (`statxMask`), Windows `openWin32Dir`. Without them
+    // (no addon beside the daemon) the reader fails closed, so a helper
+    // settles with no transcriptJsonl and no transcript usage. Never
+    // substitute a path-based reader here.
+    ...(options.transcriptFs !== undefined && {
+      transcriptFs: options.transcriptFs,
     }),
   });
 

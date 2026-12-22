@@ -17,6 +17,7 @@ import { CanopyOperationError } from '../../runtime/errors';
 export interface ResourceContextReceipt {
   readonly ownerContext: WorkspaceContext;
   readonly sourceKind?: string;
+  readonly remoteId?: string;
 }
 
 /** The policy input (execution-engine's `ResourceContextInput`). */
@@ -159,7 +160,7 @@ export interface DaemonResourceContextGuardOptions<
   readonly account: () => Promise<ResourceContextAccount>;
   /** The read-only install receipt lookup; throws on an unreadable file. */
   readonly findReceipt: (
-    family: 'collections',
+    family: 'collections' | 'skills',
     localId: string,
   ) => Promise<{ accountId: string; receipt: Receipt } | undefined>;
   /** The daemon's own bounded account refresh (its refresher's outcome). */
@@ -195,6 +196,17 @@ export interface DaemonResourceContextGuard {
    */
   assertRemoteOwner(
     owner: unknown,
+    before: CoreWorkspaceContextSnapshot,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  /**
+   * CAN-9911: main's foreground `assertStoredSkillContext` on the daemon,
+   * checking a local custom skill against its install receipt (reauthorizing
+   * the remote owner when one exists) under `before`.
+   */
+  assertStoredSkill(
+    localId: string,
+    readRemoteOwner: (remoteId: string) => Promise<unknown>,
     before: CoreWorkspaceContextSnapshot,
     signal?: AbortSignal,
   ): Promise<void>;
@@ -349,6 +361,81 @@ export function createDaemonResourceContextGuard<
       signal?: AbortSignal,
     ): Promise<void> {
       await guard.check({ remote: owner, before }, false, signal);
+    },
+    async assertStoredSkill(
+      localId: string,
+      readRemoteOwner: (remoteId: string) => Promise<unknown>,
+      before: CoreWorkspaceContextSnapshot,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const synced = options.context.accountId();
+      if (before.accountEpoch === 0)
+        decline('The workspace context has not reached the daemon yet.');
+      if (!options.context.organizationProjectsAvailable()) return;
+      const unavailable = { status: 'unavailable', entry: null } as const;
+      const account = await options.account().catch(() => unavailable);
+      if (
+        account.status === 'ok' &&
+        (account.entry?.accountId ?? null) !== synced
+      ) {
+        if ((await options.context.get()).accountEpoch !== before.accountEpoch)
+          throw new ResourceContextRefusal('access-removed', true);
+        decline('Cloud account custody has not reached the daemon yet.');
+      }
+      const binding = await options.findReceipt('skills', localId).catch(() => {
+        throw new ResourceContextRefusal('receipt-unreadable', false);
+      });
+      const id = account.entry?.accountId ?? undefined;
+      let resource: ResourceContextInput<Receipt>['resource'];
+      if (!binding) {
+        resource = { owner: { type: 'user', id: 'local', name: null } };
+      } else {
+        if (!id || binding.accountId !== id)
+          throw new ResourceContextRefusal('access-removed', false);
+        if (!binding.receipt.remoteId)
+          throw new ResourceContextRefusal('receipt-unreadable', false);
+        const owner = await readRemoteOwner(binding.receipt.remoteId);
+        resource = { owner, provenance: binding.receipt };
+      }
+      let after = await options.context.get();
+      const fg = { mode: 'foreground' as const, context: before.context };
+      const decide = (read: ResourceContextAccount): ResourceContextDecision =>
+        decideAccountResourceContext(
+          options.policy,
+          { resource, invocation: fg },
+          read,
+          before.context,
+          after.accountEpoch !== before.accountEpoch,
+        );
+      let decision = decide(account);
+      if (
+        account.status === 'ok' &&
+        !decision.allow &&
+        decision.reason === 'access-removed'
+      ) {
+        const { outcome } = await options
+          .refresh(signal)
+          .catch(() => ({ outcome: 'offline' }));
+        const fresh = /^(applied|superseded)$/.test(outcome)
+          ? await options.account().catch(() => unavailable)
+          : account;
+        after = await options.context.get();
+        if (
+          after.accountEpoch === before.accountEpoch &&
+          (!/^(applied|superseded|forbidden|unauthenticated)$/.test(outcome) ||
+            (fresh.status === 'ok' &&
+              (fresh.entry?.accountId ?? null) !== synced))
+        )
+          decline('Cloud account membership has not reached the daemon yet.');
+        decision = decide(fresh);
+      }
+      if (!decision.allow)
+        throw new ResourceContextRefusal(decision.reason, true);
+      if (
+        after.revision !== before.revision ||
+        !isSameWorkspaceContext(after.context, before.context)
+      )
+        throw new ResourceContextRefusal('context-mismatch', false);
     },
     enforced: (): boolean => options.context.organizationProjectsAvailable(),
   };

@@ -1,4 +1,5 @@
 import type {
+  BotCheckInsChange,
   BotMonitoredTask,
   BotMonitorStopOutcome,
   BotHeldTasksSnapshot,
@@ -14,6 +15,9 @@ import type {
   BotsSnapshot,
   BotsWriteFailureReason,
   BotsWriteResult,
+  BotWorkApplyOutcome,
+  BotWorkPersonChange,
+  BotWorkRead,
   OrchestratorSettingsDraftClient,
 } from '@canopy/app-core';
 import { BotsWriteRefusedError } from '@canopy/app-core';
@@ -34,9 +38,13 @@ import {
   BotMonitorStopResultSchema,
   BotMonitorsListResultSchema,
   BotResultSchema,
+  type BotActiveHours,
   type BotOperationErrorReason,
+  type BotSuggestionsPerDay,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type { BotAvatarGenerateResponse } from '@canopy/protocol/bot-avatar-generation';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
@@ -155,6 +163,45 @@ export async function saveDesktopBotAnswersTelegram(
   if (saved.kind !== 'answersTelegram')
     throw new Error('Unexpected Bot settings reply.');
   return saved.answersTelegram;
+}
+
+/**
+ * A Bot's check-in settings through main's window route: check-ins on or
+ * off or Not now, active hours, and suggestions per day. The Orchestrator
+ * takes them too. A refusal rejects with `BotsWriteRefusedError`.
+ */
+export async function saveDesktopBotCheckInSetting(
+  request:
+    | {
+        readonly botId: string;
+        readonly kind: 'checkIns';
+        readonly enabled?: boolean;
+        readonly dismissOffer?: true;
+        readonly surface?: 'chat_card' | 'item' | 'settings';
+      }
+    | {
+        readonly botId: string;
+        readonly kind: 'activeHours';
+        readonly activeHours: BotActiveHours | null;
+      }
+    | {
+        readonly botId: string;
+        readonly kind: 'suggestionsPerDay';
+        readonly suggestionsPerDay: BotSuggestionsPerDay;
+      },
+): Promise<void> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings(request);
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== request.kind)
+    throw new Error('Unexpected Bot settings reply.');
+}
+
+function botWorkEnabled(): boolean {
+  return useFeatureFlagsStore
+    .getState()
+    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key);
 }
 
 /**
@@ -546,6 +593,9 @@ export function createDesktopBotsClient(): BotsClient {
             : { description: request.description }),
           ...(request.glyph === undefined ? {} : { glyph: request.glyph }),
           ...(request.pins === undefined ? {} : { pins: [...request.pins] }),
+          ...(request.ownerScope === undefined
+            ? {}
+            : { ownerScope: request.ownerScope }),
         });
         // Part of an edit may have landed even when another part failed:
         // re-read the snapshot either way, so a retry sends what's left.
@@ -697,6 +747,69 @@ export function createDesktopBotsClient(): BotsClient {
       } catch (error) {
         reportClientAppError(error);
         return { ok: false, reason: 'offline' };
+      }
+    },
+    // A Bot's Work panel: main's window route over core.bots.work.*.
+    botWork: async (botId: string): Promise<BotWorkRead | null> => {
+      const route = window.api?.botWork;
+      if (!route || !botsExperimentEnabled() || !botWorkEnabled())
+        return { status: 'unsupported' };
+      try {
+        const reply = await route.list({ botId });
+        return reply.kind === 'ok'
+          ? {
+              status: 'ok',
+              items: reply.items,
+              checkIns: {
+                enabled: reply.checkIns.enabled,
+                offerDismissed: reply.checkIns.offerDismissed,
+                activeHours: reply.checkIns.activeHours,
+              },
+            }
+          : null;
+      } catch (error) {
+        reportClientAppError(error);
+        return null;
+      }
+    },
+    applyBotWork: async (
+      botId: string,
+      change: BotWorkPersonChange,
+    ): Promise<BotWorkApplyOutcome> => {
+      const route = window.api?.botWork;
+      if (!route) return { ok: false, reason: 'failed' };
+      try {
+        const reply = await route.apply({ botId, change });
+        if (reply.kind === 'ok') return { ok: true };
+        if (
+          reply.kind === 'outcome_unknown' ||
+          (reply.kind === 'refused' &&
+            (reply.reason === 'revision_conflict' ||
+              reply.reason === 'item_not_found'))
+        )
+          return { ok: false, reason: 'changed' };
+        return { ok: false, reason: 'failed' };
+      } catch (error) {
+        reportClientAppError(error);
+        return { ok: false, reason: 'failed' };
+      }
+    },
+    setBotCheckIns: async (
+      botId: string,
+      change: BotCheckInsChange,
+    ): Promise<boolean> => {
+      try {
+        await saveDesktopBotCheckInSetting({
+          botId,
+          kind: 'checkIns',
+          ...(change.enabled === undefined ? {} : { enabled: change.enabled }),
+          ...(change.dismissOffer === true ? { dismissOffer: true } : {}),
+          ...(change.surface === undefined ? {} : { surface: change.surface }),
+        });
+        return true;
+      } catch (error) {
+        reportClientAppError(error);
+        return false;
       }
     },
     // The Bot window cannot show a project's task, so its listings offer

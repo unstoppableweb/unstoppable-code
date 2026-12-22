@@ -2,7 +2,7 @@
  * CAN-9912 desktop daemon route golden suite for:
  * 1. `personal-organization-upgrade:list` -> `core.workspace.personalUpgrade.list`
  * 2. `workspace:list-adhoc-multi-repo-join-options` -> `core.workspace.adhocMultiRepoJoinOptions.list`
- *    (daemon-ready client + local single-repo `repoPath` projection; IPC wiring follows #14443)
+ *    (daemon query and local single-repo `repoPath` projection)
  */
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {

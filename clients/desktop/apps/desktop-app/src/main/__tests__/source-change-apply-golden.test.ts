@@ -1,9 +1,16 @@
+import type * as GitProvisioningFixture from './fixtures/git-provisioning';
+jest.mock('../canopy-runtime/daemon-git-provisioning-route', () =>
+  jest.requireActual<typeof GitProvisioningFixture>(
+    './fixtures/git-provisioning',
+  ),
+);
 import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-golden-store';
 // CAN-5940 D1: captured before changing source-change apply's Git route.
 import { execFileSync, type ExecFileOptions } from 'node:child_process';
 import type * as ChildProcess from 'node:child_process';
 import type * as Util from 'node:util';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -117,6 +124,9 @@ import { registerWorkspaceHandlers } from '../ipc/workspaces';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
 import { createWorktree, removeWorktree, pruneWorktrees } from '../lib/git';
 import * as gitEffects from '../lib/git';
+import * as manifests from '../lib/canopy-json';
+import * as provisioning from '../canopy-runtime/daemon-git-provisioning-route';
+import * as logging from '../lib/main-process-logging';
 import * as animals from '../lib/animals';
 import {
   registerUserEnvironmentInjector,
@@ -244,8 +254,8 @@ beforeAll(async () => {
   json(join(data, 'workspaces/index.json'), {
     version: 1,
     workspaces: [
-      { id: 'single', name: 'Single', type: 'single-repo' },
-      { id: 'multi', name: 'Multi', type: 'multi-repo' },
+      { id: 'single', name: 'Single', type: 'single-repo', color: '#fff' },
+      { id: 'multi', name: 'Multi', type: 'multi-repo', color: '#fff' },
     ],
   });
   closeW5Store = await installRoutedW5GoldenStore({
@@ -363,6 +373,9 @@ it.each(['single', 'multi'] as const)(
 );
 // Every step spawns Git, so on a loaded CI shard this case alone outlasts
 // Jest's 5 s default.
+// workspace:apply-source-changes and project:apply-source-changes share
+// worker.git.worktree.remove and the detached worker.git.worktree.prune.
+// These captures pin the calling command's effects at that boundary.
 it('preserves create/remove/prune effects, branch reuse and hook suppression', async () => {
   const source = repo('effects');
   const target = join(root, 'checkout');
@@ -520,9 +533,8 @@ it('adds a new member before binding publication and removes it after binding re
   await settleDetachedWork();
   const path = join(data, 'workspaces/multi/worktrees/task/repos/api');
   expect(git(path, ['branch', '--show-current'])).toBe('task');
-  const failure = jest
-    .spyOn(gitEffects, 'removeWorktree')
-    .mockRejectedValueOnce(new Error('legacy removal failure'));
+  // A locked registration makes the actual single-force Git removal fail.
+  git(member, ['worktree', 'lock', path]);
   mockCommands.length = 0;
   mockPruneStarted = Promise.withResolvers<void>();
   await expect(
@@ -539,7 +551,11 @@ it('adds a new member before binding publication and removes it after binding re
     referenceRepoPath: join(root, 'multi'),
   });
   await settleDetachedWork();
-  failure.mockRestore();
+  expect(
+    mockCommands.some(
+      ({ args }) => args.join(' ') === `worktree remove --force -- ${path}`,
+    ),
+  ).toBe(true);
   expect(() => readFileSync(join(path, '.git'))).toThrow();
   await mockPruneStarted.promise;
   expect(
@@ -623,6 +639,79 @@ it.each(['single', 'multi'] as const)(
     }
   },
 );
+
+it.each(['single', 'multi'] as const)(
+  'preserves the %s source error and removes the row after a lost checkout removal reply',
+  async (id) => {
+    const target = 'lost-reply';
+    const checkout = join(data, 'workspaces', id, 'worktrees', target);
+    const records = join(data, 'workspaces', id, 'worktrees.json');
+    const rows = (): z.infer<typeof newTargetRegistry>['worktrees'] =>
+      newTargetRegistry.parse(JSON.parse(readFileSync(records, 'utf8')))
+        .worktrees;
+    const before = rows();
+    const original = new Error('source manifest write failed');
+    const lost = new Error('lost cleanup reply');
+    const name = jest
+      .spyOn(animals, 'generateUniqueAnimalName')
+      .mockReturnValue(target);
+    const write = jest
+      .spyOn(manifests, 'writeCanopyJson')
+      .mockImplementationOnce(() => {
+        expect(rows()).toContainEqual(
+          expect.objectContaining({ displayName: target }),
+        );
+        return Promise.reject(original);
+      });
+    const remove = provisioning.sendWorktreeRemove;
+    const cleanup = jest
+      .spyOn(provisioning, 'sendWorktreeRemove')
+      .mockImplementationOnce(async (...args) => {
+        await remove(...args);
+        throw lost;
+      });
+    const warning = jest
+      .spyOn(logging, 'logMainProcessWarn')
+      .mockImplementation(() => {});
+    try {
+      await expect(
+        ipc(
+          id === 'single'
+            ? IPC_CHANNELS.projectApplySourceChanges
+            : IPC_CHANNELS.workspaceApplySourceChanges,
+          {
+            [id === 'single' ? 'projectId' : 'workspaceId']: id,
+            target: { mode: 'new', existingWorktreeIds: [] },
+          },
+        ),
+      ).rejects.toBe(original);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(rows()).toEqual(before);
+      expect(existsSync(checkout)).toBe(false);
+      expect(warning).toHaveBeenCalledWith(expect.any(String), lost);
+    } finally {
+      warning.mockRestore();
+      cleanup.mockRestore();
+      name.mockRestore();
+      write.mockRestore();
+    }
+  },
+  30_000,
+);
+
+it('refuses a mismatched cleanup repository before removing the checkout', async () => {
+  const checkout = join(data, 'workspaces/single/worktrees/task');
+  mockCommands.length = 0;
+  await expect(
+    provisioning.sendWorktreeRemove(
+      { workspaceId: 'single', worktreeId: TASK_ID },
+      join(root, 'multi'),
+      'task',
+    ),
+  ).rejects.toThrow();
+  expect(mockCommands.some(({ args }) => args.includes('remove'))).toBe(false);
+  expect(git(checkout, ['branch', '--show-current'])).toBe('task');
+});
 
 it.each(['single', 'multi'] as const)(
   'pins %s new-target IPC response and applied event bytes through the actual Git route',

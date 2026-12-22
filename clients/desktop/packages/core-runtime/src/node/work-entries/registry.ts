@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { WorkEntryRegistryCodecRow } from './codec';
 
 /** The identity every registry row carries; hosts add display fields. */
 export interface WorkEntryRegistryRow {
@@ -27,6 +28,34 @@ export function workEntryRegistryRevision(
 ): string {
   const identity = JSON.stringify(rows.map((row) => [row.id, row.createdAt]));
   return `wer1-${createHash('sha256').update(identity).digest('hex').slice(0, 32)}`;
+}
+
+interface WorkEntryReuseRow extends WorkEntryRegistryRow {
+  title?: string;
+  pinned?: boolean;
+  status?: WorkEntryRegistryCodecRow['status'];
+  createdBy?: WorkEntryRegistryCodecRow['createdBy'];
+  hasUserChanges?: boolean;
+  summary?: WorkEntryRegistryCodecRow['summary'];
+}
+
+/** Bind inspection to ordered reuse facts. Background touches and summary
+ * refreshes can advance while desktop checks layout and history. */
+export function workEntryReuseFingerprint(
+  rows: readonly WorkEntryReuseRow[],
+): string {
+  const facts = rows.map((row) => [
+    row.id,
+    row.createdAt,
+    row.title,
+    row.pinned,
+    row.status,
+    row.createdBy,
+    row.hasUserChanges,
+    row.summary?.chatCount,
+    row.summary?.lastMessageAt !== undefined,
+  ]);
+  return createHash('sha256').update(JSON.stringify(facts)).digest('hex');
 }
 
 export class WorkEntryRegistryRevisionConflictError extends Error {

@@ -10,6 +10,7 @@ export * from './filesystem/entry-mutations';
 export * from './filesystem/entry-transfers';
 export type { FilesystemEntryRoot } from './filesystem/entry-mutation-guards';
 export * from './filesystem/file-reader';
+export * from './filesystem/document-bytes-reader';
 export { isSafeFilesystemRelativePath } from './filesystem/relative-path';
 export * from './filesystem/file-writes';
 export * from './filesystem/file-search';
@@ -26,6 +27,7 @@ export * from './filesystem/file-indexing';
 // and data fence admission are their own subpaths, so Electron main, which
 // never runs them, does not load them through this entry. Types stay here.
 export type * from './filesystem/directory-read-preferences';
+export * from './model-broker/local-model-gateway-config';
 export * from './git-executable';
 export type * from './filesystem/read-only-directory-inputs';
 export * from './filesystem/watch-registry';

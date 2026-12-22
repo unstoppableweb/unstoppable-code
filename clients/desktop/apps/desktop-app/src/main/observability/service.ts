@@ -371,6 +371,7 @@ import type {
   CloudOAuthProviderError,
 } from './types';
 import type { DesktopSignInErrorCode } from '@canopy/protocol/canopy-server/desktop-sign-in';
+import type { ObservabilityAuditEventsItem } from '@canopy/protocol/canopy-core';
 
 const RECENT_ENTRY_LIMIT = 200;
 /** CAN-5828: interface tool call provenance kept per audit entry. */
@@ -4355,6 +4356,40 @@ export class ObservabilityService {
       ...overview,
       recentEntries: overview.recentEntries.map(withCurrentWorktreeOwner),
     };
+  }
+
+  /**
+   * An audit events item from core-daemon's feed, whose rows main published
+   * earlier, as main publishes them now: current transcript availability,
+   * which can change without an audit change, and current worktree owners
+   * (CAN-9905).
+   */
+  projectFeedItem(
+    item: ObservabilityAuditEventsItem,
+  ): ObservabilityAuditEventsItem {
+    switch (item.kind) {
+      case 'overview':
+        return {
+          ...item,
+          overview: {
+            ...item.overview,
+            recentEntries: item.overview.recentEntries.map((entry) =>
+              this.projectFeedEntry(entry),
+            ),
+          },
+        };
+      case 'entries':
+        return {
+          ...item,
+          entries: item.entries.map((entry) => this.projectFeedEntry(entry)),
+        };
+      case 'retention':
+        return item;
+    }
+  }
+
+  private projectFeedEntry(entry: AgentAuditEntry): AgentAuditEntry {
+    return withCurrentWorktreeOwner(this.projectTranscriptAvailability(entry));
   }
 
   /** The overview as persisted: entries keep the owners they were saved with. */

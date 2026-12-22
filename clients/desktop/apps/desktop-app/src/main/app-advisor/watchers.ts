@@ -378,6 +378,7 @@ import {
   workflowRunOutcome,
   type WorkflowRunOutcome,
 } from '../automations/workflow-run-outcome';
+import { executionNotPublished } from '../automations/run-republish-refusals';
 import {
   loadExecutionState,
   type ExecutionEvent,
@@ -4322,8 +4323,16 @@ function pipelineRunCompletion(
   executionId: string,
   state: ExecutionState | null,
 ): AutomationRunCompletion {
-  const outcome = workflowRunOutcome(state ? state.status : 'missing');
-  if (!outcome) return {};
+  const ended = workflowRunOutcome(state ? state.status : 'missing');
+  if (!ended) return {};
+  // CAN-10634: a workflow that succeeded without updating the artifact its
+  // automation keeps up to date failed, as its settled run says.
+  const notPublished =
+    ended.status === 'success' ? executionNotPublished(executionId) : undefined;
+  const outcome =
+    notPublished === undefined
+      ? ended
+      : { status: 'failure' as const, error: notPublished };
   const sent = state ? lastChatSendRunResult(state) : undefined;
   return {
     outcome,
@@ -15445,7 +15454,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<boolean> {
     try {
       if (watcher.destination.delegationId) {
-        const records = await new FileDelegationStorage(
+        const record = await new FileDelegationStorage(
           join(
             getWorktreeDataDir(
               watcher.destination.projectId,
@@ -15454,11 +15463,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             'delegation',
             'runs',
           ),
-        ).load();
-        const record = records.find(
-          (entry) =>
-            entry.state.delegationId === watcher.destination.delegationId,
-        );
+        ).loadOne(watcher.destination.delegationId);
         const hash = createHash('sha256')
           .update(watcher.pendingLocalDelivery?.hiddenContextText ?? '')
           .digest('hex');

@@ -125,8 +125,11 @@ const BOT_NOT_VISIBLE = "This Bot isn't available on this computer.";
 const UNSUPPORTED_VIEW =
   'This view is unavailable in the browser. Open it on your computer.';
 
-/** At most this many Work Entries are read for one chat list. */
-const MAX_ENTRIES = 100;
+/**
+ * At most this many Work Entries are read for one chat list; a list this
+ * long may have been cut, so a reader can't call the Bot idle from it.
+ */
+export const APP_ADVISOR_CHATS_MAX_ENTRIES = 100;
 
 const ACTIVE_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   'queued',
@@ -272,6 +275,11 @@ export function createOrchestratorHandlers(
   // Keep only the routing information from the last complete projection.
   // Settlement always checks the host's current record.
   let questionEntries = new Map<string, ChatScope>();
+  // List reads overlap (a Bot page's beside a hover card's, CAN-10656): a
+  // project's routes come only from a read started after the one that last
+  // set them, so an older read finishing last never drops a newer question.
+  let listReadsStarted = 0;
+  const routesFromRead = new Map<string, number>();
 
   /**
    * The project an operation's `botId` reaches, or null when this client
@@ -399,7 +407,7 @@ export function createOrchestratorHandlers(
   ): Promise<readonly WireWorkEntry[]> =>
     (
       await channels.invoke(C.workEntriesList, isWorkEntryList, { projectId })
-    ).entries.slice(0, MAX_ENTRIES);
+    ).entries.slice(0, APP_ADVISOR_CHATS_MAX_ENTRIES);
 
   const readEntry = (scope: ChatScope): Promise<WireChatState> =>
     channels.invoke(C.chatGetState, isChatState, {
@@ -517,6 +525,8 @@ export function createOrchestratorHandlers(
   const query = async (
     args: QueryMap['appAdvisor.chats']['args'],
   ): Promise<QueryMap['appAdvisor.chats']['result']> => {
+    listReadsStarted += 1;
+    const read = listReadsStarted;
     const projectId = projectFor(args.botId);
     if (projectId === null) {
       return unsupported('appAdvisor.chats', OTHER_BOT_UNAVAILABLE);
@@ -648,6 +658,9 @@ export function createOrchestratorHandlers(
       }
     }
     // Each Bot's list replaces only its own question routes.
+    if (read < (routesFromRead.get(projectId) ?? 0))
+      return { chats, workEntries };
+    routesFromRead.set(projectId, read);
     questionEntries = new Map([
       ...[...questionEntries].filter(
         ([, scope]) => scope.projectId !== projectId,

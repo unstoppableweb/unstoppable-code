@@ -134,8 +134,8 @@ function gatewayFundingField(
   id: string,
 ): Pick<
   ModelCatalogOption,
-  'funding' | 'gatewayPresetId' | 'aiGatewayId' | 'defaultAiGateway'
-> {
+  'gatewayPresetId' | 'aiGatewayId' | 'defaultAiGateway'
+> & { funding?: 'org-gateway' } {
   const entry = resolveGatewayModelEntry(id);
   if (entry?.origin !== 'org-gateway') return {};
   // CAN-6444: which preset gateway serves it, for the picker's gateway tab.
@@ -153,6 +153,23 @@ function providerModelOption(
   id: string,
   input: BuildModelCatalogOptionInput,
 ): ModelCatalogOption {
+  return {
+    ...providerModelMetadata(id, input),
+    ...harnessChoiceFields(id),
+    kind: 'model',
+    available: true,
+    ...(id === input.defaultModel ? { isDefault: true } : {}),
+  };
+}
+
+/** Registry metadata before destination, availability and default selection. */
+export function providerModelMetadata(
+  id: string,
+  input: BuildModelCatalogOptionInput,
+): Omit<ModelCatalogOption, 'provider' | 'funding' | 'available' | 'kind'> & {
+  provider: Exclude<ModelCatalogProvider, 'unknown'>;
+  funding?: 'org-gateway' | 'ai-credits';
+} {
   const canonicalModelId = getCanonicalPickerModel(id);
   const billing = getModelBillingMetadata(id);
   const contextWindow = getListedModelContextWindow(id);
@@ -194,11 +211,7 @@ function providerModelOption(
     provider: resolvedProvider,
     source: source ?? input.provider,
     ...(effectiveHarness ? { harness: effectiveHarness } : {}),
-    ...harnessChoiceFields(id),
     ...gatewayFundingField(id),
-    kind: 'model',
-    available: true,
-    ...(id === input.defaultModel ? { isDefault: true } : {}),
     supportedThinkingLevels: getEffectiveSupportedThinkingLevelsForModel(
       id,
       false,

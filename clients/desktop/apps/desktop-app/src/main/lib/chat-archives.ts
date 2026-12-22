@@ -59,6 +59,16 @@ export async function readChatArchivesFile(
   );
 }
 
+/** Commit only the scopes returned to the legacy chat owner by settings.load. */
+export async function expireAppAdvisorArchives(
+  worktreeId: string,
+  beforeMs: number,
+): Promise<void> {
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  await getChatStateService().expireAppAdvisorArchives(worktreeId, beforeMs);
+}
+
 /** Metadata-only archive read without migration, recovery or checkpoint writes. */
 export async function readChatArchiveMetadata(
   projectId: string,

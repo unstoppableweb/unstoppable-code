@@ -156,6 +156,15 @@ export interface ClaudeWorkerRunnerOptions {
   readonly scope: ClaudeWorkerRunnerScopePort;
   readonly policy?: Partial<ClaudeWorkerRunnerPolicyPort>;
   /**
+   * Writes Claude workspace trust for the launch folder. May return a release
+   * that undoes exactly that write; the runner calls it when it removes a
+   * per-run scratch folder (every exit path), so scratch trust never persists.
+   */
+  readonly workspaceTrust?: (
+    cwd: string,
+    signal?: AbortSignal,
+  ) => Promise<void | (() => Promise<void>)>;
+  /**
    * Host file-system ports for #14856's pinned, handle-anchored transcript
    * reader (Darwin `openAt`/`statAt`, Linux statx identity, Windows native
    * directory handles). Without them transcript reads fail closed.
@@ -178,6 +187,7 @@ export interface ClaudeWorkerRunnerOptions {
   readonly maxStagedRuns?: number;
   readonly maxQueuedRuns?: number;
   readonly maxRetainedSettled?: number;
+  readonly maxEventSubscribers?: number;
   readonly maxWaitersPerRun?: number;
   readonly defaultTimeoutMs?: number;
   readonly defaultStartupTimeoutMs?: number;

@@ -2665,10 +2665,25 @@ it('polls an output file named relative to this process (CAN-10386)', async () =
   () => {
     const CHAT = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
     let folder: string;
+    let daemonHealth: jest.SpyInstance | undefined;
     beforeEach(() => {
       folder = mkdtempSync(join(tmpdir(), 'can8752-'));
+      // These rows pin Electron main's in-process reader (its fallback when
+      // core-daemon is unreachable, CAN-9912): a latched daemon answers in
+      // process before the route opens any file the open hooks would catch.
+      daemonHealth = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => true,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
     });
     afterEach(async () => {
+      daemonHealth?.mockRestore();
+      daemonHealth = undefined;
       mockBeforeOpen = undefined;
       await destroyAllSessions();
       rmSync(folder, { recursive: true, force: true });
@@ -5002,7 +5017,9 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       } finally {
         asked.mockRestore();
       }
-    });
+      // Each case seeds and reads real Git checkouts; on a loaded Linux
+      // runner this row ran at ~15s, the file-wide default.
+    }, 60_000);
 
     // App and daemon both report CANOPY_VERSION, else the root version
     // (CAN-4729). A daemon stamped by the earlier root-only rule is another

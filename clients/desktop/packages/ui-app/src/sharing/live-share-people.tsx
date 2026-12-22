@@ -1,9 +1,19 @@
 'use client';
 
 import type { LiveSharePerson } from '@canopy/protocol/live-share';
-import { Badge } from '@canopy/ui-shared/components';
+import {
+  Badge,
+  PresenceAvatar,
+  type AvatarPresence,
+} from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { createContext, useContext, type JSX } from 'react';
+import {
+  createContext,
+  Fragment,
+  useContext,
+  type JSX,
+  type ReactNode,
+} from 'react';
 
 /**
  * Who a live share's people are (CAN-10562): one identity source for every
@@ -87,27 +97,27 @@ export function useLiveSharePeople(): readonly LiveSharePerson[] {
 }
 
 /**
- * A person's name as live share shows it: the registered name, and for
- * someone outside the organization their email and External too. Inline
- * (a bubble's header, the presence list), the email shrinks before the
- * name; stacked (the Share dialog), the email and External sit
- * under the name. Names and emails stay out of session replay.
+ * A person's name as live share shows it inline (a room message's byline):
+ * the registered name, and for someone outside the organization their email
+ * and External too; the email shrinks before the name. Names and emails
+ * stay out of session replay.
  */
 export function LiveSharePersonName({
   identity,
   strong = false,
-  stacked = false,
+  muted = false,
 }: {
   readonly identity: LiveSharePersonIdentity;
   /** The name in medium weight, as a bubble's author; the email stays quieter. */
   readonly strong?: boolean;
-  readonly stacked?: boolean;
+  /** The name in the quiet ink, for an author who no longer has access. */
+  readonly muted?: boolean;
 }): JSX.Element {
   const showEmail =
     identity.external && identity.displayName !== identity.email;
   const name = (
     <span
-      className={`min-w-0 truncate fg-primary ${strong ? 'font-medium' : ''} ${REPLAY_BLOCK_CLASS}`}
+      className={`min-w-0 truncate ${muted ? 'fg-tertiary' : 'fg-primary'} ${strong ? 'font-medium' : ''} ${REPLAY_BLOCK_CLASS}`}
     >
       {identity.displayName}
     </span>
@@ -128,17 +138,91 @@ export function LiveSharePersonName({
       )}
     </span>
   );
-  if (stacked)
-    return (
-      <span className="flex min-w-0 flex-col items-start gap-0.5">
-        {name}
-        {details}
-      </span>
-    );
   return (
     <span className="flex min-w-0 items-center gap-2">
       {name}
       {details}
+    </span>
+  );
+}
+
+/**
+ * A person's quiet second line: an outside person's email, then the words,
+ * joined by " · ". Undefined when there is nothing to show, so the row draws
+ * one line. The email stays out of session replay.
+ */
+export function liveSharePersonDetail(
+  identity: LiveSharePersonIdentity,
+  /** Strings, or a node for words that take a replay class of their own. */
+  words: readonly (ReactNode | false | null | undefined)[],
+): ReactNode | undefined {
+  const parts: ReactNode[] = [];
+  if (identity.external && identity.displayName !== identity.email)
+    parts.push(
+      <span
+        key="email"
+        className={REPLAY_BLOCK_CLASS}
+        data-testid="live-share-person-email"
+      >
+        {identity.email}
+      </span>,
+    );
+  for (const word of words)
+    if (word !== false && word !== null && word !== undefined && word !== '')
+      parts.push(word);
+  if (parts.length === 0) return undefined;
+  return parts.map((part, index) => (
+    <Fragment key={index}>
+      {index > 0 && ' · '}
+      {part}
+    </Fragment>
+  ));
+}
+
+/**
+ * One person as every live share list shows them: the avatar with their
+ * presence when it is known, the name and External, an optional quiet second
+ * line, and whatever the list puts at the row's end.
+ */
+export function LiveSharePersonRow({
+  identity,
+  presence,
+  detail,
+  end,
+  size = 'md',
+}: {
+  readonly identity: LiveSharePersonIdentity;
+  /** Green while here now; null when not, or not known. */
+  readonly presence: AvatarPresence | null;
+  /** The quiet second line. The caller blocks personal text in it. */
+  readonly detail?: ReactNode;
+  readonly end?: ReactNode;
+  readonly size?: 'sm' | 'md' | 'lg';
+}): JSX.Element {
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-3">
+      <PresenceAvatar
+        name={identity.displayName}
+        image={identity.image}
+        size={size}
+        presence={presence}
+      />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex min-w-0 items-center gap-2">
+          <span
+            className={`min-w-0 truncate text-s fg-primary ${REPLAY_BLOCK_CLASS}`}
+          >
+            {identity.displayName}
+          </span>
+          {identity.external && (
+            <Badge data-testid="live-share-external">External</Badge>
+          )}
+        </span>
+        {detail !== undefined && (
+          <span className="min-w-0 truncate text-xs fg-tertiary">{detail}</span>
+        )}
+      </span>
+      {end}
     </span>
   );
 }

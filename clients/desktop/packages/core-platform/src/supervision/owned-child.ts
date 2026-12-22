@@ -1007,6 +1007,88 @@ export function loadRecycleItem(
     );
 }
 
+/**
+ * The addon's handle-relative calls for the daemon Claude worker's pinned
+ * transcript reader (CAN-9909). Darwin and Linux expose `openAt`, `statAt`,
+ * `fstat` and `lstat` (statx with STATX_BTIME on Linux); Windows exposes the
+ * root identity and the stamp-checked whole-file read. Every call resolves on
+ * a libuv pool thread. Results and errors are unvalidated;
+ * `apps/core-daemon/src/claude-worker-transcript-fs.ts` checks them.
+ */
+export type TranscriptFsCalls =
+  | {
+      readonly os: 'darwin' | 'linux';
+      readonly openAt: (
+        dirFd: number,
+        name: string,
+        flags: number,
+      ) => Promise<unknown>;
+      readonly statAt: (dirFd: number, name: string) => Promise<unknown>;
+      readonly fstat: (fd: number) => Promise<unknown>;
+      readonly lstat: (path: string) => Promise<unknown>;
+    }
+  | {
+      readonly os: 'win32';
+      readonly rootIdentity: (root: string) => Promise<unknown>;
+      readonly readWindow: (
+        root: string,
+        components: readonly string[],
+        maxBytes: number,
+        stamp: Buffer,
+      ) => Promise<unknown>;
+    };
+
+export function loadTranscriptFs(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): TranscriptFsCalls {
+  const native = loadNative(os, nativePath);
+  const bind =
+    (name: string): ((...args: unknown[]) => Promise<unknown>) =>
+    (...args: unknown[]): Promise<unknown> => {
+      const fn = field(native, name);
+      return typeof fn === 'function'
+        ? Promise.resolve().then((): unknown => Reflect.apply(fn, native, args))
+        : Promise.reject(fail('capability_unavailable', UNSUPPORTED));
+    };
+  const present = (...names: string[]): boolean =>
+    names.every((name) => typeof field(native, name) === 'function');
+  if (os === 'win32') {
+    if (!present('transcriptRootIdentityAsync', 'readTranscriptWindowAsync'))
+      throw fail('capability_unavailable', UNSUPPORTED);
+    const identity = bind('transcriptRootIdentityAsync');
+    const read = bind('readTranscriptWindowAsync');
+    return {
+      os,
+      rootIdentity: (root) => identity(root, [], 0),
+      readWindow: (root, components, maxBytes, stamp) =>
+        read(root, components, maxBytes, stamp),
+    };
+  }
+  if (os !== 'darwin' && os !== 'linux')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  if (
+    !present(
+      'transcriptOpenAt',
+      'transcriptStatAt',
+      'transcriptFstat',
+      'transcriptLstat',
+    )
+  )
+    throw fail('capability_unavailable', UNSUPPORTED);
+  const openAt = bind('transcriptOpenAt');
+  const statAt = bind('transcriptStatAt');
+  const fstat = bind('transcriptFstat');
+  const lstat = bind('transcriptLstat');
+  return {
+    os,
+    openAt: (dirFd, name, flags) => openAt(dirFd, name, flags),
+    statAt: (dirFd, name) => statAt(dirFd, name),
+    fstat: (fd) => fstat(fd),
+    lstat: (path) => lstat(path),
+  };
+}
+
 /** Runs a native call, replacing its error with a fixed typed one. */
 function call(run: () => unknown): unknown {
   try {

@@ -59,6 +59,9 @@ import { CORE_SOURCE_COMPOSITION_COMMAND_DEFINITIONS } from '@canopy/core-runtim
 // daemon client.
 // CAN-9909 8-C S31b: the turn launch is core-daemon's alone; Electron main
 // sends it only on its proven-peer daemon session.
+// CAN-9905: the Claude terminal launch chat-tab transaction and its
+// settlement are core-daemon's chat host's alone; Electron main sends them
+// only on its daemon session (daemon-claude-terminal-launch-route.ts).
 const {
   'worker.codeGraph.snapshot.import': codeGraphSnapshotImport,
   'core.chat.turn.launch': chatTurnLaunch,
@@ -69,6 +72,8 @@ const {
   'core.bots.share.import': botShareImport,
   // CAN-9910 run-advisor S1: core-daemon alone runs and writes the turn.
   'worker.pipeline.advisor.run': pipelineAdvisorRun,
+  'core.terminal.claude.launch': claudeTerminalLaunch,
+  'core.terminal.claude.launch.settle': claudeTerminalLaunchSettle,
   ...DESKTOP_BASE_INSTRUCTION_DEFINITIONS
 } = CANOPY_INSTRUCTION_DEFINITIONS;
 void codeGraphSnapshotImport;
@@ -79,17 +84,21 @@ void botShareStop;
 void botShareDeletion;
 void botShareImport;
 void pipelineAdvisorRun;
+void claudeTerminalLaunch;
+void claudeTerminalLaunchSettle;
 
-// The code review state writes (CAN-4167 PR 2c); generation joins in PR 2d.
-// Resolve isn't served yet: code-review persistence has no status change it
-// makes under its lock, and a read then a save could bring back a thread
-// deleted between the two.
+// The code review state writes (CAN-4167 PR 2c). Generation
+// (`core.review.create`) and view-open polling (`core.review.view.setOpen`)
+// are core-daemon's alone (CAN-9910); resolve isn't served yet because
+// code-review persistence has no status change under its lock.
 const {
   'core.review.create': reviewCreate,
+  'core.review.view.setOpen': reviewViewSetOpen,
   'core.review.comment.resolve': reviewResolve,
   ...CORE_REVIEW_STATE_INSTRUCTION_DEFINITIONS
 } = CORE_REVIEW_INSTRUCTION_DEFINITIONS;
 void reviewCreate;
+void reviewViewSetOpen;
 void reviewResolve;
 
 // The Work Entry writes this dispatcher serves (CAN-4727 L7b). Each joins as
@@ -131,6 +140,57 @@ const CORE_CATALOG_COLLECTION_LOCAL_INSTRUCTION_DEFINITIONS =
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS;
 
 /**
+ * Explicit type of DESKTOP_INSTRUCTION_DEFINITIONS. Declaration emit names
+ * these registries instead of serializing the inferred intersection, which
+ * outgrew the compiler's limit (TS7056). Add every new registry to both.
+ */
+export type DesktopInstructionDefinitions =
+  typeof DESKTOP_BASE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKTREE_RECOVERY_INSTRUCTIONS &
+    typeof CORE_WORKTREE_SETUP_INSTRUCTIONS &
+    typeof CORE_COWORK_FOLDER_INSTRUCTIONS &
+    typeof WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_SIGN_IN_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS &
+    typeof CORE_WORKSPACE_LIFECYCLE_COMMAND_DEFINITIONS &
+    typeof CORE_WORKSPACE_GUARDED_COMMAND_DEFINITIONS &
+    typeof CORE_SOURCE_COMPOSITION_COMMAND_DEFINITIONS &
+    typeof CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS &
+    typeof CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS &
+    typeof CORE_SUGGESTED_BOTS_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_CATALOG_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_MEMORY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_ARCHIVE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_LOCAL_SANDBOX_INSTRUCTIONS &
+    typeof CORE_CONFIG_INSTRUCTION_DEFINITIONS &
+    typeof CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS &
+    typeof CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS &
+    typeof CORE_PLAN_INSTRUCTION_DEFINITIONS &
+    typeof CORE_REVIEW_STATE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_PUBLICATION_COMMENT_INSTRUCTION_DEFINITIONS &
+    typeof CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_COLLECTION_LOCAL_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORK_ENTRY_SERVED_INSTRUCTION_DEFINITIONS &
+    typeof CORE_SIDEBAR_GROUP_SERVED_INSTRUCTION_DEFINITIONS &
+    typeof CORE_FEEDBACK_INSTRUCTION_DEFINITIONS;
+
+/**
  * The desktop dispatcher's instructions: the composed registry, which carries
  * the entry instructions (CAN-5502) and create/save (CAN-5518), plus the
  * W5 metadata commands (W7a, DM-1: the in-process dispatcher only; the
@@ -157,7 +217,7 @@ const CORE_CATALOG_COLLECTION_LOCAL_INSTRUCTION_DEFINITIONS =
  * Composing throws on a name two maps define, so a registry that later
  * gains one of these fails at startup instead of serving two definitions.
  */
-export const DESKTOP_INSTRUCTION_DEFINITIONS =
+export const DESKTOP_INSTRUCTION_DEFINITIONS: DesktopInstructionDefinitions =
   composeCanopyInstructionRegistries(
     DESKTOP_BASE_INSTRUCTION_DEFINITIONS,
     CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
@@ -206,9 +266,6 @@ export const DESKTOP_INSTRUCTION_DEFINITIONS =
     CORE_SIDEBAR_GROUP_SERVED_INSTRUCTION_DEFINITIONS,
     CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   );
-
-export type DesktopInstructionDefinitions =
-  typeof DESKTOP_INSTRUCTION_DEFINITIONS;
 
 /** The write and entry instructions the mutation adapter handles. */
 export type DesktopMutationInstructionDefinitions =

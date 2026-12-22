@@ -53,12 +53,19 @@ import type {
 import {
   normalizeDesktopSignInErrorCode,
   parseDesktopSignInOptions,
-  parseDesktopSignInStepResponse,
   type DesktopSignInErrorCode,
   type DesktopSignInOptions,
   type DesktopSignInProviderId,
-  type DesktopSignInStepResponse,
 } from '@canopy/protocol/canopy-server/desktop-sign-in';
+import type {
+  CanopyJsonValue,
+  CoreCloudAccountSignInStepParams,
+  CoreCloudAccountSignInStepResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  DaemonCloudSignInUnavailableError,
+  runCloudSignInStepInDaemon,
+} from './daemon-cloud-sign-in-route';
 
 const CALLBACK_PATH = '/desktop-connect';
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
@@ -133,29 +140,21 @@ export type CanopyCloudLoginOutcome =
       retryAfterSeconds?: number;
     };
 
-/**
- * The redirect URI the server records on codes it returns directly over
- * HTTPS (email sign-in, second factor). Mirrors the web constant; the
- * exchange requires it back exactly.
- */
-const DESKTOP_DIRECT_REDIRECT_URI = 'urn:x-desktop-auth:direct';
 const DIRECT_STEP_TIMEOUT_MS = 30_000;
 const TWO_FACTOR_PENDING_TTL_MS = 5 * 60_000;
 
 /**
- * A second factor the server is waiting for. Main-only: the challenge and the
- * verifier never leave this process, so a renderer compromise cannot replay
- * them elsewhere, and only this desktop can finish the sign-in.
+ * A second factor the server is waiting for, as main tracks it for the
+ * account screen and diagnostics. The challenge and the PKCE verifier stay on
+ * core-daemon (CAN-9905), which redeems them; neither ever reaches main, so a
+ * renderer compromise cannot replay them, and only this desktop's daemon can
+ * finish the sign-in.
  */
 interface PendingTwoFactor {
-  challenge: string;
-  codeVerifier: string;
-  redirectUri: string;
+  /** The daemon's id for the challenge; it redeems or cancels only this one. */
+  challengeId: string;
   correlationId: string;
-  clientName: string;
   clientDeviceId: string;
-  clientVersion: string | null;
-  clientHostname: string | null;
   method: CloudOAuthMethod;
   startedAtMs: number;
   expiresAtMs: number;
@@ -164,22 +163,157 @@ interface PendingTwoFactor {
 let pendingTwoFactor: PendingTwoFactor | null = null;
 
 /**
- * Forgets a waiting second factor and ends it server-side too, so the session
- * token the server holds for it is dropped now rather than at expiry. Best
- * effort; proven by the verifier.
+ * Forgets a waiting second factor and has core-daemon end it server-side too,
+ * so the session token the server holds for it is dropped now rather than at
+ * expiry. Best effort.
  */
 function dropPendingTwoFactor(): void {
   const pending = pendingTwoFactor;
   pendingTwoFactor = null;
   if (!pending) return;
-  try {
-    const baseUrl = getCanopyCloudBaseUrl();
-    void postDirect(baseUrl, 'flows/cancel', {
-      challenge: pending.challenge,
-      codeVerifier: pending.codeVerifier,
+  void runCloudSignInStepInDaemon({
+    action: 'two-factor.cancel',
+    challengeId: pending.challengeId,
+  }).catch(() => undefined);
+}
+
+type SignInStepResult = CoreCloudAccountSignInStepResult;
+type SignInRequestFailure = Extract<
+  SignInStepResult,
+  { outcome: 'request_failed' }
+>;
+
+/** The desktop as the Cloud records it on the keys it mints. */
+function signInClient(
+  clientDeviceId: string,
+): Extract<
+  CoreCloudAccountSignInStepParams,
+  { action: 'browser.begin' }
+>['client'] {
+  return {
+    name: `${BRAND.displayName} Desktop`,
+    deviceId: clientDeviceId,
+    version: app?.getVersion?.() || null,
+    hostname: os.hostname() || null,
+  };
+}
+
+/**
+ * A daemon transport failure's error chain rebuilt, so it is classified as
+ * main classifies its own fetch failures (offline, service unavailable).
+ */
+function rebuildTransportFailure(
+  chain: SignInRequestFailure['transport'],
+): unknown {
+  let cause: unknown;
+  for (const link of [...(chain ?? [])].reverse()) {
+    const error =
+      link.name === 'TypeError'
+        ? new TypeError(link.message)
+        : Object.assign(new Error(link.message), { name: link.name });
+    Object.assign(error, {
+      ...(link.code === undefined ? {} : { code: link.code }),
+      ...(link.syscall === undefined ? {} : { syscall: link.syscall }),
+      ...(link.errno === undefined ? {} : { errno: link.errno }),
+      ...(cause === undefined ? {} : { cause }),
+    });
+    cause = error;
+  }
+  return cause;
+}
+
+/** A failed step request as the error main's own request threw. */
+function signInStepError(result: SignInStepResult): Error {
+  if (result.outcome !== 'request_failed') return new Error('Login failed.');
+  const error = new Error(result.message);
+  if (result.failureClass === 'network_error')
+    return classifyFetchFailure(
+      rebuildTransportFailure(result.transport),
+      error,
+    );
+  return result.httpStatus !== null && result.httpStatus >= 500
+    ? classifyError(error, 'external.service_unavailable')
+    : error;
+}
+
+/** A failed code exchange as the error main's own exchange threw. */
+function signInExchangeError(result: SignInRequestFailure): Error {
+  const failure = new CloudOAuthExchangeError(
+    result.message,
+    result.failureClass,
+    result.httpStatus,
+  );
+  if (result.failureClass === 'network_error')
+    return classifyFetchFailure(
+      rebuildTransportFailure(result.transport),
+      failure,
+    );
+  // Server errors are the service's; 4xx, including 429, stay defects.
+  return result.httpStatus !== null && result.httpStatus >= 500
+    ? classifyError(failure, 'external.service_unavailable')
+    : failure;
+}
+
+function refusedOutcome(
+  result: Extract<SignInStepResult, { outcome: 'refused' }>,
+): CanopyCloudLoginOutcome {
+  return {
+    outcome: 'refused',
+    error: result.error,
+    ...(result.retryAfterSeconds === undefined
+      ? {}
+      : { retryAfterSeconds: result.retryAfterSeconds }),
+  };
+}
+
+/** Has core-daemon revoke a key the Cloud minted for an abandoned login. */
+function revokeMintedKey(tokenResponse: CanopyJsonValue): void {
+  const token = isRecord(tokenResponse) ? tokenResponse.token : undefined;
+  if (typeof token !== 'string' || !token) return;
+  void runCloudSignInStepInDaemon({ action: 'revoke-key', apiKey: token })
+    .then((result) => {
+      if (result.outcome !== 'revoked')
+        process.stderr.write(
+          '[canopy-cloud-oauth] could not revoke the key of an abandoned login\n',
+        );
+    })
+    .catch(() => undefined);
+}
+
+/** Ends what an abandoned step left on the daemon and the Cloud. */
+function endAbandonedStep(result: SignInStepResult): void {
+  if (result.outcome === 'two_factor_required')
+    void runCloudSignInStepInDaemon({
+      action: 'two-factor.cancel',
+      challengeId: result.challengeId,
     }).catch(() => undefined);
-  } catch {
-    // No configured server: nothing to cancel.
+  if (result.outcome === 'signed_in') revokeMintedKey(result.tokenResponse);
+}
+
+/**
+ * The parsed token response of a signed-in step. Anything else, or a body
+ * that does not parse, is the exchange's failure; a minted key that cannot be
+ * used is revoked.
+ */
+function signedInTokenResponse(
+  result: SignInStepResult,
+): DesktopOAuthTokenResponse {
+  if (result.outcome === 'request_failed') throw signInExchangeError(result);
+  if (result.outcome !== 'signed_in')
+    throw new CloudOAuthExchangeError(
+      'The login ended before its code was exchanged.',
+      'invalid_response',
+      null,
+    );
+  try {
+    return parseDesktopOAuthTokenResponse(result.tokenResponse);
+  } catch (error) {
+    revokeMintedKey(result.tokenResponse);
+    throw new CloudOAuthExchangeError(
+      error instanceof Error ? error.message : 'Token response was invalid.',
+      'invalid_response',
+      null,
+    );
   }
 }
 
@@ -257,10 +391,6 @@ class CloudOAuthExchangeError extends Error {
 }
 
 let pendingLogin: PendingLogin | null = null;
-
-function createPkceChallenge(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
-}
 
 function writeSuccessPage(
   response: ServerResponse,
@@ -514,23 +644,6 @@ function closeServer(server: Server): Promise<void> {
   });
 }
 
-function readErrorResponse(response: Response): Promise<string> {
-  return response
-    .json()
-    .then((payload: unknown) => {
-      if (
-        payload &&
-        typeof payload === 'object' &&
-        'error' in payload &&
-        typeof payload.error === 'string'
-      ) {
-        return payload.error;
-      }
-      return `${response.status} ${response.statusText}`.trim();
-    })
-    .catch(() => `${response.status} ${response.statusText}`.trim());
-}
-
 function invalidTokenResponse(): never {
   throw new Error('OAuth token response was invalid.');
 }
@@ -656,79 +769,6 @@ function parseDesktopOAuthTokenResponse(
   };
 }
 
-async function exchangeCode(input: {
-  baseUrl: string;
-  code: string;
-  codeVerifier: string;
-  redirectUri: string;
-  clientName: string;
-  clientDeviceId: string;
-  clientVersion: string | null;
-  clientHostname: string | null;
-  correlationId: string;
-  signal: AbortSignal;
-}): Promise<DesktopOAuthTokenResponse> {
-  let response: Response;
-  try {
-    response = await fetch(
-      `${input.baseUrl}/api/v1/${BRAND.web.apiNamespace}/desktop-auth/token`,
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        signal: input.signal,
-        body: JSON.stringify({
-          grantType: 'authorization_code',
-          code: input.code,
-          codeVerifier: input.codeVerifier,
-          redirectUri: input.redirectUri,
-          clientName: input.clientName,
-          clientDeviceId: input.clientDeviceId,
-          clientVersion: input.clientVersion,
-          clientHostname: input.clientHostname,
-          correlationId: input.correlationId,
-        }),
-      },
-    );
-  } catch (error) {
-    // Offline and unreachable-service evidence comes from the fetch failure
-    // itself; an aborted fetch stays unclassified.
-    throw classifyFetchFailure(
-      error,
-      new CloudOAuthExchangeError(
-        error instanceof Error ? error.message : 'Token exchange failed.',
-        'network_error',
-        null,
-      ),
-    );
-  }
-
-  if (!response.ok) {
-    const failure = new CloudOAuthExchangeError(
-      await readErrorResponse(response),
-      'http_error',
-      response.status,
-    );
-    // Server errors are the service's; 4xx, including 429, stay defects.
-    throw response.status >= 500
-      ? classifyError(failure, 'external.service_unavailable')
-      : failure;
-  }
-
-  try {
-    const payload: unknown = await response.json();
-    return parseDesktopOAuthTokenResponse(payload);
-  } catch (error) {
-    throw new CloudOAuthExchangeError(
-      error instanceof Error ? error.message : 'Token response was invalid.',
-      'invalid_response',
-      response.status,
-    );
-  }
-}
-
 function normalizeProviderError(error: string): CloudOAuthProviderError {
   switch (error) {
     case 'access_denied':
@@ -742,40 +782,6 @@ function normalizeProviderError(error: string): CloudOAuthProviderError {
     default:
       return 'other';
   }
-}
-
-function buildAuthorizeUrl(input: {
-  baseUrl: string;
-  state: string;
-  codeChallenge: string;
-  redirectUri: string;
-  clientName: string;
-  clientDeviceId: string;
-  clientVersion: string | null;
-  clientHostname: string | null;
-  guestLinkTicket: string | null;
-}): string {
-  const authorizeUrl = new URL('/desktop-auth', input.baseUrl);
-  authorizeUrl.searchParams.set('state', input.state);
-  authorizeUrl.searchParams.set('code_challenge', input.codeChallenge);
-  authorizeUrl.searchParams.set('code_challenge_method', 'S256');
-  authorizeUrl.searchParams.set('redirect_uri', input.redirectUri);
-  authorizeUrl.searchParams.set('client_name', input.clientName);
-  authorizeUrl.searchParams.set('client_device_id', input.clientDeviceId);
-  if (input.clientVersion) {
-    authorizeUrl.searchParams.set('client_version', input.clientVersion);
-  }
-  if (input.clientHostname) {
-    authorizeUrl.searchParams.set('client_hostname', input.clientHostname);
-  }
-  // CAN-934: when signing in from a guest session, ride the single-use link
-  // ticket through the authorize flow so the token exchange merges the guest's
-  // data into the real user. The web desktop-auth panel forwards this camelCase
-  // into the authorize POST body.
-  if (input.guestLinkTicket) {
-    authorizeUrl.searchParams.set('guest_link_ticket', input.guestLinkTicket);
-  }
-  return authorizeUrl.toString();
 }
 
 function isValidCallbackRequest(input: {
@@ -979,7 +985,8 @@ async function runCanopyCloudOAuthLogin(
   const guestLinkTicket = options.guestLinkTicket ?? null;
   const provider = options.provider ?? null;
   const method: CloudOAuthMethod = provider ?? 'browser';
-  const baseUrl = getCanopyCloudBaseUrl();
+  // No configured Cloud fails here, before a port is bound, as it always has.
+  getCanopyCloudBaseUrl();
   const state = randomBytes(32).toString('base64url');
   const correlationId = createHash('sha256')
     .update(state)
@@ -987,9 +994,6 @@ async function runCanopyCloudOAuthLogin(
     .slice(0, 16);
   const startedAtMs = Date.now();
   let currentStage: CloudOAuthDiagnosticStage = 'start';
-  const codeVerifier = randomBytes(32).toString('base64url');
-  const codeChallenge = createPkceChallenge(codeVerifier);
-  const clientName = `${BRAND.displayName} Desktop`;
   const clientDeviceId = await getDesktopOAuthClientDeviceId();
 
   // Setup is asynchronous, so a newer start (or a cancel) may have landed while
@@ -1021,16 +1025,17 @@ async function runCanopyCloudOAuthLogin(
     throw new OAuthLoginEndedError('cancelled');
   }
 
-  const clientVersion = app?.getVersion?.() ?? null;
-  const clientHostname = os.hostname() || null;
+  // CAN-9905: core-daemon holds this login's PKCE verifier and makes its
+  // Cloud requests; main keeps the loopback, the browser and the commit.
+  const client = signInClient(clientDeviceId);
   const controller = new AbortController();
 
   let timeoutId: NodeJS.Timeout | undefined;
   let settled = false;
   /**
    * Set once the callback handler starts writing the account to disk. That
-   * write and the enforced-settings pass cannot be un-done (`AbortController`
-   * only reaches the token-exchange `fetch`), so the commit is the login's
+   * write and the enforced-settings pass cannot be un-done (the code exchange
+   * runs on core-daemon and is revoked, not cancelled), so the commit is the login's
    * point of no return: a cancel, replacement, or timeout arriving afterwards
    * must not reject a login whose credential is already being persisted, or
    * the desktop would report failure for an account it just saved.
@@ -1052,8 +1057,18 @@ async function runCanopyCloudOAuthLogin(
    * still resolve the login it already persisted instead of hanging.
    */
   let committedLogin: CanopyCloudLoginOutcome | null = null;
-  /** The registered in-app flow, for best-effort server-side cancel. */
-  let directFlowId: string | null = null;
+  /**
+   * The daemon's attempt for this login, until a callback spends it; ended
+   * (and a registered in-app flow cancelled) when the login ends otherwise.
+   */
+  let attemptId: string | null = null;
+  /** Takes the attempt for the one callback that drives the exchange. */
+  const takeAttempt = (): string => {
+    const taken = attemptId;
+    attemptId = null;
+    if (!taken) throw new Error('OAuth login has no started attempt.');
+    return taken;
+  };
   /**
    * The in-flight org-enforced-settings apply, awaited before this function
    * returns so the IPC resolves strictly after it. Defaults to an already
@@ -1215,15 +1230,25 @@ async function runCanopyCloudOAuthLogin(
                 'two_factor_challenge',
               );
               if (challenge && !error && !code) {
+                // The daemon keeps the challenge with this attempt's verifier.
+                const held = await runCloudSignInStepInDaemon({
+                  action: 'browser.callback',
+                  attemptId: takeAttempt(),
+                  twoFactorChallenge: challenge,
+                });
+                if (held.outcome !== 'two_factor_required') {
+                  throw signInStepError(held);
+                }
+                if (settled) {
+                  // Cancelled or replaced while the daemon took the challenge.
+                  endAbandonedStep(held);
+                  writeErrorPage(response, 'This login was already cancelled.');
+                  return;
+                }
                 pendingTwoFactor = {
-                  challenge,
-                  codeVerifier,
-                  redirectUri,
+                  challengeId: held.challengeId,
                   correlationId,
-                  clientName,
                   clientDeviceId,
-                  clientVersion,
-                  clientHostname,
                   method,
                   startedAtMs,
                   expiresAtMs: Date.now() + TWO_FACTOR_PENDING_TTL_MS,
@@ -1273,26 +1298,26 @@ async function runCanopyCloudOAuthLogin(
 
             let tokenResponse: DesktopOAuthTokenResponse;
             currentStage = 'exchange';
+            let exchanged: SignInStepResult | null = null;
             try {
-              tokenResponse = await exchangeCode({
-                baseUrl,
+              // Not tied to the cancel signal: a key the Cloud mints for a
+              // login abandoned meanwhile is revoked below, not orphaned.
+              exchanged = await runCloudSignInStepInDaemon({
+                action: 'browser.callback',
+                attemptId: takeAttempt(),
                 code,
-                codeVerifier,
-                redirectUri,
-                clientName,
-                clientDeviceId,
-                clientVersion,
-                clientHostname,
-                correlationId,
-                signal: controller.signal,
               });
+              tokenResponse = signedInTokenResponse(exchanged);
             } catch (exchangeError) {
               if (!settled) {
                 recordTerminalDiagnostic('exchange_failed', address.port, {
                   failureClass:
                     exchangeError instanceof CloudOAuthExchangeError
                       ? exchangeError.failureClass
-                      : 'invalid_response',
+                      : exchangeError instanceof
+                          DaemonCloudSignInUnavailableError
+                        ? 'network_error'
+                        : 'invalid_response',
                   httpStatus:
                     exchangeError instanceof CloudOAuthExchangeError
                       ? exchangeError.httpStatus
@@ -1304,8 +1329,10 @@ async function runCanopyCloudOAuthLogin(
             // The exchange can take a while, so the user may have cancelled (or
             // a replacement login may have started) in the meantime. Bail out
             // before the commit rather than saving a credential and applying
-            // org-enforced settings for a sign-in that was abandoned.
+            // org-enforced settings for a sign-in that was abandoned, and
+            // revoke the key the Cloud minted for it.
             if (settled) {
+              if (exchanged) endAbandonedStep(exchanged);
               writeErrorPage(response, 'This login was already cancelled.');
               return;
             }
@@ -1511,60 +1538,51 @@ async function runCanopyCloudOAuthLogin(
           );
         };
 
-        if (!provider) {
-          openBrowser(
-            buildAuthorizeUrl({
-              baseUrl,
-              state,
-              codeChallenge,
-              redirectUri,
-              clientName,
-              clientDeviceId,
-              clientVersion,
-              clientHostname,
-              guestLinkTicket,
-            }),
-          );
-          return;
-        }
-
-        // In-app flow: register the attempt over HTTPS first, so its PKCE
-        // challenge, loopback callback and guest ticket are bound server-side
-        // before any browser is involved, then open the single-use start link.
-        void createDirectFlow({
-          baseUrl,
-          provider,
+        // The daemon builds the page to open: the consent page, or for a
+        // provider the in-app flow it registers first, binding the PKCE
+        // challenge, loopback callback and guest ticket on the server before
+        // any browser is involved. Not tied to the cancel signal: an attempt
+        // begun for a login abandoned meanwhile is ended at once.
+        void runCloudSignInStepInDaemon({
+          action: 'browser.begin',
+          ...(provider ? { provider } : {}),
           state,
-          codeChallenge,
+          correlationId,
           redirectUri,
-          clientName,
-          clientDeviceId,
-          clientVersion,
-          clientHostname,
-          guestLinkTicket,
-          signal: controller.signal,
+          client,
+          ...(guestLinkTicket ? { guestLinkTicket } : {}),
         }).then(
-          (created) => {
-            if (settled) return;
-            if ('refusal' in created) {
-              recordTerminalDiagnostic('refused', address.port, {
-                refusal: created.refusal,
-              });
-              finish(null, { outcome: 'refused', error: created.refusal });
+          (begun) => {
+            if (begun.outcome === 'started') {
+              if (settled) {
+                void endSignInAttempt(begun.attemptId, true);
+                return;
+              }
+              attemptId = begun.attemptId;
+              if (provider) {
+                currentStage = 'flow_created';
+                recordOAuthDiagnostic({
+                  kind: 'cloud_oauth_login_stage',
+                  stage: currentStage,
+                  startedAtMs,
+                  correlationId,
+                  loopbackPort: address.port,
+                  clientDeviceId,
+                  method,
+                });
+              }
+              openBrowser(begun.url);
               return;
             }
-            directFlowId = created.flowId;
-            currentStage = 'flow_created';
-            recordOAuthDiagnostic({
-              kind: 'cloud_oauth_login_stage',
-              stage: currentStage,
-              startedAtMs,
-              correlationId,
-              loopbackPort: address.port,
-              clientDeviceId,
-              method,
-            });
-            openBrowser(created.startUrl);
+            if (settled) return;
+            if (begun.outcome === 'refused') {
+              recordTerminalDiagnostic('refused', address.port, {
+                refusal: begun.error,
+              });
+              finish(null, { outcome: 'refused', error: begun.error });
+              return;
+            }
+            abandon(signInStepError(begun), 'flow_create_failed');
           },
           (error: unknown) => {
             abandon(
@@ -1625,138 +1643,24 @@ async function runCanopyCloudOAuthLogin(
     if (server) {
       await closeServer(server);
     }
-    // A registered in-app flow that ended any other way (cancel, replace,
-    // timeout, failure) is closed server-side too, so its start link stops
-    // working at once instead of at expiry. Best effort and proven by the
-    // verifier; a completed flow is already spent.
-    if (
-      directFlowId &&
-      finalOutcome !== 'signed_in' &&
-      finalOutcome !== 'two_factor_required' &&
-      finalOutcome !== 'refused'
-    ) {
-      void cancelDirectFlow(baseUrl, directFlowId, codeVerifier);
+    // An attempt no callback spent is ended on the daemon. A registered
+    // in-app flow that ended any other way (cancel, replace, timeout,
+    // failure) is closed server-side too, so its start link stops working at
+    // once instead of at expiry. Best effort and proven by the verifier; a
+    // completed flow is already spent.
+    if (attemptId) {
+      void endSignInAttempt(
+        attemptId,
+        finalOutcome !== 'signed_in' &&
+          finalOutcome !== 'two_factor_required' &&
+          finalOutcome !== 'refused',
+      );
     }
   }
 }
 
 function directFlowEndpoint(baseUrl: string, path: string): string {
   return `${baseUrl}/api/v1/desktop-auth/${path}`;
-}
-
-/** POSTs a JSON body with a deadline; never follows a redirect. */
-async function postDirect(
-  baseUrl: string,
-  path: string,
-  body: Record<string, unknown>,
-  signal?: AbortSignal,
-): Promise<Response> {
-  const timeout = AbortSignal.timeout(DIRECT_STEP_TIMEOUT_MS);
-  return fetch(directFlowEndpoint(baseUrl, path), {
-    method: 'POST',
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    redirect: 'error',
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-}
-
-async function createDirectFlow(input: {
-  baseUrl: string;
-  provider: DesktopSignInProviderId;
-  state: string;
-  codeChallenge: string;
-  redirectUri: string;
-  clientName: string;
-  clientDeviceId: string;
-  clientVersion: string | null;
-  clientHostname: string | null;
-  guestLinkTicket: string | null;
-  signal: AbortSignal;
-}): Promise<
-  { startUrl: string; flowId: string } | { refusal: DesktopSignInErrorCode }
-> {
-  let response: Response;
-  try {
-    response = await postDirect(
-      input.baseUrl,
-      'flows',
-      {
-        provider: input.provider,
-        state: input.state,
-        codeChallenge: input.codeChallenge,
-        codeChallengeMethod: 'S256',
-        redirectUri: input.redirectUri,
-        clientName: input.clientName,
-        clientDeviceId: input.clientDeviceId,
-        clientVersion: input.clientVersion,
-        clientHostname: input.clientHostname,
-        ...(input.guestLinkTicket
-          ? { guestLinkTicket: input.guestLinkTicket }
-          : {}),
-      },
-      input.signal,
-    );
-  } catch (error) {
-    throw classifyFetchFailure(
-      error,
-      new Error(error instanceof Error ? error.message : 'Login start failed.'),
-    );
-  }
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    if (response.status >= 500) {
-      throw classifyError(
-        new Error(`Login start failed (${String(response.status)}).`),
-        'external.service_unavailable',
-      );
-    }
-    const error =
-      isRecord(payload) && typeof payload.error === 'string'
-        ? payload.error
-        : '';
-    return {
-      refusal:
-        response.status === 429
-          ? 'rate_limited'
-          : normalizeDesktopSignInErrorCode(error),
-    };
-  }
-  if (
-    !isRecord(payload) ||
-    typeof payload.startUrl !== 'string' ||
-    typeof payload.flowId !== 'string' ||
-    !payload.flowId
-  ) {
-    throw new Error('Login start response was invalid.');
-  }
-  // Only ever open this server's own start page: a response that pointed the
-  // browser anywhere else would hand the attempt to another origin.
-  let startUrl: URL;
-  try {
-    startUrl = new URL(payload.startUrl);
-  } catch {
-    throw new Error('Login start response was invalid.');
-  }
-  if (
-    startUrl.origin !== new URL(input.baseUrl).origin ||
-    startUrl.pathname !== '/api/v1/desktop-auth/flows/start'
-  ) {
-    throw new Error('Login start response was invalid.');
-  }
-  return { startUrl: startUrl.toString(), flowId: payload.flowId };
-}
-
-async function cancelDirectFlow(
-  baseUrl: string,
-  flowId: string,
-  codeVerifier: string,
-): Promise<void> {
-  try {
-    await postDirect(baseUrl, 'flows/cancel', { flowId, codeVerifier });
-  } catch {
-    // Best effort: the flow also expires on its own.
-  }
 }
 
 /** Requests the in-app account screen sends through desktop main (CAN-10018). */
@@ -1767,49 +1671,32 @@ export type CanopyCloudDirectStepRequest =
   | { method: 'email-request-reset'; email: string }
   | { method: 'email-reset'; email: string; code: string; password: string };
 
-function refusedFromStep(
-  step: DesktopSignInStepResponse,
-): CanopyCloudLoginOutcome | null {
-  if (!('error' in step)) return null;
-  return {
-    outcome: 'refused',
-    error: step.error,
-    ...(step.retryAfterSeconds === undefined
-      ? {}
-      : { retryAfterSeconds: step.retryAfterSeconds }),
-  };
-}
-
-async function readStep(
-  response: Response,
-): Promise<DesktopSignInStepResponse> {
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok && response.status >= 500 && !isRecord(payload)) {
-    throw classifyError(
-      new Error(`Login step failed (${String(response.status)}).`),
-      'external.service_unavailable',
-    );
-  }
-  return parseDesktopSignInStepResponse(payload);
+/** Ends a browser attempt on the daemon; best effort, never rejects. */
+function endSignInAttempt(
+  attemptId: string,
+  cancelFlow: boolean,
+): Promise<void> {
+  return runCloudSignInStepInDaemon({
+    action: 'browser.end',
+    attemptId,
+    cancelFlow,
+  }).then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 /**
- * Exchanges a code returned directly over HTTPS and commits it through the
- * same serialized writer as the loopback flow. The generation captured at the
+ * Commits a code core-daemon exchanged directly over HTTPS through the same
+ * serialized writer as the loopback flow. The generation captured at the
  * start of this step must still be current when the write begins, so a newer
  * login, a cancel, or a replacement always wins.
  */
-async function exchangeAndCommitDirect(input: {
+async function commitDirectLogin(input: {
   generation: number;
-  baseUrl: string;
-  code: string;
-  codeVerifier: string;
-  redirectUri: string;
-  clientName: string;
-  clientDeviceId: string;
-  clientVersion: string | null;
-  clientHostname: string | null;
+  result: SignInStepResult;
   correlationId: string;
+  clientDeviceId: string;
   method: CloudOAuthMethod;
   startedAtMs: number;
   signal: AbortSignal;
@@ -1835,23 +1722,8 @@ async function exchangeAndCommitDirect(input: {
     });
   let tokenResponse: DesktopOAuthTokenResponse;
   try {
-    tokenResponse = await exchangeCode({
-      baseUrl: input.baseUrl,
-      code: input.code,
-      codeVerifier: input.codeVerifier,
-      redirectUri: input.redirectUri,
-      clientName: input.clientName,
-      clientDeviceId: input.clientDeviceId,
-      clientVersion: input.clientVersion,
-      clientHostname: input.clientHostname,
-      correlationId: input.correlationId,
-      signal: input.signal,
-    });
+    tokenResponse = signedInTokenResponse(input.result);
   } catch (error) {
-    if (input.signal.aborted) {
-      fail('cancelled');
-      throw abandonedError(input.generation);
-    }
     fail('exchange_failed', {
       failureClass:
         error instanceof CloudOAuthExchangeError
@@ -1937,69 +1809,56 @@ function beginDirectStep(): {
 }
 
 /**
- * Runs one in-app email step (CAN-10018). Only `email-sign-in` can sign in;
- * its code is exchanged and committed here, and a second factor leaves a
- * pending challenge in this module. The password crosses into main only for
- * this request and is never stored.
+ * A step core-daemon took for a step that may be abandoned meanwhile: the
+ * daemon's answer, or the abandonment when the step was cancelled first.
+ */
+async function runDirectStepInDaemon(
+  params: CoreCloudAccountSignInStepParams,
+  generation: number,
+  signal: AbortSignal,
+): Promise<SignInStepResult> {
+  try {
+    // Not tied to the cancel signal: the Cloud may already have answered
+    // (a challenge, a minted key), and an abandoned step must end it.
+    return await runCloudSignInStepInDaemon(params);
+  } catch (error) {
+    if (signal.aborted) throw abandonedError(generation);
+    throw error;
+  }
+}
+
+/**
+ * Runs one in-app email step (CAN-10018) on core-daemon (CAN-9905). Only
+ * `email-sign-in` can sign in; its code is exchanged on the daemon and
+ * committed here, and a second factor leaves its challenge on the daemon.
+ * The password crosses main only for this request and is never stored.
  */
 export async function runCanopyCloudDirectStep(
   request: CanopyCloudDirectStepRequest,
   options: { guestLinkTicket?: string | null } = {},
 ): Promise<CanopyCloudLoginOutcome> {
-  const baseUrl = getCanopyCloudBaseUrl();
   if (request.method !== 'email-sign-in') {
-    const path =
-      request.method === 'email-sign-up'
-        ? 'email/sign-up'
-        : request.method === 'email-verify'
-          ? 'email/verify'
-          : request.method === 'email-request-reset'
-            ? 'email/request-reset'
-            : 'email/reset-password';
-    const body: Record<string, unknown> =
-      request.method === 'email-sign-up'
-        ? { email: request.email, password: request.password }
-        : request.method === 'email-verify'
-          ? { email: request.email, otp: request.code }
-          : request.method === 'email-request-reset'
-            ? { email: request.email }
-            : {
-                email: request.email,
-                otp: request.code,
-                password: request.password,
-              };
-    let response: Response;
-    try {
-      response = await postDirect(baseUrl, path, body);
-    } catch (error) {
-      throw classifyFetchFailure(
-        error,
-        new Error(
-          error instanceof Error ? error.message : 'Login step failed.',
-        ),
-      );
-    }
-    const step = await readStep(response);
-    const refused = refusedFromStep(step);
-    if (refused) return refused;
-    if ('result' in step && step.result === 'verification_required') {
+    const result = await runCloudSignInStepInDaemon({
+      action: 'email',
+      request,
+    });
+    if (result.outcome === 'refused') return refusedOutcome(result);
+    if (result.outcome === 'verification_required') {
       return { outcome: 'verification_required' };
     }
-    return { outcome: 'ok' };
+    if (result.outcome === 'ok') return { outcome: 'ok' };
+    throw signInStepError(result);
   }
 
   const startedAtMs = Date.now();
   const { generation, controller, release } = beginDirectStep();
+  // A new sign-in supersedes a waiting second factor, ended by its id.
   dropPendingTwoFactor();
   const state = randomBytes(32).toString('base64url');
   const correlationId = createHash('sha256')
     .update(state)
     .digest('hex')
     .slice(0, 16);
-  const codeVerifier = randomBytes(32).toString('base64url');
-  const clientName = `${BRAND.displayName} Desktop`;
-  const clientVersion = app?.getVersion?.() ?? null;
-  const clientHostname = os.hostname() || null;
   try {
     const clientDeviceId = await getDesktopOAuthClientDeviceId();
     recordOAuthDiagnostic({
@@ -2010,84 +1869,51 @@ export async function runCanopyCloudDirectStep(
       clientDeviceId,
       method: 'email',
     });
-    let response: Response;
-    try {
-      response = await postDirect(
-        baseUrl,
-        'email/sign-in',
-        {
-          email: request.email,
-          password: request.password,
-          codeChallenge: createPkceChallenge(codeVerifier),
-          codeChallengeMethod: 'S256',
-          state,
-          clientName,
-          clientDeviceId,
-          clientVersion,
-          clientHostname,
-          ...(options.guestLinkTicket
-            ? { guestLinkTicket: options.guestLinkTicket }
-            : {}),
-        },
-        // Not tied to the cancel signal: a challenge the server already issued
-        // must stay readable so an abandoned step can cancel it. The abort is
-        // checked once the answer is read.
-        undefined,
-      );
-    } catch (error) {
-      if (controller.signal.aborted) throw abandonedError(generation);
-      throw classifyFetchFailure(
-        error,
-        new Error(error instanceof Error ? error.message : 'Login failed.'),
-      );
-    }
-    const step = await readStep(response);
+    const result = await runDirectStepInDaemon(
+      {
+        action: 'email',
+        state,
+        correlationId,
+        request,
+        client: signInClient(clientDeviceId),
+        ...(options.guestLinkTicket
+          ? { guestLinkTicket: options.guestLinkTicket }
+          : {}),
+      },
+      generation,
+      controller.signal,
+    );
     if (controller.signal.aborted) {
-      if ('result' in step && step.result === 'two_factor_required') {
-        void postDirect(baseUrl, 'flows/cancel', {
-          challenge: step.challenge,
-          codeVerifier,
-        }).catch(() => undefined);
-      }
+      endAbandonedStep(result);
       throw abandonedError(generation);
     }
-    const refused = refusedFromStep(step);
-    if (refused) {
+    if (result.outcome === 'refused') {
       recordOAuthDiagnostic({
         kind: 'cloud_oauth_login_failed',
         stage: 'direct_step',
         outcome: 'refused',
-        refusal: 'error' in step ? step.error : undefined,
+        refusal: result.error,
         startedAtMs,
         correlationId,
         clientDeviceId,
         method: 'email',
       });
-      return refused;
+      return refusedOutcome(result);
     }
-    if (!('result' in step)) return { outcome: 'refused', error: 'failed' };
-    if (step.result === 'verification_required') {
+    if (result.outcome === 'verification_required') {
       return { outcome: 'verification_required' };
     }
-    if (step.result === 'two_factor_required') {
+    if (result.outcome === 'two_factor_required') {
       if (generation !== startGeneration || generation <= cancelledGeneration) {
         // The server is already holding a challenge for this abandoned step;
         // end it now rather than at its expiry.
-        void postDirect(baseUrl, 'flows/cancel', {
-          challenge: step.challenge,
-          codeVerifier,
-        }).catch(() => undefined);
+        endAbandonedStep(result);
         throw abandonedError(generation);
       }
       pendingTwoFactor = {
-        challenge: step.challenge,
-        codeVerifier,
-        redirectUri: DESKTOP_DIRECT_REDIRECT_URI,
+        challengeId: result.challengeId,
         correlationId,
-        clientName,
         clientDeviceId,
-        clientVersion,
-        clientHostname,
         method: 'email',
         startedAtMs,
         expiresAtMs: Date.now() + TWO_FACTOR_PENDING_TTL_MS,
@@ -2102,18 +1928,17 @@ export async function runCanopyCloudDirectStep(
       });
       return { outcome: 'two_factor_required' };
     }
-    if (step.result !== 'code') return { outcome: 'refused', error: 'failed' };
-    return await exchangeAndCommitDirect({
+    if (result.outcome === 'request_failed' && result.stage === 'request') {
+      throw signInStepError(result);
+    }
+    if (result.outcome !== 'signed_in' && result.outcome !== 'request_failed') {
+      return { outcome: 'refused', error: 'failed' };
+    }
+    return await commitDirectLogin({
       generation,
-      baseUrl,
-      code: step.code,
-      codeVerifier,
-      redirectUri: DESKTOP_DIRECT_REDIRECT_URI,
-      clientName,
-      clientDeviceId,
-      clientVersion,
-      clientHostname,
+      result,
       correlationId,
+      clientDeviceId,
       method: 'email',
       startedAtMs,
       signal: controller.signal,
@@ -2125,8 +1950,9 @@ export async function runCanopyCloudDirectStep(
 
 /**
  * Redeems the pending second-factor challenge with the code the person typed
- * (CAN-10018). A wrong code keeps the challenge for another try; anything
- * that ends the challenge (expiry, a used or cancelled challenge) clears it.
+ * (CAN-10018), on core-daemon, which holds it (CAN-9905). A wrong code keeps
+ * the challenge for another try; anything that ends the challenge (expiry, a
+ * used or cancelled challenge) clears it.
  */
 export async function completeCanopyCloudTwoFactor(
   code: string,
@@ -2135,70 +1961,53 @@ export async function completeCanopyCloudTwoFactor(
     return { outcome: 'refused', error: 'flow_expired' };
   }
   const pending = pendingTwoFactor;
-  const baseUrl = getCanopyCloudBaseUrl();
   const { generation, controller, release } = beginDirectStep();
   try {
-    let response: Response;
-    try {
-      response = await postDirect(
-        baseUrl,
-        'two-factor',
-        {
-          challenge: pending.challenge,
-          code,
-          codeVerifier: pending.codeVerifier,
-        },
-        // Not tied to the cancel signal, as for email sign-in: the server may
-        // spend the challenge either way, so the answer is always read and
-        // the abort checked afterwards.
-        undefined,
-      );
-    } catch (error) {
-      if (controller.signal.aborted) throw abandonedError(generation);
-      throw classifyFetchFailure(
-        error,
-        new Error(error instanceof Error ? error.message : 'Login failed.'),
-      );
-    }
-    const step = await readStep(response);
-    // Settle the challenge before honoring an abort: a code means the server
-    // spent it, and any refusal but a wrong code or a rate limit ends it, so
-    // a later attempt must not reuse it either way.
+    const result = await runDirectStepInDaemon(
+      { action: 'two-factor', challengeId: pending.challengeId, code },
+      generation,
+      controller.signal,
+    );
+    // Settle the challenge before honoring an abort, by the daemon's rule:
+    // a code spends it (even when its exchange then fails), and any refusal
+    // but a wrong code or a rate limit ends it, so a later attempt must not
+    // reuse it. A request that never reached the Cloud keeps it.
     const challengeSpent =
-      'error' in step
-        ? step.error !== 'invalid_code' && step.error !== 'rate_limited'
-        : step.result === 'code';
+      result.outcome === 'refused'
+        ? result.error !== 'invalid_code' && result.error !== 'rate_limited'
+        : result.outcome === 'signed_in' ||
+          (result.outcome === 'request_failed' && result.stage === 'exchange');
     if (challengeSpent && pendingTwoFactor === pending) {
       pendingTwoFactor = null;
     }
-    if (controller.signal.aborted) throw abandonedError(generation);
-    if ('error' in step) {
+    if (controller.signal.aborted) {
+      endAbandonedStep(result);
+      throw abandonedError(generation);
+    }
+    if (result.outcome === 'refused') {
       recordOAuthDiagnostic({
         kind: 'cloud_oauth_login_failed',
         stage: 'two_factor_required',
         outcome: 'refused',
-        refusal: step.error,
+        refusal: result.error,
         startedAtMs: pending.startedAtMs,
         correlationId: pending.correlationId,
         clientDeviceId: pending.clientDeviceId,
         method: pending.method,
       });
-      return refusedFromStep(step) ?? { outcome: 'refused', error: 'failed' };
+      return refusedOutcome(result);
     }
-    if (step.result !== 'code') {
+    if (result.outcome === 'request_failed' && result.stage === 'request') {
+      throw signInStepError(result);
+    }
+    if (result.outcome !== 'signed_in' && result.outcome !== 'request_failed') {
       return { outcome: 'refused', error: 'failed' };
     }
-    return await exchangeAndCommitDirect({
+    return await commitDirectLogin({
       generation,
-      baseUrl,
-      code: step.code,
-      codeVerifier: pending.codeVerifier,
-      redirectUri: pending.redirectUri,
-      clientName: pending.clientName,
-      clientDeviceId: pending.clientDeviceId,
-      clientVersion: pending.clientVersion,
-      clientHostname: pending.clientHostname,
+      result,
       correlationId: pending.correlationId,
+      clientDeviceId: pending.clientDeviceId,
       method: pending.method,
       startedAtMs: pending.startedAtMs,
       signal: controller.signal,

@@ -31,9 +31,11 @@ import {
   getCanopyCloudBaseUrlInDaemon,
   getCanopyCloudSignInMethodsInDaemon,
 } from '../canopy-cloud/daemon-cloud-endpoint-route';
+import {
+  requestGuestLinkTicketInDaemon,
+  revokeReplacedDesktopKeyInDaemon,
+} from '../canopy-cloud/daemon-cloud-sign-in-keys';
 import { OAuthLoginEndedError } from '../canopy-cloud/oauth-login-errors';
-import { mkdir, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { parseLinearIssueSearchQuery } from '@canopy/protocol/reference-previews';
 import { BRAND } from '@canopy/brand/current';
 import { parseCanopyCloudSignInRequest } from '../canopy-cloud/sign-in-request';
@@ -178,14 +180,6 @@ import {
   readPreferencesFile,
   writePreferencesFile,
 } from '../lib/preferences-store';
-import {
-  invalidateLinearTokenCache,
-  readStoredLinearTokenWithStatus,
-} from '../lib/linear-auth';
-import {
-  getLegacyLinearTokenFilePath,
-  getLinearTokenFilePath,
-} from '../lib/paths';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import type { CoreIntegrationDispatcher } from '../canopy-runtime/core-integration-adapter';
@@ -198,17 +192,17 @@ import {
   validateStoredLinearTokenForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
 import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
-import { readLinearCredentialPresenceOnDaemon } from '../canopy-runtime/daemon-linear-token-route';
-import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
-import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
-import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
+import {
+  readLinearCredentialPresenceOnDaemon,
+  saveLinearTokenOnDaemon,
+} from '../canopy-runtime/daemon-linear-token-route';
 import {
   desktopCredentialValidateRoute,
   validateCanopyCloudApiKeyThroughCore,
   validateModelGatewayCredentialForIpc,
   type CredentialValidateRoute,
 } from '../canopy-runtime/credential-validate-dispatch';
-import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github';
+import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github/core-integration';
 import {
   REQUIRED_CANOPY_CLOUD_CAPABILITIES,
   type CoreIntegrationCredentialValidateResult,
@@ -226,16 +220,10 @@ import {
   type InstallUpdateEmailPreference,
 } from '@canopy/protocol/account-notifications';
 import {
-  getCachedClaudeAuthStatusObserved,
-  getCachedCodexAuthStatusObserved,
+  readCodexSettingsAuthStatus,
+  readClaudeSettingsAuthStatus,
 } from '../auth/provider-auth-state';
-// Deliberately the LEAF module, not `agents/ai-credits-routing` — that module
-// imports `loadNativeAiCreditsAvailability` from this file, so importing it
-// here would close a cycle.
-import { hasUserSuppliedProviderCredential } from '../agents/user-supplied-credential';
 import { invalidateReconcileViewerCache } from '../lib/github-pr-reconcile';
-import { isMissingFileError } from '../lib/fs-utils';
-import { writeFileAtomically } from '../lib/atomic-file';
 import {
   getSecretStoragePolicy,
   getSecureStorageFailure,
@@ -638,21 +626,37 @@ async function probeCanopyCloudWithOutcome(
   }
 }
 
+/** What a Cloud key check needs before core-daemon probes the key. */
+export type CanopyCloudKeyForDaemonProbe =
+  | {
+      readonly kind: 'key';
+      readonly apiKey: string;
+      /** Main's configured Cloud, which the daemon's must match. */
+      readonly expected: string;
+    }
+  | {
+      readonly kind: 'answer';
+      readonly legacy: CanopyServerStatus;
+      readonly outcome: CredentialProbeOutcome;
+    };
+
 /**
  * The Cloud kind of `core.integration.credential.validate`, as the desktop
- * host's port: `secret`, or without it the key the app's account store holds.
- * A secure-storage failure on that read is a failed status and a typed
- * outcome; any other read error is rethrown.
+ * host's port (CAN-9905): `secret`, or without it the key the app's account
+ * store holds. Main never probes it; core-daemon does. Main answers only what
+ * needs no request: a secure-storage failure on the stored read (a failed
+ * status and a typed outcome), no key, or no Cloud configured. Any other read
+ * error is rethrown.
  */
-export async function probeCanopyCloudApiKey(
+export async function resolveCanopyCloudKeyForDaemonProbe(
   secret: string | undefined,
-  signal?: AbortSignal,
-): Promise<{ legacy: CanopyServerStatus; outcome: CredentialProbeOutcome }> {
+): Promise<CanopyCloudKeyForDaemonProbe> {
   const storedRead = secret ? null : await readCanopyCloudAccountWithStatus();
   if (storedRead && storedRead.status !== 'ok') {
     if (storedRead.status === 'error' && !storedRead.secureStorageFailure)
       throw storedRead.error;
     return {
+      kind: 'answer',
       legacy: failedCanopyCloudStatus(
         CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR,
         storedRead.secureStorageFailure,
@@ -665,6 +669,7 @@ export async function probeCanopyCloudApiKey(
   const apiKey = secret || storedApiKey;
   if (!apiKey) {
     return {
+      kind: 'answer',
       legacy: failedCanopyCloudStatus(
         `${CLOUD_DISPLAY_NAME} API key is required.`,
       ),
@@ -674,8 +679,29 @@ export async function probeCanopyCloudApiKey(
       },
     };
   }
-  const probe = await probeCanopyCloudWithOutcome(apiKey, signal);
-  return { legacy: probe.status, outcome: probe.outcome };
+  let expected: string;
+  try {
+    expected = getCanopyCloudBaseUrl();
+  } catch (error) {
+    return {
+      kind: 'answer',
+      legacy: failedCanopyCloudStatus(
+        error instanceof Error ? error.message : String(error),
+      ),
+      outcome: { kind: 'not-configured', cause: error },
+    };
+  }
+  return { kind: 'key', apiKey, expected };
+}
+
+/**
+ * The status a Cloud key check answers when core-daemon cannot probe the key
+ * (CAN-9905). Main never probes in its place.
+ */
+export function canopyCloudKeyCheckUnavailableStatus(): CanopyServerStatus {
+  return failedCanopyCloudStatus(
+    `The background service is unavailable, so the ${CLOUD_DISPLAY_NAME} API key could not be checked. Try again.`,
+  );
 }
 
 async function validateCanopyCloudApiKey(
@@ -683,10 +709,15 @@ async function validateCanopyCloudApiKey(
   route: CredentialValidateRoute,
 ): Promise<CanopyServerStatus> {
   const requestApiKey = String(request.apiKey ?? '').trim();
+  // Only a key over the operation's cap stays here; no key that long is
+  // valid, so it is refused without a request.
   return validateCanopyCloudApiKeyThroughCore(
     route,
     requestApiKey || undefined,
-    async (secret) => (await probeCanopyCloudApiKey(secret)).legacy,
+    () =>
+      Promise.resolve(
+        failedCanopyCloudStatus(`${CLOUD_DISPLAY_NAME} API key is too long.`),
+      ),
   );
 }
 
@@ -1006,6 +1037,33 @@ function disconnectedAiCreditsState(): CanopyCloudAiCreditsState {
     purchaseUrl: getUnstoppableDomainsAiCreditsPurchaseUrl(),
     manageUrl: getUnstoppableDomainsAiCreditsManageUrl(),
   };
+}
+
+/**
+ * CAN-5727: the connected account's AI Credits balance as `owner`'s runs see
+ * it, read on its own: a failed subscription read never hides it. Null when
+ * no account is connected or the balance read fails. Never throws.
+ */
+export async function loadCanopyCloudAiCreditsBalance(
+  owner: WorkOwner,
+): Promise<AiCreditsBalance | null> {
+  const account = toPublicCanopyCloudAccountState(
+    await loadCanopyCloudAccount(),
+  );
+  if (!account.hasApiKey) return null;
+  try {
+    const balance = await requestCanopyCloudJson<AiCreditsBalance>(
+      '/api/v1/ai-credits/balance',
+      {
+        headers: {
+          [AI_CREDITS_WORK_OWNER_HEADER]: serializeWorkspaceContext(owner),
+        },
+      },
+    );
+    return scopeAiCreditsBalanceToWorkOwner(balance, owner);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1765,17 +1823,10 @@ async function loadLinearCredentialPresence(): Promise<
   // Sampled before the read: a write that lands during it leaves a newer
   // revision, so this answer never passes for the key that write saved.
   const revision = linearCredentialRevision;
-  // CAN-10593: under owned custody the daemon's vault is the only copy.
-  if (LINEAR_TOKEN_OWNED_CUSTODY) {
-    const state = await readLinearCredentialPresenceOnDaemon();
-    return state === 'unreadable'
-      ? { success: false, error: "Couldn't read saved credentials." }
-      : { success: true, stored: state === 'stored', revision };
-  }
-  const result = credentialReadResult(await readStoredLinearTokenWithStatus());
-  return typeof result === 'string'
-    ? { success: true, stored: result.trim().length > 0, revision }
-    : result;
+  const state = await readLinearCredentialPresenceOnDaemon();
+  return state === 'unreadable'
+    ? { success: false, error: "Couldn't read saved credentials." }
+    : { success: true, stored: state === 'stored', revision };
 }
 
 /**
@@ -1851,13 +1902,6 @@ function gatewayVerdict(
     case 'unreachable':
       return { valid: false, errorKind: status };
   }
-}
-
-async function validateModelGatewayCredential(
-  input: ModelGatewayCredentialInput,
-): Promise<ModelGatewayCredentialValidation> {
-  const { valid, error } = await probeModelGatewayCredential(input);
-  return { valid, error };
 }
 
 /**
@@ -2293,67 +2337,11 @@ export function broadcastModelGatewayCredentialChanged(
 
 async function saveLinearToken(token: string): Promise<void> {
   try {
-    await writeLinearToken(token);
+    await saveLinearTokenOnDaemon(token);
   } finally {
-    // A failed write may still have removed or replaced a file.
+    // An acknowledgement can be lost after the vault commit.
     linearCredentialRevision += 1;
   }
-}
-
-async function writeLinearToken(token: string): Promise<void> {
-  const normalized = token.trim();
-  const filePath = getLinearTokenFilePath();
-
-  if (!normalized) {
-    await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
-      (error: unknown) => {
-        if (!isMissingFileError(error)) throw error;
-      },
-    );
-    try {
-      await rm(filePath);
-    } catch (error) {
-      if (!isMissingFileError(error)) throw error;
-    }
-    void daemonCredentialRoute.writeThrough('linear.apiToken', '');
-    return;
-  }
-
-  const encrypted = getSecretStoragePolicy().encrypt(normalized);
-  await mkdir(dirname(filePath), { recursive: true });
-  getSecretStoragePolicy().assertCanWrite();
-  await writeFileAtomically(filePath, encrypted, { mode: 0o600 });
-  const generation = legacyPatCiphertextGeneration(encrypted);
-  await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
-    () => undefined,
-  );
-  void daemonCredentialRoute.writeThrough(
-    'linear.apiToken',
-    normalized,
-    generation,
-  );
-}
-
-/**
- * Attach the Environments-supplied-credential fact to a provider auth status.
- *
- * The probe runs with the Environments injector disabled, so a user whose
- * `ANTHROPIC_API_KEY` (or Bedrock/Vertex redirect, or the Codex equivalent)
- * arrives through Canopy Environments reads as signed out. Main already ORs
- * this fact into lane availability; without shipping it to the renderer the two
- * disagree for that user and the composer shows a dead-end banner for a chat
- * whose sends all succeed.
- *
- * Global runtime slot only — see `AgentProviderAuthStatus.userSuppliedCredential`.
- */
-function withUserSuppliedCredentialFlag(
-  provider: 'claude' | 'codex',
-  status: AgentProviderAuthStatus,
-): AgentProviderAuthStatus {
-  if (status.authenticated) return status;
-  return hasUserSuppliedProviderCredential(provider)
-    ? { ...status, userSuppliedCredential: true }
-    : status;
 }
 
 /** The Settings API key save, shared with App Advisor (CAN-6008). */
@@ -2626,10 +2614,14 @@ export async function runCanopyCloudSignInForWindow(
     // proceeds with no merge). A second factor finishes a sign-in whose ticket
     // was already presented, so it mints none.
     let guestLinkTicket: string | null = null;
-    if (isGuestAccount(previousAccount) && request.method !== 'two-factor') {
+    const guestApiKey = isGuestAccount(previousAccount)
+      ? previousAccount?.apiKey
+      : undefined;
+    if (guestApiKey && request.method !== 'two-factor') {
       try {
+        // CAN-9905: minted on core-daemon with the guest's own credential.
         guestLinkTicket = await awaitOAuthPreparation(
-          guestAuth.requestGuestLinkTicket(),
+          requestGuestLinkTicketInDaemon(guestApiKey),
           signal,
         );
       } catch (error) {
@@ -2690,7 +2682,7 @@ export async function runCanopyCloudSignInForWindow(
     // OAuth already persisted and applied the authoritative token snapshot.
     // A second account probe only delays the desktop after confirmation.
     // Revocation targets the captured old key and cannot alter the new one.
-    void bestEffortRevokeOAuthDesktopKey(previousAccount, 'OAuth login');
+    void revokeReplacedDesktopKeyInDaemon(previousAccount, 'OAuth login');
     refreshFeatureFlagContextAfterSettingsChange(
       `${CLOUD_DISPLAY_NAME} OAuth login`,
     );
@@ -2758,12 +2750,9 @@ export function registerSettingsHandlers(runtime: {
       _event,
       options?: { forceRefresh?: boolean },
     ): Promise<AgentProviderAuthStatus> =>
-      withUserSuppliedCredentialFlag(
-        'claude',
-        await getCachedClaudeAuthStatusObserved('settings-status', {
-          forceRefresh: options?.forceRefresh,
-        }),
-      ),
+      readClaudeSettingsAuthStatus({
+        forceRefresh: options?.forceRefresh,
+      }),
   );
 
   registerIpcHandler(
@@ -2772,12 +2761,7 @@ export function registerSettingsHandlers(runtime: {
       _event,
       options?: { forceRefresh?: boolean },
     ): Promise<AgentProviderAuthStatus> =>
-      withUserSuppliedCredentialFlag(
-        'codex',
-        await getCachedCodexAuthStatusObserved('settings-status', {
-          forceRefresh: options?.forceRefresh,
-        }),
-      ),
+      readCodexSettingsAuthStatus({ forceRefresh: options?.forceRefresh }),
   );
 
   // What a connected provider carries over from the user's own setup, for
@@ -2831,7 +2815,20 @@ export function registerSettingsHandlers(runtime: {
     async (_event, token: string): Promise<CredentialSaveResult> =>
       projectCredentialSaveOutcome(
         await captureGitHubPatSave(token, {
-          save: saveGitHubPat,
+          save: async (value) => {
+            try {
+              await saveGitHubPat(value);
+            } catch (error) {
+              // The native file may have changed before a vault refusal.
+              // A failed reset must not mask the save's storage failure.
+              try {
+                resetGitHubCredentialState();
+              } catch {
+                // The original error below is what the renderer is told.
+              }
+              throw error;
+            }
+          },
           storageFailure: credentialStorageFailure,
           resetCredentialState: resetGitHubCredentialState,
           refreshFeatureFlags: () =>
@@ -2876,7 +2873,6 @@ export function registerSettingsHandlers(runtime: {
         await captureLinearTokenSave(token, {
           save: saveLinearToken,
           storageFailure: credentialStorageFailure,
-          invalidateCache: invalidateLinearTokenCache,
         }),
         (error, failure) =>
           reportCredentialSaveFailure('linear-token', error, failure),
@@ -3011,7 +3007,6 @@ export function registerSettingsHandlers(runtime: {
           caller: () => runtime.resolveCaller(event),
         },
         input,
-        validateModelGatewayCredential,
       ),
   );
 

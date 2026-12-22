@@ -542,6 +542,28 @@ export function computeMcpToolsSourceFingerprint(
     .digest('hex');
 }
 
+/**
+ * Stable hash of the account connection fields that
+ * {@link computeMcpToolsSourceFingerprint} folds in. An account probe's host
+ * reports the revision it probed, so a host filing the tools under its own
+ * fingerprint can tell its connection read apart from the probe's
+ * (CAN-10372).
+ */
+export function computeMcpAccountConnectionRevision(
+  connection: McpToolsSourceFingerprintAccountConnection,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        connectionId: connection.id,
+        routeId: connection.routeId,
+        enabledTools: connection.enabledTools,
+        enabled: connection.enabled,
+      }),
+    )
+    .digest('hex');
+}
+
 /*
  * CAN-9911 T05: catalog snapshot/selection helpers and peer-grant marker
  * shared between Electron main and core-daemon's `catalog-read-selection-host`.

@@ -9,7 +9,11 @@ const noSubscription = (): (() => void) => (): void => {};
 export function useCursorModels(
   available: boolean,
   open: boolean,
-): { models: CursorModelEntry[]; message: string | undefined } {
+): {
+  models: CursorModelEntry[];
+  message: string | undefined;
+  signInRequired: boolean;
+} {
   const cache = available ? getCursorModelCache(window.api) : undefined;
   const snapshot = useSyncExternalStore(
     cache?.subscribe ?? noSubscription,
@@ -18,5 +22,9 @@ export function useCursorModels(
   useEffect(() => {
     if (open) cache?.refresh();
   }, [cache, open, snapshot.generation]);
-  return { models: snapshot.models, message: snapshot.message };
+  return {
+    models: snapshot.models,
+    message: snapshot.message,
+    signInRequired: snapshot.signInRequired,
+  };
 }

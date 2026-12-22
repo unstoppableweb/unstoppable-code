@@ -102,6 +102,12 @@ export interface BotShareState {
   readonly changedSinceShared: boolean;
   /** The copy Share would send now, for the preview (CAN-9526). */
   readonly document: SharedBotDocument;
+  /**
+   * CAN-10655: the cloud copy people have, from the same read as
+   * `remote.summary`, so Publish update shows what changed since it. Only
+   * when `remote.status` is `ok` and the copy passes the shared Bot check.
+   */
+  readonly published?: SharedBotDocument;
   readonly excluded: readonly BotShareExclusionView[];
   /** The same check the cloud runs: secrets block, the rest warn. */
   readonly screening: SharedBotScreeningResult;

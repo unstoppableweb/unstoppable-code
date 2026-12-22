@@ -3,6 +3,7 @@ import {
   type CoreWorkspaceLifecycleHandlers,
   type CoreWorkspaceLifecycleHost,
 } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
+import { daemonWorkspaceImportHandler } from '../lib/daemon-workspace-import-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 // Loaded on the first lifecycle command, because the host modules import back
@@ -40,9 +41,19 @@ const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
 export function createCoreWorkspaceLifecycleAdapter(
   host: CoreWorkspaceLifecycleHost = desktopWorkspaceLifecycleHost,
 ): { instructions: CoreWorkspaceLifecycleHandlers } {
+  const instructions = createCoreWorkspaceLifecycleHandlers(host, {
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  });
   return {
-    instructions: createCoreWorkspaceLifecycleHandlers(host, {
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    }),
+    // CAN-9912: non-projected core.workspace.import wire calls go to
+    // core-daemon, which refuses them with this same handler; IPC projections
+    // keep running their host callback in process.
+    instructions: {
+      ...instructions,
+      'core.workspace.import': daemonWorkspaceImportHandler(
+        instructions['core.workspace.import'],
+        LOCAL_DESKTOP_AUTHORITY_ID,
+      ),
+    },
   };
 }

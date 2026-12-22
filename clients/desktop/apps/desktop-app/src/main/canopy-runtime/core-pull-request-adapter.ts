@@ -23,13 +23,13 @@ import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   createCorePullRequestHandlers,
   createCorePullRequestInstructionHandlers,
-  createPullRequestReceipts,
-  isGitHubRepositoryRef,
   type CorePullRequestHandlers,
   type CorePullRequestHost,
   type CorePullRequestInstructionHandlers,
   type PullRequestWriteReceipt,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/core-pull-request';
+import { createPullRequestReceipts } from '@canopy/core-runtime/node/github/pull-request-receipts';
+import { isGitHubRepositoryRef } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
   desktopGitHubRequestHandle,
   readPullRequestTitleSearch,

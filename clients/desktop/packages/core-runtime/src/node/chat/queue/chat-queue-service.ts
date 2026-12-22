@@ -50,6 +50,7 @@ import { isCurrentTurnBindingFull } from './chat-turn-binding-slots';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
+  ChatSendCommitRefusedError,
   ChatSendPromptWithdrawnError,
   TerminalDeliveryRefusedError,
   getChatDispatchAuthorization,
@@ -58,6 +59,7 @@ import {
   type ChatDispatchAuthorizationPort,
   type ChatDispatchOutcome,
   type ChatPairingCheck,
+  type ChatSendBeforeCommitCheck,
 } from './chat-dispatch-authorization';
 
 function remoteEditRefused(): Error {
@@ -238,6 +240,11 @@ export type ChatQueueDispatchOptions = Pick<
    * copy; the caller's options are keyed by that request (CAN-8798).
    */
   callerRequest?: ChatSendMessageRequest;
+  /**
+   * Host-only synchronous check run inside the commit boundary (for example an
+   * automation rollback hold). Never persisted or treated as remote pairing.
+   */
+  beforeCommit?: ChatSendBeforeCommitCheck;
 };
 
 /**
@@ -518,6 +525,11 @@ interface HostQueuedMessage extends PersistedHostQueuedMessage {
    * after a restart has none (CAN-7877).
    */
   canCommit?: ChatPairingCheck;
+  /**
+   * Transient: local source commit guard (for example an automation rollback
+   * hold). Never saved, shown, or treated as remote pairing.
+   */
+  beforeCommit?: ChatSendBeforeCommitCheck;
   /**
    * Transient: the Run now grant a remote controller's press attached to this
    * row when its dequeue committed (CAN-9227). The row's next automatic send
@@ -946,6 +958,12 @@ export interface ChatQueueServiceDependencies {
   isRetiredChatScopeError?(error: unknown): boolean;
   /** Whether an error is a turn auth preflight refusal. */
   isTurnAuthPreflightRefusal?(error: unknown): boolean;
+  /** Whether this request requires a commit-boundary hold guard (never steered). */
+  hasBeforeCommitGuard?(request: ChatSendMessageRequest): boolean;
+  /** Reconstructs a commit-boundary hold guard for a recovered queued request. */
+  resolveBeforeCommit?(
+    request: ChatSendMessageRequest,
+  ): Promise<ChatSendBeforeCommitCheck | undefined>;
   /** Whether an error is a model gateway refusal. */
   isModelGatewayRefusal?(error: unknown): boolean;
   /**
@@ -2167,6 +2185,8 @@ export class ChatQueueService {
       !entry.queue.some(
         (message) =>
           message.ordinaryOnly !== true &&
+          message.beforeCommit === undefined &&
+          this.#dependencies.hasBeforeCommitGuard?.(message.request) !== true &&
           !entry.backgroundWorkHold?.has(message.id) &&
           entry.externalRetryParked !== message.id &&
           steersAsGenerated(message.request),
@@ -2203,6 +2223,8 @@ export class ChatQueueService {
     const untried = entry.queue.filter((candidate) => {
       if (
         candidate.ordinaryOnly === true ||
+        candidate.beforeCommit !== undefined ||
+        this.#dependencies.hasBeforeCommitGuard?.(candidate.request) === true ||
         isHeldRemoteRow(candidate) ||
         candidate.watcherDeliveryHeld !== undefined ||
         entry.backgroundWorkHold?.has(candidate.id) === true ||
@@ -2405,6 +2427,8 @@ export class ChatQueueService {
       entry.queue.includes(message) &&
       entry.creditHold === undefined &&
       message.ordinaryOnly !== true &&
+      message.beforeCommit === undefined &&
+      this.#dependencies.hasBeforeCommitGuard?.(message.request) !== true &&
       !isHeldRemoteRow(message) &&
       message.watcherDeliveryHeld === undefined &&
       !entry.backgroundWorkHold?.has(message.id) &&
@@ -2905,6 +2929,7 @@ export class ChatQueueService {
     /** A queued remote row's pairing check (CAN-7877), held to the commit. */
     canDispatch?: ChatPairingCheck,
     direct?: true,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): AuthorizedChatDispatch | undefined {
     const ownership = this.ownership;
     if (!ownership?.isBound()) return undefined;
@@ -2925,7 +2950,12 @@ export class ChatQueueService {
     if (!userMessageId) return undefined;
     return (
       this.#dependencies.authorization ?? getChatDispatchAuthorization()
-    ).issue(scope, { ...record, kind: 'dispatch', userMessageId }, canDispatch);
+    ).issue(
+      scope,
+      { ...record, kind: 'dispatch', userMessageId },
+      canDispatch,
+      beforeCommit,
+    );
   }
 
   /**
@@ -4313,6 +4343,8 @@ export class ChatQueueService {
     const internal = isInternalChatRequest(request);
     if (
       existingEntry?.creditHold !== undefined ||
+      options.beforeCommit !== undefined ||
+      this.#dependencies.hasBeforeCommitGuard?.(request) === true ||
       !steersAsGenerated(request) ||
       (internal && this.generatedSubmissions.has(key)) ||
       !this.#dependencies.steerGenerated ||
@@ -4599,6 +4631,7 @@ export class ChatQueueService {
         request,
         origin,
         enqueuedAtMs: this.#dependencies.now(),
+        ...options,
       });
       this.scheduleDrain(request, entry, 1000);
       return;
@@ -8217,6 +8250,19 @@ export class ChatQueueService {
       }
       delete message.watcherDeliveryHeld;
     }
+    let beforeCommit = message.beforeCommit;
+    if (!beforeCommit && this.#dependencies.resolveBeforeCommit) {
+      try {
+        beforeCommit = await this.#dependencies.resolveBeforeCommit(
+          message.request,
+        );
+      } catch (error) {
+        if (entry.reservation?.owner === dispatchOwner)
+          delete entry.reservation;
+        restore();
+        throw error;
+      }
+    }
     this.armTurnGate(
       message.request,
       entry,
@@ -8254,9 +8300,15 @@ export class ChatQueueService {
           mutation,
           actorCheck,
           () => undefined,
+          beforeCommit,
         );
       } else {
-        persistence = this.broadcast(message.request, entry, mutation);
+        persistence = this.broadcast(
+          message.request,
+          entry,
+          mutation,
+          beforeCommit,
+        );
       }
       if (persistence) await persistence;
       onDequeueCommit?.();
@@ -8355,6 +8407,8 @@ export class ChatQueueService {
         dispatchOwner,
         message.request.userMessageId,
         canDispatch,
+        undefined,
+        beforeCommit,
       );
       // The running turn's plugin snapshot follows what is sent.
       if (committed) {
@@ -8385,6 +8439,7 @@ export class ChatQueueService {
           ? { creditRetryAttemptId: this.#dependencies.createId() }
           : {}),
         ...(acceptanceReceipt ? { acceptanceReceipt } : {}),
+        ...(beforeCommit ? { beforeCommit } : {}),
         isStopped: (): boolean => isTurnPreparationCancelled(preparation),
         reportHandoff: (reported: boolean): void => {
           handoffReported = reported;
@@ -8622,6 +8677,18 @@ export class ChatQueueService {
                 lastErrorMessage: error.message,
               },
         );
+        this.releaseWatcherAuthority(message.request);
+        return 'refused';
+      }
+      if (
+        error instanceof ChatSendCommitRefusedError &&
+        entry.discardedForDeletion !== true
+      ) {
+        await this.persistRestoredQueueUntilDurable(message.request, entry, {
+          type: 'cancel',
+          request: message.request,
+          lastErrorMessage: error.message,
+        });
         this.releaseWatcherAuthority(message.request);
         return 'refused';
       }
@@ -9377,10 +9444,12 @@ export class ChatQueueService {
           request,
           origin,
           enqueuedAtMs: this.#dependencies.now(),
+          ...options,
         });
         this.scheduleDrain(request, entry, 1000);
         return;
       }
+      options.beforeCommit?.();
       acquiredTurn = true;
       this.armTurnGate(
         request,
@@ -9393,6 +9462,9 @@ export class ChatQueueService {
         entry,
         dispatchOwner,
         request.userMessageId,
+        undefined,
+        undefined,
+        options.beforeCommit,
       );
       entry.currentGlobalPluginDefaultsRevision =
         this.#dependencies.getCurrentPluginDefaultsRevision?.(request);
@@ -9404,7 +9476,12 @@ export class ChatQueueService {
       entry.activeGlobalPluginDefaultsRevision =
         entry.currentGlobalPluginDefaultsRevision;
       const acceptance = this.acceptanceMutation(request, 'started');
-      const persistence = this.broadcast(request, entry, acceptance);
+      const persistence = this.broadcast(
+        request,
+        entry,
+        acceptance,
+        options.beforeCommit,
+      );
       if (persistence) await persistence;
       if (acceptance)
         this.#dependencies.reportAgentSendAccepted?.(
@@ -9417,7 +9494,8 @@ export class ChatQueueService {
         entry.frozenForDeletion === true
       ) {
         this.releaseTurnGate(entry);
-        this.insertQueuedMessage(
+        await this.enqueueDurably(
+          request,
           entry,
           {
             id: this.#dependencies.createId(),
@@ -9426,10 +9504,8 @@ export class ChatQueueService {
             enqueuedAtMs: this.#dependencies.now(),
             ...options,
           },
-          0,
+          true,
         );
-        const restoredPersistence = this.broadcast(request, entry);
-        if (restoredPersistence) await restoredPersistence;
         return;
       }
       if (entry.discardedForDeletion === true) {
@@ -10345,12 +10421,17 @@ export class ChatQueueService {
       return;
     }
     // A remote send's row is saved only while its pairing holds, and joins
-    // the live queue only once that save commits (CAN-7877).
+    // the live queue only once that save commits (CAN-7877). A local source
+    // hold guard (`beforeCommit`) shares the same pre-publish gate without
+    // setting remote-pairing flags on the row.
     const canCommit = message.canCommit;
+    const beforeCommit = message.beforeCommit;
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
+    const guarded = canCommit !== undefined || beforeCommit !== undefined;
     const insert = (): void =>
       this.insertQueuedMessage(entry, message, undefined, prepend);
-    if (!canCommit) insert();
+    if (!guarded) insert();
     // A snapshot loaded before dequeue/cancel can finish hydrating afterward.
     // Remember locally accepted IDs as well as recovered IDs so that stale
     // snapshot cannot reintroduce a row this live queue already consumed.
@@ -10363,12 +10444,12 @@ export class ChatQueueService {
     // A guarded row goes live only once its save commits. Hydration leaves
     // its durable copy to that commit meanwhile, even after a finished read
     // prunes the id (CAN-8526).
-    if (canCommit) {
+    if (guarded) {
       (entry.reservedRowIds ??= new Set()).add(message.id);
       (entry.arrivingRowIds ??= new Set()).add(message.id);
     }
     try {
-      const persistence = canCommit
+      const persistence = guarded
         ? this.commitGuarded(
             target,
             entry,
@@ -10376,6 +10457,7 @@ export class ChatQueueService {
             acceptance,
             canCommit,
             insert,
+            beforeCommit,
           )
         : this.broadcast(target, entry, acceptance);
       if (persistence) await persistence;
@@ -10386,7 +10468,7 @@ export class ChatQueueService {
         );
     } catch (error) {
       entry.persistedInputIds.delete(message.id);
-      if (!canCommit) {
+      if (!guarded) {
         const index = entry.queue.findIndex(
           (candidate) => candidate.id === message.id,
         );
@@ -10395,7 +10477,7 @@ export class ChatQueueService {
       }
       throw error;
     } finally {
-      if (canCommit) {
+      if (guarded) {
         entry.reservedRowIds?.delete(message.id);
         entry.arrivingRowIds?.delete(message.id);
       }
@@ -10489,8 +10571,9 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     proposed: HostQueuedMessage[],
     mutation: ChatQueuePersistenceMutation | undefined,
-    canCommit: ChatPairingCheck,
+    canCommit: ChatPairingCheck | undefined,
     apply: () => void,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): void | Promise<void> {
     let settle: () => void = () => undefined;
     const settled = new Promise<void>((resolve) => {
@@ -10511,13 +10594,20 @@ export class ChatQueueService {
     // The snapshot is taken synchronously, so no other code sees `proposed`.
     const live = entry.queue;
     entry.queue = proposed;
+    const beforePublish =
+      canCommit && beforeCommit
+        ? (): void => {
+            assertChatPairingAuthorized(canCommit);
+            beforeCommit();
+          }
+        : (beforeCommit ?? pairingCheckBeforePublish(canCommit));
     let save: void | Promise<void>;
     try {
       save = this.saveSnapshot(
         target,
         entry,
         mutation,
-        pairingCheckBeforePublish(canCommit),
+        beforePublish,
         committed,
       );
     } catch (error) {

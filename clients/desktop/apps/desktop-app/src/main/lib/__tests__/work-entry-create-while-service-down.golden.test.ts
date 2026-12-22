@@ -24,6 +24,8 @@ import {
 } from '../cowork-work-entries';
 import { getWorkspacesRootDir } from '../paths';
 import { registerWorkEntryLifecycleDaemonRouteSuite } from './work-entry-lifecycle-daemon-route-suite';
+import { registerPersonalUpgradeConversionDaemonRouteSuite } from './personal-upgrade-conversion-daemon-route-suite';
+import { registerWorkspaceBoundCreateRouteSuite } from './daemon-workspace-bound-create-route-suite';
 
 const mockOwnerConnection = jest.fn(
   (): Promise<never> => new Promise<never>(() => undefined),
@@ -127,6 +129,7 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
   };
   let mockNow = 1_000_000;
   const mockSleeps: number[] = [];
+  let mockLeasedSession: { client: unknown } | undefined;
 
   let owner: typeof DaemonOwner;
   let CanopyClientError: typeof CoreClient.CanopyClientError;
@@ -171,13 +174,24 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
         ...jest.requireActual<object>(
           '../../canopy-runtime/electron-daemon-connection',
         ),
+        // As the real service, one leased session serves every read until
+        // it fails. CAN-6995: under the compiled rows the owner session also
+        // opens the agent helper channel, which reads the session again.
         createElectronDaemonConnectionService: (options: {
           attach: (signal: AbortSignal) => Promise<unknown>;
         }): unknown => ({
-          get: async (): Promise<unknown> => ({
-            client: await options.attach(new AbortController().signal),
-          }),
-          dispose: (): Promise<void> => Promise.resolve(),
+          get: async (): Promise<unknown> => {
+            if (mockLeasedSession) return mockLeasedSession;
+            const session = {
+              client: await options.attach(new AbortController().signal),
+            };
+            mockLeasedSession = session;
+            return session;
+          },
+          dispose: (): Promise<void> => {
+            mockLeasedSession = undefined;
+            return Promise.resolve();
+          },
         }),
       }));
       owner = jest.requireActual<typeof DaemonOwner>(
@@ -209,6 +223,7 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
 
   beforeEach(() => {
     mockSleeps.length = 0;
+    mockLeasedSession = undefined;
     dateNow = jest.spyOn(Date, 'now').mockImplementation(() => mockNow);
     mockIsSpawnedDaemon.mockReset();
     mockOwnerConnect.mockReset().mockResolvedValue(ownerClient);
@@ -2188,3 +2203,5 @@ describe('cowork empty-entry reuse panel-layout verification (CAN-9905)', () => 
 });
 
 registerWorkEntryLifecycleDaemonRouteSuite();
+registerPersonalUpgradeConversionDaemonRouteSuite();
+registerWorkspaceBoundCreateRouteSuite();

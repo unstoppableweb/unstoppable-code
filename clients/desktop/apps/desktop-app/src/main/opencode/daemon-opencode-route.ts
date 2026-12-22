@@ -12,6 +12,7 @@ import {
   type CoreOpenCodeInstructionName,
   type CoreOpenCodeInstructionParams,
   type CoreOpenCodeInstructionResult,
+  type CoreOpenCodeQueryParams,
   type CoreOpenCodeQueryResult,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -29,7 +30,7 @@ import { getDataDir, isSameDataRoot } from '../lib/paths';
 /**
  * Electron main's managed OpenCode connection on core-daemon (CAN-9909). The
  * daemon is the one writer of `opencodeEnabled` and owns setup admission,
- * enable, disable and status, on macOS, Linux and Windows, over main's proven
+ * enable, disable, status and model discovery on macOS, Linux and Windows, over main's proven
  * peer. Nothing runs in process: an unreachable or latched daemon throws
  * {@link OpenCodeDaemonUnavailableError} with nothing sent, and a call
  * already sent is never replayed.
@@ -40,6 +41,8 @@ export const DAEMON_OPENCODE_PLATFORMS: Readonly<
 
 /** Bound on a single daemon RPC so main never waits indefinitely. */
 const DAEMON_OPENCODE_RPC_TIMEOUT_MS = 30_000;
+/** Bound on `models.list`, which spawns and tears down a 60s discovery probe. */
+const DAEMON_OPENCODE_MODELS_TIMEOUT_MS = 65_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
@@ -105,8 +108,11 @@ type OpenCodeDaemonClient = Pick<
 
 const owner = new AbortController();
 
-function boundedSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(DAEMON_OPENCODE_RPC_TIMEOUT_MS);
+function boundedSignal(
+  signal?: AbortSignal,
+  timeoutMs = DAEMON_OPENCODE_RPC_TIMEOUT_MS,
+): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -180,11 +186,13 @@ function mapSentError(session: OpenCodeDaemonClient, error: unknown): unknown {
 async function runOnDaemon<T>(
   operation: string,
   call: (session: OpenCodeDaemonClient) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   const session = await connect(operation);
   try {
     return await call(session);
   } catch (error) {
+    if (signal?.aborted) throw signal.reason;
     throw mapSentError(session, error);
   }
 }
@@ -192,12 +200,29 @@ async function runOnDaemon<T>(
 export function readOpenCodeStatusOnDaemon(
   signal?: AbortSignal,
 ): Promise<CoreOpenCodeQueryResult<'core.opencode.connection.status.get'>> {
-  return runOnDaemon('core.opencode.connection.status.get', (session) =>
-    session.query(
-      'core.opencode.connection.status.get',
-      {},
-      { signal: boundedSignal(signal) },
-    ),
+  return runOnDaemon(
+    'core.opencode.connection.status.get',
+    (session) =>
+      session.query(
+        'core.opencode.connection.status.get',
+        {},
+        { signal: boundedSignal(signal) },
+      ),
+    signal,
+  );
+}
+
+export function listOpenCodeModelsOnDaemon(
+  params: CoreOpenCodeQueryParams<'core.opencode.connection.models.list'> = {},
+  signal?: AbortSignal,
+): Promise<CoreOpenCodeQueryResult<'core.opencode.connection.models.list'>> {
+  return runOnDaemon(
+    'core.opencode.connection.models.list',
+    (session) =>
+      session.query('core.opencode.connection.models.list', params, {
+        signal: boundedSignal(signal, DAEMON_OPENCODE_MODELS_TIMEOUT_MS),
+      }),
+    signal,
   );
 }
 
@@ -206,8 +231,11 @@ export function instructOpenCodeOnDaemon<K extends CoreOpenCodeInstructionName>(
   params: CoreOpenCodeInstructionParams<K>,
   signal?: AbortSignal,
 ): Promise<CoreOpenCodeInstructionResult<K>> {
-  return runOnDaemon(operation, (session) =>
-    session.instruction(operation, params, { signal: boundedSignal(signal) }),
+  return runOnDaemon(
+    operation,
+    (session) =>
+      session.instruction(operation, params, { signal: boundedSignal(signal) }),
+    signal,
   );
 }
 

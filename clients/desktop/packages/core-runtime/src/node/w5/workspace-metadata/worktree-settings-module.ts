@@ -60,6 +60,7 @@ import {
 } from '../../work-entries/daemon-host';
 import { w5RecordPathFor } from '../record-port/contract';
 import { W5CoworkSettingsRefusedError } from './cowork-settings';
+import { fingerprintW5File } from '../commit-log/fingerprint';
 import { w5DaemonReceiptCaller } from './receipt-caller';
 import { toCoreLifecycleWireError } from '../../workspace/lifecycle-wire-errors';
 import {
@@ -144,6 +145,8 @@ const MARK_PIPELINE_RESULTS_SEEN = 'core.worktree.pipelineResults.markSeen';
 const WORK_ENTRY_REORDER = 'core.workEntry.reorder';
 const WORK_ENTRY_LIST = 'core.workEntry.list';
 const WORK_ENTRY_UPDATE = 'core.workEntry.update';
+/** Title and status patches as well as the pin (CAN-9912 L6). */
+const WORK_ENTRY_UPDATE_FULL_PATCH_REVISION = 2;
 const RETENTION = 'core.workspace.retention.update';
 const COWORK = 'core.workspace.cowork.update';
 const PLUGINS = 'core.workspace.plugins.update';
@@ -287,6 +290,7 @@ function createW5DaemonWorktreeSettingsHost(
   admitNewKey: () => Promise<void>,
   /** The call's signal: its connection's, aborted when the caller is gone. */
   signal: AbortSignal,
+  allowRecommended: boolean,
 ): CoreWorkspaceGuardedHost {
   const forCall = (
     principalId: string,
@@ -335,6 +339,17 @@ function createW5DaemonWorktreeSettingsHost(
             expectedCloudAccountId: input.expectedCloudAccountId,
           }),
           signal,
+        });
+      if (allowRecommended && input.change.kind === 'selectRecommended')
+        return commands.selectRecommendedPlugins({
+          workspaceId: input.workspaceId,
+          expectedRevision: input.expectedRevision,
+          idempotencyKey: call.idempotencyKey,
+          change: input.change,
+          pluginDefaultsPreimage: input.pluginDefaultsPreimage,
+          ...(input.expectedCloudAccountId !== undefined && {
+            expectedCloudAccountId: input.expectedCloudAccountId,
+          }),
         });
       if (input.change.kind !== 'setDefaults') return unserved();
       return commands.updatePluginDefaults({
@@ -442,7 +457,7 @@ export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataB
     ) => Promise<boolean | undefined>;
   };
   /**
-   * The Work Entry reorder (CAN-9912 L6 W5) and the Cowork save's Auto
+   * Work Entry list, reorder and update (CAN-9912 L6 W5) and the Cowork save's Auto
    * Delete baseline (CAN-10387), with the group host; gates
    * `core.workspace.cowork.update` revision 3.
    */
@@ -481,6 +496,7 @@ function guardedCalls(
   binding: W5DaemonMetadataBinding,
   guard: RuntimeInstructionGuard | undefined,
   coworkUpdateRevision?: number,
+  allowRecommended = false,
 ): GuardedCall {
   return async (operation, params, context, invoke) => {
     const releases: (() => void)[] = [];
@@ -495,6 +511,7 @@ function guardedCalls(
             binding,
             admitNewKey,
             context.signal,
+            allowRecommended,
           ),
           coworkUpdateRevision === undefined ? {} : { coworkUpdateRevision },
         ),
@@ -534,6 +551,60 @@ export function createW5HostedPluginsUpdate(
   return pluginsUpdate(
     guardedCalls(createW5DaemonMetadataBinding(options), options.guard),
   );
+}
+
+/**
+ * Internal composition only. Check the indexed workspace and chat preimage
+ * before an install, then check both again under the normal W5 write fence.
+ * The peer cannot submit invented selections on the public settings route.
+ */
+export function createW5RecommendedPluginsPort(
+  options: W5HostedWorktreeSettingsModuleOptions,
+): {
+  prepare: (
+    workspaceId: string,
+    context: CanopyHandlerContext,
+  ) => Promise<void>;
+  update: PluginsUpdate;
+} {
+  const binding = createW5DaemonMetadataBinding(options);
+  return {
+    prepare: async (workspaceId, context) => {
+      if (
+        !context.caller.grants.includes(DAEMON_PLUGIN_DEFAULTS_PEER_GRANT) ||
+        workspaceId === W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID
+      )
+        throw new CanopyOperationError({
+          kind: 'permission_denied',
+          message: 'Cannot change plugin defaults for this project.',
+          retry: { kind: 'never' },
+        });
+      const { pluginDefaultsPreimage } = context.metadata;
+      if (!pluginDefaultsPreimage)
+        throw new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'The project chats were not prepared.',
+          retry: { kind: 'never' },
+        });
+      // An address refusal stays raw: the caller projects it onto its own
+      // wire with the workspace code (CAN-9911).
+      await admitWorkspace(binding, workspaceId);
+      const manifest = await binding.readManifest(workspaceId);
+      if (
+        manifest.authority !== 'ok' ||
+        fingerprintW5File(manifest.raw) !== pluginDefaultsPreimage
+      )
+        throw new CanopyOperationError({
+          kind: 'conflict',
+          message:
+            'The project changed while its chats were being updated. Refresh and try again.',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+    },
+    update: pluginsUpdate(
+      guardedCalls(binding, options.guard, undefined, true),
+    ),
+  };
 }
 
 /** The three settings writes on the daemon's W5 host (CAN-9912). */
@@ -778,6 +849,41 @@ export function createW5HostedWorktreeSettingsModule(
               details: { reason: 'caller-refused' },
               retry: { kind: 'never' },
             });
+          const selection = context.metadata.temporaryRepositorySelection;
+          if (selection) {
+            if (
+              !context.caller.grants.includes('core.workspace.repository.write')
+            )
+              throw new CanopyOperationError({
+                kind: 'permission_denied',
+                message: 'Repository selection requires the desktop peer.',
+                retry: { kind: 'never' },
+              });
+            if (
+              !binding.temporaryCreate ||
+              !params.temporary ||
+              params.source.kind !== 'local_repository' ||
+              params.source.workspaceKind !== 'multi_repo' ||
+              params.source.rootGrantId !== selection.grantId ||
+              Object.keys(params).some(
+                (field) =>
+                  !['name', 'source', 'temporary', '_meta'].includes(field),
+              )
+            )
+              return unserved();
+            const release = await options.guard?.(CREATE, params, context);
+            try {
+              return await binding.temporaryCreate(params, selection, context);
+            } catch (error) {
+              throw toCoreLifecycleWireError(
+                CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[CREATE],
+                'core.workspace',
+                error,
+              );
+            } finally {
+              if (release) release();
+            }
+          }
           const { name, source, creationToken, revision } = params;
           const fields = Object.entries(params)
             .filter(([field, value]) => !SERVED.has(field) && value !== false)
@@ -882,8 +988,13 @@ export function createW5HostedWorktreeSettingsModule(
     // `core.workspace.create` revision 3 (the creation token), CAN-9912.
     // `core.workspace.plugins.update` revision 3 (legacy account refs, with
     // the account list), CAN-10590.
+    // `core.workEntry.update` revision 2 (title and status, not only the
+    // pin), CAN-9912.
     schemaRevisions: {
       [CREATE]: TOKEN_REVISION,
+      ...(workEntryHost && {
+        [WORK_ENTRY_UPDATE]: WORK_ENTRY_UPDATE_FULL_PATCH_REVISION,
+      }),
       ...(options.accountMcpRefs && {
         [PLUGINS]: CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION,
       }),

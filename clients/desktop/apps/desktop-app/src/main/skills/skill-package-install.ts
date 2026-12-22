@@ -1,27 +1,17 @@
-// ---------------------------------------------------------------------------
-// Materialize a shared skill's capability package into local skill folders.
-//
-// A pipeline or automation package stays in the package cache and is overlaid
-// at run time, because it belongs to a run rather than to the user's library.
-// A shared skill is the opposite: the recipient wants the skill itself, with
-// its supporting files, sitting in their Skills tab where they can read it,
-// edit it, and share it onward. So the package is verified into the cache for
-// integrity and blob reuse, and its skill trees are then materialized into
-// `<data>/skills` by `core-daemon` under its single skill mutation queue
-// (CAN-9911).
-//
-// NOTE: The `<data>/pipeline-package-installs.json` upsert below stays in main
-// until `#14659` (`core.pipeline.packageInstalls.upsert`) merges.
+// Materialize skill trees for other package subjects that still use the
+// desktop package cache. Shared skill packages go directly to the daemon
+// through installSkillPackageInDaemon.
+// The `<data>/pipeline-package-installs.json` ledger row is written through
+// `core.pipeline.packageInstalls.upsert` on `core-daemon` (CAN-9910), and a
+// failed install restores the previous row through
+// `core.pipeline.packageInstalls.restore`.
 // ---------------------------------------------------------------------------
 
-import * as fs from 'node:fs/promises';
-import { getSkillDir } from './paths';
 import {
   PackagePublishRefusedError,
   openPackagePublishGate,
   type PackagePublishFolder,
 } from './skill-package-publish-gates';
-import { runSkillMutation } from './skill-mutations';
 import {
   CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
   capabilityPackageBindingKey,
@@ -31,43 +21,23 @@ import {
   type PipelinePackageResource,
 } from '@canopy/protocol/pipelines';
 import { installPipelinePackageAtomically } from '@canopy/desktop-shared/node';
+import { getDataDir, getPipelinePackagesDir } from '../lib/paths';
 import {
-  getPipelinePackageInstallStorePath,
-  getPipelinePackagesDir,
-} from '../lib/paths';
-import { upsertCapabilityPackageInstall } from '../pipelines/pipeline-package-install-store';
-import {
-  getPublicSkillPackage,
-  getPublicSkillPackageBlob,
-  getSkillPackage,
-  getSkillPackageBlob,
-} from '../pipelines/canopy-server-client';
+  restorePackageInstallInDaemon,
+  upsertPackageInstallInDaemon,
+} from '../lib/daemon-pipeline-package-route';
+import { findCapabilityPackageInstallByOwner } from '../pipelines/pipeline-package-install-store';
 import type {
-  InstallSkillCapabilityPackageRequest,
-  InstallSkillCapabilityPackageResult,
-  SharedSkillDetail,
-} from '@canopy/desktop-shared/types/skills';
-import type { CapabilityPackageInstallOwner } from '@canopy/execution-engine/types/pipeline';
+  CapabilityPackageInstallOwner,
+  CapabilityPackageInstallRecordV1,
+} from '@canopy/execution-engine/types/pipeline';
 import type { PipelinePackageDownload } from '../pipelines/canopy-server-client';
 import {
   materializeSkillPackageInDaemon,
   removeMaterializedSkillFolderInDaemon,
   rollbackSkillPackageInDaemon,
 } from '../lib/daemon-skill-write-route';
-import { getSharedSkill } from './canopy-server-client';
-import {
-  assertStoredSkillContext,
-  recordSharedSkillInstall,
-  getSharedSkillInstallIds,
-} from './skill-install-context';
-import {
-  assertSkillContextSnapshot,
-  skillContextSnapshot,
-  skillResourceContextEnabled,
-} from './resource-lanes';
-
-/** The only source id a shared-skill install ever writes to. */
-const CUSTOM_SKILL_SOURCE_ID = 'custom:app';
+import { assertSkillContextSnapshot } from './resource-lanes';
 
 function assertSafeSkillFolderName(value: string, field: string): void {
   if (
@@ -117,8 +87,6 @@ export interface InstallSubjectCapabilityPackageRequest {
   };
   skillContext?: {
     snapshot: string;
-    detail?: SharedSkillDetail;
-    reusableIds?: Set<string>;
   };
 }
 
@@ -141,82 +109,6 @@ export interface InstallSubjectCapabilityPackageResult {
   keptLocalFiles: string[];
   /** Kept files the bounded result left out (CAN-9911 NEW-SEC-1). */
   keptLocalFilesTruncated: boolean;
-}
-
-export async function installSkillCapabilityPackage(
-  request: InstallSkillCapabilityPackageRequest,
-): Promise<InstallSkillCapabilityPackageResult> {
-  return runSkillMutation(() => installSkillCapabilityPackageUnlocked(request));
-}
-
-async function installSkillCapabilityPackageUnlocked(
-  request: InstallSkillCapabilityPackageRequest,
-): Promise<InstallSkillCapabilityPackageResult> {
-  assertNewSkillFolderName(request.skillName, 'skillName');
-  assertSafeSkillFolderName(request.primaryRootName, 'primaryRootName');
-  // Read-only fast pre-check; authoritative recovery runs inside core-daemon's
-  // `core.catalog.skill.package.materialize` under the single mutation queue.
-  await (await import('./skill-service')).assertNoUninstallRecord();
-  const contextEnabled = skillResourceContextEnabled();
-  const snapshot = contextEnabled ? await skillContextSnapshot() : undefined;
-  const detail =
-    contextEnabled && !request.publicShare
-      ? await getSharedSkill(request.remoteId)
-      : undefined;
-  const reusableIds = detail
-    ? await getSharedSkillInstallIds(detail.id)
-    : undefined;
-  const download = request.publicShare
-    ? await getPublicSkillPackage(request.remoteId, request.packageRef.digest)
-    : await getSkillPackage(request.remoteId, request.packageRef.digest);
-  if (download.digest !== request.packageRef.digest) {
-    throw new Error(
-      'The skill capability package changed. Refresh and review it before installing.',
-    );
-  }
-  const installed = await installSubjectCapabilityPackage({
-    owner: { kind: 'skill', localId: request.skillName },
-    originExternalId: request.remoteId,
-    packageRef: request.packageRef,
-    download,
-    fetchBlob: (sha256) =>
-      request.publicShare
-        ? getPublicSkillPackageBlob(
-            request.remoteId,
-            request.packageRef.digest,
-            sha256,
-          )
-        : getSkillPackageBlob(
-            request.remoteId,
-            request.packageRef.digest,
-            sha256,
-          ),
-    primarySkill: {
-      localName: request.skillName,
-      rootName: request.primaryRootName,
-    },
-    ...(snapshot !== undefined
-      ? {
-          skillContext: {
-            snapshot,
-            ...(detail ? { detail } : {}),
-            ...(reusableIds ? { reusableIds } : {}),
-          },
-        }
-      : {}),
-  });
-  return {
-    supportingFilesComplete:
-      installed.keptLocalFiles.length === 0 &&
-      !installed.keptLocalFilesTruncated,
-    supportingFileCount: installed.supportingFileCount,
-    installedDependencies: installed.installedSkills.map((skill) => ({
-      name: skill.name,
-      localName: skill.localName,
-    })),
-    uninstalledResourceLabels: installed.uninstalledResourceLabels,
-    keptLocalFiles: installed.keptLocalFiles,
-  };
 }
 
 /** How a publish gate refusal crosses the wire (kept distinct). */
@@ -242,9 +134,6 @@ export async function installSubjectCapabilityPackage(
   const primarySkill = request.primarySkill;
   const download = request.download;
   const snapshot = request.skillContext?.snapshot;
-  const detail = request.skillContext?.detail;
-  const reusableIds = request.skillContext?.reusableIds;
-  const receiptRollbacks: (() => Promise<void>)[] = [];
   let bound: PipelinePackageResource[] = [];
   let rollbackToken: string | null = null;
   const result: InstallSubjectCapabilityPackageResult = {
@@ -254,6 +143,12 @@ export async function installSubjectCapabilityPackage(
     keptLocalFiles: [],
     keptLocalFilesTruncated: false,
   };
+  let attemptedInstall:
+    | {
+        readonly previous: CapabilityPackageInstallRecordV1 | null;
+        readonly wrote: CapabilityPackageInstallRecordV1;
+      }
+    | undefined;
 
   try {
     if (primarySkill) {
@@ -266,33 +161,6 @@ export async function installSubjectCapabilityPackage(
       );
     }
     bound = subjectResources(download.manifest);
-    if (primarySkill) {
-      // The primary is selected by the raw import boundary. Do not let a direct
-      // package request attach its origin to an unrelated existing local folder
-      // (checked before bindSkillOrigin adds it to reusableIds).
-      const primaryId = `${CUSTOM_SKILL_SOURCE_ID}/${primarySkill.localName}`;
-      if (reusableIds && !reusableIds.has(primaryId)) {
-        let exists = false;
-        try {
-          await fs.lstat(
-            getSkillDir(CUSTOM_SKILL_SOURCE_ID, primarySkill.localName),
-          );
-          exists = true;
-        } catch (error) {
-          if (
-            !(
-              error instanceof Error &&
-              'code' in error &&
-              error.code === 'ENOENT'
-            )
-          )
-            throw error;
-        }
-        if (exists)
-          throw new Error('Resource install origin cannot be replaced');
-      }
-      await bindSkillOrigin(primarySkill.localName, undefined, 'primary');
-    }
     await installPipelinePackageAtomically({
       packagesRoot: getPipelinePackagesDir(),
       digest: download.digest,
@@ -361,8 +229,8 @@ export async function installSubjectCapabilityPackage(
             created: folder.created,
             files,
           });
-          const skillMd = files.find((entry) => entry.path === 'SKILL.md');
-          await recordSkillOrigin(folder.localName, skillMd?.sha256);
+          if (snapshot !== undefined)
+            await assertSkillContextSnapshot(snapshot);
         }
         request.signal?.throwIfAborted();
         approved = true;
@@ -401,7 +269,7 @@ export async function installSubjectCapabilityPackage(
               };
             }),
             primarySkill: primarySkill ?? null,
-            reusableIds: reusableIds ? Array.from(reusableIds) : null,
+            reusableIds: null,
             requireNoPendingUninstall: Boolean(
               request.serializeMaterialization,
             ),
@@ -433,26 +301,32 @@ export async function installSubjectCapabilityPackage(
       const localContentHash = request.finalizeInstall
         ? await request.finalizeInstall(result)
         : request.localContentHash;
-      await upsertCapabilityPackageInstall(
-        getPipelinePackageInstallStorePath(),
-        {
-          owner: request.owner,
-          ...(request.originExternalId
-            ? { originExternalId: request.originExternalId }
-            : {}),
-          ...(localContentHash ? { localContentHash } : {}),
-          pipelineContentHash: download.manifest.pipelineContentHash,
-          packageDigest: download.digest,
-          installedAt: new Date().toISOString(),
-          ...(request.owner.kind === 'skill'
-            ? {
-                supportingFilesComplete:
-                  result.keptLocalFiles.length === 0 &&
-                  !result.keptLocalFilesTruncated,
-              }
-            : {}),
-        },
+      const previousInstall = await findCapabilityPackageInstallByOwner(
+        getDataDir(),
+        request.owner,
       );
+      const installRecord: CapabilityPackageInstallRecordV1 = {
+        owner: request.owner,
+        ...(request.originExternalId
+          ? { originExternalId: request.originExternalId }
+          : {}),
+        ...(localContentHash ? { localContentHash } : {}),
+        pipelineContentHash: download.manifest.pipelineContentHash,
+        packageDigest: download.digest,
+        installedAt: new Date().toISOString(),
+        ...(request.owner.kind === 'skill'
+          ? {
+              supportingFilesComplete:
+                result.keptLocalFiles.length === 0 &&
+                !result.keptLocalFilesTruncated,
+            }
+          : {}),
+      };
+      attemptedInstall = {
+        previous: previousInstall,
+        wrote: installRecord,
+      };
+      await upsertPackageInstallInDaemon(installRecord);
     } catch (error) {
       await rollBack(error);
     }
@@ -460,6 +334,56 @@ export async function installSubjectCapabilityPackage(
   return result;
 
   async function rollBack(error: unknown): Promise<never> {
+    const rollbackErrors: unknown[] = [];
+    if (attemptedInstall !== undefined) {
+      const { previous, wrote } = attemptedInstall;
+      let ledgerConfirmed = false;
+      try {
+        const restored = await restorePackageInstallInDaemon(
+          wrote.owner,
+          wrote,
+          previous,
+        );
+        if (restored) {
+          ledgerConfirmed = true;
+        } else {
+          // Fine only if our write never landed and the ledger still holds previous.
+          const unchanged = await restorePackageInstallInDaemon(
+            wrote.owner,
+            previous,
+            previous,
+          );
+          if (unchanged) {
+            ledgerConfirmed = true;
+          } else {
+            rollbackErrors.push(
+              new Error(
+                'The package install ledger changed before rollback could restore it.',
+              ),
+            );
+          }
+        }
+      } catch (restoreError) {
+        // The restore's outcome is unknown. A visible previous row proves
+        // nothing: a renamed but unflushed upsert, or one still in flight,
+        // can land after this read. Keep the skill files (fail closed).
+        rollbackErrors.push(restoreError);
+      }
+      if (!ledgerConfirmed) {
+        const message =
+          error instanceof Error ? error.message : 'Install failed';
+        const rollbackMessage = rollbackErrors
+          .map((rollbackError) =>
+            rollbackError instanceof Error
+              ? rollbackError.message
+              : String(rollbackError),
+          )
+          .join('; ');
+        throw new Error(
+          `${message}; rollback was incomplete: ${rollbackMessage}`,
+        );
+      }
+    }
     const token = rollbackToken;
     rollbackToken = null;
     const rollbackResults = await Promise.allSettled([
@@ -478,9 +402,7 @@ export async function installSubjectCapabilityPackage(
             }),
           ]
         : []),
-      rollBackReceipts(),
     ]);
-    const rollbackErrors: unknown[] = [];
     for (const entry of rollbackResults) {
       if (entry.status === 'rejected') rollbackErrors.push(entry.reason);
     }
@@ -498,41 +420,6 @@ export async function installSubjectCapabilityPackage(
       );
     }
     throw error;
-  }
-
-  async function bindSkillOrigin(
-    name: string,
-    localContentHash?: string,
-    role: 'primary' | 'dependency' = 'dependency',
-  ): Promise<void> {
-    if (snapshot === undefined) return;
-    await assertStoredSkillContext(`${CUSTOM_SKILL_SOURCE_ID}/${name}`);
-    await recordSkillOrigin(name, localContentHash, role);
-  }
-
-  async function recordSkillOrigin(
-    name: string,
-    localContentHash?: string,
-    role: 'primary' | 'dependency' = 'dependency',
-  ): Promise<void> {
-    if (snapshot === undefined) return;
-    const localId = `${CUSTOM_SKILL_SOURCE_ID}/${name}`;
-    if (detail) {
-      const rollback = await recordSharedSkillInstall(
-        detail,
-        localId,
-        localContentHash,
-        undefined,
-        role,
-      );
-      if (rollback) receiptRollbacks.push(rollback);
-      reusableIds?.add(localId);
-    }
-    await assertSkillContextSnapshot(snapshot);
-  }
-
-  async function rollBackReceipts(): Promise<void> {
-    for (const rollback of receiptRollbacks.reverse()) await rollback();
   }
 }
 

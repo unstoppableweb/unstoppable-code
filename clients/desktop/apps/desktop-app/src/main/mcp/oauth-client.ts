@@ -37,7 +37,6 @@ import {
   type ProtectedResourceMetadata,
   type AuthorizationServerMetadata,
 } from '@canopy/mcp-oauth-core';
-import { randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { createServer, type Server } from 'node:http';
 import { BRAND } from '@canopy/brand/current';
@@ -185,6 +184,8 @@ function isElectronShellModule(value: unknown): value is ElectronShellModule {
 }
 
 export interface StartMcpOAuthFlowInput {
+  /** Fresh callback state issued by the daemon for this start only. */
+  state: string;
   definition: McpServerDefinitionData;
   config: McpServerConfigData;
   proxyPort: number;
@@ -1387,7 +1388,7 @@ export async function startMcpOAuthFlow(
   const cancelPrevious = previous
     ? cancelMcpOAuthFlow(previous)
     : Promise.resolve();
-  const state = randomBytes(16).toString('base64url');
+  const { state } = input;
   latestAttempts.set(key, state);
   try {
     await cancelPrevious;

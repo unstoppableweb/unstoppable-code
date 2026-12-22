@@ -12,7 +12,6 @@
 import type {
   AccountProxyAccount,
   AccountProxyPinBlocker,
-  AccountProxyPinOption,
 } from '@canopy/desktop-shared/types/account-proxy';
 import type { AccountProxyRouteFacts } from './pin-route-facts';
 
@@ -72,25 +71,6 @@ export function detectCredentialPrefix(
  */
 export function provisionedAccountProxyPrefix(authIndex: string): string {
   return `pin-${authIndex}`;
-}
-
-/** Strips the suffixes a model name can carry that the proxy routes past. */
-function baseModelName(model: string): string {
-  return model
-    .trim()
-    .toLowerCase()
-    .replace(/\[[^\]]*\]$/, '')
-    .replace(/\([^)]*\)$/, '');
-}
-
-/** Whether a configured model list serves `model`; true when either is unknown. */
-export function servesModel(
-  models: readonly string[] | null,
-  model: string | undefined,
-): boolean {
-  if (!models || !model) return true;
-  const wanted = baseModelName(model);
-  return models.some((candidate) => baseModelName(candidate) === wanted);
 }
 
 /** Where one account's pin route stands. */
@@ -236,39 +216,6 @@ export function accountProxyPinBlockerMessage(
   blocker: AccountProxyPinBlocker,
 ): string {
   return BLOCKER_MESSAGES[blocker];
-}
-
-/** The choices a chat's popup shows, one per configured account. */
-export function accountProxyPinOptions(
-  accounts: readonly AccountProxyAccount[],
-  routes: ReadonlyMap<string, AccountProxyPinRoute>,
-  facts: AccountProxyRouteFacts,
-  model: string | undefined,
-): AccountProxyPinOption[] {
-  return accounts.map((account) => {
-    const route = routes.get(account.authIndex);
-    let blocker: AccountProxyPinBlocker | null =
-      route === undefined
-        ? 'unknown'
-        : route.kind === 'blocked'
-          ? route.blocker
-          : null;
-    if (blocker === null && account.status === 'disabled') blocker = 'disabled';
-    if (
-      blocker === null &&
-      account.source === 'api-key' &&
-      !servesModel(
-        facts.configRoutes.get(account.authIndex)?.models ?? null,
-        model,
-      )
-    )
-      blocker = 'model';
-    return {
-      authIndex: account.authIndex,
-      blocker,
-      message: blocker === null ? null : accountProxyPinBlockerMessage(blocker),
-    };
-  });
 }
 
 /** `<prefix>/<model>`, unless the model already names that route. */

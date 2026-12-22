@@ -170,3 +170,27 @@ export function applyBotSilentTurnStamp<T extends PersistedChatMessage>(
   next[index] = { ...target, silent: true, silentInput: stamp.input };
   return next;
 }
+
+/**
+ * The root terminal event field that carries a quiet check-in turn's stamp.
+ * A check-in turn (a message the host posted with `watcherFired.kind`
+ * `Check-in`) that neither applied a TrackWork change nor was granted a
+ * suggestion gets it: the reply still shows in the transcript, unfolded and
+ * not marked silent, but the turn neither marks the chat unread nor
+ * notifies. It is separate from {@link BOT_SILENT_TURN_STAMP}, whose reply
+ * must be exactly the silence token.
+ */
+export const BOT_QUIET_TURN_STAMP = 'canopy_bot_quiet_turn';
+
+export interface BotQuietTurnStamp {
+  reason: 'check_in_no_report';
+}
+
+/** The quiet stamp on a provider event, or null when it has none or a bad one. */
+export function readBotQuietTurnStamp(data: unknown): BotQuietTurnStamp | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const stamp: unknown = Reflect.get(data, BOT_QUIET_TURN_STAMP);
+  if (typeof stamp !== 'object' || stamp === null) return null;
+  const reason: unknown = Reflect.get(stamp, 'reason');
+  return reason === 'check_in_no_report' ? { reason } : null;
+}

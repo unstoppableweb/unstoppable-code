@@ -37,9 +37,11 @@ import type {
   PipelineAgentChatAddress,
   PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
-import type {
-  CanopyJsonValue,
-  PipelineDefinitionMetadataPatch,
+import {
+  CanopyJsonValueSchema,
+  PIPELINE_DEFINITION_METADATA_READ_MAX_IDS,
+  type CanopyJsonValue,
+  type PipelineDefinitionMetadataPatch,
 } from '@canopy/protocol/canopy-core';
 import {
   appendWorkflowProvenanceEvent,
@@ -60,6 +62,7 @@ import { getPipelineLocalMetadataFilePath } from '../lib/paths';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import {
   metadataUpdateLanded,
+  queryUserPipelineMetadata,
   updateUserPipelineMetadata,
   type UserPipelineMetadataUpdate,
 } from './pipeline-local-metadata-client';
@@ -423,9 +426,9 @@ function userPipelineKey(pipelineId: string): string {
 
 /*
  * CAN-9910 O3a: the daemon writes the standalone markers below through
- * `core.pipeline.definition.metadata.update`. Main's reads stay on this
- * module's synchronous reader, and the definition-coupled markers on its
- * writer. Both are TRANSITIONAL. Remaining writes take the shared writer.lock.
+ * `core.pipeline.definition.metadata.update`. Standalone reads use the same
+ * owner session (O3a-R). The synchronous projection and definition-coupled
+ * writes remain TRANSITIONAL. Remaining writes take the shared writer.lock.
  * O3b moved the legacy first-use owner bindings (owner policy, first
  * authorized run) to the daemon's `bindOwnerIfAbsent` patch.
  */
@@ -498,6 +501,41 @@ function writeUnderLock(
   file: ReturnType<typeof metadataStore.read>,
 ): PipelineLocalMetadataWriteOutcome {
   return underWriterLock(() => metadataStore.write(file));
+}
+
+/**
+ * One owner query per pass. For a list beyond the wire limit, ask for the
+ * whole snapshot so the rows still come from one version of the file.
+ * An absent map means unreadable. A missing key in a map means no entry.
+ */
+export async function readUserPipelineMetadataEntries(
+  definitionIds: readonly string[],
+  projection?: 'ownership' | 'provenance',
+): Promise<ReadonlyMap<string, PipelineLocalMetadata> | undefined> {
+  if (definitionIds.length === 0) return new Map();
+  const result = await queryUserPipelineMetadata(
+    definitionIds.length <= PIPELINE_DEFINITION_METADATA_READ_MAX_IDS
+      ? definitionIds
+      : undefined,
+    projection,
+  );
+  if (!result.readable) return undefined;
+  const entries = new Map<string, PipelineLocalMetadata>();
+  for (const [id, entry] of Object.entries(result.entries))
+    entries.set(id, pipelineLocalMetadataCodec.normalizeEntry(entry));
+  return entries;
+}
+
+/** Only an unreadable owner query returns undefined. */
+export async function readUserPipelineMetadata(
+  definitionId: string,
+  projection?: 'ownership' | 'provenance',
+): Promise<PipelineLocalMetadata | undefined> {
+  const entries = await readUserPipelineMetadataEntries(
+    [definitionId],
+    projection,
+  );
+  return entries && (entries.get(definitionId) ?? {});
 }
 
 /** Whether stored owners can be read; a missing file counts as readable. */
@@ -1266,24 +1304,28 @@ export async function recordPersonApprovalTakeover(
   pipelineId: string,
   approval: PipelinePersonApproval,
   via: WorkflowProvenanceVia,
+  previous: PipelineLocalMetadata,
 ): Promise<void> {
   // A legacy agent author's provenance names its chat as only main can.
-  const previous = readMetadataFile().entries[userPipelineKey(pipelineId)];
   const migratedAuthor =
-    previous?.agentAuthor && previous.workflowProvenance === undefined
+    previous.agentAuthor && previous.workflowProvenance === undefined
       ? workflowAuthorForAgentChat(previous.agentAuthor.chat)
       : undefined;
-  await updateUserPipelineMetadata(pipelineId, [
-    {
-      kind: 'approvalTakeover',
-      at: new Date().toISOString(),
-      approval: { ...approval },
-      via,
-      ...(migratedAuthor && {
-        migratedAuthor: migratedAuthor as unknown as CanopyJsonValue,
-      }),
-    },
-  ]);
+  await updateUserPipelineMetadata(
+    pipelineId,
+    [
+      {
+        kind: 'approvalTakeover',
+        at: new Date().toISOString(),
+        approval: { ...approval },
+        via,
+        ...(migratedAuthor && {
+          migratedAuthor: CanopyJsonValueSchema.parse(migratedAuthor),
+        }),
+      },
+    ],
+    approval.revision,
+  );
 }
 
 /**
@@ -1441,15 +1483,7 @@ export function deleteUserPipelineLocalMetadata(
  * The user definitions the file keeps an entry for (CAN-7522), or `null` when
  * the file can't be read, so a reconcile never takes it for an empty one.
  */
-export function userPipelineLocalMetadataIds(): string[] | null {
-  const file = readMetadataFile();
-  if (file.unreadable === true) return null;
-  const prefix = serializePipelinePreferenceLocator({
-    type: 'stored',
-    source: 'user',
-    value: '',
-  });
-  return Object.keys(file.entries).flatMap((key) =>
-    key.startsWith(prefix) ? [key.slice(prefix.length)] : [],
-  );
+export async function userPipelineLocalMetadataIds(): Promise<string[] | null> {
+  const result = await queryUserPipelineMetadata(undefined, 'ids');
+  return result.readable ? Object.keys(result.entries) : null;
 }

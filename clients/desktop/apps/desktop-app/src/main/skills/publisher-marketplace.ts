@@ -2,7 +2,7 @@ import type { PublisherSkillSummary } from '@canopy/protocol';
 import type { DesktopPublisherSkill } from '@canopy/desktop-shared/types/skills';
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
 import { listCapabilityPackageInstalls } from '../pipelines/pipeline-package-install-store';
-import { getPipelinePackageInstallStorePath } from '../lib/paths';
+import { getDataDir } from '../lib/paths';
 import { loadSkills } from './skill-service';
 import { filterStoredSkillContexts } from './skill-install-context';
 
@@ -22,9 +22,7 @@ export async function overlayPublisherSkillInstalls(
 ): Promise<DesktopPublisherSkill[]> {
   if (rows.length === 0) return rows;
   try {
-    const records = await listCapabilityPackageInstalls(
-      getPipelinePackageInstallStorePath(),
-    );
+    const records = await listCapabilityPackageInstalls(getDataDir());
     const local = loadSkills();
     const visible =
       local.success && local.data

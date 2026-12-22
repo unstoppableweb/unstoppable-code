@@ -6,18 +6,15 @@ import { projectSidebarItemGroups } from './sidebar-item-groups-service';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { getOrgProjectCatalogService } from './org-project-catalog-service';
 import { appendOrgProjectPlaceholderRows } from './org-project-placeholder-rows';
-import { resolveModelAlias } from '@canopy/desktop-shared/types';
-import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import type { DesktopSessionSnapshotArgs } from '@canopy/desktop-shared/types';
 import { recordStaleWork } from '@canopy/desktop-shared/node/work-counters';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { validateId } from '../lib/validation';
+import { SessionSnapshotArgsSchema } from '@canopy/protocol/canopy-core';
 import {
-  listWorktreeChatSummaries,
-  predictChatPersistentRoute,
-} from './chat-service';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
-import { listWorktreeChatSummaryBatch } from './worktree-chat-summary-batch';
+  emptySessionShell,
+  relayDesktopSessionInputs,
+  readSessionChats,
+} from './desktop-session-snapshot-relay';
 import {
   projectRemoteBackgroundService,
   projectRemoteW5Recovery,
@@ -39,11 +36,6 @@ import { workspaceStorageUnavailable } from '../lib/workspace-storage-availabili
 import { createFreshCoalescer } from '../lib/coalesce-fresh';
 import { createPacedFreshRead } from '../lib/paced-fresh-read';
 import { meterRemoteRead } from '../lib/remote-read-meter';
-import {
-  listStandaloneChats,
-  projectStandaloneChatSnapshot,
-  withStandalonePendingQuestions,
-} from './standalone-chat-service';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /** Placeholders belong to the unscoped overview only; a scoped snapshot names real rows. */
@@ -54,78 +46,8 @@ function isOverviewTarget(target: RemoteControlTarget | undefined): boolean {
   );
 }
 
-type SnapshotChatSummary =
-  RemoteControlSessionShellState['chatSummaries'][number];
 type SnapshotStandaloneChat =
   RemoteControlSessionShellState['standaloneChats'][number];
-
-/** Compact Cowork rows omit the routing and selection fields of the tab. */
-async function predictStandaloneChatPersistentRoute(
-  chat: SnapshotStandaloneChat,
-): Promise<CodexSpeedRouteFacts | undefined> {
-  if (chat.providerType !== 'codex' || !chat.model || !chat.workEntryId)
-    return undefined;
-  const target = {
-    projectId: chat.projectLocalId,
-    worktreeId: chat.workEntryId,
-    chatId: chat.localId,
-  };
-  // This is a metadata read, not a transcript page. If the tab disappeared
-  // or changed models after discovery, don't lend its route to the old row.
-  const file = await readChatTabsFile(
-    target.projectId,
-    target.worktreeId,
-  ).catch(() => undefined);
-  const tab = file?.tabs.find((candidate) => candidate.id === target.chatId);
-  if (
-    !tab?.model ||
-    resolveModelAlias(tab.model) !== resolveModelAlias(chat.model)
-  )
-    return undefined;
-  return predictChatPersistentRoute(target, tab);
-}
-
-/**
- * A row as `compactChats` sends it, without its model catalog and
- * capability details. The catalog alone was about 115 KB on every row, so a
- * computer with many chats sent a snapshot a phone could not read.
- */
-function compactChatRow<
-  Row extends SnapshotChatSummary | SnapshotStandaloneChat,
->(row: Row): Row {
-  const compact = { ...row };
-  delete compact.availableModels;
-  delete compact.providerAvailability;
-  delete compact.pluginSelectionsDetail;
-  delete compact.claudeConnectorAvailability;
-  delete compact.inputDelivery;
-  return compact;
-}
-
-function compactSummary(row: SnapshotChatSummary): SnapshotChatSummary {
-  const compact = compactChatRow(row);
-  const model = row.model && resolveModelAlias(row.model);
-  if (
-    row.providerType === 'codex' &&
-    model &&
-    row.availableModels?.some(
-      (option) =>
-        option.codexPersistentAvailable === true &&
-        resolveModelAlias(option.id) === model,
-    )
-  )
-    compact.codexPersistentAvailable = true;
-  return compact;
-}
-
-function isActivityId(value: string): boolean {
-  try {
-    validateId(value, 'activityId');
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /*
  * Bounds the work a burst of snapshot requests can start (a web Remote
@@ -158,67 +80,13 @@ export function __resetDesktopSessionSnapshotCoalescersForTests(): void {
   readPacedSidebarDiscovery = createSidebarDiscovery();
 }
 
-/**
- * The six known arguments only, so the coalescing key and the build are
- * derived from the same object. `undefined` arguments (the unscoped
- * overview) stay distinct from `{}`. A remote controller's arguments arrive
- * as JSON without validation, so `null` can reach here; the build has always
- * read it as `{}`.
- */
-function normalizeSnapshotArgs(
-  received: DesktopSessionSnapshotArgs | null | undefined,
-): {
-  key: string;
-  args: DesktopSessionSnapshotArgs | undefined;
-} {
-  if (received === undefined)
-    return { key: JSON.stringify(['none']), args: undefined };
-  const args: DesktopSessionSnapshotArgs = received ?? {};
-  const normalized: DesktopSessionSnapshotArgs = {
-    ...(args.includeChatSummaries === undefined
-      ? {}
-      : { includeChatSummaries: args.includeChatSummaries }),
-    ...(args.workspaceLocalId === undefined
-      ? {}
-      : { workspaceLocalId: args.workspaceLocalId }),
-    ...(args.worktreeLocalId === undefined
-      ? {}
-      : { worktreeLocalId: args.worktreeLocalId }),
-    ...(args.standaloneChatLocalId === undefined
-      ? {}
-      : { standaloneChatLocalId: args.standaloneChatLocalId }),
-    ...(args.noticesOnly === undefined
-      ? {}
-      : { noticesOnly: args.noticesOnly }),
-    ...(args.compactChats === undefined
-      ? {}
-      : { compactChats: args.compactChats }),
-  };
-  // An absent field encodes as `[]`, so it never merges with an explicit
-  // value such as `null`.
-  const field = (value: unknown): unknown[] =>
-    value === undefined ? [] : [value];
-  return {
-    key: JSON.stringify([
-      'args',
-      field(normalized.includeChatSummaries),
-      field(normalized.workspaceLocalId),
-      field(normalized.worktreeLocalId),
-      field(normalized.standaloneChatLocalId),
-      field(normalized.noticesOnly),
-      field(normalized.compactChats),
-    ]),
-    args: normalized,
-  };
-}
-
 /** One session snapshot build, counted with its wall time (CAN-6970). */
 async function timedSessionSnapshotBuild(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
   const startedAt = performance.now();
   try {
-    return await composeDesktopSessionSnapshot(args);
+    return await readDesktopSessionInputs(args);
   } finally {
     recordStaleWork('snapshot.build');
     recordStaleWork(
@@ -236,12 +104,17 @@ async function timedSessionSnapshotBuild(
 export async function buildDesktopSessionSnapshot(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
-  const normalized = normalizeSnapshotArgs(args);
-  // Synchronous and read-free: it must answer while discovery fails.
-  if (normalized.args?.noticesOnly === true)
-    return timedSessionSnapshotBuild(normalized.args);
-  return coalesceSnapshotBuild(normalized.key, () =>
-    timedSessionSnapshotBuild(normalized.args),
+  // Legacy controllers can send null for {}. Validate before discovery and
+  // derive the coalescing key from the same six selectors in schema order.
+  const selectors =
+    args === undefined
+      ? undefined
+      : SessionSnapshotArgsSchema.parse(args ?? {});
+  if (selectors?.noticesOnly === true)
+    return timedSessionSnapshotBuild(selectors);
+  return coalesceSnapshotBuild(
+    selectors === undefined ? 'none' : JSON.stringify(selectors),
+    () => timedSessionSnapshotBuild(selectors),
   );
 }
 
@@ -289,35 +162,10 @@ function desktopNotices(): Pick<
  * overview's discovery fails closed with the background service down.
  */
 function desktopNoticesSnapshot(): RemoteControlSessionShellState {
-  return {
-    ...desktopNotices(),
-    workspaces: [],
-    worktrees: [],
-    chatProjects: [],
-    standaloneChats: [],
-    scriptDescriptors: [],
-    scriptRuns: [],
-    hookDescriptors: [],
-    hookRuns: [],
-    plans: [],
-    pipelines: [],
-    pipelineRuns: [],
-    chatMessages: [],
-    chatSummaries: [],
-    terminalSessions: [],
-    terminalBuffers: {},
-    changedFiles: {},
-    diffSnapshots: {},
-    prStatuses: {},
-    fileRoots: [],
-    fileTree: {},
-    filePreviews: {},
-    refreshing: false,
-    connectionStatus: 'active',
-  };
+  return { ...emptySessionShell(), ...desktopNotices() };
 }
 
-async function composeDesktopSessionSnapshot(
+async function readDesktopSessionInputs(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
   const {
@@ -378,114 +226,16 @@ async function composeDesktopSessionSnapshot(
       // Catalog availability must never prevent local session discovery.
     }
   }
-  const listedStandaloneChats = !includeStandalone
-    ? []
-    : await meterRemoteRead('snapshot.standaloneChats', () =>
-        listStandaloneChats(
-          includeChatSummaries === true
-            ? {
-                sidebarSnapshot,
-                strict: true,
-                projectIds: workspaces
-                  .filter(
-                    (workspace) =>
-                      !workspace.hidden &&
-                      workspace.type === 'cowork' &&
-                      isActivityId(workspace.localId),
-                  )
-                  .map((workspace) => workspace.localId),
-              }
-            : { sidebarSnapshot },
-        ),
-      );
-  // Compact listings carry no turn end, so a chat whose session is gone would
-  // read as never having ended. One chat's read takes them from its tabs
-  // file, as the Portal `standalone_chat` snapshot does.
-  let standaloneChats = (
-    standaloneChatLocalId === undefined
-      ? listedStandaloneChats
-      : await Promise.all(
-          listedStandaloneChats
-            .filter((chat) => chat.chatId === standaloneChatLocalId)
-            .map(withStandalonePendingQuestions),
-        )
-  ).map(projectStandaloneChatSnapshot);
-
-  let chatSummaries: RemoteControlSessionShellState['chatSummaries'] = [];
-  if (includeChatSummaries === true) {
-    const visibleWorkspaces = new Map(
-      workspaces
-        .filter((workspace) => !workspace.hidden)
-        .map((workspace) => [workspace.localId, workspace]),
-    );
-    const targets = worktrees
-      .filter((worktree) => {
-        const parent = visibleWorkspaces.get(worktree.workspaceLocalId);
-        if (
-          !parent ||
-          worktree.hidden ||
-          (parent.type !== 'single-repo' && parent.type !== 'multi-repo')
-        )
-          return false;
-        if (
-          target?.workspaceLocalId &&
-          parent.localId !== target.workspaceLocalId
-        )
-          return false;
-        if (
-          target?.worktreeLocalId &&
-          worktree.localId !== target.worktreeLocalId
-        )
-          return false;
-        try {
-          validateId(parent.localId, 'workspaceId');
-          validateId(worktree.localId, 'worktreeId');
-          return true;
-        } catch {
-          return false;
-        }
-      })
-      .map((worktree) => ({
-        workspaceLocalId: worktree.workspaceLocalId,
-        worktreeLocalId: worktree.localId,
-      }));
-    chatSummaries = (
-      await meterRemoteRead('snapshot.chatSummaries', () =>
-        listWorktreeChatSummaryBatch(
-          targets,
-          target?.workspaceLocalId && target.worktreeLocalId
-            ? ({
-                workspaceLocalId,
-                worktreeLocalId,
-              }): Promise<SnapshotChatSummary[]> =>
-                listWorktreeChatSummaries({
-                  workspaceId: workspaceLocalId,
-                  worktreeId: worktreeLocalId,
-                  includePersistent: true,
-                })
-            : undefined,
-        ),
-      )
-    ).flatMap(({ target: pair, summaries }) =>
-      summaries.filter(
-        (summary) =>
-          summary.scope === 'worktree' &&
-          isActivityId(summary.chatId) &&
-          summary.workspaceLocalId === pair.workspaceLocalId &&
-          summary.worktreeLocalId === pair.worktreeLocalId,
-      ),
-    );
-    standaloneChats = standaloneChats.filter((chat) => {
-      if (!isOverviewTarget(target)) return false;
-      const parent = visibleWorkspaces.get(chat.projectLocalId);
-      return (
-        parent?.type === 'cowork' &&
-        !chat.archived &&
-        isActivityId(chat.localId) &&
-        (chat.workEntryId === undefined || isActivityId(chat.workEntryId))
-      );
-    });
-  }
+  const chats = await readSessionChats({
+    sidebarSnapshot,
+    workspaces,
+    worktrees,
+    target,
+    includeStandalone,
+    includeChatSummaries,
+    standaloneChatLocalId,
+  });
+  let standaloneChats = chats.standaloneChats;
 
   const destinationCatalog = (
     projectId: string,
@@ -508,7 +258,7 @@ async function composeDesktopSessionSnapshot(
         owner,
         projectId,
         persistentRoute: standaloneChat
-          ? await predictStandaloneChatPersistentRoute(standaloneChat)
+          ? await chats.predictPersistentRoute?.(standaloneChat)
           : undefined,
         agentDefaultModel: await resolveCatalogAgentDefaultModel(projectId),
       });
@@ -533,7 +283,13 @@ async function composeDesktopSessionSnapshot(
   const appAdvisorItemGroups = await projectSidebarItemGroups({
     appAdvisor: true,
   });
-  return {
+  return relayDesktopSessionInputs({
+    args: {
+      ...scope,
+      includeChatSummaries,
+      standaloneChatLocalId,
+      compactChats,
+    },
     ...(isOverviewTarget(target) && desktopNotices()),
     ...(appAdvisorItemGroups === undefined ? {} : { appAdvisorItemGroups }),
     ...(availableModels === undefined
@@ -547,30 +303,8 @@ async function composeDesktopSessionSnapshot(
         }),
     workspaces: snapshotWorkspaces,
     worktrees,
-    chatProjects: [],
-    standaloneChats:
-      compactChats === true
-        ? standaloneChats.map(compactChatRow)
-        : standaloneChats,
-    scriptDescriptors: [],
-    scriptRuns: [],
-    hookDescriptors: [],
-    hookRuns: [],
-    plans: [],
-    pipelines: [],
-    pipelineRuns: [],
-    chatMessages: [],
-    chatSummaries:
-      compactChats === true ? chatSummaries.map(compactSummary) : chatSummaries,
-    terminalSessions: [],
-    terminalBuffers: {},
-    changedFiles: {},
-    diffSnapshots: {},
-    prStatuses: {},
-    fileRoots: [],
-    fileTree: {},
-    filePreviews: {},
-    refreshing: false,
-    connectionStatus: 'active',
-  };
+    standaloneChats,
+    summaries: chats.summaries,
+    activity: chats.activity,
+  });
 }

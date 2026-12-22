@@ -40,6 +40,7 @@ import {
 } from './electron-daemon-runtime-client';
 import type { CatalogSourceDaemonRoute } from './daemon-catalog-reads-cutover';
 import {
+  daemonCatalogEntryUnpublish,
   daemonCatalogSelectionGet,
   daemonCatalogSelectionUpdate,
   daemonCatalogSnapshot,
@@ -49,6 +50,7 @@ import { catalogPluginInstallAlias } from './daemon-catalog-plugin-install-route
 import {
   withDaemonCollectionEntryDelete,
   withDaemonCollectionEntryGet,
+  withDaemonCollectionEntryImport,
   withDaemonCollectionEntryUpsert,
 } from './daemon-collection-entry-route';
 import {
@@ -230,8 +232,11 @@ export function createCoreCatalogAdapter(options: {
         : withDaemonPluginPublish(
             handlers.instructions['core.catalog.entry.publish'],
           ),
-      'core.catalog.entry.unpublish': (params, context) =>
-        handlers.instructions['core.catalog.entry.unpublish'](params, context),
+      // CAN-9911: served only by core-daemon, for every admitted caller;
+      // an injected host (tests) serves in process.
+      'core.catalog.entry.unpublish': options.host
+        ? handlers.instructions['core.catalog.entry.unpublish']
+        : daemonCatalogEntryUnpublish,
       // CAN-9911 S-E2: on the daemon, in process when it declines.
       'core.catalog.entry.upsert': options.collectionEntryHost
         ? collectionEntries.instructions['core.catalog.entry.upsert']
@@ -244,11 +249,20 @@ export function createCoreCatalogAdapter(options: {
         : withDaemonCollectionEntryDelete(
             collectionEntries.instructions['core.catalog.entry.delete'],
           ),
-      'core.catalog.entry.import': (params, context) =>
-        collectionEntries.instructions['core.catalog.entry.import'](
-          params,
-          context,
-        ),
+      // CAN-9911 L5: `mode: 'install'` runs on core-daemon; `analyze` and `commit` stay in main's in-process analysis map.
+      'core.catalog.entry.import': options.collectionEntryHost
+        ? collectionEntries.instructions['core.catalog.entry.import']
+        : withDaemonCollectionEntryImport(
+            collectionEntries.instructions['core.catalog.entry.import'],
+            async (params, context) =>
+              (
+                await runs.lookupReceipt({
+                  kind: 'core.catalog.entry.import',
+                  params,
+                  context,
+                })
+              ).status !== 'none',
+          ),
       'core.catalog.skill.install': options.skillHost
         ? skillHandlers.instructions['core.catalog.skill.install']
         : daemonSkillWrites['core.catalog.skill.install'],

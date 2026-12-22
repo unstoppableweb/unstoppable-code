@@ -21,15 +21,18 @@ function normalizeBrandId(brandId: string | undefined): string | undefined {
   return brandId && VALID_BRAND_ID.test(brandId) ? brandId : undefined;
 }
 
+type BundledResourceFolder = 'skills' | 'plugins';
+
 /**
  * Mirrors desktop's `findDevResourcesDir` lookup order (bounded to 4 ancestor
  * levels):
- * 1. `<root>/.cache/brand/<brandId>/resources/skills` (where
- *    `scripts/brand/render-branded-resources.mjs` renders bundled skills in dev)
- * 2. `<root>/packages/desktop-shared/resources/skills`
- * 3. `<root>/resources/skills`
+ * 1. `<root>/.cache/brand/<brandId>/resources/<folder>` (where
+ *    `scripts/brand/render-branded-resources.mjs` renders bundled resources in dev)
+ * 2. `<root>/packages/desktop-shared/resources/<folder>`
+ * 3. `<root>/resources/<folder>`
  */
-function findDevBundledSkillsDir(
+function findDevBundledResourceDir(
+  folder: BundledResourceFolder,
   startDir: string,
   brandId: string | undefined,
   pathExists: (candidate: string) => boolean,
@@ -37,26 +40,26 @@ function findDevBundledSkillsDir(
   let current = resolve(startDir);
   for (let depth = 0; depth <= DEV_WALK_MAX_DEPTH; depth += 1) {
     if (brandId) {
-      const brandedSkillsDir = join(
+      const branded = join(
         current,
         '.cache',
         'brand',
         brandId,
         'resources',
-        'skills',
+        folder,
       );
-      if (pathExists(brandedSkillsDir)) return brandedSkillsDir;
+      if (pathExists(branded)) return branded;
     }
-    const workspaceSkillsDir = join(
+    const workspace = join(
       current,
       'packages',
       'desktop-shared',
       'resources',
-      'skills',
+      folder,
     );
-    if (pathExists(workspaceSkillsDir)) return workspaceSkillsDir;
-    const packageSkillsDir = join(current, 'resources', 'skills');
-    if (pathExists(packageSkillsDir)) return packageSkillsDir;
+    if (pathExists(workspace)) return workspace;
+    const packaged = join(current, 'resources', folder);
+    if (pathExists(packaged)) return packaged;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -64,23 +67,35 @@ function findDevBundledSkillsDir(
   return undefined;
 }
 
-/** The bundled plugins folder beside the bundled skills (CAN-9911 I2). */
+type BundledResourceOptions = {
+  readonly brandId?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly execPath?: string;
+  readonly entryScriptPath?: string;
+  readonly cwd?: string;
+  readonly pathExists?: (candidate: string) => boolean;
+};
+
+/**
+ * The bundled plugins folder, looked up on its own (CAN-10544): the dev daemon
+ * stages only its skills beside the binary, so a sibling of the skills folder
+ * would name a folder main never uses, and the catalog fence would refuse it.
+ */
 export function resolveDaemonBundledPluginsDir(
-  options: Parameters<typeof resolveDaemonBundledSkillsDir>[0] = {},
+  options: BundledResourceOptions = {},
 ): string | undefined {
-  const skills = resolveDaemonBundledSkillsDir(options);
-  return skills === undefined ? undefined : join(dirname(skills), 'plugins');
+  return resolveDaemonBundledResourceDir('plugins', options);
 }
 
 export function resolveDaemonBundledSkillsDir(
-  options: {
-    readonly brandId?: string;
-    readonly env?: NodeJS.ProcessEnv;
-    readonly execPath?: string;
-    readonly entryScriptPath?: string;
-    readonly cwd?: string;
-    readonly pathExists?: (candidate: string) => boolean;
-  } = {},
+  options: BundledResourceOptions = {},
+): string | undefined {
+  return resolveDaemonBundledResourceDir('skills', options);
+}
+
+function resolveDaemonBundledResourceDir(
+  folder: BundledResourceFolder,
+  options: BundledResourceOptions,
 ): string | undefined {
   const env = options.env ?? process.env;
   const pathExists = options.pathExists ?? existsSync;
@@ -88,7 +103,7 @@ export function resolveDaemonBundledSkillsDir(
     env.CANOPY_BUNDLED_RESOURCES_DIR ??
     env.UNSTOPPABLE_CODE_BUNDLED_RESOURCES_DIR;
   if (envOverride && isAbsolute(envOverride)) {
-    return join(envOverride, 'skills');
+    return join(envOverride, folder);
   }
   const execDir = dirname(options.execPath ?? process.execPath);
   const parentDir = resolve(execDir, '..');
@@ -101,17 +116,17 @@ export function resolveDaemonBundledSkillsDir(
     (execDirName === 'bin' || execDirName === 'cli') &&
     parentDirName === 'resources'
   ) {
-    const packaged = join(parentDir, 'skills');
+    const packaged = join(parentDir, folder);
     return pathExists(packaged) ? packaged : undefined;
   }
-  const siblingResources = join(execDir, 'resources', 'skills');
+  const siblingResources = join(execDir, 'resources', folder);
   if (pathExists(siblingResources)) return siblingResources;
 
   // Unpackaged desktop development launches the compiled daemon from
   // `dist/core-daemon/<name>` (2 levels below checkout root), while source runs
   // execute from `apps/core-daemon/src/*` (3 levels below checkout root). Walk
   // upward up to 4 levels from `execDir` and `entryDir`, mirroring desktop's
-  // dev resource lookup order (`.cache/brand/<id>/resources/skills` first).
+  // dev resource lookup order (`.cache/brand/<id>/resources/<folder>` first).
   const brandId =
     normalizeBrandId(options.brandId) ??
     normalizeBrandId(env.CANOPY_BRAND) ??
@@ -121,8 +136,8 @@ export function resolveDaemonBundledSkillsDir(
     ? dirname(entryScript)
     : (options.cwd ?? process.cwd());
   return (
-    findDevBundledSkillsDir(execDir, brandId, pathExists) ??
-    findDevBundledSkillsDir(entryDir, brandId, pathExists)
+    findDevBundledResourceDir(folder, execDir, brandId, pathExists) ??
+    findDevBundledResourceDir(folder, entryDir, brandId, pathExists)
   );
 }
 

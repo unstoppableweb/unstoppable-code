@@ -38,6 +38,10 @@ export interface DaemonPreferenceModelPins {
 const OLLAMA_MODEL_PREFIX = 'ollama-';
 const DEFAULT_OLLAMA_HARNESS: PreferencesModelHarness = 'codex';
 
+export function isOllamaModel(model: string): boolean {
+  return model.startsWith(OLLAMA_MODEL_PREFIX);
+}
+
 export interface DaemonPreferenceModelFactsOptions {
   readonly pins?: DaemonPreferenceModelPins;
   /** The host platform the saved focus shortcut is validated for. */
@@ -57,8 +61,6 @@ export function createDaemonPreferenceModelFacts(
   const alias = (model: string): string => aliases.get(model) ?? model;
   const pinOf = (model: string): DaemonPreferenceModelPin | undefined =>
     byId.get(alias(model));
-  const isOllamaModel = (model: string): boolean =>
-    model.startsWith(OLLAMA_MODEL_PREFIX);
   return {
     status: (model) => (pinOf(model) ? 'available' : 'unknown'),
     resolveModelAlias: alias,

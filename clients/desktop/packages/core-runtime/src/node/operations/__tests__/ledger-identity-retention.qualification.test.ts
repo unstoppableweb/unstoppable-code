@@ -30,6 +30,11 @@ import {
   type OperationRestart,
 } from '@canopy/protocol/canopy-core';
 import { CatalogMutationRuns } from '../../catalog/mutation-runs';
+import {
+  CORE_HELPER_DAEMON_RUN_KIND,
+  CORE_HELPER_RUN_KINDS,
+  WORKER_AGENT_HELPER_DAEMON_RUN_KIND,
+} from '../../agent/helpers/core-helper-runs';
 import type { OperationLedgerDiagnostic } from '../ledger/ledger';
 import { OperationLedgerRefusedError } from '../ledger/errors';
 import type { NamespaceBackupRecord } from '../../../storage/backup-record';
@@ -82,22 +87,28 @@ interface HelperTree {
   helperRunId: string;
 }
 
-/** A helper run as `core-helper-runs.ts` and `local-worker.ts` record it. */
+/**
+ * A helper run as `core-helper-runs.ts` and `local-worker.ts` record it:
+ * Electron main's, or core-daemon's under its own kinds (CAN-9907).
+ */
 function helperTree(
   options: {
     keyedRoot?: boolean;
     settleChild?: boolean;
     leaveDelegationUnsettled?: boolean;
+    daemon?: boolean;
   } = {},
 ): HelperTree {
+  const daemon = options.daemon === true;
   ledger.registerTarget(IN_PROCESS_WORKER_TARGET);
   const lease = ledger.acquireLease(
     IN_PROCESS_WORKER_TARGET.targetId,
     IN_PROCESS_LEASE_TERMS,
   );
   const root = accepted(
-    base(
-      options.keyedRoot === true
+    base({
+      ...(daemon ? { kind: CORE_HELPER_DAEMON_RUN_KIND } : {}),
+      ...(options.keyedRoot === true
         ? {
             receipt: {
               caller: 'local-user',
@@ -105,14 +116,16 @@ function helperTree(
               fingerprint: 'params',
             },
           }
-        : {},
-    ),
+        : {}),
+    }),
   );
   const delegationId = randomUUID();
   const helperRunId = randomUUID();
   const { result } = ledger.acceptDispatch(
     {
-      kind: 'worker.agent.helper.run',
+      kind: daemon
+        ? WORKER_AGENT_HELPER_DAEMON_RUN_KIND
+        : 'worker.agent.helper.run',
       status: 'queued',
       receipt: {
         caller: `core.delegation:${root}`,
@@ -235,6 +248,46 @@ describe('operation ledger identity retention (CAN-5721)', () => {
       context,
     );
     expect(page.items.map((item) => item.operationId)).toEqual([kept.root]);
+  });
+
+  // CAN-9907: core-daemon records its helper runs under kinds of its own,
+  // beside Electron main's on one ledger; retention treats both the same.
+  it("deletes settled unkeyed helper-run trees of both Electron main's and core-daemon's kinds", () => {
+    const main = helperTree();
+    const daemon = helperTree({ daemon: true });
+    expect(ledger.get(daemon.root)?.kind).toBe(CORE_HELPER_DAEMON_RUN_KIND);
+    expect(ledger.get(daemon.child)?.kind).toBe(
+      WORKER_AGENT_HELPER_DAEMON_RUN_KIND,
+    );
+    ageAndPrune();
+    for (const tree of [main, daemon]) {
+      expect(exists(tree.root)).toBe(false);
+      expect(exists(tree.child)).toBe(false);
+      expect(ledger.getDelegation(tree.delegationId)).toBeNull();
+    }
+    expect(retention).toEqual([{ status: 'pruned', operations: 4 }]);
+  });
+
+  it("keeps a keyed or unsettled core-daemon helper run, and lists both kinds' kept roots", async () => {
+    const keyedMain = helperTree({ keyedRoot: true });
+    const keyedDaemon = helperTree({ daemon: true, keyedRoot: true });
+    const unsettledDaemon = helperTree({
+      daemon: true,
+      leaveDelegationUnsettled: true,
+    });
+    ageAndPrune();
+    expect(exists(keyedDaemon.root)).toBe(true);
+    expect(exists(unsettledDaemon.root)).toBe(true);
+    const handlers = createCoreOperationHandlers(
+      new OperationService({ openLedger: (): OperationLedger => ledger }),
+    );
+    const page = await handlers.queries['core.operation.list'](
+      { kinds: [...CORE_HELPER_RUN_KINDS] },
+      context,
+    );
+    expect(page.items.map((item) => item.operationId).sort()).toEqual(
+      [keyedMain.root, keyedDaemon.root, unsettledDaemon.root].sort(),
+    );
   });
 
   it('uses an index for tree lookups, built off the open path on ledgers that predate it and never replaced by a scan', () => {

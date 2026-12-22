@@ -33,6 +33,7 @@ import {
 import { withScheduleAddedBy } from './schedule-added-by';
 import {
   deriveWorkflowTarget,
+  projectWorkflowTarget,
   workflowTargetsBot,
   type WorkflowTarget,
 } from '@canopy/pipeline-interop/workflow-target';
@@ -79,7 +80,11 @@ import {
 import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipelineInputs } from '@canopy/pipeline-interop/normalize-pipeline';
-import { readStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
+import {
+  inspectStoredPipelineDocument,
+  readStoredPipelineDocument,
+} from '@canopy/execution-engine/pipelines/store-read';
+import { pipelineDefinitionChecksum } from '@canopy/core-runtime/node/pipeline';
 import { isUuid } from '@canopy/protocol/uuid';
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -382,6 +387,20 @@ import {
   type AutomationDuePassResult,
 } from '../lib/daemon-automation-store-route';
 import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
+import {
+  assertCurrentScheduleStartAllowed,
+  guardScheduleStart,
+  hasRollbackDisabledForPipeline,
+  isPipelineHeldFailClosed,
+  isRollbackBlocked,
+  isRollbackDisabledActive,
+  isRollbackDisabledLoaded,
+  isScheduleHeldFailClosed,
+  onCurrentScheduleStartHold,
+  scopeCurrentScheduleStart,
+  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+  whenRollbackDisabledLoaded,
+} from './schedule-fail-closed-hold';
 import { migrateAutomationRunArchive } from './run-archive-migration';
 import { getDataDir, getChatProjectsFilePath } from '../lib/paths';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
@@ -417,6 +436,31 @@ import {
   type UsageHoldProvider,
 } from './bot-routine-usage-hold';
 import {
+  creditsHoldIsCurrent,
+  creditsHoldWorkflowRevision,
+  creditsWorkOwner,
+  CreditsSpendability,
+  dropStaleCreditsHold,
+  executionOutOfAiCredits,
+  holdForCredits,
+  readCreditsSpendable,
+  contextOwner,
+  refusalBillingOwner,
+  refusedChatWallet,
+  refusedReply,
+  pausedRefusalOwner,
+  refusalSignInProvider,
+  refusingExecution,
+  watchCreditsAccount,
+} from './credits-hold';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import {
+  botHomeChildWorkflowRefusal,
+  botHomeScheduleBotId,
+  botHomeScheduleCwd,
+  botHomeScheduleRefusal,
+} from './bot-home-schedule';
+import {
   getProviderUsageLockState,
   subscribeProviderClear,
   whenProviderUsageLockStarted,
@@ -447,6 +491,10 @@ import {
   TARGET_CHAT_READONLY_MESSAGE,
   sendWorktreeChatMessage,
 } from '../services/chat-service';
+import {
+  ChatSendCommitRefusedError,
+  type ChatSendBeforeCommitCheck,
+} from '../services/chat-dispatch-authorization';
 import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
@@ -517,6 +565,11 @@ import {
   type WorkflowRunOutcome,
 } from './workflow-run-outcome';
 import {
+  findRunRepublishRefusal,
+  recordRunRepublishOutcome,
+  settleRunRepublishRefusal,
+} from './run-republish-refusals';
+import {
   deleteOwnedPipeline,
   ownedChatPipelineState,
   ownedPipelineId,
@@ -545,6 +598,7 @@ import {
   pipelineOwnerRecord,
   pipelineSchedules,
   releaseOwnedPipeline,
+  scheduleInstall,
   scheduledUserPipelineId,
   targetsAgentHiddenPipeline,
   usesInputOnlyInRunScripts,
@@ -766,6 +820,17 @@ function actionMatchesSharedPipelineReviewOutcome(
   );
 }
 
+/**
+ * CAN-10697: the checksum of the workflow text stored now, as the Workflow
+ * page's read or save reported it (`PipelineInfo.textChecksum`).
+ */
+function storedWorkflowTextChecksum(pipelineId: string): string | null {
+  const stored = inspectStoredPipelineDocument(pipelineId);
+  return stored.kind === 'stored'
+    ? pipelineDefinitionChecksum(stored.rawContent)
+    : null;
+}
+
 function isPipelineModelAliasPreference(
   value: unknown,
 ): value is PipelineModelAliasPreference {
@@ -927,6 +992,12 @@ async function commitOrUnconfirmed(
 const RECENT_RUN_LIMIT = 100;
 /** BOTS-27: the longest reason main stores for a schedule it turned off. */
 const MAX_DISABLED_REASON_LENGTH = 500;
+/**
+ * CAN-10682: the reason on a schedule a Bot's pause turned off. Bot
+ * schedules show it after "Off"; Resume matches it exactly, so keep this
+ * string (a copy change keeps the old one as an alias).
+ */
+export const BOT_PAUSED_SCHEDULE_REASON = 'Paused with its Bot';
 const MAX_MISSED_BACKFILL_RUNS = 50;
 const MISSED_BACKFILL_TIME_BUDGET_MS = 50;
 const IF_COMMAND_OUTPUT_MAX_CHARS = 4_000;
@@ -2411,6 +2482,160 @@ async function rollBackOwnedPipeline(
   }
 }
 
+/**
+ * CAN-5727: a change to what a schedule runs, or for whom, ends its credits
+ * hold, and a refusal from a run started before it holds nothing. Only a held
+ * schedule or one with a run going has either to record; any other change
+ * leaves both alone. Returns whether it changed the schedule.
+ */
+function endCreditsHold(
+  activity: ScheduledActivity,
+  runs: readonly ScheduledActivityRun[],
+): boolean {
+  if (
+    activity.creditsHold === undefined &&
+    !runs.some(
+      (entry) => entry.activityId === activity.id && entry.status === 'running',
+    )
+  )
+    return false;
+  delete activity.creditsHold;
+  activity.creditsHoldResetAt = new Date().toISOString();
+  return true;
+}
+
+/** Read errors that may pass, so the read is tried again rather than lost. */
+const TRANSIENT_READ_ERRORS = new Set([
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'EAGAIN',
+  'EBUSY',
+  'ETIMEDOUT',
+]);
+
+/**
+ * CAN-5727: a saved execution, for reading how a run was refused. A missing
+ * or damaged record reads as missing, so the run falls back to its last
+ * send as a record from before the refusal was recorded does. A read that
+ * may pass throws, so settlement tries again instead of settling without it.
+ */
+function loadSavedExecution(
+  executionId: string,
+): Promise<ExecutionState | null> {
+  return loadExecutionState(
+    executionId,
+    join(getDataDir(), 'pipeline-executions'),
+  ).catch((error: unknown) => {
+    if (isTransientReadError(error)) throw error;
+    return null;
+  });
+}
+
+/** Whether `error` is a read error that may pass, so the read is retried. */
+function isTransientReadError(error: unknown): boolean {
+  const code =
+    error instanceof Error && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && TRANSIENT_READ_ERRORS.has(code);
+}
+
+/**
+ * CAN-5727: the wallet a run refused at a reply wait billed, from its
+ * execution: the watched chat's owner. Undefined when the execution doesn't
+ * say, so the caller falls back to the run's last send.
+ */
+async function refusalWallet(
+  activity: ScheduledActivity,
+  state: ExecutionState,
+): Promise<WorkOwner | undefined> {
+  const reply = refusedReply(state);
+  if (reply?.billingOwner) return reply.billingOwner;
+  return reply?.address
+    ? await refusedChatWallet(reply.address, contextOwner(activity))
+    : undefined;
+}
+
+/**
+ * CAN-5727: the wallet an archived run refused for credits billed and the
+ * provider whose sign-in also fixes it, read from its saved execution as live
+ * settlement reads them. Both undefined for any other run, or when the
+ * execution is gone.
+ */
+async function archivedRefusal(
+  activity: ScheduledActivity,
+  run: ScheduledActivityRun,
+): Promise<[WorkOwner | undefined, 'claude' | 'codex' | 'either' | undefined]> {
+  const executionId = run.result?.pipelineExecutionId;
+  if (run.failureReason !== 'no_credits' || executionId === undefined)
+    return [undefined, undefined];
+  // Recovery reads what it can; a read that failed leaves the schedule's
+  // own wallet, as a record from before the refusal was recorded does.
+  const refusing = await loadSavedExecution(executionId)
+    .then((state) =>
+      state ? refusingExecution(state, loadSavedExecution) : undefined,
+    )
+    .catch(() => undefined);
+  if (!refusing) return [undefined, undefined];
+  return [
+    await refusalWallet(activity, refusing),
+    refusalSignInProvider(refusing),
+  ];
+}
+
+/** CAN-5727: whether a person changed the schedule after `run` started. */
+function scheduleResetSince(
+  activity: ScheduledActivity,
+  run: ScheduledActivityRun,
+): boolean {
+  const reset = Date.parse(activity.creditsHoldResetAt ?? '');
+  return Number.isFinite(reset) && reset > Date.parse(run.startedAt);
+}
+
+/**
+ * CAN-5727: whether a run of the same schedule that started later already
+ * succeeded, so a refusal from an older run no longer says anything about
+ * the wallet. A newer run still going doesn't stop the refusal: on a
+ * schedule that fires faster than its workflow reaches the billed step, one
+ * always is. If it succeeds later, its success ends the hold.
+ */
+function hasNewerSuccess(
+  runs: readonly ScheduledActivityRun[],
+  run: ScheduledActivityRun,
+): boolean {
+  const started = Date.parse(run.startedAt);
+  return runs.some(
+    (entry) =>
+      entry.activityId === run.activityId &&
+      entry.id !== run.id &&
+      entry.status === 'success' &&
+      Date.parse(entry.startedAt) > started,
+  );
+}
+
+/**
+ * CAN-5727: whether a run of the same schedule that started later ran: one
+ * still going (paused for credits, say) or one that ended. A skipped or
+ * missed occurrence ran nothing, so it never decides a hold.
+ */
+function hasNewerDispatchedRun(
+  runs: readonly ScheduledActivityRun[],
+  run: ScheduledActivityRun,
+): boolean {
+  const started = Date.parse(run.startedAt);
+  return runs.some(
+    (entry) =>
+      entry.activityId === run.activityId &&
+      entry.id !== run.id &&
+      (entry.status === 'running' ||
+        entry.status === 'success' ||
+        entry.status === 'failure' ||
+        // A canceled run that reached its workflow may have set the hold.
+        (entry.status === 'canceled' &&
+          entry.result?.pipelineExecutionId !== undefined)) &&
+      Date.parse(entry.startedAt) > started,
+  );
+}
+
 function isActivityRunning(file: AutomationsFile, activityId: string): boolean {
   return file.recentRuns.some(
     (run) => run.activityId === activityId && automationRunHoldsActivity(run),
@@ -3142,6 +3367,26 @@ export class AutomationsService {
    * (deferred item 2), so the hold is logged once per automation.
    */
   private readonly unconvertedDueHoldsLogged = new Set<string>();
+  /** CAN-5727: workflows that paused for credits before their run linked. */
+  private readonly earlyCreditPauses = new Set<string>();
+  /**
+   * CAN-5727: the project workflow revision each run dispatched, by run id,
+   * so a hold names what the refused run ran, not a later edit. Memory
+   * only; a run from before a restart reads the checkout instead.
+   */
+  private readonly dispatchedWorkflowRevisions = new Map<string, string>();
+  /**
+   * CAN-5727: workflows saved since their schedules' credits holds last
+   * ended. Kept until that write commits; the next due pass tries a failed
+   * one again before any hold is read.
+   */
+  private readonly pendingCreditsHoldResets = new Set<string>();
+  /** CAN-5727: the balance answers schedules held for AI Credits read. */
+  private readonly creditsSpendability = new CreditsSpendability(
+    readCreditsSpendable,
+    watchCreditsAccount,
+  );
+
   private ifCommandAbortHandlers: Set<() => void> = new Set();
   /**
    * CAN-10252: how long a scheduled run whose workflow start the background
@@ -3560,6 +3805,16 @@ export class AutomationsService {
   }
 
   /** Records work this service does not await, so {@link dispose} waits for it. */
+  /** Read the owner's balance, then check the held schedule again. */
+  private recheckAfterCreditsRead(owner: WorkOwner, activityId: string): void {
+    this.inBackground(
+      this.creditsSpendability.refresh(owner).then(async () => {
+        // Scheduling may have stopped while the balance was read.
+        if (this.scheduling) await this.runDueCheck(new Set([activityId]));
+      }),
+    );
+  }
+
   private inBackground(work: Promise<unknown>): void {
     this.track(
       work.catch((error: unknown) =>
@@ -4463,13 +4718,20 @@ export class AutomationsService {
         if ('error' in owner || (checkContext && owner.context !== readContext))
           return undefined;
       }
+      // CAN-10644: a Bot's home is no sidebar project; its schedule lists
+      // with the Bot.
+      const botHome =
+        target.kind !== 'global' && botHomeScheduleBotId(action) !== null;
       const workspace =
-        target.kind === 'global'
+        target.kind === 'global' || botHome
           ? undefined
           : (
               await readAllSidebarItems({ persistRemovalCleanup: false })
             ).items.find((item) => item.id === target.workspaceId);
-      if (target.kind !== 'global' && !workspace) return undefined;
+      if (target.kind !== 'global' && !botHome && !workspace) return undefined;
+      // A row the Bot-home rules refuse never runs: it isn't the Bot's.
+      if (botHome && botHomeScheduleRefusal({ ...activity, action }) !== null)
+        return undefined;
       if (workspace && target.kind !== 'global')
         await this.assertPipelineDestinationExists(workspace, target);
       const mayReadProject =
@@ -4576,7 +4838,7 @@ export class AutomationsService {
           return undefined;
       }
 
-      return deriveWorkflowTarget(pipeline, {
+      const derived = deriveWorkflowTarget(pipeline, {
         trigger,
         resolvedInputs: resolvePipelineInputs(
           normalizePipelineInputs(getTriggerInputDefs(pipeline.on, trigger)),
@@ -4584,6 +4846,10 @@ export class AutomationsService {
         ),
         ...(target.kind === 'global' ? {} : { projectId: target.workspaceId }),
       });
+      // A run in a Bot's home is that Bot's, agent step or not.
+      return botHome && derived.kind === 'none'
+        ? projectWorkflowTarget(target.workspaceId)
+        : derived;
     } catch {
       // The schedule remains visible if its workflow is missing or inaccessible.
       return undefined;
@@ -4782,6 +5048,8 @@ export class AutomationsService {
           continue;
         activity.executionContext = input.nextContext;
         activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        // CAN-5727: the previous owner's refusals no longer hold it.
+        endCreditsHold(activity, file.recentRuns);
         rebound.push(activity.id);
       }
       if (rebound.length > 0) {
@@ -5326,6 +5594,15 @@ export class AutomationsService {
         isBotProjectId(action.workspaceId))
     ) {
       kind = 'app_advisor';
+    } else if (
+      action.type === 'worktree_pipeline' &&
+      botHomeScheduleBotId(action) !== null
+    ) {
+      // CAN-10644: the Bot's own schedule, in its home folder, which runs
+      // like a Chat project's folder: directory-scoped, never a worktree.
+      workspaceId = pipelineAutomationWorkspaceId(action);
+      pipelineCwd = await botHomeScheduleCwd({ ...activity, action }, false);
+      kind = 'cowork';
     } else {
       workspaceId =
         action.type === 'standalone_prompt'
@@ -5463,6 +5740,11 @@ export class AutomationsService {
             : (pipelineCwd ?? '');
         const selection = await this.resolvePipelineSelection(action, cwd);
         pipeline = selection.pipeline;
+        // CAN-10644: a Bot's home runs no child workflow yet.
+        if (botHomeScheduleBotId(action) !== null) {
+          const childRefusal = botHomeChildWorkflowRefusal(pipeline);
+          if (childRefusal) throw new Error(childRefusal);
+        }
         if (running && workspaceId)
           await this.authorizeResolvedPipeline(
             activity.id,
@@ -6202,6 +6484,10 @@ export class AutomationsService {
                 return { ok: false, error: globalOwner.error };
               activity.executionContext = globalOwner.context ?? 'personal';
             }
+            // CAN-10644: a Bot's home takes only the Bot's own schedule,
+            // checked before anything below writes.
+            const botHomeRefusal = botHomeScheduleRefusal(activity);
+            if (botHomeRefusal) return { ok: false, error: botHomeRefusal };
             // CAN-6065: an agent's schedule only joins a workflow it may run as.
             const scheduledPipeline = scheduledUserPipelineId(activity);
             // CAN-9550: a shared Bot's own routine arrives held, so it may
@@ -6929,6 +7215,35 @@ export class AutomationsService {
     }).then(() => undefined);
   }
 
+  /**
+   * CAN-10634: a republish in a run of this automation was refused
+   * (`notPublished` names why, for the person) or published or found
+   * unchanged (`null`). A refusal still standing when the run's workflow
+   * succeeds fails the run (`run-republish-refusals.ts` holds them). One
+   * that arrives with no unsettled run to belong to, a late chat turn or a
+   * step still running after its execution ended, is dropped, so it can't
+   * fail a later run.
+   */
+  recordRunArtifactRepublish(
+    activityId: string,
+    executionId: string | undefined,
+    notPublished: string | null,
+  ): void {
+    if (notPublished !== null) {
+      const runs = this.file?.recentRuns ?? [];
+      const belongs = runs.some(
+        (run) =>
+          run.activityId === activityId &&
+          run.status === 'running' &&
+          (executionId === undefined ||
+            run.result?.pipelineExecutionId === undefined ||
+            run.result.pipelineExecutionId === executionId),
+      );
+      if (this.file !== null && !belongs) return;
+    }
+    recordRunRepublishOutcome(activityId, executionId, notPublished);
+  }
+
   /** Test seam: the hosted grant calls. */
   setArtifactRepublishGrantDeps(deps: ArtifactRepublishGrantDeps): void {
     this.grantDeps = deps;
@@ -7075,11 +7390,15 @@ export class AutomationsService {
       const installRefusal = scheduleInstallWriteRefusal(activity);
       if (installRefusal) return { ok: false, error: installRefusal };
       // CAN-9833: a held routine stays a chat routine, and only the person's
-      // own editor turns it on. Refused before anything below writes.
+      // own editor turns it on. CAN-10514: of the stored revision that editor
+      // showed (`reviewedRevision`). CAN-10697: and of the workflow text it
+      // showed, read here under the workflow's schedule guard. Refused before
+      // anything below writes.
       const holdRefusal = reviewHoldUpdateRefusal(
         activity,
         request,
         trusted.personEditor === true,
+        storedWorkflowTextChecksum,
       );
       if (holdRefusal) return { ok: false, error: holdRefusal };
       // CAN-6183: the server record is authoritative for a cloud schedule,
@@ -7191,6 +7510,21 @@ export class AutomationsService {
           undefined
       )
         return { ok: false, error: INSTALLED_OWNER_RETARGET_REFUSED };
+      // CAN-10644: no write leaves a Bot's home schedule with another author,
+      // whatever else it changes; checked with the author the write stores,
+      // before anything below writes. A person's editor edit keeps the
+      // stored author (`agentAuthor` undefined, CAN-5782), so they can still
+      // rename, pause or retarget it; only an explicit clear (`null`) or
+      // another agent's write is refused here.
+      const storedAuthor =
+        trusted.agentAuthor === null
+          ? undefined
+          : (trusted.agentAuthor ?? activity.agentAuthor);
+      const botHomeRefusal = botHomeScheduleRefusal({
+        action: normalizedRequestedAction ?? activity.action,
+        ...(storedAuthor === undefined ? {} : { agentAuthor: storedAuthor }),
+      });
+      if (botHomeRefusal) return { ok: false, error: botHomeRefusal };
       if (startsTargeting !== undefined) {
         const refusal = addedScheduleRefusal(
           file.activities,
@@ -7448,6 +7782,11 @@ export class AutomationsService {
         else if (effectiveGlobal)
           activity.executionContext = candidate.executionContext;
         if (request.name !== undefined) activity.name = request.name.trim();
+        // CAN-5727: a person's edit or switch ends a credits hold in this
+        // same write, and a refusal from a run started before it holds
+        // nothing. Only a held schedule or one with a run going has either
+        // to record; any other edit leaves both alone.
+        endCreditsHold(activity, file.recentRuns);
         const usageResumeEnabledValueChanged =
           usageResumeAction !== undefined &&
           (request.enabled !== undefined || sharedUpdateRebinds) &&
@@ -8333,6 +8672,9 @@ export class AutomationsService {
           Date.parse(activity.schedule.runAt) <= approvalTime.getTime());
       action.sharedPipeline.installPin = request.installPin;
       delete activity.sharedPipelineReview;
+      // CAN-5727: the approved revision may no longer bill AI Credits, and a
+      // run of the earlier one must not hold the schedule again.
+      endCreditsHold(activity, file.recentRuns);
       const existingNextRunAt = activity.nextRunAt;
       const existingNextRunTime = existingNextRunAt
         ? Date.parse(existingNextRunAt)
@@ -8434,6 +8776,8 @@ export class AutomationsService {
       // CAN-9833: the native dispatch check below refuses it too; this says why.
       if (isReviewHeld(activity))
         return { ok: false as const, error: reviewHoldRunMessage(activity) };
+      if (this.isActivityHeldFailClosed(file.activities, activity))
+        return { ok: false as const, error: SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
       if (isActivityRunning(file, activity.id)) {
         return {
           ok: false as const,
@@ -8505,6 +8849,9 @@ export class AutomationsService {
           : null;
       }
       if (refusal) return { ok: false as const, error: refusal };
+      // Context checks above await and may have yielded to a rollback hold.
+      if (this.isActivityHeldFailClosed(file.activities, activity))
+        return { ok: false as const, error: SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
       const releaseTarget = reserveAutomationTargetStart(activity.action);
       let startedRunId: string | undefined;
       try {
@@ -8809,7 +9156,6 @@ export class AutomationsService {
       const file = await this.ensureFile();
       const names: string[] = [];
       let changed = false;
-      const now = new Date().toISOString();
       for (const activity of file.activities) {
         if (!(await this.belongsToBot(activity, botId))) continue;
         names.push(activity.name);
@@ -8824,7 +9170,8 @@ export class AutomationsService {
           );
         }
         activity.disabledReason = disabledReason;
-        activity.updatedAt = now;
+        // CAN-10514: the record's revision only moves forward.
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         changed = true;
       }
       if (changed) await this.persistAndNotify(file);
@@ -8840,12 +9187,11 @@ export class AutomationsService {
     await this.enqueueMutation(async () => {
       const file = await this.ensureFile();
       let changed = false;
-      const now = new Date().toISOString();
       for (const activity of file.activities) {
         if (activity.disabledReason === undefined) continue;
         if (!(await this.belongsToBot(activity, botId))) continue;
         delete activity.disabledReason;
-        activity.updatedAt = now;
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
         changed = true;
       }
       if (changed) await this.persistAndNotify(file);
@@ -8886,6 +9232,71 @@ export class AutomationsService {
   }
 
   /**
+   * CAN-10682 (R2): a Bot's pause turns off each of `botId`'s schedules
+   * (the CAN-8174 rule) that is on, marking it with
+   * {@link BOT_PAUSED_SCHEDULE_REASON} in the same write; one already off
+   * stays as it is. Every schedule of the Bot gets a new enabled intent, so
+   * a restore queued before the pause (an archive rollback, a shared review)
+   * turns none of them back on. Idempotent.
+   */
+  async pauseBotSchedules(botId: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      let changed = false;
+      for (const activity of file.activities) {
+        if (!(await this.belongsToBot(activity, botId))) continue;
+        this.enabledIntentRevisions.set(
+          activity.id,
+          (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1,
+        );
+        if (!activity.enabled) continue;
+        activity.enabled = false;
+        delete activity.nextRunAt;
+        activity.disabledReason = BOT_PAUSED_SCHEDULE_REASON;
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
+    });
+  }
+
+  /**
+   * CAN-10682 (R3): Resume turns back on only the schedules the pause turned
+   * off: `botId`'s, still off and still marked with
+   * {@link BOT_PAUSED_SCHEDULE_REASON}. Any turn-on since cleared the mark
+   * (see `update`), so a schedule changed during the pause stays as it is.
+   * One waiting on a review stays off for the person. Idempotent.
+   */
+  async resumeBotSchedules(botId: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const now = new Date();
+      let changed = false;
+      for (const activity of file.activities) {
+        if (
+          activity.enabled ||
+          activity.disabledReason !== BOT_PAUSED_SCHEDULE_REASON ||
+          !(await this.belongsToBot(activity, botId))
+        )
+          continue;
+        delete activity.disabledReason;
+        if (activity.reviewHold === undefined) {
+          activity.enabled = true;
+          activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
+          if (!activity.enabled) delete activity.nextRunAt;
+          this.enabledIntentRevisions.set(
+            activity.id,
+            (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1,
+          );
+        }
+        activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
+    });
+  }
+
+  /**
    * One due pass over `only` (every schedule when absent). `revision` is the
    * store revision core-daemon read: a cache from another one reloads.
    */
@@ -8910,8 +9321,18 @@ export class AutomationsService {
     const unconfirmed: AutomationDuePassResult['unconfirmed'] = [];
     try {
       await this.awaitUsageLockStartOnce();
+      if (this.earlyCreditPauses.size > 0) await this.retryCreditPauses();
+      if (this.pendingCreditsHoldResets.size > 0)
+        await this.retryCreditsHoldResets();
       const now = new Date();
       const usageChecks: DueUsageResumeCheck[] = [];
+      // CAN-5727: a pass a stop() overtook while it read a held schedule's
+      // workflow or sign-in leaves that schedule held and unrun.
+      const generation = this.startGeneration;
+      const wasScheduling = this.scheduling;
+      const stoppedSince = (): boolean =>
+        generation !== this.startGeneration ||
+        (wasScheduling && !this.scheduling);
       const due = await this.enqueueMutation(async () => {
         if (
           revision !== undefined &&
@@ -8935,6 +9356,7 @@ export class AutomationsService {
             if (only && !only.has(activity.id)) continue;
             if (!activity.enabled || !firesLocally(activity)) {
               if (dropStaleUsageWait(activity)) changed = true;
+              if (dropStaleCreditsHold(activity)) changed = true;
               continue;
             }
             const saved = activity.nextRunAt;
@@ -8942,6 +9364,7 @@ export class AutomationsService {
             // The daemon's clock reads the saved next run.
             if (activity.nextRunAt !== saved) changed = true;
             if (dropStaleUsageWait(activity)) changed = true;
+            if (dropStaleCreditsHold(activity)) changed = true;
             const scheduledFor = activity.nextRunAt;
             if (!scheduledFor || Date.parse(scheduledFor) > now.getTime()) {
               continue;
@@ -9003,6 +9426,80 @@ export class AutomationsService {
               }
               continue;
             }
+            // CAN-9910: a schedule a failed shared update holds off stays
+            // due (nothing advances) until it is stored off or released.
+            if (this.isActivityHeldFailClosed(file.activities, activity))
+              continue;
+            // A hold released after a later time already passed (a balance
+            // read, sign-in check or checkout edit after it) runs at the next time,
+            // never catching up this one: a held schedule's times pass.
+            const passedWhileHeld = (): boolean => {
+              const checkedAt = new Date();
+              if (
+                triggerForScheduledOccurrence(
+                  activity,
+                  scheduledFor,
+                  checkedAt,
+                ) !== 'catch_up'
+              )
+                return false;
+              activity.lastScheduledFor = scheduledFor;
+              activity.nextRunAt = computeNextAfterScheduledWindow(
+                activity,
+                scheduledFor,
+                checkedAt,
+              );
+              return true;
+            };
+            // CAN-5727: a schedule held for AI Credits runs at a due time
+            // only once a balance read finds credits. Until then the time
+            // passes without a run, as missed times are never made up.
+            // A project workflow edited in its checkout since the hold
+            // ends it: no save in the app saw the edit (CAN-5727).
+            const heldRevision = activity.creditsHold?.workflowRevision;
+            if (heldRevision !== undefined && creditsHoldIsCurrent(activity)) {
+              const current = await this.projectWorkflowRevision(activity);
+              if (stoppedSince()) continue;
+              if (current !== undefined && current !== heldRevision) {
+                endCreditsHold(activity, file.recentRuns);
+                changed = true;
+                if (passedWhileHeld()) continue;
+              }
+            }
+            // A refusal the provider's own sign-in also fixes ends once that
+            // provider is signed in, as one funded wallet does.
+            const signInProvider = activity.creditsHold?.signInProvider;
+            const signedIn =
+              signInProvider !== undefined &&
+              creditsHoldIsCurrent(activity) &&
+              (await this.signInRemedied(signInProvider));
+            if (stoppedSince()) continue;
+            if (signedIn) {
+              endCreditsHold(activity, file.recentRuns);
+              changed = true;
+              if (passedWhileHeld()) continue;
+            }
+            if (creditsHoldIsCurrent(activity)) {
+              const owner = creditsWorkOwner(activity);
+              const spendable = this.creditsSpendability.peek(owner);
+              if (spendable === undefined) {
+                this.recheckAfterCreditsRead(owner, activity.id);
+                continue;
+              }
+              if (!spendable) {
+                activity.lastScheduledFor = scheduledFor;
+                activity.nextRunAt = computeNextAfterScheduledWindow(
+                  activity,
+                  scheduledFor,
+                  now,
+                );
+                changed = true;
+                continue;
+              }
+              delete activity.creditsHold;
+              changed = true;
+              if (passedWhileHeld()) continue;
+            }
             // CAN-9815 rule H: a Bot routine whose provider is locked stays
             // due at this occurrence (nothing advances) until the release.
             const heldOn =
@@ -9012,6 +9509,8 @@ export class AutomationsService {
             if (recordUsageWait(activity, heldOn, scheduledFor, now))
               changed = true;
             if (heldOn !== undefined) continue;
+            if (this.isActivityHeldFailClosed(file.activities, activity))
+              continue;
             const trigger = triggerForScheduledOccurrence(
               activity,
               scheduledFor,
@@ -9674,11 +10173,87 @@ export class AutomationsService {
     );
   }
 
+  private relatedScheduleHoldScope(
+    activities: readonly ScheduledActivity[],
+    activity: ScheduledActivity,
+  ): { scheduleIds: string[]; pipelineIds: string[] } {
+    const scheduleIds = new Set<string>([activity.id]);
+    const pipelineIds = new Set<string>();
+    const userPipelineId = scheduledUserPipelineId(activity);
+    if (userPipelineId !== undefined) {
+      pipelineIds.add(userPipelineId);
+      const owner = pipelineOwnerRecord(activities, userPipelineId);
+      if (owner) scheduleIds.add(owner.id);
+    }
+    if (activity.installedFrom?.bundledPipelineLocalId !== undefined)
+      pipelineIds.add(activity.installedFrom.bundledPipelineLocalId);
+    const bundledHolder = bundledPackageHolder(activities, activity);
+    if (bundledHolder) scheduleIds.add(bundledHolder.id);
+    const install = scheduleInstall(activities, activity);
+    if (install) scheduleIds.add(install.holder.id);
+    const inherited = inheritedInstallOwner(activities, activity);
+    if (inherited) scheduleIds.add(inherited.id);
+    return {
+      scheduleIds: Array.from(scheduleIds),
+      pipelineIds: Array.from(pipelineIds),
+    };
+  }
+
+  /**
+   * CAN-9910: synchronous commit-boundary guard for an automation's chat
+   * creation or send, threaded down to `chat-state-service` so a hold taken
+   * or failed-rollback record saved while preparation awaited refuses the
+   * send inside its commit boundary with no awaited work in between.
+   * Does not prune: the earlier check let stale records go.
+   */
+  private nativeDispatchCommitGuard(
+    activities: readonly ScheduledActivity[],
+    activity: ScheduledActivity,
+  ): ChatSendBeforeCommitCheck {
+    const { scheduleIds, pipelineIds } = this.relatedScheduleHoldScope(
+      activities,
+      activity,
+    );
+    return (): void => {
+      if (
+        scheduleIds.some((id) => isScheduleHeldFailClosed(id, pipelineIds)) ||
+        pipelineIds.some((id) => isPipelineHeldFailClosed(id)) ||
+        isRollbackBlocked(scheduleIds, pipelineIds)
+      )
+        throw new ChatSendCommitRefusedError(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+    };
+  }
+
+  private isActivityHeldFailClosed(
+    activities: readonly ScheduledActivity[],
+    activity: ScheduledActivity,
+  ): boolean {
+    const { scheduleIds, pipelineIds } = this.relatedScheduleHoldScope(
+      activities,
+      activity,
+    );
+    for (const id of scheduleIds) {
+      if (isScheduleHeldFailClosed(id, pipelineIds)) return true;
+    }
+    return isRollbackDisabledActive(activities, scheduleIds, pipelineIds);
+  }
+
   private async finishRun(
     activityId: string,
     runId: string,
     enabledIntentRevision: number,
     /** A Run now; a scheduled or catch-up run starts its chat behind the current tab. */
+    manual: boolean,
+  ): Promise<ScheduledActivityRun | null> {
+    return guardScheduleStart(activityId, () =>
+      this.finishGuardedRun(activityId, runId, enabledIntentRevision, manual),
+    );
+  }
+
+  private async finishGuardedRun(
+    activityId: string,
+    runId: string,
+    enabledIntentRevision: number,
     manual: boolean,
   ): Promise<ScheduledActivityRun | null> {
     let ifCommandOutput: string | undefined;
@@ -9687,17 +10262,26 @@ export class AutomationsService {
     // after it, the run fails, so the condition never runs twice (CAN-5782).
     let ifCommandRan = false;
     try {
-      const storedActivity = (await this.ensureFile()).activities.find(
+      const file = await this.ensureFile();
+      const storedActivity = file.activities.find(
         (entry) => entry.id === activityId,
       );
       if (!storedActivity) throw new Error('Activity not found.');
+      const holdScope = this.relatedScheduleHoldScope(
+        file.activities,
+        storedActivity,
+      );
+      scopeCurrentScheduleStart({
+        relatedScheduleIds: holdScope.scheduleIds,
+        pipelineIds: holdScope.pipelineIds,
+      });
+      if (this.isActivityHeldFailClosed(file.activities, storedActivity))
+        throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
       const activity = backgroundExecutionContextEnabled()
         ? cloneActivity(storedActivity)
         : storedActivity;
       if (backgroundExecutionContextEnabled()) {
-        const run = (await this.ensureFile()).recentRuns.find(
-          (entry) => entry.id === runId,
-        );
+        const run = file.recentRuns.find((entry) => entry.id === runId);
         activity.executionContext = run?.executionContext;
       }
 
@@ -9735,17 +10319,38 @@ export class AutomationsService {
         );
         const controller =
           this.cancellableRuns.get(runId) ?? new AbortController();
+        const gateAbort = new AbortController();
+        const forwardCancel = (): void => {
+          gateAbort.abort();
+        };
+        if (controller.signal.aborted) gateAbort.abort();
+        else
+          controller.signal.addEventListener('abort', forwardCancel, {
+            once: true,
+          });
         const abortIfCommand = (): void => {
           controller.abort();
         };
         this.ifCommandAbortHandlers.add(abortIfCommand);
+        const unregisterHoldAbort = onCurrentScheduleStartHold(() => {
+          gateAbort.abort();
+        });
         let result: Awaited<ReturnType<typeof runAutomationIfCommand>>;
         try {
+          // Target validation may have yielded to a shared update's rollback.
+          assertCurrentScheduleStartAllowed(activity.id);
           result = await runAutomationIfCommand({
             command: activity.ifCommand,
-            signal: controller.signal,
+            signal: gateAbort.signal,
           });
+          // A rollback hold taken during secret-binding setup aborts the gate
+          // before launch; report the fail-closed refusal instead of treating
+          // the abort as a generic gate error or cancellation.
+          if (!controller.signal.aborted)
+            assertCurrentScheduleStartAllowed(activity.id);
         } finally {
+          unregisterHoldAbort();
+          controller.signal.removeEventListener('abort', forwardCancel);
           this.ifCommandAbortHandlers.delete(abortIfCommand);
         }
         ifCommandRan = true;
@@ -10457,6 +11062,19 @@ export class AutomationsService {
         );
       }
       if (!notified) this.notifyRunWatchers(run);
+      // CAN-5727: its workflow paused for credits before this link saved.
+      if (this.earlyCreditPauses.has(executionId)) {
+        try {
+          await this.holdLinkedRunForCredits(file, run);
+          this.earlyCreditPauses.delete(executionId);
+        } catch (error) {
+          // Kept: the next due pass tries again.
+          logMainProcessError(
+            'Failed to hold a schedule that ran out of credits',
+            error,
+          );
+        }
+      }
       if (!early || !earlyOutcome) {
         this.earlyWorkflowEnds.delete(executionId);
         return cloneRun(run);
@@ -10582,6 +11200,92 @@ export class AutomationsService {
    * the one place such a run ends. Only its first terminal state counts, so
    * a repeated event changes nothing.
    */
+  /**
+   * CAN-5727: a scheduled workflow paused because its AI Credits ran out
+   * holds its schedule, so the next due time doesn't start another run that
+   * pauses the same way. The paused run itself waits to be resumed.
+   */
+  async holdForCreditsPausedWorkflow(executionId: string): Promise<void> {
+    await this.enqueueMutation(async (): Promise<void> => {
+      // Kept until the hold saves, before anything that can fail: the run's
+      // link, a failed read or save's retry on the next due pass, or startup
+      // recovery applies it.
+      this.earlyCreditPauses.add(executionId);
+      for (const id of this.earlyCreditPauses) {
+        if (this.earlyCreditPauses.size <= EARLY_WORKFLOW_ENDS_MAX) break;
+        this.earlyCreditPauses.delete(id);
+      }
+      const file = await this.ensureFile();
+      const run = file.recentRuns.find(
+        (entry) =>
+          automationRunAwaitsWorkflow(entry) &&
+          entry.result?.pipelineExecutionId === executionId,
+      );
+      if (!run) return;
+      try {
+        await this.holdLinkedRunForCredits(file, run);
+      } catch (error) {
+        // Reload what was saved; the next due pass tries again.
+        this.discardLiveState();
+        throw error;
+      }
+      this.earlyCreditPauses.delete(executionId);
+    });
+  }
+
+  /** Try again the credit pauses whose hold hasn't saved yet. */
+  private async retryCreditPauses(): Promise<void> {
+    for (const executionId of Array.from(this.earlyCreditPauses))
+      await this.holdForCreditsPausedWorkflow(executionId).catch(
+        (error: unknown) =>
+          logMainProcessError(
+            'Failed to hold a schedule that ran out of credits',
+            error,
+          ),
+      );
+  }
+
+  /** Holds the schedule of a linked run whose workflow paused for credits. */
+  private async holdLinkedRunForCredits(
+    file: AutomationsFile,
+    run: ScheduledActivityRun,
+  ): Promise<void> {
+    const activity = file.activities.find(
+      (entry) => entry.id === run.activityId,
+    );
+    // A Run now refusal tests nothing about the schedule's own due times.
+    // A run that started later and already succeeded decides.
+    if (
+      !activity ||
+      run.manual ||
+      scheduleResetSince(activity, run) ||
+      hasNewerSuccess(file.recentRuns, run)
+    )
+      return;
+    // A workflow paused for credits stopped at one of its agent steps, or a
+    // child workflow's: the wallet that step billed is the one to read again.
+    const executionId = run.result?.pipelineExecutionId;
+    const state =
+      executionId === undefined ? null : await loadSavedExecution(executionId);
+    // A workflow resumed since its pause (a retried hold) isn't refused.
+    if (state && !executionOutOfAiCredits(state)) return;
+    const billed = state
+      ? await pausedRefusalOwner(activity, state, loadSavedExecution)
+      : refusalBillingOwner(activity, 'agent_step');
+    if (
+      !holdForCredits(
+        activity,
+        billed,
+        new Date(),
+        await this.refusedWorkflowRevision(activity, run),
+        run.startedAt,
+      )
+    )
+      return;
+    this.creditsSpendability.forget(billed);
+    await this.persistAndNotify(file);
+  }
+
   async settleWorkflowRun(
     executionId: string,
     end: ExecutionState | 'missing' | 'discarded',
@@ -10650,15 +11354,39 @@ export class AutomationsService {
       Number.isFinite(endedAt) ? endedAt : Date.now(),
     ).toISOString();
     const sent = state ? lastChatSendRunResult(state) : undefined;
+    // CAN-5727: a run refused for AI Credits, at one of its own reply waits
+    // or in a child workflow, says so, and holds its schedule.
+    const refusing =
+      outcome.status === 'failure' && state !== null
+        ? await refusingExecution(state, loadSavedExecution)
+        : undefined;
+    // CAN-10634: a workflow that succeeded without updating the artifact its
+    // automation keeps up to date fails the run, with why. The workflow's own
+    // failure or cancel keeps its own outcome.
+    const refusal = findRunRepublishRefusal({
+      activityId: run.activityId,
+      startedAt: run.startedAt,
+      executionId: run.result?.pipelineExecutionId,
+    });
+    const notPublished =
+      outcome.status === 'success' ? refusal?.error : undefined;
+    const ended: WorkflowRunOutcome =
+      notPublished === undefined
+        ? outcome
+        : { status: 'failure', error: notPublished };
     const settled: ScheduledActivityRun = {
       ...cloneRun(run),
-      status: outcome.status,
+      status: ended.status,
+      ...(refusing ? { failureReason: 'no_credits' } : {}),
       completedAt,
       durationMs: Math.max(
         0,
         Date.parse(completedAt) - Date.parse(run.startedAt),
       ),
-      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      ...(ended.error === undefined ? {} : { error: ended.error }),
+      ...(notPublished === undefined
+        ? {}
+        : { failureReason: 'artifact_not_published' as const }),
       ...(sent
         ? {
             result: {
@@ -10670,6 +11398,10 @@ export class AutomationsService {
     };
     // The archive is written first, as for every terminal run.
     await this.archive.appendRun(settled);
+    // The archive holds the run's end, and a reload settles from it, so its
+    // refusal is no longer needed. A refused append keeps it for the retry.
+    if (refusal)
+      settleRunRepublishRefusal(refusal, run.result?.pipelineExecutionId);
     // list() reads the cache outside the queue. Isolate both the outcome
     // and any bindings writeFile removes until the daemon confirms the save.
     const saved: AutomationsFile = {
@@ -10683,7 +11415,14 @@ export class AutomationsService {
       const activity = saved.activities.find(
         (entry) => entry.id === run.activityId,
       );
-      if (activity) await this.applySettledRunResult(activity, settled);
+      if (activity)
+        await this.applySettledWorkflowRun(
+          activity,
+          settled,
+          saved.recentRuns,
+          refusing ? await refusalWallet(activity, refusing) : undefined,
+          refusing ? refusalSignInProvider(refusing) : undefined,
+        );
       await this.writeFile(saved, undefined, {
         live: file,
         settled,
@@ -10727,6 +11466,131 @@ export class AutomationsService {
   }
 
   /**
+   * A workflow run's result, with its effect on a credits hold (CAN-5727): a
+   * run refused for credits holds its schedule and a success ends the hold,
+   * but only from the run that started last, and a refusal only when the
+   * schedule still runs what it ran when the run started.
+   */
+  private async applySettledWorkflowRun(
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+    runs: readonly ScheduledActivityRun[],
+    /** From the run's execution: the wallet its refused chat billed. */
+    billed?: WorkOwner,
+    /** From the run's execution: a provider whose sign-in also fixes it. */
+    signInProvider?: 'claude' | 'codex' | 'either',
+  ): Promise<void> {
+    await this.applySettledRunResult(activity, run);
+    // A success ends the hold only from the run that started last (still
+    // going, or ended). A refusal holds unless a later run already
+    // succeeded: a later run still going may never reach the billed step
+    // first, and its success ends the hold anyway.
+    if (run.status === 'success') {
+      if (!hasNewerDispatchedRun(runs, run)) delete activity.creditsHold;
+    } else if (
+      run.failureReason === 'no_credits' &&
+      !run.manual &&
+      !scheduleResetSince(activity, run) &&
+      !hasNewerSuccess(runs, run)
+    ) {
+      // A terminal refusal is a chat reply's (an agent step pauses).
+      const held = holdForCredits(
+        activity,
+        // The watched chat's wallet when the execution says; a record from
+        // before that is read by its last send.
+        billed ??
+          refusalBillingOwner(
+            activity,
+            run.result?.appAdvisorChatId !== undefined ||
+              (run.result?.projectId !== undefined &&
+                isBotProjectId(run.result.projectId))
+              ? 'bot_chat_reply'
+              : 'chat_reply',
+          ),
+        new Date(),
+        await this.refusedWorkflowRevision(activity, run),
+        run.startedAt,
+        signInProvider,
+      );
+      // A funded answer read before the refusal no longer counts.
+      if (held) this.creditsSpendability.forget(creditsWorkOwner(activity));
+    }
+  }
+
+  /**
+   * CAN-5727: whether `provider`'s own account is confirmed signed in on this
+   * computer. An inconclusive probe (a timeout, a missing binary) is not a
+   * sign-in here, so the hold falls through to its balance check.
+   */
+  /**
+   * CAN-5727: whether the sign-in a hold names is confirmed: that provider's,
+   * or, for `either`, Claude's or Codex's.
+   */
+  private async signInRemedied(
+    provider: 'claude' | 'codex' | 'either',
+  ): Promise<boolean> {
+    if (provider !== 'either') return this.providerSignedIn(provider);
+    return (
+      (await this.providerSignedIn('claude')) ||
+      (await this.providerSignedIn('codex'))
+    );
+  }
+
+  private async providerSignedIn(
+    provider: 'claude' | 'codex',
+  ): Promise<boolean> {
+    const {
+      getCachedClaudeAuthStatusObserved,
+      getCachedCodexAuthStatusObserved,
+    } = await import('../auth/provider-auth-state');
+    try {
+      const status =
+        provider === 'claude'
+          ? await getCachedClaudeAuthStatusObserved('credits-hold')
+          : await getCachedCodexAuthStatusObserved('credits-hold');
+      return status.probeFailed !== true && status.authenticated === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * CAN-5727: the project workflow revision `run` ran: the one recorded when
+   * it dispatched, else the checkout's now (a run from before a restart).
+   */
+  private async refusedWorkflowRevision(
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+  ): Promise<string | undefined> {
+    return (
+      this.dispatchedWorkflowRevisions.get(run.id) ??
+      (await this.projectWorkflowRevision(activity))
+    );
+  }
+
+  /**
+   * CAN-5727: the fingerprint of the project workflow a schedule runs, as
+   * read from its checkout now; undefined for any other schedule or when it
+   * can't be read.
+   */
+  private async projectWorkflowRevision(
+    activity: ScheduledActivity,
+  ): Promise<string | undefined> {
+    // A schedule with no source runs a project workflow when its fire finds
+    // one, as dispatch does; `scheduleProjectPipeline` reads it the same way.
+    if (
+      activity.action.type !== 'worktree_pipeline' ||
+      (activity.action.pipelineSource !== undefined &&
+        activity.action.pipelineSource !== 'project')
+    )
+      return undefined;
+    const pipeline = await this.scheduleProjectPipeline(activity);
+    return pipeline === undefined
+      ? undefined
+      : creditsHoldWorkflowRevision(pipeline);
+  }
+
+  /**
    * End the runs whose workflow ended while nothing told this service: the
    * app was closed, or the startup sweep finished an interrupted execution,
    * which reports no event. Does nothing until `start()` has loaded the
@@ -10747,7 +11611,11 @@ export class AutomationsService {
           executionId,
           join(getDataDir(), 'pipeline-executions'),
         );
-        if (state || options.missingEnds)
+        // CAN-5727: a workflow that paused for credits while nothing heard
+        // it still holds its schedule.
+        if (state?.status === 'paused' && executionOutOfAiCredits(state))
+          await this.holdForCreditsPausedWorkflow(executionId);
+        else if (state || options.missingEnds)
           await this.settleWorkflowRun(executionId, state ?? 'missing');
       } catch (error) {
         logMainProcessError('Failed to read how a workflow ended', error);
@@ -11119,6 +11987,15 @@ export class AutomationsService {
     background = false,
     runId: string = randomUUID(),
   ): Promise<NonNullable<ScheduledActivityRun['result']>> {
+    // CAN-9910: check again after asynchronous target and package validation.
+    if (
+      isScheduleHeldFailClosed(activity.id) ||
+      this.isActivityHeldFailClosed(
+        (await this.ensureFile()).activities,
+        activity,
+      )
+    )
+      throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
     await this.assertTargetCompatibility(activity, true, undefined, background);
     // A chat automation that converts runs only as its workflow; the native
     // chat dispatch below serves the ones that stay native.
@@ -11170,11 +12047,11 @@ export class AutomationsService {
     // A converted install's package is verified before its run starts, as
     // its native prompt's was; the generated send step applies it (CAN-5479).
     // Another schedule of its workflow runs with the owner's (CAN-6065).
+    const currentActivities = (await this.ensureFile()).activities;
     if (action.type === 'worktree_pipeline')
-      await verifyOwnedPipelinePackage(
-        (await this.ensureFile()).activities,
-        activity,
-      );
+      await verifyOwnedPipelinePackage(currentActivities, activity);
+    if (this.isActivityHeldFailClosed(currentActivities, activity))
+      throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
     switch (action.type) {
       case 'app_advisor_prompt': {
         if (!this.surfaces) {
@@ -11328,6 +12205,11 @@ export class AutomationsService {
             },
           );
           const sendIds = automationSendIds(runId, 'session', executionHarness);
+          const beforeCommit = this.nativeDispatchCommitGuard(
+            currentActivities,
+            activity,
+          );
+          beforeCommit();
           await dispatchAutomationAction(
             {
               type: 'bots.send_message',
@@ -11349,6 +12231,7 @@ export class AutomationsService {
                 : {}),
               fixedIds: sendIds,
               automationDispatch,
+              beforeCommit,
               ...(surfaces ? { surfaces } : {}),
             },
           );
@@ -11357,6 +12240,11 @@ export class AutomationsService {
             userMessageId: sendIds.userMessageId,
           };
         }
+        const beforeCommit = this.nativeDispatchCommitGuard(
+          currentActivities,
+          activity,
+        );
+        beforeCommit();
         const created = await dispatchAutomationCreation(
           primaryTab
             ? {
@@ -11404,6 +12292,7 @@ export class AutomationsService {
               : {}),
             fixedIds: ids,
             automationDispatch,
+            beforeCommit,
             ...(surfaces ? { surfaces } : {}),
             // CAN-9022: the new tab is the automation's from its commit,
             // before the message is sent, so a failed send never leaves a
@@ -11523,6 +12412,11 @@ export class AutomationsService {
           this.runNowBotModeOrigins.get(runId),
         );
         const ids = automationSendIds(runId, 'create', executionHarness);
+        const beforeCommit = this.nativeDispatchCommitGuard(
+          currentActivities,
+          activity,
+        );
+        beforeCommit();
         const created = await dispatchAutomationCreation(
           action.workEntryId === undefined
             ? {
@@ -11539,6 +12433,7 @@ export class AutomationsService {
           caller,
           {
             actionType: action.type,
+            beforeCommit,
             ...(action.workEntryId === undefined
               ? { plannedTaskId: ids.taskId }
               : {}),
@@ -11698,6 +12593,11 @@ export class AutomationsService {
               this.runNowBotModeOrigins.get(runId),
             );
             const ids = automationSendIds(runId, 'create', executionHarness);
+            const beforeCommit = this.nativeDispatchCommitGuard(
+              currentActivities,
+              activity,
+            );
+            beforeCommit();
             executionStarted = true;
             const created = await dispatchAutomationCreation(
               {
@@ -11709,6 +12609,7 @@ export class AutomationsService {
               caller,
               {
                 actionType: action.type,
+                beforeCommit,
                 newChatSeed: {
                   model,
                   providerType,
@@ -11756,6 +12657,11 @@ export class AutomationsService {
           // be a user's draft, so that target always gets a new chat.
           const chatId = readyWorktree === null ? randomUUID() : undefined;
           const userMessageId = randomUUID();
+          const beforeCommit = this.nativeDispatchCommitGuard(
+            currentActivities,
+            activity,
+          );
+          beforeCommit();
           executionStarted = true;
           const sent = await sendWorktreeChatMessage(
             {
@@ -11773,6 +12679,7 @@ export class AutomationsService {
               thinkingLevel: modelConfig.thinkingLevel,
               initiationSource: 'automation',
               nativeAutomationRunInputId: userMessageId,
+              nativeAutomationScheduleId: activity.id,
               ...nativeBotModeOrigins,
               ...(background ? { preserveActiveTab: true } : {}),
               automationName: activity.name,
@@ -11788,6 +12695,7 @@ export class AutomationsService {
             {
               getWindow: this.surfaces.getMainWindow,
               executionContext: executionContext ?? 'personal',
+              beforeCommit,
             },
           );
           return {
@@ -11797,19 +12705,32 @@ export class AutomationsService {
             userMessageId,
           };
         } catch (error) {
-          if (!executionStarted && readyWorktree !== null) {
-            await this.disposeFailedReadyWorktree(
-              readyWorktree.workspaceType,
-              action.workspaceId,
-              readyWorktree.id,
-              readyWorktree.createdAt,
-            ).catch((cleanupError) => {
-              // eslint-disable-next-line no-console
-              console.error(
-                'Failed to clean up automation worktree after prompt failure:',
-                cleanupError,
-              );
-            });
+          if (readyWorktree !== null) {
+            const shouldDispose = !executionStarted
+              ? true
+              : error instanceof ChatSendCommitRefusedError
+                ? await readChatTabsFile(
+                    action.workspaceId,
+                    readyWorktree.id,
+                  ).then(
+                    (tabs) => !tabs.tabs.some((tab) => tab.messages.length > 0),
+                    () => false,
+                  )
+                : false;
+            if (shouldDispose) {
+              await this.disposeFailedReadyWorktree(
+                readyWorktree.workspaceType,
+                action.workspaceId,
+                readyWorktree.id,
+                readyWorktree.createdAt,
+              ).catch((cleanupError) => {
+                // eslint-disable-next-line no-console
+                console.error(
+                  'Failed to clean up automation worktree after prompt failure:',
+                  cleanupError,
+                );
+              });
+            }
           }
           throw error;
         }
@@ -11836,6 +12757,18 @@ export class AutomationsService {
           background,
           this.runNowBotModeOrigins.get(runId),
         );
+        // CAN-5727: what this run runs, for a hold its refusal may set.
+        const dispatchedRevision = await this.projectWorkflowRevision(activity);
+        if (dispatchedRevision !== undefined) {
+          this.dispatchedWorkflowRevisions.set(runId, dispatchedRevision);
+          for (const id of this.dispatchedWorkflowRevisions.keys()) {
+            if (
+              this.dispatchedWorkflowRevisions.size <= EARLY_WORKFLOW_ENDS_MAX
+            )
+              break;
+            this.dispatchedWorkflowRevisions.delete(id);
+          }
+        }
         if (target.kind === 'global')
           return await this.executeGlobalPipelineAction(
             activity,
@@ -11845,6 +12778,15 @@ export class AutomationsService {
             identity,
           );
         const workspaceId = target.workspaceId;
+        // CAN-10644: a Bot isn't a sidebar project; its home is checked here.
+        if (botHomeScheduleBotId(action) !== null)
+          return await this.executeBotHomePipelineAction(
+            activity,
+            action,
+            automationPipelinePackage,
+            executionContext,
+            identity,
+          );
         const { items } = await readAllSidebarItems();
         const workspace = items.find((item) => item.id === workspaceId);
         if (!workspace) throw new Error('Project not found.');
@@ -11998,6 +12940,7 @@ export class AutomationsService {
             this.surfaces.getMainWindow,
             {
               scheduledInputId: userMessageId,
+              scheduleId: activity.id,
               ...(gate
                 ? {
                     gate: {
@@ -12206,6 +13149,11 @@ export class AutomationsService {
           if (opencodeGeneration !== undefined)
             assertOpenCodeConnectionGeneration(opencodeGeneration);
           const botId = botIdForProjectId(action.workspaceId);
+          const beforeCommit = this.nativeDispatchCommitGuard(
+            currentActivities,
+            activity,
+          );
+          beforeCommit();
           await dispatchAutomationAction(
             botId
               ? {
@@ -12221,6 +13169,7 @@ export class AutomationsService {
             caller,
             {
               actionType: action.type,
+              beforeCommit,
               turnOverride,
               composition: {
                 fileReferences:
@@ -12252,6 +13201,11 @@ export class AutomationsService {
           if (opencodeGeneration !== undefined)
             assertOpenCodeConnectionGeneration(opencodeGeneration);
         }
+        const beforeCommit = this.nativeDispatchCommitGuard(
+          currentActivities,
+          activity,
+        );
+        beforeCommit();
         await sendWorktreeChatMessage(
           {
             projectId: action.workspaceId,
@@ -12269,6 +13223,7 @@ export class AutomationsService {
             initiationSource: 'automation',
             ...nativeBotModeOrigins,
             nativeAutomationRunInputId: sessionPromptUserMessageId,
+            nativeAutomationScheduleId: activity.id,
             ...(background ? { preserveActiveTab: true } : {}),
             automationName: activity.name,
             fileReferences:
@@ -12304,6 +13259,7 @@ export class AutomationsService {
             getWindow: this.surfaces.getMainWindow,
             ...(appAdvisorSurfaces ? { appAdvisorSurfaces } : {}),
             executionContext: executionContext ?? 'personal',
+            beforeCommit,
           },
         );
         return {
@@ -12404,6 +13360,85 @@ export class AutomationsService {
       ...(workEntryId ? { worktreeId: workEntryId } : {}),
       pipelineExecutionId,
     };
+  }
+
+  /**
+   * CAN-10644: run a Bot's own schedule in the Bot's home folder, as a Chat
+   * project's folder runs: directory-scoped, with no task, so its agent
+   * steps work and its `shared_artifact.republish` resolves there. The rules
+   * and the Bot's availability are checked again here, at the run.
+   *
+   * Its checks follow `executeCoworkPipelineAction` and
+   * `executeExistingCheckoutPipelineAction` (selection, target, background
+   * authorization, triggers, scope, start): a check added to those belongs
+   * here too.
+   */
+  private async executeBotHomePipelineAction(
+    activity: ScheduledActivity,
+    action: PipelineAutomationAction,
+    automationPipelinePackage:
+      | NonNullable<
+          Awaited<ReturnType<typeof resolveInstalledAutomationPipelinePackage>>
+        >
+      | undefined,
+    executionContext: string | undefined,
+    identity: AutomationRunIdentity,
+  ): Promise<NonNullable<ScheduledActivityRun['result']>> {
+    const cwd = await botHomeScheduleCwd({ ...activity, action }, true);
+    const workspaceId = pipelineAutomationWorkspaceId(action);
+    if (workspaceId === undefined)
+      throw new Error('Edit this schedule and choose where the workflow runs.');
+    const pipelineSelection = await this.resolvePipelineSelection(action, cwd);
+    const childRefusal = botHomeChildWorkflowRefusal(
+      pipelineSelection.pipeline,
+    );
+    if (childRefusal) throw new Error(childRefusal);
+    this.assertResolvedPipelineTarget(
+      { action, targetRequirement: activity.targetRequirement },
+      'cowork',
+      pipelineSelection.pipeline,
+    );
+    const childPipelineAuthorizations = await this.authorizeResolvedPipeline(
+      activity.id,
+      executionContext,
+      pipelineSelection,
+      cwd,
+      workspaceId,
+      pipelineExecutionPreferences(action),
+    );
+    this.assertRunnableTriggers(
+      pipelineSelection.pipeline,
+      activity.id,
+      identity,
+    );
+    if (
+      !executionContextSatisfies(
+        normalizePipelineScopes(
+          pipelineSelection.pipeline.scope,
+          'pipeline.scope',
+        ),
+        'directory',
+      )
+    )
+      throw new Error(
+        "Workflow requires a worktree and cannot run in a Bot's home folder.",
+      );
+    const pipelineExecutionId = await this.startAutomationPipeline({
+      action,
+      selection: pipelineSelection,
+      location: {
+        cwd,
+        projectId: workspaceId,
+        scope: 'directory',
+        target: { scope: 'directory', path: cwd },
+      },
+      executionContext,
+      childPipelineAuthorizations,
+      automationPipelinePackage,
+      identity,
+      activityId: activity.id,
+    });
+    return { projectId: workspaceId, pipelineExecutionId };
   }
 
   /**
@@ -12604,6 +13639,20 @@ export class AutomationsService {
       throw new Error(
         'The workflow changed since the binding was reviewed. Review it again.',
       );
+    // Target preparation, authorization and takeover validation all yield.
+    // A shared update can have put the schedule or workflow on hold during any of them.
+    // A failed rollback can also have saved it off: re-check that record here.
+    if (
+      (args.activityId !== undefined &&
+        isScheduleHeldFailClosed(args.activityId)) ||
+      (!selection.pipelineFilePath &&
+        isPipelineHeldFailClosed(action.pipelineId)) ||
+      isRollbackBlocked(
+        args.activityId !== undefined ? [args.activityId] : [],
+        selection.pipelineFilePath ? [] : [action.pipelineId],
+      )
+    )
+      throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
     const result = await startPipelineExecutionFromMain({
       pipeline: selection.pipeline,
       getWindow: this.surfaces.getMainWindow,
@@ -12796,6 +13845,20 @@ export class AutomationsService {
     if (!this.surfaces)
       throw new Error('Automations service is not configured.');
     const { action } = input;
+    if (action.pipelineSource !== 'bundled') {
+      await whenRollbackDisabledLoaded();
+      if (isPipelineHeldFailClosed(action.pipelineId))
+        throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+      if (
+        hasRollbackDisabledForPipeline(action.pipelineId) &&
+        isRollbackDisabledActive(
+          (await this.ensureFile()).activities,
+          [],
+          [action.pipelineId],
+        )
+      )
+        throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+    }
     const location = await this.webhookRunLocation(action);
     if (location === null)
       throw new Error("The binding's destination isn't on this computer.");
@@ -13572,10 +14635,27 @@ export class AutomationsService {
       );
       // Its watchers were told when it started its workflow.
       if (automationRunAwaitsWorkflow(hotRun)) {
-        if (activity) await this.applySettledRunResult(activity, terminalRun);
+        if (activity)
+          await this.applySettledWorkflowRun(
+            activity,
+            terminalRun,
+            reconciled.recentRuns,
+            ...(await archivedRefusal(activity, terminalRun)),
+          );
         continue;
       }
-      if (activity) this.applyRunResult(activity, terminalRun);
+      // A workflow run whose link never saved still settles as one, so a
+      // refusal for credits holds its schedule (CAN-5727).
+      if (activity) {
+        if (terminalRun.result?.pipelineExecutionId !== undefined)
+          await this.applySettledWorkflowRun(
+            activity,
+            terminalRun,
+            reconciled.recentRuns,
+            ...(await archivedRefusal(activity, terminalRun)),
+          );
+        else this.applyRunResult(activity, terminalRun);
+      }
       // The crash happened before the normal post-persist notification.
       const pending = this.workflowNotifications.get(terminalRun.id);
       if (pending === 'reported') continue;
@@ -13603,9 +14683,16 @@ export class AutomationsService {
   }
 
   private ensureFile(): Promise<AutomationsFile> {
-    if (this.file) return Promise.resolve(this.file);
+    if (this.file) {
+      if (isRollbackDisabledLoaded()) return Promise.resolve(this.file);
+      // CAN-9910: a run check reads the schedules a failed rollback saved off
+      // (for this data dir) before it sees the file.
+      return whenRollbackDisabledLoaded().then(() => this.ensureFile());
+    }
     if (this.loadingFile) return this.loadingFile;
     const loading = (async (): Promise<AutomationsFile> => {
+      // CAN-9910: the schedules a failed rollback saved off, before any run.
+      await whenRollbackDisabledLoaded();
       const file = await this.readFile();
       if (this.persistedScheduledMessageContributors === null) {
         this.persistedScheduledMessageContributors =
@@ -13912,8 +14999,11 @@ export class AutomationsService {
     } catch (error) {
       this.discardLiveState();
       if (
-        error instanceof CanopyOperationError &&
-        ['unavailable', 'conflict'].includes(error.payload.kind)
+        (error instanceof CanopyOperationError &&
+          ['unavailable', 'conflict'].includes(error.payload.kind)) ||
+        // CAN-5727: a saved execution read that may pass (see
+        // `loadSavedExecution`) settles again against fresh state.
+        isTransientReadError(error)
       )
         this.retrySettlementLater(key, retry);
       throw error;
@@ -14185,6 +15275,8 @@ export class AutomationsService {
 
       // The record stops firing here before the server can fire it.
       activity.executionLocation = 'cloud';
+      // CAN-5727: the cloud runs it now; this computer's hold no longer does.
+      delete activity.creditsHold;
       activity.cloudSchedule = {
         accountId,
         movedAt: new Date().toISOString(),
@@ -14636,6 +15728,47 @@ export class AutomationsService {
       await this.persistAndNotify(file);
       return { ok: true, activity: cloneActivity(activity) };
     });
+  }
+
+  /**
+   * CAN-5727: a saved workflow may no longer bill AI Credits (a model
+   * change, say), so the schedules that run it stop waiting for credits.
+   * Every save of a user pipeline calls it, whoever wrote it.
+   */
+  async endCreditsHoldsForPipeline(pipelineId: string): Promise<void> {
+    // Kept until the write below commits, so a failed one is tried again.
+    this.pendingCreditsHoldResets.add(pipelineId);
+    await this.enqueueMutation(async (): Promise<void> => {
+      const file = await this.ensureFile();
+      let changed = false;
+      for (const activity of file.activities)
+        if (
+          activity.action.type === 'worktree_pipeline' &&
+          activity.action.pipelineId === pipelineId &&
+          endCreditsHold(activity, file.recentRuns)
+        )
+          changed = true;
+      try {
+        if (changed) await this.persistAndNotify(file);
+      } catch (error) {
+        // Reload what was saved; the next due pass tries again.
+        this.discardLiveState();
+        throw error;
+      }
+      this.pendingCreditsHoldResets.delete(pipelineId);
+    });
+  }
+
+  /** Try again the workflow saves whose credits holds haven't ended yet. */
+  private async retryCreditsHoldResets(): Promise<void> {
+    for (const pipelineId of Array.from(this.pendingCreditsHoldResets))
+      await this.endCreditsHoldsForPipeline(pipelineId).catch(
+        (error: unknown) =>
+          logMainProcessError(
+            "Failed to end a saved workflow's credits holds",
+            error,
+          ),
+      );
   }
 
   /**

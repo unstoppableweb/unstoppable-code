@@ -53,9 +53,12 @@ import {
 } from './pipeline-local-metadata-store';
 import {
   copyPackageInstall,
+  flushPendingPipelinePackageDetaches,
   listPackageInstalls,
   removePackageInstall,
 } from './pipeline-package-service';
+import { bindPipelinePackageRetirementInStore } from './pipeline-package-install-store';
+import { getDataDir } from '../lib/paths';
 import { pipelineResourceContextEnabled } from './resource-lanes';
 import { assertStoredPipelineContext } from './pipeline-install-context';
 
@@ -283,26 +286,63 @@ async function applyEffects(
     clearDefinitionOwnerInFlight(definitionId);
   switch (action.op) {
     case 'upsert':
+      if (action.phase === 'beforeCommit') {
+        if (
+          action.ownerKey !== undefined &&
+          !pendingCompensation(action.ownerKey, definitionId, action.op)
+        )
+          await bindPipelinePackageRetirementInStore(
+            getDataDir(),
+            definitionId,
+            { op: 'upsert', ownerKey: action.ownerKey },
+          );
+        return;
+      }
       if (action.phase !== 'afterCommit') return;
       if (takeCompensationEffects(action.ownerKey, definitionId, action.op))
         notifyDesktopInventoryChanged(['pipelines']);
-      else applyUserPipelineSaveEffects(definitionId);
+      else {
+        const replay =
+          action.ownerKey !== undefined
+            ? ({ op: 'upsert', ownerKey: action.ownerKey } as const)
+            : undefined;
+        await applyUserPipelineSaveEffects(definitionId, replay);
+      }
       return;
     case 'import':
       if (action.phase === 'afterCommit')
         notifyDesktopInventoryChanged(['pipelines']);
       return;
     case 'delete':
+      if (action.phase === 'beforeCommit') {
+        if (
+          action.ownerKey !== undefined &&
+          !pendingCompensation(action.ownerKey, definitionId, action.op)
+        )
+          await bindPipelinePackageRetirementInStore(
+            getDataDir(),
+            definitionId,
+            { op: 'delete', ownerKey: action.ownerKey },
+          );
+        return;
+      }
       if (action.phase !== 'afterCommit') return;
       if (takeCompensationEffects(action.ownerKey, definitionId, action.op))
         notifyDesktopInventoryChanged(['pipelines']);
-      else await applyUserPipelineDeleteEffects(definitionId);
+      else {
+        const replay =
+          action.ownerKey !== undefined
+            ? ({ op: 'delete', ownerKey: action.ownerKey } as const)
+            : undefined;
+        await applyUserPipelineDeleteEffects(definitionId, replay);
+      }
       return;
     case 'duplicate':
       // A copy refused before its commit leaves no package install.
       if (action.phase === 'rollback') {
-        if (readDefinitionPresence(definitionId) === 'absent')
-          await removePackageInstall(definitionId);
+        const observed = await packageInstallOf(definitionId);
+        if (observed && readDefinitionPresence(definitionId) === 'absent')
+          await removePackageInstall(definitionId, observed);
         return;
       }
       if (action.phase === 'beforeCommit' && action.origin) {
@@ -446,13 +486,17 @@ export async function reconcileDaemonDefinitionOwnerState(
     return presence === 'absent';
   };
 
+  // Drain durable pending-detach markers from edits/deletes whose daemon
+  // removal did not complete before an outage or desktop restart (CAN-9910).
+  await flushPendingPipelinePackageDetaches(signal, open);
+
   for (const install of await listPackageInstalls()) {
     const id = install.localPipelineId;
     if (open.has(id)) continue;
     if (absent(id)) {
       // A bundled definition keeps its install; a user copy shadows it.
       if (getStoredPipelineIndexEntry(id, 'bundled') === null)
-        await removePackageInstall(id);
+        await removePackageInstall(id, install);
       continue;
     }
     if (unreadable.has(id)) continue;
@@ -463,11 +507,13 @@ export async function reconcileDaemonDefinitionOwnerState(
       hashPipelinePackageYaml(text.data) !== install.pipelineContentHash
     ) {
       signal.throwIfAborted();
-      await removePackageInstall(id);
+      await removePackageInstall(id, install);
     }
   }
 
-  for (const id of userPipelineLocalMetadataIds() ?? []) {
+  const metadataIds = await userPipelineLocalMetadataIds();
+  if (metadataIds === null) throw new Error('Workflow owners are unreadable.');
+  for (const id of metadataIds) {
     if (
       !isDefinitionOwnerInFlight(id) &&
       absent(id) &&
@@ -587,7 +633,7 @@ async function finishCopy(
     );
   }
   if (!holdsPinnedBytes(origin.definitionId, record.pipelineContentHash)) {
-    await removePackageInstall(definitionId);
+    await removePackageInstall(definitionId, record);
     throw new PipelineDefinitionSourceError(
       'core.pipeline.sourceUnavailable',
       PACKAGE_MOVED,

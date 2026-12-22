@@ -122,6 +122,12 @@ export function registerSkillStoreHostSuite(): void {
               join(src, '__tests__/catalog-skill-store-writes-suite.ts'),
               join(src, '__tests__/catalog-marketplace-suite.ts'),
             ],
+            // CAN-9911 L5: the Collection install suite drives the real
+            // composed skill bundle (rollback, reuse and claim cases).
+            [
+              join(src, '__tests__/catalog-collection-entries-suite.ts'),
+              join(src, '__tests__/daemon-catalog.test.ts'),
+            ],
           ]),
         ),
       ).toEqual([]);

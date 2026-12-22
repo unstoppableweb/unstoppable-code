@@ -25,9 +25,9 @@ import {
 } from '../lib/workspace-context-service';
 import { normalizeAccountMcpSelections } from '../mcp/account-catalog';
 import { resolveCachedConnectorScope } from '../plugins/connector-scope';
-import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
+import { readInstalledOverlayInDaemon } from '../lib/daemon-organization-layer-route';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
-import { cachedOrganizationLayerForWorkspace } from '../organization-capabilities/service';
+import { observeOrganizationLayer } from '../organization-capabilities/service';
 import { disabledInstalledItemIntentKeys } from './disabled-installed-item-intents';
 
 const VALID_COLLECTION_ID = /^[a-f0-9-]+$/;
@@ -161,33 +161,23 @@ export async function scopePluginSelections(
     ) {
       return undefined;
     }
-    const organizationResult = await cachedOrganizationLayerForWorkspace(
+    // A changed owner, lost grant or failed verification excludes this
+    // project's entire layer. Other projects can still contribute.
+    observeOrganizationLayer(projectId, workspaceScope);
+    const overlay = await readInstalledOverlayInDaemon(
       projectId,
       workspaceScope,
-    ).then(
-      (organization) => ({ verified: true as const, organization }),
-      () => ({ verified: false as const }),
-    );
-    // A transport failure does not prove that locally saved project defaults
-    // still belong to the signed-in account. Keep healthy projects, but omit
-    // this project's entire unverified layer.
-    if (!organizationResult.verified) return undefined;
-    const { organization } = organizationResult;
-    // A live refusal invalidates the locally saved defaults as a status source.
-    if (organization === null) return undefined;
-    const { selections } = await resolveEffectiveChatPluginContext(
-      undefined,
-      target,
-      { chatTombstones: {}, inheritsProjectDefaults: true },
-      { preferences, global, workspaceScope, organization },
-    );
+      global,
+    ).catch(() => null);
+    if (!overlay) return undefined;
+    const { selections, allowed } = overlay;
     return withOnlyAllowedOrganizationRefs(
       await withCollectionMcpSelections(
         selections,
         disabledCollectionKeys,
         readCollectionMcpRefs,
       ),
-      organization?.allowed,
+      allowed,
     ).selections;
   });
   // Collect the project refs first so union deduplication runs once, even

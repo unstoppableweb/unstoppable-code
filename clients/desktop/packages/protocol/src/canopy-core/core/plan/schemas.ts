@@ -184,6 +184,41 @@ export const PlanGetResultSchema = z.strictObject({
   plan: PlanRecordSchema.nullable(),
 });
 
+const planFileRef = z.strictObject({
+  scope: PlanScopeSchema,
+  planId: scopeId,
+});
+export const PlanFileVisibilityParamsSchema = planFileRef.extend({
+  cursor: CanopyStreamCursorSchema.optional(),
+});
+export type PlanFileVisibilityParams = z.output<
+  typeof PlanFileVisibilityParamsSchema
+>;
+
+const planFileHash = z.string().regex(/^[a-f0-9]{64}$/);
+export const PlanFileCheckParamsSchema = planFileRef.extend({
+  phase: z.enum(['observe', 'refresh']),
+  fileHash: planFileHash,
+  baselineHash: planFileHash.nullable(),
+  activeTurns: z.number().int().nonnegative(),
+});
+export type PlanFileCheckParams = z.output<typeof PlanFileCheckParamsSchema>;
+
+export const PlanFileCheckResultSchema = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('ignore') }),
+  z.strictObject({ action: z.literal('park') }),
+  z.strictObject({ action: z.literal('baseline') }),
+  z.strictObject({
+    action: z.literal('debounce'),
+    delayMs: z.number().int().positive(),
+  }),
+  z.strictObject({
+    action: z.literal('apply'),
+    expectedRevision: z.number().int().positive(),
+  }),
+]);
+export type PlanFileCheckResult = z.output<typeof PlanFileCheckResultSchema>;
+
 export const PlanCreateParamsSchema = z.strictObject({
   scope: PlanScopeSchema,
   source: PlanSourceSchema,
@@ -268,6 +303,9 @@ export const PlanDiagramGenerateParamsSchema = z.strictObject({
     .optional(),
   initiationSource: PlanInitiationSourceSchema.optional(),
 });
+export type PlanDiagramGenerateParams = z.output<
+  typeof PlanDiagramGenerateParamsSchema
+>;
 
 export const PLAN_DIAGRAM_GENERATE_STATUSES = [
   'started',
@@ -288,6 +326,9 @@ export const PlanDiagramGenerateResultSchema = z.strictObject({
    */
   revision: z.number().int().min(1).optional(),
 });
+export type PlanDiagramGenerateResult = z.output<
+  typeof PlanDiagramGenerateResultSchema
+>;
 
 // --- Detected plans (decision P1: their own operations) ---------------------
 

@@ -18,6 +18,7 @@ import {
   historicalSecureDataDir,
   resolveSecureDataDir,
   resolveLegacyCredentialPaths,
+  resolveLegacyDataRootFilePaths,
   resolveLegacyPatPaths,
   type BrandSecureDirectoryNames,
 } from '@canopy/core-runtime/node/secure-data-dir';
@@ -440,6 +441,22 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       environment: process.env,
       fileName: 'linear-token.enc',
     }),
+    // CAN-10597: main reads the gateway key file from its secure folder,
+    // then the data root; the device gateway's from the secure folder only.
+    legacyModelGatewayPaths: resolveLegacyDataRootFilePaths({
+      dataRoot: options.dataRoot,
+      environment: process.env,
+      fileName: 'model-gateway-credentials.json',
+    }),
+    legacyLocalModelGatewayPaths: [
+      join(
+        resolveSecureDataDir({
+          dataRoot: options.dataRoot,
+          environment: process.env,
+        }).path,
+        'local-model-gateway.json',
+      ),
+    ],
     githubCredentialIdentity: buildIdentity,
     // Taken after the handoff consumed its marker, so Git children never see it.
     environment: { ...process.env },

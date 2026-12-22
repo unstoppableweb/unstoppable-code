@@ -15,6 +15,8 @@ import {
   defineCanopyStreamRegistry,
 } from '../../definitions';
 import {
+  BotToolCheckParamsSchema,
+  BotToolCheckResultSchema,
   BotApprovalAnswerParamsSchema,
   BotApprovalAnswerResultSchema,
   BotApprovalClaimParamsSchema,
@@ -67,8 +69,12 @@ import {
   BotSetPinsParamsSchema,
   BotSettingsGetParamsSchema,
   BotSettingsGetResultSchema,
+  BotTriggersGetParamsSchema,
+  BotTriggersGetResultSchema,
   BotSettingsSaveParamsSchema,
   BotSettingsSaveResultSchema,
+  BotSetupPinsParamsSchema,
+  BotSetupPinsResultSchema,
   BotSharedUpdateApplyParamsSchema,
   BotSharedUpdateApplyResultSchema,
   BotSharedUpdateDismissParamsSchema,
@@ -92,6 +98,14 @@ import {
   BotUnarchiveParamsSchema,
   BotUpdateParamsSchema,
 } from './schemas';
+import {
+  BotSuggestionClaimParamsSchema,
+  BotSuggestionClaimResultSchema,
+  BotWorkApplyParamsSchema,
+  BotWorkApplyResultSchema,
+  BotWorkListParamsSchema,
+  BotWorkListResultSchema,
+} from './work';
 
 export const BOT_GRANTS = {
   read: 'core.bots.read',
@@ -135,6 +149,12 @@ export const BOT_GRANTS = {
    * the CLI.
    */
   shareWrite: 'core.bots.share.write',
+  /**
+   * A Bot's work record, through `core.bots.work.apply`, and its unprompted
+   * suggestions, through `core.bots.suggestions.claim`. Only the desktop
+   * owner holds it; it sets who made each change (the Bot or the person).
+   */
+  workWrite: 'core.bots.work.write',
 } as const;
 
 export const BotOperationErrorDetailsSchema = z.strictObject({
@@ -348,6 +368,21 @@ export const BotEventsEndSchema = CanopyStreamEndSchema.extend({
   error: BotQueryErrorSchema.nullable(),
 });
 
+/** Owner-only. This read is never installed in the in-process dispatcher. */
+export const BOT_SETUP_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
+  'core.bots.setup.pins': defineCanopyQuery({
+    plane: 'core',
+    domain: 'bots',
+    version: 1,
+    placement: 'core-only',
+    params: BotSetupPinsParamsSchema,
+    result: BotSetupPinsResultSchema,
+    error: BotQueryErrorSchema,
+    idempotency: 'inherent',
+    requiredGrants: [BOT_GRANTS.read],
+  }),
+});
+
 export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.bots.list': defineCanopyQuery({
     plane: 'core',
@@ -432,7 +467,8 @@ export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.bots.settings.get': defineCanopyQuery({
     plane: 'core',
     domain: 'bots',
-    version: 10,
+    // 11: the check-in settings (checkIns, activeHours, suggestionsPerDay).
+    version: 11,
     placement: 'core-only',
     params: BotSettingsGetParamsSchema,
     result: BotSettingsGetResultSchema,
@@ -440,10 +476,21 @@ export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     idempotency: 'inherent',
     requiredGrants: [BOT_GRANTS.read],
   }),
+  'core.bots.triggers.get': defineCanopyQuery({
+    plane: 'core',
+    domain: 'bots',
+    version: 1,
+    placement: 'core-only',
+    params: BotTriggersGetParamsSchema,
+    result: BotTriggersGetResultSchema,
+    error: BotSettingsQueryErrorSchema,
+    idempotency: 'inherent',
+    requiredGrants: [BOT_GRANTS.read],
+  }),
   'core.bots.proposals.get': defineCanopyQuery({
     plane: 'core',
     domain: 'bots',
-    version: 5,
+    version: 6,
     placement: 'core-only',
     params: BotProposalGetParamsSchema,
     result: BotProposalGetResultSchema,
@@ -504,6 +551,12 @@ export const BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
  * still applies a Bot's "Don't ask again" choices without a card.
  */
 export const CORE_BOTS_PROPOSALS_SCHEMA_REVISION = 5;
+
+/**
+ * CAN-10681: a daemon that advertises this for `core.bots.create` stores
+ * `ownerScope`. Main sends it to no other build's daemon.
+ */
+export const CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION = 1;
 
 export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
   'core',
@@ -624,7 +677,8 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     'core.bots.settings.save': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
-      version: 11,
+      // 12: the checkIns, activeHours and suggestionsPerDay kinds.
+      version: 12,
       placement: 'core-only',
       params: BotSettingsSaveParamsSchema,
       result: BotSettingsSaveResultSchema,
@@ -746,7 +800,7 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     'core.bots.proposals.answer': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
-      version: 5,
+      version: 6,
       placement: 'core-only',
       params: BotProposalAnswerParamsSchema,
       result: BotProposalAnswerResultSchema,
@@ -851,6 +905,17 @@ export const BOT_APPROVAL_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
 
 export const BOT_APPROVAL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    'core.bots.approvals.checkTool': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'bots',
+      version: 1,
+      placement: 'core-only',
+      params: BotToolCheckParamsSchema,
+      result: BotToolCheckResultSchema,
+      error: BotApprovalInstructionErrorSchema,
+      idempotency: 'none',
+      requiredGrants: [BOT_GRANTS.write],
+    }),
     'core.bots.approvals.resolve': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
@@ -886,6 +951,95 @@ export const BOT_APPROVAL_INSTRUCTION_DEFINITIONS =
       requiredGrants: [BOT_GRANTS.write],
     }),
   });
+
+/**
+ * Why a `core.bots.work.*` call failed. `outcomeUnknown`: a write whose
+ * rename may have landed.
+ */
+const BotWorkErrorDetailsSchema = z.strictObject({
+  reason: z.enum([
+    'experiment_off',
+    'unknown_bot',
+    'storage_failed',
+    'item_not_found',
+    'revision_conflict',
+    'item_limit',
+    'invalid_change',
+    'not_allowed',
+    'text_secret',
+  ]),
+  outcomeUnknown: z.boolean().optional(),
+});
+const botWorkErrorCodes = z.enum([
+  'core.bots.unavailable',
+  'core.bots.notFound',
+  'core.bots.storageFailed',
+  'core.bots.revisionConflict',
+  'core.bots.invalidInput',
+  'core.bots.workRefused',
+]);
+
+export const BotWorkQueryErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: botWorkErrorCodes.optional(),
+  details: BotWorkErrorDetailsSchema.optional(),
+  retry: CanopyQueryRetryDirectiveSchema,
+});
+
+export const BotWorkInstructionErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: botWorkErrorCodes.optional(),
+  details: BotWorkErrorDetailsSchema.optional(),
+  retry: CanopyKeyedRetryDirectiveSchema,
+});
+
+/**
+ * A Bot's work record, served by `core-daemon` alone, the record's only
+ * writer. Kept outside `BOT_QUERY_DEFINITIONS` and
+ * `BOT_INSTRUCTION_DEFINITIONS` so Electron main's in-process dispatcher
+ * never registers them: a daemon failure is a typed failure, never a write
+ * from main.
+ */
+export const BOT_WORK_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
+  'core.bots.work.list': defineCanopyQuery({
+    plane: 'core',
+    domain: 'bots',
+    version: 1,
+    placement: 'core-only',
+    params: BotWorkListParamsSchema,
+    result: BotWorkListResultSchema,
+    error: BotWorkQueryErrorSchema,
+    idempotency: 'inherent',
+    requiredGrants: [BOT_GRANTS.read],
+  }),
+});
+
+export const BOT_WORK_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
+  'core',
+  {
+    'core.bots.work.apply': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'bots',
+      version: 1,
+      placement: 'core-only',
+      params: BotWorkApplyParamsSchema,
+      result: BotWorkApplyResultSchema,
+      error: BotWorkInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [BOT_GRANTS.workWrite],
+    }),
+    // Whether one unprompted suggestion may be sent now; a grant is recorded.
+    'core.bots.suggestions.claim': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'bots',
+      version: 1,
+      placement: 'core-only',
+      params: BotSuggestionClaimParamsSchema,
+      result: BotSuggestionClaimResultSchema,
+      error: BotWorkInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [BOT_GRANTS.workWrite],
+    }),
+  },
+);
 
 export const BOT_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {
   'core.bots.events': defineCanopyStream({

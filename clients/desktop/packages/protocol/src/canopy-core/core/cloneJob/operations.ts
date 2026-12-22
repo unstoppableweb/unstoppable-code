@@ -27,6 +27,7 @@ export const CORE_CLONE_JOB_GRANTS = {
 } as const;
 
 export const CORE_CLONE_JOB_ERROR_CODES = [
+  'core.cloneJob.alreadyRunning',
   'core.cloneJob.daemonUnavailable',
 ] as const;
 
@@ -42,6 +43,17 @@ const CoreCloneJobInstructionErrorSchema = inherentOperationErrorSchema(
 );
 
 export const CORE_CLONE_JOB_LIST_MAX = 200;
+
+export const CoreCloneJobProgressPhaseSchema = z.enum([
+  'counting',
+  'compressing',
+  'receiving',
+  'resolving',
+  'checkout',
+]);
+export type CoreCloneJobProgressPhase = z.output<
+  typeof CoreCloneJobProgressPhaseSchema
+>;
 
 export const CoreCloneJobPhaseSchema = z.enum([
   'starting',
@@ -64,9 +76,9 @@ export type CoreCloneJobStatus = z.output<typeof CoreCloneJobStatusSchema>;
 
 /**
  * In-memory snapshot of an Add-project clone job owned by core-daemon
- * (`clone-jobs:*`, CAN-9912; desktop wiring follows #14696/#14443). Served
- * exclusively to the launching desktop's proven peer; remote controllers
- * receive the credential- and path-free `PortableCloneJob` projection.
+ * (`clone-jobs:*`, CAN-9912). Served exclusively to the launching desktop's
+ * proven peer; remote controllers receive the credential- and path-free
+ * `PortableCloneJob` projection.
  */
 export const CoreCloneJobSnapshotSchema = z.strictObject({
   id: jobId,
@@ -149,6 +161,69 @@ export type CoreCloneJobDismissResult = z.output<
   typeof CoreCloneJobDismissResultSchema
 >;
 
+export const CoreCloneJobReportParamsSchema = z.discriminatedUnion('event', [
+  z.strictObject({
+    event: z.literal('start'),
+    jobId,
+    remoteUrl: z.string().max(4096),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('destination'),
+    jobId,
+    destinationPath: z.string().min(1).max(4096),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('progress'),
+    jobId,
+    phase: CoreCloneJobProgressPhaseSchema,
+    percent: z.number().min(0).max(100).nullable(),
+    processed: z.number().int().nonnegative().nullable(),
+    total: z.number().int().nonnegative().nullable(),
+    received: z.string().max(128).nullable(),
+    throughput: z.string().max(128).nullable(),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('finishing'),
+    jobId,
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('succeed'),
+    jobId,
+    workspaceId: z.string().min(1).max(512),
+    workspaceName: z.string().max(1024),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('cancel_settled'),
+    jobId,
+    cleanupError: z.string().max(8192).optional(),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+  z.strictObject({
+    event: z.literal('fail'),
+    jobId,
+    error: z.string().max(8192),
+    _meta: CanopyRequestMetadataSchema.optional(),
+  }),
+]);
+export type CoreCloneJobReportParams = z.output<
+  typeof CoreCloneJobReportParamsSchema
+>;
+
+export const CoreCloneJobReportResultSchema = z.strictObject({
+  accepted: z.boolean(),
+  status: CoreCloneJobStatusSchema.nullable(),
+  background: z.boolean(),
+  cancelRequested: z.boolean(),
+});
+export type CoreCloneJobReportResult = z.output<
+  typeof CoreCloneJobReportResultSchema
+>;
+
 export const CoreCloneJobEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -217,6 +292,13 @@ export const CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CLONE_JOB_GRANTS.write],
       params: CoreCloneJobDismissParamsSchema,
       result: CoreCloneJobDismissResultSchema,
+      error: CoreCloneJobInstructionErrorSchema,
+    }),
+    'core.cloneJob.report': defineCanopyInstruction({
+      ...common,
+      requiredGrants: [CORE_CLONE_JOB_GRANTS.write],
+      params: CoreCloneJobReportParamsSchema,
+      result: CoreCloneJobReportResultSchema,
       error: CoreCloneJobInstructionErrorSchema,
     }),
   });

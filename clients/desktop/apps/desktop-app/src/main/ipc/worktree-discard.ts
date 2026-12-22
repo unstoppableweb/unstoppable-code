@@ -19,10 +19,13 @@ import {
   type WorktreeDiscardRequest,
   type WorktreeDiscardResult,
 } from '@canopy/desktop-shared/types';
-import { describeProjectDeletionDiscard } from '../lib/project-deletion-discard';
+import {
+  describeProjectDeletionDiscardThroughDaemon,
+  describeWorktreeDiscardThroughDaemon,
+} from '../lib/daemon-worktree-discard-route';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { validateId } from '../lib/validation';
-import { describeWorktreeDiscard } from '../lib/worktree-discard';
+import { withDiscardRecoveryDiagnosis } from '../lib/worktree-discard';
 import { discardWorktreeFromInterface } from '../lib/worktree-discard-interface';
 import { registerIpcHandler } from './register';
 
@@ -103,19 +106,32 @@ export function registerWorktreeDiscardHandlers(runtime: {
         request.recovery === undefined
           ? undefined
           : WorktreeRecoveryRequestSchema.parse(request.recovery);
-      const options = {
-        ...(request.retainedArchives === true
-          ? { retainedArchives: true }
-          : {}),
-        ...(recovery ? { recovery } : {}),
-      };
-      return Object.keys(options).length > 0
-        ? describeWorktreeDiscard(
+      const description = describeWorktreeDiscardThroughDaemon(
+        request.projectId,
+        request.worktreeId,
+        {
+          ...(request.retainedArchives === true
+            ? { retainedArchives: true }
+            : {}),
+          ...(recovery?.operationId !== undefined &&
+          recovery.expectedCreatedAt !== null
+            ? {
+                review: {
+                  operationId: recovery.operationId,
+                  expectedCreatedAt: recovery.expectedCreatedAt,
+                },
+              }
+            : {}),
+        },
+      );
+      return recovery
+        ? withDiscardRecoveryDiagnosis(
             request.projectId,
             request.worktreeId,
-            options,
+            recovery,
+            description,
           )
-        : describeWorktreeDiscard(request.projectId, request.worktreeId);
+        : description;
     },
   );
 
@@ -142,7 +158,7 @@ export function registerWorktreeDiscardHandlers(runtime: {
     },
   );
 
-  // CAN-5337: read-only; each item is discarded through the channel above.
+  // CAN-5337 / CAN-9912: read-only on core-daemon; each item is discarded through the channel above.
   registerIpcHandler(
     IPC_CHANNELS.workspaceDeleteDiscardDescribe,
     async (
@@ -152,10 +168,10 @@ export function registerWorktreeDiscardHandlers(runtime: {
       validateId(request.workspaceId, 'workspaceId');
       assertWritableScope(request.workspaceId);
       return request.retainedArchives === true
-        ? describeProjectDeletionDiscard(request.workspaceId, {
+        ? describeProjectDeletionDiscardThroughDaemon(request.workspaceId, {
             retainedArchives: true,
           })
-        : describeProjectDeletionDiscard(request.workspaceId);
+        : describeProjectDeletionDiscardThroughDaemon(request.workspaceId);
     },
   );
 }

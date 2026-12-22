@@ -32,7 +32,9 @@ import {
   computeDistributionTimeseries,
   computeMetricsView,
   computeTabSummary,
+  createAuditEventsStreamHandler,
   getRetentionCutoffTime,
+  PublishedAuditFeed,
   isAuditFileInsideWindow,
   isStartedAtInsideRange,
   isUsageEventInsideRange,
@@ -48,7 +50,9 @@ import {
   type StatisticsEvent,
 } from '@canopy/core-runtime/observability';
 import {
+  CORE_OBSERVABILITY_AUDIT_FEED_INSTRUCTIONS,
   CORE_OBSERVABILITY_GRANTS,
+  CORE_OBSERVABILITY_STREAMS,
   CORE_QUERY_DEFINITIONS,
   type ObservabilitySummaryGetParams,
   type ObservabilitySummaryGetResult,
@@ -83,11 +87,21 @@ import type {
  * Vault-verified transcript availability and current worktree owners onto them
  * and applies workflow scope isolation (`withWorkflowScopeAccess`); it serves
  * the overview itself while it holds running or unflushed rows.
+ *
+ * The daemon owns the audit events feed (`core.observability.audit.events`).
+ * Electron main writes the audit store and publishes each change it applies,
+ * running and unflushed rows included, with
+ * `core.observability.audit.publish`; the daemon holds the published overview,
+ * journals the changes and serves every stream. Main never calls back.
  */
 
-/** The grants a daemon client needs for observability usage and tab summary reads. */
+/**
+ * The grants the launching desktop's proven peer holds: the observability
+ * reads above and the audit events stream, and publishing its audit changes.
+ */
 export const CORE_OBSERVABILITY_READ_CALLER_GRANTS = [
   CORE_OBSERVABILITY_GRANTS.read,
+  CORE_OBSERVABILITY_GRANTS.auditPublish,
 ] as const;
 
 const DEFAULT_AUDIT_RETENTION_DAYS = 7;
@@ -784,10 +798,17 @@ async function readWorktreeTranscript(
   }
 }
 
-/** `core.observability.audit.list`, `core.observability.usage.query` and `core.observability.summary.get` (overview and tab) over the daemon's host. */
+/**
+ * `core.observability.audit.list`, `core.observability.usage.query` and
+ * `core.observability.summary.get` (overview and tab) over the daemon's host,
+ * and the audit events feed: `core.observability.audit.publish` from the
+ * ingest host and the `core.observability.audit.events` stream it feeds.
+ */
 export function createCoreObservabilityReadModule(
   host: DaemonObservabilityReadHost,
+  feed: PublishedAuditFeed = new PublishedAuditFeed(),
 ): RuntimeModule {
+  const auditEvents = createAuditEventsStreamHandler(feed);
   return defineRuntimeModule({
     name: 'core.observability.read',
     plane: 'core',
@@ -802,8 +823,8 @@ export function createCoreObservabilityReadModule(
         'core.observability.summary.get':
           CORE_QUERY_DEFINITIONS['core.observability.summary.get'],
       },
-      instructions: {},
-      streams: {},
+      instructions: CORE_OBSERVABILITY_AUDIT_FEED_INSTRUCTIONS,
+      streams: CORE_OBSERVABILITY_STREAMS,
     },
     handlers: {
       queries: {
@@ -816,8 +837,18 @@ export function createCoreObservabilityReadModule(
         'core.observability.summary.get': (params, context) =>
           readDaemonObservabilitySummaryGet(host, params, context.signal),
       },
-      instructions: {},
-      streams: {},
+      instructions: {
+        'core.observability.audit.publish': (params) => ({
+          applied: feed.publish(params),
+        }),
+      },
+      streams: {
+        // No stream opens before the ingest host's first overview arrives.
+        'core.observability.audit.events': async (params, context, sink) => {
+          feed.assertReady();
+          return auditEvents(params, context, sink);
+        },
+      },
     },
   });
 }

@@ -82,6 +82,7 @@ import type {
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { CuratedAutomationDetail } from '@canopy/protocol/automation-catalog';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonCloudAccount } from '@canopy/core-runtime/node/cloud-account/activation';
+import { PipelineSharedInstallPinSchema } from '@canopy/protocol/canopy-core';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import type {
   ListCuratedAutomationsRequest,
@@ -141,6 +142,7 @@ import { automationManageDaemon } from '../automations/daemon-automation-manage-
 import {
   automationManageOwnerFailure,
   takeAutomationManageCaller,
+  toAutomationCapabilityPackageAnswer,
   toAutomationManageAnswer,
 } from '../automations/automation-manage-route-core';
 import {
@@ -256,6 +258,18 @@ function validateUpdateRequest(request: unknown): string | null {
   }
   if (request.enabled !== undefined && typeof request.enabled !== 'boolean') {
     return 'Automation enabled must be a boolean.';
+  }
+  if (
+    request.reviewedRevision !== undefined &&
+    typeof request.reviewedRevision !== 'string'
+  ) {
+    return 'Automation reviewed revision must be a string.';
+  }
+  if (
+    request.reviewedWorkflowText !== undefined &&
+    typeof request.reviewedWorkflowText !== 'string'
+  ) {
+    return 'Automation reviewed workflow text must be a string.';
   }
   if (request.schedule !== undefined) {
     const scheduleError = validateAutomationTrigger(request.schedule);
@@ -645,6 +659,110 @@ function isAutomationCreateRequest(
   return validateCreateRequest(request) === null;
 }
 
+function isInstallSharedRequest(
+  request: unknown,
+): request is InstallSharedAutomationRequest {
+  return validateInstallSharedRequest(request) === null;
+}
+
+const CAPABILITY_PACKAGE_SOURCES: ReadonlySet<unknown> = new Set([
+  undefined,
+  'shared',
+  'public',
+  'curated',
+]);
+
+/**
+ * CAN-9910 (W622): a capability package install stage as the daemon carried
+ * it: Stage A (or its preview) names the package, Stage B also names its
+ * automation, and a removal only the automation.
+ */
+function isCapabilityPackageInstallRequest(
+  request: unknown,
+): request is InstallAutomationCapabilityPackageRequest {
+  if (!isRecord(request)) return false;
+  if (request.remove === true)
+    return (
+      typeof request.localAutomationId === 'string' &&
+      request.stage === undefined
+    );
+  const names =
+    typeof request.remoteId === 'string' &&
+    isRecord(request.packageRef) &&
+    CAPABILITY_PACKAGE_SOURCES.has(request.source) &&
+    (request.publicShare === undefined ||
+      typeof request.publicShare === 'boolean');
+  if (request.stage === 'pipelines' || request.stage === 'pipelines-preview')
+    return (
+      names &&
+      (request.existingPipelines === undefined ||
+        Array.isArray(request.existingPipelines))
+    );
+  return (
+    names &&
+    request.stage === undefined &&
+    (request.remove === undefined || request.remove === false) &&
+    typeof request.localAutomationId === 'string' &&
+    (request.localContentHash === undefined ||
+      typeof request.localContentHash === 'string')
+  );
+}
+
+/**
+ * A capability package install stage's work in main (CAN-9910 W622): what
+ * the IPC handler did before the daemon admitted it. The account check for
+ * a curated package runs in the handler, before the request is sent.
+ */
+async function installCapabilityPackageStage(
+  service: ReturnType<typeof getAutomationsService>,
+  request: InstallAutomationCapabilityPackageRequest,
+): Promise<
+  | InstallAutomationPipelinesResponse
+  | PreviewAutomationPipelinesResponse
+  | undefined
+> {
+  // Stage A: materialize the package's pipelines before the automation
+  // exists; its preview is the update review's dry run. Stage B (below)
+  // records the automation-owner install.
+  if (request.stage === 'pipelines' || request.stage === 'pipelines-preview') {
+    // Each installed copy keeps its own pipelines.
+    const options = {
+      recordedPipelineIds: pipelinesRecordedByAutomations(
+        (await service.list()).activities,
+      ),
+    };
+    return request.stage === 'pipelines'
+      ? installAutomationPipelines(request, options)
+      : previewAutomationPipelines(request, options);
+  }
+  validateId(request.localAutomationId, 'automation id');
+  if (request.remove === true) {
+    await removeAutomationCapabilityPackageInstall(request.localAutomationId);
+    return undefined;
+  }
+  await installAutomationCapabilityPackage(request);
+  return undefined;
+}
+
+/** The pin a review approval names, or the action check's own refusal. */
+function approvalPinError(installPin: unknown): string | null {
+  return validateAutomationAction({
+    type: 'worktree_pipeline',
+    workspaceId: 'review',
+    pipelineId: 'review',
+    pipelineSource: 'shared',
+    sharedPipeline: {
+      serverId: 'canopy-cloud',
+      remoteId: 'review',
+      installPin,
+    },
+  });
+}
+
+/** Every pin the action check accepts, but strict; a missing pin refuses. */
+const INVALID_APPROVAL_PIN =
+  'Worktree pipeline action sharedPipeline.installPin must be a valid pipeline install pin.';
+
 /**
  * CAN-9910 (W611): main's side of `core.automation.manage.*`. core-daemon
  * admitted the request against its automation store at `revision`, and
@@ -754,6 +872,55 @@ function automationManageOwner(
         } catch (error) {
           return { ok: false, error: errorMessage(error) };
         }
+      }
+      // CAN-9910 (W622): the install dialog's one step (CAN-8147).
+      case 'installShared': {
+        const caller = takeAutomationManageCaller(
+          'installShared',
+          request.callerTicket,
+        );
+        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        const form = request.request;
+        if (
+          !isInstallSharedRequest(form) ||
+          form.existingAutomationId !== request.existingAutomationId
+        )
+          return {
+            ok: false,
+            error:
+              validateInstallSharedRequest(form) ??
+              'The shared workflow install request is invalid.',
+          };
+        try {
+          return await installSharedAutomation(form, caller, service);
+        } catch (error) {
+          return { ok: false, error: errorMessage(error) };
+        }
+      }
+      // A failed stage throws its message to the window, as the IPC did.
+      case 'installCapabilityPackage': {
+        if (!isCapabilityPackageInstallRequest(request.request))
+          throw new Error('The capability package install request is invalid.');
+        return toAutomationCapabilityPackageAnswer(
+          await installCapabilityPackageStage(service, request.request),
+        );
+      }
+      case 'approveSharedPipelineReview': {
+        const caller = takeAutomationManageCaller(
+          'approveSharedPipelineReview',
+          request.callerTicket,
+        );
+        if (!caller) return { ok: false, error: AUTOMATION_MANAGE_EXPIRED };
+        const pinError = approvalPinError(request.installPin);
+        if (pinError) return { ok: false, error: pinError };
+        return service.approveSharedPipelineReview(
+          {
+            id: request.id,
+            installPin: request.installPin,
+            ...(request.runNow !== undefined && { runNow: request.runNow }),
+          },
+          caller.provenance,
+        );
       }
     }
   };
@@ -933,6 +1100,8 @@ export function registerAutomationsHandlers(
   // CAN-8147: the install dialog's one step. Main saves the bundled
   // workflow, the schedule and its capability package, turns a fresh copy
   // on, and puts everything back, history included, when a step fails.
+  // CAN-9910 (W622): through core-daemon, which admits an update only for an
+  // installed copy its store holds; the installer stays in main.
   registerIpcHandler<
     [InstallSharedAutomationRequest],
     InstallSharedAutomationResponse
@@ -940,10 +1109,9 @@ export function registerAutomationsHandlers(
     try {
       const validationError = validateInstallSharedRequest(request);
       if (validationError) return { ok: false, error: validationError };
-      return await installSharedAutomation(
+      return await automationManageDaemon.installShared(
         request,
         formSaveCaller(event.sender),
-        service,
       );
     } catch (error) {
       return { ok: false, error: errorMessage(error) };
@@ -1260,38 +1428,19 @@ export function registerAutomationsHandlers(
   >(
     IPC_CHANNELS.automationsCapabilityPackageInstall,
     async (_event, request) => {
-      // Stage A: materialize the package's pipelines before the automation
-      // exists; its preview is the update review's dry run. Stage B (below)
-      // records the automation-owner install.
-      if (
-        request.stage === 'pipelines' ||
-        request.stage === 'pipelines-preview'
-      ) {
-        if (request.source === 'curated') {
+      if (!isCapabilityPackageInstallRequest(request))
+        throw new Error('The capability package install request is invalid.');
+      // The account check stays with main's signed-in Cloud account; a
+      // removal names no package, so it has none.
+      if (request.stage === undefined) {
+        validateId(request.localAutomationId, 'automation id');
+        if (request.remove !== true && request.source === 'curated')
           await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-        }
-        // Each installed copy keeps its own pipelines.
-        const options = {
-          recordedPipelineIds: pipelinesRecordedByAutomations(
-            (await service.list()).activities,
-          ),
-        };
-        return request.stage === 'pipelines'
-          ? installAutomationPipelines(request, options)
-          : previewAutomationPipelines(request, options);
-      }
-      validateId(request.localAutomationId, 'automation id');
-      if (request.remove === true) {
-        await removeAutomationCapabilityPackageInstall(
-          request.localAutomationId,
-        );
-        return undefined;
-      }
-      if (request.source === 'curated') {
+      } else if (request.source === 'curated')
         await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-      }
-      await installAutomationCapabilityPackage(request);
-      return undefined;
+      // CAN-9910 (W622): every stage goes through core-daemon; main does the
+      // stage's work as the automation store's owner host.
+      return automationManageDaemon.installCapabilityPackage(request);
     },
   );
   registerIpcHandler<
@@ -1326,22 +1475,27 @@ export function registerAutomationsHandlers(
       if (request.runNow !== undefined && typeof request.runNow !== 'boolean') {
         return { ok: false, error: 'runNow must be a boolean.' };
       }
-      const pinError = validateAutomationAction({
-        type: 'worktree_pipeline',
-        workspaceId: 'review',
-        pipelineId: 'review',
-        pipelineSource: 'shared',
-        sharedPipeline: {
-          serverId: 'canopy-cloud',
-          remoteId: 'review',
-          installPin: request.installPin,
-        },
-      });
+      const pinError = approvalPinError(request.installPin);
       if (pinError) return { ok: false, error: pinError };
-      return service.approveSharedPipelineReview(
-        request,
-        automationIpcAuthor(event.sender),
+      const installPin = PipelineSharedInstallPinSchema.safeParse(
+        request.installPin,
       );
+      if (!installPin.success)
+        return { ok: false, error: INVALID_APPROVAL_PIN };
+      // CAN-9910 (W622): through core-daemon, which admits it only for a
+      // schedule its store holds; the approver stays in main.
+      try {
+        return await automationManageDaemon.approveSharedPipelineReview(
+          {
+            id: request.id,
+            installPin: installPin.data,
+            ...(request.runNow !== undefined && { runNow: request.runNow }),
+          },
+          formSaveCaller(event.sender),
+        );
+      } catch (error) {
+        return { ok: false, error: errorMessage(error) };
+      }
     },
   );
 }

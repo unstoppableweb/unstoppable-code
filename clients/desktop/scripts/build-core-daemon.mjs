@@ -626,6 +626,26 @@ try {
     metafile: true,
   });
   recordInputs(memoryMerge);
+  // CAN-9911: the Codex compat build worker, embedded the same way; only
+  // workerData carries the build's paths and names. Its build writes
+  // BRAND.displayName into the copy's manifest, so it reads the brand being
+  // built, as the main bundle does (CAN-7973).
+  const codexCompatBuild = await build({
+    entryPoints: [
+      join(root, 'apps/core-daemon/src/codex-compat-build-worker.ts'),
+    ],
+    bundle: true,
+    platform: 'node',
+    target: 'node24',
+    format: 'cjs',
+    minify: true,
+    write: false,
+    metafile: true,
+    alias: coreDaemonBrandAlias(root, brand.id, (id) =>
+      prepareBrand(id, { log: false }),
+    ),
+  });
+  recordInputs(codexCompatBuild);
   const mainBuild = await build({
     entryPoints: [join(root, 'apps', 'core-daemon', 'src', 'main.ts')],
     bundle: true,
@@ -650,6 +670,9 @@ try {
     define: {
       __MEMORY_SYNC_MERGE_WORKER__: JSON.stringify(
         memoryMerge.outputFiles[0].text,
+      ),
+      __CODEX_COMPAT_BUILD_WORKER__: JSON.stringify(
+        codexCompatBuild.outputFiles[0].text,
       ),
       'import.meta.url': '__canopyDaemonImportMetaUrl',
       __CANOPY_COMPILED_RUNTIME__: 'true',

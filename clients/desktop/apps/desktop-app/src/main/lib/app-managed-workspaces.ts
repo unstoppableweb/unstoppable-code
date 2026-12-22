@@ -61,6 +61,8 @@ const APP_ADVISOR_METADATA_ENTRIES = new Set([
   APP_ADVISOR_STAGED_HOME_ENTRY,
   'archived-containers',
   'attachments',
+  // CAN-10646: the default Bot's own Bot settings (its triggers).
+  'bot-settings.json',
   'chat-archives',
   'chats',
   'home',

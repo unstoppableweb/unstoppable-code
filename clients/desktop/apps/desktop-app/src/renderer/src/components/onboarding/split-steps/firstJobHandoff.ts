@@ -100,14 +100,18 @@ async function openUnsent(message: string): Promise<void> {
  * 1. First run, and bot-first onboarding with it, is marked done, and the
  *    tour's project is added through first run's own import ("Adding…" in
  *    the sidebar).
- * 2. Once that settles, the Orchestrator opens docked on a new chat beside
- *    its Primary with the job sent as the person's first message, through
- *    the quick prompt on its window request.
+ * 2. The Orchestrator opens docked on a new chat beside its Primary with the
+ *    job sent as the person's first message, through the quick prompt on its
+ *    window request: for a tour, once its project is added; for any other
+ *    job at once, beside 1, so the person never waits on Home for setup the
+ *    job doesn't need (Personal's Chats can take seconds on a fresh profile).
  * 3. If the project wasn't added, or the send was refused, the job waits in
  *    the Orchestrator's composer unsent, and the sidebar row offers Try
- *    again.
+ *    again. A job sent at once doesn't depend on 1: a setup that fails under
+ *    it is reported, and the job still runs.
  *
- * Skip goes through 1 only, with nothing added.
+ * Skip goes through 1 only, with nothing added. The handoff settles once 1
+ * has, on every path.
  */
 export async function handOffFirstJob({
   jobId,
@@ -117,14 +121,20 @@ export async function handOffFirstJob({
 }: FirstJobHandoff): Promise<void> {
   // A setup that throws counts as a failed import: the job is left unsent
   // rather than lost.
-  const outcome = await finishOnboarding(finish, {
+  const finishing = finishOnboarding(finish, {
     openImported: false,
     markers: [BOT_FIRST_ONBOARDING_MARKER],
   }).catch((error: unknown): OnboardingImportOutcome => {
     reportClientAppError(error);
     return 'failed';
   });
-  if (jobId === null) return;
+  if (jobId === null) {
+    await finishing;
+    return;
+  }
+  // A job with a project to add (only a tour picks one) waits for it to be
+  // added; any other opens at once.
+  const outcome = finish.picked.length > 0 ? await finishing : 'none';
   if (outcome === 'failed') {
     recordFailure(jobId, jobSet, 'import_failed');
     await leaveUnsent(message);
@@ -145,6 +155,8 @@ export async function handOffFirstJob({
   } catch (error: unknown) {
     reportClientAppError(error);
     recordFailure(jobId, jobSet, 'send_failed');
+    // Home's composer, the fallback, is ready once setup is done.
+    await finishing;
     await leaveUnsent(message);
     return;
   }
@@ -155,4 +167,5 @@ export async function handOffFirstJob({
   };
   startClientOperation(SEND, { context });
   succeedClientOperation(SEND, { context });
+  await finishing;
 }

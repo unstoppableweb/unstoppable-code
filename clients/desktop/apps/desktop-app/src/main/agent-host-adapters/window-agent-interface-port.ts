@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { AgentInterfacePort } from '../agents/agent-interface-port';
+import { secretSafePromptSuggestion } from '../agent-secrets/prompt-suggestion';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { windowAgentBrokerPort } from './window-agent-broker-port';
 
@@ -15,8 +16,23 @@ export function windowAgentInterfacePort(
   getWindow: () => BrowserWindow | null,
 ): AgentInterfacePort {
   return {
+    // Redacted first; one that could still hold an agent secret is not
+    // offered (`secretSafePromptSuggestion`).
     publishPromptSuggestion: (target, data): void => {
-      sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });
+      void secretSafePromptSuggestion(
+        {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+        },
+        data.text,
+      ).then((text) => {
+        if (text === null) return;
+        sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
+          ...target,
+          data: { ...data, text },
+        });
+      });
     },
     publishIngestionLag: (target, data): void => {
       sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, { ...target, data });

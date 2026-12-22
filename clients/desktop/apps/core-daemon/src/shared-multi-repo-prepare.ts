@@ -8,12 +8,15 @@ import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud
 import type { GitRepositoryReader } from '@canopy/core-runtime/node/git/repository-reads';
 import type { OrgProjectCatalogService } from '@canopy/core-runtime/node/org-projects/catalog-service';
 import { readStrictOriginUrl } from '@canopy/core-runtime/node/org-projects/links-service';
+import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import { readW5ManifestView } from '@canopy/core-runtime/node/w5/workspace-metadata/manifest-edit';
 import { normalizeCoreWorkspaceActivitySectionOrder } from '@canopy/core-runtime/node/workspace/core-workspace-projection';
 import { w5CoreWorkspaceManifestRead } from '@canopy/core-runtime/node/workspace/core-workspace-w5-reads';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import { gitReferenceRepoRoot } from '@canopy/core-runtime/node/workspace/daemon-workspace-instructions';
+import type { ReferenceRepoRoot } from '@canopy/core-runtime/node/workspace/repo-shadow-baseline';
 import {
   prepareSharedMultiRepo,
   sharedMultiRepoPrepareWireError,
@@ -23,12 +26,18 @@ import {
   type SharedMultiRepoPreparePorts,
   type SharedMultiRepoPrepareWorkspace,
 } from '@canopy/core-runtime/node/workspace/shared-multi-repo-prepare';
+import { normalizeSuppressedRepoIds } from '@canopy/core-runtime/node/workspace/source-overlay';
+import {
+  readOverlaidRepos,
+  type WorkspaceCheckoutReads,
+} from '@canopy/core-runtime/node/workspace/workspace-checkout-reads';
 import {
   CORE_ORG_PROJECT_CATALOG_GRANTS,
   CORE_SHARED_MULTI_REPO_QUERIES,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { classifyPersistedWorkspaceOwner } from '@canopy/protocol/workspace-owner';
+import { desktopSharedCanopyJsonSource } from './canopy-json-source';
 
 /*
  * CAN-9912 L6: `core.workspace.sharedMultiRepo.prepare` on core-daemon, the
@@ -95,6 +104,131 @@ function requireDesktopCaller(caller: CanopyCallerDescriptor): void {
   );
 }
 
+export type DaemonSharedMultiRepoWorkspacesReader = (
+  selectedWorkspaceIds?: ReadonlySet<string>,
+) => Promise<readonly SharedMultiRepoPrepareWorkspace[]>;
+
+export function selectedWorkspaceIdsOf(
+  selections: readonly { readonly kind: string; readonly id: string }[],
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const selection of selections) {
+    if (selection.kind === 'workspace') ids.add(selection.id);
+  }
+  return ids;
+}
+
+/**
+ * Reads W5 workspaces projected through the daemon's source checkout overlay
+ * (`readOverlaidRepos`), matching Electron main's effective sidebar view
+ * (`sidebar-items.ts:791-808`) for both `sharedMultiRepo.prepare` and
+ * `sharedMultiRepo.create`. Unselected checkouts with unreadable overlays are
+ * omitted (matching `sidebar-items.ts:1309-1335`) while selected unreadable
+ * checkouts still fail closed with `SharedMultiRepoUnreadableError`.
+ */
+export function createDaemonSharedMultiRepoWorkspacesReader(options: {
+  readonly dataRoot: string;
+  readonly git: () => Pick<GitRepositoryReader, 'read'> | undefined;
+  readonly gitTimeoutMs: number;
+  readonly canopyJson?: CanopyJsonSourcePort;
+  readonly repoRoot?: ReferenceRepoRoot;
+}): DaemonSharedMultiRepoWorkspacesReader {
+  const readers = createW5RecordImageReaders({
+    root: () => join(options.dataRoot, 'workspaces'),
+    store: { read: readNodeW5File },
+  });
+  const index = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
+  const manifests = readers.manifest();
+  const checkout: WorkspaceCheckoutReads = {
+    dataRoot: options.dataRoot,
+    canopyJson: options.canopyJson ?? desktopSharedCanopyJsonSource,
+    repoRoot:
+      options.repoRoot ??
+      ((sourcePath: string): Promise<string> => {
+        const reader = options.git();
+        return reader
+          ? gitReferenceRepoRoot(reader, options.gitTimeoutMs)(sourcePath)
+          : Promise.resolve(sourcePath);
+      }),
+  };
+
+  return async (selectedWorkspaceIds) => {
+    const snapshot = await index.readStored();
+    if (snapshot.authority === 'unreadable')
+      throw new SharedMultiRepoUnreadableError();
+    const resolved = await Promise.all(
+      snapshot.entries.map(
+        async (entry): Promise<SharedMultiRepoPrepareWorkspace | null> => {
+          const read = await manifests.read(entry.id).catch(() => null);
+          if (read === null || read.authority === 'unreadable')
+            throw new SharedMultiRepoUnreadableError();
+          const manifest = w5CoreWorkspaceManifestRead(read);
+          const owner =
+            read.authority === 'ok'
+              ? classifyPersistedWorkspaceOwner(read.document.owner)
+              : ({ kind: 'personal' } as const);
+          let repoPaths: string[];
+          if (entry.type === 'single-repo') {
+            repoPaths = manifest.repoPath ? [manifest.repoPath] : [];
+          } else if (entry.type === 'multi-repo' && read.authority === 'ok') {
+            const { view } = readW5ManifestView(read.document);
+            try {
+              const repos = await readOverlaidRepos(
+                {
+                  type: view.type,
+                  ...(view.repoPath !== undefined && {
+                    repoPath: view.repoPath,
+                  }),
+                  ...(view.sourceRepoPath !== undefined && {
+                    sourceRepoPath: view.sourceRepoPath,
+                  }),
+                  repos: view.repos,
+                  ...(view.scripts !== undefined && { scripts: view.scripts }),
+                  suppressedRepoIds: normalizeSuppressedRepoIds(
+                    read.document.suppressedRepoIds,
+                  ),
+                },
+                checkout,
+              );
+              repoPaths = repos.map((repo) => repo.repoPath);
+            } catch {
+              if (
+                selectedWorkspaceIds === undefined ||
+                selectedWorkspaceIds.has(entry.id)
+              ) {
+                throw new SharedMultiRepoUnreadableError();
+              }
+              return null;
+            }
+          } else {
+            repoPaths = [];
+          }
+          return {
+            id: entry.id,
+            type: entry.type,
+            repoPaths,
+            ...(entry.type === 'multi-repo' &&
+              manifest.sourceRepoPath && {
+                sourceRepoPath: manifest.sourceRepoPath,
+              }),
+            ...(owner.kind === 'organization' && {
+              owner: {
+                type: 'organization',
+                organizationId: owner.owner.organizationId,
+                projectId: owner.owner.projectId,
+              },
+            }),
+          };
+        },
+      ),
+    );
+    return resolved.filter(
+      (workspace): workspace is SharedMultiRepoPrepareWorkspace =>
+        workspace !== null,
+    );
+  };
+}
+
 export function createDaemonSharedMultiRepoPrepareModule(options: {
   readonly cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>;
   readonly catalog: Pick<OrgProjectCatalogService, 'refresh'>;
@@ -104,15 +238,18 @@ export function createDaemonSharedMultiRepoPrepareModule(options: {
   >;
   readonly dataRoot: string;
   /** The bundled composition's Git reader; split mode has none. */
-  readonly git: () => GitRepositoryReader | undefined;
+  readonly git: () => Pick<GitRepositoryReader, 'read'> | undefined;
   readonly gitTimeoutMs: number;
+  readonly canopyJson?: CanopyJsonSourcePort;
+  readonly repoRoot?: ReferenceRepoRoot;
 }): RuntimeModule {
-  const readers = createW5RecordImageReaders({
-    root: () => join(options.dataRoot, 'workspaces'),
-    store: { read: readNodeW5File },
+  const readWorkspaces = createDaemonSharedMultiRepoWorkspacesReader({
+    dataRoot: options.dataRoot,
+    git: options.git,
+    gitTimeoutMs: options.gitTimeoutMs,
+    ...(options.canopyJson ? { canopyJson: options.canopyJson } : {}),
+    ...(options.repoRoot ? { repoRoot: options.repoRoot } : {}),
   });
-  const index = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
-  const manifests = readers.manifest();
 
   const ports: SharedMultiRepoPreparePorts = {
     account: async () => {
@@ -131,50 +268,7 @@ export function createDaemonSharedMultiRepoPrepareModule(options: {
         capabilities: stringList(record.entry['capabilities']),
       };
     },
-    workspaces: async () => {
-      const snapshot = await index.readStored();
-      if (snapshot.authority === 'unreadable')
-        throw new SharedMultiRepoUnreadableError();
-      return Promise.all(
-        snapshot.entries.map(
-          async (entry): Promise<SharedMultiRepoPrepareWorkspace> => {
-            const read = await manifests.read(entry.id).catch(() => null);
-            if (read === null || read.authority === 'unreadable')
-              throw new SharedMultiRepoUnreadableError();
-            const manifest = w5CoreWorkspaceManifestRead(read);
-            const owner =
-              read.authority === 'ok'
-                ? classifyPersistedWorkspaceOwner(read.document.owner)
-                : ({ kind: 'personal' } as const);
-            return {
-              id: entry.id,
-              type: entry.type,
-              repoPaths:
-                entry.type === 'single-repo'
-                  ? manifest.repoPath
-                    ? [manifest.repoPath]
-                    : []
-                  : entry.type === 'multi-repo' && read.authority === 'ok'
-                    ? readW5ManifestView(read.document).view.repos.map(
-                        (repo) => repo.repoPath,
-                      )
-                    : [],
-              ...(entry.type === 'multi-repo' &&
-                manifest.sourceRepoPath && {
-                  sourceRepoPath: manifest.sourceRepoPath,
-                }),
-              ...(owner.kind === 'organization' && {
-                owner: {
-                  type: 'organization',
-                  organizationId: owner.owner.organizationId,
-                  projectId: owner.owner.projectId,
-                },
-              }),
-            };
-          },
-        ),
-      );
-    },
+    workspaces: () => readWorkspaces(),
     selectedOrganizationId: async () => {
       const { context } = await options.workspaceContext.get();
       return context.kind === 'organization'
@@ -215,7 +309,16 @@ export function createDaemonSharedMultiRepoPrepareModule(options: {
           requireCatalogPeer(context.caller);
           try {
             requireDesktopCaller(context.caller);
-            const result = await prepareSharedMultiRepo(ports, params);
+            const selectedWorkspaceIds = selectedWorkspaceIdsOf(
+              params.selections,
+            );
+            const result = await prepareSharedMultiRepo(
+              {
+                ...ports,
+                workspaces: () => readWorkspaces(selectedWorkspaceIds),
+              },
+              params,
+            );
             return {
               ...result,
               sourceProjects: [...result.sourceProjects],

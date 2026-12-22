@@ -1,4 +1,8 @@
-import type { BotsNewBotRequest } from '@canopy/app-core';
+import type {
+  BotsClient,
+  BotsNewBotRequest,
+  BotsSnapshot,
+} from '@canopy/app-core';
 import {
   renderBotDefaultInstructions,
   renderBotTemplateInstructions,
@@ -15,7 +19,7 @@ import {
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core';
 
-/** Longest instructions the New Bot dialog sends, in characters. */
+/** Longest instructions New Bot sends, in characters. */
 export const NEW_BOT_MAX_INSTRUCTIONS_LENGTH = 200_000;
 
 /** The name the instructions preview uses until the person types one. */
@@ -48,6 +52,22 @@ export interface NewBotValidation {
 }
 
 const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
+
+/**
+ * Whether this host offers New Bot now: it has the create route, and the
+ * Bots snapshot is ready and writable. Every New Bot entry opens the
+ * conversational setup (CAN-10611).
+ */
+export function newBotAvailable(
+  bots: BotsClient | undefined,
+  snapshot: BotsSnapshot,
+): boolean {
+  return (
+    bots?.newBot !== undefined &&
+    snapshot.status === 'ready' &&
+    snapshot.writable
+  );
+}
 
 /** A blank form, or one filled from a built-in template. */
 export function newBotDraft(

@@ -10,12 +10,24 @@ import {
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  createCodexInstallHost,
+  type CodexInstallHost,
+} from './codex-install-host';
+import type { PluginMutationQueue } from './plugin-mutation';
+import type { ProviderLaunchPort } from '@canopy/core-runtime/node/catalog/provider-launch';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import { readClaudeEntryIdentities } from '@canopy/core-runtime/node/catalog/plugin-copy-retirement';
 import { BUILTIN_PLUGIN_MARKETPLACE_ID } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import type { MarketplaceMutationLock } from '@canopy/core-runtime/node/catalog/marketplace-service';
 import type { PluginCacheStore } from '@canopy/core-runtime/node/catalog/plugin-cache-store';
-import type { PluginPayloadPort } from '@canopy/core-runtime/node/catalog/plugin-install-copy';
+import {
+  hasPluginSkills,
+  type PluginPayloadPort,
+} from '@canopy/core-runtime/node/catalog/plugin-install-copy';
 import type { CoreCatalogHost } from '@canopy/core-runtime/node/catalog/host';
 import { createPluginInstallService } from '@canopy/core-runtime/node/catalog/plugin-install-service';
 import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
@@ -27,6 +39,7 @@ import {
 import type { InstalledItemRef } from '@canopy/protocol/installed-items';
 import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
 import {
+  sharedMarketplaceGuardArgs,
   readPluginCacheIndexAsync,
   readPluginCatalogUnobservedAsync,
 } from '@canopy/execution-engine/node/plugins/catalog-read-health';
@@ -128,7 +141,18 @@ export function createDaemonPluginInstallHost(options: {
   | 'scrubRemoteErrorText'
 > &
   // CAN-9911 I3: the catalog alias, from the same service instance.
-  Pick<CoreCatalogHost, 'findPlugin' | 'installPlugin'> {
+  Pick<CoreCatalogHost, 'findPlugin' | 'installPlugin'> & {
+    /**
+     * CAN-9911 L5: read-only preflight for built-in plugin installs (checks
+     * built-in host attachment, main registration receipt, healthy catalog,
+     * and live row/facet skill scan with zero writes).
+     */
+    readonly canInstallBuiltInPlugin: (request: {
+      readonly marketplaceId: string;
+      readonly pluginName: string;
+      readonly providers: readonly ('claude' | 'codex')[];
+    }) => Promise<boolean>;
+  } {
   const cacheRoot = join(options.dataRoot, 'plugin-cache');
   const compatRoot = join(cacheRoot, 'codex-compatibility');
   const run = async (
@@ -403,7 +427,7 @@ export function createDaemonPluginInstallHost(options: {
         ? scanBuiltIn()
         : Promise.reject(declined('hostDeclined')),
     invalidateManaged: () => undefined,
-    // Codex's facet needs a process-bound admin session: main's (Q1).
+    // Codex writes use the ticket-bound host below, never the Claude CLI.
     provider: {
       supportedProviders: builtIn ? ['claude'] : [],
       install: async (_provider, target) => {
@@ -471,6 +495,26 @@ export function createDaemonPluginInstallHost(options: {
     credentialFreeGitUrl: service.credentialFreeGitUrl,
     scrubRemoteErrorText: service.scrubRemoteErrorText,
     readStoredPluginSource: service.readStoredPluginSource,
+    canInstallBuiltInPlugin: async (request) => {
+      try {
+        managedHere(request.marketplaceId, request.providers);
+        const catalogRead = await readPluginCatalogUnobservedAsync(
+          join(options.dataRoot, 'plugins-cache.json'),
+        );
+        if (catalogRead.state !== 'valid' || catalogRead.recovered) {
+          return false;
+        }
+        const market = await scanBuiltIn();
+        if (!market || market.id !== request.marketplaceId) return false;
+        const plugin = market.plugins.find(
+          (row) => row.name.toLowerCase() === request.pluginName.toLowerCase(),
+        );
+        if (!plugin || hasPluginSkills(plugin)) return false;
+        return true;
+      } catch {
+        return false;
+      }
+    },
     installBuiltInPlugin: async (request) => {
       managedHere(request.marketplaceId, request.providers);
       return installed(
@@ -496,6 +540,39 @@ export function createDaemonPluginInstallHost(options: {
       );
     },
   };
+}
+
+/**
+ * CAN-9911 SEC Minor 4: decode `<dataRoot>/plugin-cache-index.json` using the
+ * host's canonical `readPluginCacheIndexAsync` decoder so damaged metadata
+ * triggers pre-write hand-off identically to `plugin-install-host`.
+ */
+export async function readDaemonPluginCacheIndexPreflight(
+  dataRoot: string,
+): Promise<{
+  readonly sharedUnknown: boolean;
+  readonly shared: ReadonlyMap<string, { readonly hasRevision: boolean }>;
+}> {
+  const indexRead = await readPluginCacheIndexAsync(
+    join(dataRoot, 'plugin-cache-index.json'),
+  );
+  if (indexRead.state === 'absent') {
+    return { sharedUnknown: false, shared: new Map() };
+  }
+  if (indexRead.state !== 'valid' || indexRead.recovered) {
+    return { sharedUnknown: true, shared: new Map() };
+  }
+  const index = indexRead.data;
+  if (index.sharedUnknown === true) {
+    return { sharedUnknown: true, shared: new Map() };
+  }
+  const shared = new Map<string, { readonly hasRevision: boolean }>();
+  if (index.shared) {
+    for (const [key, entry] of Object.entries(index.shared)) {
+      shared.set(key, { hasRevision: entry.revision !== undefined });
+    }
+  }
+  return { sharedUnknown: false, shared };
 }
 
 /** Called inside D3. The daemon shares main's evidence and removal gate.
@@ -525,5 +602,25 @@ export async function sweepDaemonPluginCopies(options: {
     publish: async (index) => {
       await store.publishPair({ form: 'host', expected, index });
     },
+  });
+}
+
+/** The provider writer is independent of built-in marketplace registration.
+ * Preserve the launcher's exact environment and pin marketplace sync on every start. */
+export function createDaemonCodexPluginInstallHost(options: {
+  readonly queue: PluginMutationQueue;
+  readonly launcher: ProviderLaunchPort;
+  readonly dataRoot: string;
+  readonly os: PlatformOperatingSystem;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+}): CodexInstallHost {
+  return createCodexInstallHost({
+    ...options,
+    sharedMarketplaceGuardArgs: () =>
+      sharedMarketplaceGuardArgs({
+        environment: options.environment,
+        os: options.os,
+        dataDir: undefined,
+      }),
   });
 }

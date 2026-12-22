@@ -3,12 +3,14 @@ import { isSidebarItemGroupId } from '@canopy/protocol/sidebar';
 import type { BrowserWindow, WebContents } from 'electron';
 import { randomUUID, createHash } from 'node:crypto';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { readNewBotSetupRequest } from '../bots/new-bot-setup-request';
 import { BRAND } from '@canopy/brand/current';
 import {
   APP_ADVISOR_WORKTREE_ID,
   IPC_CHANNELS,
   type AgentArtifactNavigationRequest,
   type AppAdvisorWorkflowDraftRequest,
+  type NewBotSetupRequest,
   type AgentArtifactNavigationResponse,
   type AppAdvisorAction,
   type AppAdvisorBrowserAction,
@@ -411,6 +413,11 @@ export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurface
   openAppAdvisorWorkflowDraft: (
     sender: WebContents,
     botId: BotId,
+  ) => Promise<void>;
+  /** Opens the New Bot setup for a create proposal in the main window (CAN-10626). */
+  openNewBotSetup: (
+    sender: WebContents,
+    request: NewBotSetupRequest,
   ) => Promise<void>;
   /** `options` is untrusted renderer input (`AppAdvisorWindowCloseOptions`). */
   closeAppAdvisorWindow: (
@@ -1127,8 +1134,8 @@ async function sendRendererToolRequest(
             request.payload.intent === 'agent' &&
             request.payload.presentation === 'background');
         // CAN-9517: a question's renderer decides whether its card is
-        // brought into view (`questionWindowOpen`); an Orchestrator question
-        // waits in its chat. An open here names no layout, so it would show
+        // brought into view (`questionWindowOpen`); a question waits in its
+        // chat unless its Bot and chat are already on screen (CAN-10675). An open here names no layout, so it would show
         // the floating panel while the docked page is hidden.
         const hiddenSafe =
           backgroundPresentation || request.kind === 'ask_user_question';
@@ -1621,6 +1628,19 @@ export function registerAppAdvisorHandlers(
       return accessors.openAppAdvisorWorkflowDraft(event.sender, botId);
     },
   );
+  // CAN-10626 (R-B6a): the prefill is checked again here; the refusals say
+  // nothing of what the request carried.
+  registerIpcHandler<[unknown], void>(
+    IPC_CHANNELS.appAdvisorOpenNewBotSetup,
+    async (event, request) => {
+      if (event.senderFrame !== event.sender.mainFrame) {
+        throw new Error('Unexpected New Bot setup request frame');
+      }
+      const checked = await readNewBotSetupRequest(request);
+      if (checked === null) throw new Error('Invalid New Bot setup request.');
+      return accessors.openNewBotSetup(event.sender, checked);
+    },
+  );
   registerIpcHandler<[OpenTurnFileRequest], ShowFilesRendererResult>(
     IPC_CHANNELS.appAdvisorOpenTurnFile,
     async (event, request) => {
@@ -1869,9 +1889,9 @@ export function registerAppAdvisorHandlers(
   registerIpcHandler<[], AppAdvisorSettingsViewResponse>(
     IPC_CHANNELS.appAdvisorSettingsView,
     async () => {
-      const { readAppAdvisorSettingsView } =
-        await import('../app-advisor/settings-view');
-      return readAppAdvisorSettingsView();
+      const { readAppAdvisorSettingsViewInDaemon } =
+        await import('../lib/daemon-app-advisor-route');
+      return readAppAdvisorSettingsViewInDaemon();
     },
   );
 

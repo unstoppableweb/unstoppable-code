@@ -26,10 +26,79 @@ import {
   w5RecordPortTransport,
 } from '../../w5-daemon-record-store';
 import {
+  createWorkEntryAutoDeleteStore,
+  type AutoDeleteResolveBranchResult,
+  type WorkEntryAutoDeleteStore,
+} from '@canopy/core-runtime/node/work-entries/auto-delete-store';
+import type {
+  CoreWorkEntryAutoDeleteArm,
+  CoreWorkEntryAutoDeleteDisarmResult,
+  CoreWorkEntryAutoDeleteResolveBranchResult,
+} from '@canopy/protocol/canopy-core';
+import * as botEntryGuard from '../../../bots/bot-entry-guard';
+import {
+  setDaemonWorkEntryAutoDeleteSenderForTests,
+  type DaemonWorkEntryAutoDeleteSender,
+} from '../../daemon-work-entry-auto-delete-route';
+import {
   createDaemonWorkspaceMetadataRoute,
   registerDaemonWorkspaceMetadataRoute,
 } from '../../daemon-workspace-metadata-route';
 import { shutdownW5BoundaryHost } from './w5-boundary-host';
+
+type StoreArm = Awaited<
+  ReturnType<WorkEntryAutoDeleteStore['list']>
+>['arms'][number];
+type StoreDisarmResult = Awaited<
+  ReturnType<WorkEntryAutoDeleteStore['disarm']>
+>;
+
+function toWireArm(arm: StoreArm): CoreWorkEntryAutoDeleteArm {
+  const {
+    forceBranchPins: pins,
+    branchConfirmation: confirm,
+    unmergedBranches: unmerged,
+    ...rest
+  } = arm;
+  return {
+    ...rest,
+    ...(pins && { forceBranchPins: pins.map((pin) => ({ ...pin })) }),
+    ...(confirm && {
+      branchConfirmation: confirm.map((pin) => ({ ...pin })),
+    }),
+    ...(unmerged && { unmergedBranches: [...unmerged] }),
+  };
+}
+
+function toWireDisarm(
+  result: StoreDisarmResult,
+): CoreWorkEntryAutoDeleteDisarmResult {
+  return {
+    disarmed: result.disarmed,
+    previousArm: result.previousArm && toWireArm(result.previousArm),
+  };
+}
+
+function toWireResolveBranch(
+  result: AutoDeleteResolveBranchResult,
+): CoreWorkEntryAutoDeleteResolveBranchResult {
+  switch (result.status) {
+    case 'disarmed':
+      return {
+        status: 'disarmed',
+        previousArm: result.previousArm && toWireArm(result.previousArm),
+      };
+    case 'resolved':
+      return { status: 'resolved', arm: toWireArm(result.arm) };
+    case 'confirmation-changed':
+      return {
+        status: 'confirmation-changed',
+        legacyReset: result.legacyReset,
+      };
+    case 'noop':
+      return { status: 'noop' };
+  }
+}
 
 /**
  * Closes the store. `routeMetadata` registers main's metadata route to the
@@ -115,6 +184,82 @@ export async function installRoutedW5GoldenStore(
   let restore = (): void => undefined;
   let unrouteMetadata = (): void => undefined;
   let routeMetadata = (): void => undefined;
+  // Mount core-runtime's single-writer auto-delete store for the test data dir
+  // so goldens calling work-entry-auto-delete exercise the daemon store path.
+  const autoDeleteStore = createWorkEntryAutoDeleteStore({
+    dataRoot: getDataDir(),
+    platform: process.platform,
+    guardBotStorage: (workspaceId, targets) =>
+      botEntryGuard.guardBotStorage(workspaceId, targets),
+    warn: () => undefined,
+  });
+  const withAbort = async <T>(
+    signal: AbortSignal | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    signal?.throwIfAborted();
+    try {
+      return await run();
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+  };
+  const autoDeleteSender: DaemonWorkEntryAutoDeleteSender = {
+    list: (workspaceId, opts) =>
+      withAbort(opts?.signal, async () =>
+        (
+          await autoDeleteStore.list(
+            {
+              workspaceId,
+              ...(opts?.checkBotStorage ? { checkBotStorage: true } : {}),
+            },
+            opts?.signal ? { signal: opts.signal } : {},
+          )
+        ).arms.map(toWireArm),
+      ),
+    replaceWorkspace: (workspaceId, arms, signal) =>
+      withAbort(signal, async () =>
+        (
+          await autoDeleteStore.set(
+            { mode: 'replace-workspace', workspaceId, arms: [...arms] },
+            signal ? { signal } : {},
+          )
+        ).arms.map(toWireArm),
+      ),
+    upsert: (workspaceId, targetId, arm, signal) =>
+      withAbort(signal, async () =>
+        (
+          await autoDeleteStore.set(
+            { mode: 'upsert', workspaceId, targetId, arm },
+            signal ? { signal } : {},
+          )
+        ).arms.map(toWireArm),
+      ),
+    disarm: (workspaceId, targetId, signal) =>
+      withAbort(signal, async () =>
+        toWireDisarm(
+          await autoDeleteStore.disarm(
+            { workspaceId, targetId },
+            signal ? { signal } : {},
+          ),
+        ),
+      ),
+    resolveBranch: (request, signal) =>
+      withAbort(signal, async () =>
+        toWireResolveBranch(
+          await autoDeleteStore.resolveBranch(
+            request,
+            signal ? { signal } : {},
+          ),
+        ),
+      ),
+    getArchiveOnMerge: () => autoDeleteStore.getArchiveOnMerge(),
+    setArchiveOnMerge: (since, handled) =>
+      autoDeleteStore.setArchiveOnMerge(since, handled),
+    recordMergeAndArm: (request) => autoDeleteStore.recordMergeAndArm(request),
+  };
+  setDaemonWorkEntryAutoDeleteSenderForTests(autoDeleteSender);
   try {
     const transport = w5RecordPortTransport(await harness.connect());
     const store = createW5DaemonRecordStore({
@@ -159,6 +304,7 @@ export async function installRoutedW5GoldenStore(
       routeMetadata();
     }
   } catch (error) {
+    setDaemonWorkEntryAutoDeleteSenderForTests(undefined);
     unrouteMetadata();
     await harness.close();
     await shutdownW5BoundaryHost(host, dbPath);
@@ -167,6 +313,7 @@ export async function installRoutedW5GoldenStore(
   }
   const close = async (): Promise<void> => {
     await settleDetachedWork();
+    setDaemonWorkEntryAutoDeleteSenderForTests(undefined);
     unrouteMetadata();
     restore();
     __setDesktopW5FileStoreForTests(nodeW5FileStore);

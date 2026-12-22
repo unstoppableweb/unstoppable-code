@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { connectAcp, type AcpClient } from '@canopy/desktop-shared/node/acp';
+import { isCursorLoginRefusal } from '@canopy/desktop-shared/node/cursor/acp-failure';
+import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
 import type { CursorModelEntry } from '@canopy/desktop-shared/types';
 import {
   CURSOR_MODEL_NAMES_METHOD,
@@ -79,6 +81,10 @@ export async function discoverCursorModels(
     ) {
       throw new Error('Reconnect Cursor in Settings to load models.');
     }
+    // An expired browser login still reads as authenticated, and ACP would
+    // refuse it at `authenticate`; fail closed before spawning a session.
+    if (await cursorStatusHidesExpiredLogin(auth, env, signal))
+      throw new CursorModelAuthenticationError();
     signal.throwIfAborted();
     const child = spawn(
       managed.launch.command,
@@ -119,7 +125,17 @@ export async function discoverCursorModels(
         .getInitialization()
         .authMethods?.some((method) => method.id === 'cursor_login')
     ) {
-      await client.authenticate({ methodId: 'cursor_login' }, signal);
+      // Cursor refuses a stored login it can't use by trying to open a
+      // browser, which managed launches forbid; that refusal is an expired
+      // sign-in, not a discovery failure to retry.
+      await client
+        .authenticate({ methodId: 'cursor_login' }, signal)
+        .catch((error: unknown) => {
+          signal.throwIfAborted();
+          throw isCursorLoginRefusal(error)
+            ? new CursorModelAuthenticationError()
+            : error;
+        });
     }
     const session = await client.newSession({ cwd: directory, mcpServers: [] });
     signal.throwIfAborted();
@@ -161,6 +177,8 @@ export async function discoverCursorModels(
 
 const CACHE_MS = 60_000;
 let revision = 0;
+/** The revision a verified login refusal started, if the current one. */
+let loginRefusedRevision: number | undefined;
 let cached: { models: CursorModelEntry[]; expiresAt: number } | undefined;
 let pending:
   | { controller: AbortController; done: Promise<CursorModelEntry[]> }
@@ -171,7 +189,9 @@ export async function listCursorModels(): Promise<CursorModelEntry[]> {
   const generation = revision;
   const status = await cursorConnectionStatus();
   if (generation !== revision)
-    throw new Error('Cursor model discovery stopped.');
+    throw loginRefusedRevision === revision
+      ? new CursorModelAuthenticationError()
+      : new Error('Cursor model discovery stopped.');
   if (!(status.enabled && status.supported && status.installed)) {
     await invalidateCursorModels();
     return [];
@@ -184,11 +204,20 @@ export async function listCursorModels(): Promise<CursorModelEntry[]> {
       controller.signal,
       AbortSignal.timeout(45_000),
     ]);
-    const done = discoverCursorModels(signal).then((models) => {
-      signal.throwIfAborted();
-      cached = { models, expiresAt: Date.now() + CACHE_MS };
-      return models;
-    });
+    const done = discoverCursorModels(signal).then(
+      (models) => {
+        signal.throwIfAborted();
+        cached = { models, expiresAt: Date.now() + CACHE_MS };
+        return models;
+      },
+      (error: unknown) => {
+        // A discovery stopped by a verified login refusal reports it, so every
+        // waiting picker asks to reconnect instead of offering a retry.
+        throw controller.signal.reason instanceof CursorModelAuthenticationError
+          ? controller.signal.reason
+          : error;
+      },
+    );
     const operation = { controller, done };
     pending = operation;
     void done
@@ -200,10 +229,19 @@ export async function listCursorModels(): Promise<CursorModelEntry[]> {
   return structuredClone(await pending.done);
 }
 
-export async function invalidateCursorModels(): Promise<void> {
+/**
+ * Drops the cached catalog and stops discovery. With `loginRefused`, a chat
+ * verified the login expired: discovery in flight rejects as signed out.
+ */
+export async function invalidateCursorModels(
+  options: { loginRefused?: boolean } = {},
+): Promise<void> {
   revision++;
   cached = undefined;
+  loginRefusedRevision = options.loginRefused ? revision : undefined;
   const operation = pending;
-  operation?.controller.abort();
+  operation?.controller.abort(
+    options.loginRefused ? new CursorModelAuthenticationError() : undefined,
+  );
   await operation?.done.catch(() => undefined);
 }

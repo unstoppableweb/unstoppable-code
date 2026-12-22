@@ -214,8 +214,12 @@ export async function recordResourceInstall(
   sourceKind?: 'public-share',
   context?: WorkspaceContext,
   validateRequest?: () => Promise<void>,
+  publication?: { revision: string; localId: string; accountId: string | null },
 ): Promise<void> {
-  if (!resourceContextEnabled()) return;
+  if (!resourceContextEnabled()) {
+    if (publication) throw new Error('Collection receipt unavailable');
+    return;
+  }
   const accountSnapshot = await resourceAccountSnapshot();
   const validateScope = (): Promise<void> =>
     context === undefined
@@ -230,6 +234,8 @@ export async function recordResourceInstall(
   const id = await accountId();
   await assertResourceAccountSnapshot(accountSnapshot);
   // Only a Public share may be recorded with no account signed in.
+  if (publication && (id ?? null) !== publication.accountId)
+    throw new Error('Resource unavailable (access-removed)');
   if (!id && sourceKind !== 'public-share')
     throw new Error('Resource unavailable (access-removed)');
   const owner = classifyResourceOwner(detail.owner, { strict: true });
@@ -251,6 +257,10 @@ export async function recordResourceInstall(
   await createResourceInstallReceiptsStore(id ?? 'signed-out').record(
     receipt,
     validateCurrent,
+    publication && {
+      revision: publication.revision,
+      localId: publication.localId,
+    },
   );
 }
 

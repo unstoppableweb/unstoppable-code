@@ -34,17 +34,16 @@ fs.writeFileSync = (...args: Parameters<typeof write>): void => {
     process.exit(73);
 };
 const promisedRename = fs.promises.rename;
-// The record (the authority's install), main's layout, and main's legacy
+// The record (the authority's install, layout included) and main's legacy
 // file, which it only ever replaces with the forward fence.
 function installKind(from: fs.PathLike, to: fs.PathLike): string | undefined {
   const target = String(to).replaceAll('\\', '/');
+  // The layout is the record's (CAN-9905): main installs no layout file.
   const kind = target.endsWith('/record.json')
     ? 'record'
     : target.endsWith('/terminal-state.json')
       ? 'worker'
-      : target.endsWith('/terminal-presentation.json')
-        ? 'presentation'
-        : undefined;
+      : undefined;
   return kind && String(from).endsWith('.tmp') ? kind : undefined;
 }
 fs.renameSync = (from: fs.PathLike, to: fs.PathLike): void => {

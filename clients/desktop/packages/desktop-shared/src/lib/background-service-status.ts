@@ -84,6 +84,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'collection_store',
   // Main's native provider auth state on the daemon (CAN-9909 A3).
   'provider_auth',
+  // Main's agent provider list on core-daemon's provider registry (CAN-9909).
+  'provider_list',
   // Main's model harness overrides reads and writes (CAN-9905).
   'model_harness_overrides',
   'antigravity_runtime',
@@ -159,6 +161,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'ledger_store',
   // Space notification policy + served campaign config main mirrors (CAN-9905).
   'space_notifications',
+  // Personal-to-organization project conversion & status on core-daemon (CAN-9912).
+  'personal_upgrade_conversion',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];

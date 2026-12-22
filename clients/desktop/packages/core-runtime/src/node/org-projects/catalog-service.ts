@@ -151,6 +151,8 @@ export interface OrgProjectCatalogService {
   initialize(): Promise<void>;
   /** Main's install id, passed once on the events subscribe. */
   setInstallId(installId: string | null): void;
+  /** The last install id reported by main, or `null` before subscribe. */
+  getInstallId(): string | null;
   /**
    * The cached snapshot for a context; refreshes in the background when stale.
    * `signal` stops the wait for a first fetch, which still lands for others.
@@ -850,6 +852,9 @@ export function createOrgProjectCatalogService(
     },
     setInstallId(installId): void {
       deviceId = installId;
+    },
+    getInstallId(): string | null {
+      return deviceId;
     },
     list,
     peek(context): DesktopOrgProjectCatalogSnapshot | null {

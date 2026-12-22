@@ -1,4 +1,5 @@
 import { currentMcpRemovalAdmission } from './mcp-removal-admission';
+import { isPersistedChatTab } from '../lib/persisted-chat-tab-validation';
 import {
   isOrganizationSkillSourceId,
   withOnlyAllowedOrganizationRefs,
@@ -29,6 +30,7 @@ import {
   type CatalogSelectionRefs,
   type CoreWorkspacePluginsUpdateParams,
   type CoreWorkspacePluginsUpdateResult,
+  type WorkerPipelineCatalogComposerChat,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
@@ -44,6 +46,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import type {
   ChatTabPluginSelections,
   ChatTabsFile,
+  PersistedChatTab,
   PluginSelectionTombstones,
   PreferencesData,
   WorkspaceConfigFile,
@@ -272,6 +275,53 @@ const NAME_MAX = 512;
 const DESCRIPTION_MAX = 4096;
 
 /** A selection set as the owner channel carries it: no legacy bundle ids. */
+/**
+ * The chat's tab for its composer facts: rebuilt from the composer fields
+ * core-daemon sent from its own chat host where it owns chats (CAN-6995),
+ * with whether the chat started, else main's tabs read. A sent row that
+ * doesn't rebuild into a persisted tab of that chat refuses the read.
+ */
+async function invocableChatTab(
+  deps: Pick<DesktopCatalogHostDeps, 'readChatTabs'>,
+  target: {
+    workspaceId: string;
+    worktreeId: string;
+    chatId: string;
+    tab?: WorkerPipelineCatalogComposerChat;
+  },
+): Promise<{ tab: PersistedChatTab; started?: boolean } | undefined> {
+  const { workspaceId, worktreeId, chatId, tab: sent } = target;
+  const isChat = (candidate: PersistedChatTab): boolean =>
+    candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat';
+  if (sent !== undefined) {
+    const { started, ...fields } = sent;
+    // No transcript crosses: `started` stands in for it.
+    const { discovery, ...rest } = fields;
+    const rebuilt: unknown = {
+      ...rest,
+      title: '',
+      createdAt: '',
+      messages: [],
+      // Only the Mod forecast's fields cross (sec S5).
+      ...(discovery && {
+        discovery: {
+          slashCommands: [],
+          mcpServers: [],
+          discoveredAt: '',
+          ...discovery,
+        },
+      }),
+    };
+    if (!isPersistedChatTab(rebuilt) || rebuilt.id !== chatId)
+      throw new Error('The chat tab is not valid.');
+    return isChat(rebuilt) ? { tab: rebuilt, started } : undefined;
+  }
+  const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
+    isChat,
+  );
+  return tab && { tab };
+}
+
 function wireSelections(
   selections: ChatTabPluginSelections,
 ): NonNullable<CatalogMainFacts['organization']>['layer'] {
@@ -304,28 +354,39 @@ export async function readDesktopCatalogMainFacts(
   const deps = { ...defaultDeps, ...overrides };
   const answer: CatalogMainFacts = { kind: 'catalog.mainFacts' };
   if (request.snapshot) {
-    const [rows, cache] = await Promise.all([
+    const advisor = request.advisorDiscovery;
+    const [rows, cache, collections, discovery] = await Promise.all([
       import('../services/plugin-catalog-service').then((service) =>
-        service.readCatalogMainSnapshotRows(),
+        advisor
+          ? service.readAdvisorInventoryFacts()
+          : service.readCatalogMainSnapshotRows(),
       ),
-      deps.loadMarketplacesCacheOnly(),
-    ]);
-    if (!cache.success || !cache.data)
-      throw new Error('The plugin cache cannot be read right now.');
-    const marketplaces = cache.data.marketplaces;
-    // Main's per-Collection resource-context decision and Codex's own
-    // disabled plugins: either unreadable throws, never an unfiltered list.
-    const [facts, collections, codexDisabled] = await Promise.all([
-      readPluginFacts(deps, cache.data),
+      advisor ? undefined : deps.loadMarketplacesCacheOnly(),
       deps.readCollectionIndex
         ? deps.readCollectionIndex()
         : import('../collections/collection-store').then((store) =>
             store.readCollectionIndex(),
           ),
-      import('../installed-items/installed-item-policy').then((policy) =>
-        policy.readCodexDisabledPluginRefs(marketplaces),
-      ),
+      advisor
+        ? import('../models/advisor-discovery').then((module) =>
+            module.readAdvisorDiscovery(),
+          )
+        : undefined,
     ]);
+    if (discovery) answer.advisorDiscovery = discovery;
+    if (cache && (!cache.success || !cache.data))
+      throw new Error('The plugin cache cannot be read right now.');
+    // Picker rows use compatibility metadata. They do not need installed
+    // member inventories or Codex invocability checks.
+    const cached = cache?.data;
+    const [facts, codexDisabled] = cached
+      ? await Promise.all([
+          readPluginFacts(deps, cached),
+          import('../installed-items/installed-item-policy').then((policy) =>
+            policy.readCodexDisabledPluginRefs(cached.marketplaces),
+          ),
+        ])
+      : [undefined, undefined];
     // The index only says a local snapshot exists. Every id still passes
     // main's live authorization, as the members read did before T05; one
     // denial (a throw) refuses the whole read, never a shorter list.
@@ -352,13 +413,17 @@ export async function readDesktopCatalogMainFacts(
         ...(skill.builtIn === true ? { builtIn: true as const } : {}),
       })),
       plugins: rows.plugins.map((plugin) => {
-        const fact = facts.get(pluginEntryId(plugin));
+        const fact = facts?.get(pluginEntryId(plugin));
         return {
           marketplaceId: plugin.marketplaceId,
           pluginName: plugin.pluginName,
           name: clipCatalogText(plugin.name, NAME_MAX),
           description: clipCatalogText(plugin.description, DESCRIPTION_MAX),
           marketplaceName: clipCatalogText(plugin.marketplaceName, NAME_MAX),
+          ...(advisor &&
+            plugin.harnessCompatibility && {
+              harnessCompatibility: plugin.harnessCompatibility,
+            }),
           claudeSupported: plugin.claudeSupported,
           codexSupported: plugin.codexSupported,
           ...(fact
@@ -386,6 +451,10 @@ export async function readDesktopCatalogMainFacts(
                 configId: server.configId,
                 serverName: clipCatalogText(server.serverName, NAME_MAX),
                 configName: clipCatalogText(server.configName, NAME_MAX),
+                ...(advisor && {
+                  connectionKind: 'CURATED' as const,
+                  accountIsDefault: server.accountIsDefault,
+                }),
                 connectionId: server.connectionId,
                 connectionState: server.connectionState,
                 ...(server.connectionEnabled === undefined
@@ -462,20 +531,23 @@ export async function readDesktopCatalogMainFacts(
     });
   }
   if (request.invocableChat) {
-    // CAN-9911 chatList: one chat's composer facts, read-only, while main
-    // owns chats. No catch: a piece main can't read refuses the read.
-    const { workspaceId, worktreeId, chatId, enableRef } =
-      request.invocableChat;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
+    // CAN-9911 chatList: one chat's composer facts, read-only. The tab row is
+    // core-daemon's where it owns chats (CAN-6995), else main's. No catch: a
+    // piece main can't read refuses the read.
+    const { workspaceId, worktreeId, enableRef } = request.invocableChat;
+    const found = await invocableChatTab(deps, request.invocableChat);
+    const tab = found?.tab;
     const service = await import('../plugins/invocable-inventory-service');
     const facts =
-      tab &&
+      found &&
       (await (
         await import('../services/editor-service')
-      ).readInvocableChatFacts({ workspaceId, worktreeId }, tab, enableRef));
+      ).readInvocableChatFacts(
+        { workspaceId, worktreeId },
+        found.tab,
+        enableRef,
+        found.started,
+      ));
     answer.invocableChat = facts
       ? {
           ...(facts.localSelections && {
@@ -492,34 +564,25 @@ export async function readDesktopCatalogMainFacts(
           ...(facts.discoveryProviderType && {
             discoveryProviderType: facts.discoveryProviderType,
           }),
-          ...(tab?.discovery && {
-            discovery: projectSlashCommandDiscovery(tab.discovery),
-          }),
+          // A row core-daemon sent carries no commands: it projects its own.
+          ...(found?.started === undefined &&
+            tab?.discovery && {
+              discovery: projectSlashCommandDiscovery(tab.discovery),
+            }),
           ...(facts.skippedMods && { skippedMods: facts.skippedMods }),
           extraDisabledPluginRefs: await service.readExtraDisabledPluginRefs(),
         }
       : null;
   }
   if (request.invocableResolve) {
-    const { workspaceId, worktreeId, chatId, ...row } =
+    const { workspaceId, worktreeId, providerType, entry, selections } =
       request.invocableResolve;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
+    const row = { providerType, entry, selections };
+    const tab = (await invocableChatTab(deps, request.invocableResolve))?.tab;
     if (!tab) throw new Error('The chat was not found.');
     answer.invocableResolve = await (
       await import('../services/editor-service')
     ).readInvocableResolveFacts({ workspaceId, worktreeId }, tab, row);
-  }
-  if (request.invocableCompatPrepare) {
-    // Named residual (CAN-9911): main's existing prepare for a daemon decline.
-    const { marketplaceId, pluginName } = request.invocableCompatPrepare;
-    const { prepareCodexCompatibilityPlugin } =
-      await import('../plugins/plugin-service');
-    answer.invocableCompatPrepared = (
-      await prepareCodexCompatibilityPlugin(marketplaceId, pluginName)
-    ).success;
   }
   if (request.invocableSkillRefs)
     answer.excludedSkillKeys = await (

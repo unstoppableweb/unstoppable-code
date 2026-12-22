@@ -245,8 +245,34 @@ export function registerGitHubRepositoriesRouteSuite(options: {
       ).rejects.toBe(refusal);
     });
 
-    it("pages main's core.integration.resource.list over the daemon's snapshot, cursors intact", async () => {
-      const query = jest.fn(() => Promise.resolve(SNAPSHOT));
+    // CAN-9907 L0: core-daemon serves resource.list itself (over this same
+    // listing); main forwards it and mints no cursor of its own.
+    it("forwards main's core.integration.resource.list to core-daemon, cursors intact", async () => {
+      const repository = (name: string): object => ({
+        integrationId: 'github',
+        resourceId: `github-repository.${name}`,
+        kind: 'repository',
+        name,
+        locator: `https://github.com/${name}`,
+        capabilities: ['pull'],
+        updatedAt: '2026-12-15T12:00:00Z',
+      });
+      const query = jest.fn(
+        (name: string, params: { cursor?: string | null }) =>
+          Promise.resolve(
+            name !== 'core.integration.resource.list'
+              ? SNAPSHOT
+              : params.cursor === null
+                ? {
+                    resources: [
+                      repository('octo/repo-1'),
+                      repository('octo/repo-2'),
+                    ],
+                    nextCursor: 'daemon-cursor-1',
+                  }
+                : { resources: [repository('octo/repo-3')], nextCursor: null },
+          ),
+      );
       session(query);
       const caller: CanopyCallerDescriptor = {
         principalId: 'local-desktop-user',
@@ -269,7 +295,7 @@ export function registerGitHubRepositoriesRouteSuite(options: {
           { caller },
         )) as { resources: unknown[]; nextCursor: string | null };
       expect(first.resources).toHaveLength(2);
-      expect(first.nextCursor).not.toBeNull();
+      expect(first.nextCursor).toBe('daemon-cursor-1');
       const second = (await options
         .runtime()
         .query(
@@ -279,7 +305,14 @@ export function registerGitHubRepositoriesRouteSuite(options: {
         )) as { resources: unknown[]; nextCursor: string | null };
       expect(second.resources).toHaveLength(1);
       expect(second.nextCursor).toBeNull();
-      expect(query).toHaveBeenCalledTimes(2);
+      // Main read no listing of its own for either page.
+      expect(query.mock.calls.map(([name, sent]) => [name, sent])).toEqual([
+        ['core.integration.resource.list', { ...params, cursor: null }],
+        [
+          'core.integration.resource.list',
+          { ...params, cursor: 'daemon-cursor-1' },
+        ],
+      ]);
       expect(await handle.listRepositories({})).toEqual({
         snapshotId: 'daemon-snapshot-7',
         repositories: [
@@ -305,7 +338,7 @@ export function registerGitHubRepositoriesRouteSuite(options: {
       });
     });
 
-    it('leaves the Linear port on main: a Linear list never reaches the daemon', async () => {
+    it('serves a Linear list from the Linear port, never the GitHub listing', async () => {
       const query = jest.fn(() => Promise.resolve(SNAPSHOT));
       const get = session(query);
       const readTeamKeys = jest.fn(() =>
@@ -315,8 +348,6 @@ export function registerGitHubRepositoriesRouteSuite(options: {
         authorityId: 'local-desktop',
         github: handle,
         observeGitHubCli: jest.fn(),
-        sourceRepository: null,
-        starRepository: jest.fn(),
         linear: {
           readCredentialState: jest.fn(() =>
             Promise.resolve('stored' as const),
@@ -324,7 +355,6 @@ export function registerGitHubRepositoriesRouteSuite(options: {
           readCurrentScope: jest.fn(() => Promise.resolve('scope')),
           readTeamKeys,
           readIssue: jest.fn(),
-          validate: jest.fn(),
         },
       });
       await Promise.resolve(

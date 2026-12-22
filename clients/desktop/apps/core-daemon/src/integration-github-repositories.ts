@@ -5,7 +5,13 @@ import {
 } from '@canopy/core-platform/bundled-gh';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import type { GitHubCredentialSource } from '@canopy/core-runtime/node/git';
-import { createCoreIntegrationGitHubRepositoriesModule } from '@canopy/core-runtime/node/github';
+import {
+  createCoreIntegrationGitHubRepositoriesModule,
+  type GitHubCredentialDescription,
+  type GitHubRepositorySnapshot,
+} from '@canopy/core-runtime/node/github';
+import type { VaultFamilyPresenceSource } from '@canopy/core-runtime/node/vault';
+import type { CoreIntegrationGitHubRepositoryAccess } from '@canopy/protocol/canopy-core';
 import {
   createGitHubCliTokenRun,
   type GitHubCliTokenRun,
@@ -92,9 +98,23 @@ export function cachedGitHubCliToken(
   };
 }
 
+/** A listed repository as the results-only GitHub handle reports it. */
+function repositoryRecord(
+  access: CoreIntegrationGitHubRepositoryAccess,
+): GitHubRepositorySnapshot['repositories'][number] {
+  return {
+    fullName: access.fullName,
+    webUrl: access.htmlUrl,
+    permissions: (['pull', 'push', 'admin'] as const).filter(
+      (permission) => access.permissions[permission],
+    ),
+    updatedAt: access.updatedAt,
+  };
+}
+
 export function createDaemonGitHubRepositoriesModule(options: {
   /** The vault's GitHub credential authority: the stored PAT, always first. */
-  readonly pat: GitHubCredentialSource;
+  readonly pat: GitHubCredentialSource & VaultFamilyPresenceSource;
   /**
    * The desktop PAT's generation; `null` while the desktop holds no PAT. Any
    * other answer, or a failure to read it, keeps `gh` from running, as
@@ -108,7 +128,19 @@ export function createDaemonGitHubRepositoriesModule(options: {
   /** Test seams. */
   readonly githubCliRun?: GitHubCliTokenRun;
   readonly fetch?: typeof fetch;
-}): { readonly module: RuntimeModule; clearCaches(): void; shutdown(): void } {
+}): {
+  readonly module: RuntimeModule;
+  /**
+   * CAN-9907 L0: the credential's configured state for `core.integration.get`
+   * and `list`, from the same order the listing uses (the stored PAT, else
+   * the `gh` sign-in while the desktop holds no PAT). No material leaves it.
+   */
+  describe(): Promise<GitHubCredentialDescription>;
+  /** The listing as the results-only handle's snapshot. */
+  listRepositories(signal: AbortSignal): Promise<GitHubRepositorySnapshot>;
+  clearCaches(): void;
+  shutdown(): void;
+} {
   let located: { readonly path: string | null } | undefined;
   const ghToken = cachedGitHubCliToken(
     options.githubCliRun ??
@@ -147,8 +179,44 @@ export function createDaemonGitHubRepositoriesModule(options: {
     log: options.log,
     send: createGitHubListingSend(options.fetch ?? fetch),
   });
+  const legacy = async (): Promise<
+    | { readonly ok: true; readonly generation: string | null }
+    | { readonly ok: false }
+  > => {
+    try {
+      return { ok: true, generation: await options.legacyGeneration() };
+    } catch {
+      return { ok: false };
+    }
+  };
   return {
     module: composed.module,
+    async describe() {
+      const [vault, desktop] = await Promise.all([
+        options.pat.presence(),
+        legacy(),
+      ]);
+      // A desktop PAT the vault copy has not caught up with is still a PAT.
+      if (vault === 'stored' || (desktop.ok && desktop.generation !== null))
+        return { tokenSource: 'pat', storedCredential: 'present' };
+      const storedCredential: GitHubCredentialDescription['storedCredential'] =
+        vault === 'unreadable'
+          ? 'storage-unavailable'
+          : desktop.ok
+            ? 'absent'
+            : 'unreadable';
+      // `gh` serves only while the desktop holds no PAT, as the listing does.
+      const token = desktop.ok ? await ghToken.read() : null;
+      token?.fill(0);
+      return { tokenSource: token ? 'gh-cli' : 'none', storedCredential };
+    },
+    async listRepositories(signal) {
+      const snapshot = await composed.read(signal);
+      return {
+        snapshotId: snapshot.snapshotId,
+        repositories: snapshot.access.map(repositoryRecord),
+      };
+    },
     clearCaches: () => {
       composed.clearCaches();
     },

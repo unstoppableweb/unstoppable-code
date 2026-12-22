@@ -4,10 +4,11 @@ import {
   CORE_ACTIVITY_GRANTS,
   CORE_ACTIVITY_INSTRUCTION_DEFINITIONS,
   CORE_ACTIVITY_QUERY_DEFINITIONS,
+  CORE_ACTIVITY_STREAM_DEFINITIONS,
   type CanopyGrantName,
   type CoreActivityBgProcessStopOutcome,
   type CoreActivityBgProcessStopParams,
-  type CoreActivityLiveBgTasksChatState,
+  type CoreActivityBgTasksHostRequestRespondParams,
   type CoreActivityLiveBgTasksListParams,
   type CoreActivityTaskOutputReadParams,
   type CoreActivityTaskOutputReadResult,
@@ -22,6 +23,12 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { isValidId } from '../identifiers';
 import { openConfinedOutputFile } from '../worktree/activity-full-output';
+import {
+  activityBgTasksHostUnavailableError,
+  createCoreActivityBgTasksHostBridge,
+  type CoreActivityBgTasksHostBridge,
+  type CoreActivityBgTasksHostPort,
+} from './bg-tasks-host-bridge';
 
 const TAIL_BYTES = 256 * 1024;
 const TAIL_LINES = 2_000;
@@ -35,11 +42,16 @@ export const CORE_ACTIVITY_CALLER_GRANTS = [
   CORE_ACTIVITY_GRANTS.write,
 ] as const;
 
-/** Background-task operations staged on core-daemon (wiring follows #12932). */
+/**
+ * The daemon's live background-task host operations (CAN-9912): the three
+ * activity-panel controls and the reverse bridge to the agent session host.
+ */
 export const CORE_ACTIVITY_BG_TASKS_OPERATIONS = [
   'core.activity.bgProcess.stop',
   'core.activity.liveBgTasks.list',
   'core.activity.taskOutput.read',
+  'core.activity.bgTasks.hostRequests',
+  'core.activity.bgTasks.hostRequest.respond',
 ] as const;
 
 export interface DaemonTaskOutputSlice {
@@ -58,27 +70,11 @@ export interface CoreActivityRecordedTaskOutput {
 }
 
 /**
- * Host port backed by the daemon's agent session runtime once #12932 flips
- * agent-host ownership to core-daemon.
+ * The agent session host the daemon's activity host asks for live-task state
+ * and the stop effect: Electron main over the reverse bridge today, the
+ * daemon's own session runtime once #12932 moves agent sessions.
  */
-export interface CoreActivityBgTasksHost {
-  stopTaskForSession(
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-    taskId: string,
-  ): Promise<CoreActivityBgProcessStopOutcome>;
-  getLiveBackgroundTaskSnapshot(
-    projectId: string,
-    worktreeId: string,
-  ): Record<string, CoreActivityLiveBgTasksChatState>;
-  getRecordedTaskOutput(
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-    taskId: string,
-  ): CoreActivityRecordedTaskOutput | null;
-}
+export type CoreActivityBgTasksHost = CoreActivityBgTasksHostPort;
 
 function generationOf(path: string, dev: number, ino: number): string {
   return createHash('sha256')
@@ -240,33 +236,49 @@ function assertDesktopPeer(
   }
 }
 
-function hostUnavailableError(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    code: 'core.activity.agentHostUnavailable',
-    message: 'Daemon agent session host is not active in this process.',
-    retry: { kind: 'never' },
-  });
-}
-
 export interface CoreActivityBgTasksModuleOptions {
+  /**
+   * An in-process agent session host. When it answers `undefined`, the
+   * module serves through its reverse host-request bridge.
+   */
   readonly getHost: () => CoreActivityBgTasksHost | undefined;
   readonly os: PlatformOperatingSystem | null;
+  readonly hostBridge?: CoreActivityBgTasksHostBridge;
+}
+
+function stopKeyOf(params: CoreActivityBgProcessStopParams): string {
+  return JSON.stringify([
+    params.projectId,
+    params.worktreeId,
+    params.chatId,
+    params.taskId,
+  ]);
 }
 
 /**
- * RuntimeModule serving `core.activity.bgProcess.stop`,
- * `core.activity.liveBgTasks.list`, and `core.activity.taskOutput.read`
- * (CAN-9912; desktop IPC wiring follows #12932).
+ * RuntimeModule for the daemon's live background-task host (CAN-9912):
+ * `core.activity.bgProcess.stop`, `core.activity.liveBgTasks.list`,
+ * `core.activity.taskOutput.read`, and the peer-bound
+ * `core.activity.bgTasks.hostRequests` / `.hostRequest.respond` bridge to the
+ * agent session host. The daemon owns admission, ids, the confined output
+ * read and paging, and coalesces concurrent stops of one task.
  */
 export function createCoreActivityBgTasksModule(
   options: CoreActivityBgTasksModuleOptions,
 ): RuntimeModule {
+  const hostBridge =
+    options.hostBridge ?? createCoreActivityBgTasksHostBridge();
   const resolveHost = (): CoreActivityBgTasksHost => {
     const host = options.getHost();
-    if (!host) throw hostUnavailableError();
-    return host;
+    if (host) return host;
+    if (!hostBridge.hasSubscriber())
+      throw activityBgTasksHostUnavailableError();
+    return hostBridge.port;
   };
+  const stopsInFlight = new Map<
+    string,
+    Promise<CoreActivityBgProcessStopOutcome>
+  >();
 
   return defineRuntimeModule({
     name: 'core.activity.bgTasks',
@@ -276,12 +288,21 @@ export function createCoreActivityBgTasksModule(
       instructions: {
         'core.activity.bgProcess.stop':
           CORE_ACTIVITY_INSTRUCTION_DEFINITIONS['core.activity.bgProcess.stop'],
+        'core.activity.bgTasks.hostRequest.respond':
+          CORE_ACTIVITY_INSTRUCTION_DEFINITIONS[
+            'core.activity.bgTasks.hostRequest.respond'
+          ],
       },
-      streams: {},
+      streams: {
+        'core.activity.bgTasks.hostRequests':
+          CORE_ACTIVITY_STREAM_DEFINITIONS[
+            'core.activity.bgTasks.hostRequests'
+          ],
+      },
     },
     handlers: {
       queries: {
-        'core.activity.liveBgTasks.list': (
+        'core.activity.liveBgTasks.list': async (
           params: CoreActivityLiveBgTasksListParams,
           context: CanopyHandlerContext,
         ) => {
@@ -292,9 +313,10 @@ export function createCoreActivityBgTasksModule(
             throw invalidArgument('Invalid worktreeId');
           const host = resolveHost();
           return {
-            chats: host.getLiveBackgroundTaskSnapshot(
+            chats: await host.getLiveBackgroundTaskSnapshot(
               params.projectId,
               params.worktreeId,
+              context.signal,
             ),
           };
         },
@@ -312,11 +334,12 @@ export function createCoreActivityBgTasksModule(
           if (!SAFE_TASK_ID_RE.test(params.taskId))
             throw invalidArgument('Invalid taskId');
           const host = resolveHost();
-          const recorded = host.getRecordedTaskOutput(
+          const recorded = await host.getRecordedTaskOutput(
             params.projectId,
             params.worktreeId,
             params.chatId,
             params.taskId,
+            context.signal,
           );
           if (!recorded) return { status: 'not_found' };
           const requireWholeLines = params.requireWholeLines === true;
@@ -362,16 +385,51 @@ export function createCoreActivityBgTasksModule(
           if (!SAFE_TASK_ID_RE.test(params.taskId))
             throw invalidArgument('Invalid taskId');
           const host = resolveHost();
-          const outcome = await host.stopTaskForSession(
-            params.projectId,
-            params.worktreeId,
-            params.chatId,
-            params.taskId,
+          // A second stop of the same task while the first is in flight
+          // shares its outcome instead of stopping the process twice.
+          const key = stopKeyOf(params);
+          let stopping = stopsInFlight.get(key);
+          if (!stopping) {
+            stopping = Promise.resolve()
+              .then(() =>
+                host.stopTaskForSession(
+                  params.projectId,
+                  params.worktreeId,
+                  params.chatId,
+                  params.taskId,
+                ),
+              )
+              .finally(() => {
+                stopsInFlight.delete(key);
+              });
+            stopsInFlight.set(key, stopping);
+          }
+          return { outcome: await stopping };
+        },
+        'core.activity.bgTasks.hostRequest.respond': (
+          params: CoreActivityBgTasksHostRequestRespondParams,
+          context: CanopyHandlerContext,
+        ) => {
+          assertDesktopPeer(context, CORE_ACTIVITY_GRANTS.write);
+          return Promise.resolve(
+            hostBridge.respond(
+              context.caller.clientInstanceId,
+              params.requestId,
+              params.outcome,
+            ),
           );
-          return { outcome };
         },
       },
-      streams: {},
+      streams: {
+        'core.activity.bgTasks.hostRequests': (_params, context, sink) => {
+          assertDesktopPeer(context, CORE_ACTIVITY_GRANTS.write);
+          return Promise.resolve(
+            hostBridge.subscribe(context.caller.clientInstanceId, (item) =>
+              sink.emit(item),
+            ),
+          );
+        },
+      },
     },
   });
 }

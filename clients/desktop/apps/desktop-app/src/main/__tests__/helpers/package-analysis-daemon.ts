@@ -5,10 +5,12 @@ import {
 } from '@canopy/core-runtime';
 import { createCoreCatalogPackageAnalysisHandlers } from '@canopy/core-runtime/node/catalog/package-analysis/handlers';
 import { createPackageAnalysisRegistry } from '@canopy/core-runtime/node/catalog/package-analysis/registry';
+import { createSubjectPackageAnalyzer } from '@canopy/execution-engine/node/pipelines/subject-package-analysis';
 import {
   CORE_CATALOG_PACKAGE_ANALYSIS_GRANT,
   CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_PACKAGE_ANALYSIS_QUERY_DEFINITIONS,
+  CatalogPackageAnalysisAnalyzeSubjectResultSchema,
   CatalogPackageAnalysisBindCloudCopyResultSchema,
   CatalogPackageAnalysisCancelResultSchema,
   CatalogPackageAnalysisCommitResultSchema,
@@ -17,6 +19,8 @@ import {
   CatalogPackageAnalysisReadBlobResultSchema,
   CatalogPackageAnalysisRegisterResultSchema,
   type CanopyCallerDescriptor,
+  type CatalogPackageAnalysisAnalyzeSubjectParams,
+  type CatalogPackageAnalysisAnalyzeSubjectResult,
   type CatalogPackageAnalysisBindCloudCopyParams,
   type CatalogPackageAnalysisBindCloudCopyResult,
   type CatalogPackageAnalysisCancelParams,
@@ -34,6 +38,11 @@ import {
 import type { PackageAnalysisCommitCloudPort } from '@canopy/core-runtime/node/catalog/package-analysis/handlers';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { mapPackageAnalysisCommitDaemonError } from '../../lib/daemon-package-analysis-error';
+import {
+  loadInvocableInventoryInDaemon,
+  refreshInvocableInventoryInDaemon,
+} from '../../lib/daemon-invocable-inventory-route';
+import { getDataDir } from '../../lib/paths';
 
 const CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
@@ -48,6 +57,8 @@ const CALLER: CanopyCallerDescriptor = {
  * run Electron main without a daemon socket (CAN-9911). Serves
  * `core.catalog.packageAnalysis.*` through a real `CanopyDispatcher` over the
  * exact `createPackageAnalysisRegistry` + handlers composed by `core-daemon`.
+ * `analyzeSubject` runs the daemon's subject analyzer on the test's data root
+ * over the inventory route the suite provides (usually the in-process one).
  */
 export function inProcessPackageAnalysisRoute(): {
   readonly DAEMON_PACKAGE_ANALYSIS_PLATFORMS: Readonly<
@@ -57,6 +68,9 @@ export function inProcessPackageAnalysisRoute(): {
   readonly registerPackageAnalysisInDaemon: (
     params: CatalogPackageAnalysisRegisterParams,
   ) => Promise<CatalogPackageAnalysisRegisterResult>;
+  readonly analyzeSubjectPackageInDaemon: (
+    params: CatalogPackageAnalysisAnalyzeSubjectParams,
+  ) => Promise<CatalogPackageAnalysisAnalyzeSubjectResult>;
   readonly cancelPackageAnalysisInDaemon: (
     params: CatalogPackageAnalysisCancelParams,
   ) => Promise<CatalogPackageAnalysisCancelResult>;
@@ -109,17 +123,31 @@ export function inProcessPackageAnalysisRoute(): {
     recordCredentialRejected: () =>
       Promise.resolve({ kind: 'recorded' as const }),
   };
-  const handlers = createCoreCatalogPackageAnalysisHandlers(registry, {
-    cloud: {
-      authority: inProcessAuthority,
-      baseUrl: 'https://cloud.example.test',
-      wellKnownNamespace: 'canopy',
-      knownCapabilities: ['collections-crud-v1'],
-      // Forward lazily so test suites spying on globalThis.fetch observe every upload call.
-      fetch: (...args) => globalThis.fetch(...args),
+  const handlers = createCoreCatalogPackageAnalysisHandlers(
+    registry,
+    {
+      cloud: {
+        authority: inProcessAuthority,
+        baseUrl: 'https://cloud.example.test',
+        wellKnownNamespace: 'canopy',
+        knownCapabilities: ['collections-crud-v1'],
+        // Forward lazily so test suites spying on globalThis.fetch observe every upload call.
+        fetch: (...args) => globalThis.fetch(...args),
+      },
+      sleep: () => Promise.resolve(),
     },
-    sleep: () => Promise.resolve(),
-  });
+    createSubjectPackageAnalyzer(
+      {
+        dataRoot: getDataDir,
+        platform: process.platform,
+        inventory: {
+          load: (params) => loadInvocableInventoryInDaemon(params),
+          refresh: (params) => refreshInvocableInventoryInDaemon(params),
+        },
+      },
+      registry,
+    ),
+  );
   const module = defineRuntimeModule({
     name: 'core.catalog.packageAnalysis',
     plane: 'core',
@@ -151,6 +179,14 @@ export function inProcessPackageAnalysisRoute(): {
       CatalogPackageAnalysisRegisterResultSchema.parse(
         await dispatcher.instruction(
           'core.catalog.packageAnalysis.register',
+          params,
+          { caller: CALLER },
+        ),
+      ),
+    analyzeSubjectPackageInDaemon: async (params) =>
+      CatalogPackageAnalysisAnalyzeSubjectResultSchema.parse(
+        await dispatcher.instruction(
+          'core.catalog.packageAnalysis.analyzeSubject',
           params,
           { caller: CALLER },
         ),

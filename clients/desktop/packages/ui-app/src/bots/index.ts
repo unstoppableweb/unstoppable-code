@@ -30,6 +30,7 @@ export {
   BotMonitorsUncheckedNote,
   useBackgroundTrayBotMonitors,
 } from './bot-monitor-listing';
+export { useBotMonitorListing } from './bot-monitors-context';
 export {
   BotHeldTaskNotice,
   BotHeldTaskQueuedMessage,
@@ -49,12 +50,6 @@ export {
   useLiveCreatorBot,
   type BotCreatorMarkSlotProps,
 } from './BotCreatorMarkSlot';
-export {
-  NewBotDialog,
-  newBotFailureCopy,
-  type NewBotDialogProps,
-  type NewBotProject,
-} from './NewBotDialog';
 export {
   MIGRATE_TO_BOT_COPY,
   MigrateToBotDialog,
@@ -88,6 +83,12 @@ export {
   type BotResumeAfterUsageLimitsSettingProps,
 } from './BotResumeAfterUsageLimitsSetting';
 export {
+  BotPausedNotice,
+  HideBotDialog,
+  type BotPausedNoticeProps,
+  type HideBotDialogProps,
+} from './BotPauseControls';
+export {
   BotAlwaysAllowSetting,
   type BotAlwaysAllowSettingProps,
 } from './BotAlwaysAllowSetting';
@@ -105,6 +106,7 @@ export {
   OrchestratorAvatarField,
   OrchestratorAvatarSaveFailure,
   OrchestratorNameField,
+  OrchestratorPinsField,
   type OrchestratorAvatarFieldProps,
 } from './OrchestratorAvatarField';
 export {
@@ -135,11 +137,25 @@ export {
 } from './share/bot-share-review';
 export {
   BotUpdateNotice,
+  BotUpdatesStoppedNotice,
   type BotUpdateNoticeProps,
+  type BotUpdatesStoppedNoticeProps,
 } from './share/BotUpdateNotice';
+export {
+  BotPublishChanges,
+  type BotPublishChangesProps,
+} from './share/BotPublishChanges';
 export { BotDraftGlyph } from './BotDraftGlyph';
+export {
+  BotScopeField,
+  ChooseBotScopeDialog,
+  type BotScopeFieldProps,
+  type BotScopeOption,
+  type ChooseBotScopeDialogProps,
+} from './BotScopeControls';
 export { BotSetupEditButton } from './BotSetupEditButton';
 export {
+  BotCreateProposalCard,
   BotNamedHeader,
   BotSetupCard,
   BotSetupStep,
@@ -148,10 +164,15 @@ export {
   type BotSetupStepState,
 } from './BotSetupChat';
 export {
+  BOT_PAUSE_COPY,
+  BOT_SCOPE_COPY,
+  BOT_SETTINGS_COPY,
   BOT_SHARE_COPY,
   NEW_BOT_COPY,
   NEW_BOT_FIELD_ERRORS,
   NEW_BOT_SETUP_COPY,
+  BOT_START_COPY,
+  newBotFailureCopy,
 } from './bots-copy';
 export type { BotArchiveStopSharing } from './BotArchiveDialog';
 export {
@@ -175,6 +196,7 @@ export {
   type SharedBotPluginListProps,
 } from './share/SharedBotPluginList';
 export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';
+export { SUGGESTED_BOT_COPY } from './bots-copy';
 export {
   SharedBotWorkflowRoutineList,
   type SharedBotWorkflowRoutineListProps,
@@ -196,7 +218,24 @@ export {
   type BotApprovalLineView,
 } from './approvals/bot-approval-line-model';
 export {
+  BotTriggersTable,
+  botTriggerKindName,
+  botTriggerRows,
+  type BotTriggerKind,
+} from './triggers/BotTriggersTable';
+export { planBotTriggerDelete } from './triggers/bot-trigger-delete';
+export { planBotTriggerAdd } from './triggers/bot-trigger-add';
+export {
+  BotLinearLabelKeeper,
+  BotTriggerAddPanel,
+  BotTriggerEditPanel,
+  BotTriggersFailure,
+  botTriggerEditTarget,
   BotTriggersPanel,
+  LinearConnectAction,
+  linearStateLine,
+  type BotTriggerEditSource,
+  type BotTriggerEditTarget,
   type BotTriggersPanelProps,
   type BotTriggersPinProject,
   type BotTriggersReadOnly,
@@ -239,6 +278,8 @@ export {
   BotSchedulePresetPicker,
   type BotSchedulePresetPickerProps,
 } from './schedules/BotSchedulePresetPicker';
+export { friendlyTimeZone } from './schedules/friendly-time-zone';
+export { botUpcomingRuns } from './schedules/upcoming-runs';
 export {
   BOT_CONVERSATIONS_COPY,
   BOT_SCHEDULES_COPY,
@@ -261,9 +302,32 @@ export {
   BotEmptyState,
   type BotEmptyStateProps,
   type BotEmptyStateTab,
+  type BotSetupFacts,
 } from './BotEmptyState';
 export {
+  BotStartOptions,
+  BOT_START_DEFAULT_SCHEDULE,
+  BOT_START_SOURCES,
+  botStartBlockedBy,
+  botStartEvents,
+  botStartTicked,
+  type BotStartOptionsProps,
+  type BotStartPartFailure,
+  type BotStartRoutine,
+  type BotStartSetup,
+} from './BotStartOptions';
+export {
   NOTHING_STARTS_BOT,
+  BotStartsWhenLine,
   botStartsWhen,
+  type BotStartChoice,
+  type BotStartSource,
   type BotStartsWhen,
 } from './bot-starts-when';
+export { botStartTelegram, type BotStartTelegram } from './bot-start-telegram';
+export {
+  AllTemplatesLink,
+  BOT_TEMPLATE_GALLERY_COPY,
+  BotTemplatesView,
+} from './BotTemplateGallery';
+export { type BotFactsSlot } from './BotsTable';

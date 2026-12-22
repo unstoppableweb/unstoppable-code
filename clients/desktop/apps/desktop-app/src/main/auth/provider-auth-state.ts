@@ -60,6 +60,8 @@ import {
   observeProviderAuthOnDaemon,
   ProviderAuthOwnerUnavailableError,
   readProviderAuthStateOnDaemon,
+  readClaudeAuthStatusOnDaemon,
+  readCodexAuthStatusOnDaemon,
   selectDaemonProviderAuth,
 } from './daemon-provider-auth-route';
 import {
@@ -610,6 +612,38 @@ function followProviderAuthOwner(): void {
         })
         .catch(() => undefined);
     },
+  });
+}
+
+export function readClaudeSettingsAuthStatus(options: {
+  readonly forceRefresh?: boolean;
+}): Promise<AgentProviderAuthStatus> {
+  followProviderAuthOwner();
+  const attached = generation;
+  const sentAt = ++contacts;
+  return readClaudeAuthStatusOnDaemon(options, (snapshot, transition) => {
+    // A reply from a detached owner must not replace a newer daemon epoch.
+    if (
+      attached === generation ||
+      (ownerInSync && snapshot.epoch === latest?.epoch)
+    )
+      acceptSnapshot(snapshot, transition, sentAt);
+  });
+}
+
+export function readCodexSettingsAuthStatus(options: {
+  readonly forceRefresh?: boolean;
+}): Promise<AgentProviderAuthStatus> {
+  followProviderAuthOwner();
+  const attached = generation;
+  const sentAt = ++contacts;
+  return readCodexAuthStatusOnDaemon(options, (snapshot, transition) => {
+    // A reply from a detached owner must not replace a newer daemon epoch.
+    if (
+      attached === generation ||
+      (ownerInSync && snapshot.epoch === latest?.epoch)
+    )
+      acceptSnapshot(snapshot, transition, sentAt);
   });
 }
 

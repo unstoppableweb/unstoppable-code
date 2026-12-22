@@ -33,7 +33,11 @@ import type { SendWhileRunning } from '../remote-control/shell/input-delivery';
 import type { ProfileRoleId } from '../plugin-catalog';
 import type { ChatTabPluginSelections } from '../plugins/selections';
 import type { ReferenceEnrichmentMode } from '../reference-previews';
-import type { SidebarNavLayout, SidebarSectionLayout } from '../sidebar';
+import type {
+  SidebarNavLayout,
+  SidebarPinnedChatOrder,
+  SidebarSectionLayout,
+} from '../sidebar';
 import type { SuggestionsState } from '../suggestions';
 import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
@@ -773,6 +777,18 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `DEFAULT_SIDEBAR_SECTION_LAYOUT`. Normalized on read.
    */
   sidebarSectionLayout?: SidebarSectionLayout;
+  /**
+   * Cross-folder manual ordering for hoisted pinned chats in the Chats
+   * section, keyed by scoping context (`personal` or `org:<organizationId>`).
+   * Client-local; absent until the user reorders hoisted pinned chats.
+   */
+  sidebarPinnedChatOrder?: SidebarPinnedChatOrder;
+  /**
+   * The Bot ids in the order the person dragged them into in the Bots
+   * section (CAN-10632). Client-local; absent until the person drags a Bot,
+   * which reads as the section's usual order. Normalized on read.
+   */
+  sidebarBotOrder?: string[];
   branchNamePrefixMode: BranchNamePrefixMode;
   branchNameCustomPrefix: string;
   deleteBranchOnArchive: boolean;

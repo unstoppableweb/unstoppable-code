@@ -4,9 +4,9 @@ import {
   LiveShareMentionMenu,
   LiveShareQuoteReference,
   LiveShareRoomAttachments,
-  LiveShareRoomStrip,
 } from '@canopy/ui-app/sharing';
 import { withLiveShareMarkers } from '@canopy/protocol/untrusted-quote';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { useLiveShareRoomComposerState } from '@/live-share/useLiveShareRoomComposerState';
 import { RoomRecipientControl } from '@/live-share/RoomRecipientControl';
 import { useLiveShareQuoteStore } from '@/live-share/live-share-comments';
@@ -4454,7 +4454,14 @@ function ChatInputContent({
           serializedDraft.text.trim(),
         )
       : null;
-  // A room message to everyone starts no turn: send goes grey.
+  // Something drawn above the editor inside the box in room mode: the
+  // attached room messages or why a room send can't go.
+  const roomHasRowsAboveEditor =
+    roomComposer !== null &&
+    (roomComposer.attachments.length > 0 ||
+      roomBlockedReason !== null ||
+      roomPostError !== null);
+  // A room message to everyone starts no turn: send takes the room send.
   const roomSendTone =
     roomMode && roomComposer?.recipient === 'everyone' ? 'neutral' : 'accent';
   // Whether a send now asks to steer the running turn or waits in the queue
@@ -9089,6 +9096,14 @@ function ChatInputContent({
       ? `terminal:${terminalModeError ?? ''}:${scriptTypeahead.hint ?? ''}`
       : '',
     chipsCompact ? 'compact' : '',
+    // The recipient chip widens with the people here; a change retries the
+    // one line, so it unfolds again when they leave.
+    roomMode
+      ? `room:${roomComposer?.recipient ?? ''}:${
+          roomComposer?.room.people.filter((person) => person.where === 'here')
+            .length ?? 0
+        }`
+      : '',
   ].join('|');
   // Only chips can crowd the text. With none beside it, the one line keeps
   // its text slot however narrow it gets (the placeholder truncates), so a
@@ -9097,7 +9112,8 @@ function ChatInputContent({
     planMode ||
     planReady ||
     (showScheduledSendDraft && scheduledSendDraft !== null) ||
-    isTerminalMode;
+    isTerminalMode ||
+    roomMode;
   // Nothing but the text line (or voice mode's row in its place) fills the
   // box: no prompt, chips row or attachments.
   const composerHoldsOneRow =
@@ -9113,12 +9129,10 @@ function ChatInputContent({
     hasDraftText: serializedDraft.text.length > 0,
     // Voice mode's row spans the box and its live words wrap; the shell
     // keeps it a pill on its own (`voiceOnly`).
-    // Room mode's strip sits above the editor, so the box never folds to
-    // one row while it shows (CAN-10563).
-    allowed:
-      composerHoldsOneRow &&
-      !voiceModeActive &&
-      !(roomComposer !== null && (roomMode || roomComposer.notice !== null)),
+    // Room mode keeps the one line (its recipient chip sits beside send)
+    // unless it draws a row above the editor inside the box: attached room
+    // messages or a room send's error (CAN-10563, CAN-10560).
+    allowed: composerHoldsOneRow && !voiceModeActive && !roomHasRowsAboveEditor,
     draftRevision: value,
     minTextWidth: composerHasSideChips
       ? CHAT_COMPOSER_MIN_TEXT_WIDTH_PX
@@ -10231,6 +10245,12 @@ function ChatInputContent({
       }
     />
   );
+  // Room mode's recipient chip, first on the trailing side, beside the send
+  // it scopes (CAN-10560).
+  const roomRecipient =
+    roomMode && roomComposer !== null && !promptOpen ? (
+      <RoomRecipientControl roomComposer={roomComposer} />
+    ) : null;
   const composerControls =
     voiceModeActive && voiceMode !== null ? (
       <ComposerVoiceModeSurface
@@ -10387,9 +10407,6 @@ function ChatInputContent({
                 })}
               />
             </div>
-            {roomMode && roomComposer !== null && !promptOpen && (
-              <RoomRecipientControl roomComposer={roomComposer} />
-            )}
           </>
         }
         planMode={
@@ -10445,175 +10462,180 @@ function ChatInputContent({
           // action, and with an empty draft voice mode takes Send's slot,
           // so nothing moves or changes weight as the person types.
           // A shell command is typed, not dictated: no microphone.
-          isEditingQueued && editingState ? (
-            <MessageEditCancelSave
-              onCancel={editingState.onCancel}
-              onSave={handleSend}
-              saveDisabled={!serializedDraft.text.trim()}
-            />
-          ) : isTerminalMode ? (
-            <ComposerSendButton
-              kind="terminal"
-              onRun={handleSend}
-              disabled={!terminalCommand}
-              failed={terminalModeError !== null}
-            />
-          ) : (questionPromptOpen &&
-              questionPrompt.readOnlyHint !== undefined) ||
-            readOnlyPlanHolds ? null : questionPromptOpen &&
-            (questionPrompt.prompt.skips(serializedDraft.text) ||
-              questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
-            // An open question owns the trailing action, even mid-turn: stop
-            // returns once the question is closed (x or Esc).
-            // Until something is answered, Skip takes send's place.
-            <>
-              {renderVoiceButton()}
-              {questionPrompt.prompt.skips(serializedDraft.text) &&
-              scopeCapabilities.chatQuestionDismiss === true ? (
-                <QuestionSkipButton
-                  busy={questionPrompt.busy}
-                  disabled={questionPrompt.disconnected}
-                  onSkip={questionPrompt.skip}
-                />
-              ) : (
+          <>
+            {roomRecipient}
+            {isEditingQueued && editingState ? (
+              <MessageEditCancelSave
+                onCancel={editingState.onCancel}
+                onSave={handleSend}
+                saveDisabled={!serializedDraft.text.trim()}
+              />
+            ) : isTerminalMode ? (
+              <ComposerSendButton
+                kind="terminal"
+                onRun={handleSend}
+                disabled={!terminalCommand}
+                failed={terminalModeError !== null}
+              />
+            ) : (questionPromptOpen &&
+                questionPrompt.readOnlyHint !== undefined) ||
+              readOnlyPlanHolds ? null : questionPromptOpen &&
+              (questionPrompt.prompt.skips(serializedDraft.text) ||
+                questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
+              // An open question owns the trailing action, even mid-turn: stop
+              // returns once the question is closed (x or Esc).
+              // Until something is answered, Skip takes send's place.
+              <>
+                {renderVoiceButton()}
+                {questionPrompt.prompt.skips(serializedDraft.text) &&
+                scopeCapabilities.chatQuestionDismiss === true ? (
+                  <QuestionSkipButton
+                    busy={questionPrompt.busy}
+                    disabled={questionPrompt.disconnected}
+                    onSkip={questionPrompt.skip}
+                  />
+                ) : (
+                  <ComposerSendButton
+                    kind="send"
+                    onSend={handleSend}
+                    disabled={
+                      !questionPrompt.prompt.canSend(serializedDraft.text) ||
+                      questionPrompt.busy !== null ||
+                      questionPrompt.disconnected
+                    }
+                    pending={false}
+                    dataTestId="chat-question-send"
+                  />
+                )}
+              </>
+            ) : isStreaming && chatSendDisabled ? (
+              <ComposerSendButton
+                kind="send"
+                onSend={handleSend}
+                disabled
+                pending={false}
+                blockedReason="Sending is not enabled on this paired computer"
+              />
+            ) : isStreaming &&
+              draftHasSendableContent &&
+              composerShortcutsEnabled &&
+              !cancelShortcutArmed &&
+              !stopPressedHere &&
+              cloudStop === undefined ? (
+              // Typed while a turn runs: Send takes Stop's place and names what
+              // Enter does, and ⌘↵ when this chat can steer. Esc still stops.
+              // A Stop already pressed, armed or refused keeps its slot, and so
+              // does a pane that doesn't own Esc (an inactive split pane).
+              <>
+                {renderDictationButton()}
                 <ComposerSendButton
                   kind="send"
                   onSend={handleSend}
                   disabled={
-                    !questionPrompt.prompt.canSend(serializedDraft.text) ||
-                    questionPrompt.busy !== null ||
-                    questionPrompt.disconnected
+                    isResourceGuardBlocked ||
+                    tab?.firstSendPreparing === true ||
+                    cloudUploading ||
+                    cloudChatDeleted
                   }
-                  pending={false}
-                  dataTestId="chat-question-send"
-                />
-              )}
-            </>
-          ) : isStreaming && chatSendDisabled ? (
-            <ComposerSendButton
-              kind="send"
-              onSend={handleSend}
-              disabled
-              pending={false}
-              blockedReason="Sending is not enabled on this paired computer"
-            />
-          ) : isStreaming &&
-            draftHasSendableContent &&
-            composerShortcutsEnabled &&
-            !cancelShortcutArmed &&
-            !stopPressedHere &&
-            cloudStop === undefined ? (
-            // Typed while a turn runs: Send takes Stop's place and names what
-            // Enter does, and ⌘↵ when this chat can steer. Esc still stops.
-            // A Stop already pressed, armed or refused keeps its slot, and so
-            // does a pane that doesn't own Esc (an inactive split pane).
-            <>
-              {renderDictationButton()}
-              <ComposerSendButton
-                kind="send"
-                onSend={handleSend}
-                disabled={
-                  isResourceGuardBlocked ||
-                  tab?.firstSendPreparing === true ||
-                  cloudUploading ||
-                  cloudChatDeleted
-                }
-                pending={pendingModelChange !== undefined}
-                actionLabel={
-                  sendSchedules
-                    ? 'Schedule'
-                    : runningTurnSendLabel(runningTurnSendMode)
-                }
-                {...(runningTurnOtherWay === null || sendSchedules
-                  ? {}
-                  : {
-                      moreShortcuts: [
-                        {
-                          label: runningTurnSendLabel(runningTurnOtherWay),
-                          shortcut: formatShortcut('send-message-other-way'),
-                        },
-                      ],
-                      onSendOtherWay: handleSendOtherWay,
-                    })}
-                {...(isResourceGuardBlocked
-                  ? { blockedReason: resourceGuardMessage ?? 'Send message' }
-                  : cloudUploading
-                    ? { blockedReason: 'Attachments are uploading' }
-                    : cloudChatDeleted
-                      ? { blockedReason: 'This chat was deleted' }
-                      : {})}
-                tone={roomSendTone}
-                dataTestId="chat-running-turn-send"
-              />
-            </>
-          ) : isStreaming ? (
-            // Beside Stop only the microphone: voice mode waits for the turn.
-            <>
-              {renderDictationButton()}
-              <ComposerSendButton
-                kind="stop"
-                onStop={handleCancelRunningChat}
-                pending={pendingModelChange !== undefined}
-                stopping={cloudStop === 'stopping' || cloudStop === 'retryable'}
-                stopRetryable={cloudStop === 'retryable'}
-                // A turn still starting on a sleeping project ends only once
-                // it wakes: the stop says what it waits for (CAN-6721).
-                stopWaitsForWake={cloudTurnWaitsForWake}
-                armed={cancelShortcutArmed}
-                shortcutReady={composerShortcutsEnabled}
-                dataTestId="chat-stop-generation"
-              />
-            </>
-          ) : voiceMode !== null &&
-            // In room mode the grey send keeps its slot (CAN-10563).
-            !roomMode &&
-            !draftHasSendableContent &&
-            pendingModelChange === undefined ? (
-            // Nothing to send: voice mode is the primary action, in Send's
-            // slot and Send's look. Typing swaps only the icon in that
-            // slot, so nothing beside it moves or changes weight.
-            <>
-              {renderDictationButton()}
-              {renderVoiceModeButton(true)}
-            </>
-          ) : (
-            <>
-              {voiceMode !== null
-                ? renderDictationButton()
-                : renderVoiceButton()}
-              <ComposerSendButton
-                kind="send"
-                onSend={handleSend}
-                disabled={
-                  chatSendDisabled ||
-                  !draftHasSendableContent ||
-                  isResourceGuardBlocked ||
-                  tab?.firstSendPreparing === true ||
-                  cloudUploading ||
-                  cloudChatDeleted
-                }
-                pending={pendingModelChange !== undefined}
-                tone={roomSendTone}
-                {...(roomSendTone === 'neutral' && {
-                  actionLabel: 'Send to everyone',
-                })}
-                {...(chatSendDisabled
-                  ? {
-                      blockedReason:
-                        'Sending is not enabled on this paired computer',
-                    }
-                  : isResourceGuardBlocked
-                    ? {
-                        blockedReason: resourceGuardMessage ?? 'Send message',
-                      }
+                  pending={pendingModelChange !== undefined}
+                  actionLabel={
+                    sendSchedules
+                      ? 'Schedule'
+                      : runningTurnSendLabel(runningTurnSendMode)
+                  }
+                  {...(runningTurnOtherWay === null || sendSchedules
+                    ? {}
+                    : {
+                        moreShortcuts: [
+                          {
+                            label: runningTurnSendLabel(runningTurnOtherWay),
+                            shortcut: formatShortcut('send-message-other-way'),
+                          },
+                        ],
+                        onSendOtherWay: handleSendOtherWay,
+                      })}
+                  {...(isResourceGuardBlocked
+                    ? { blockedReason: resourceGuardMessage ?? 'Send message' }
                     : cloudUploading
                       ? { blockedReason: 'Attachments are uploading' }
                       : cloudChatDeleted
                         ? { blockedReason: 'This chat was deleted' }
                         : {})}
-              />
-            </>
-          )
+                  tone={roomSendTone}
+                  dataTestId="chat-running-turn-send"
+                />
+              </>
+            ) : isStreaming ? (
+              // Beside Stop only the microphone: voice mode waits for the turn.
+              <>
+                {renderDictationButton()}
+                <ComposerSendButton
+                  kind="stop"
+                  onStop={handleCancelRunningChat}
+                  pending={pendingModelChange !== undefined}
+                  stopping={
+                    cloudStop === 'stopping' || cloudStop === 'retryable'
+                  }
+                  stopRetryable={cloudStop === 'retryable'}
+                  // A turn still starting on a sleeping project ends only once
+                  // it wakes: the stop says what it waits for (CAN-6721).
+                  stopWaitsForWake={cloudTurnWaitsForWake}
+                  armed={cancelShortcutArmed}
+                  shortcutReady={composerShortcutsEnabled}
+                  dataTestId="chat-stop-generation"
+                />
+              </>
+            ) : voiceMode !== null &&
+              // In room mode the room send keeps its slot (CAN-10563).
+              !roomMode &&
+              !draftHasSendableContent &&
+              pendingModelChange === undefined ? (
+              // Nothing to send: voice mode is the primary action, in Send's
+              // slot and Send's look. Typing swaps only the icon in that
+              // slot, so nothing beside it moves or changes weight.
+              <>
+                {renderDictationButton()}
+                {renderVoiceModeButton(true)}
+              </>
+            ) : (
+              <>
+                {voiceMode !== null
+                  ? renderDictationButton()
+                  : renderVoiceButton()}
+                <ComposerSendButton
+                  kind="send"
+                  onSend={handleSend}
+                  disabled={
+                    chatSendDisabled ||
+                    !draftHasSendableContent ||
+                    isResourceGuardBlocked ||
+                    tab?.firstSendPreparing === true ||
+                    cloudUploading ||
+                    cloudChatDeleted
+                  }
+                  pending={pendingModelChange !== undefined}
+                  tone={roomSendTone}
+                  {...(roomSendTone === 'neutral' && {
+                    actionLabel: 'Send to everyone',
+                  })}
+                  {...(chatSendDisabled
+                    ? {
+                        blockedReason:
+                          'Sending is not enabled on this paired computer',
+                      }
+                    : isResourceGuardBlocked
+                      ? {
+                          blockedReason: resourceGuardMessage ?? 'Send message',
+                        }
+                      : cloudUploading
+                        ? { blockedReason: 'Attachments are uploading' }
+                        : cloudChatDeleted
+                          ? { blockedReason: 'This chat was deleted' }
+                          : {})}
+                />
+              </>
+            )}
+          </>
         }
       />
     );
@@ -10785,6 +10807,19 @@ function ChatInputContent({
             dismissLabel="Dismiss"
           >
             {composerRefusalNotice(sendRefusal)}
+          </Notice>
+        ) : null}
+        {/* People arrived under a prompt to the agent: it still goes to
+            the agent (CAN-10563), said above the box so it doesn't move. */}
+        {roomComposer !== null && roomComposer.notice !== null ? (
+          <Notice
+            composerRank="live-share-joined"
+            intent="neutral"
+            data-testid="live-share-room-strip-label"
+          >
+            <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
+              {roomComposer.notice}
+            </span>
           </Notice>
         ) : null}
         {/* A locked model's unlock that couldn't open (CAN-6937). */}
@@ -11677,36 +11712,30 @@ function ChatInputContent({
               />
             </div>
           )}
-        {roomComposer !== null &&
-          (roomMode || roomComposer.notice !== null) && (
-            <div className="flex min-w-0 flex-col px-2 pt-2">
-              <LiveShareRoomStrip
-                people={roomComposer.room.people}
-                entryName={roomComposer.room.entryName}
-                notice={roomComposer.notice}
-              />
-              <LiveShareRoomAttachments
-                messages={roomComposer.attachments}
-                onRemove={roomComposer.removeAttachment}
-              />
-              {roomBlockedReason !== null && (
-                <FieldError
-                  id="live-share-room-blocked"
-                  data-testid="live-share-room-blocked"
-                >
-                  {roomBlockedReason}
-                </FieldError>
-              )}
-              {roomPostError !== null && (
-                <FieldError
-                  id="live-share-room-post-error"
-                  data-testid="live-share-room-post-error"
-                >
-                  {roomPostError}
-                </FieldError>
-              )}
-            </div>
-          )}
+        {roomHasRowsAboveEditor && roomComposer !== null && (
+          <div className="flex min-w-0 flex-col px-2 pt-2">
+            <LiveShareRoomAttachments
+              messages={roomComposer.attachments}
+              onRemove={roomComposer.removeAttachment}
+            />
+            {roomBlockedReason !== null && (
+              <FieldError
+                id="live-share-room-blocked"
+                data-testid="live-share-room-blocked"
+              >
+                {roomBlockedReason}
+              </FieldError>
+            )}
+            {roomPostError !== null && (
+              <FieldError
+                id="live-share-room-post-error"
+                data-testid="live-share-room-post-error"
+              >
+                {roomPostError}
+              </FieldError>
+            )}
+          </div>
+        )}
         {roomComposer !== null && (
           <ComposerSuggestionMenu
             open={roomComposer.mention.open}
@@ -11721,6 +11750,7 @@ function ChatInputContent({
             <LiveShareMentionMenu
               people={roomComposer.mention.people}
               activeIndex={roomComposer.mention.activeIndex}
+              absenceKnown
               onPickAgent={roomComposer.mention.pickAgent}
               onPickPerson={roomComposer.mention.pickPerson}
             />

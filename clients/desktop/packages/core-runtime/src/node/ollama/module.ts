@@ -75,9 +75,20 @@ export interface CoreOllamaModuleHost {
 export const OLLAMA_OWNER_GRACE_MS = 60_000;
 
 export interface CoreOllamaModule {
+  installedModelIds(): string[] | undefined;
   readonly module: RuntimeModule;
   /** Stops the managed server and any install work, as app quit does. */
   shutdown(): Promise<void>;
+  /**
+   * Confirms the Anthropic-compatible API of the server a discovery query
+   * will use and returns its port, inside the module's call context: the
+   * request's forwarded environment and cancellation apply, and no managed
+   * server is started (`reservedPort` null). The desktop prepares the server
+   * first through `core.ollama.server.prepare` under the port it reserved.
+   */
+  prepareForClaudeDiscovery(
+    context: CanopyHandlerContext,
+  ): Promise<{ readonly port: number }>;
 }
 
 const MAX_MESSAGE = 4_096;
@@ -541,6 +552,14 @@ export function createCoreOllamaModule(
 
   return {
     module,
+    installedModelIds: () =>
+      service.peekInstalledModels()?.map((model) => model.id),
     shutdown: () => service.shutdown('app-quit'),
+    prepareForClaudeDiscovery: (context) =>
+      run(context, async () => {
+        await service.assertAnthropicCompatibleApi();
+        const state = await service.getState();
+        return { port: state.port };
+      }),
   };
 }

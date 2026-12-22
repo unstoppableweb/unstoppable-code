@@ -3,6 +3,7 @@
 // applyEmptyRefresh, applyRepoRefreshes). Inert until S4: the host injects
 // the PR state store, the hook source, W5 and the main-side effects of an
 // advance. It is the `apply`/`applyEmpty` step of the S3d refresh path.
+import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import { hookTriggerIndex } from '@canopy/protocol/hook-triggers';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
 
@@ -707,9 +708,10 @@ export function createPrPollerAdvance<I extends PrReadIdentity>(
     const actions = hookActionsByTrigger[args.triggerName];
     if (!Array.isArray(actions) || actions.length === 0) return false;
     const hook = prHookRef(target, args.triggerName);
-    return !(
-      await ports.readPausedHookKeys(args.projectId, args.worktreeId)
-    ).has(hook.hookKey);
+    return !isHookKeyPaused(
+      await ports.readPausedHookKeys(args.projectId, args.worktreeId),
+      hook.hookKey,
+    );
   }
 
   return { applyEmptyRefresh, applyRepoRefreshes, isPrHookActiveForRepo };

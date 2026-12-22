@@ -117,6 +117,51 @@ export type OperationCancelOutcome =
   | 'requested'
   | 'already-terminal';
 
+/**
+ * What the ledger owner's domain answered a cancel the ledger's process
+ * delivered to it (CAN-9907): it stopped the work, it will record the
+ * terminal state when the work stops, its rules refuse the cancel, or no
+ * domain there runs the kind.
+ */
+export type OperationOwnerCancelAnswer =
+  | { readonly outcome: 'cancelled' | 'requested' }
+  | { readonly outcome: 'refused'; readonly message?: string }
+  | { readonly outcome: 'unknown' };
+
+/**
+ * Delivers a cancel of a kind the ledger owner claimed
+ * ({@link OperationService.registerOwnerDomains}) to the owner's process,
+ * where its domain runs (CAN-9907). Only the ledger's process calls it, after
+ * it recorded the intent. It throws {@link OperationOwnerCancelUnavailableError}
+ * when no owner answers in time, none that serves the request is connected,
+ * or the answer is not one of {@link OperationOwnerCancelAnswer}; an answer
+ * after that changes nothing.
+ */
+export interface OperationOwnerCancelPort {
+  /**
+   * Whether an owner that serves the request is connected now. Without one
+   * the cancel is refused before anything is recorded.
+   */
+  ready(): boolean;
+  deliver(
+    operation: OperationRecord,
+    request: OperationCancelRequest,
+  ): Promise<OperationOwnerCancelAnswer>;
+}
+
+/**
+ * The ledger owner could not be asked, did not answer in time, or answered
+ * with something that is not an answer (CAN-9907). The recorded intent
+ * stays, so a restart cancels the work instead of resuming it, and a repeated
+ * cancel delivers it again.
+ */
+export class OperationOwnerCancelUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OperationOwnerCancelUnavailableError';
+  }
+}
+
 export interface OperationServiceOptions {
   /** Opens the ledger on first use, so hosts that never use it pay nothing. */
   openLedger: () => OperationLedger | Promise<OperationLedger>;
@@ -127,6 +172,11 @@ export interface OperationServiceOptions {
    */
   onError?: (error: unknown, context: string) => void;
   clock?: () => number;
+  /**
+   * Delivers a cancel of an owner-claimed kind to the ledger owner
+   * (CAN-9907). Without it such a cancel is refused, as before.
+   */
+  ownerCancel?: OperationOwnerCancelPort;
 }
 
 export type OperationEventListener = (event: OperationLedgerEvent) => void;
@@ -422,6 +472,8 @@ export class OperationService {
   ): Promise<{
     operation: OperationRecord;
     outcome: 'recorded' | 'already-terminal';
+    /** Whether this call wrote the intent; an earlier one is kept (CAN-9907). */
+    created: boolean;
   }> {
     const ledger = await this.ready();
     const current = ledger.get(operationId);
@@ -441,7 +493,11 @@ export class OperationService {
         { operationId, currentRevision: current.revision },
       );
     if (isTerminalOperationStatus(current.status))
-      return { operation: current, outcome: 'already-terminal' };
+      return {
+        operation: current,
+        outcome: 'already-terminal',
+        created: false,
+      };
     const requested = ledger.requestCancel(
       operationId,
       {
@@ -452,11 +508,12 @@ export class OperationService {
       { expectedRevision: request.expectedRevision },
     );
     this.publish(requested.event);
+    const terminal = isTerminalOperationStatus(requested.operation.status);
     return {
       operation: requested.operation,
-      outcome: isTerminalOperationStatus(requested.operation.status)
-        ? 'already-terminal'
-        : 'recorded',
+      outcome: terminal ? 'already-terminal' : 'recorded',
+      // The ledger writes no event when an earlier intent is kept.
+      created: !terminal && requested.event !== null,
     };
   }
 
@@ -917,12 +974,30 @@ export class OperationService {
     if (isTerminalOperationStatus(current.status))
       return { operation: current, outcome: 'already-terminal' };
     const domain = this.domains.get(current.kind);
-    if (!domain)
+    // CAN-9907: a kind the ledger owner claimed is cancelled by its domain in
+    // the owner's process, over the one owner cancel port.
+    const ownerCancel =
+      !domain && this.ownerDomains.has(current.kind)
+        ? this.options.ownerCancel
+        : undefined;
+    const route = domain
+      ? ({ kind: 'domain', domain } as const)
+      : ownerCancel
+        ? ({ kind: 'owner', port: ownerCancel } as const)
+        : null;
+    if (!route)
       throw new OperationLedgerRefusedError(
         'invalid-state',
         'Nothing running here can cancel this operation.',
         { operationId, kind: current.kind },
       );
+    if (route.kind === 'owner' && !route.port.ready())
+      throw new OperationOwnerCancelUnavailableError(
+        'The desktop app that runs this operation is not connected.',
+      );
+    // The initiator the ledger recorded, which the domain hears and the
+    // children are cancelled as (CAN-9907).
+    let initiator = request.requestedBy;
     // Requests for one operation share its recorded intent, so each one
     // records it and hears the domain's answer before the next: a refusal
     // withdraws only the intent its own request recorded.
@@ -939,14 +1014,26 @@ export class OperationService {
       this.publish(requested.event);
       if (isTerminalOperationStatus(requested.operation.status))
         return Promise.resolve(null);
+      // The first intent stays, so a delivering caller never replaces the
+      // requester: the domain hears the one the ledger recorded.
+      initiator =
+        requested.operation.cancellation?.requestedBy ?? request.requestedBy;
+      const recorded = { reason: request.reason, requestedBy: initiator };
       // A repeated request is delivered again: an earlier delivery may have
       // failed after its intent was recorded, and domain cancellation is
       // safe to repeat.
-      return this.cancelThroughDomain(
+      if (route.kind === 'domain')
+        return this.cancelThroughDomain(
+          ledger,
+          requested.operation,
+          route.domain,
+          recorded,
+        );
+      return this.cancelThroughOwner(
         ledger,
         requested.operation,
-        domain,
-        request,
+        route.port,
+        recorded,
       );
     });
     if (delivered === null)
@@ -957,7 +1044,7 @@ export class OperationService {
     const outcome = delivered;
     await this.cancelChildren(ledger, operationId, {
       reason: request.reason,
-      requestedBy: request.requestedBy,
+      requestedBy: initiator,
     });
     const operation = ledger.get(operationId) ?? current;
     // Work that finished another way while the domain was stopping it was
@@ -1103,6 +1190,57 @@ export class OperationService {
         );
     }
     return disposition;
+  }
+
+  /**
+   * Has the ledger owner's domain apply a cancel whose intent is recorded
+   * (CAN-9907), as {@link cancelThroughDomain} does for a domain here. A
+   * refusal, or an owner with no domain for the kind, withdraws the intent.
+   * An owner that could not be asked or did not answer leaves it, so a
+   * restart cancels the work instead of resuming it.
+   */
+  private async cancelThroughOwner(
+    ledger: OperationLedger,
+    operation: OperationRecord,
+    port: OperationOwnerCancelPort,
+    request: OperationCancelRequest,
+  ): Promise<'cancelled' | 'requested'> {
+    let answer: OperationOwnerCancelAnswer;
+    try {
+      answer = await port.deliver(operation, request);
+    } catch (error) {
+      throw error instanceof OperationOwnerCancelUnavailableError
+        ? error
+        : new OperationOwnerCancelUnavailableError(
+            'The app that runs this operation did not answer the cancel.',
+          );
+    }
+    switch (answer.outcome) {
+      case 'cancelled': {
+        const current = ledger.get(operation.operationId);
+        if (current && !isTerminalOperationStatus(current.status))
+          this.publish(
+            ledger.finish(operation.operationId, { status: 'cancelled' }).event,
+          );
+        return 'cancelled';
+      }
+      case 'requested':
+        return 'requested';
+      case 'refused':
+      case 'unknown':
+        this.publish(ledger.withdrawCancel(operation.operationId).event);
+        throw new OperationLedgerRefusedError(
+          'invalid-state',
+          answer.outcome === 'refused' && answer.message
+            ? answer.message
+            : 'Nothing running here can cancel this operation.',
+          { operationId: operation.operationId },
+        );
+      default:
+        throw new OperationOwnerCancelUnavailableError(
+          'The app that runs this operation answered the cancel with something else.',
+        );
+    }
   }
 
   private async cancelChildren(

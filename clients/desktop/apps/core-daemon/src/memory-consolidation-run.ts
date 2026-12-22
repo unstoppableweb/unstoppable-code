@@ -56,7 +56,8 @@ import {
   readLocalMemoryState,
   recordConsolidationRun,
   restoreConsolidatedSources,
-  runDeviceLocalConsolidation,
+  runDeviceLocalConsolidationPasses,
+  type runDeviceLocalConsolidation,
   runVerifiedLocalMemoryWrite,
   saveLocalMemorySnapshot,
   stageImportOriginalsAgain,
@@ -405,6 +406,9 @@ function createOwnerHostPort(
           ...(answer.modelConfigJson !== undefined
             ? { modelConfigJson: answer.modelConfigJson }
             : {}),
+          ...(answer.contextWindow !== undefined
+            ? { contextWindowTokens: answer.contextWindow }
+            : {}),
         };
       }
       return {
@@ -641,6 +645,9 @@ export function memorySyncModel(
       ? {
           model: model.model,
           thinkingLevel: model.thinkingLevel,
+          ...(model.contextWindowTokens !== undefined
+            ? { contextWindowTokens: model.contextWindowTokens }
+            : {}),
           generate: runModelCall(host, target, model, signal),
           shouldContinue: () => !signal.aborted,
         }
@@ -939,10 +946,13 @@ function createMemoryStorePort(
       signal,
     }) =>
       withDataRoot(async () => {
-        const result = await runDeviceLocalConsolidation({
+        const result = await runDeviceLocalConsolidationPasses({
           scopeDir,
           model: runModelCall(host, target, model, signal),
           allowTopicPruning: false,
+          ...(model.contextWindowTokens !== undefined
+            ? { contextWindowTokens: model.contextWindowTokens }
+            : {}),
           ...(shouldContinue !== undefined ? { shouldContinue } : {}),
           ...(snapshotBeforeWrite !== undefined ? { snapshotBeforeWrite } : {}),
         });
@@ -1054,11 +1064,17 @@ function createMemoryStorePort(
               return { status: 'failed', reason: resolved.reason };
             }
             try {
-              return await runDeviceLocalConsolidation({
+              // One pass per drain run, budgeted and recorded like a
+              // scheduled run's passes (CAN-10328).
+              return await runDeviceLocalConsolidationPasses({
                 scopeDir,
                 model: runModelCall(host, target, resolved, signal),
                 allowTopicPruning: false,
                 snapshotBeforeWrite: false,
+                maxPasses: 1,
+                ...(resolved.contextWindowTokens !== undefined
+                  ? { contextWindowTokens: resolved.contextWindowTokens }
+                  : {}),
               });
             } catch (error) {
               if (error instanceof LocalMemoryWriteAdmissionError) throw error;

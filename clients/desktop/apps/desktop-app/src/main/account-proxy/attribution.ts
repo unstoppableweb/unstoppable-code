@@ -34,9 +34,34 @@ interface AccountRecord {
 }
 
 interface SessionRecord {
+  version: number;
   connectionId: string;
   lastAuthIndex: string | null;
   readonly accounts: Map<string, AccountRecord>;
+}
+
+/** Read-only snapshot of one session's recorded proxy accounts for daemon sync. */
+export interface AccountProxySessionSnapshot {
+  readonly version: number;
+  readonly connectionId: string;
+  readonly lastAuthIndex: string | null;
+  readonly accounts: readonly {
+    readonly authIndex: string;
+    readonly requests: number;
+    readonly label: string | null;
+    readonly provider: string | null;
+  }[];
+}
+
+/** One recorded response forwarded to the core-daemon attribution store. */
+export interface AccountProxyRecordedSessionResponse {
+  readonly sessionId: string;
+  readonly sessionVersion: number;
+  readonly connectionId: string;
+  readonly authIndex: string;
+  readonly label: string | null;
+  readonly provider: string | null;
+  readonly movesChat: boolean;
 }
 
 /**
@@ -48,6 +73,38 @@ const MAX_SESSIONS = 500;
 /** Helper calls get a one-off route id that nothing can look up later. */
 const UNADDRESSABLE_SESSION_PREFIX = 'ephemeral:';
 const sessions = new Map<string, SessionRecord>();
+
+type RecordedSessionResponseSink = (
+  event: AccountProxyRecordedSessionResponse,
+) => void;
+let recordedSessionResponseSink: RecordedSessionResponseSink | null = null;
+
+/**
+ * Registers the core-daemon sync sink called when a non-ephemeral proxy
+ * response is recorded. Kept as an explicit registration so startup callers
+ * (such as observability) never trigger lazy daemon imports or timers.
+ */
+export function registerAccountProxySessionRecordSink(
+  sink: RecordedSessionResponseSink,
+): () => void {
+  recordedSessionResponseSink = sink;
+  return (): void => {
+    if (recordedSessionResponseSink === sink) {
+      recordedSessionResponseSink = null;
+    }
+  };
+}
+
+function forwardRecordedResponseToDaemon(
+  event: AccountProxyRecordedSessionResponse,
+): void {
+  if (!recordedSessionResponseSink) return;
+  try {
+    recordedSessionResponseSink(event);
+  } catch {
+    // Recording to the daemon is best effort and must not break proxy routing.
+  }
+}
 
 export interface AccountProxyAccountChange {
   readonly sessionId: string;
@@ -116,6 +173,7 @@ export function recordAccountProxyResponse(options: {
   const trace = parseAccountProxyTraceId(options.traceHeader);
   if (!trace) return;
   let record = sessions.get(sessionId);
+  const nextVersion = (record?.version ?? 0) + 1;
   if (record) {
     // Map order is insertion order; re-inserting marks it most recent.
     sessions.delete(sessionId);
@@ -124,12 +182,24 @@ export function recordAccountProxyResponse(options: {
       const leastRecent = sessions.keys().next().value;
       if (leastRecent !== undefined) sessions.delete(leastRecent);
     }
-    record = { connectionId, lastAuthIndex: null, accounts: new Map() };
+    record = {
+      version: nextVersion,
+      connectionId,
+      lastAuthIndex: null,
+      accounts: new Map(),
+    };
   }
   if (record.connectionId !== connectionId) {
     // A session that moved to another connection starts its count again:
     // the same `auth_index` names another credential there.
-    record = { connectionId, lastAuthIndex: null, accounts: new Map() };
+    record = {
+      version: nextVersion,
+      connectionId,
+      lastAuthIndex: null,
+      accounts: new Map(),
+    };
+  } else {
+    record.version = nextVersion;
   }
   sessions.set(sessionId, record);
   const facts = options.lookupAccount(trace.authIndex, connectionId);
@@ -147,6 +217,15 @@ export function recordAccountProxyResponse(options: {
   const previous = record.lastAuthIndex;
   const movesChat = options.movesChat !== false;
   if (movesChat) record.lastAuthIndex = trace.authIndex;
+  forwardRecordedResponseToDaemon({
+    sessionId,
+    sessionVersion: nextVersion,
+    connectionId,
+    authIndex: trace.authIndex,
+    label: account.label,
+    provider: account.provider,
+    movesChat,
+  });
   notify(responseListeners, {
     sessionId,
     connectionId,
@@ -161,6 +240,30 @@ export function recordAccountProxyResponse(options: {
       previousAuthIndex: previous,
     });
   }
+}
+
+/**
+ * Snapshot of one session's recorded accounts, used by the daemon route to
+ * replay a session if core-daemon restarted or missed an earlier response.
+ */
+export function getAccountProxySessionSnapshot(
+  sessionId: string,
+): AccountProxySessionSnapshot | null {
+  const record = sessions.get(sessionId);
+  if (!record || record.accounts.size === 0) return null;
+  return {
+    version: record.version,
+    connectionId: record.connectionId,
+    lastAuthIndex: record.lastAuthIndex,
+    accounts: Array.from(record.accounts.entries()).map(
+      ([authIndex, account]) => ({
+        authIndex,
+        requests: account.requests,
+        label: account.label,
+        provider: account.provider,
+      }),
+    ),
+  };
 }
 
 /**

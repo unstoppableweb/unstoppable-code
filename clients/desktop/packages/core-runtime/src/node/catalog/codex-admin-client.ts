@@ -11,7 +11,7 @@ import {
  * `codex app-server` per operation, JSON-RPC over JSONL, and only the six
  * marketplace methods (`plugin/installed`: CAN-9911 BF1, as main resolves a
  * registration `plugin/list` omits) plus the read-only `skills/list` the
- * provider carry-over summary counts with (CAN-9909). It is not the agent runtime's pooled connection: it
+ * provider carry-over summary counts with and a fixed passive account read (CAN-9909). It is not the agent runtime's pooled connection: it
  * holds no thread, auth session or MCP broker, and stops its process as soon
  * as the one answer arrives. The process starts through the launch port, so
  * the launch environment (CAN-7798) decides its credentials.
@@ -50,10 +50,23 @@ export interface CodexAdminClientOptions {
   readonly sharedMarketplaceGuardArgs: () => Promise<readonly string[]>;
 }
 
+export interface CodexAdminRequestOptions {
+  /**
+   * Cancels the request: checked before the guard is read, handed to the
+   * launch port, and settles the conversation as aborted (the process is
+   * stopped in every case). Per-request config args are not an option here:
+   * the guard must stay the last args, so a caller that needs extra `-c`
+   * overrides composes them ahead of the guard in its own
+   * `sharedMarketplaceGuardArgs`.
+   */
+  readonly signal?: AbortSignal;
+}
+
 export interface CodexAdminClient {
   request(
     method: CodexAdminMethod,
     params: Readonly<Record<string, unknown>>,
+    callOptions?: CodexAdminRequestOptions,
   ): Promise<unknown>;
 }
 
@@ -71,6 +84,13 @@ export class CodexAdminJsonRpcError extends Error {
 const METHOD_NOT_FOUND = -32601;
 const INITIALIZE_ID = 1;
 const REQUEST_ID = 2;
+const WRITE_ID = 3;
+
+interface CheckedPluginWrite {
+  readonly method: 'plugin/install' | 'plugin/uninstall';
+  /** Synchronous: the last lease/deadline check and write cannot straddle an await. */
+  beforeSend(listing: unknown): Readonly<Record<string, unknown>>;
+}
 
 function isAdminMethod(method: string): method is CodexAdminMethod {
   return (CODEX_ADMIN_METHODS as readonly string[]).includes(method);
@@ -86,21 +106,31 @@ interface JsonRpcReply {
 /** Sends one request after the handshake and resolves with its result. */
 function converse(
   child: ProviderProcess,
-  method: CodexAdminMethod,
+  method: CodexAdminMethod | 'account/read',
   params: Readonly<Record<string, unknown>>,
   options: CodexAdminClientOptions,
+  signal?: AbortSignal,
+  write?: CheckedPluginWrite,
 ): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? PROVIDER_CLI_TIMEOUT_MS;
   const maxOutputBytes =
     options.maxOutputBytes ?? PROVIDER_CLI_MAX_OUTPUT_BYTES;
   return new Promise<unknown>((resolve, reject) => {
+    let expected = INITIALIZE_ID;
     let settled = false;
     let outputBytes = 0;
     const lines = createJsonLineStream(child.stdout);
+    let abortListener: (() => void) | undefined;
+    // Declared before any path can settle: a request cancelled before the
+    // timer starts must settle as cancelled, not hit the timer's TDZ.
+    const timeout: { timer?: ReturnType<typeof setTimeout> } = {};
     const finish = (outcome: () => void): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timeout.timer !== undefined) clearTimeout(timeout.timer);
+      if (abortListener) {
+        signal?.removeEventListener('abort', abortListener);
+      }
       lines.removeAllListeners('data');
       outcome();
     };
@@ -108,11 +138,21 @@ function converse(
       finish(() =>
         reject(error instanceof Error ? error : new Error(String(error))),
       );
+    if (signal?.aborted) {
+      fail(new Error('Discovery aborted'));
+      return;
+    }
+    if (signal) {
+      abortListener = (): void => fail(new Error('Discovery aborted'));
+      signal.addEventListener('abort', abortListener, { once: true });
+    }
     // ChildProcess errors do not cover the Writable: a broken pipe (EPIPE)
     // while the app-server exits must reject this request, never escape as an
     // uncaught error. The listener stays on the discarded pipe for late errors
     // during shutdown; after settlement it is a no-op.
     child.stdin.on('error', fail);
+    if (write)
+      void child.exited.then(() => fail(new Error('Codex exited.')), fail);
     const send = (payload: Record<string, unknown>): void => {
       try {
         child.stdin.write(`${JSON.stringify(payload)}\n`, (error) => {
@@ -131,6 +171,7 @@ function converse(
         ),
       );
     }, timeoutMs);
+    timeout.timer = timer;
     timer.unref?.();
     child.stdout.on('data', (chunk: Buffer | string) => {
       outputBytes +=
@@ -155,14 +196,14 @@ function converse(
         return;
       }
       // A request from the server: this client serves none.
-      if (reply.method !== undefined && reply.id !== undefined) {
+      if (reply?.method !== undefined && reply.id !== undefined) {
         send({
           id: reply.id,
           error: { code: METHOD_NOT_FOUND, message: 'Not supported.' },
         });
         return;
       }
-      if (reply.id !== INITIALIZE_ID && reply.id !== REQUEST_ID) return;
+      if (settled || reply?.id !== expected) return;
       if (reply.error !== undefined) {
         const code =
           typeof reply.error.code === 'number' ? reply.error.code : -32603;
@@ -174,8 +215,26 @@ function converse(
         return;
       }
       if (reply.id === INITIALIZE_ID) {
+        expected = REQUEST_ID;
         send({ method: 'initialized' });
         send({ id: REQUEST_ID, method, params });
+        return;
+      }
+      if (!('result' in reply)) {
+        fail(new Error('Invalid Codex reply.'));
+        return;
+      }
+      if (write && reply.id === REQUEST_ID) {
+        expected = WRITE_ID;
+        try {
+          const checked = write.beforeSend(reply.result);
+          // After commit only the owned launcher bounds the child. Never
+          // kill an active cache write on the admin conversation clock.
+          clearTimeout(timer);
+          send({ id: WRITE_ID, method: write.method, params: checked });
+        } catch (error) {
+          fail(error);
+        }
         return;
       }
       finish(() => resolve(reply.result));
@@ -191,25 +250,78 @@ function converse(
   });
 }
 
+/** CAN-10040: the one admin app-server launch. Every conversation, read or
+ * checked write, starts here so the guard args follow the subcommand. */
+async function launchAdminAppServer(
+  options: CodexAdminClientOptions,
+  signal?: AbortSignal,
+): Promise<ProviderProcess> {
+  // Read at every start, never cached: a share may name it since.
+  const guardArgs = await options.sharedMarketplaceGuardArgs();
+  const child = await options.launch.launch({
+    provider: 'codex',
+    args: ['app-server', ...guardArgs],
+    timeoutMs: options.timeoutMs ?? PROVIDER_CLI_TIMEOUT_MS,
+    ...(signal ? { signal } : {}),
+  });
+  return child;
+}
+
 export function createCodexAdminClient(
   options: CodexAdminClientOptions,
 ): CodexAdminClient {
   return {
-    request: async (method, params) => {
+    request: async (method, params, callOptions) => {
       if (!isAdminMethod(method))
         throw new Error(`${String(method)} is not a Codex admin method.`);
-      // Read at every start, never cached: a share may name it since.
-      const guardArgs = await options.sharedMarketplaceGuardArgs();
-      const child = await options.launch.launch({
-        provider: 'codex',
-        args: ['app-server', ...guardArgs],
-        timeoutMs: options.timeoutMs ?? PROVIDER_CLI_TIMEOUT_MS,
-      });
-      try {
-        return await converse(child, method, params, options);
-      } finally {
-        child.kill();
-      }
+      return requestOnce(options, method, params, callOptions);
     },
   };
+}
+
+/** Only this paired exchange can mutate plugins. The general request allowlist
+ * deliberately cannot send a write or replay a check on a restarted process. */
+export async function runCheckedCodexPluginWrite(
+  options: CodexAdminClientOptions,
+  write: CheckedPluginWrite,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  const child = await launchAdminAppServer(options, signal);
+  try {
+    signal.throwIfAborted();
+    await converse(
+      child,
+      'plugin/list',
+      { cwds: null, marketplaceKinds: ['local'] },
+      options,
+      signal,
+      write,
+    );
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+}
+
+/** Keep account/read off the catalog method allowlist. No caller can request a token refresh. */
+export function readCodexAdminAccount(
+  options: CodexAdminClientOptions,
+): Promise<unknown> {
+  return requestOnce(options, 'account/read', { refreshToken: false });
+}
+
+async function requestOnce(
+  options: CodexAdminClientOptions,
+  method: CodexAdminMethod | 'account/read',
+  params: Readonly<Record<string, unknown>>,
+  callOptions?: CodexAdminRequestOptions,
+): Promise<unknown> {
+  callOptions?.signal?.throwIfAborted();
+  const child = await launchAdminAppServer(options, callOptions?.signal);
+  try {
+    return await converse(child, method, params, options, callOptions?.signal);
+  } finally {
+    child.kill();
+  }
 }

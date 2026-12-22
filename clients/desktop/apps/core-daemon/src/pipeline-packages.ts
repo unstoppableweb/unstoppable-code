@@ -1,13 +1,17 @@
-import { flushDirectorySync } from '@canopy/core-platform/directory-flush';
 import {
+  flushDirectory,
+  flushDirectorySync,
+} from '@canopy/core-platform/directory-flush';
+import {
+  ensurePrivateLockDirectory,
   ensurePrivateLockDirectorySync,
+  withOwnerLockFile,
   withOwnerLockFileSync,
 } from '@canopy/core-platform/owner-lock-file';
 import {
   createPipelineDefinitionStore,
   type PipelineDefinitionStore,
 } from '@canopy/core-runtime/node/pipeline/store';
-import { createDaemonPipelineDefinitionStoreEnvironment } from '@canopy/core-runtime/node/pipeline/store/daemon';
 import { daemonBundledPipelinesDir } from './execution-hosts';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { findExecutableOnPath } from '@canopy/core-platform/windows-shells';
@@ -16,8 +20,21 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '@canopy/core-runtime';
+import {
+  STORAGE_OWNERSHIP,
+  assertDaemonStorageWriteAllowed,
+} from '@canopy/core-runtime/storage';
+import {
+  createDaemonPipelineDefinitionStoreEnvironment,
+  createCorePipelinePackageInstallWriteHandlers,
+  createPipelinePackageInstallWriter,
+  type PipelinePackageInstallWriter,
+} from '@canopy/core-runtime/node/pipeline/store/daemon';
 import { createCorePipelinePackageDismissalHandlers } from '@canopy/core-runtime/node/pipeline/package-dismissals/commands';
-import { createCorePipelinePackageInstallHandlers } from '@canopy/core-runtime/node/pipeline/package-installs/read';
+import {
+  createCorePipelinePackageInstallHandlers,
+  pipelinePackageInstallStorePath,
+} from '@canopy/core-runtime/node/pipeline/package-installs/read';
 import {
   createCorePipelinePackageReadinessHandlers,
   type PackageRequirementAvailability,
@@ -34,9 +51,13 @@ import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pip
  * (CAN-9910 S6).
  * - `core.pipeline.package.dismissal.{list,set}`: daemon is the sole writer of
  *   `<data>/pipeline-package-dismissals.json`.
+ * - `core.pipeline.package.readiness.review`: pre-install template review over device observations.
  * - `core.pipeline.package.installs.list` and `.readiness.get`: read-only views
  *   over `<data>/pipeline-package-installs.json`, `<data>/pipelines/`, and
  *   `<data>/pipeline-packages/v1/packages/`.
+ * - `core.pipeline.packageInstalls.{upsert,remove,insertIfAbsent,
+ *   repinLocalContent,restore,releasePackage}` run on core-daemon, the only
+ *   writer of the install ledger and its lock.
  */
 
 export const CORE_PIPELINE_PACKAGE_CALLER_GRANTS = [
@@ -48,6 +69,34 @@ export interface DaemonPipelinePackagesOptions {
   readonly dataRoot: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly warn?: (message: string) => void;
+  /** Shared package-install writer instance (CAN-9911 L5); one is made otherwise. */
+  readonly installWriter?: PipelinePackageInstallWriter;
+}
+
+/**
+ * The daemon's single `<data>/pipeline-package-installs.json` writer and lock.
+ * Shared by `core.pipeline.packageInstalls.*` and Collection package installs.
+ */
+export function createDaemonPipelinePackageInstallWriter(
+  dataRoot: string,
+): PipelinePackageInstallWriter {
+  return createPipelinePackageInstallWriter({
+    storePath: pipelinePackageInstallStorePath(dataRoot),
+    lock: { ensurePrivateLockDirectory, withOwnerLockFile },
+    flushDirectory,
+    admitLock: () =>
+      assertDaemonStorageWriteAllowed(
+        'pipeline_package_install_locks',
+        STORAGE_OWNERSHIP,
+        hostOperatingSystem(),
+      ),
+    admitWrite: () =>
+      assertDaemonStorageWriteAllowed(
+        'pipeline_package_installs',
+        STORAGE_OWNERSHIP,
+        hostOperatingSystem(),
+      ),
+  });
 }
 
 const UNKNOWN_REQUIREMENT: PackageRequirementAvailability = {
@@ -148,6 +197,10 @@ export function createDaemonPipelinePackagesModule(
   const installHandlers = createCorePipelinePackageInstallHandlers({
     dataRoot: options.dataRoot,
   });
+  const installWriteHandlers = createCorePipelinePackageInstallWriteHandlers(
+    options.installWriter ??
+      createDaemonPipelinePackageInstallWriter(options.dataRoot),
+  );
   const readinessHandlers = createCorePipelinePackageReadinessHandlers({
     dataRoot: options.dataRoot,
     readStoredPipelineText: (pipelineId) =>
@@ -174,6 +227,7 @@ export function createDaemonPipelinePackagesModule(
       instructions: {
         'core.pipeline.package.dismissal.set':
           dismissalHandlers['core.pipeline.package.dismissal.set'],
+        ...installWriteHandlers,
       },
       streams: {},
     },

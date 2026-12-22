@@ -2294,7 +2294,14 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
       () =>
         new Promise((resolve) => {
           releaseStatus = (): void =>
-            resolve({ enabled: false, setupActive: false });
+            resolve({
+              supported: true,
+              installed: false,
+              enabled: false,
+              setupActive: false,
+              version: '2026.12.01',
+              phase: 'idle',
+            });
         }),
     );
     const instruction = jest.fn().mockResolvedValue({});
@@ -2352,10 +2359,10 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
         jest.dontMock(mockedPath);
     }
 
-    // status.get is still in flight when setup.reserve starts: both use the
-    // one long-lived session owner, so neither closes the other's session.
+    // runtimeStatus.get is still in flight when setup.reserve starts: both use
+    // the one long-lived session owner, so neither closes the other's session.
     const status = route.queryCursorConnectionOnDaemon(
-      'core.cursor.connection.status.get',
+      'core.cursor.connection.runtimeStatus.get',
       {},
     );
     await expect(
@@ -2366,8 +2373,12 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     ).resolves.toEqual({});
     releaseStatus();
     await expect(status).resolves.toEqual({
+      supported: true,
+      installed: false,
       enabled: false,
       setupActive: false,
+      version: '2026.12.01',
+      phase: 'idle',
     });
     expect(owners).toHaveLength(2);
     expect(owners[0]).toBe(owners[1]);
@@ -6870,3 +6881,8 @@ describe('CAN-9913: model-gateway-device-use daemon module and Electron route', 
     }
   }, 15_000);
 });
+
+import { registerAntigravityModelsAndNotificationOfferRouteSuite } from '../../canopy-runtime/__tests__/antigravity-models-and-notification-offer-route-suite';
+import { registerDaemonOrgMemberMultiRepoCreateRouteSuite } from '../../lib/__tests__/daemon-org-member-multi-repo-create-route-suite';
+registerAntigravityModelsAndNotificationOfferRouteSuite();
+registerDaemonOrgMemberMultiRepoCreateRouteSuite();

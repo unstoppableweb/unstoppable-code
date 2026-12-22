@@ -86,8 +86,10 @@ export function daemonSidebarGroups(dataRoot: string): Host {
     },
     stackUnits: (rows, grouped) =>
       sidebarGroupStackUnits(rows as WorktreeRows, grouped),
-    orderGroups: ({ groups, order }) => {
-      const nav = orderedSidebarItemGroups(groups, order).map(({ id }) => id);
+    orderGroups: ({ groups, order, pinnedIds }) => {
+      const nav = orderedSidebarItemGroups(groups, order, pinnedIds).map(
+        ({ id }) => id,
+      );
       return [...groups].sort((a, b) => nav.indexOf(a.id) - nav.indexOf(b.id));
     },
   };

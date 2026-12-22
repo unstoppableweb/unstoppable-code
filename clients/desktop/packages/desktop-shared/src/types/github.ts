@@ -429,6 +429,12 @@ export interface GenerateCommitMessagesResponse extends GitActionOperationRespon
 }
 
 export interface CommitAndPushRequest extends GitActionOperationRequest {
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
   /** Reviewed commits made as preparation for a PR retain their parent flow. */
   telemetryFlow?: 'pull_request';
   /** Original distinct target count retained across scoped retries; analytics only. */
@@ -540,6 +546,12 @@ export interface PushOnlyResponse extends GitActionOperationResponse {
 export interface WorktreePullRequest extends GitActionOperationRequest {
   projectId: string;
   worktreeId: string;
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
 }
 
 export interface PullRepoResult {
@@ -1266,6 +1278,12 @@ export interface UpdatePrBaseBranchResponse {
 export type PrMergeMethod = 'merge' | 'squash' | 'rebase';
 
 export interface MergePrRequest extends GitActionOperationRequest {
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
   /** Analytics attribution only; never grants permission. Main defaults to manual. */
   source?: 'manual' | 'chat';
   projectId: string;

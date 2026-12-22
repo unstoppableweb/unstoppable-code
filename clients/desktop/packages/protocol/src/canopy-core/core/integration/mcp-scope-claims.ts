@@ -11,7 +11,10 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
-import { McpScopeFillSchema } from './mcp-scope-accounts';
+import {
+  MCP_SCOPE_CLAIM_EXCLUSIONS_MAX,
+  McpScopeFillSchema,
+} from './mcp-scope-accounts';
 import { CORE_INTEGRATION_GRANTS } from './operations';
 
 // ---------------------------------------------------------------------------
@@ -27,8 +30,7 @@ import { CORE_INTEGRATION_GRANTS } from './operations';
 const { claimId: UuidSchema, scopeKey: ScopeKeySchema } =
   McpScopeFillSchema.shape;
 
-/** Most projects one claim may leave out. */
-export const MCP_SCOPE_CLAIM_EXCLUSIONS_MAX = 1000;
+export { MCP_SCOPE_CLAIM_EXCLUSIONS_MAX } from './mcp-scope-accounts';
 
 export const McpAccountClaimScopeParamsSchema = z
   .strictObject({

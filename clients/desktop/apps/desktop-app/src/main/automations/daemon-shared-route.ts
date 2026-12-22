@@ -8,6 +8,7 @@ import {
   type AutomationSharedListParams,
   type AutomationSharedCreateParams,
   type AutomationSharedPackageReadinessGetResult,
+  type AutomationSharedSaveImpactResult,
   type AutomationSharedUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -123,6 +124,24 @@ export const sharedAutomationDaemon = {
     const { data, nextCursor } = reply.body;
     return { automations: data, ...(nextCursor ? { nextCursor } : {}) };
   },
+  /**
+   * CAN-9910 W623: the schedules a save of shared workflow `remoteId` would
+   * affect, computed on core-daemon from its committed schedules, each
+   * linked share and the selected workspace context
+   * (`pipelines:shared-update-impact`). Fail closed: no in-process read.
+   */
+  saveImpact: (remoteId: string): Promise<AutomationSharedSaveImpactResult> =>
+    route(
+      undefined,
+      { write: false },
+      (client, binding, signal) =>
+        client.query(
+          'core.automation.shared.saveImpact',
+          { remoteId, ...binding },
+          { signal },
+        ),
+      AUTOMATIONS,
+    ),
   getDetail: (
     remoteId: string,
     snapshot?: string,

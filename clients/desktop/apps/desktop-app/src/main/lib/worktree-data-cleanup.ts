@@ -57,7 +57,7 @@ import { deleteSplitPrMapForWorktree } from './split-pr-persistence';
 import { getChatSearchService } from '../chat-search/service';
 import { validateId } from './validation';
 import { getWorktreeItemStore } from './worktree-item-store';
-import { getChatStateService } from '../services/chat-state-service';
+import { getChatScopeDeletion } from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { releaseCodeReviewTasks } from './code-review-deletion-fence';
 import {
   deferUntilLocalFenceHolderEnds,
@@ -205,14 +205,9 @@ function buildCleanupTasks(
   worktreeId: string,
   options: NormalizedCleanupPersistedWorktreeDataOptions,
 ): CleanupTask[] {
+  // The chat state wipe is not a best-effort task: it runs first, alone
+  // (CAN-9908 fix round 1, {@link wipeChatStateFirst}).
   return [
-    {
-      label: 'chat state',
-      run: (): Promise<void> =>
-        options.archivedChatsWiped
-          ? Promise.resolve()
-          : getChatStateService().deleteScope({ projectId, worktreeId }),
-    },
     {
       label: 'chat search index',
       run: (): Promise<void> => {
@@ -695,6 +690,11 @@ async function cleanupPersistedWorktreeDataAsHolder(
       const metadataTasks =
         metadataTaskIndex === -1 ? [] : [tasks[metadataTaskIndex]];
 
+      // CAN-9908 fix round 1 (S-I1): a confirmed chat wipe comes before
+      // any other removal; a refused or uncertain one fails the cleanup. A
+      // Work Entry archive already wiped its chats on its capture fence.
+      if (!options?.archivedChatsWiped)
+        await wipeChatStateFirst(projectId, worktreeId);
       const cleanupWarnings: string[] = [];
       cleanupWarnings.push(...(await runCleanupTasks(beforeMetadataTasks)));
       // UI automation uses this checkpoint after the live chat sidecars have
@@ -708,7 +708,7 @@ async function cleanupPersistedWorktreeDataAsHolder(
     };
     const warnings = options?.archivedChatsWiped
       ? await cleanup()
-      : await getChatStateService().runWithScopeDeletion(scope, cleanup);
+      : await getChatScopeDeletion().runWithScopeDeletion(scope, cleanup);
     worktreeDataRemoved = true;
     if (!options?.deferLocalWatcherCancellationCommit) {
       await watcherService.commitLocalScopeCancellation(projectId, worktreeId);
@@ -799,11 +799,43 @@ export async function rollbackWorkEntryWithCleanupHolds(
   }
 }
 
+/**
+ * CAN-9908 fix round 1 (S-I1): the worktree's chats go first and must go.
+ * Every later removal (the sidecars, the worktree metadata, then the W5
+ * removal's canonical row) depends on a confirmed wipe: a refused wipe
+ * (a Bot's Primary chat, `core.chat.scope.tooLarge`) or one whose outcome is
+ * unknown fails the cleanup here, so the worktree row, its metadata and its
+ * chats all stay and a retry can finish. A wipe the daemon began and did
+ * not finish is replayed from its durable deletion record.
+ */
+async function wipeChatStateFirst(
+  projectId: string,
+  worktreeId: string,
+): Promise<void> {
+  await runSidecarStep('chat state', () =>
+    getChatScopeDeletion().deleteScope({ projectId, worktreeId }),
+  );
+}
+
+/**
+ * The one W5 destructive-step call for this file's sidecar removals: the
+ * required chat wipe runs strict, every other sidecar task best effort.
+ */
+function runSidecarStep<T>(
+  label: string,
+  run: () => Promise<T>,
+  options: { bestEffort?: boolean } = {},
+): Promise<T> {
+  return destructiveStep(`sidecar:${label}`, run, {
+    bestEffort: options.bestEffort === true,
+  });
+}
+
 async function runCleanupTasks(tasks: CleanupTask[]): Promise<string[]> {
   const results = await Promise.allSettled(
     tasks.map(async (task) => ({
       label: task.label,
-      result: await destructiveStep(`sidecar:${task.label}`, task.run, {
+      result: await runSidecarStep(task.label, task.run, {
         bestEffort: true,
       }),
     })),

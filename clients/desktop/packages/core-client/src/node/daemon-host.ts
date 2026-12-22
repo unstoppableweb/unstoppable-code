@@ -608,7 +608,24 @@ export function createCanopyDaemonHostLaunch(
         'CLAUDE_CONFIG_DIR',
         'T3CODE_HOME',
         'OPENCODE_DB',
-      ] as const) {
+        // Development Claude overrides, as the daemon's discovery resolver
+        // reads them: every <BRAND>_CLAUDE_BINARY_PATH (the daemon applies
+        // its own brand first, then CANOPY_), then CLAUDE_CODE_EXECUTABLE.
+        ...(options.runtimeMode === 'dev'
+          ? [
+              ...new Set(
+                Object.keys(options.environmentSource)
+                  .map((key) =>
+                    platform === 'win32' ? key.toUpperCase() : key,
+                  )
+                  .filter((key) =>
+                    /^[A-Z][A-Z0-9_]*_CLAUDE_BINARY_PATH$/.test(key),
+                  ),
+              ),
+              'CLAUDE_CODE_EXECUTABLE',
+            ]
+          : []),
+      ]) {
         const values = Object.entries(options.environmentSource)
           .filter(
             ([key, value]) =>
@@ -622,8 +639,29 @@ export function createCanopyDaemonHostLaunch(
             dirValue &&
             Array.from(dirValue).every((ch) => ch >= ' ' && ch !== '\x7f')
           ) {
-            env[providerDirKey] = paths.resolve(dirValue);
+            // Never turn a bare executable into a path in the launcher's
+            // checkout. The daemon worker validates the absolute override.
+            if (
+              providerDirKey.endsWith('_BINARY_PATH') ||
+              providerDirKey === 'CLAUDE_CODE_EXECUTABLE'
+            ) {
+              if (paths.isAbsolute(dirValue)) env[providerDirKey] = dirValue;
+            } else env[providerDirKey] = paths.resolve(dirValue);
           }
+        }
+      }
+      // CAN-10794: the login name, which Claude Code uses as the Keychain
+      // account of its macOS login. Without USER, `claude auth status` in
+      // the daemon reports signed out. Kept out of
+      // supervision.childEnvironment like the tokens below.
+      if (platform !== 'win32') {
+        for (const name of ['USER', 'LOGNAME']) {
+          const value = options.environmentSource[name];
+          if (
+            value?.trim() &&
+            Array.from(value).every((ch) => ch >= ' ' && ch !== '\x7f')
+          )
+            env[name] = value;
         }
       }
       // CAN-9911 (M8): forward only GITHUB_TOKEN and GH_TOKEN to core-daemon

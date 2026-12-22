@@ -35,6 +35,7 @@ import {
   createSingleRepoWorktree,
   type CreateWorktreeServiceOptions,
 } from './worktree-service';
+import { routeWorktreeCreate } from './daemon-worktree-create-route';
 
 /**
  * The host lifecycle a creation runs with: deferred Git setup, post-create
@@ -86,6 +87,11 @@ export interface WorktreeCreationRequest<
    * create main's own relay record allows. Never part of the fingerprint.
    */
   botHoldable?: true;
+  /** Window IPC accepts a ready checkout from the daemon. Only the legacy
+   * path needs to return a pending reservation and run Git in the background. */
+  deferGitSetupOnMain?: true;
+  /** Desktop replay scope only. Never used as the daemon's idempotency key. */
+  submissionId?: string;
   /** The workspace kind the caller resolved; a mismatch is refused. */
   workspaceKind: Kind;
   branch: WorktreeBranchSelection;
@@ -292,6 +298,8 @@ function admitCreation(
   delete lifecycle.receiptCaller;
   delete lifecycle.onKeyedReplay;
   delete lifecycle.botHoldable;
+  delete lifecycle.deferGitSetupOnMain;
+  delete lifecycle.submissionId;
   validateId(workspaceId, 'workspaceId');
   // A claim becomes a directory name: malformed is an input error, while a
   // well-formed claim that is taken or misshapen falls back in the service.
@@ -350,9 +358,14 @@ export async function createWorktreeFromSelection(
 export async function createWorktreeFromSelection(
   request: WorktreeCreationRequest,
 ): Promise<WorktreeCreationOutcome> {
-  const options = admitCreation(request);
+  const admitted = admitCreation(request);
   if (request.workspaceKind === 'multi-repo')
     await assertSharedMultiRepoWorkReady(request.workspaceId);
+  const routed = await routeWorktreeCreate(request, admitted);
+  if (routed !== undefined) return routed;
+  const options = request.deferGitSetupOnMain
+    ? { ...admitted, deferGitSetup: true }
+    : admitted;
   if (request.idempotencyKey !== undefined) {
     const parameters = worktreeCreationKeyedRequest(
       options,

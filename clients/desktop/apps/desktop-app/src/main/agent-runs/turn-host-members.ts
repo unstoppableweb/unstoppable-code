@@ -78,6 +78,7 @@ const TURN_HOST_MEMBER_SCHEMAS = {
   ),
   appAdvisorMemoryTools: z.boolean(),
   appAdvisorDecisionTool: z.boolean(),
+  appAdvisorWorkTools: z.boolean(),
   pipelineEditorRuntime: PipelineEditorRuntimeDescriptorSchema,
 } satisfies Record<
   Exclude<TurnLaunchHostMember, 'appAdvisorRuntime'>,

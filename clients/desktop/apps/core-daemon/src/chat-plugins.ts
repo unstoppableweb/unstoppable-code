@@ -11,13 +11,20 @@ import { projectClaudePluginForLaunch } from '@canopy/execution-engine/node/plug
  * resolves each launch's skills and plugins and asks for the generated
  * folders over `core.catalog.chatPlugin.*`.
  */
-export function createDaemonChatPluginModule(options: {
+export function createDaemonChatPluginBundle(options: {
   readonly canonicalDataRoot: string;
   readonly os: PlatformOperatingSystem;
-}): RuntimeModule {
+}): ReturnType<typeof createChatPluginModule> {
   return createChatPluginModule({
     dataRoot: options.canonicalDataRoot,
     platform: options.os,
     projectForLaunch: (projection) => projectClaudePluginForLaunch(projection),
-  }).module;
+  });
+}
+
+export function createDaemonChatPluginModule(options: {
+  readonly canonicalDataRoot: string;
+  readonly os: PlatformOperatingSystem;
+}): RuntimeModule {
+  return createDaemonChatPluginBundle(options).module;
 }

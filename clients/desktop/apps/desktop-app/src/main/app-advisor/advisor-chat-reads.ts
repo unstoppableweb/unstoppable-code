@@ -19,6 +19,7 @@ import {
   type AdvisorChatTab,
   type AdvisorPluginInventories,
   type ChatHistoryMode,
+  type PluginRowKind,
 } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import { sidebarItemGroupIds } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
 import {
@@ -125,7 +126,10 @@ export interface AdvisorChatReadHost {
    * Library scope. Rejects when the owner changes during resolution.
    */
   pipelineAssistantScope(chatId?: string): Promise<ScopeTarget>;
-  readPluginInventories(): Promise<AdvisorPluginInventories>;
+  /** Leaves out the MCP inventory when `kind` filters it out. */
+  readPluginInventories(
+    kind: PluginRowKind | undefined,
+  ): Promise<AdvisorPluginInventories>;
   listChatProjects(): Promise<ChatProjectData[]>;
   /** Prepares a Cowork project for reads, as the window's init does. */
   prepareCoworkProject(projectId: string): Promise<void>;
@@ -372,7 +376,7 @@ async function pluginList(
 ): Promise<Outcome> {
   return ok(
     availablePluginListResult(
-      await host.readPluginInventories(),
+      await host.readPluginInventories(action.kind),
       selections ?? null,
       targetMeta,
       action,

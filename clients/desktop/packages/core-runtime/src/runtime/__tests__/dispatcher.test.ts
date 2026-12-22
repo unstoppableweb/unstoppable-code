@@ -495,9 +495,12 @@ describe('createCanopyDispatcher', () => {
     dispatchId: null,
     hookExecutionContext: null,
     repositorySelectionPath: null,
+    temporaryRepositorySelection: 'core.workspace.repository.write',
     pluginDefaultsPreimage: null,
     expectedCloudAccountId: null,
     ledgerCallerBinding: 'core.ledger.host',
+    sourceChangeSelection: 'core.workspace.sourceRepo.write',
+    archivePublication: 'core.archive.storage',
   };
 
   it('lists a dispatcher grant (or none) for every host-reserved metadata key (CAN-9905 LG-3a n2)', () => {
@@ -510,13 +513,29 @@ describe('createCanopyDispatcher', () => {
     );
   });
 
-  const reservedSamples: Record<ReservedKey, string> = {
+  const reservedSamples: Required<
+    Pick<canopyCore.CanopyRequestMetadata, ReservedKey>
+  > = {
     dispatchId: 'dispatch-1',
     hookExecutionContext: 'host-context',
     repositorySelectionPath: '/repo',
+    temporaryRepositorySelection: {
+      grantId: '4a058c41-6e62-4887-96f6-c9ba897139f3',
+      proposedId: 'temp',
+      repos: [{ name: 'Repo', path: '/repo' }],
+    },
     pluginDefaultsPreimage: 'a'.repeat(64),
     expectedCloudAccountId: 'account-1',
     ledgerCallerBinding: '{"binding":{"role":"owner"}}',
+    sourceChangeSelection: '{}',
+    archivePublication: {
+      archiveId: 'item',
+      appManaged: false,
+      stageId: '4a058c41-6e62-4887-96f6-c9ba897139f3',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      revision: 'a'.repeat(64),
+      previousRevision: null,
+    },
   };
 
   it.each([...canopyCore.CANOPY_HOST_RESERVED_METADATA])(

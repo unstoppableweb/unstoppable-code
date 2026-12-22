@@ -338,6 +338,21 @@ export function registerPipelineWorktreeReadsDesktopSuite(): void {
       jest.doMock('../../pipelines/pipeline-local-metadata-store', () => ({
         readPipelineLocalMetadata: (...args: unknown[]): unknown =>
           mockReadPipelineLocalMetadata(...args),
+        readUserPipelineMetadataEntries: (
+          ids: readonly string[],
+        ): Promise<ReadonlyMap<string, unknown>> =>
+          Promise.resolve(
+            new Map(
+              ids.map((value) => [
+                value,
+                mockReadPipelineLocalMetadata({
+                  type: 'stored',
+                  source: 'user',
+                  value,
+                }),
+              ]),
+            ),
+          ),
         getPipelineLocalMetadataEntry: jest.fn(() => undefined),
         isPipelineLocalMetadataReadable: (): boolean => true,
         pipelineMarkerRefusalMessage: (reason: string): string => reason,

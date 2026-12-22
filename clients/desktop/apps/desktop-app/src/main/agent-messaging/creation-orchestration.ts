@@ -6,6 +6,7 @@ import {
 import { isBotPrimaryScopeTask } from '../bots/primary-chat';
 import { removeUnstartedWorkEntry } from '../lib/cowork-work-entries';
 import { getChatStateService } from '../services/chat-state-service';
+import { ChatSendCommitRefusedError } from '../services/chat-dispatch-authorization';
 import {
   assertCoworkWorkspaceRootPresent,
   CoworkFolderMissingError,
@@ -238,6 +239,7 @@ export async function dispatchAgentChatCreation(
       );
     if (error instanceof CoworkFolderMissingError)
       throw new AgentChatSendError(error.code, error.message, error);
+    if (error instanceof ChatSendCommitRefusedError) throw error;
     if (error instanceof AgentChatSendError) throw error;
     logMainProcessWarn('[agent-create] Creation failed unexpectedly:', error);
     // Entry, chat and send are separate durable commits. Do not suggest retrying
@@ -276,6 +278,34 @@ async function agentPluginRefusal(
   return savable
     ? `${because}, as an agent wrote this workflow or started this run. To make it yours, edit the workflow's steps, save them and run it yourself.`
     : `${because}, as an agent started this run. To choose plugins, run the workflow yourself.`;
+}
+
+/** CAN-5727: the sign-in a creation seed's billing dead end names, if any. */
+function seedSignInProvider(
+  seed: object,
+): 'claude' | 'codex' | 'either' | undefined {
+  const provider: unknown = Reflect.get(seed, 'signInProvider');
+  return provider === 'claude' || provider === 'codex' || provider === 'either'
+    ? provider
+    : undefined;
+}
+
+/** CAN-5727: notes a confirmed credits dead end for a workflow's new chat. */
+async function noteDefaultLaneCreditsRefusal(
+  projectId: string,
+  userMessageId: string,
+  signInProvider: 'claude' | 'codex' | 'either' | undefined,
+): Promise<void> {
+  const [{ confirmDefaultLaneCreditsRefusal }, { noteSendCreditsRefusal }] =
+    await Promise.all([
+      import('../lib/default-model-lane-resolver'),
+      import('../lib/send-billing-refusal'),
+    ]);
+  const credits = await confirmDefaultLaneCreditsRefusal(
+    projectId,
+    signInProvider,
+  ).catch(() => undefined);
+  if (credits !== undefined) noteSendCreditsRefusal(userMessageId, credits);
 }
 
 /**
@@ -772,6 +802,7 @@ async function create(
   const dispatchCreationCommand = async (
     commandId: string,
     command: ChatCommand,
+    guardCommit = true,
   ): ReturnType<typeof dispatchTrustedChatCommand> => {
     const port = getChatStateCommandPort();
     if (!port)
@@ -805,6 +836,9 @@ async function create(
             ),
             executionOptions: {
               preserveActiveTab: true,
+              ...(guardCommit && context.beforeCommit
+                ? { beforeCommit: context.beforeCommit }
+                : {}),
               ...(botAdmission || primaryScopeTab
                 ? {
                     // The Primary scope is re-checked as the tab commits:
@@ -884,11 +918,25 @@ async function create(
               unattended,
               action.initialMessage !== undefined,
             );
-        if ('noDispatchableModel' in defaults)
+        if ('noDispatchableModel' in defaults) {
+          // CAN-5727: a workflow send's new chat refused because its AI
+          // Credits ran out is noted under the message it would have sent,
+          // as the send preflight notes it, so the step reads it back.
+          const userMessageId = context.fixedIds?.userMessageId;
+          if (
+            userMessageId !== undefined &&
+            defaults.noDispatchableModel === 'billing-lane'
+          )
+            await noteDefaultLaneCreditsRefusal(
+              projectId,
+              userMessageId,
+              seedSignInProvider(defaults),
+            );
           throw new AgentChatSendError(
             'target_not_ready',
             'No model is available for a new chat.',
           );
+        }
         // The provider follows the resolved model; a seed cannot split them.
         if (
           newChatSeed?.providerType !== undefined &&
@@ -1051,8 +1099,14 @@ async function create(
               ...(title ? { title } : {}),
               ...(createdBy ? { createdBy } : {}),
               ...(botHold ? { botHold } : {}),
-              ...(botAdmission
-                ? { assertCanCommit: assertCurrent, botAdmission }
+              ...(botAdmission || context.beforeCommit
+                ? {
+                    assertCanCommit: (): void => {
+                      if (botAdmission) assertCurrent();
+                      context.beforeCommit?.();
+                    },
+                    ...(botAdmission ? { botAdmission } : {}),
+                  }
                 : {}),
             }).catch(async (error: unknown) => {
               // CAN-10092: the Bot's work limit refuses with its own sentence.
@@ -1139,11 +1193,15 @@ async function create(
           // The tab exists but never started: discard it, and the entry this
           // creation allocated, so a retry does not leave a duplicate behind.
           await runResolvedBotEffect(effectTarget, botAdmission, () =>
-            dispatchCommand(randomUUID(), {
-              type: 'chat.close_tab',
-              tabId: createdChatId,
-              mode: 'discard_empty',
-            }),
+            dispatchCommand(
+              randomUUID(),
+              {
+                type: 'chat.close_tab',
+                tabId: createdChatId,
+                mode: 'discard_empty',
+              },
+              false,
+            ),
           ).catch(() => undefined);
           if (allocatedEntryCreatedAt !== undefined)
             await removeUnstartedWorkEntry(
@@ -1268,7 +1326,9 @@ async function create(
       } catch (error) {
         // Typed send refusals precede acceptance. An unconfirmed provider or
         // transport failure may have accepted the input: retain partial state.
-        ambiguousInput = !(error instanceof AgentChatSendError);
+        ambiguousInput =
+          !(error instanceof AgentChatSendError) &&
+          !(error instanceof ChatSendCommitRefusedError);
         throw error;
       }
     }
@@ -1283,21 +1343,26 @@ async function create(
       const { endPendingHold } = await import('../bots/bot-work-limit');
       endPendingHold(botHold);
     }
+    // Discards the unstarted tab and the entry this creation allocated, under
+    // one scope deletion, so a retry does not leave a duplicate behind.
+    const rollBackUnstartedCreation = async (): Promise<void> => {
+      const service = getChatStateService();
+      const scope = { projectId, worktreeId: taskId };
+      await service.runWithScopeDeletion(scope, async () => {
+        if (chatCreated && !replayedTab && chatId)
+          await service.rollbackUnstartedCoworkTab(scope, chatId, [], true);
+        if (allocatedEntryCreatedAt !== undefined)
+          await removeUnstartedWorkEntry(
+            projectId,
+            taskId,
+            allocatedEntryCreatedAt,
+          );
+      });
+    };
     const missingFolder = readCoworkFolderMissing(error);
     if (missingFolder) {
       try {
-        const service = getChatStateService();
-        const scope = { projectId, worktreeId: taskId };
-        await service.runWithScopeDeletion(scope, async () => {
-          if (chatCreated && !replayedTab && chatId)
-            await service.rollbackUnstartedCoworkTab(scope, chatId, [], true);
-          if (allocatedEntryCreatedAt !== undefined)
-            await removeUnstartedWorkEntry(
-              projectId,
-              taskId,
-              allocatedEntryCreatedAt,
-            );
-        });
+        await rollBackUnstartedCreation();
       } catch (cleanupError) {
         throw Object.assign(
           new AgentChatSendError(
@@ -1311,6 +1376,14 @@ async function create(
           },
         );
       }
+      throw error;
+    }
+    if (
+      error instanceof ChatSendCommitRefusedError &&
+      ((chatCreated && !replayedTab && chatId) ||
+        allocatedEntryCreatedAt !== undefined)
+    ) {
+      await rollBackUnstartedCreation().catch(() => undefined);
       throw error;
     }
     if (allocatedEntry && !ambiguousInput) {

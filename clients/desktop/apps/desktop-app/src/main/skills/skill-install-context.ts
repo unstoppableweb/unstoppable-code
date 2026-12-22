@@ -18,7 +18,7 @@ import {
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { listCapabilityPackageInstalls } from '../pipelines/pipeline-package-install-store';
-import { getPipelinePackageInstallStorePath } from '../lib/paths';
+import { getDataDir } from '../lib/paths';
 import {
   assertSkillContext,
   assertSkillContextSnapshot,
@@ -126,7 +126,7 @@ export async function getSharedSkillInstallIds(
     (id) => receipt.localResourceRoles?.[id] === undefined,
   );
   const packages = legacyIds.length
-    ? await listCapabilityPackageInstalls(getPipelinePackageInstallStorePath())
+    ? await listCapabilityPackageInstalls(getDataDir())
     : [];
   const legacyPrimaries = new Set(
     packages.flatMap((record) =>
@@ -294,9 +294,7 @@ export async function annotateSharedSkillInstalls(
       }
     }
     if (bindings.size === 0) return rows;
-    const packages = await listCapabilityPackageInstalls(
-      getPipelinePackageInstallStorePath(),
-    );
+    const packages = await listCapabilityPackageInstalls(getDataDir());
     return await Promise.all(
       rows.map(async (row) => {
         const receipt = bindings.get(`${row.sourceId}/${row.name}`)?.receipt;

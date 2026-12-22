@@ -424,10 +424,71 @@ export class PipelineDefinitionResumableWrite extends Error {
      * write's own attempt, under the definition's lock.
      */
     readonly superseded: () => boolean = (): boolean => false,
+    /**
+     * CAN-9910: the commit's owner effects (a package install's retirement)
+     * are still owed, not only an enabled state.
+     */
+    readonly ownerEffects: boolean = false,
   ) {
     super(message);
     this.name = 'PipelineDefinitionResumableWrite';
   }
+}
+
+/**
+ * The detail on an edit's or delete's failure that committed before its
+ * owner's effects (a package install's retirement) failed (CAN-9910): a
+ * definite answer for callers that explicitly opt into this marker, so they
+ * report it rather than an unknown outcome, and a retry of the same request
+ * finishes the effects first. Generic `isUnknownKeyedWriteOutcome` callers
+ * intentionally continue to classify `unavailable` + `retry: 'never'` as
+ * unknown so unupdated callers fail closed without clearing pending marks as
+ * refused.
+ */
+export const PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED = 'ownerEffectsFailed';
+
+/**
+ * A delete that committed before its owner's effects (a package install's
+ * retirement) finished (CAN-9910). Retrying its request runs `resume` to
+ * finish those effects before it answers `result`, never success alone.
+ */
+export class PipelineDefinitionResumableDelete extends Error {
+  constructor(
+    message: string,
+    readonly resume: (
+      signal: AbortSignal,
+      onWrite?: () => void,
+    ) => Promise<void>,
+    readonly result: PipelineDefinitionDeleteResult,
+  ) {
+    super(message);
+    this.name = 'PipelineDefinitionResumableDelete';
+  }
+}
+
+/**
+ * An owner effect failure after a commit, answered with its own code and
+ * message, carrying the step a retry of the same request finishes.
+ */
+function resumableAfterCommit(
+  error: unknown,
+  fallback: string,
+  cause: Error,
+): CanopyOperationError {
+  if (error instanceof CanopyOperationError)
+    return new CanopyOperationError(error.payload, cause);
+  const failure = pipelineDefinitionError(
+    'core.pipeline.sourceUnavailable',
+    fallback,
+  ).payload;
+  return new CanopyOperationError(
+    {
+      ...failure,
+      details: { [PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED]: true },
+      retry: { kind: 'never' },
+    },
+    cause,
+  );
 }
 
 /**
@@ -892,6 +953,33 @@ function matchesQuery(
   return words.every((word) => haystack.includes(word));
 }
 
+/** A user definition's stored incarnation (CAN-9910). */
+export interface PipelineDefinitionIncarnation {
+  readonly revision: number;
+  readonly checksum: string;
+  readonly name: string;
+  readonly description: string;
+  readonly icon: string;
+  readonly createdAt: string | null;
+  readonly updatedAt: string | null;
+}
+
+/** Whether two incarnations are the same stored workflow (CAN-9910). */
+export function samePipelineDefinitionIncarnation(
+  left: PipelineDefinitionIncarnation,
+  right: PipelineDefinitionIncarnation,
+): boolean {
+  return (
+    left.revision === right.revision &&
+    left.checksum === right.checksum &&
+    left.name === right.name &&
+    left.description === right.description &&
+    left.icon === right.icon &&
+    left.createdAt === right.createdAt &&
+    left.updatedAt === right.updatedAt
+  );
+}
+
 export interface PipelineDefinitionService {
   list(
     params: PipelineDefinitionListParams,
@@ -923,6 +1011,12 @@ export interface PipelineDefinitionService {
     caller?: PipelineDefinitionWriteCaller,
     /** The sender-bound key the owner registered the delete under (CAN-7524). */
     replay?: PipelineDefinitionOwnerReplay,
+    /**
+     * CAN-9910: the incarnation a keyed delete recorded. Checked under the
+     * definition's lock just before the commit, so a workflow recreated at the
+     * same revision since is refused with `revisionConflict`, never deleted.
+     */
+    expectedIncarnation?: PipelineDefinitionIncarnation,
   ): Promise<PipelineDefinitionDeleteResult>;
   duplicate(
     params: Omit<PipelineDefinitionDuplicateParams, '_meta'>,
@@ -971,10 +1065,25 @@ export interface PipelineDefinitionService {
    */
   reconcileOwnerEffects(signal: AbortSignal): Promise<void>;
   /**
+   * Whether this service is configured with an owner-effects port, so a
+   * committed edit or delete without a settled receipt cannot be confirmed
+   * across a restart from store state alone (CAN-9910).
+   */
+  readonly hasOwnerEffects?: boolean;
+  /**
    * A user definition's stored revision, `null` when there is none: what a
    * keyed write records before it runs, and a resend reads (CAN-7524).
    */
   storedRevision(definitionId: string): Promise<number | null>;
+  /**
+   * A user definition's stored incarnation without reading preferences, so a
+   * delete intent can detect a same-revision recreation across a restart
+   * (CAN-9910).
+   */
+  storedIncarnation?(
+    definitionId: string,
+    signal: AbortSignal,
+  ): Promise<PipelineDefinitionIncarnation | null>;
   /** Every user definition's share link by id, for a keyed link write's record. */
   remoteLinks(
     signal: AbortSignal,
@@ -1177,8 +1286,10 @@ export function createPipelineDefinitionService(
 
   // The owner's checks and effects around a commit (CAN-7522). A refusal or
   // an owner that doesn't answer refuses the write before anything commits;
-  // effects after the commit never fail it, since a committed write is
-  // always answered, and are left to the owner's next reconcile.
+  // effects after the commit for creates, copies and imports never fail the
+  // write and are left to the owner's next reconcile, while edit and delete
+  // after-commit failures (such as a retired-package marker that could not
+  // be persisted) surface to the caller.
   const owner = options.ownerEffects;
   // No owner was asked, so nothing was raised or written (CAN-7522).
   const ownerAbsent = (error: unknown): boolean =>
@@ -1319,11 +1430,47 @@ export function createPipelineDefinitionService(
   const afterOwnerCommit = async (
     write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
     signal: AbortSignal,
+    report?: {
+      readonly caller?: PipelineDefinitionWriteCaller;
+      readonly fallback: string;
+    },
   ): Promise<void> => {
     try {
       await owner?.effects(write, 'afterCommit', signal);
-    } catch {
-      // The owner's next reconcile applies them.
+    } catch (error) {
+      if (!report) return;
+      const normalized = toOperationError(error, report.fallback);
+      if (report.caller?.ownerOptional === true && ownerAbsent(normalized))
+        return;
+      // The store write already committed; never emit a not-applied code
+      // (`ownerUnavailable`) or a same-key retry that would resolve the
+      // intent as committed without rerunning the failed after-commit effect.
+      const mapped = ownerAbsent(normalized)
+        ? pipelineDefinitionError(
+            'core.pipeline.sourceUnavailable',
+            report.fallback,
+            error,
+          )
+        : normalized;
+      if (mapped instanceof CanopyOperationError)
+        throw new CanopyOperationError(
+          {
+            ...mapped.payload,
+            // A definite answer: the write committed and these effects
+            // failed (CAN-9910), never an unknown outcome.
+            details: {
+              ...(typeof mapped.payload.details === 'object' &&
+              mapped.payload.details !== null &&
+              !Array.isArray(mapped.payload.details)
+                ? mapped.payload.details
+                : {}),
+              [PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED]: true,
+            },
+            retry: { kind: 'never' },
+          },
+          mapped.runtimeCause,
+        );
+      throw mapped;
     }
   };
   // A reconcile never runs while a write's effects are in flight: it would
@@ -1539,6 +1686,71 @@ export function createPipelineDefinitionService(
   // revision or checksum no longer matches the committed receipt. Transient
   // read/context errors propagate so callers route them through the
   // resumable-write path instead of silently skipping enablement.
+  // CAN-9910: a user definition's stored incarnation, read without
+  // preferences.
+  const incarnationOf = async (
+    definitionId: string,
+    signal: AbortSignal,
+  ): Promise<PipelineDefinitionIncarnation | null> => {
+    const writer = writerFor(definitionId);
+    let currentRevision: number | null;
+    try {
+      currentRevision = await writer.revision(definitionId);
+    } catch (error) {
+      throw toOperationError(error, 'The workflow could not be read.');
+    }
+    if (currentRevision === null) return null;
+    const userPort = portFor('user');
+    if (!userPort) return null;
+    let document: PipelineDefinitionSourceDocument | null;
+    try {
+      document = await userPort.read('user', definitionId, {
+        scope: {},
+        signal,
+        sources: ['user'],
+      });
+    } catch (error) {
+      throw toOperationError(error, 'The workflow could not be read.');
+    }
+    if (!document) return null;
+    return {
+      revision: document.revision,
+      checksum: document.checksum ?? pipelineDefinitionChecksum(document.text),
+      name: document.name,
+      description: document.description,
+      icon: document.icon,
+      createdAt: document.createdAt,
+      updatedAt: document.updatedAt,
+    };
+  };
+
+  const isCommittedDocumentCurrent = async (
+    writer: PipelineDefinitionWritePort,
+    definitionId: string,
+    revision: number,
+    checksum: string,
+    scope: CanopyWorkspaceScope,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    if ((await writer.revision(definitionId)) !== revision) return false;
+    let current: PipelineDefinitionSourceDocument;
+    try {
+      current = await read(definitionId, scope, signal, undefined);
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.code === 'core.pipeline.definitionNotFound'
+      )
+        return false;
+      throw error;
+    }
+    return (
+      current.revision === revision &&
+      (current.checksum ?? pipelineDefinitionChecksum(current.text)) ===
+        checksum
+    );
+  };
+
   const recordCommittedEnablement = async (
     writer: PipelineDefinitionWritePort,
     pending: PipelineDefinitionPendingEnablement,
@@ -1775,22 +1987,33 @@ export function createPipelineDefinitionService(
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be saved.');
         }
-        await afterOwnerCommit(
-          {
-            op: 'upsert',
-            definitionId: written.definitionId,
-            ...(params.definitionId !== null &&
-              replay?.ownerKey &&
-              ownerKeyed() && { ownerKey: replay.ownerKey }),
-            ...(create && { replayKey: create.createId }),
-          },
-          signal,
-        );
+        const ownerEffects = (
+          effectsSignal: AbortSignal,
+          requireOwner = false,
+        ): Promise<void> =>
+          afterOwnerCommit(
+            {
+              op: 'upsert',
+              definitionId: written.definitionId,
+              ...(params.definitionId !== null &&
+                replay?.ownerKey &&
+                ownerKeyed() && { ownerKey: replay.ownerKey }),
+              ...(create && { replayKey: create.createId }),
+            },
+            effectsSignal,
+            params.definitionId !== null
+              ? {
+                  ...(requireOwner ? {} : { caller }),
+                  fallback: 'The workflow could not be saved.',
+                }
+              : undefined,
+          );
         const writtenChecksum =
           written.checksum ?? pipelineDefinitionChecksum(written.text);
         const finish = async (
           attemptSignal: AbortSignal,
           onWrite?: () => void,
+          refreshDisabled = false,
         ): Promise<PipelineDefinition> => {
           if (enabled !== undefined) {
             const outcome = await recordCommittedEnablement(
@@ -1819,20 +2042,48 @@ export function createPipelineDefinitionService(
                 }),
               );
             }
+          } else if (refreshDisabled) {
+            attemptSignal.throwIfAborted();
+            if (
+              !(await isCommittedDocumentCurrent(
+                writer,
+                written.definitionId,
+                written.revision,
+                writtenChecksum,
+                params.scope,
+                attemptSignal,
+              ))
+            ) {
+              const message = `Workflow changed since this write: ${written.definitionId}`;
+              throw pipelineDefinitionError(
+                'core.pipeline.revisionConflict',
+                message,
+                new PipelineDefinitionCommittedDrift(message, {
+                  definitionId: written.definitionId,
+                  revision: written.revision,
+                  checksum: writtenChecksum,
+                }),
+              );
+            }
           }
           return definitionFrom(
             written,
             params.scope,
-            enabled === undefined ? disabled : undefined,
+            enabled === undefined
+              ? refreshDisabled
+                ? await disabledIds()
+                : disabled
+              : undefined,
           );
         };
-        const generation = enablementGeneration(written.definitionId);
+        let generation = enablementGeneration(written.definitionId);
         // The document is saved: every failure from here leaves a retry that
         // finishes enablement on it, unless a later enabled state, recorded
         // under this lock, superseded it.
         const attempt = async (
           attemptSignal: AbortSignal,
           onWrite?: () => void,
+          refreshDisabled = false,
         ): Promise<PipelineDefinition> => {
           if (
             enabled !== undefined &&
@@ -1851,7 +2102,7 @@ export function createPipelineDefinitionService(
             );
           }
           try {
-            return await finish(attemptSignal, onWrite);
+            return await finish(attemptSignal, onWrite, refreshDisabled);
           } catch (error) {
             if (
               error instanceof CanopyOperationError &&
@@ -1866,15 +2117,14 @@ export function createPipelineDefinitionService(
               new PipelineDefinitionResumableWrite(
                 message,
                 (retrySignal, onWrite) =>
-                  withDefinitionLock(written.definitionId, () =>
-                    attempt(retrySignal, onWrite),
-                  ),
+                  withDefinitionLock(written.definitionId, () => {
+                    retrySignal.throwIfAborted();
+                    return attempt(retrySignal, onWrite, true);
+                  }),
                 {
                   definitionId: written.definitionId,
                   revision: written.revision,
-                  checksum:
-                    written.checksum ??
-                    pipelineDefinitionChecksum(written.text),
+                  checksum: writtenChecksum,
                   ...(enabled === undefined ? {} : { enabled }),
                 },
                 () => enablementGeneration(written.definitionId) !== generation,
@@ -1882,6 +2132,53 @@ export function createPipelineDefinitionService(
             );
           }
         };
+        // CAN-9910: an edit's owner effects (its package install's
+        // retirement) that failed after the commit are finished by a retry of
+        // the same request, with any enabled state it still owes, before it
+        // answers: a resend never reports the document alone as success.
+        try {
+          await ownerEffects(signal, ownerChecked);
+        } catch (error) {
+          const message =
+            'The workflow was saved, but its package install was not retired.';
+          throw resumableAfterCommit(
+            error,
+            message,
+            new PipelineDefinitionResumableWrite(
+              message,
+              (retrySignal, onWrite) =>
+                withWriteLock(written.definitionId, async () => {
+                  retrySignal.throwIfAborted();
+                  if (
+                    !(await isCommittedDocumentCurrent(
+                      writer,
+                      written.definitionId,
+                      written.revision,
+                      writtenChecksum,
+                      params.scope,
+                      retrySignal,
+                    ))
+                  )
+                    throw pipelineDefinitionError(
+                      'core.pipeline.revisionConflict',
+                      `Workflow changed since this write: ${written.definitionId}`,
+                    );
+                  onWrite?.();
+                  await ownerEffects(retrySignal, true);
+                  return attempt(retrySignal, onWrite, true);
+                }),
+              {
+                definitionId: written.definitionId,
+                revision: written.revision,
+                checksum: writtenChecksum,
+                ...(enabled === undefined ? {} : { enabled }),
+              },
+              () => enablementGeneration(written.definitionId) !== generation,
+              true,
+            ),
+          );
+        }
+        generation = enablementGeneration(written.definitionId);
         return attempt(signal);
       });
     },
@@ -1891,6 +2188,7 @@ export function createPipelineDefinitionService(
       signal,
       caller,
       replay,
+      expectedIncarnation,
     ): Promise<PipelineDefinitionDeleteResult> {
       if (params.unlisted !== undefined)
         return removeUnlisted(
@@ -1918,6 +2216,17 @@ export function createPipelineDefinitionService(
           signal,
           caller,
         );
+        if (expectedIncarnation !== undefined) {
+          const current = await incarnationOf(params.definitionId, signal);
+          if (
+            current === null ||
+            !samePipelineDefinitionIncarnation(current, expectedIncarnation)
+          )
+            throw pipelineDefinitionError(
+              'core.pipeline.revisionConflict',
+              `Workflow changed since this delete was recorded: ${params.definitionId}`,
+            );
+        }
         let revision: number;
         try {
           revision = await writer.delete(
@@ -1928,16 +2237,60 @@ export function createPipelineDefinitionService(
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be deleted.');
         }
-        await afterOwnerCommit(
-          replay?.ownerKey && ownerKeyed()
-            ? { ...write, ownerKey: replay.ownerKey }
-            : write,
-          signal,
-        );
-        return { definitionId: params.definitionId, deleted: true, revision };
+        const ownerEffects = (
+          effectsSignal: AbortSignal,
+          requireOwner = false,
+        ): Promise<void> =>
+          afterOwnerCommit(
+            replay?.ownerKey && ownerKeyed()
+              ? { ...write, ownerKey: replay.ownerKey }
+              : write,
+            effectsSignal,
+            {
+              ...(requireOwner ? {} : { caller }),
+              fallback: 'The workflow could not be deleted.',
+            },
+          );
+        const result: PipelineDefinitionDeleteResult = {
+          definitionId: params.definitionId,
+          deleted: true,
+          revision,
+        };
+        // CAN-9910: as an edit's, a delete's owner effects that failed after
+        // the commit are finished by a retry of the same request first.
+        try {
+          await ownerEffects(signal, ownerChecked);
+        } catch (error) {
+          const message =
+            'The workflow was deleted, but its package install was not retired.';
+          throw resumableAfterCommit(
+            error,
+            message,
+            new PipelineDefinitionResumableDelete(
+              message,
+              (retrySignal, onWrite) =>
+                withWriteLock(params.definitionId, async () => {
+                  retrySignal.throwIfAborted();
+                  if ((await writer.revision(params.definitionId)) !== null)
+                    throw pipelineDefinitionError(
+                      'core.pipeline.revisionConflict',
+                      `Workflow changed since this write: ${params.definitionId}`,
+                    );
+                  onWrite?.();
+                  await ownerEffects(retrySignal, true);
+                }),
+              result,
+            ),
+          );
+        }
+        return result;
       };
-      // With an owner, a delete and its effects take the definition's lock.
-      return owner ? withWriteLock(params.definitionId, remove) : remove();
+      // With an owner, a delete and its effects take the definition's lock,
+      // as does one that checks its recorded incarnation.
+      if (owner) return withWriteLock(params.definitionId, remove);
+      return expectedIncarnation !== undefined
+        ? withDefinitionLock(params.definitionId, remove)
+        : remove();
     },
 
     async duplicate(
@@ -2519,6 +2872,8 @@ export function createPipelineDefinitionService(
 
     reconcileOwnerEffects: reconcileOwner,
 
+    hasOwnerEffects: owner !== undefined,
+
     async storedRevision(definitionId): Promise<number | null> {
       const writer = writerFor(definitionId);
       try {
@@ -2527,6 +2882,9 @@ export function createPipelineDefinitionService(
         throw toOperationError(error, 'The workflow could not be read.');
       }
     },
+
+    storedIncarnation: (definitionId, signal) =>
+      incarnationOf(definitionId, signal),
 
     async remoteLinks(
       signal,

@@ -116,7 +116,15 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
   async delete(workspaceId, entryId, options) {
     const { deleteWorkEntry } = await import('../lib/work-entry-delete');
     try {
+      const { prepareWorkEntryRemovalOnDaemon } =
+        await import('./daemon-work-entry-route');
+      const commitRemoval = await prepareWorkEntryRemovalOnDaemon(
+        workspaceId,
+        entryId,
+        options.lockAfterArchive,
+      );
       return await deleteWorkEntry({
+        commitRemoval,
         workspaceId,
         entryId,
         lockAfterArchive: options.lockAfterArchive,

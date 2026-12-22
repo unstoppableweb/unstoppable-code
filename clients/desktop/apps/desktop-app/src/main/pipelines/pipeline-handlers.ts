@@ -104,6 +104,7 @@ import {
 } from './daemon-pipeline-route-context';
 import { isPathInside } from '../lib/path-safety';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
+import { isCustomBotProject } from '@canopy/protocol/chat-targets';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { sendToAllWindows } from '../lib/window-send';
@@ -332,6 +333,14 @@ import {
   agentRequestedEditorSavePending,
   endAgentRequestedEditorSave,
 } from './agent-editor-save';
+import {
+  assertWorkflowRunNotHeldNow,
+  hasRollbackDisabledForPipeline,
+  isPipelineHeldFailClosed,
+  isRollbackDisabledActive,
+  whenRollbackDisabledLoaded,
+  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+} from '../automations/schedule-fail-closed-hold';
 import {
   WORKFLOW_DUPLICATE_FAILED,
   copyWorkflowNameToSchedules,
@@ -1645,6 +1654,9 @@ export async function saveEditorPipeline(
           await getAutomationsService()
             .syncCloudSchedulesAfterPipelineSave(saved.id, name)
             .catch(() => undefined);
+          await getAutomationsService()
+            .endCreditsHoldsForPipeline(saved.id)
+            .catch(() => undefined);
         },
         withCrudTelemetry: (action, hasPipelineId, run) =>
           withPipelineCrudTelemetry(
@@ -1836,6 +1848,10 @@ export async function saveEditorPipeline(
       const { getAutomationsService } = await import('../automations/service');
       await getAutomationsService()
         .syncCloudSchedulesAfterPipelineSave(result.data.id, input.name)
+        .catch(() => undefined);
+      // CAN-5727: the saved workflow may no longer bill AI Credits.
+      await getAutomationsService()
+        .endCreditsHoldsForPipeline(result.data.id)
         .catch(() => undefined);
     }
   }
@@ -3823,16 +3839,24 @@ async function retryOnLocalWorker(
         state.project_id,
       );
       const authorization = await authorizePipelineReplay(state);
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
+      );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
+      const admitStart = (): void =>
+        assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
+      admitStart();
       const handle = await pipelineExecutorControls.retry(executionId, {
         cwd,
         ...authorization,
-        agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
-          getEffectivePipelinesMode(preferences),
-        ),
+        admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
-          ...(await buildPipelinePreferenceEnv(preferences)),
+          ...preferenceEnv,
           ...baseBranchEnv,
         },
         repoPath: state.repo_path,
@@ -3956,16 +3980,24 @@ async function retryMatrixJobOnLocalWorker(
         state.project_id,
       );
       const authorization = await authorizePipelineReplay(state);
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
+      );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
+      const admitStart = (): void =>
+        assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
+      admitStart();
       const handle = await pipelineExecutorControls.retryMatrixJob(request, {
         cwd,
         ...authorization,
-        agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
-          getEffectivePipelinesMode(preferences),
-        ),
+        admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
-          ...(await buildPipelinePreferenceEnv(preferences)),
+          ...preferenceEnv,
           ...baseBranchEnv,
         },
         repoPath: state.repo_path,
@@ -4203,6 +4235,40 @@ function initiatorFromSource(
   }
 }
 
+/**
+ * CAN-10644: whether `automationId` is a stored schedule that runs
+ * `pipelineId` in `projectId`'s Bot home and is that Bot's own
+ * (`botHomeScheduleRefusal`), of a workflow no other agent changed last
+ * (`botHomeWorkflowRefusal`).
+ */
+async function isBotHomeScheduleStart(
+  automationId: string,
+  projectId: string,
+  pipelineId: string,
+): Promise<boolean> {
+  const [
+    { getAutomationsService },
+    { botHomeScheduleRefusal, botHomeWorkflowRefusal },
+    { pipelineAutomationWorkspaceId },
+  ] = await Promise.all([
+    import('../automations/service'),
+    import('../automations/bot-home-schedule'),
+    import('@canopy/desktop-shared/lib/automation-pipeline-target'),
+  ]);
+  const activity =
+    await getAutomationsService().findActivityForBackgroundAuthorization(
+      automationId,
+    );
+  return (
+    activity !== undefined &&
+    activity.action.type === 'worktree_pipeline' &&
+    activity.action.pipelineId === pipelineId &&
+    pipelineAutomationWorkspaceId(activity.action) === projectId &&
+    botHomeScheduleRefusal(activity) === null &&
+    botHomeWorkflowRefusal(activity) === null
+  );
+}
+
 /** Bind caller locators to trusted workspace roots before reading pipeline content. */
 async function resolvePipelineDispatchProject(
   options: MainProcessExecutePipelineRequestOptions & { cwd: string },
@@ -4239,6 +4305,37 @@ async function resolvePipelineDispatchProject(
     )
       throw new Error('Inconsistent path');
     const repoPath = options.repoPath ? await realpath(options.repoPath) : cwd;
+    // CAN-10644: a custom Bot's home is no sidebar project. Only a
+    // schedule's own run of a saved workflow starts there: the initiator
+    // names a stored schedule that is this Bot's own home schedule of this
+    // workflow (`botHomeScheduleRefusal`, which the automations service also
+    // applies at save and run). A person's, Remote Control's, a hook's or an
+    // agent's start, another schedule's, and a workflow file read from the
+    // home, are refused below as before. A run that stays in that Bot's own
+    // guarded home is checked with no project target, as agent and skill
+    // context checks treat a Bot.
+    const initiator = options.initiator;
+    if (
+      projectId &&
+      isCustomBotProject(projectId) &&
+      !worktreeId &&
+      options.initiationSource === 'automation' &&
+      initiator?.kind === 'automation' &&
+      options.pipelineFilePath === undefined &&
+      (await isBotHomeScheduleStart(
+        initiator.automationId,
+        projectId,
+        options.pipelineId,
+      ))
+    ) {
+      const { guardBotEntry } = await import('../bots/bot-entry-guard');
+      const { getBotHomeDirForProjectId } = await import('../lib/paths');
+      await guardBotEntry(projectId, [cwd, repoPath]);
+      const home = await realpath(getBotHomeDirForProjectId(projectId));
+      if (!isPathInside(home, cwd) || !isPathInside(home, repoPath))
+        throw new Error('Unresolved target');
+      return undefined;
+    }
     const projects = new Set<string>();
     for (const item of (await readAllSidebarItems()).items) {
       if (projectId && item.id !== projectId) continue;
@@ -4860,11 +4957,66 @@ async function startPipelineExecutionFromMainInternal(args: {
         throw new PipelineDefinitionRemovedError();
       }
     }
+    // CAN-10644: a run in a custom Bot's home is checked again here, on the
+    // definition core just admitted, which is what runs: the initiator still
+    // names this Bot's own home schedule of a workflow no other agent wrote
+    // last, and the definition runs no child workflow. The author is read
+    // after the admission: a write that lands before this read is refused
+    // by its new author, or by its pending marker while that author isn't
+    // recorded yet; a write after it doesn't change the admitted definition.
+    if (
+      options.projectId !== undefined &&
+      isCustomBotProject(options.projectId) &&
+      options.worktreeId === undefined
+    ) {
+      // No other start names a custom Bot's project without a task: agents'
+      // `pipeline.run` refuses a Bot project, a run in a Bot's work entry
+      // names the entry, and the automations service sends only a sidebar
+      // Chat project to its project-folder runs. Retry and resume of an
+      // admitted run don't start here: they replay that run's snapshot,
+      // under its stored Bot path guard. Imported lazily, as the other
+      // automations reads here.
+      const { BOT_HOME_START_REFUSAL, botHomeChildWorkflowRefusal } =
+        await import('../automations/bot-home-schedule');
+      const initiator = executionOptions.initiator;
+      // The dispatch check in `resolvePipelineDispatchProject` is an early
+      // filter; this check, on the admitted definition, is the one that holds.
+      const startAllowed =
+        executionOptions.initiationSource === 'automation' &&
+        initiator?.kind === 'automation' &&
+        pipelineFilePath === undefined &&
+        sharedPipeline === undefined &&
+        curatedId === undefined &&
+        (await isBotHomeScheduleStart(
+          initiator.automationId,
+          options.projectId,
+          executionOptions.pipelineId,
+        ));
+      const refusal = startAllowed
+        ? botHomeChildWorkflowRefusal(pipelineContent)
+        : BOT_HOME_START_REFUSAL;
+      if (refusal !== null) return { success: false, error: refusal };
+    }
     // CAN-9550: asked of the text just admitted, before the run binds an
     // owner or records anything (see `reviewHeldWorkflowRefusal`).
     if (userPipelineId !== undefined) {
       const held = await storedReviewHoldRefusal(userPipelineId);
       if (held !== undefined) return { success: false, error: held };
+      if (isPipelineHeldFailClosed(userPipelineId))
+        return { success: false, error: SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
+      await whenRollbackDisabledLoaded();
+      if (hasRollbackDisabledForPipeline(userPipelineId)) {
+        const { getAutomationsService } =
+          await import('../automations/service');
+        const activities = await getAutomationsService()
+          .allActivities()
+          .catch(() => undefined);
+        if (
+          activities === undefined ||
+          isRollbackDisabledActive(activities, [], [userPipelineId])
+        )
+          return { success: false, error: SCHEDULE_FAIL_CLOSED_RUN_MESSAGE };
+      }
     }
     // A run chosen at a revision runs only that revision: a project file was
     // checked as it was read; a stored run is checked on the document core
@@ -5289,16 +5441,24 @@ async function rerunOnLocalWorker(
       reserveExecution(reservedRerunExecutionId);
       rerunExecutionId = reservedRerunExecutionId;
       const authorization = await authorizePipelineReplay(state);
+      const agentTerminalMode = await shouldUsePipelineAgentTerminalMode(
+        getEffectivePipelinesMode(preferences),
+      );
+      const preferenceEnv = await buildPipelinePreferenceEnv(preferences);
+      // CAN-9910: checked here and re-checked inside the executor under the
+      // execution write lock immediately before atomic state installation.
+      const admitStart = (): void =>
+        assertWorkflowRunNotHeldNow(state.pipeline_id, state.initiator);
+      admitStart();
       const handle = await pipelineExecutorControls.rerun(executionId, {
         cwd,
         ...authorization,
-        agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
-          getEffectivePipelinesMode(preferences),
-        ),
+        admitStart,
+        agentTerminalMode,
         claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
-          ...(await buildPipelinePreferenceEnv(preferences)),
+          ...preferenceEnv,
           ...baseBranchEnv,
         },
         repoPath: state.repo_path,
@@ -5494,14 +5654,14 @@ export function registerExecutionHandlers(
     },
   );
 
-  // Queued executions are owned by Electron main's hook pipeline manager, which
-  // is authoritative. The daemon reads the same queue files Electron writes, so
-  // merging daemon entries can surface phantom entries whose files haven't been
-  // cleaned up yet. Return only the in-process live list.
+  // CAN-9910 W623: core-daemon writes the hook queue and answers the list
+  // from its ledger (only entries still queued, so no phantom files). No
+  // in-process fallback: an unavailable daemon is an error.
   registerIpcHandler(PIPELINE_CHANNELS.LIST_QUEUED_EXECUTIONS, async () => {
     try {
-      const { listQueuedHookPipelines } = await import('../lib/hook-pipeline');
-      return { success: true, data: listQueuedHookPipelines() };
+      const { listQueuedPipelineExecutions } =
+        await import('../lib/daemon-pipeline-execution-route');
+      return { success: true, data: await listQueuedPipelineExecutions() };
     } catch (error) {
       return { success: false, error: String(error) };
     }

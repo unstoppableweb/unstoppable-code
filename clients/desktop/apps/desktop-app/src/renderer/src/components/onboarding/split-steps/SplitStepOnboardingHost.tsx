@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type JSX,
@@ -13,7 +14,11 @@ import {
   type OnboardingDirection,
   type OnboardingGateView,
 } from '@canopy/ui-shared/components';
-import type { PreferencesSavePatch } from '@canopy/desktop-shared/types';
+import {
+  AI_GATEWAY_MODELS,
+  type PreferencesSavePatch,
+} from '@canopy/desktop-shared/types';
+import { listPersonalGatewayDefaultModels } from '@canopy/desktop-shared/lib/org-model-gateway';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { BrandLogo } from '@/components/BrandLogo';
 import type {
@@ -23,11 +28,19 @@ import type {
 import { useFirstRunEligibility } from '@/hooks/useFirstRunEligibility';
 import { brand } from '@/lib/brand';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { useSharedBotsRefresh } from '@canopy/app-state/bots';
+import {
+  useLabsExperimentEnabled,
+  useLabsExperimentsStore,
+} from '@/stores/labsExperimentsStore';
+import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import {
   ONBOARDING_STEPS,
   onboardingSteps,
   useOnboardingSteps,
+  type OnboardingAccountFailure,
+  type OnboardingAccountNext,
+  type OnboardingAccountWait,
   type OnboardingDataChoicesState,
   type OnboardingStepId,
 } from './useOnboardingSteps';
@@ -43,9 +56,12 @@ import {
 import { OnboardingDebugger } from './OnboardingDebugger';
 import { finishOnboarding } from './onboardingImports';
 import { useOnboardingProjects } from './useOnboardingProjects';
-import { personalGatewaySwitch } from '@/stores/chat/defaults';
 import { OnboardingAccountProbe } from './OnboardingAccountProbe';
-import { useOnboardingBotIdentity } from './useOnboardingBotIdentity';
+import { useOnboardingGatewayDraftStore } from './onboardingGatewayDraft';
+import {
+  useOnboardingBotIdentity,
+  type OnboardingBotAvailability,
+} from './useOnboardingBotIdentity';
 import { useOnboardingFirstJob } from './useOnboardingFirstJob';
 import { handOffFirstJob } from './firstJobHandoff';
 import type { ConsentDataChoicesSeed } from '../useConsentDataChoices';
@@ -172,6 +188,71 @@ function alreadyHaveGit(
 }
 
 function noop(): void {}
+
+/**
+ * How long the account step's Next waits for the bot steps' facts (the
+ * gateway's models listed, Labs, the Bot registry) before it says it
+ * couldn't, with Next to try again.
+ */
+const ACCOUNT_NEXT_WAIT_MS = 20_000;
+
+/** Main's Labs scope while no account is signed in. */
+const LOCAL_LABS_SCOPE = 'local';
+
+/**
+ * The account step's Next once it is pressed: `waiting` for the facts the
+ * bot steps need, or `failed` when they didn't come in time, saying which.
+ * `gatewaySaved` remembers a gateway saved by an earlier press, for Next to
+ * wait for again; `scope` is the account the wait started under, from main's
+ * ready Labs snapshot, whose generation or scope changes with the account.
+ */
+type AccountNextState =
+  | { readonly kind: 'idle' }
+  | {
+      readonly kind: 'waiting';
+      readonly id: number;
+      readonly gatewaySaved: boolean;
+      readonly scope: string | null;
+    }
+  | {
+      readonly kind: 'failed';
+      readonly gatewaySaved: boolean;
+      readonly scope: string | null;
+      readonly reason: OnboardingAccountFailure;
+    };
+
+/**
+ * Whether a gateway saved under the account `from` still belongs to the
+ * account `to`: not once a signed-in account gave way to another. Signed out
+ * (`local`) or not yet known (`null`), it carries over (a sign-in on the
+ * account step saves the gateway under the new account).
+ */
+function sameGatewayAccount(from: string | null, to: string | null): boolean {
+  return (
+    from === null || from === LOCAL_LABS_SCOPE || to === null || to === from
+  );
+}
+
+/**
+ * Where the account step goes, from the facts as they are now: the bot
+ * steps, the projects, or nothing yet while a fact is still read. Bots known
+ * off, or nothing to run the bot with and no gateway set up, go to the
+ * projects as before. A gateway set up here waits for the catalog to list
+ * it; Bots on wait for the registry to say the Orchestrator can be named.
+ */
+function accountNextVerdict({
+  availability,
+  connected,
+  gatewayExpected,
+}: {
+  readonly availability: OnboardingBotAvailability;
+  readonly connected: boolean;
+  readonly gatewayExpected: boolean;
+}): 'bot' | 'projects' | 'pending' {
+  if (availability === 'off') return 'projects';
+  if (!connected) return gatewayExpected ? 'pending' : 'projects';
+  return availability === 'editable' ? 'bot' : 'pending';
+}
 
 /** The least time "Checking…" shows, so a quick check doesn't flash. */
 const CHECK_HOLD_MS = 800;
@@ -327,21 +408,188 @@ export function SplitStepOnboardingHost({
   const bot = useOnboardingBotIdentity();
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const [accountConnected, setAccountConnected] = useState(false);
+  // The Personal gateway's key is here once the catalog lists its models
+  // (`personalGatewaySwitch().keyHeld`), after the refresh that follows a
+  // save. It reads the store's `gatewayIndex`, the object `refreshPolicy`
+  // hands to the renderer singleton `personalGatewaySwitch` reads in the same
+  // step, so the two agree. The gateway models are a renderer singleton that
+  // `applySnapshot` fills before the store's `set`, so this reads it on each
+  // catalog change.
+  const gatewayKeyHeld = useModelCatalogStore(
+    (state) =>
+      listPersonalGatewayDefaultModels(state.gatewayIndex, AI_GATEWAY_MODELS)
+        .length > 0,
+  );
+  // A Personal gateway the index says can't list models (its read failed, or
+  // it is unavailable or enforced) will never be connected here: Next doesn't
+  // wait for it, unless the press itself just saved it.
+  const gatewayCantList = useModelCatalogStore((state) => {
+    const index = state.gatewayIndex;
+    if (index.personalUnavailable) return true;
+    const gateway = index.personalOrganizationId
+      ? index.byOrganization.get(index.personalOrganizationId)
+      : undefined;
+    return gateway !== undefined && (gateway.unavailable || gateway.enforced);
+  });
+  const gatewayConfigured = useOnboardingGatewayDraftStore(
+    (state) => state.configured,
+  );
+  // The account, from main's ready Labs snapshot: `local` signed out, else
+  // the account's own scope. Not the generation, which also moves when main
+  // reconnects to the daemon, nor a snapshot not yet ready, whose scope is a
+  // placeholder.
+  const labsScope = useLabsExperimentsStore((state) =>
+    state.snapshot?.ready === true ? state.snapshot.scope : null,
+  );
+  const refreshBots = useSharedBotsRefresh();
   const [botSteps, setBotSteps] = useState(() => {
     const { replaying: replay, startStep } =
       useOnboardingReplayStore.getState();
     return replay && (startStep === 'bot' || startStep === 'job');
   });
-  const botStepsNow = (): boolean =>
-    botsEnabled &&
-    bot.editable &&
-    // The gateway's key is a renderer singleton: read again at Next.
-    (accountConnected || personalGatewaySwitch().keyHeld);
-  const steps = onboardingSteps(step === 'agents' ? botStepsNow() : botSteps);
-  const chooseSteps = (): readonly OnboardingStepId[] => {
-    const decided = botStepsNow();
+  const connected = accountConnected || gatewayKeyHeld;
+  const botStepsNow = botsEnabled && bot.editable && connected;
+  const steps = onboardingSteps(step === 'agents' ? botStepsNow : botSteps);
+  // Next on the account step waits for every fact it decides on: a gateway
+  // saved a moment ago is listed only once the catalog refreshes, and Labs
+  // and the Bot registry read as off until they are read. A fact still read
+  // is never taken for a no. The decision is made from the facts of the
+  // render it lands in, never from those of the press.
+  const [accountNext, setAccountNext] = useState<AccountNextState>({
+    kind: 'idle',
+  });
+  // What the wait is held up by now: the gateway's models, until something
+  // can run the bot, then the bot.
+  const waitingFor: OnboardingAccountWait = connected ? 'bot' : 'gateway';
+  const latestFacts = {
+    step,
+    labsScope,
+    waitingFor,
+    availability: bot.availability,
+    refreshBots,
+    accountNext,
+  };
+  const latest = useRef(latestFacts);
+  latest.current = latestFacts;
+  const nextWaitId = useRef(0);
+  const verdict =
+    accountNext.kind === 'waiting'
+      ? accountNextVerdict({
+          availability: bot.availability,
+          connected,
+          // A gateway this press saved is always waited for: the index may
+          // still be the one from before the save.
+          gatewayExpected:
+            accountNext.gatewaySaved || (gatewayConfigured && !gatewayCantList),
+        })
+      : null;
+  const commitBotSteps = (decided: boolean): void => {
     setBotSteps(decided);
-    return onboardingSteps(decided);
+    const list = onboardingSteps(decided);
+    const next = list[list.indexOf('agents') + 1];
+    if (next) go(next, 'forward');
+  };
+  const commitRef = useRef(commitBotSteps);
+  commitRef.current = commitBotSteps;
+  // Before paint, so a Next whose facts are all in moves on without a flash
+  // of the waiting line.
+  useLayoutEffect(() => {
+    if (accountNext.kind === 'idle') return;
+    // Left the step (Back): the press no longer stands, and a late answer
+    // moves no one.
+    if (step !== 'agents') {
+      setAccountNext({ kind: 'idle' });
+      return;
+    }
+    // A signed-in account changed under a press that saved a gateway: that
+    // gateway was the other account's. The step says so, for Next again. Any
+    // other wait goes on under the new account, whose facts the verdict reads:
+    // a sign-in on this step (from `local`) lands here once main republishes
+    // Labs, with the gateway already saved under the new account. A press
+    // made before Labs named any account can't tell, so it carries over too.
+    if (
+      accountNext.kind === 'waiting' &&
+      labsScope !== null &&
+      labsScope !== accountNext.scope
+    ) {
+      if (
+        accountNext.gatewaySaved &&
+        !sameGatewayAccount(accountNext.scope, labsScope)
+      ) {
+        setAccountNext({
+          kind: 'failed',
+          gatewaySaved: false,
+          scope: labsScope,
+          reason: 'account',
+        });
+        return;
+      }
+      // The effect runs again with the new scope and decides then.
+      setAccountNext({ ...accountNext, scope: labsScope });
+      return;
+    }
+    if (verdict === null || verdict === 'pending') return;
+    // Settled: the press is spent, then the step moves (`commitRef` holds this
+    // render's `go`).
+    setAccountNext({ kind: 'idle' });
+    commitRef.current(verdict === 'bot');
+  }, [accountNext, verdict, step, labsScope]);
+  // A failed wait stays failed, though a fact comes in later: the step
+  // changes only on Next (Try again) or Continue without your bot.
+  const waitId = accountNext.kind === 'waiting' ? accountNext.id : null;
+  useEffect(() => {
+    if (waitId === null) return undefined;
+    const timer = window.setTimeout((): void => {
+      setAccountNext((current) =>
+        current.kind === 'waiting' && current.id === waitId
+          ? {
+              kind: 'failed',
+              gatewaySaved: current.gatewaySaved,
+              scope: current.scope,
+              reason: latest.current.waitingFor,
+            }
+          : current,
+      );
+    }, ACCOUNT_NEXT_WAIT_MS);
+    return (): void => window.clearTimeout(timer);
+  }, [waitId]);
+  const accountStep: OnboardingAccountNext = {
+    status:
+      accountNext.kind === 'waiting'
+        ? { kind: 'waiting', waitingFor }
+        : accountNext.kind === 'failed'
+          ? { kind: 'failed', reason: accountNext.reason }
+          : { kind: 'idle' },
+    // Read through refs: it runs after the gateway's save, from the press's
+    // render.
+    run: (gatewaySaved): void => {
+      const current = latest.current.accountNext;
+      if (latest.current.step !== 'agents' || current.kind === 'waiting')
+        return;
+      // A registry read that failed is read again only on a notice: ask
+      // now, so Next after a failure can find the Orchestrator.
+      if (latest.current.availability === 'pending')
+        latest.current.refreshBots();
+      const scope = latest.current.labsScope;
+      nextWaitId.current += 1;
+      setAccountNext({
+        kind: 'waiting',
+        id: nextWaitId.current,
+        // A gateway an earlier press saved, while it is still this account's.
+        gatewaySaved:
+          gatewaySaved ||
+          (current.kind === 'failed' &&
+            current.gatewaySaved &&
+            sameGatewayAccount(current.scope, scope)),
+        scope,
+      });
+    },
+    // Offered once the wait failed: the person goes on without the bot.
+    skip: (): void => {
+      if (latest.current.step !== 'agents') return;
+      setAccountNext({ kind: 'idle' });
+      commitRef.current(false);
+    },
   };
   const viewBot = useRef(bot.viewed);
   viewBot.current = bot.viewed;
@@ -373,7 +621,7 @@ export function SplitStepOnboardingHost({
   const view = useOnboardingSteps({
     step,
     steps,
-    chooseSteps,
+    accountNext: accountStep,
     bot,
     firstJob,
     go,

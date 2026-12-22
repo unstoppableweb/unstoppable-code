@@ -819,6 +819,19 @@ export function registerPrPollerAdvanceSuite(): void {
       ).resolves.toBe(false);
     });
 
+    it('answers hookActive false for a hook paused by a legacy bare trigger name (CAN-10711)', async () => {
+      const legacy = harness({
+        readPausedHookKeys: () => Promise.resolve(new Set(['pr:merged'])),
+      });
+      await expect(
+        createPrPollerAdvance(legacy.ports).isPrHookActiveForRepo({
+          projectId: 'p1',
+          worktreeId: 'w1',
+          triggerName: 'pr:merged',
+        }),
+      ).resolves.toBe(false);
+    });
+
     it('keys hooks as desktop does and refuses a workspace repository without an id', () => {
       expect(prHookRef(PROJECT, 'pr:merged').hookKey).toBe('project:pr:merged');
       expect(

@@ -34,6 +34,7 @@ import { CatalogHostRefusedError } from '@canopy/core-runtime/node/catalog';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
 import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
+import type * as PackageInstallDaemonRoute from '../../__tests__/helpers/package-install-daemon-route';
 import { buildSharedCollectionPayload } from '@canopy/desktop-shared/collections/shared-collection-payload';
 import type { CollectionConfig } from '@canopy/desktop-shared/types/collections';
 import type {
@@ -205,6 +206,16 @@ jest.mock('../../lib/daemon-skill-write-route', () => {
     },
   });
 });
+// A package install writes its ledger row through
+// `core.pipeline.packageInstalls.*` (CAN-9910). Serve it in process against
+// the data dir each world sets, so installs still write a real ledger row.
+jest.mock('../../lib/daemon-pipeline-package-route', () =>
+  jest
+    .requireActual<
+      typeof PackageInstallDaemonRoute
+    >('../../__tests__/helpers/package-install-daemon-route')
+    .packageInstallRouteInProcess(),
+);
 // The resource context policy records its denials here, and no row reads
 // them. The real service drags in the preferences store, whose daemon
 // session import resolves after `jest.isolateModules` returns, so it lands

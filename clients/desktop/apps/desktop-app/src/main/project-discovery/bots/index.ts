@@ -48,6 +48,7 @@ import {
 import { readBotPrimary, type BotPrimary } from '../../bots/primary-chat';
 import {
   isBotsExperimentEnabled,
+  readBotPinsInScope,
   readVisibleBots,
 } from '../../bots/visibility';
 
@@ -374,7 +375,15 @@ export async function dispatchBotAction(
         'unsupported_filter',
         'Filtering bots by project is not supported while user-defined bots are unavailable.',
       );
-    const visibleRecords = botsExperimentEnabled ? await readVisibleBots() : [];
+    // CAN-10694: a Bot lists, and is found by, only the pins in its scope.
+    const visibleRecords = botsExperimentEnabled
+      ? await Promise.all(
+          (await readVisibleBots()).map(async (record) => ({
+            ...record,
+            pins: await readBotPinsInScope(record),
+          })),
+        )
+      : [];
     admission = await admitBotEffect(capture, () => {
       if (input.type === 'bots.list') {
         input.botIds?.forEach(requireBot);

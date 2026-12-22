@@ -117,7 +117,7 @@ function normalizeStringList(value: unknown): string[] | undefined {
   return entries.length > 0 ? entries : undefined;
 }
 
-function normalizeWorkspaceType(
+export function normalizeWorkspaceType(
   config: RawWorkspaceConfigFile,
 ): WorkspaceConfigFile['type'] {
   if (

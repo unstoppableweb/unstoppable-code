@@ -23,14 +23,27 @@ import {
 } from '@canopy/ui-app/bots';
 import type { BotColorTheme } from '@canopy/ui-shared/components/bots';
 import { useBotIdentityTiles } from '@/components/bots/useBotIdentityTiles';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import {
+  useLabsExperimentEnabled,
+  useLabsExperimentKnownOff,
+} from '@/stores/labsExperimentsStore';
 
 const VIEW = 'canopy.onboarding_bot_identity_view';
 const SUBMIT = 'canopy.onboarding_bot_identity_submit';
 
+/**
+ * Whether the Orchestrator's name and avatar can be saved: `editable` now,
+ * `off` for good (Bots known off, or no edit route on this host), or
+ * `pending` while Labs or the Bot registry is still read. A registry not yet
+ * read lists as `unavailable`, like Bots turned off, so only Labs and the
+ * host route can say `off`.
+ */
+export type OnboardingBotAvailability = 'editable' | 'pending' | 'off';
+
 export interface OnboardingBotIdentity {
   /** The host can save the Orchestrator's name and avatar now. */
   readonly editable: boolean;
+  readonly availability: OnboardingBotAvailability;
   /** What the field holds: empty keeps "Orchestrator". */
   readonly field: string;
   /** The names the chips offer, drawn at random for this person. */
@@ -92,6 +105,7 @@ function nameErrorCopy(identity: DefaultBotIdentityControls): string | null {
 export function useOnboardingBotIdentity(): OnboardingBotIdentity {
   const client = useOptionalCanopyClient();
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const botsKnownOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
   const snapshot = useSharedBotsSnapshot();
   const identity = useDefaultBotIdentity(
     botsEnabled && client?.capabilities.bots === true ? client.bots : undefined,
@@ -103,6 +117,24 @@ export function useOnboardingBotIdentity(): OnboardingBotIdentity {
   const field = typed ?? (identity.canResetName ? identity.name : '');
   const [generated, setGenerated] = useState(false);
   const editable = identity.editable;
+  const hostEdits =
+    client?.capabilities.bots === true && client.bots?.editBot !== undefined;
+  // The registry always lists the Orchestrator, so a fresh read without it
+  // can't name it. A stale read (the last one failed) may still.
+  const noOrchestrator =
+    snapshot.status === 'ready' &&
+    snapshot.stale !== true &&
+    !snapshot.bots.some(
+      (entry) =>
+        entry.botId === APP_ADVISOR_BOT_ID &&
+        entry.kind === 'default' &&
+        entry.deletedAt === null,
+    );
+  const availability: OnboardingBotAvailability = editable
+    ? 'editable'
+    : botsKnownOff || !hostEdits || noOrchestrator
+      ? 'off'
+      : 'pending';
   // Whether the first tile is picked for the person. It is settled once, when
   // the step first shows and the Orchestrator can be edited, not earlier in
   // the flow: an Orchestrator that has an avatar of its own by then (a
@@ -168,6 +200,7 @@ export function useOnboardingBotIdentity(): OnboardingBotIdentity {
 
   return {
     editable,
+    availability,
     field,
     suggestions,
     shownName: trimmed === '' ? ORCHESTRATOR_LABEL : trimmed,

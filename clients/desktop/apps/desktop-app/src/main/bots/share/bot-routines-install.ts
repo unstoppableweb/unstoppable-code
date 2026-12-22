@@ -21,4 +21,4 @@ export {
   type SharedBotRoutineKey,
   type SharedBotWorkflowRoutineDependencies,
   type StoredSharedWorkflow,
-} from '@canopy/core-runtime/node/bots';
+} from '@canopy/core-runtime/node/bots/share/routine-install';

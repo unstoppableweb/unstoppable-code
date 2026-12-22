@@ -10,6 +10,10 @@ import type {
   SharedMultiRepoJournalStore,
 } from './org-shared-multi-repo';
 
+export function getOrgSharedMultiRepoCreationsDir(dataRoot: string): string {
+  return join(dataRoot, 'org-shared-multi-repo-creations');
+}
+
 function hash(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }

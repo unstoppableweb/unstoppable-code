@@ -72,6 +72,8 @@ interface ChatCommandCapture {
   archiveHost?: 'daemon' | 'in_process';
   request: ChatCommandRequest;
   executionOptions?: ChatCommandExecutionOptions;
+  /** Opaque correlation id for `chat.set_model` live publication guard. */
+  publishGuardId?: string;
   fileRef?: ChatFileRef;
   portResult?: Promise<ChatCommandResult>;
   releaseAdmission?: () => void;
@@ -82,6 +84,37 @@ interface ChatCommandCapture {
    * writer, so no shutdown or outage path may commit it through the port.
    */
   daemonRouted?: boolean;
+  onDaemonRouted?: () => void;
+}
+
+const DAEMON_ROUTABLE_SET_MODEL_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'expectedProviderType',
+  'requireProviderSwitchConfirmation',
+  'legacyCodexEffort',
+  'canCommitSettings',
+]);
+
+/**
+ * Whether a `chat.set_model`'s execution options can travel to core-daemon:
+ * the remote guards ride on the action, and a settings pairing check only
+ * with a publish guard id, which `owner.chat.modelChange.prepare` checks.
+ */
+function isDaemonRoutableSetModelOptions(
+  command: ChatCommand,
+  executionOptions: ChatCommandExecutionOptions | undefined,
+  publishGuardId: string | undefined,
+): boolean {
+  if (command.type !== 'chat.set_model' || !executionOptions) return false;
+  const keys = Object.keys(executionOptions);
+  if (
+    executionOptions.canCommitSettings !== undefined &&
+    publishGuardId === undefined
+  )
+    return false;
+  return (
+    keys.length > 0 &&
+    keys.every((key) => DAEMON_ROUTABLE_SET_MODEL_OPTION_KEYS.has(key))
+  );
 }
 
 const commandCapture = new AsyncLocalStorage<ChatCommandCapture>();
@@ -120,11 +153,18 @@ export function capturedArchiveHost(params: {
 export function capturedChatCommandRunsInMain(): boolean {
   const capture = commandCapture.getStore();
   if (!capture) return false;
-  return (
-    capture.throughSettingsHost === true ||
-    (capture.executionOptions !== undefined &&
-      Object.keys(capture.executionOptions).length > 0)
-  );
+  if (capture.throughSettingsHost === true) return true;
+  if (
+    capture.executionOptions !== undefined &&
+    Object.keys(capture.executionOptions).length > 0
+  ) {
+    return !isDaemonRoutableSetModelOptions(
+      capture.request.command,
+      capture.executionOptions,
+      capture.publishGuardId,
+    );
+  }
+  return false;
 }
 
 export function assertChatCommandMayRunInMain(
@@ -141,7 +181,10 @@ export function assertChatCommandMayRunInMain(
 /** Marks the legacy command this call runs for as sent to core-daemon. */
 export function markCapturedChatCommandDaemonRouted(): void {
   const capture = commandCapture.getStore();
-  if (capture) capture.daemonRouted = true;
+  if (capture) {
+    capture.daemonRouted = true;
+    capture.onDaemonRouted?.();
+  }
 }
 
 /** Whether a lifecycle instruction with these params goes to core-daemon. */
@@ -171,6 +214,14 @@ function legacyCommandRoutesToDaemon(
 ): boolean {
   const route = CHAT_COMMAND_ROUTES[request.command.type];
   const probe = installedLifecycleDaemonProbe;
+  const hasMainOnlyExecutionOptions =
+    options.executionOptions !== undefined &&
+    Object.keys(options.executionOptions).length > 0 &&
+    !isDaemonRoutableSetModelOptions(
+      request.command,
+      options.executionOptions,
+      options.publishGuardId,
+    );
   if (
     !probe ||
     !route ||
@@ -179,8 +230,7 @@ function legacyCommandRoutesToDaemon(
       route.instruction !== 'core.chat.archive' &&
       route.instruction !== 'core.chat.fork') ||
     options.throughSettingsHost === true ||
-    (options.executionOptions !== undefined &&
-      Object.keys(options.executionOptions).length > 0) ||
+    hasMainOnlyExecutionOptions ||
     commandFilePath(request.command) !== undefined
   )
     return false;
@@ -474,6 +524,32 @@ function canonicalAction(
       },
     };
   }
+  if (command.type === 'chat.set_model') {
+    const capture = commandCapture.getStore();
+    const exec = capture?.executionOptions;
+    const publishGuardId = capture?.publishGuardId;
+    if (
+      exec?.expectedProviderType === undefined &&
+      exec?.requireProviderSwitchConfirmation !== true &&
+      exec?.legacyCodexEffort !== true &&
+      publishGuardId === undefined
+    ) {
+      return command;
+    }
+    return {
+      ...command,
+      ...(exec?.expectedProviderType !== undefined
+        ? { expectedProviderType: exec.expectedProviderType }
+        : {}),
+      ...(exec?.requireProviderSwitchConfirmation === true
+        ? { requireProviderSwitchConfirmation: true as const }
+        : {}),
+      ...(exec?.legacyCodexEffort === true
+        ? { legacyCodexEffort: true as const }
+        : {}),
+      ...(publishGuardId !== undefined ? { publishGuardId } : {}),
+    };
+  }
   return command;
 }
 
@@ -572,6 +648,10 @@ export interface DispatchChatCommandOptions {
   archiveHost?: ChatCommandCapture['archiveHost'];
   port: ChatStateCommandPort;
   executionOptions?: ChatCommandExecutionOptions;
+  /** Opaque correlation id for `chat.set_model` live publication guard. */
+  publishGuardId?: string;
+  /** Called if the command is dispatched to core-daemon rather than in process. */
+  onDaemonRouted?: () => void;
   /**
    * Another computer's thinking or speed patch (CAN-8142): run it
    * through the installed settings host, as this computer's own setters
@@ -771,9 +851,16 @@ async function dispatchAdmittedChatCommand(
     ? commandCapture.run({ request, archiveHost }, probe)
     : probe();
   if (options.daemonOnly) {
+    const hasMainOnlyExecutionOptions =
+      options.executionOptions !== undefined &&
+      !isDaemonRoutableSetModelOptions(
+        request.command,
+        options.executionOptions,
+        options.publishGuardId,
+      );
     if (
       request.origin === 'portal' ||
-      options.executionOptions !== undefined ||
+      hasMainOnlyExecutionOptions ||
       options.throughSettingsHost ||
       (!daemonRouted && !isDaemonOnlyPortableCommand(request))
     ) {
@@ -844,10 +931,16 @@ async function dispatchAdmittedChatCommand(
     fileRef,
     releaseAdmission,
     executionOptions: options.executionOptions,
+    ...(options.publishGuardId !== undefined
+      ? { publishGuardId: options.publishGuardId }
+      : {}),
     ...(options.throughSettingsHost === true
       ? { throughSettingsHost: true }
       : {}),
     ...(daemonRouted ? { daemonRouted: true } : {}),
+    ...(options.onDaemonRouted !== undefined
+      ? { onDaemonRouted: options.onDaemonRouted }
+      : {}),
   };
   try {
     return await commandCapture.run(capture, async () => {

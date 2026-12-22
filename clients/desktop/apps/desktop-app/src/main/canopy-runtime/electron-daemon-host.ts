@@ -105,6 +105,7 @@ import {
   CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_RULES_QUERY_DEFINITIONS,
   CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
@@ -112,13 +113,23 @@ import {
   CORE_AGENT_SHARING_STREAM_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
   CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
+  CORE_CLAUDE_TERMINAL_QUERY_DEFINITIONS,
   CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+  CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS,
+  BOT_GMAIL_QUERY_DEFINITIONS,
   WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS,
   WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_USAGE_LIMITS_QUERY_DEFINITIONS,
+  BOT_GMAIL_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_USAGE_LOCK_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_USAGE_LIMITS_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_PROVIDER_FACTS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
   CORE_WORKSPACE_REPO_RULES_QUERIES,
   CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
@@ -168,6 +179,9 @@ const ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES = {
     WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS[
       'worker.agent.provider.platform.get'
     ],
+  // The provider registry's list, from main's published facts (CAN-9909).
+  'worker.agent.provider.list':
+    WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS['worker.agent.provider.list'],
 };
 type ElectronDaemonBaseDefinitions = typeof ELECTRON_DAEMON_BASE_DEFINITIONS;
 type ElectronDaemonMemoryToolsDefinitions =
@@ -189,6 +203,7 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_AGENT_SHARING_QUERY_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS &
     typeof CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS &
+    typeof CORE_CLAUDE_TERMINAL_QUERY_DEFINITIONS &
     typeof CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS &
     typeof ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES &
     typeof ELECTRON_DAEMON_RUNTIME_READS_QUERIES &
@@ -196,17 +211,22 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS &
     ElectronDaemonMemoryToolsDefinitions['queries'] &
     typeof ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES &
-    typeof WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS;
+    typeof BOT_GMAIL_QUERY_DEFINITIONS &
+    typeof WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS &
+    typeof WORKER_AGENT_USAGE_LIMITS_QUERY_DEFINITIONS;
   readonly instructions: ElectronDaemonBaseDefinitions['instructions'] &
     typeof CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS &
+    typeof CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS &
     typeof CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS &
     typeof ELECTRON_DAEMON_CHAT_INSTRUCTIONS &
     typeof ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS &
     typeof CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS &
     typeof CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS &
     typeof CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS &
     typeof ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS &
     ElectronDaemonWorkspaceRepositoryAddInstructions &
     typeof ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS &
@@ -222,7 +242,12 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_ACTIVITY_INSTRUCTION_DEFINITIONS &
     typeof CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS &
     typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS &
-    typeof WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS;
+    typeof WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS &
+    typeof BOT_GMAIL_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_USAGE_LOCK_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_USAGE_LIMITS_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_PROVIDER_FACTS_INSTRUCTION_DEFINITIONS;
   readonly streams: ElectronDaemonBaseStreams &
     typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
@@ -261,6 +286,7 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
     // Electron main's Claude CLI and Codex app-server PID records (CAN-9909).
     ...CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
+    ...CORE_CLAUDE_TERMINAL_QUERY_DEFINITIONS,
     // Add-repository local reads (CAN-9912).
     ...CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS,
     ...ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES,
@@ -273,23 +299,29 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.queries,
     ...ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES,
     // The provider usage snapshot behind provider-usage:load (CAN-9909).
+    ...BOT_GMAIL_QUERY_DEFINITIONS,
     ...WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS,
+    // The passive usage-limits snapshot behind provider-usage:limits-get (CAN-9909).
+    ...WORKER_AGENT_USAGE_LIMITS_QUERY_DEFINITIONS,
   },
   instructions: {
     ...ELECTRON_DAEMON_BASE_DEFINITIONS.instructions,
     // Shared custom Agent mutations and host-request responses on core-daemon (CAN-9909).
     ...CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
-    // Deferred tools load and host-request responses on core-daemon (CAN-9909).
+    // Deferred tools load, reload controls and host-request responses on core-daemon (CAN-9909 / CAN-9908).
     ...CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
+    ...CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
     ...CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
     // Electron main's PID record replaces (CAN-9909).
     ...CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
+    ...CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
     ...ELECTRON_DAEMON_CHAT_INSTRUCTIONS,
     ...ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS,
     // Approval rule mutations and per-chat mode transitions (CAN-3166).
     ...CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
     ...CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
     ...CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS,
     ...ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS,
     ...ELECTRON_DAEMON_WORKSPACE_REPOSITORY_ADD_INSTRUCTIONS,
     ...ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS,
@@ -313,6 +345,14 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...LEDGER_E2E_INSTRUCTION_DEFINITIONS,
     // Main publishes the provider usage snapshot (CAN-9909).
     ...WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS,
+    // Main runs Copilot connection attempts the daemon admits (CAN-9909).
+    ...WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
+    // Main publishes the passive usage-limits snapshot (CAN-9909).
+    ...BOT_GMAIL_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_USAGE_LOCK_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_USAGE_LIMITS_INSTRUCTION_DEFINITIONS,
+    // Main publishes the provider facts behind the provider list (CAN-9909).
+    ...WORKER_AGENT_PROVIDER_FACTS_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     ...ELECTRON_DAEMON_BASE_STREAMS,
@@ -451,6 +491,23 @@ function e2eCloudAccountEnvironment(
   const bus = process.env.DBUS_SESSION_BUS_ADDRESS;
   const fixture = process.env.CANOPY_E2E_DAEMON_CLOUD_ACCOUNT === '1';
   return {
+    // The E2E Claude executable is a Node script. Keep the harness's Node
+    // lookup, isolated macOS security stub and Linux HOME comparison intact.
+    ...(process.env.CLAUDE_CODE_EXECUTABLE && {
+      ...(process.env.PATH && { PATH: process.env.PATH }),
+      ...(process.env.XDG_CONFIG_HOME && {
+        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      }),
+      ...(process.env.CANOPY_E2E_ENV_PROBE_SESSION_HOME && {
+        CANOPY_E2E_ENV_PROBE_SESSION_HOME:
+          process.env.CANOPY_E2E_ENV_PROBE_SESSION_HOME,
+      }),
+    }),
+    // CAN-9908 fix round 1 (I3): the daemon runs the startup stream repair;
+    // its E2E build honours this opt-in (delegation-repair-host.ts).
+    ...(process.env.CANOPY_E2E_STARTUP_STREAM_REPAIR === '1'
+      ? { CANOPY_E2E_STARTUP_STREAM_REPAIR: '1' }
+      : {}),
     ...(fixture ? { CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1' } : {}),
     ...(process.env.CANOPY_E2E_CLOUD_BASE_URL
       ? { CANOPY_E2E_CLOUD_BASE_URL: process.env.CANOPY_E2E_CLOUD_BASE_URL }
@@ -482,6 +539,16 @@ function e2eCloudAccountEnvironment(
     ...(process.env.CANOPY_LINEAR_API_BASE_URL
       ? {
           CANOPY_LINEAR_API_BASE_URL: process.env.CANOPY_LINEAR_API_BASE_URL,
+        }
+      : {}),
+    ...(process.env.CANOPY_MOCK_LLM_BASE_URL
+      ? {
+          CANOPY_MOCK_LLM_BASE_URL: process.env.CANOPY_MOCK_LLM_BASE_URL,
+        }
+      : {}),
+    ...(process.env.CANOPY_MOCK_API_KEY
+      ? {
+          CANOPY_MOCK_API_KEY: process.env.CANOPY_MOCK_API_KEY,
         }
       : {}),
     ...(process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME &&
@@ -623,7 +690,20 @@ export async function createElectronDaemonHost(
   /** The realpath of the data root the daemon serves; revisions hash it. */
   canonicalDataRoot: string;
   launch: ReturnType<typeof createCanopyDaemonHostLaunch>;
+  /** CAN-8315: revalidate publication after quit, without preparing a runtime. */
+  quitReads: {
+    descriptor: { read(signal: AbortSignal): Promise<unknown> };
+    supervisor: Pick<
+      ReturnType<typeof createCanopyDaemonHostLaunch>['ports']['supervisor'],
+      'inspectProcess'
+    >;
+  };
   connect: (options: ConnectOptions) => Promise<ElectronDaemonClient>;
+  /**
+   * Aborts runtime preparation and waits for any in-flight `prepareRuntime`
+   * call to settle so teardown never races a late directory creation.
+   */
+  dispose: () => Promise<void>;
   /** CAN-5771: the daemon owner credential and its checks. Trusted main only. */
   owner: {
     /** Whether the published daemon is the one this launch spawned last. */
@@ -706,21 +786,34 @@ export async function createElectronDaemonHost(
     if (path === dataRoot) return 'data_root';
     return path === runtimeDirectory ? 'runtime' : undefined;
   };
+  const hostDispose = new AbortController();
+  const inFlightPrepares = new Set<Promise<void>>();
+  const assertActive = (signal?: AbortSignal): void => {
+    signal?.throwIfAborted();
+    hostDispose.signal.throwIfAborted();
+  };
+  const activeSignal = (signal: AbortSignal): AbortSignal =>
+    AbortSignal.any([signal, hostDispose.signal]);
   async function privatePath(
     path: string,
     kind: 'file' | 'directory',
-    signal?: AbortSignal,
+    signal: AbortSignal,
+    action: 'restrict' | 'verify' = kind === 'directory'
+      ? 'restrict'
+      : 'verify',
   ): Promise<void> {
     let details: CanopyLaunchDetails = {};
     const role = acceptedPathRole(path, kind);
     for (let attempt = 1; attempt <= 3; attempt++) {
+      signal.throwIfAborted();
       const result = await platform.secureFiles.permissions({
         path,
         kind,
-        action: kind === 'directory' ? 'restrict' : 'verify',
+        action,
         mode: 'owner-only',
         foreignTrustees: role ? 'accept' : 'refuse',
       });
+      signal.throwIfAborted();
       if (result.state === 'private') {
         if (role && result.accepted)
           reportAcceptedForeignTrustees(path, role, result.accepted);
@@ -750,6 +843,7 @@ export async function createElectronDaemonHost(
       )
         break;
     }
+    signal.throwIfAborted();
     // Feedback bundles copy main.log: it gets the path and closed cause, never
     // the reason, which can name a SID (CAN-7917).
     const refusal = `${kind}\0${path}\0${details.privacy ?? ''}`;
@@ -764,26 +858,50 @@ export async function createElectronDaemonHost(
     throw unavailable('Core runtime permissions are not private.', details);
   }
   const prepareRuntime = async (signal: AbortSignal): Promise<void> => {
-    signal.throwIfAborted();
-    await mkdir(dataRoot, { recursive: true, mode: 0o700 });
-    if ((await realpath(dataRoot)) !== dataRoot)
-      throw unavailable('Core data root is not canonical.');
-    await privatePath(dataRoot, 'directory');
-    await mkdir(runtimeDirectory, { recursive: true, mode: 0o700 });
-    if ((await realpath(runtimeDirectory)) !== runtimeDirectory)
-      throw unavailable('Core runtime directory is not canonical.');
-    await privatePath(runtimeDirectory, 'directory');
-    observeSecureStorageTrustees();
-    await prepareEndpoint();
-    signal.throwIfAborted();
+    const effectiveSignal = activeSignal(signal);
+    assertActive(effectiveSignal);
+    const pending = (async (): Promise<void> => {
+      try {
+        assertActive(effectiveSignal);
+        await mkdir(dataRoot, { recursive: true, mode: 0o700 });
+        assertActive(effectiveSignal);
+        const canonicalDataRootPath = await realpath(dataRoot);
+        assertActive(effectiveSignal);
+        if (canonicalDataRootPath !== dataRoot)
+          throw unavailable('Core data root is not canonical.');
+        await privatePath(dataRoot, 'directory', effectiveSignal);
+        assertActive(effectiveSignal);
+        await mkdir(runtimeDirectory, { recursive: true, mode: 0o700 });
+        assertActive(effectiveSignal);
+        const canonicalRuntimePath = await realpath(runtimeDirectory);
+        assertActive(effectiveSignal);
+        if (canonicalRuntimePath !== runtimeDirectory)
+          throw unavailable('Core runtime directory is not canonical.');
+        await privatePath(runtimeDirectory, 'directory', effectiveSignal);
+        assertActive(effectiveSignal);
+        observeSecureStorageTrustees(effectiveSignal);
+        await prepareEndpoint(effectiveSignal);
+        assertActive(effectiveSignal);
+      } catch (error) {
+        assertActive(effectiveSignal);
+        throw error;
+      }
+    })();
+    inFlightPrepares.add(pending);
+    try {
+      await pending;
+    } finally {
+      inFlightPrepares.delete(pending);
+    }
   };
   let secureStorageObserved = false;
   /**
    * Warn-only, once per launch: the daemon's vault checks `secure-storage/`
    * itself and has no local log. Never awaited and never refuses (CAN-7915).
    */
-  const observeSecureStorageTrustees = (): void => {
+  const observeSecureStorageTrustees = (signal: AbortSignal): void => {
     if (os !== 'win32' || secureStorageObserved) return;
+    if (signal.aborted || hostDispose.signal.aborted) return;
     secureStorageObserved = true;
     const path = resolveSecureDataDir({
       dataRoot,
@@ -798,7 +916,12 @@ export async function createElectronDaemonHost(
         foreignTrustees: 'accept',
       })
       .then((result) => {
-        if (result.state === 'private' && result.accepted)
+        if (
+          !signal.aborted &&
+          !hostDispose.signal.aborted &&
+          result.state === 'private' &&
+          result.accepted
+        )
           reportAcceptedForeignTrustees(
             path,
             'secure_storage',
@@ -808,14 +931,17 @@ export async function createElectronDaemonHost(
       .catch(() => undefined);
   };
   /** A long data root's socket alias, checked before every connect (CAN-5694). */
-  const prepareEndpoint = async (): Promise<void> => {
+  const prepareEndpoint = async (signal: AbortSignal): Promise<void> => {
+    assertActive(signal);
     if (platform.endpoints.semantics !== 'filesystem-socket') return;
     const endpoints = platform.endpoints;
     await endpoints
       .prepare(endpoints.address({ dataRoot, endpointName: 'core' }))
       .catch(() => {
+        assertActive(signal);
         throw unavailable('Core endpoint alias is not private.');
       });
+    assertActive(signal);
   };
   const address = platform.endpoints.address({
     dataRoot,
@@ -921,6 +1047,18 @@ export async function createElectronDaemonHost(
       join(dirname(address.path), '.000000000000'),
     ),
   });
+  // The core-client descriptor reader pins the runtime inode and validates
+  // the file, endpoint and token reference. Reuse it for quit with a private
+  // signal per read so no other caller can opt out of host cancellation.
+  const quitReadSignals = new WeakSet<AbortSignal>();
+  const verifyExistingRuntime = async (signal: AbortSignal): Promise<void> => {
+    for (const path of [dataRoot, runtimeDirectory]) {
+      signal.throwIfAborted();
+      if ((await realpath(path)) !== path)
+        throw unavailable('Core runtime path is not canonical.');
+      await privatePath(path, 'directory', signal, 'verify');
+    }
+  };
   const launch = createCanopyDaemonHostLaunch({
     secureStorageLayout: 'nested-v1',
     ...(migration && { migration }),
@@ -989,15 +1127,20 @@ export async function createElectronDaemonHost(
     },
     // CAN-9909: the daemon reads exactly the provider folders main reads.
     providerHomes: resolveInheritedProviderHomes(),
-    prepareRuntime,
+    prepareRuntime: (signal) =>
+      quitReadSignals.has(signal)
+        ? verifyExistingRuntime(signal)
+        : prepareRuntime(signal),
     expectedEndpoint: {
       kind: address.kind === 'unix-socket' ? 'socket' : 'pipe',
       path: address.path,
     },
     verifyPrivateFile: async (path, signal): Promise<void> => {
-      signal.throwIfAborted();
-      await privatePath(path, 'file', signal);
-      signal.throwIfAborted();
+      if (quitReadSignals.has(signal)) return privatePath(path, 'file', signal);
+      const effectiveSignal = activeSignal(signal);
+      assertActive(effectiveSignal);
+      await privatePath(path, 'file', effectiveSignal);
+      assertActive(effectiveSignal);
     },
     // Windows too since CAN-10274: the token rides the owner stdin payload.
     claim: createRecoverableCanopyStartupClaim(claimPort),
@@ -1008,12 +1151,14 @@ export async function createElectronDaemonHost(
   async function verifiedConnect<
     C extends { readonly signal: AbortSignal; close(): Promise<void> },
   >(signal: AbortSignal, open: () => Promise<C>): Promise<C> {
-    await launch.verifyRuntime(signal);
-    // A W5 recovery that began meanwhile aborted the signal: open nothing.
-    signal.throwIfAborted();
+    const effectiveSignal = activeSignal(signal);
+    await launch.verifyRuntime(effectiveSignal);
+    // A W5 recovery or host dispose that began meanwhile aborted the signal:
+    // open nothing.
+    assertActive(effectiveSignal);
     const client = await open();
     try {
-      await launch.verifyRuntime(signal);
+      await launch.verifyRuntime(effectiveSignal);
       return client;
     } catch (error) {
       await client.close();
@@ -1024,6 +1169,32 @@ export async function createElectronDaemonHost(
     authorityId,
     canonicalDataRoot: dataRoot,
     launch,
+    quitReads: {
+      descriptor: {
+        read(signal): Promise<unknown> {
+          const readSignal = AbortSignal.any([signal]);
+          quitReadSignals.add(readSignal);
+          return launch.ports.descriptor.read(readSignal);
+        },
+      },
+      supervisor: {
+        inspectProcess: (pid, signal) =>
+          launch.ports.supervisor.inspectProcess(pid, signal),
+      },
+    },
+    async dispose(): Promise<void> {
+      if (!hostDispose.signal.aborted)
+        hostDispose.abort(
+          new CanopyClientError({
+            kind: 'cancelled',
+            message: 'Core daemon host is disposed.',
+            retry: { kind: 'never' },
+          }),
+        );
+      while (inFlightPrepares.size > 0) {
+        await Promise.allSettled(Array.from(inFlightPrepares));
+      }
+    },
     connect(options): Promise<ElectronDaemonClient> {
       return verifiedConnect(
         options.signal ?? new AbortController().signal,

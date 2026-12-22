@@ -10,6 +10,11 @@ jest.mock('@canopy/desktop-shared/node/antigravity/runtime', () => ({
 }));
 
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
+import { approvalCheckForClaudeTool } from '@canopy/desktop-shared/node/approvals/tool-checks';
+import {
+  ClaudeSessionMcpServers,
+  gatedClaudeMcpTarget,
+} from '@canopy/desktop-shared/node/claude/claude-session-mcp-servers';
 import type {
   ApprovalCheck,
   ApprovalMode,
@@ -869,5 +874,282 @@ describe("a delegate's web research stays within its parent's policy", () => {
     ).resolves.toBe(false);
     expect(held.asked).toEqual([]);
     await expect(held.tools.codexWebSearchDenied()).resolves.toBe(true);
+  });
+});
+
+describe('a flattened MCP tool name is approved only as its exact server and tool (CAN-10319)', () => {
+  const rule = (
+    behavior: 'allow' | 'deny',
+    server: string,
+    tool?: string,
+  ): ApprovalRule => ({
+    id: `${behavior}-${server}-${tool ?? 'any'}`,
+    behavior,
+    target:
+      tool === undefined
+        ? { kind: 'mcp', server }
+        : { kind: 'mcp', server, tool },
+    createdAt: '2026-12-21T00:00:00.000Z',
+    origin: 'prompt',
+  });
+
+  /**
+   * What an Ask-mode Claude chat does with a call: the session's server set
+   * (its configs, each turn's init report and Claude's live list) resolves the
+   * name, and a resolved check is answered by the saved rules or a prompt.
+   */
+  async function claudeChatCall(
+    toolName: string,
+    servers: {
+      configured: string[];
+      reported?: string[];
+      live?: string[] | 'unreadable';
+    },
+    rules: ApprovalRule[] = [],
+  ): Promise<{ check: ApprovalCheck; outcome: string } | { denied: string }> {
+    const session = new ClaudeSessionMcpServers(() => servers.configured);
+    session.observeInit({
+      type: 'system',
+      subtype: 'init',
+      mcp_servers: (servers.reported ?? []).map((name) => ({
+        name,
+        status: 'connected',
+      })),
+    });
+    const live = servers.live;
+    const mcpServers = await session.forTool(toolName, {
+      mcpServerStatus: () =>
+        live === 'unreadable'
+          ? Promise.reject(new Error('The session closed.'))
+          : Promise.resolve((live ?? []).map((name) => ({ name }))),
+    });
+    const approval = approvalCheckForClaudeTool(toolName, {}, '/ws', {
+      mcpServers,
+    });
+    if (approval.failClosedReason) return { denied: approval.failClosedReason };
+    return {
+      check: approval.check,
+      outcome: evaluateApproval(approval.check, {
+        mode: 'ask',
+        rules: { session: rules, project: [], global: [] },
+      }).outcome,
+    };
+  }
+
+  it('asks about a registered tool whose name has "__", as that server and tool', async () => {
+    await expect(
+      claudeChatCall('mcp__aws-mcp__aws___run_script', {
+        configured: ['github'],
+        live: ['aws-mcp'],
+      }),
+    ).resolves.toEqual({
+      check: { kind: 'mcp', server: 'aws-mcp', tool: 'aws___run_script' },
+      outcome: 'prompt',
+    });
+    // A server whose own name has "__", and a claude.ai connector, which
+    // Claude names `claude_ai_<name>` in tool calls.
+    await expect(
+      claudeChatCall('mcp__team__docs__search', { configured: ['team__docs'] }),
+    ).resolves.toEqual({
+      check: { kind: 'mcp', server: 'team__docs', tool: 'search' },
+      outcome: 'prompt',
+    });
+    await expect(
+      claudeChatCall('mcp__claude_ai_Gmail__list__threads', {
+        configured: [],
+        reported: ['claude.ai Gmail'],
+      }),
+    ).resolves.toEqual({
+      check: { kind: 'mcp', server: 'claude_ai_Gmail', tool: 'list__threads' },
+      outcome: 'prompt',
+    });
+    // A name with one possible split needs no server list.
+    await expect(
+      claudeChatCall('mcp__github__create_issue', {
+        configured: [],
+        live: 'unreadable',
+      }),
+    ).resolves.toEqual({
+      check: { kind: 'mcp', server: 'github', tool: 'create_issue' },
+      outcome: 'prompt',
+    });
+  });
+
+  it('applies saved rules to the exact resolved pair, never to the other reading of the name', async () => {
+    const asDocsApi = { configured: ['docs__api'] };
+    const asDocs = { configured: ['docs'] };
+    // `mcp__docs__api__search` is server docs__api with tool search here, so
+    // rules saved for server docs (with tool api__search, or any tool) don't
+    // answer it.
+    for (const saved of [
+      rule('allow', 'docs', 'api__search'),
+      rule('allow', 'docs'),
+    ])
+      await expect(
+        claudeChatCall('mcp__docs__api__search', asDocsApi, [saved]),
+      ).resolves.toMatchObject({ outcome: 'prompt' });
+    await expect(
+      claudeChatCall('mcp__docs__api__search', asDocsApi, [
+        rule('allow', 'docs__api', 'search'),
+      ]),
+    ).resolves.toMatchObject({ outcome: 'allow' });
+    await expect(
+      claudeChatCall('mcp__docs__api__search', asDocsApi, [
+        rule('deny', 'docs__api'),
+        rule('allow', 'docs', 'api__search'),
+      ]),
+    ).resolves.toMatchObject({ outcome: 'deny' });
+    await expect(
+      claudeChatCall('mcp__docs__api__search', asDocs, [
+        rule('allow', 'docs__api', 'search'),
+      ]),
+    ).resolves.toEqual({
+      check: { kind: 'mcp', server: 'docs', tool: 'api__search' },
+      outcome: 'prompt',
+    });
+  });
+
+  it('denies a colliding, unknown or unlisted name before any rule or prompt, naming the candidates', async () => {
+    const reason = async (
+      ...args: Parameters<typeof claudeChatCall>
+    ): Promise<string | undefined> => {
+      const result = await claudeChatCall(...args);
+      return 'denied' in result ? result.denied : undefined;
+    };
+    await expect(
+      reason(
+        'mcp__docs__api__search',
+        { configured: ['docs'], live: ['docs__api'] },
+        [rule('allow', 'docs'), rule('allow', 'docs__api')],
+      ),
+    ).resolves.toMatch(
+      /^Couldn't tell which MCP server runs mcp__docs__api__search: it could be server "docs" with tool "api__search" or server "docs__api" with tool "search", and both servers are connected\./,
+    );
+    await expect(
+      reason('mcp__aws-mcp__aws___run_script', { configured: ['github'] }),
+    ).resolves.toContain(
+      'no connected server is named "aws-mcp", "aws-mcp__aws", or "aws-mcp__aws_"',
+    );
+    await expect(
+      reason(
+        'mcp__aws-mcp__aws___run_script',
+        { configured: ['aws-mcp'], live: 'unreadable' },
+        [rule('allow', 'aws-mcp')],
+      ),
+    ).resolves.toContain("couldn't list its connected servers");
+    // Two registered servers Claude names alike in tool calls.
+    await expect(
+      reason('mcp__my_api__list__items', {
+        configured: ['my.api'],
+        reported: ['my_api'],
+      }),
+    ).resolves.toContain(
+      'servers "my.api" and "my_api" both appear as "my_api" in tool calls',
+    );
+    // A turn stopped while the live list is read never waits it out.
+    const stopped = new AbortController();
+    stopped.abort();
+    await expect(
+      new ClaudeSessionMcpServers(() => ['aws-mcp']).forTool(
+        'mcp__aws-mcp__aws___run_script',
+        { mcpServerStatus: () => new Promise(() => undefined) },
+        stopped.signal,
+      ),
+    ).resolves.toBeUndefined();
+    // Hook-only Claude paths pass no list at all.
+    expect(
+      approvalCheckForClaudeTool('mcp__docs__api__search', {}, '/ws')
+        .failClosedReason,
+    ).toMatch(/^Couldn't tell which MCP server runs/);
+  });
+
+  describe('in a managed delegation', () => {
+    const workspaces: string[] = [];
+    afterAll(async () => {
+      await Promise.all(
+        workspaces.map((dir) => rm(dir, { recursive: true, force: true })),
+      );
+    });
+
+    /** The runner's gate for a selected, provider-gated server's call. */
+    async function delegatedCall(
+      toolName: string,
+      gated: string[],
+      selected: string[],
+    ): Promise<{ result: boolean | string; asked: ApprovalCheck[] }> {
+      const asked: ApprovalCheck[] = [];
+      const approval: ApprovalSessionHandle = {
+        check: (check) => {
+          asked.push(check);
+          return Promise.resolve({ decision: 'allow' });
+        },
+        evaluate: () => Promise.resolve('prompt'),
+        setMode: () => undefined,
+        policyContextKey: () => 'policy',
+        reevaluatePendingApprovals: () => Promise.resolve(),
+        botModeToolRefusal: () => Promise.resolve(null),
+        dispose: () => undefined,
+      };
+      const cwd = await mkdtemp(join(tmpdir(), 'delegate-mcp-'));
+      workspaces.push(cwd);
+      const tools = new DelegationNativePolicy({
+        cwd,
+        writePaths: [],
+        approval,
+        mode: (): ApprovalMode => 'ask',
+        allowed: (): Promise<boolean> => Promise.resolve(true),
+        signal: new AbortController().signal,
+        delegationId: 'delegate-mcp',
+        mcpServerNames: selected,
+        emit: (): Promise<void> => Promise.resolve(),
+      });
+      const target = gatedClaudeMcpTarget(
+        toolName,
+        gated,
+        await new ClaudeSessionMcpServers(() => selected).forTool(toolName, {
+          mcpServerStatus: () =>
+            Promise.resolve(selected.map((name) => ({ name }))),
+        }),
+      );
+      if (!target) return { result: 'transport-gated', asked };
+      if ('denied' in target) return { result: target.denied, asked };
+      return {
+        result: await tools.authorizeMcpToolUse(
+          target.server,
+          target.tool,
+          {},
+          'toolu_1',
+        ),
+        asked,
+      };
+    }
+
+    it('asks the parent about a gated server\'s tool whose name has "__"', async () => {
+      await expect(
+        delegatedCall(
+          'mcp__aws-mcp__aws___run_script',
+          ['aws-mcp'],
+          ['aws-mcp', 'github'],
+        ),
+      ).resolves.toEqual({
+        result: true,
+        asked: [{ kind: 'mcp', server: 'aws-mcp', tool: 'aws___run_script' }],
+      });
+    });
+
+    it('denies a name that may belong to a gated server without asking, and never falls back to the transport', async () => {
+      const colliding = await delegatedCall(
+        'mcp__docs__api__search',
+        ['docs__api'],
+        ['docs', 'docs__api'],
+      );
+      expect(colliding.result).toMatch(/^Couldn't tell which MCP server runs/);
+      expect(colliding.asked).toEqual([]);
+      // A call that resolves to a selected server that isn't gated keeps the
+      // transport's own gate.
+      await expect(
+        delegatedCall('mcp__docs__api__search', ['github'], ['docs', 'github']),
+      ).resolves.toEqual({ result: 'transport-gated', asked: [] });
+    });
   });
 });

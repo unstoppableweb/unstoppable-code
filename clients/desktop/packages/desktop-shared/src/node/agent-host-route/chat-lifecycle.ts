@@ -4,6 +4,7 @@ import {
   CoreChatForkParamsSchema,
   CoreChatCreateParamsSchema,
   CoreChatUpdateParamsSchema,
+  isCoreChatDaemonSeedTranscript,
   type CanopyInstructionParams,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -193,7 +194,8 @@ export function chatLifecycleActionServed(
   if (routed.operation === 'core.chat.create') {
     const { action } = routed.params;
     if (action.type === 'chat.create_file_tab') return true;
-    // A plain seed only: a seeded transcript or session stays in main.
+    // A plain seed only: a seeded transcript or session stays in main,
+    // except a PR status bar chat's one source banner (CAN-9912 L6).
     const seed: unknown = action.seedTab;
     return (
       MAIN_ONLY_CREATE_FIELDS.every((field) => action[field] === undefined) &&
@@ -206,22 +208,16 @@ export function chatLifecycleActionServed(
               (CORE_CHAT_DAEMON_SEED_FIELDS as readonly string[]).includes(
                 key,
               ) &&
-              (key !== 'messages' ||
-                (Array.isArray(value) && value.length === 0)),
+              (key !== 'messages' || isCoreChatDaemonSeedTranscript(value)),
           )))
     );
   }
   const { action } = routed.params;
   if (!ROUTED_UPDATES.has(action.type)) return false;
-  // A model pick with settings, a harness, a notice or auto-routing stays in main.
-  if (action.type === 'chat.set_model')
-    return (
-      action.executionHarness === undefined &&
-      action.settings === undefined &&
-      action.notice === undefined &&
-      action.autoRoutedMessageId === undefined &&
-      action.preserveModelSelectionMode === undefined
-    );
+  // CAN-9908: `chat.set_model` routes to core-daemon whole (including
+  // settings, executionHarness, notice, auto-routing, and remote guards),
+  // with main's live-session and publication hooks over `core:chat-model-change`.
+  if (action.type === 'chat.set_model') return true;
   if (action.type !== 'chat.patch_tab_settings') return true;
   const keys = Object.keys(action.patch);
   return (

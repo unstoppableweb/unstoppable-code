@@ -10,17 +10,24 @@ export interface GitWorktreeAddPort {
     create: boolean,
   ): Promise<void>;
 }
+/** The branch an add checked out, and whether the add made it (CAN-10536). */
+export interface GitWorktreeAdded {
+  readonly branch: string;
+  readonly created: boolean;
+}
 export async function addGitWorktree(
   port: GitWorktreeAddPort,
   branch: string,
-): Promise<string> {
+): Promise<GitWorktreeAdded> {
   const [, defaultBranch] = await Promise.all([
     port.fetch(),
     port.defaultBranch(),
   ]);
+  // A local branch of this name, even one that appeared after the caller
+  // checked, is checked out, not made: the add reports it as not created.
   if (await port.localBranchExists(branch)) {
     await port.add(branch, null, false);
-    return branch;
+    return { branch, created: false };
   }
   const resolved = await port.availableBranchName(branch);
   await port.add(
@@ -28,5 +35,5 @@ export async function addGitWorktree(
     defaultBranch ? `refs/remotes/origin/${defaultBranch}` : null,
     true,
   );
-  return resolved;
+  return { branch: resolved, created: true };
 }

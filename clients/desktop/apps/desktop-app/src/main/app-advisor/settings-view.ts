@@ -1,34 +1,19 @@
 /**
- * The Orchestrator (App Advisor) settings a remote client edits: one view of
- * the stores the desktop settings modal reads, and one partial patch written
- * through the desktop's canonical stores. Portal's
- * `portal.app_advisor.settings.get`/`save` and the tunneled
- * `app-advisor:settings-view`/`settings-patch` (browser Remote Control,
- * CAN-5985) both run these, so the two transports read and write the same.
+ * Applies partial Orchestrator settings patches for desktop and Remote
+ * Control. Both clients read the settings view through the daemon route.
  */
 import { broadcastPreferencesSynced } from '../lib/preferences-broadcast';
 import {
-  APP_ADVISOR_PROJECT_ID,
   IPC_CHANNELS,
-  getModelDisplayName,
-  isOllamaModel,
   type AppAdvisorSettingsPatchResponse,
 } from '@canopy/desktop-shared/types';
-import {
-  buildAppAdvisorProjectAgentAccessOwnerOptions,
-  normalizeAppAdvisorProjectAgentAccess,
-} from '@canopy/desktop-shared/lib/app-advisor-project-agent-access';
+import { normalizeAppAdvisorProjectAgentAccess } from '@canopy/desktop-shared/lib/app-advisor-project-agent-access';
 import {
   OrchestratorInstructionsConflictError,
-  type RemoteControlAppAdvisorModelFallback,
   type RemoteControlAppAdvisorProjectAgentAccess,
-  type RemoteControlAppAdvisorSettings,
 } from '@canopy/protocol/remote-control/shell';
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
-import {
-  refreshCatalogAgentDefaults,
-  resolveCatalogAgentDefaultModel,
-} from '../agents/agent-default-model';
+import { refreshCatalogAgentDefaults } from '../agents/agent-default-model';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { THINKING_LEVELS } from '@canopy/protocol/thinking';
 import type { PreferencesData } from '@canopy/protocol/preferences';
@@ -40,8 +25,6 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { sendToWindow } from '../lib/window-send';
 import {
-  readAppAdvisorClaudeMd,
-  readAppAdvisorWorkspaceSettings,
   saveAppAdvisorClaudeMd,
   saveAppAdvisorWorkspaceSettings,
 } from '../lib/app-advisor-workspace';
@@ -49,12 +32,8 @@ import { setAppAdvisorProjectAgentAccess } from '../lib/app-advisor-project-agen
 import {
   projectPreferencesForRuntime,
   readPreferencesFile,
-  readServedModelFallbacks,
   updatePreferencesFile,
 } from '../lib/preferences-store';
-import { getWorkspaceContextService } from '../lib/workspace-context-service';
-import { buildProjectedModelCatalog } from '../remote-projection/model-catalog-projection';
-import { peekRemoteControlProviderAvailability } from '../auth/provider-auth-state';
 import { isRecord } from '../remote-projection/validation';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
@@ -89,107 +68,10 @@ function isRemoteControlAppAdvisorProjectAgentAccess(
   });
 }
 
-/**
- * The saved model of the settings' model row this desktop replaces
- * (CAN-8111), from the list `preferences:load` serves: the Default Bot
- * model with Bots on, otherwise the Orchestrator's. The view loads without
- * it.
- */
-async function readAppAdvisorModelFallback(
-  row: 'orchestrator' | 'defaultBot',
-): Promise<RemoteControlAppAdvisorModelFallback | undefined> {
-  const fallbacks = await readServedModelFallbacks().catch(() => undefined);
-  const replaced = fallbacks?.find((entry) => entry.row === row);
-  if (!replaced) return undefined;
-  return {
-    storedModelLabel: getModelDisplayName(replaced.storedModel),
-    inUseModelLabel:
-      replaced.inUseModel === null
-        ? null
-        : getModelDisplayName(replaced.inUseModel),
-    status: replaced.status,
-    localModel: isOllamaModel(replaced.storedModel),
-  };
-}
-
 /** Whether the `bots` Labs experiment is on (lazy: the gate loads Labs). */
 async function botsExperimentEnabled(): Promise<boolean> {
   const { isBotsExperimentEnabled } = await import('../bots/gate');
   return isBotsExperimentEnabled();
-}
-
-/**
- * The model a new chat starts on, as the Orchestrator settings show it: with
- * Bots on the Default Bot model (BOTS-26), which replaced the Orchestrator's
- * own model for every Bot chat; otherwise the Orchestrator's model.
- */
-function startModelView(
-  preferences: PreferencesData,
-  botsEnabled: boolean,
-): Pick<RemoteControlAppAdvisorSettings, 'model' | 'thinkingLevel'> {
-  return botsEnabled
-    ? readDefaultBotModel(preferences)
-    : {
-        model: preferences.appAdvisorModel,
-        thinkingLevel: preferences.appAdvisorThinkingLevel,
-      };
-}
-
-/** The settings the desktop modal shows, read from its backing stores. */
-export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvisorSettings> {
-  const [
-    { buildPluginCatalog },
-    preferences,
-    instructions,
-    settings,
-    botsEnabled,
-  ] = await Promise.all([
-    import('../services/plugin-catalog-service'),
-    readPreferencesFile(),
-    readAppAdvisorClaudeMd(),
-    readAppAdvisorWorkspaceSettings(),
-    botsExperimentEnabled(),
-  ]);
-  const modelFallback = await readAppAdvisorModelFallback(
-    botsEnabled ? 'defaultBot' : 'orchestrator',
-  );
-  const startModel = startModelView(preferences, botsEnabled);
-  const pluginCatalog = await buildPluginCatalog();
-  const organizations = getWorkspaceContextService().getState().organizations;
-  return {
-    model: startModel.model,
-    thinkingLevel: startModel.thinkingLevel,
-    pluginSelections: preferences.appAdvisorPluginSelections,
-    projectAgentAccess: normalizeAppAdvisorProjectAgentAccess(
-      preferences.appAdvisorProjectAgentAccess,
-    ),
-    projectAgentAccessOwnerOptions:
-      buildAppAdvisorProjectAgentAccessOwnerOptions(organizations),
-    instructions: instructions.content,
-    instructionsRevision: instructions.revision,
-    archiveRetentionDays: settings.archiveRetentionDays ?? null,
-    autoArchiveDays: settings.autoArchiveDays ?? null,
-    // Antigravity is left out on purpose: it cannot run App Advisor turns
-    // (the chat summaries and runtime admission exclude it the same way).
-    availableModels: buildProjectedModelCatalog(startModel.model, {
-      cursor: true,
-      owner: { kind: 'personal' },
-      projectId: APP_ADVISOR_PROJECT_ID,
-      copilot: true,
-      opencode: true,
-      agentDefaultModel: await resolveCatalogAgentDefaultModel(
-        APP_ADVISOR_PROJECT_ID,
-      ),
-    }),
-    providerAvailability: peekRemoteControlProviderAvailability({
-      antigravity: false,
-    }),
-    pluginCatalog,
-    // About the model the row shows: the Default Bot model with Bots on.
-    ...(modelFallback ? { modelFallback } : {}),
-    // Remote Control names the row the way the desktop dialog does.
-    ...(botsEnabled ? { modelScope: 'default-bot' as const } : {}),
-  };
 }
 
 /**

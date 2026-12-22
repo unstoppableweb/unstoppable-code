@@ -21,6 +21,8 @@ import {
 import {
   CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
+  CORE_PLAN_FILE_QUERY_DEFINITIONS,
+  CORE_PLAN_FILE_STREAM_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_SHARE_STREAM_DEFINITIONS,
@@ -52,7 +54,11 @@ import {
   canopyUnavailableError,
   canopyDeadlineExceededError,
 } from '../../runtime/errors';
-import type { CanopyHandlerContext } from '../../runtime/types';
+import type {
+  CanopyDispatcherInstructionHandlerMap,
+  CanopyDispatcherStreamHandlerMap,
+  CanopyHandlerContext,
+} from '../../runtime/types';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import {
   mergeCommentThreads,
@@ -90,6 +96,7 @@ import {
   type PlanScopeIds,
   type StoredPlan,
 } from './engine';
+import { createPlanFileSync } from './daemon-plan-file-sync';
 import { planRefreshStage } from './state-file';
 import { trackedPlansFileUnder } from './tracked-plans-path';
 import {
@@ -97,8 +104,23 @@ import {
   type CorePlanShareSources,
   type SharedPlanSyncCoordinator,
 } from './share/sync-coordinator';
+import {
+  createDaemonPlanDiagramHandler,
+  isPlanDiagramPreDispatchError,
+  markPlanDiagramPreDispatchError,
+  type DaemonPlanDiagramHost,
+  type DaemonPlanDiagramOutcome,
+  type DaemonPlanDiagramRequest,
+} from './daemon-plan-diagram';
 
 export type { CorePlanShareSources } from './share/sync-coordinator';
+export {
+  isPlanDiagramPreDispatchError,
+  markPlanDiagramPreDispatchError,
+  type DaemonPlanDiagramHost,
+  type DaemonPlanDiagramOutcome,
+  type DaemonPlanDiagramRequest,
+};
 
 /** Upper bound on a single imported plan document (5 MiB). */
 const MAX_IMPORT_PLAN_BYTES = 5 * 1024 * 1024;
@@ -944,6 +966,8 @@ export function createCorePlanReadModule(options: {
   };
   /** Cloud + Git sources for `core.plan.share`/`.unshare`/`.share.sync` (CAN-9910). */
   shareSources?: CorePlanShareSources;
+  /** Desktop owner-channel adapter for `core.plan.diagram.generate` (CAN-9910). */
+  diagramHost?: DaemonPlanDiagramHost;
   /** Receives the share coordinator's async cleanup callback for daemon shutdown. */
   onDispose?: (dispose: () => Promise<void>) => void;
 }): RuntimeModule {
@@ -963,7 +987,9 @@ export function createCorePlanReadModule(options: {
       throw unsupportedScope(cause);
     }
   };
+  const fileSync = createPlanFileSync(engine, supportedScope);
   const queries = {
+    'core.plan.file.check': fileSync.check,
     'core.plan.list': async ({
       scope,
     }: {
@@ -1007,14 +1033,19 @@ export function createCorePlanReadModule(options: {
   };
   const definitions = {
     'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
+    ...CORE_PLAN_FILE_QUERY_DEFINITIONS,
     'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
   };
   if (!writes)
     return defineRuntimeModule({
       name: 'core.plan.read',
       plane: 'core',
-      definitions: { queries: definitions, instructions: {}, streams: {} },
-      handlers: { queries, instructions: {}, streams: {} },
+      definitions: {
+        queries: definitions,
+        instructions: {},
+        streams: CORE_PLAN_FILE_STREAM_DEFINITIONS,
+      },
+      handlers: { queries, instructions: {}, streams: fileSync.streams },
     });
 
   // The first write to each file this process makes keeps the file as it
@@ -1745,164 +1776,199 @@ export function createCorePlanReadModule(options: {
     });
   }
 
+  const diagramHandler = options.diagramHost
+    ? createDaemonPlanDiagramHandler({
+        engine,
+        assertSupportedScope: supportedScope,
+        host: options.diagramHost,
+      })
+    : undefined;
+
+  const baseInstructionDefinitions = {
+    'core.plan.create': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.create'],
+    'core.plan.update': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'],
+    'core.plan.delete': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.delete'],
+    'core.plan.import': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.import'],
+    'core.plan.record.write':
+      CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS['core.plan.record.write'],
+    ...CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
+    ...CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
+  };
+  const baseInstructionHandlers: CanopyDispatcherInstructionHandlerMap<
+    typeof baseInstructionDefinitions
+  > = {
+    'core.plan.create': (params, context) =>
+      creates.run(context, params, () => writer(context).create(params)),
+    'core.plan.update': (params, context) =>
+      updates.run(context, params, async () => {
+        const result = await writer(context).update(params);
+        if (result.plan && shareCoordinator) {
+          const latest = await engine.get(params.scope, result.plan.id);
+          if (latest) shareCoordinator.onPlanMutated(latest);
+        }
+        return result;
+      }),
+    'core.plan.delete': (params, context) =>
+      deletes.run(context, params, () => writer(context).delete(params)),
+    'core.plan.import': (params, context) =>
+      imports.run(context, params, () => runImport(params, context)),
+    'core.plan.record.write': (params, context) =>
+      recordWrites.run(context, params, async () => {
+        const result = await writer(context).recordWrite(params);
+        if (
+          shareCoordinator &&
+          (params.write.kind === 'diagram' ||
+            params.write.kind === 'removeDataModelDiagram') &&
+          result.plan &&
+          isStoredPlan(result.plan)
+        ) {
+          shareCoordinator.onPlanMutated(result.plan);
+        }
+        return result;
+      }),
+    'core.plan.comments.save': (params, context) =>
+      commentSaves.run(context, params, async () => {
+        const result = await writer(context).commentsSave(params);
+        if (
+          shareCoordinator &&
+          result.outcome === 'applied' &&
+          result.plan &&
+          isStoredPlan(result.plan)
+        ) {
+          shareCoordinator.onPlanMutated(result.plan);
+        }
+        return result;
+      }),
+    'core.plan.comments.refresh': (params, context) =>
+      // A key's replay is bound to the account its Cloud read was for.
+      commentRefreshes.run(
+        context,
+        { ...params, account: context.metadata.expectedCloudAccountId },
+        async () => {
+          if (!params.prefetch && !params.commitToken)
+            throw canopyInvalidArgumentError('A refresh needs a commit token.');
+          if (
+            shareCoordinator?.isUnsharing(params.scope, params.planId) === true
+          ) {
+            const stored = await engine.get(params.scope, params.planId);
+            return { plan: stored, changed: false };
+          }
+          const stage =
+            params.commitToken &&
+            planRefreshStage(options.dataRoot, params.commitToken);
+          return writer(context, stage).commentsRefresh(
+            params,
+            sourceFor(context),
+          );
+        },
+      ),
+    'core.plan.share': (params, context) =>
+      shares.run(
+        context,
+        { ...params, account: context.metadata.expectedCloudAccountId },
+        async () => {
+          if (!shareCoordinator) throw shareUnavailableError();
+          return shareCoordinator.share(params, context);
+        },
+      ),
+    'core.plan.unshare': (params, context) =>
+      unshares.run(
+        context,
+        { ...params, account: context.metadata.expectedCloudAccountId },
+        async () => {
+          if (!shareCoordinator) throw shareUnavailableError();
+          return shareCoordinator.unshare(params, context);
+        },
+      ),
+    'core.plan.share.sync': (params, context) =>
+      shareSyncs.run(context, params, async () => {
+        if (!shareCoordinator) return { queued: false };
+        return shareCoordinator.queueSync(params.scope, params.planId);
+      }),
+  };
+  const streams: CanopyDispatcherStreamHandlerMap<
+    typeof CORE_PLAN_SHARE_STREAM_DEFINITIONS &
+      typeof CORE_PLAN_FILE_STREAM_DEFINITIONS
+  > = {
+    ...fileSync.streams,
+    'core.plan.share.events': (params, context, sink): Promise<() => void> => {
+      if (context.signal.aborted || !shareCoordinator) {
+        return Promise.resolve((): void => undefined);
+      }
+      let open = true;
+      let unsubscribe: (() => void) | undefined;
+      const cleanup = (): void => {
+        open = false;
+        context.signal.removeEventListener('abort', cleanup);
+        unsubscribe?.();
+        unsubscribe = undefined;
+      };
+      try {
+        unsubscribe = shareCoordinator.subscribeEvents(
+          (event: PlanShareEvent, cursor) => {
+            if (!open) return;
+            if (sink.emitAt(cursor, event) === null) {
+              cleanup();
+            }
+          },
+          params.cursor ?? null,
+        );
+      } catch (error) {
+        return Promise.reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+      if (!open) {
+        cleanup();
+        return Promise.resolve((): void => undefined);
+      }
+      context.signal.addEventListener('abort', cleanup, { once: true });
+      return Promise.resolve(cleanup);
+    },
+  };
+
+  if (diagramHandler) {
+    return defineRuntimeModule({
+      name: 'core.plan.read',
+      plane: 'core',
+      definitions: {
+        queries: definitions,
+        instructions: {
+          ...baseInstructionDefinitions,
+          'core.plan.diagram.generate':
+            CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.diagram.generate'],
+        },
+        streams: {
+          ...CORE_PLAN_SHARE_STREAM_DEFINITIONS,
+          ...CORE_PLAN_FILE_STREAM_DEFINITIONS,
+        },
+      },
+      handlers: {
+        queries,
+        instructions: {
+          ...baseInstructionHandlers,
+          'core.plan.diagram.generate': diagramHandler,
+        },
+        streams,
+      },
+    });
+  }
+
   return defineRuntimeModule({
     name: 'core.plan.read',
     plane: 'core',
     definitions: {
       queries: definitions,
-      instructions: {
-        'core.plan.create':
-          CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.create'],
-        'core.plan.update':
-          CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'],
-        'core.plan.delete':
-          CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.delete'],
-        'core.plan.import':
-          CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.import'],
-        'core.plan.record.write':
-          CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS['core.plan.record.write'],
-        ...CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
-        ...CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
-      },
+      instructions: baseInstructionDefinitions,
       streams: {
         ...CORE_PLAN_SHARE_STREAM_DEFINITIONS,
+        ...CORE_PLAN_FILE_STREAM_DEFINITIONS,
       },
     },
     handlers: {
       queries,
-      instructions: {
-        'core.plan.create': (params, context) =>
-          creates.run(context, params, () => writer(context).create(params)),
-        'core.plan.update': (params, context) =>
-          updates.run(context, params, async () => {
-            const result = await writer(context).update(params);
-            if (result.plan && shareCoordinator) {
-              const latest = await engine.get(params.scope, result.plan.id);
-              if (latest) shareCoordinator.onPlanMutated(latest);
-            }
-            return result;
-          }),
-        'core.plan.delete': (params, context) =>
-          deletes.run(context, params, () => writer(context).delete(params)),
-        'core.plan.import': (params, context) =>
-          imports.run(context, params, () => runImport(params, context)),
-        'core.plan.record.write': (params, context) =>
-          recordWrites.run(context, params, async () => {
-            const result = await writer(context).recordWrite(params);
-            if (
-              shareCoordinator &&
-              (params.write.kind === 'diagram' ||
-                params.write.kind === 'removeDataModelDiagram') &&
-              result.plan &&
-              isStoredPlan(result.plan)
-            ) {
-              shareCoordinator.onPlanMutated(result.plan);
-            }
-            return result;
-          }),
-        'core.plan.comments.save': (params, context) =>
-          commentSaves.run(context, params, async () => {
-            const result = await writer(context).commentsSave(params);
-            if (
-              shareCoordinator &&
-              result.outcome === 'applied' &&
-              result.plan &&
-              isStoredPlan(result.plan)
-            ) {
-              shareCoordinator.onPlanMutated(result.plan);
-            }
-            return result;
-          }),
-        'core.plan.comments.refresh': (params, context) =>
-          // A key's replay is bound to the account its Cloud read was for.
-          commentRefreshes.run(
-            context,
-            { ...params, account: context.metadata.expectedCloudAccountId },
-            async () => {
-              if (!params.prefetch && !params.commitToken)
-                throw canopyInvalidArgumentError(
-                  'A refresh needs a commit token.',
-                );
-              if (
-                shareCoordinator?.isUnsharing(params.scope, params.planId) ===
-                true
-              ) {
-                const stored = await engine.get(params.scope, params.planId);
-                return { plan: stored, changed: false };
-              }
-              const stage =
-                params.commitToken &&
-                planRefreshStage(options.dataRoot, params.commitToken);
-              return writer(context, stage).commentsRefresh(
-                params,
-                sourceFor(context),
-              );
-            },
-          ),
-        'core.plan.share': (params, context) =>
-          shares.run(
-            context,
-            { ...params, account: context.metadata.expectedCloudAccountId },
-            async () => {
-              if (!shareCoordinator) throw shareUnavailableError();
-              return shareCoordinator.share(params, context);
-            },
-          ),
-        'core.plan.unshare': (params, context) =>
-          unshares.run(
-            context,
-            { ...params, account: context.metadata.expectedCloudAccountId },
-            async () => {
-              if (!shareCoordinator) throw shareUnavailableError();
-              return shareCoordinator.unshare(params, context);
-            },
-          ),
-        'core.plan.share.sync': (params, context) =>
-          shareSyncs.run(context, params, async () => {
-            if (!shareCoordinator) return { queued: false };
-            return shareCoordinator.queueSync(params.scope, params.planId);
-          }),
-      },
-      streams: {
-        'core.plan.share.events': (
-          params,
-          context,
-          sink,
-        ): Promise<() => void> => {
-          if (context.signal.aborted || !shareCoordinator) {
-            return Promise.resolve((): void => undefined);
-          }
-          let open = true;
-          let unsubscribe: (() => void) | undefined;
-          const cleanup = (): void => {
-            open = false;
-            context.signal.removeEventListener('abort', cleanup);
-            unsubscribe?.();
-            unsubscribe = undefined;
-          };
-          try {
-            unsubscribe = shareCoordinator.subscribeEvents(
-              (event: PlanShareEvent, cursor) => {
-                if (!open) return;
-                if (sink.emitAt(cursor, event) === null) {
-                  cleanup();
-                }
-              },
-              params.cursor ?? null,
-            );
-          } catch (error) {
-            return Promise.reject(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          }
-          if (!open) {
-            cleanup();
-            return Promise.resolve((): void => undefined);
-          }
-          context.signal.addEventListener('abort', cleanup, { once: true });
-          return Promise.resolve(cleanup);
-        },
-      },
+      instructions: baseInstructionHandlers,
+      streams,
     },
   });
 }

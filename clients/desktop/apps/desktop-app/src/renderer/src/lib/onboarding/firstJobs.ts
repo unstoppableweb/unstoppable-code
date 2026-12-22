@@ -7,6 +7,10 @@
  * (`docs/planning/2026-12-17-bot-first-onboarding/README.md`, Handoff).
  */
 
+/**
+ * Stable job ids, recorded in telemetry. They predate the current labels
+ * (`tour_project` is Find quick wins), so rename a label, never an id.
+ */
 export type FirstJobId =
   | 'tour_project'
   | 'pull_requests'
@@ -35,7 +39,12 @@ export type FirstJobQuestion =
 
 export interface FirstJob {
   readonly id: FirstJobId;
-  /** One to three words: the bubble's label. */
+  /**
+   * The bubble's label: a short request in the person's voice, verb first
+   * ("Triage my PRs"), never a topic name. It must fit on one line in its
+   * 130px bubble (the longest, "Research a topic", takes about 79% of it):
+   * measure in the app before lengthening one.
+   */
   readonly label: string;
   /** The bot's line on the card once the job is picked. */
   readonly line: string;
@@ -67,15 +76,15 @@ function inSentence(answer: string): string {
 const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   tour_project: {
     id: 'tour_project',
-    label: 'Tour a project',
-    line: 'I’ll start a task in that project and tell you when it’s done. Which one?',
+    label: 'Find quick wins',
+    line: 'Which project? I’ll start a task there and tell you what I find.',
     question: { kind: 'project' },
     message: (project) =>
       `Tour ${inSentence(project)} and find three quick wins. Start it as a task in that project, tell me when it's done, then ask me once whether to repeat it every weekday at 9.`,
   },
   pull_requests: {
     id: 'pull_requests',
-    label: 'Pull requests',
+    label: 'Triage my PRs',
     line: 'I’ll go through them in a chat and tell you which need you first.',
     question: NO_QUESTION,
     message: () =>
@@ -83,7 +92,7 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   developer_brief: {
     id: 'developer_brief',
-    label: 'Daily brief',
+    label: 'Brief me daily',
     line: 'I’ll set a schedule for every weekday at 9.',
     question: NO_QUESTION,
     message: () =>
@@ -91,14 +100,14 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   new_bot: {
     id: 'new_bot',
-    label: 'New bot',
+    label: 'Make me a bot',
     line: 'Tell me what it’s for and I’ll draft one for you to accept.',
     question: { kind: 'text', label: 'What is it for?' },
     message: (words) => `Make me a bot for ${inSentence(words)}.`,
   },
   make_plan: {
     id: 'make_plan',
-    label: 'Make a plan',
+    label: 'Plan from notes',
     line: 'I’ll open a chat for it. Paste your notes there.',
     question: NO_QUESTION,
     message: () =>
@@ -106,7 +115,7 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   research: {
     id: 'research',
-    label: 'Research',
+    label: 'Research a topic',
     line: 'I’ll research it in a chat and tell you when it’s done. Which topic?',
     question: TOPIC,
     message: (topic) =>
@@ -114,7 +123,7 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   general_brief: {
     id: 'general_brief',
-    label: 'Daily brief',
+    label: 'Brief me daily',
     line: 'I’ll set a schedule for every weekday at 9. Which topic?',
     question: TOPIC,
     message: (topic) =>
@@ -122,7 +131,7 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   small_tool: {
     id: 'small_tool',
-    label: 'Small tool',
+    label: 'Build me a tool',
     line: 'I’ll start a new project and build it there. What should it do?',
     question: { kind: 'text', label: 'What should it do?' },
     message: (words) =>
@@ -130,7 +139,7 @@ const JOBS: Readonly<Record<FirstJobId, FirstJob>> = {
   },
   something_else: {
     id: 'something_else',
-    label: 'Something else',
+    label: 'Ask anything',
     line: 'Tell me in your own words.',
     question: { kind: 'text', label: 'What should I start?' },
     // The person's own words, sent as typed.
@@ -146,7 +155,7 @@ const GENERAL_JOBS: readonly FirstJobId[] = [
   'small_tool',
 ];
 
-/** How many jobs a set shows before Something else. */
+/** How many jobs a set shows before Ask anything. */
 const JOBS_PER_SET = 4;
 
 /** What the machine says about the person, read when the step opens. */
@@ -161,16 +170,16 @@ export interface FirstJobSignals {
 
 export interface FirstJobChoice {
   readonly set: FirstJobSet;
-  /** Four jobs, then Something else. */
+  /** Four jobs, then Ask anything. */
   readonly jobs: readonly FirstJob[];
 }
 
 /**
  * The jobs the step offers. A developer (the GitHub CLI signed in, or a
- * repository found) gets the developer set: Tour a project when a project
- * was found, Pull requests and Daily brief when the GitHub CLI is signed in,
- * and New bot. A developer set left with fewer than four is filled from the
- * general set, in its order. Everyone else gets the general set.
+ * repository found) gets the developer set: Find quick wins when a project
+ * was found, Triage my PRs and Brief me daily when the GitHub CLI is signed
+ * in, and Make me a bot. A developer set left with fewer than four is filled
+ * from the general set, in its order. Everyone else gets the general set.
  */
 export function chooseFirstJobs(signals: FirstJobSignals): FirstJobChoice {
   const developer = signals.githubSignedIn || signals.repositoryCount > 0;
@@ -185,7 +194,7 @@ export function chooseFirstJobs(signals: FirstJobSignals): FirstJobChoice {
     : [];
   for (const id of GENERAL_JOBS) {
     if (picked.length >= JOBS_PER_SET) break;
-    // One Daily brief: the developer's, when it is there.
+    // One daily brief: the developer's, when it is there.
     if (id === 'general_brief' && picked.includes('developer_brief')) continue;
     picked.push(id);
   }

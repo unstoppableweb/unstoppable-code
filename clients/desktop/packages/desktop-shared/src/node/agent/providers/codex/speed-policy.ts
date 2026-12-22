@@ -17,6 +17,10 @@
  * where the proxy's own Codex catalog must advertise the tier as well. Nothing
  * here downgrades, switches billing lanes, replays, or probes.
  */
+import type {
+  CodexSpeedRouteObservation,
+  CodexSpeedRouteDecision,
+} from '@canopy/protocol/canopy-core';
 import {
   CodexSpeedUnsupportedError,
   DEFAULT_CODEX_SPEED,
@@ -44,6 +48,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   codexProviderHostPort,
+  codexSpeedRouteProfileFromObservation,
   type CodexSpeedAdmissionContract as CodexSpeedAdmission,
 } from '@canopy/core-runtime/node/agent/providers/codex';
 
@@ -162,40 +167,60 @@ export function isNativeCodexProvider(
   return !hasForeignEnvironment(environment) && !hasProviderOverride(config);
 }
 
-/** Classify how an invocation actually reaches its model. */
+export function observeCodexSpeedRoute(
+  evidence: CodexSpeedRouteEvidence,
+  daemonChat: boolean,
+): CodexSpeedRouteObservation {
+  const cursor =
+    evidence.harness === 'cursor' || evidence.providerType === 'cursor';
+  const ollama =
+    !cursor &&
+    (evidence.providerType === 'ollama' ||
+      resolveEvidenceModelSource(evidence) === 'ollama');
+  const codex = evidence.harness === 'codex';
+  // Keep the same short circuits as admission. A resolved gateway or
+  // foreign harness never needs to inspect a thread's provider settings.
+  const inspect =
+    codex &&
+    !cursor &&
+    !ollama &&
+    !evidence.gateway &&
+    !evidence.unresolvedRoute;
+  const proxy =
+    inspect &&
+    !!evidence.codexConfig &&
+    isAccountProxyProviderConfig(evidence.codexConfig);
+  const mock = evidence.mockProvider === true;
+  return {
+    cursor,
+    ollama,
+    codex,
+    gateway: evidence.gateway ?? null,
+    unresolved: evidence.unresolvedRoute === true,
+    proxy,
+    providerOverride:
+      inspect && !proxy && !mock && hasProviderOverride(evidence.codexConfig),
+    foreignEnvironment:
+      inspect &&
+      (proxy || !mock) &&
+      hasForeignEnvironment(evidence.environment),
+    mock,
+    daemonChat,
+  };
+}
+
 export function classifyCodexSpeedRouteProfile(
   evidence: CodexSpeedRouteEvidence,
 ): CodexSpeedRouteProfile {
-  if (evidence.harness === 'cursor' || evidence.providerType === 'cursor') {
-    return 'cursor';
-  }
-  if (
-    evidence.providerType === 'ollama' ||
-    resolveEvidenceModelSource(evidence) === 'ollama'
-  ) {
-    return 'ollama';
-  }
-  if (evidence.gateway) return evidence.gateway;
-  if (evidence.unresolvedRoute) return 'unknown';
-  if (evidence.harness !== 'codex') return 'foreign';
-  // The proxy's provider block routes the thread even under the E2E mock
-  // provider, whose runtime catalog it is still checked against.
-  if (isAccountProxyProviderConfig(evidence.codexConfig)) {
-    return hasForeignEnvironment(evidence.environment)
-      ? 'foreign'
-      : 'account-proxy';
-  }
-  // The E2E mock provider is paired with the mock `model/list` the catalog
-  // reads under the same flag, so its catalog describes this exact route.
-  if (evidence.mockProvider) return 'codex-native';
-  return isNativeCodexProvider(evidence.codexConfig, evidence.environment)
-    ? 'codex-native'
-    : 'foreign';
+  return codexSpeedRouteProfileFromObservation(
+    observeCodexSpeedRoute(evidence, false),
+  );
 }
 
 /** Project trusted evidence into the shared availability route facts. */
 export function buildCodexSpeedRouteFacts(
   evidence: CodexSpeedRouteEvidence,
+  decision?: CodexSpeedRouteDecision,
 ): CodexSpeedRouteFacts {
   const selected = evidence.selectedModel ?? null;
   const runtimeModel = evidence.runtimeModel ?? selected;
@@ -213,7 +238,7 @@ export function buildCodexSpeedRouteFacts(
     equivalentModels,
     modelSource: resolveEvidenceModelSource(evidence),
     harness: evidence.harness ?? null,
-    routeProfile: classifyCodexSpeedRouteProfile(evidence),
+    ...(decision ?? { routeProfile: classifyCodexSpeedRouteProfile(evidence) }),
   };
 }
 

@@ -50,7 +50,7 @@ import {
 } from '../lib/org-member-folder-inspection';
 import { getOrgRepositoryOwnerLookup } from '../lib/org-repository-owner';
 import { getOrgMemberCodeCreator } from '../lib/org-member-code-create-deps';
-import { getOrgMemberMultiRepoCreator } from '../lib/org-member-multi-repo-create-deps';
+import { createOrgMemberMultiRepoProjectInDaemon } from '../lib/daemon-org-member-multi-repo-create-route';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
 import { getOrgProjectMover } from '../lib/org-project-move-deps';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
@@ -340,10 +340,14 @@ export function registerOrgProjectsHandlers(): void {
   );
   registerIpcHandler<[unknown], CreateOrgMemberMultiRepoProjectResult>(
     IPC_CHANNELS.orgProjectsCreateMemberMultiRepoProject,
-    async (_event, request) =>
-      getOrgMemberMultiRepoCreator().create(
-        parseCreateMultiRepoRequest(request),
-      ),
+    async (_event, request) => {
+      const parsed = parseCreateMultiRepoRequest(request);
+      try {
+        return await createOrgMemberMultiRepoProjectInDaemon(parsed);
+      } catch {
+        return { ok: false, code: 'unavailable' };
+      }
+    },
   );
   registerIpcHandler<[unknown], OrgMultiRepoRepositoryCheckResult>(
     IPC_CHANNELS.orgProjectsCheckRepositories,

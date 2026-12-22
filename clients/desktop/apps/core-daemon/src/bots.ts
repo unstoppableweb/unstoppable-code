@@ -9,6 +9,9 @@ import {
   type LabsChoicesBotsGate,
 } from '@canopy/core-runtime/node/bots/labs-gate';
 import { createSavedLocalProjectExists } from '@canopy/core-runtime/node/bots/saved-projects';
+import type { BotPinScopeSource } from '@canopy/core-runtime/node/bots/registry-store';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import { readWorkspaceConfigDetailedFromDataRoot } from './telemetry-sync/data-root-readers';
 import {
   createCoreBotsLegacyMigrationModule,
   LegacyTaskMigrationHostUnavailableError,
@@ -125,6 +128,7 @@ export function createDaemonBotsCore(
     isEnabled: gate.isEnabled,
     refreshEnabled: gate.refresh,
     projectExists: createSavedLocalProjectExists(options.dataRoot),
+    pinScope: savedProjectOwnerSource(options.dataRoot),
     platform: options.os,
     ...(options.brandInternalName === undefined
       ? {}
@@ -139,6 +143,29 @@ export function createDaemonBotsCore(
     core,
     gate,
     ...(provisionPrimary ? { provisionPrimary } : {}),
+  };
+}
+
+/**
+ * CAN-10694: a pinned project's owner from its saved workspace.json, as
+ * main reads it; unreadable or malformed is unknown, so the pin stays. The
+ * daemon has no membership list (`memberships` unknown).
+ */
+function savedProjectOwnerSource(dataRoot: string): BotPinScopeSource {
+  return {
+    projectOwner: async (projectId): Promise<WorkspaceContext | null> => {
+      const detail = await readWorkspaceConfigDetailedFromDataRoot(
+        dataRoot,
+        projectId,
+      );
+      if (detail.authority !== 'ok' || detail.ownerMalformed) return null;
+      return detail.owner === undefined
+        ? { kind: 'personal' }
+        : {
+            kind: 'organization',
+            organizationId: detail.owner.organizationId.toLowerCase(),
+          };
+    },
   };
 }
 

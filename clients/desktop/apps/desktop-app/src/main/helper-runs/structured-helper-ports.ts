@@ -20,7 +20,8 @@ import { runInHelperWorker } from '@canopy/desktop-shared/node/lib/helper-worker
  * env go back to the in-process host. The daemon owner channel never passes
  * a proxy, gateway or AI Credits route on (electron-daemon-owner.ts, QR-4),
  * so a portable helper request on one of those routes runs here instead
- * (daemon-helper-request-route.ts).
+ * (daemon-helper-request-route.ts), unless the daemon has credential custody
+ * and advertises its brokered run (`worker.agent.helper.run`).
  * The modules load at call time: they import back
  * into the runtime that composes these ports.
  */

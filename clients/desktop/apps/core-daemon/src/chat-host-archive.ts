@@ -278,8 +278,8 @@ function rememberedEditableTabAfterClose(
   return tabs.slice().reverse().find(isEditableTab);
 }
 
-/** The desktop's `countTurns`. */
-function countTurns(tab: PersistedTab): number {
+/** The desktop's `countTurns`; the workflow Library archive uses it too. */
+export function countTurns(tab: PersistedTab): number {
   if (tab.transcript?.userMessageCount !== undefined)
     return tab.transcript.userMessageCount;
   return tab.messages.filter((message) => message.role === 'user').length;

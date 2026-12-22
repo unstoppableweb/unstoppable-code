@@ -59,7 +59,7 @@ export function workEntryChatArchive(
             if (wiped) committed = { value };
             return value;
           },
-          () => wiped,
+          { shouldCommit: () => wiped },
         );
       } catch (error) {
         if (!committed) throw error;

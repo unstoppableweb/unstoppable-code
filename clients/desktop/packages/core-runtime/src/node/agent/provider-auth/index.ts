@@ -5,5 +5,21 @@ export {
 } from './state';
 export {
   createCoreProviderAuthModule,
+  type CoreProviderAuthClaudeStatusPort,
+  type CoreProviderAuthStatusPort,
   type CoreProviderAuthModuleOptions,
 } from './module';
+export { buildCodexAuthStatus } from './codex-status';
+export {
+  claudeCodeCredentialsKeychainService,
+  claudeCodeWindowsCredentialTargetName,
+} from './claude-keychain-service';
+export {
+  buildClaudeAuthStatusFromPayload,
+  hasUserSuppliedClaudeCredentialInEnv,
+  isMissingClaudeExecutableError,
+  parseClaudeOauthPlanMetadataJson,
+  readConfirmedClaudeLogoutStdout,
+  resolveClaudePlanType,
+  type ClaudeOauthPlanMetadata,
+} from './claude-status';

@@ -576,6 +576,9 @@ class PortableIpcCanopyClient implements CanopyClient {
         ...(ports.botSchedulesSupported !== undefined
           ? { botSchedulesSupported: ports.botSchedulesSupported }
           : {}),
+        ...(ports.botWorkSupported !== undefined
+          ? { botWorkSupported: ports.botWorkSupported }
+          : {}),
       });
     const editTokensSupported = ports.deliveryEditTokensSupported;
     if (editTokensSupported !== undefined) {
@@ -1709,6 +1712,22 @@ class PortableIpcCanopyClient implements CanopyClient {
       'chat.queue.force': async (args) => {
         await channels.invokeVoid(C.chatQueueForce, args);
       },
+      'chat.queue.move': (args) =>
+        this.chatCommand(
+          {
+            schemaVersion: 1,
+            commandId: this.randomId(),
+            projectId: args.projectId,
+            worktreeId: args.worktreeId,
+            command: {
+              type: 'chat.move_queued_message',
+              chatId: args.chatId,
+              queuedMessageId: args.entryId,
+              beforeQueuedMessageId: args.beforeEntryId,
+            },
+          },
+          'Reordering could not be confirmed',
+        ),
       'chat.queue.steer': (args) =>
         this.chatCommand(
           {

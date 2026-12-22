@@ -1,7 +1,7 @@
-import type {
-  AgentAuditEntry,
-  AgentObservabilityUpdateEvent,
-} from '@canopy/protocol/observability';
+import type { ObservabilityAuditOverview } from '@canopy/protocol/canopy-core';
+
+/** One audit entry as the stream sends it. */
+type AgentAuditEntry = ObservabilityAuditOverview['recentEntries'][number];
 
 /** Audit changes since a cursor, or why the caller must start again. */
 export type AuditJournalReplay =
@@ -14,11 +14,20 @@ export type AuditJournalItem =
   | { sequence: number; kind: 'retention'; retentionDays: number }
   | { sequence: number; kind: 'overview' };
 
+/**
+ * The audit changes an ingest host publishes. `AgentObservabilityUpdateEvent`
+ * is one; a core that journals changes published to it sends the same shape
+ * without provider usage.
+ */
+export type AuditFeedEvent =
+  | { type: 'snapshot'; snapshot: { readonly retentionDays: number } }
+  | { type: 'entries'; entries: AgentAuditEntry[] }
+  | { type: 'retention'; retentionDays: number }
+  | { type: 'usage' };
+
 export interface AuditEventFeed {
   readonly retentionDays: () => number;
-  subscribe(
-    listener: (event: AgentObservabilityUpdateEvent) => void,
-  ): () => void;
+  subscribe(listener: (event: AuditFeedEvent) => void): () => void;
 }
 
 const DEFAULT_CAPACITY = 1_000;
@@ -108,7 +117,7 @@ export class AuditEventJournal {
     this.listeners.clear();
   }
 
-  private apply(event: AgentObservabilityUpdateEvent): void {
+  private apply(event: AuditFeedEvent): void {
     switch (event.type) {
       case 'entries': {
         if (event.entries.length === 0) return;

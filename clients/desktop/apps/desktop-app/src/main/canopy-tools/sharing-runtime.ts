@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
-import type {
-  AppAdvisorAction,
-  AppAdvisorActionResponse,
+import {
+  COWORK_HOME_WORKTREE_ID,
+  type AppAdvisorAction,
+  type AppAdvisorActionResponse,
 } from '@canopy/desktop-shared/types';
 import {
   BOT_SHARE_NEEDS_THIS_COMPUTER,
@@ -20,6 +21,7 @@ import {
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
 import { isPresentationDeferred } from '../app-advisor/presentation-held-back';
 import { resolveRemoteControlChatAssetFileTarget } from '../services/files-service';
+import { getWorkspaceType } from '../lib/workspace-registry';
 import { findSharedArtifactVisual } from '../shared-artifacts/chat-visuals';
 import { sharedArtifactsEnabled } from '../shared-artifacts/gate';
 import { sharedArtifactDefaultTitle } from '../shared-artifacts/prepare';
@@ -142,8 +144,29 @@ async function resolveArtifactTarget(
 /** The chat and workspace an agent's artifact source resolves in. */
 export type ArtifactSourceScope = Pick<
   WorktreeActionRuntime,
-  'projectId' | 'worktreeId' | 'chatId' | 'cwd'
+  'projectId' | 'worktreeId' | 'chatId' | 'cwd' | 'pipelineExecutionId'
 >;
+
+/**
+ * The scope a workspace file or folder source resolves in (CAN-10634). A
+ * project-folder workflow run has no worktree, so its agent's calls borrow
+ * the execution id as their worktree (`attemptRouteScope` in
+ * pipeline-ledger.ts). In a Cowork project that folder is the project's home,
+ * the scope the files service and the daemon's confined source reads both
+ * accept; every other scope, a real work entry or worktree included, is its
+ * own, so it still resolves only its own roots. A registered Cowork project
+ * only: the legacy standalone-chat sentinel, which `isCoworkWorkspace` also
+ * answers for, is no project folder.
+ */
+function workspaceSourceScope(
+  runtime: ArtifactSourceScope,
+): ArtifactSourceScope {
+  return runtime.pipelineExecutionId !== undefined &&
+    runtime.worktreeId === runtime.pipelineExecutionId &&
+    getWorkspaceType(runtime.projectId) === 'cowork'
+    ? { ...runtime, worktreeId: COWORK_HOME_WORKTREE_ID }
+    : runtime;
+}
 
 export type ArtifactAgentSourceResolution =
   | {
@@ -203,7 +226,8 @@ export async function resolveArtifactAgentSource(
       title,
     };
   }
-  const locator = await workspaceFileLocator(runtime, agentSource.path).catch(
+  const scope = workspaceSourceScope(runtime);
+  const locator = await workspaceFileLocator(scope, agentSource.path).catch(
     () => undefined,
   );
   if (!locator)
@@ -220,8 +244,8 @@ export async function resolveArtifactAgentSource(
       { type: 'workspaceFolder' }
     > = {
       type: 'workspaceFolder',
-      projectId: runtime.projectId,
-      worktreeId: runtime.worktreeId,
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
       fileRootLocalId: locator.fileRootLocalId,
       relativePath: locator.relativePath,
     };
@@ -238,8 +262,8 @@ export async function resolveArtifactAgentSource(
   }
   const source: Extract<SharedArtifactSource, { type: 'workspaceFile' }> = {
     type: 'workspaceFile',
-    projectId: runtime.projectId,
-    worktreeId: runtime.worktreeId,
+    projectId: scope.projectId,
+    worktreeId: scope.worktreeId,
     fileRootLocalId: locator.fileRootLocalId,
     relativePath: locator.relativePath,
   };

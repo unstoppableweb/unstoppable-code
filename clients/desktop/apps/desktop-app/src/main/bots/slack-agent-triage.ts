@@ -145,7 +145,8 @@ export async function scoreSlackBots(
   });
   try {
     // `slack_agent_routing` is in HELPER_DAEMON_KINDS (CAN-9909 H): it runs
-    // on core-daemon, or in main on a route only main can run.
+    // on core-daemon, or in main on a route only main can run, unless the
+    // daemon advertises its brokered run (`worker.agent.helper.run`).
     const response = await runPortableHelper(
       {
         kind: 'slack_agent_routing',

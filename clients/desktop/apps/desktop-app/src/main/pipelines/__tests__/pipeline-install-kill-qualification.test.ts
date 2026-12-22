@@ -1,3 +1,12 @@
+import type * as PackageInstallDaemonRouteHelper from '../../__tests__/helpers/package-install-daemon-route';
+jest.mock('../../lib/daemon-pipeline-package-route', () =>
+  jest
+    .requireActual<
+      typeof PackageInstallDaemonRouteHelper
+    >('../../__tests__/helpers/package-install-daemon-route')
+    .packageInstallRouteInProcess(),
+);
+
 import { spawn } from 'node:child_process';
 import {
   cpSync,
@@ -15,10 +24,8 @@ import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipe
 import { getStoredPipelineText } from '@canopy/execution-engine/pipelines/store';
 import { createResourceInstallReceiptsStore } from '../../lib/resource-install-receipts';
 import { recoverInterruptedPipelineInstalls } from '../pipeline-install-intents';
-import {
-  listPipelinePackageInstalls,
-  upsertPipelinePackageInstall,
-} from '../pipeline-package-install-store';
+import { listPipelinePackageInstalls } from '../pipeline-package-install-store';
+import { upsertPipelinePackageInstall } from '../../__tests__/helpers/package-install-writer';
 import {
   KILL_FIXTURE,
   KILL_FIXTURE_TEXT,
@@ -51,7 +58,10 @@ import {
 jest.setTimeout(900_000);
 
 const REPOSITORY_ROOT = resolve(__dirname, '../../../../../..');
-const PARALLEL_KILLS = 4;
+// Each child loads the install graph. Leave room for Jest in small
+// containers while exercising every crash boundary in the same order.
+const memoryLimit = process.constrainedMemory();
+const PARALLEL_KILLS = memoryLimit && memoryLimit <= 5 * 1024 ** 3 ? 1 : 4;
 const INTENT_RECORD = /^pipeline-install-intents\/[0-9a-f-]{36}\.json$/;
 const TEMPORARY = /(^|\/)\.[^/]+\.\d+\.[0-9a-f-]{36}\.tmp$/;
 
@@ -245,11 +255,9 @@ async function observe(dataDir: string): Promise<InstallState> {
   useDataDir(dataDir);
   const id = KILL_FIXTURE.definitionId;
   const stored = getStoredPipelineText(id);
-  const record = (
-    await listPipelinePackageInstalls(
-      join(dataDir, 'pipeline-package-installs.json'),
-    )
-  ).find((row) => row.localPipelineId === id);
+  const record = (await listPipelinePackageInstalls(dataDir)).find(
+    (row) => row.localPipelineId === id,
+  );
   const receipt = await createResourceInstallReceiptsStore(
     KILL_FIXTURE.accountId,
   ).find('pipelines', KILL_FIXTURE.remoteId);

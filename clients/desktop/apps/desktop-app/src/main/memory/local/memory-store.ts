@@ -43,6 +43,7 @@ import {
 } from './store';
 import {
   readUsage,
+  recordBotUsageSoon,
   recordUsage,
   recordUsageSoon,
   seedEntry,
@@ -460,23 +461,26 @@ export const localMemoryStore: LocalMemoryStore = {
   },
   recordUsage: async (scope, fileKeys) => {
     if (scope.scope === 'bot') {
-      const target = await resolveContainedBotScope(scope);
-      const { isBotMemoryAdmitted } = await import('./policy');
-      return recordUsage(target.dir, fileKeys, () =>
-        isBotMemoryAdmitted(scope.botId),
-      );
+      if (!fileKeys.length) return;
+      const { writeBotUsageInDaemon } =
+        await import('../../lib/daemon-memory-bot-usage-route');
+      return writeBotUsageInDaemon(scope, { kind: 'record', fileKeys });
     }
     return recordUsage(dir(scope), fileKeys);
   },
   recordUsageSoon: (scope, fileKeys, deferredKeys) => {
+    if (scope.scope === 'bot')
+      return recordBotUsageSoon(scope, fileKeys, deferredKeys);
     recordUsageSoon(dir(scope), fileKeys, deferredKeys);
   },
   seedUsage: async (scope, fileKey) => {
     if (scope.scope === 'bot') {
-      const target = await resolveContainedBotScope(scope);
-      const { isBotMemoryAdmitted } = await import('./policy');
-      return seedEntry(target.dir, fileKey, () =>
-        isBotMemoryAdmitted(scope.botId),
+      const { writeBotUsageInDaemon } =
+        await import('../../lib/daemon-memory-bot-usage-route');
+      // The note has committed. A failed advisory seed must never prompt
+      // another append. Still refuse a revoked Bot before returning the key.
+      return writeBotUsageInDaemon(scope, { kind: 'seed', fileKey }).catch(() =>
+        assertBotAdmitted(scope),
       );
     }
     return seedEntry(dir(scope), fileKey);

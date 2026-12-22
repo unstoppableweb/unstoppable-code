@@ -17,11 +17,10 @@ import {
   PanelGridSurface,
   type PanelGridSurfaceServices,
 } from '@canopy/ui-app/panel-grid-surface';
-import { LiveShareFollowOwner } from '@canopy/ui-app/sharing';
 import { EmptyStateRow } from '@canopy/ui-shared/components';
+import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import {
   ChatIcon,
-  FileIcon,
   FilesIcon,
   GlobeIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -48,6 +47,7 @@ import {
   liveShareTab,
   openLiveShareLocalFile,
   receiveLiveShareLayout,
+  registerLiveShareFollowHandler,
   restartLiveShareRevisions,
   setLiveShareFollowing,
   useLiveShareFollowStore,
@@ -209,6 +209,11 @@ export function LiveShareFollowGrid({
     const current = useLiveShareFollowStore.getState().latest[grantId];
     if (current) applyLiveShareLayout(grantId, current, size());
   }, [grantId, size]);
+  // The viewer's bar holds the Follow control; it asks here.
+  useEffect(
+    () => registerLiveShareFollowHandler(grantId, follow),
+    [follow, grantId],
+  );
 
   const services = useMemo((): PanelGridSurfaceServices => {
     const tabOf = (panelId: string): LiveShareLayoutTab | undefined =>
@@ -231,11 +236,19 @@ export function LiveShareFollowGrid({
       }
     };
     const icon = (tab: PanelTabModel): ReactNode => {
-      switch (tabOf(tab.panelId)?.kind) {
+      const shown = tabOf(tab.panelId);
+      switch (shown?.kind) {
         case 'chat':
           return <ChatIcon size="sm" aria-hidden="true" />;
         case 'file':
-          return <FileIcon size="sm" aria-hidden="true" />;
+          // The owner's file tabs show the file type's icon (CAN-10739).
+          return (
+            <FileTypeIcon
+              filename={baseName(shown.relativePath)}
+              size="sm"
+              className="shrink-0"
+            />
+          );
         case 'file-explorer':
           return <FilesIcon size="sm" aria-hidden="true" />;
         case 'browser':
@@ -317,9 +330,6 @@ export function LiveShareFollowGrid({
       data-testid="live-share-follow-grid"
       data-following={following ? 'true' : 'false'}
     >
-      {!following && (
-        <LiveShareFollowOwner ownerName={ownerName} onFollow={follow} />
-      )}
       {hasLayout ? (
         <PanelGridSurface
           projectId={LIVE_SHARE_LAYOUT_PROJECT_ID}

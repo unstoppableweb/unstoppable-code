@@ -41,7 +41,10 @@ export interface CopilotImportControls {
   cancel(operationId: string): Promise<void>;
   stop(): void;
 }
-/** Qualification-only controls. Supply commits; only finalize can publish. */
+/**
+ * Import controls for one migration attempt: the qualification channel's and
+ * the sealed seed import's. Supply commits; only finalize can publish.
+ */
 export function createCopilotImportControls(options: {
   state: CopilotPilotState;
   admitted(): boolean;
@@ -298,7 +301,11 @@ export function createCopilotImportControls(options: {
     ): Promise<void> {
       close();
       const before = state.read();
-      if (before.binding) {
+      // A new generation may replace a retired binding; storage refuses the
+      // retired identity, and the state requires its retirement control at the
+      // binding's own pin. The sealed import replaces only one whose put never
+      // landed.
+      if (before.binding && before.binding.phase !== 'retired') {
         const b = binding(context);
         if (
           b.operationId !== context.idempotencyKey ||
@@ -315,11 +322,12 @@ export function createCopilotImportControls(options: {
         before.authority.removal
       )
         return Promise.reject(new Error('Import busy.'));
-      const attempt = state.migration
-        .read()
-        .attempts.find((a) => a.id === context.attemptId);
+      const journal = state.migration.read();
+      const attempt = journal.attempts.find((a) => a.id === context.attemptId);
       if (
         !attempt ||
+        attempt.disposition === 'cancelled' ||
+        journal.head.attemptId !== attempt.id ||
         attempt.epoch !== context.epoch ||
         attempt.identity.generation !== context.generation ||
         state.migration.importKey(attempt.id) !== context.idempotencyKey

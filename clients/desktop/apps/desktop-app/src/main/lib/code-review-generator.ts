@@ -1,4 +1,7 @@
-import { runHelperThroughWorker } from '../helper-runs/helper-runs';
+import {
+  linkHelperAbort,
+  runHelperThroughWorker,
+} from '../helper-runs/helper-runs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import {
@@ -54,6 +57,7 @@ export interface CodeReviewGeneratorBaseOptions {
   modelConfig?: AgentModelConfig;
   thinkingLevel: ThinkingLevel;
   transcriptObserver?: HelperTranscriptObserver;
+  signal?: AbortSignal;
 }
 
 /**
@@ -110,6 +114,7 @@ export interface GenerateReviewAnnotationsResult {
 export async function generateReviewAnnotations(
   options: GenerateReviewAnnotationsOptions,
 ): Promise<GenerateReviewAnnotationsResult> {
+  options.signal?.throwIfAborted();
   const systemPrompt = buildReviewAnnotationsSystemPrompt();
   const userMessage = buildCodeReviewDiagramUserPrompt(options.diffBundleText);
   const invocation = await resolveHelperInvocation(
@@ -118,71 +123,81 @@ export async function generateReviewAnnotations(
     buildHelperRoutingOptions(options),
   );
   try {
+    options.signal?.throwIfAborted();
     return await runHelperThroughWorker({
       kind: 'code_review_annotations',
       model: options.model,
       scope: { workspaceId: options.projectId },
       origin: options.userInitiated === true ? 'client' : 'system',
-      launch: async () => {
-        if (invocation.harness === 'codex') {
-          const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+      ...(options.signal ? { signal: options.signal } : {}),
+      launch: async (workerSignal) => {
+        const abortController = new AbortController();
+        const unlinkAbort = linkHelperAbort(workerSignal, abortController);
+        try {
+          if (invocation.harness === 'codex') {
+            const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+            await seedTranscript(
+              options,
+              systemPrompt,
+              userMessage,
+              combinedPrompt,
+              invocation.providerType,
+            );
+            const result =
+              await runCodexStructuredHelperQuery<ReviewAnnotationSet>({
+                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
+                runner: codexStructuredHelperRunner,
+                repoPath: options.repoPath,
+                model: invocation.sdkModel ?? options.model,
+                systemPrompt,
+                userMessage,
+                combinedPrompt,
+                schema: REVIEW_ANNOTATIONS_JSON_SCHEMA,
+                thinkingLevel: options.thinkingLevel,
+                modelConfig: options.modelConfig,
+                workspaceId: options.projectId,
+                localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+                transcriptObserver: options.transcriptObserver,
+                isResult: isReviewAnnotationSet,
+                abortController,
+                ...(invocation.codexConfig
+                  ? { codexConfigOverride: invocation.codexConfig }
+                  : {}),
+              });
+            return { value: result.value, usage: result.usage };
+          }
+
           await seedTranscript(
             options,
             systemPrompt,
             userMessage,
-            combinedPrompt,
+            userMessage,
             invocation.providerType,
           );
           const result =
-            await runCodexStructuredHelperQuery<ReviewAnnotationSet>({
-              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-              runner: codexStructuredHelperRunner,
+            await runDesktopClaudeStructuredHelperQuery<ReviewAnnotationSet>({
+              spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
               repoPath: options.repoPath,
               model: invocation.sdkModel ?? options.model,
+              provider:
+                invocation.providerType === 'ollama' ? 'ollama' : 'claude',
+              maxTurns: 16,
               systemPrompt,
               userMessage,
-              combinedPrompt,
               schema: REVIEW_ANNOTATIONS_JSON_SCHEMA,
               thinkingLevel: options.thinkingLevel,
-              modelConfig: options.modelConfig,
               workspaceId: options.projectId,
               localMemoryEnabled: await readLocalMemoryEnabledPreference(),
               transcriptObserver: options.transcriptObserver,
               isResult: isReviewAnnotationSet,
-              ...(invocation.codexConfig
-                ? { codexConfigOverride: invocation.codexConfig }
-                : {}),
+              abortController,
+              claudeEnvOverride: invocation.envOverride,
+              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
             });
           return { value: result.value, usage: result.usage };
+        } finally {
+          unlinkAbort();
         }
-
-        await seedTranscript(
-          options,
-          systemPrompt,
-          userMessage,
-          userMessage,
-          invocation.providerType,
-        );
-        const result =
-          await runDesktopClaudeStructuredHelperQuery<ReviewAnnotationSet>({
-            spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
-            repoPath: options.repoPath,
-            model: invocation.sdkModel ?? options.model,
-            provider:
-              invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-            maxTurns: 16,
-            systemPrompt,
-            userMessage,
-            schema: REVIEW_ANNOTATIONS_JSON_SCHEMA,
-            thinkingLevel: options.thinkingLevel,
-            workspaceId: options.projectId,
-            localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-            transcriptObserver: options.transcriptObserver,
-            isResult: isReviewAnnotationSet,
-            claudeEnvOverride: invocation.envOverride,
-            waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-          });
-        return { value: result.value, usage: result.usage };
       },
       usageOf: (r) => r.usage,
     });
@@ -201,6 +216,7 @@ export interface GenerateReviewLogicDiffResult {
 export async function generateReviewLogicDiff(
   options: GenerateReviewLogicDiffOptions,
 ): Promise<GenerateReviewLogicDiffResult> {
+  options.signal?.throwIfAborted();
   const systemPrompt = buildReviewLogicDiffSystemPrompt();
   const userMessage = buildCodeReviewDiagramUserPrompt(options.diffBundleText);
   const invocation = await resolveHelperInvocation(
@@ -209,70 +225,81 @@ export async function generateReviewLogicDiff(
     buildHelperRoutingOptions(options),
   );
   try {
+    options.signal?.throwIfAborted();
     return await runHelperThroughWorker({
       kind: 'code_review_diagram',
       model: options.model,
       scope: { workspaceId: options.projectId },
       origin: options.userInitiated === true ? 'client' : 'system',
-      launch: async () => {
-        if (invocation.harness === 'codex') {
-          const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+      ...(options.signal ? { signal: options.signal } : {}),
+      launch: async (workerSignal) => {
+        const abortController = new AbortController();
+        const unlinkAbort = linkHelperAbort(workerSignal, abortController);
+        try {
+          if (invocation.harness === 'codex') {
+            const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+            await seedTranscript(
+              options,
+              systemPrompt,
+              userMessage,
+              combinedPrompt,
+              invocation.providerType,
+            );
+            const result =
+              await runCodexStructuredHelperQuery<LogicDiffDiagram>({
+                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
+                runner: codexStructuredHelperRunner,
+                repoPath: options.repoPath,
+                model: invocation.sdkModel ?? options.model,
+                systemPrompt,
+                userMessage,
+                combinedPrompt,
+                schema: LOGIC_DIFF_DIAGRAM_JSON_SCHEMA,
+                thinkingLevel: options.thinkingLevel,
+                modelConfig: options.modelConfig,
+                workspaceId: options.projectId,
+                localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+                transcriptObserver: options.transcriptObserver,
+                isResult: isLogicDiffDiagram,
+                abortController,
+                ...(invocation.codexConfig
+                  ? { codexConfigOverride: invocation.codexConfig }
+                  : {}),
+              });
+            return { value: result.value, usage: result.usage };
+          }
+
           await seedTranscript(
             options,
             systemPrompt,
             userMessage,
-            combinedPrompt,
+            userMessage,
             invocation.providerType,
           );
-          const result = await runCodexStructuredHelperQuery<LogicDiffDiagram>({
-            waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-            runner: codexStructuredHelperRunner,
-            repoPath: options.repoPath,
-            model: invocation.sdkModel ?? options.model,
-            systemPrompt,
-            userMessage,
-            combinedPrompt,
-            schema: LOGIC_DIFF_DIAGRAM_JSON_SCHEMA,
-            thinkingLevel: options.thinkingLevel,
-            modelConfig: options.modelConfig,
-            workspaceId: options.projectId,
-            localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-            transcriptObserver: options.transcriptObserver,
-            isResult: isLogicDiffDiagram,
-            ...(invocation.codexConfig
-              ? { codexConfigOverride: invocation.codexConfig }
-              : {}),
-          });
+          const result =
+            await runDesktopClaudeStructuredHelperQuery<LogicDiffDiagram>({
+              spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
+              repoPath: options.repoPath,
+              model: invocation.sdkModel ?? options.model,
+              provider:
+                invocation.providerType === 'ollama' ? 'ollama' : 'claude',
+              maxTurns: 50,
+              systemPrompt,
+              userMessage,
+              schema: LOGIC_DIFF_DIAGRAM_JSON_SCHEMA,
+              thinkingLevel: options.thinkingLevel,
+              workspaceId: options.projectId,
+              localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+              transcriptObserver: options.transcriptObserver,
+              isResult: isLogicDiffDiagram,
+              abortController,
+              claudeEnvOverride: invocation.envOverride,
+              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
+            });
           return { value: result.value, usage: result.usage };
+        } finally {
+          unlinkAbort();
         }
-
-        await seedTranscript(
-          options,
-          systemPrompt,
-          userMessage,
-          userMessage,
-          invocation.providerType,
-        );
-        const result =
-          await runDesktopClaudeStructuredHelperQuery<LogicDiffDiagram>({
-            spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
-            repoPath: options.repoPath,
-            model: invocation.sdkModel ?? options.model,
-            provider:
-              invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-            maxTurns: 50,
-            systemPrompt,
-            userMessage,
-            schema: LOGIC_DIFF_DIAGRAM_JSON_SCHEMA,
-            thinkingLevel: options.thinkingLevel,
-            workspaceId: options.projectId,
-            localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-            transcriptObserver: options.transcriptObserver,
-            isResult: isLogicDiffDiagram,
-            claudeEnvOverride: invocation.envOverride,
-            waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-          });
-        return { value: result.value, usage: result.usage };
       },
       usageOf: (r) => r.usage,
     });
@@ -291,6 +318,7 @@ export interface GenerateReviewDataModelDiffResult {
 export async function generateReviewDataModelDiff(
   options: GenerateReviewDataModelDiffOptions,
 ): Promise<GenerateReviewDataModelDiffResult> {
+  options.signal?.throwIfAborted();
   const systemPrompt = buildReviewDataModelDiffSystemPrompt();
   const userMessage = buildCodeReviewDiagramUserPrompt(options.diffBundleText);
   const invocation = await resolveHelperInvocation(
@@ -299,73 +327,85 @@ export async function generateReviewDataModelDiff(
     buildHelperRoutingOptions(options),
   );
   try {
+    options.signal?.throwIfAborted();
     return await runHelperThroughWorker({
       kind: 'code_review_diagram',
       model: options.model,
       scope: { workspaceId: options.projectId },
       origin: options.userInitiated === true ? 'client' : 'system',
-      launch: async () => {
-        if (invocation.harness === 'codex') {
-          const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+      ...(options.signal ? { signal: options.signal } : {}),
+      launch: async (workerSignal) => {
+        const abortController = new AbortController();
+        const unlinkAbort = linkHelperAbort(workerSignal, abortController);
+        try {
+          if (invocation.harness === 'codex') {
+            const combinedPrompt = `${systemPrompt}\n\n${userMessage}`;
+            await seedTranscript(
+              options,
+              systemPrompt,
+              userMessage,
+              combinedPrompt,
+              invocation.providerType,
+            );
+            const result =
+              await runCodexStructuredHelperQuery<DataModelDiffGenerationResult>(
+                {
+                  waitForQuotaRecovery: invocation.waitForQuotaRecovery,
+                  runner: codexStructuredHelperRunner,
+                  repoPath: options.repoPath,
+                  model: invocation.sdkModel ?? options.model,
+                  systemPrompt,
+                  userMessage,
+                  combinedPrompt,
+                  schema: DATA_MODEL_DIFF_GENERATION_JSON_SCHEMA,
+                  thinkingLevel: options.thinkingLevel,
+                  modelConfig: options.modelConfig,
+                  workspaceId: options.projectId,
+                  localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+                  transcriptObserver: options.transcriptObserver,
+                  isResult: isDataModelDiffGenerationResult,
+                  abortController,
+                  ...(invocation.codexConfig
+                    ? { codexConfigOverride: invocation.codexConfig }
+                    : {}),
+                },
+              );
+            return { value: result.value, usage: result.usage };
+          }
+
           await seedTranscript(
             options,
             systemPrompt,
             userMessage,
-            combinedPrompt,
+            userMessage,
             invocation.providerType,
           );
           const result =
-            await runCodexStructuredHelperQuery<DataModelDiffGenerationResult>({
-              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-              runner: codexStructuredHelperRunner,
-              repoPath: options.repoPath,
-              model: invocation.sdkModel ?? options.model,
-              systemPrompt,
-              userMessage,
-              combinedPrompt,
-              schema: DATA_MODEL_DIFF_GENERATION_JSON_SCHEMA,
-              thinkingLevel: options.thinkingLevel,
-              modelConfig: options.modelConfig,
-              workspaceId: options.projectId,
-              localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-              transcriptObserver: options.transcriptObserver,
-              isResult: isDataModelDiffGenerationResult,
-              ...(invocation.codexConfig
-                ? { codexConfigOverride: invocation.codexConfig }
-                : {}),
-            });
+            await runDesktopClaudeStructuredHelperQuery<DataModelDiffGenerationResult>(
+              {
+                spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
+                repoPath: options.repoPath,
+                model: invocation.sdkModel ?? options.model,
+                provider:
+                  invocation.providerType === 'ollama' ? 'ollama' : 'claude',
+                maxTurns: 50,
+                systemPrompt,
+                userMessage,
+                schema: DATA_MODEL_DIFF_GENERATION_JSON_SCHEMA,
+                thinkingLevel: options.thinkingLevel,
+                workspaceId: options.projectId,
+                localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+                transcriptObserver: options.transcriptObserver,
+                isResult: isDataModelDiffGenerationResult,
+                abortController,
+                claudeEnvOverride: invocation.envOverride,
+                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
+              },
+            );
           return { value: result.value, usage: result.usage };
+        } finally {
+          unlinkAbort();
         }
-
-        await seedTranscript(
-          options,
-          systemPrompt,
-          userMessage,
-          userMessage,
-          invocation.providerType,
-        );
-        const result =
-          await runDesktopClaudeStructuredHelperQuery<DataModelDiffGenerationResult>(
-            {
-              spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
-              repoPath: options.repoPath,
-              model: invocation.sdkModel ?? options.model,
-              provider:
-                invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-              maxTurns: 50,
-              systemPrompt,
-              userMessage,
-              schema: DATA_MODEL_DIFF_GENERATION_JSON_SCHEMA,
-              thinkingLevel: options.thinkingLevel,
-              workspaceId: options.projectId,
-              localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-              transcriptObserver: options.transcriptObserver,
-              isResult: isDataModelDiffGenerationResult,
-              claudeEnvOverride: invocation.envOverride,
-              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-            },
-          );
-        return { value: result.value, usage: result.usage };
       },
       usageOf: (r) => r.usage,
     });

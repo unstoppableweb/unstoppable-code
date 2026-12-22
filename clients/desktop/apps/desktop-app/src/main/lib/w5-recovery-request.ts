@@ -202,23 +202,6 @@ export async function consumeW5RecoveryRequest(
   return { version: 1, createdAt: value.createdAt };
 }
 
-/** Exclusive create: a second click never overwrites an earlier launch's intent. */
-export async function writeW5RecoveryRequest(
-  dataRoot: string,
-  now = Date.now(),
-): Promise<void> {
-  if (!Number.isSafeInteger(now) || now <= 0) refuse('invalid-request');
-  await requirePrivateW5RecoveryRuntime(dataRoot);
-  const file = await open(w5RecoveryRequestPath(dataRoot), 'wx', 0o600);
-  try {
-    await file.writeFile(`${JSON.stringify({ version: 1, createdAt: now })}\n`);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-  await syncDirectory(join(dataRoot, 'runtime'));
-}
-
 // One full re-verify covers a descriptor replaced mid-read; a second
 // replacement (or a stable unverifiable file) refuses.
 const WINDOWS_DESCRIPTOR_READ_ATTEMPTS = 2;

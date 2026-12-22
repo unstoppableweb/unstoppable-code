@@ -1,27 +1,20 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { type CanopyQueryOptions } from '@canopy/core-runtime';
-import {
-  WORKER_AGENT_GRANTS,
-  type CanopyCallerDescriptor,
-  type WorkerAgentUsageLimitsGetParams,
-} from '@canopy/protocol/canopy-core';
 import type { UsageLimitsSnapshot } from '@canopy/protocol/provider-usage';
 import { RemoteControlProviderUsageLimitsGetPayloadSchema } from '@canopy/protocol/remote-control/shell';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { getUsageLimitsDaemonRoute } from '../agent-providers/daemon-usage-limits-route';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 
 interface ProviderUsageLimitsIpcRuntime {
-  dispatcher: DesktopCanopyDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
 }
 
 /**
- * `provider-usage:limits-get` is a compatibility projection of the passive
- * worker query. Resolve the invoking surface for every call, then let this
- * trusted main-process adapter delegate only the usage-read grant as core.
+ * `provider-usage:limits-get` is served by core-daemon
+ * (`worker.agent.usageLimits.get`, CAN-9909) on darwin, linux and win32 from
+ * Electron main's passive published snapshot, with no in-process fallback.
+ * Resolve the invoking surface for every call before routing.
  */
 export function registerProviderUsageLimitsHandlers(
   runtime: ProviderUsageLimitsIpcRuntime,
@@ -47,23 +40,9 @@ export function registerProviderUsageLimitsHandlers(
         });
       }
 
-      const surfaceCaller: CanopyCallerDescriptor =
-        runtime.resolveCaller(event);
-      const caller: CanopyCallerDescriptor = {
-        ...surfaceCaller,
-        principalId: 'core',
-        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-        grants: [WORKER_AGENT_GRANTS.usageRead],
-      };
-      const params: WorkerAgentUsageLimitsGetParams = {
-        scope: { authorityId: LOCAL_DESKTOP_AUTHORITY_ID },
-      };
-      const options: CanopyQueryOptions = { caller };
-      return runtime.dispatcher.query(
-        'worker.agent.usageLimits.get',
-        params,
-        options,
-      );
+      // Admits only tracked desktop windows and authorized bridge senders.
+      runtime.resolveCaller(event);
+      return getUsageLimitsDaemonRoute().get();
     },
   );
 }

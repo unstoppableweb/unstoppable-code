@@ -32,7 +32,7 @@ import {
   resumeCommittedImportIntent,
   type CommittedImportReceiptPayload,
 } from '../pipelines/pipeline-install-intents';
-import { readUserPipelineLocalRunOwner } from '../pipelines/pipeline-owner-policy';
+import { readUserPipelineMetadata } from '../pipelines/pipeline-local-metadata-store';
 import { WorkflowChatScopeOwnerChangedError } from './workflow-scope-resolution';
 
 const MAX_DRAFT_KEY_LENGTH = 128;
@@ -281,9 +281,9 @@ async function readVerifiedStagedSave(
       lookup.receipt.definitionId !== expectedDefinitionId) ||
     lookup.receipt.checksum === undefined ||
     lookup.receipt.enabled === undefined ||
-    !replays.isReceiptStored(operation, staged.callerKey) ||
-    readUserPipelineLocalRunOwner(lookup.receipt.definitionId) !==
-      serializeWorkspaceContext(draft.owner)
+    (await readUserPipelineMetadata(lookup.receipt.definitionId, 'ownership'))
+      ?.owner !== serializeWorkspaceContext(draft.owner) ||
+    !replays.isReceiptStored(operation, staged.callerKey)
   )
     return null;
   const { definitionId } = lookup.receipt;

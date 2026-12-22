@@ -89,6 +89,7 @@ import {
   AgentSentRunsContextProvider,
   StreamingTranscript,
   agentSentRuns,
+  queuedEntryMoves,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
@@ -4334,6 +4335,55 @@ export function ChatMessageList({
   // place, as in the transcript queue.
   // Inside a chat the queue is the Queued tab of the composer's work
   // drawer: it renders into the tab's panel while that tab is open.
+  const moveHostQueuedEntry = async (
+    entryId: string,
+    beforeEntryId: string | null,
+    callerReportsFailure: boolean,
+  ): Promise<void> => {
+    if (!worktreeTarget) {
+      if (callerReportsFailure) throw new Error('The queue changed.');
+      return;
+    }
+    // A paired computer's row moves there (CAN-8532).
+    if (isPairedScope) {
+      return runPairedQueueAction(
+        worktreeTarget,
+        chatId,
+        { kind: 'move', entryId, beforeEntryId },
+        callerReportsFailure,
+      );
+    }
+    const result = await useChatStore.getState().dispatchChatCommand(
+      worktreeTarget,
+      {
+        type: 'chat.move_queued_message',
+        chatId,
+        queuedMessageId: entryId,
+        beforeQueuedMessageId: beforeEntryId,
+      },
+      { callerReportsFailure },
+    );
+    if (result !== 'accepted' && callerReportsFailure) {
+      throw new Error('The queue changed.');
+    }
+  };
+  const visibleQueuedBubbles = compactQueue
+    ? []
+    : queuedMessages.flatMap((message, index) =>
+        editingQueuedMessageIndex === index ? [] : [{ message, index }],
+      );
+  const bubbleQueueEditing =
+    anyQueuedEditOpen ||
+    visibleQueuedBubbles.some(({ message }) => message.editLocked === true);
+  const bubbleKeys = visibleQueuedBubbles.map(({ message }) =>
+    getQueuedMessageKey(message),
+  );
+  const bubbleByKey = new Map(
+    visibleQueuedBubbles.map(({ message }) => [
+      getQueuedMessageKey(message),
+      message,
+    ]),
+  );
   const inDrawer = composerWorkDrawer !== null;
   const compactQueueStack =
     compactRows.length > 0 ? (
@@ -4352,30 +4402,7 @@ export function ChatMessageList({
                     : compactRowById.get(beforeId)?.message.hostQueueEntryId;
                 if (!entryId || beforeEntryId === undefined)
                   throw new Error('The queue changed.');
-                // A paired computer's row moves there (CAN-8532).
-                if (isPairedScope)
-                  // The stack shows a refusal as its own failure.
-                  return runPairedQueueAction(
-                    worktreeTarget,
-                    chatId,
-                    { kind: 'move', entryId, beforeEntryId },
-                    true,
-                  );
-                const result = await useChatStore
-                  .getState()
-                  .dispatchChatCommand(
-                    worktreeTarget,
-                    {
-                      type: 'chat.move_queued_message',
-                      chatId,
-                      queuedMessageId: entryId,
-                      beforeQueuedMessageId: beforeEntryId,
-                    },
-                    // The queue list reports the move it couldn't make.
-                    { callerReportsFailure: true },
-                  );
-                if (result !== 'accepted')
-                  throw new Error('The queue changed.');
+                return moveHostQueuedEntry(entryId, beforeEntryId, true);
               }
             : undefined
         }
@@ -4752,15 +4779,39 @@ export function ChatMessageList({
                   worktreeTarget={worktreeTarget}
                   chatId={chatId}
                 />
-                {queuedMessages.map((message, i) => {
-                  if (compactQueue) return null;
-                  // The message being edited steps out of the queue: its editor
-                  // takes the composer's place (CAN-3607).
-                  if (editingQueuedMessageIndex === i) return null;
+                {visibleQueuedBubbles.map(({ message, index: i }, pos) => {
                   const creditHeld = isCreditHeldQueuedMessage(message);
                   const forceAction = creditHeld
                     ? undefined
                     : queuedRowForceAction(message, localTurn);
+                  const moves =
+                    canArrangeQueue && worktreeTarget && !bubbleQueueEditing
+                      ? queuedEntryMoves(bubbleKeys, pos, (key) => {
+                          const row = bubbleByKey.get(key);
+                          return (
+                            row === undefined ||
+                            row.pendingSend === true ||
+                            !row.hostQueueEntryId
+                          );
+                        })
+                      : {
+                          moveUpBeforeId: undefined,
+                          moveDownBeforeId: undefined,
+                        };
+                  const moveBubble = (
+                    beforeKey: string | null | undefined,
+                  ): (() => void) | undefined => {
+                    const entryId = message.hostQueueEntryId;
+                    if (!entryId || beforeKey === undefined) return undefined;
+                    const beforeEntryId =
+                      beforeKey === null
+                        ? null
+                        : bubbleByKey.get(beforeKey)?.hostQueueEntryId;
+                    if (beforeEntryId === undefined) return undefined;
+                    return (): void => {
+                      void moveHostQueuedEntry(entryId, beforeEntryId, false);
+                    };
+                  };
                   return (
                     <QueuedMessageBubble
                       key={`bubble-${getQueuedMessageKey(message)}`}
@@ -4768,6 +4819,8 @@ export function ChatMessageList({
                       settingsHeld={message.restartHeldChanges}
                       message={message}
                       index={i}
+                      onMoveUp={moveBubble(moves.moveUpBeforeId)}
+                      onMoveDown={moveBubble(moves.moveDownBeforeId)}
                       onClear={onClearQueuedMessage}
                       turnPhase={queuedRowTurnPhase(message, localTurn)}
                       onForce={

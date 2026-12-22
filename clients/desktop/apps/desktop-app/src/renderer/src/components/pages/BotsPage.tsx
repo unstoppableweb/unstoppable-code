@@ -2,15 +2,15 @@ import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   useBotArchive,
+  newBotAvailable,
   useBotArchiveRequest,
-  useNewBotDialog,
   useSharedBotsSnapshot,
   type BotArchiveControls,
 } from '@canopy/app-state/bots';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   BotsListPage,
-  NewBotDialog,
+  type BotFactsSlot,
   type BotArchiveStopSharing,
   type BotsListProject,
 } from '@canopy/ui-app/bots';
@@ -18,31 +18,40 @@ import { EMPTY_WORKFLOW_LIBRARY_FILTERS } from '@canopy/ui-app/workflows';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotWorkflowCounts } from '@/hooks/useBotWorkflowCounts';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { useLiveShareViewerStore } from '@/live-share/live-share-viewer-store';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
 import { useBotShareRead } from '@/components/bots/useBotShareRead';
 import { PageContent } from '../shared/PageContent';
 import { PageTitlebar } from '../shared/PageTitlebar';
-import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
+import {
+  startNewBotDraft,
+  startNewBotDraftFromTemplate,
+  useNewBotSetupActive,
+} from '@/stores/newBotSetupStore';
 import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
-import { startNewBotDraft } from '@/stores/newBotSetupStore';
+import { DesktopBotFacts } from '@/components/bots/DesktopBotFacts';
+import { useDesktopBotsScope } from '@/components/bots/useDesktopBotsScope';
+import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
 
 /** Clears a sidebar row's Archive request once the list has read it. */
 const clearArchiveRequest = (): void =>
   useBotsListFocusStore.getState().requestArchive(null);
 
 /**
- * The desktop Bots list (BOTS-08): every Bot in the registry, grouped into
- * the default Bot, global Bots and Bots pinned to projects in the current
- * context. Reachable only while the Bots Labs experiment is on (the page
- * gate). The default Bot opens the Orchestrator as its sidebar row does;
+ * The desktop Bots list (BOTS-08): every Bot in the registry as one table,
+ * with each Bot's setup facts read as its empty chat reads them. Reachable
+ * only while the Bots Labs experiment is on (the page gate). The default
+ * Bot opens the Orchestrator as its sidebar row does;
  * an active custom Bot opens its Primary chat in the same Bot renderer
- * (BOTS-09). New Bot (BOTS-26) opens the dialog here and opens the Bot once
- * created.
+ * (BOTS-09). New Bot opens the conversational setup (CAN-10611).
  */
 export function BotsPage(): JSX.Element {
-  const snapshot = useSharedBotsSnapshot();
+  // CAN-10683: the Bots of the selected context, pins read in each scope.
+  const { snapshot, filter: scope } = useDesktopBotsScope(
+    useSharedBotsSnapshot(),
+  );
   const { projectsInContext } = useAutomationScope();
   const projects = useMemo(
     (): BotsListProject[] =>
@@ -53,6 +62,7 @@ export function BotsPage(): JSX.Element {
     [projectsInContext],
   );
   const focusBotId = useBotsListFocusStore((state) => state.focusBotId);
+  const focusRequest = useBotsListFocusStore((state) => state.focusRequest);
   // The focus marks the Bot a sidebar row opened the list for, once.
   useEffect(() => (): void => useBotsListFocusStore.getState().focus(null), []);
   const client = useOptionalCanopyClient();
@@ -106,16 +116,35 @@ export function BotsPage(): JSX.Element {
       .setLibraryFilters({ ...EMPTY_WORKFLOW_LIBRARY_FILTERS, bot: botId });
     useNavigationStore.getState().navigate('workflows-library');
   }, []);
-  const templates = useDesktopNewBotTemplates();
-  // The new Bot opens at once, before this window's snapshot lists it.
-  const newBot = useNewBotDialog(
+  const { templates } = useDesktopNewBotTemplates();
+  // Pins name every project the window knows, as the Bot's empty chat does.
+  const { all: pinProjects } = useBotPinProjects();
+  const withFacts = useCallback<BotFactsSlot>(
+    (bot, isDefault, render) => (
+      <DesktopBotFacts
+        bot={bot}
+        isDefault={isDefault}
+        projects={pinProjects}
+        render={render}
+      />
+    ),
+    [pinProjects],
+  );
+
+  // App keeps pages mounted, hidden, under the docked Orchestrator, the New
+  // Bot setup and a live share; the list's in-page views take Escape only
+  // while shown.
+  const orchestratorDocked = useAppAdvisorStore(
+    (state) => state.open && state.layout === 'docked',
+  );
+  const setupShown = useNewBotSetupActive();
+  const liveShareOpen = useLiveShareViewerStore(
+    (state) => state.openGrantId !== null,
+  );
+  const active = !orchestratorDocked && !setupShown && !liveShareOpen;
+  const canCreate = newBotAvailable(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
-    {
-      onCreated: (bot) =>
-        useAppAdvisorStore.getState().openBot(bot.botId, { docked: true }),
-      onCreatedFromTemplate: templates.onCreatedFromTemplate,
-    },
   );
   return (
     <section
@@ -127,22 +156,24 @@ export function BotsPage(): JSX.Element {
         <BotsListPage
           snapshot={snapshot}
           projects={projects}
+          {...(scope === undefined ? {} : { scope })}
           onOpenBot={onOpenBot}
           canOpenBot={canOpenBot}
           focusBotId={focusBotId}
+          focusRequest={focusRequest}
           archive={archiveWithShare}
           {...(archiveStopSharing === undefined ? {} : { archiveStopSharing })}
           workflowCounts={workflowCounts}
           onOpenBotWorkflows={onOpenBotWorkflows}
-          // New Bot opens the conversational setup (CAN-10617); the dialog
-          // stays, opened by nothing, until CAN-10611's B7 removes it.
-          {...(newBot.available ? { onNewBot: startNewBotDraft } : {})}
-        />
-        <NewBotDialog
-          dialog={newBot}
-          projects={projects}
-          generateAvatar={generateDesktopBotAvatar}
-          showSuggestedTriggers={templates.showSuggestedTriggers}
+          withFacts={withFacts}
+          active={active}
+          {...(canCreate
+            ? {
+                onNewBot: startNewBotDraft,
+                templates,
+                onPickTemplate: startNewBotDraftFromTemplate,
+              }
+            : {})}
         />
       </PageContent>
     </section>

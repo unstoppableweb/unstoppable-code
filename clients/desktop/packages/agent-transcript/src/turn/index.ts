@@ -54,6 +54,13 @@ export interface ChatTurnState {
   lastEnded?: ChatTurnRecord;
   /** Last 32 settled ids, oldest first. */
   endedTurnIds: string[];
+  /**
+   * The inputs of the last 32 settled turns that had any, oldest first, kept
+   * so a wake-up or background task one of them started can still be placed
+   * after a later turn ends (Bot mode origins, CAN-10162). Absent in state
+   * saved before it was kept.
+   */
+  endedTurnInputs?: ReadonlyArray<readonly [string, readonly string[]]>;
   background: ChatTurnBackground;
   /** Provider scope sequences plus the independent host pause counter in `host`. */
   cursors: Record<string, number>;
@@ -136,7 +143,13 @@ type ChatTurnReduction = {
 };
 
 const MAX_ENDED_TURN_IDS = 32;
-const MAX_INPUT_IDS = 64;
+const MAX_ENDED_TURN_INPUTS = 32;
+/**
+ * Inputs a turn record keeps. A full list may have dropped later inputs, so
+ * a reader can't place the turn by them alone.
+ */
+export const CHAT_TURN_MAX_INPUT_IDS = 64;
+const MAX_INPUT_IDS = CHAT_TURN_MAX_INPUT_IDS;
 const MAX_TASK_STARTERS = 64;
 // Reducer and persistence share this bound so reachable collections always hydrate.
 const MAX_TURN_COLLECTION_ITEMS = 4_096;
@@ -153,6 +166,30 @@ function decidingTurnId(
     (record.inputIds?.length ?? 0) > 0
     ? record.id
     : record.startedByTurnId;
+}
+
+/** A turn's own inputs, in order: its input ids, or its one user message. */
+function turnInputIds(record: ChatTurnRecord): string[] {
+  return (
+    mergeInputIds(
+      record.inputIds ??
+        (record.userMessageId === undefined ? [] : [record.userMessageId]),
+      [],
+    ) ?? []
+  );
+}
+
+/** `inputs` with `record`'s own appended when it had any, newest last. */
+function withEndedTurnInputs(
+  inputs: ChatTurnState['endedTurnInputs'],
+  record: ChatTurnRecord,
+): ChatTurnState['endedTurnInputs'] {
+  const own = turnInputIds(record);
+  if (own.length === 0) return inputs;
+  return [
+    ...(inputs ?? []).filter(([id]) => id !== record.id),
+    [record.id, own] as const,
+  ].slice(-MAX_ENDED_TURN_INPUTS);
 }
 
 function taskStarterMap(state: ChatTurnState): Map<string, string | undefined> {
@@ -381,6 +418,9 @@ function finalizeCurrentTurn(
       lastEnded: ended,
       endedTurnIds: [...state.endedTurnIds, current.id].slice(
         -MAX_ENDED_TURN_IDS,
+      ),
+      ...optionalEndedTurnInputs(
+        withEndedTurnInputs(state.endedTurnInputs, ended),
       ),
     },
     effects,
@@ -791,6 +831,18 @@ function copyTurnRecord(record: ChatTurnRecord): ChatTurnRecord {
   };
 }
 
+function optionalEndedTurnInputs(
+  inputs: ChatTurnState['endedTurnInputs'],
+): Pick<ChatTurnState, 'endedTurnInputs'> {
+  return inputs === undefined || inputs.length === 0
+    ? {}
+    : {
+        endedTurnInputs: inputs.map(
+          ([id, inputIds]) => [id, [...inputIds]] as const,
+        ),
+      };
+}
+
 export function serializeChatTurnState(
   state: ChatTurnState,
 ): PersistedChatTurnState {
@@ -805,6 +857,7 @@ export function serializeChatTurnState(
       ? {}
       : { lastEnded: copyTurnRecord(state.lastEnded) }),
     endedTurnIds: [...state.endedTurnIds],
+    ...optionalEndedTurnInputs(state.endedTurnInputs),
     background: {
       native: state.background.native.map((task) => ({
         id: task.id,
@@ -1007,6 +1060,39 @@ function parseChatTurnBackground(
   return { native, managed: { live, queued } };
 }
 
+/**
+ * Saved ended-turn inputs, or undefined when absent or malformed: the reader
+ * then can't place what those turns started, as before they were kept.
+ */
+function parseEndedTurnInputs(
+  value: unknown,
+): ChatTurnState['endedTurnInputs'] {
+  if (!isUnknownArray(value) || value.length > MAX_ENDED_TURN_INPUTS)
+    return undefined;
+  const inputs: Array<readonly [string, readonly string[]]> = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!isUnknownArray(entry) || entry.length !== 2) return undefined;
+    const [id, ids] = entry;
+    if (
+      !isString(id) ||
+      seen.has(id) ||
+      !isUnknownArray(ids) ||
+      ids.length === 0 ||
+      ids.length > MAX_INPUT_IDS
+    )
+      return undefined;
+    const inputIds: string[] = [];
+    for (const inputId of ids) {
+      if (!isString(inputId)) return undefined;
+      inputIds.push(inputId);
+    }
+    seen.add(id);
+    inputs.push([id, inputIds]);
+  }
+  return inputs;
+}
+
 export function hydrateChatTurnState(
   value: unknown,
 ): ChatTurnState | undefined {
@@ -1094,6 +1180,7 @@ export function hydrateChatTurnState(
     ...(current === undefined ? {} : { current }),
     ...(lastEnded === undefined ? {} : { lastEnded }),
     endedTurnIds,
+    ...optionalEndedTurnInputs(parseEndedTurnInputs(value.endedTurnInputs)),
     background,
     cursors: {},
   };

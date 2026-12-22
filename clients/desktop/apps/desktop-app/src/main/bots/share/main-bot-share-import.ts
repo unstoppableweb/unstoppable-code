@@ -4,7 +4,7 @@
  * installer (CAN-9774) and Bot settings behind `import-shared-bot.ts`.
  * Loaded on first use, off the startup path.
  */
-import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots';
+import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots/registry-store';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { SharedBotSource } from '@canopy/protocol/bots/share-desktop';
@@ -354,25 +354,19 @@ export const sharedWorkflowStores: SharedBotImportDependencies['workflowRoutines
     hasRoutine: async (key) =>
       (await findSharedBotRoutine(key)).routine !== undefined,
     readPipeline: async (pipelineId) => {
-      const [
-        { getStoredPipelineBySource },
-        { isPipelineLocalMetadataReadable, readPipelineLocalMetadata },
-      ] = await Promise.all([
-        import('../../pipelines/pipeline-service'),
-        import('../../pipelines/pipeline-local-metadata-store'),
-      ]);
+      const [{ getStoredPipelineBySource }, { readUserPipelineMetadata }] =
+        await Promise.all([
+          import('../../pipelines/pipeline-service'),
+          import('../../pipelines/pipeline-local-metadata-store'),
+        ]);
       // Owners that can't be read are no answer: never read as another owner.
-      if (!isPipelineLocalMetadataReadable())
-        throw new Error('Workflow owners are unreadable.');
+      const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+      if (!metadata) throw new Error('Workflow owners are unreadable.');
       const stored = getStoredPipelineBySource('user', pipelineId);
       if (!stored.success || !stored.data) return null;
       return {
         rawContent: stored.data.rawContent,
-        owner: readPipelineLocalMetadata({
-          type: 'stored',
-          source: 'user',
-          value: pipelineId,
-        }).owner,
+        owner: metadata.owner,
       };
     },
     savePipeline: async ({ pipelineId, name, rawContent }) => {
@@ -418,13 +412,13 @@ export async function claimSharedWorkflow(
 ): Promise<void> {
   // Asked only once the routine exists: not finding it is no outcome.
   if (routine === undefined) throw new Error('No shared routine to claim.');
-  const { claimPipelineForSchedule, pipelineClaimSettled } =
+  const { claimPipelineForSchedule } =
     await import('../../automations/workflow-schedules');
   // A marker write that didn't read back is no outcome: the next attempt
   // claims again. The rule's own exclusions finish without one.
   if (
-    !(await claimPipelineForSchedule(activities, routine, pipelineId)) &&
-    !pipelineClaimSettled(activities, routine, pipelineId)
+    (await claimPipelineForSchedule(activities, routine, pipelineId)) ===
+    'failed'
   )
     throw new Error("The routine's claim on its workflow wasn't recorded.");
 }

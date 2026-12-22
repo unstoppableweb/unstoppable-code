@@ -17,6 +17,7 @@ import {
   type OperationRecovery,
   type OperationServicePort,
 } from '../operations/service';
+import type { HookQueueChatEditSync } from './hook-queue-chat-controls';
 import {
   type HookQueuePayloadStore,
   type HookQueueKind,
@@ -68,6 +69,11 @@ export interface HookQueueHost {
   ): Promise<HookQueueReconciliation>;
   cancel(entry: HookQueueEntryRef): Promise<void>;
   cancelled?(entry: HookQueueEntryRef): void;
+  forceStart?(entry: HookQueueEntryRef): Promise<{ forced: boolean }>;
+  syncChatEdit?(
+    entry: HookQueueEntryRef,
+    update: HookQueueChatEditSync,
+  ): boolean;
 }
 interface PendingRecovery {
   operation: OperationRecord;
@@ -100,6 +106,35 @@ function receipt(
       .update(String(actionIndex))
       .digest('hex'),
   };
+}
+/**
+ * CAN-9910 W623: whether the ledger still holds a saved pipeline queue file's
+ * entry as queued. A file outlives its entry between the operation's end and
+ * the payload removal (or across a crash), so the queued list asks this
+ * instead of trusting the file alone. An id the ledger would refuse is not
+ * waiting.
+ */
+export async function isQueuedHookPipelineWaiting(
+  operations: Pick<OperationServicePort, 'lookupReceipt'>,
+  entry: {
+    readonly queueId: string;
+    readonly runOperationId: string;
+    readonly actionIndex: number;
+  },
+): Promise<boolean> {
+  let key: OperationReceiptInput;
+  try {
+    key = receipt(
+      'pipeline',
+      entry.queueId,
+      entry.runOperationId,
+      entry.actionIndex,
+    );
+  } catch {
+    return false;
+  }
+  const found = await operations.lookupReceipt(KINDS.pipeline, key);
+  return found.status === 'in-progress' && found.operation.status === 'queued';
 }
 function kindOf(operation: OperationRecord): HookQueueKind {
   return operation.kind === KINDS.chat ? 'chat' : 'pipeline';
@@ -217,6 +252,11 @@ export class HookQueue {
     return this.withQueueLock(request.queueId, () =>
       this.enqueueSerial(request),
     );
+  }
+
+  /** Serializes a queue entry mutation with enqueue and sweep for the same `queueId`. */
+  runSerialized<T>(queueId: string, work: () => Promise<T>): Promise<T> {
+    return this.withQueueLock(queueId, work);
   }
 
   private withQueueLock<T>(

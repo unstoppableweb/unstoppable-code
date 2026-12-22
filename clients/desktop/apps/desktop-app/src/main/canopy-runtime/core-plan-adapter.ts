@@ -31,6 +31,7 @@ import {
   scanDetectedPlansOnDaemon,
   updateDetectedPlanOnDaemon,
 } from '../lib/daemon-plan-detected-write-route';
+import { generatePlanDiagramsInDaemon } from '../lib/daemon-plan-diagram-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
@@ -198,17 +199,28 @@ function namesEveryKind(kinds: readonly string[]): boolean {
   return PLAN_DIAGRAM_KINDS.every((kind) => kinds.includes(kind));
 }
 
-export function createCorePlanAdapter({
-  operations = desktopPlanOperations,
-  publish = publishDispatchedPlanChange,
-  diagrams = desktopPlanDiagrams,
-  detectedWrites = {
-    scan: scanDetectedPlansOnDaemon,
-    update: updateDetectedPlanOnDaemon,
-  },
-  lateReconcileDelaysMs = LATE_RECONCILE_DELAYS_MS,
-  reconcileReadTimeoutMs = RECONCILE_READ_TIMEOUT_MS,
-}: CorePlanAdapterOptions = {}): CorePlanAdapter {
+export function createCorePlanAdapter(
+  options: CorePlanAdapterOptions = {},
+): CorePlanAdapter {
+  const {
+    operations = desktopPlanOperations,
+    publish = publishDispatchedPlanChange,
+    diagrams = desktopPlanDiagrams,
+    detectedWrites = {
+      scan: scanDetectedPlansOnDaemon,
+      update: updateDetectedPlanOnDaemon,
+    },
+    lateReconcileDelaysMs = LATE_RECONCILE_DELAYS_MS,
+    reconcileReadTimeoutMs = RECONCILE_READ_TIMEOUT_MS,
+  } = options;
+  // Production (default ports) routes local desktop window diagram generation
+  // requests through core-daemon on macOS, Linux, and Windows (CAN-9910).
+  // Tests injecting custom ports run them directly.
+  const useDaemonDiagramRoute =
+    options.operations === undefined &&
+    options.publish === undefined &&
+    options.diagrams === undefined &&
+    options.detectedWrites === undefined;
   // A repeat under the same caller and key answers the first outcome without
   // writing again; a failed attempt may be retried under its key.
   const forget = (): boolean => true;
@@ -580,53 +592,61 @@ export function createCorePlanAdapter({
           else await announce(params.scope, updated.detected, since);
           return updated;
         }),
-      'core.plan.diagram.generate': (params, context) =>
-        diagramRequests.run(context, params, async () => {
-          if (params.kinds !== undefined && !namesEveryKind(params.kinds))
-            throw new CanopyOperationError({
-              kind: 'invalid_argument',
-              message:
-                'Diagrams are generated for every kind a plan qualifies for; a subset of kinds is not served yet.',
-              retry: { kind: 'never' },
+      'core.plan.diagram.generate': (params, context) => {
+        const inProcess = (): Promise<{
+          status: 'started' | 'queued' | 'missing';
+          revision?: number;
+        }> =>
+          diagramRequests.run(context, params, async () => {
+            if (params.kinds !== undefined && !namesEveryKind(params.kinds))
+              throw new CanopyOperationError({
+                kind: 'invalid_argument',
+                message:
+                  'Diagrams are generated for every kind a plan qualifies for; a subset of kinds is not served yet.',
+                retry: { kind: 'never' },
+              });
+            const plan = await operations.diagramPlan({
+              ...params.scope,
+              planId: params.planId,
             });
-          const plan = await operations.diagramPlan({
-            ...params.scope,
-            planId: params.planId,
+            if (!plan) return { status: 'missing' };
+            if (
+              params.expectedRevision !== undefined &&
+              params.expectedRevision !== plan.latestRevisionNumber
+            )
+              throw new CanopyOperationError({
+                kind: 'conflict',
+                code: PLAN_ERROR_CODES.REVISION_CONFLICT,
+                message: 'The plan changed since it was read.',
+                details: {
+                  reason: 'REVISION_CONFLICT',
+                  currentRevision: plan.latestRevisionNumber,
+                },
+                retry: { kind: 'after_refresh', resource: PLAN_RESOURCE },
+              });
+            const unavailable = await diagrams.modelUnavailable();
+            if (unavailable !== null)
+              throw new CanopyOperationError({
+                kind: 'failed_precondition',
+                code: PLAN_DIAGRAM_ERROR_CODES.DIAGRAM_MODEL_UNAVAILABLE,
+                message: unavailable,
+                details: { reason: 'DIAGRAM_MODEL_UNAVAILABLE' },
+                retry: { kind: 'never' },
+              });
+            // The dispatcher has already answered an aborted or late caller;
+            // its request must not still schedule a generation. Only the loaded
+            // host's settled promise runs between this check and the schedule.
+            if (context.signal.aborted) throw canopyCancelledError();
+            const status = await diagrams.request(
+              plan,
+              isPersonCaller(context.caller),
+            );
+            return { status, revision: plan.latestRevisionNumber };
           });
-          if (!plan) return { status: 'missing' };
-          if (
-            params.expectedRevision !== undefined &&
-            params.expectedRevision !== plan.latestRevisionNumber
-          )
-            throw new CanopyOperationError({
-              kind: 'conflict',
-              code: PLAN_ERROR_CODES.REVISION_CONFLICT,
-              message: 'The plan changed since it was read.',
-              details: {
-                reason: 'REVISION_CONFLICT',
-                currentRevision: plan.latestRevisionNumber,
-              },
-              retry: { kind: 'after_refresh', resource: PLAN_RESOURCE },
-            });
-          const unavailable = await diagrams.modelUnavailable();
-          if (unavailable !== null)
-            throw new CanopyOperationError({
-              kind: 'failed_precondition',
-              code: PLAN_DIAGRAM_ERROR_CODES.DIAGRAM_MODEL_UNAVAILABLE,
-              message: unavailable,
-              details: { reason: 'DIAGRAM_MODEL_UNAVAILABLE' },
-              retry: { kind: 'never' },
-            });
-          // The dispatcher has already answered an aborted or late caller;
-          // its request must not still schedule a generation. Only the loaded
-          // host's settled promise runs between this check and the schedule.
-          if (context.signal.aborted) throw canopyCancelledError();
-          const status = await diagrams.request(
-            plan,
-            isPersonCaller(context.caller),
-          );
-          return { status, revision: plan.latestRevisionNumber };
-        }),
+        return useDaemonDiagramRoute
+          ? generatePlanDiagramsInDaemon(params, context, inProcess)
+          : inProcess();
+      },
     },
   };
 }

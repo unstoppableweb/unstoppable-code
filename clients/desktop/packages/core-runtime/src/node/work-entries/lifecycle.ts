@@ -100,7 +100,11 @@ export interface WorkEntryLifecycleHost {
   delete(
     workspaceId: string,
     entryId: string,
-    options: { lockAfterArchive: boolean; onArchiveCommitted: () => void },
+    options: {
+      lockAfterArchive: boolean;
+      expectedCreatedAt?: string;
+      onArchiveCommitted: () => void;
+    },
   ): Promise<CoreWorkEntryDeleteResult>;
   /**
    * Applies the patch in one registry write and answers whether it wrote the
@@ -313,6 +317,9 @@ export function createWorkEntryLifecycleHandlers(
           workspaceId = await host.resolveWorkspace(params.workspaceId);
           return await host.delete(workspaceId, params.entryId, {
             lockAfterArchive: params.lockAfterArchive === true,
+            ...(params.expectedCreatedAt !== undefined && {
+              expectedCreatedAt: params.expectedCreatedAt,
+            }),
             onArchiveCommitted: markPersisted,
           });
         } catch (error) {

@@ -34,8 +34,10 @@ export interface ReferenceRepoProbePorts {
   readonly ensureShadow: (
     workspaceId: string,
   ) => Promise<WorkerGitRepoShadowEnsureResult>;
-  /** The baseline index's origin read and `index` ensure (CAN-9912 G3). */
-  readonly baseline: Pick<BaselineFileIndexPorts, 'origin' | 'ensureShadow'>;
+  /** The baseline index's origin read, `index` ensure (CAN-9912 G3), and `discovery` ensure (CAN-9912). */
+  readonly baseline: Pick<BaselineFileIndexPorts, 'origin' | 'ensureShadow'> & {
+    readonly ensureDiscoveryShadow?: BaselineFileIndexPorts['ensureShadow'];
+  };
   /**
    * Reads a recorded repository's `origin` URL (strict: null when absent,
    * rejects when not a repository or Git fails) for `core.workspace.projectFacts.read`.
@@ -144,6 +146,14 @@ export function createReferenceRepoProbePorts(options: {
           .instruction(
             'worker.git.checkout.repoShadow.ensure',
             { scope: { ...scope, authorityId }, purpose: 'index' },
+            { caller: context.caller, signal: context.signal },
+          )) as WorkerGitRepoShadowEnsureResult,
+      ensureDiscoveryShadow: async (scope, context) =>
+        (await options
+          .dispatcher()
+          .instruction(
+            'worker.git.checkout.repoShadow.ensure',
+            { scope: { ...scope, authorityId }, purpose: 'discovery' },
             { caller: context.caller, signal: context.signal },
           )) as WorkerGitRepoShadowEnsureResult,
     },

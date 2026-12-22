@@ -10,6 +10,15 @@
  * and real timers those modules arm, such as a 60 s one, kept each loaded
  * set until the file ended, so the file outgrew CI's 6 GB worker heap.
  */
+import type * as MutationPeer from '../../plugins/__tests__/plugin-mutation-peer';
+jest.mock('../../lib/daemon-plugin-mutation-route', () =>
+  jest
+    .requireActual<
+      typeof MutationPeer
+    >('../../plugins/__tests__/plugin-mutation-peer')
+    .pluginMutationPeer(),
+);
+import { registerDaemonHelperRouteSuite } from '../../helper-runs/__tests__/daemon-helper-run-suite';
 import { registerPluginImportInstallSuite } from './plugin-import-install-golden-suite';
 import {
   DIGEST_WORKFLOW,
@@ -121,10 +130,13 @@ import {
 import {
   applyBotShareFixes,
   botShareFixableLines,
+  parseBotJobSuggestion,
   screenSharedBotContent,
 } from '@canopy/protocol/bots';
 import { EventEmitter } from 'node:events';
 import type * as BotShareFixRoute from '../../ipc/bot-share-fix';
+import type * as JobSuggestion from '../job-suggestion';
+import type * as BotJobSuggestionRoute from '../../ipc/bot-job-suggestion';
 import type * as AvatarGeneration from '../avatar-generation';
 import type * as ShareFix from '../share-fix';
 import type * as SlackRelevance from '../slack-relevance-triage';
@@ -153,7 +165,10 @@ import {
   SHARED_BOT_WORKFLOW_STEPS,
   SHARED_BOT_WORKFLOW_UNREADABLE_MESSAGE,
 } from '@canopy/pipeline-interop/shared-bot-workflow-routine';
-import { PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH } from '@canopy/protocol/canopy-core';
+import {
+  CORE_COWORK_CHAT_PROJECT_QUERY_DEFINITIONS,
+  PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH,
+} from '@canopy/protocol/canopy-core';
 import { PIPELINE_TARGET_NO_PROJECT_SCOPE_ERROR } from '@canopy/pipeline-interop/automation-target';
 import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
 import type { ShareListedActivity } from '../share/bot-routines-share';
@@ -180,6 +195,9 @@ import {
   sharedPluginMatches,
 } from '@canopy/execution-engine/plugin-refs';
 import { resolvePortableRefsFromDataRoot } from '@canopy/core-runtime/node/catalog/plugin-read-handlers';
+import { readDaemonPluginsCache } from '@canopy/core-runtime/node/catalog/plugin-read-storage';
+import { resolveReviewedTemplatePluginPins } from '@canopy/core-runtime/node/workspace/cowork-template-share';
+import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import {
   sharedMarketplaceGuardArgs,
   sharedMarketplaceGuardNames,
@@ -382,6 +400,7 @@ import {
 } from '../../canopy-cloud/client';
 import type * as CatalogCacheRouteModule from '../../lib/daemon-catalog-cache-route';
 import type * as CatalogCacheDaemonHarness from '../../__tests__/helpers/catalog-cache-daemon';
+import type * as CoworkChatProjectRouteModule from '../../lib/daemon-cowork-chat-project-route';
 import type * as DaemonAccessModule from '../../canopy-runtime/electron-daemon-access';
 import { createDaemonPreferenceLinks } from '../../__tests__/helpers/daemon-preference-links';
 
@@ -403,6 +422,68 @@ jest.mock('../../lib/daemon-catalog-cache-route', (): object => {
       session: harness.inProcessCatalogCacheSession(),
     }),
   };
+});
+
+// CAN-9912 L6: reviewed template plugin pin resolution runs on core-daemon.
+// This golden drives the real plugin service and template/automation authoring
+// without a daemon process, so `resolveReviewedTemplatePinsInDaemon` runs the
+// daemon's own `core.workspace.templateShare.pins.resolve` handler over the
+// test's data directory. Keep the heavy daemon modules outside each isolated
+// world so `jest.isolateModules` stays within CAN-10069's memory budget.
+const mockPinsResolveDef =
+  CORE_COWORK_CHAT_PROJECT_QUERY_DEFINITIONS[
+    'core.workspace.templateShare.pins.resolve'
+  ];
+const mockResolveReviewedTemplatePinsInDaemon = async (
+  refs: readonly PinnedShareablePluginRef[],
+): Promise<PinnedShareablePluginRef[]> => {
+  const parsedParams = mockPinsResolveDef.params.parse({ refs: [...refs] });
+  const read = await readDaemonPluginsCache(getCanopyDataDir()).catch(
+    () => null,
+  );
+  const marketplaces = read?.state === 'valid' ? read.cache.marketplaces : [];
+  const result = mockPinsResolveDef.result.parse({
+    refs: resolveReviewedTemplatePluginPins(parsedParams.refs, marketplaces),
+  });
+  return result.refs.map((entry, idx) => {
+    try {
+      return normalizePinnedShareablePluginRef(entry);
+    } catch {
+      const original = refs[idx];
+      if (!original) {
+        throw new Error('Invalid plugin pin resolution response');
+      }
+      if (original.type !== 'plugin' && original.type !== 'claude_plugin') {
+        return original;
+      }
+      const unpinned = { ...original };
+      delete unpinned.revision;
+      return unpinned;
+    }
+  });
+};
+jest.mock('../../lib/daemon-cowork-chat-project-route', (): object => {
+  let actual: typeof CoworkChatProjectRouteModule | undefined;
+  const loadActual = (): typeof CoworkChatProjectRouteModule =>
+    (actual ??= jest.requireActual<typeof CoworkChatProjectRouteModule>(
+      '../../lib/daemon-cowork-chat-project-route',
+    ));
+  return new Proxy<Record<PropertyKey, unknown>>(
+    {
+      __esModule: true,
+      resolveReviewedTemplatePinsInDaemon: (
+        refs: readonly PinnedShareablePluginRef[],
+      ): Promise<PinnedShareablePluginRef[]> =>
+        mockResolveReviewedTemplatePinsInDaemon(refs),
+    },
+    {
+      get(target, prop, receiver): unknown {
+        if (prop in target) return Reflect.get(target, prop, receiver);
+        if (typeof prop === 'symbol') return undefined;
+        return Reflect.get(loadActual(), prop);
+      },
+    },
+  );
 });
 
 // CAN-10069: the worlds this file loads start preferences stores whose daemon
@@ -728,6 +809,8 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     ) => void;
     /** Makes the nth settings save (counted from 1) fail. */
     readonly failSave: (call: number) => void;
+    /** How many settings saves were made so far. */
+    readonly saveCount: () => number;
     /** Reads the share record with the real strict reader and its guard. */
     readonly useRealShareReader: () => void;
     /** The dialog's preview: the hash Share would send now. */
@@ -939,6 +1022,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       failSave: (call: number): void => {
         failingSaves.add(call);
       },
+      saveCount: (): number => saves,
       useRealShareReader: (): void => {
         realShareReader = true;
       },
@@ -4728,6 +4812,126 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(f.settings().share).toBeNull();
     });
 
+    describe('CAN-10088, rule R-B′: the share read waits for the fence at most 8 seconds', () => {
+      const UNCONFIRMED = {
+        reason: 'failed',
+        message: 'Couldn’t confirm the earlier share. Try again.',
+      };
+      /** A fence the cloud doesn't answer until `land` is called. */
+      const hangingFence = (
+        f: ShareHarness,
+        cloud: { readonly live: Map<string, SharedBotDetail> },
+        id: string,
+      ): { land: () => void } => {
+        const held = { land: (): void => undefined };
+        f.client.fence.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              f.writes.push('fence');
+              held.land = (): void => {
+                cloud.live.delete(id);
+                resolve();
+              };
+            }),
+        );
+        return {
+          land: (): void => {
+            held.land();
+          },
+        };
+      };
+      function settledAt(promise: Promise<unknown>): { settled: boolean } {
+        const state = { settled: false };
+        const done = (): void => {
+          state.settled = true;
+        };
+        void promise.then(done, done);
+        return state;
+      }
+
+      it('a fence the cloud doesn’t answer: the read shows the earlier share unconfirmed at 8 seconds with no other cloud call; the fence lands later, and the next read shows the Bot not shared with no second fence or create', async () => {
+        const f = share();
+        const cloud = keyedCloud(f, ['lost']);
+        const id = await lostCreate(f, cloud);
+        const pending = f.settings().share;
+        const fence = hangingFence(f, cloud, id);
+        f.writes.length = 0;
+        f.client.get.mockClear();
+        jest.useFakeTimers();
+        try {
+          const reading = f.handlers.getState(event, { botId: SHARE_BOT });
+          const read = settledAt(reading);
+          await jest.advanceTimersByTimeAsync(7_999);
+          expect(read.settled).toBe(false);
+          await jest.advanceTimersByTimeAsync(1);
+          expect(read.settled).toBe(true);
+          const unknown = await reading;
+          expect(unknown.remote).toEqual({ status: 'unavailable' });
+          expect(unknown.earlierShareFailure).toEqual(UNCONFIRMED);
+          expect(unknown.notice).toBeUndefined();
+          expect(f.writes).toEqual(['fence']);
+          expect(f.client.readState).not.toHaveBeenCalled();
+          expect(f.client.get).not.toHaveBeenCalled();
+          expect(f.settings().share).toEqual(pending);
+          // The fence was never abandoned: it lands and clears the record.
+          fence.land();
+          await jest.advanceTimersByTimeAsync(0);
+          expect(f.settings().share).toBeNull();
+          expect(cloud.live.size).toBe(0);
+          const after = await f.handlers.getState(event, { botId: SHARE_BOT });
+          expect(after.share).toBeNull();
+          expect(after.remote).toEqual({ status: 'none' });
+          expect(after.earlierShareFailure).toBeUndefined();
+          expect(f.writes).toEqual(['fence']);
+          expect(f.client.create).toHaveBeenCalledTimes(1);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('a fence that fails after the read gave up, its result unsaved: no unhandled rejection, the pending create is kept, and the next read fences once more and shows the earlier share cancelled, with no create', async () => {
+        const f = share();
+        const cloud = keyedCloud(f, ['lost']);
+        const id = await lostCreate(f, cloud);
+        const pending = f.settings().share;
+        const fence = hangingFence(f, cloud, id);
+        // The landed fence's record save fails, so its task rejects.
+        f.failSave(f.saveCount() + 1);
+        f.writes.length = 0;
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown): void => {
+          unhandled.push(reason);
+        };
+        process.on('unhandledRejection', onUnhandled);
+        jest.useFakeTimers();
+        try {
+          const reading = f.handlers.getState(event, { botId: SHARE_BOT });
+          await jest.advanceTimersByTimeAsync(8_000);
+          expect((await reading).earlierShareFailure).toEqual(UNCONFIRMED);
+          fence.land();
+          await jest.advanceTimersByTimeAsync(0);
+          jest.useRealTimers();
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+          expect(unhandled).toEqual([]);
+          expect(f.settings().share).toEqual(pending);
+          const cancelled = await f.handlers.getState(event, {
+            botId: SHARE_BOT,
+          });
+          expect(f.writes).toEqual(['fence', 'fence']);
+          expect(cancelled.notice).toBe(CANCELLED);
+          expect(cancelled.share).toBeNull();
+          expect(f.client.create).toHaveBeenCalledTimes(1);
+          expect(cloud.live.size).toBe(0);
+          expect(f.settings().share).toBeNull();
+        } finally {
+          jest.useRealTimers();
+          process.off('unhandledRejection', onUnhandled);
+        }
+      });
+    });
+
     it('a create refused at its last check, after its pending create was saved: nothing is sent, and the share read fences it without a create', async () => {
       const f = share();
       const cloud = keyedCloud(f, []);
@@ -5169,6 +5373,9 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const state = await f.handlers.getState(event, { botId: SHARE_BOT });
       expect(state.changedSinceShared).toBe(true);
       expect(state.document.plugins).toHaveLength(1);
+      // CAN-10655: the cloud copy from the same read, for what changed.
+      expect(state.published).toEqual(row().bot);
+      expect(state.published?.plugins).toEqual([]);
       expect(state.excluded).toEqual([]);
       expect(f.writes).toEqual([]);
       // The catalog lost the plugin after this preview: nothing is sent.
@@ -16679,6 +16886,218 @@ describe('A Claude config folder outside the admitted roots (CAN-9911 T03)', () 
   }, 30_000);
 });
 
+describe('A typed New Bot job is described as a template would, never authority (CAN-10625)', () => {
+  const SUGGESTION = {
+    description: 'Looks into failed CI runs and fixes real failures.',
+    suggested: {
+      routines: [
+        {
+          id: 'daily-ci',
+          name: 'Daily CI summary',
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * 1-5',
+            timezone: 'local',
+          },
+          prompt: 'Summarize yesterday failed CI runs.',
+        },
+      ],
+      triggers: { linear: [], github: ['ci_failed'], webhook: [] },
+    },
+  };
+
+  function fakeEvent(): IpcMainInvokeEvent {
+    const sender = Object.assign(new EventEmitter(), { id: 9 });
+    return { sender } as unknown as IpcMainInvokeEvent;
+  }
+
+  it('the reply passes only through the template schema; empty sources drop out', () => {
+    expect(parseBotJobSuggestion(SUGGESTION)).toEqual({
+      description: SUGGESTION.description,
+      suggested: {
+        routines: SUGGESTION.suggested.routines,
+        triggers: { github: ['ci_failed'] },
+      },
+    });
+    const refused = [
+      // A link, a path, an unknown event, events out of the Triggers tab
+      // order, a cron that never recurs, an extra field.
+      { ...SUGGESTION, description: 'Reads https://example.com daily.' },
+      { ...SUGGESTION, description: 'Reads /Users/ana/notes daily.' },
+      {
+        ...SUGGESTION,
+        suggested: { ...SUGGESTION.suggested, triggers: { github: ['push'] } },
+      },
+      {
+        ...SUGGESTION,
+        suggested: {
+          ...SUGGESTION.suggested,
+          triggers: { github: ['review_requested', 'ci_failed'] },
+        },
+      },
+      {
+        ...SUGGESTION,
+        suggested: {
+          ...SUGGESTION.suggested,
+          routines: [
+            {
+              ...SUGGESTION.suggested.routines[0],
+              schedule: {
+                kind: 'cron',
+                expression: 'never',
+                timezone: 'local',
+              },
+            },
+          ],
+        },
+      },
+      { ...SUGGESTION, extra: true },
+    ];
+    for (const value of refused)
+      expect(parseBotJobSuggestion(value)).toBeNull();
+  });
+
+  it('main admits only its own window with Bots on, and replies with reason codes, never the job', async () => {
+    const route: typeof BotJobSuggestionRoute =
+      await import('../../ipc/bot-job-suggestion');
+    const jobs: string[] = [];
+    let answer: unknown = 'invalid';
+    let enabled = true;
+    let trusted = true;
+    const handle = route.createBotJobSuggestionHandler({
+      isTrustedSender: () => trusted,
+      isEnabled: () => enabled,
+      suggest: (job) => {
+        jobs.push(job);
+        const parsed = parseBotJobSuggestion(answer);
+        return Promise.resolve(
+          parsed === null ? 'invalid' : { suggestion: parsed },
+        );
+      },
+    });
+    const job = 'Fix failing CI on my pull requests, secret plan X';
+    const ask = (): Promise<unknown> =>
+      handle(fakeEvent(), { requestId: 'r1', job });
+    await expect(ask()).resolves.toEqual({ ok: false, reason: 'invalid' });
+    answer = SUGGESTION;
+    await expect(ask()).resolves.toMatchObject({
+      ok: true,
+      suggestion: { description: SUGGESTION.description },
+    });
+    expect(jobs).toEqual([job, job]);
+    enabled = false;
+    await expect(ask()).rejects.toThrow("Bots aren't available.");
+    enabled = true;
+    trusted = false;
+    const refusal = await ask().then(
+      () => '',
+      (error: unknown) => String(error),
+    );
+    expect(refusal).not.toContain('secret plan');
+    trusted = true;
+    await expect(
+      handle(fakeEvent(), { requestId: 'r1', job: '   ' }),
+    ).rejects.toThrow('Invalid New Bot request.');
+    expect(jobs).toHaveLength(2);
+  });
+
+  it('binds a one-use New Bot broker ticket to its original model and drops it on cancellation', async () => {
+    const { withHelperProxyTicket, takeHelperProxyTicket } =
+      await import('../../lib/helper-proxy-ticket');
+    const controller = new AbortController();
+    const request = { model: 'haiku', routing: { onDeviceOnly: false } };
+    const dispose = jest.fn();
+    const invocation = {
+      providerType: 'claude' as const,
+      harness: 'claude' as const,
+      source: 'ai-gateway' as const,
+      aiCreditsRouted: true,
+      dispose,
+      envOverride: {
+        ANTHROPIC_AUTH_TOKEN: 'canopy-loopback-broker',
+        ANTHROPIC_API_KEY: '',
+        ANTHROPIC_BASE_URL:
+          'http://127.0.0.1:4141/codex-gateway/' + 'a'.repeat(48),
+      },
+    };
+    await withHelperProxyTicket(
+      request,
+      invocation,
+      (proxyTicket) => {
+        const lookup = {
+          ...request,
+          routing: { ...request.routing, proxyTicket },
+        };
+        expect(() =>
+          takeHelperProxyTicket({ ...lookup, model: 'other' }),
+        ).toThrow();
+        expect(takeHelperProxyTicket(lookup).route.leaseId).toBe(proxyTicket);
+        expect(() => takeHelperProxyTicket(lookup)).toThrow();
+        return Promise.resolve();
+      },
+      controller.signal,
+    );
+    expect(dispose).toHaveBeenCalledTimes(1);
+    await withHelperProxyTicket(
+      request,
+      invocation,
+      (proxyTicket) => {
+        controller.abort();
+        expect(() =>
+          takeHelperProxyTicket({
+            ...request,
+            routing: { ...request.routing, proxyTicket },
+          }),
+        ).toThrow();
+        return Promise.resolve();
+      },
+      controller.signal,
+    );
+  });
+
+  it('cancels the older New Bot job on replacement and the live one on close even if the helper stalls', async () => {
+    const route = await import('../../ipc/bot-job-suggestion');
+    const event = fakeEvent();
+    const signals: AbortSignal[] = [];
+    const handle = route.createBotJobSuggestionHandler({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      suggest: (_job, controller) => {
+        signals.push(controller.signal);
+        return new Promise<never>(() => undefined);
+      },
+    });
+    const first = handle(event, { requestId: 'old', job: 'Old job' });
+    const second = handle(event, { requestId: 'new', job: 'New job' });
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+    event.sender.emit('destroyed');
+    await expect(Promise.all([first, second])).resolves.toEqual(
+      Array(2).fill({ ok: false, reason: 'cancelled' }),
+    );
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+    expect(event.sender.listenerCount('destroyed')).toBe(0);
+  });
+
+  it('a model that never answers times out with a reason code', async () => {
+    const route: typeof BotJobSuggestionRoute =
+      await import('../../ipc/bot-job-suggestion');
+    const handle = route.createBotJobSuggestionHandler({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      timeoutMs: 20,
+      suggest: (_job, controller) =>
+        new Promise((_resolve, reject) => {
+          controller.signal.addEventListener('abort', () =>
+            reject(new Error('aborted')),
+          );
+        }),
+    });
+    await expect(
+      handle(fakeEvent(), { requestId: 'r2', job: 'Daily standup' }),
+    ).resolves.toEqual({ ok: false, reason: 'timeout' });
+  });
+});
+
 describe('Fix and Fix all rewrite only flagged instruction lines (CAN-10030)', () => {
   // Built at runtime so no secret-shaped literal is committed.
   const SECRET_LINE = `token: ghp_${'a1B2c3D4e5'.repeat(4)}`;
@@ -16739,6 +17158,22 @@ describe('Fix and Fix all rewrite only flagged instruction lines (CAN-10030)', (
       checks: () => checks,
     };
   }
+
+  it('returns a reason code if the daemon refuses a previously admitted model', async () => {
+    const { HelperPolicyBlockedError } =
+      await import('@canopy/core-runtime/node/agent/helpers');
+    const fix = route(
+      await loadRoute(),
+      {},
+      {
+        call: () => Promise.reject(new HelperPolicyBlockedError('blocked')),
+      },
+    );
+    await expect(fix.handle([2])).resolves.toEqual({
+      ok: false,
+      reason: 'policy_blocked',
+    });
+  });
 
   it('only lines with a path or email and no secret may be sent', () => {
     expect([...botShareFixableLines(INSTRUCTIONS)]).toEqual([2, 3, 6]);
@@ -17810,6 +18245,7 @@ describe('A share kind newer than this build asks for an update (CAN-10074)', ()
       focusMainWindow: (): void => undefined,
       handleOrgProjectDeepLink: (): void => undefined,
       sendWorkflowDraftOpen: (): void => undefined,
+      sendNewBotSetupOpen: (): void => undefined,
       sendPrivacyOptInOpen: (): void => undefined,
       sendSettingsOpen: (): void => undefined,
       recordSettingsLinkDelivered: (): void => undefined,
@@ -19562,15 +19998,19 @@ describe("a Collection from someone else's public link offers Update (CAN-10145)
 
 registerPluginImportInstallSuite();
 
+registerDaemonHelperRouteSuite();
+
 /*
  * CAN-9909 H (Ruling 19:45): Bot avatar generation and share fix are in
- * HELPER_DAEMON_KINDS. Main sends each as a portable request on its owner
- * connection; a daemon that cannot run it fails the call typed, with no
- * in-process fallback. On an account proxy, model gateway or AI Credits
- * route, whose loopback env stays in main (QR-4), main runs the same request
- * on its own structured helper host and sends nothing.
+ * HELPER_DAEMON_KINDS and run only on core-daemon: on an account proxy, model
+ * gateway or AI Credits route main leases that route to the daemon for one
+ * call, and a daemon that cannot run it fails the call typed, with no
+ * in-process fallback. The Slack helpers, on such a route, run in main on its
+ * own structured helper host and send nothing, unless the daemon advertises
+ * the brokered run (`worker.agent.helper.run`), which it does only when
+ * launched with credential custody. The shipped launch is not.
  */
-describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN-9909 H)', () => {
+describe('Window Bot helpers run only on core-daemon across billing routes; Slack helpers run in main on its own routes until the daemon brokers them (CAN-9909)', () => {
   const OWNER = '../../canopy-runtime/electron-daemon-owner';
   const MAIN_HELPER_PATHS = [
     '../../helper-runs/helper-runs',
@@ -19594,6 +20034,9 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
     readonly reply?: (params: Record<string, unknown>) => Promise<unknown>;
     readonly routed?: Record<string, boolean>;
     readonly os?: string;
+    readonly blocked?: boolean;
+    /** The daemon was launched with credential custody (`brokeredHelpers`). */
+    readonly brokered?: boolean;
     /** Main's structured helper host, for a route only main can run. */
     readonly mainRun?: (request: MainRequest) => Promise<unknown>;
   }
@@ -19613,6 +20056,8 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
   }
 
   interface Helpers {
+    readonly client: typeof CoreClient;
+    readonly job: typeof JobSuggestion;
     readonly avatar: typeof AvatarGeneration;
     readonly shareFix: typeof ShareFix;
     readonly slack: typeof SlackRelevance;
@@ -19638,11 +20083,16 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
   }
 
   async function loadHelpers(): Promise<Helpers> {
+    let client: typeof CoreClient | undefined;
+    let job: typeof JobSuggestion | undefined;
     let avatar: typeof AvatarGeneration | undefined;
     let shareFix: typeof ShareFix | undefined;
     let slack: typeof SlackRelevance | undefined;
     let routing: typeof SlackAgentTriage | undefined;
     await jest.isolateModulesAsync(async () => {
+      const { CanopyClientError } = jest.requireActual<typeof CoreClient>(
+        '@canopy/core-client',
+      );
       jest.doMock(OWNER, () => ({
         ensureDaemonAgentOwnerSettlement: (
           hosts: () => boolean,
@@ -19652,9 +20102,24 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
         },
         getDaemonPipelineOwnerClient: (): Promise<unknown> =>
           Promise.resolve({
+            // What the reached daemon registered: the brokered run only with
+            // credential custody, as startCanopyDaemon composes it.
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' &&
+                (name !== 'worker.agent.helper.run' ||
+                  calls().options.brokered === true),
+            },
             instruction: (name: string, params: Record<string, unknown>) => {
               const seen = calls();
               seen.sent.push({ name, params });
+              if (seen.options.blocked)
+                throw new CanopyClientError({
+                  kind: 'permission_denied',
+                  code: 'worker.agent.helperPolicyBlocked',
+                  message: 'blocked',
+                  retry: { kind: 'never' },
+                });
               return (
                 seen.options.reply?.(params) ??
                 Promise.resolve({
@@ -19725,6 +20190,8 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
               },
             ),
         );
+      client = await import('@canopy/core-client');
+      job = await import('../job-suggestion');
       avatar = await import('../avatar-generation');
       shareFix = await import('../share-fix');
       slack = await import('../slack-relevance-triage');
@@ -19733,7 +20200,9 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
     for (const path of MOCKED) forgetDoMock(path);
     if (!avatar || !shareFix || !slack || !routing)
       throw new Error('bot helpers did not load');
-    return { avatar, shareFix, slack, routing };
+    if (!job) throw new Error('job helper did not load');
+    if (!client) throw new Error('client did not load');
+    return { client, job, avatar, shareFix, slack, routing };
   }
 
   async function load(options: LoadOptions): Promise<
@@ -19857,6 +20326,52 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
     expect(down.mainHelperCalls()).toBe(0);
   });
 
+  it('sends each New Bot job once to the owner on every platform, including paid routes, without a main fallback', async () => {
+    for (const os of ['darwin', 'linux', 'win32']) {
+      const routes: Record<string, boolean>[] = [
+        {},
+        { aiCreditsRouted: true },
+        { accountProxyRouted: true },
+        { modelGatewayRouted: true, aiCreditsRouted: true },
+      ];
+      for (const routed of routes) {
+        const f = await load({ os, routed });
+        await expect(
+          f.job.runJobSuggestionHelper(
+            'Check open issues',
+            new AbortController(),
+          ),
+        ).resolves.toBe('invalid');
+        expect(f.sent).toHaveLength(1);
+        expect(f.sent[0]).toMatchObject({
+          name: 'worker.agent.helper.request',
+          params: {
+            kind: 'bot_job_suggestion',
+            timeoutMs: 30000,
+            routing: Object.keys(routed).length
+              ? { proxyTicket: expect.any(String) as unknown }
+              : { onDeviceOnly: false },
+          },
+        });
+        expect(f.mainHelperCalls()).toBe(0);
+        expect(f.disposed()).toBe(1);
+      }
+    }
+    const down = await load({
+      routed: { aiCreditsRouted: true },
+      reply: () => Promise.reject(new Error('offline')),
+    });
+    await expect(
+      down.job.runJobSuggestionHelper(
+        'Check open issues',
+        new AbortController(),
+      ),
+    ).rejects.toThrow();
+    expect(down.sent).toHaveLength(1);
+    expect(down.mainHelperCalls()).toBe(0);
+    expect(down.disposed()).toBe(1);
+  });
+
   it('sends avatar generation and share fix to the daemon as plain data and checks the answers in main', async () => {
     for (const os of ['darwin', 'linux', 'win32']) {
       const f = await load({
@@ -19920,7 +20435,7 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
     expect(down.mainHelperCalls()).toBe(0);
   });
 
-  it('scores a Slack post in main, on its own route, when the account proxy, a model gateway or AI Credits routes the helper model', async () => {
+  it('runs the Slack kinds in main, on its own route, when the account proxy, a model gateway or AI Credits routes the helper model and the daemon has no credential custody', async () => {
     // Main's structured helper host answers with the first answer the
     // caller's predicate accepts, as the daemon's candidates are picked.
     const mainRun = (request: MainRequest): Promise<unknown> =>
@@ -19929,8 +20444,6 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
           [
             { score: 'high' },
             { score: 87 },
-            { lines: [{ id: 2, text: 'Read the plan first.' }] },
-            { svg: '<svg viewBox="0 0 1 1"/>' },
             { scores: [{ id: 'a1', score: 90 }] },
           ].find((answer) => request.isResult(answer)) ?? null,
         usage: {},
@@ -19947,25 +20460,14 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
           TERMS,
         ),
       ).resolves.toBe(87);
-      await expect(
-        proxied.shareFix.callShareFixModel(
-          [{ id: 2, text: 'Read /Users/ana/plan.md first.' }],
-          new AbortController(),
-        ),
-      ).resolves.toEqual(new Map([[2, 'Read the plan first.']]));
-      await expect(
-        proxied.avatar.runAvatarHelper('a small tree', new AbortController()),
-      ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
       const bots = await proxied.routing.scoreSlackBots('review my PR?', BOTS);
       expect(bots && [...bots]).toEqual([['bot-a', 90]]);
       expect(proxied.sent).toEqual([]);
       expect(proxied.settled()).toBe(0);
       expect(proxied.mainHelperCalls()).toBe(0);
-      expect(proxied.disposed()).toBe(4);
+      expect(proxied.disposed()).toBe(2);
       expect(proxied.mainRequests.map(({ kind }) => kind)).toEqual([
         'slack_relevance',
-        'bot_share_fix',
-        'bot_avatar_generation',
         'slack_agent_routing',
       ]);
       expect(proxied.mainRequests[0]).toMatchObject({
@@ -19993,27 +20495,231 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
       failed.slack.scoreSlackRelevance('anything about canopy?', TERMS),
     ).resolves.toBeNull();
     expect(failed.sent).toEqual([]);
-    // A stored policy refusal in main fails typed, as the daemon's does.
+  });
+
+  it.each(['accountProxyRouted', 'modelGatewayRouted', 'aiCreditsRouted'])(
+    'leases %s once per Bot call and never falls back to main',
+    async (flag) => {
+      const routed = { [flag]: true };
+      const f = await load({
+        os: 'win32',
+        routed,
+        reply: (params) =>
+          Promise.resolve({
+            kind: params.kind,
+            candidates: [
+              { svg: '<svg/>' },
+              { lines: [{ id: 2, text: 'Read the plan.' }] },
+            ],
+            usage: {},
+          }),
+      });
+      const lines = [{ id: 2, text: 'Read /Users/ana/plan.md.' }];
+      await expect(
+        f.avatar.runAvatarHelper('tree', new AbortController()),
+      ).resolves.toEqual({ svg: '<svg/>' });
+      await expect(
+        f.shareFix.callShareFixModel(lines, new AbortController()),
+      ).resolves.toEqual(new Map([[2, 'Read the plan.']]));
+      expect(f.sent.map(({ params }) => params.kind)).toEqual([
+        'bot_avatar_generation',
+        'bot_share_fix',
+      ]);
+
+      for (const { name, params } of f.sent) {
+        expect(name).toBe('worker.agent.helper.request');
+        const proxyTicket: unknown = expect.any(String);
+        expect(params.routing).toEqual({ onDeviceOnly: false, proxyTicket });
+
+        for (const key of ['envOverride', 'codexConfig', 'route'])
+          expect(params).not.toHaveProperty(key);
+      }
+      expect(f.sent[0]?.params.routing).not.toEqual(f.sent[1]?.params.routing);
+      expect(f.mainHelperCalls()).toBe(0);
+      expect(f.disposed()).toBe(2);
+      const down = await load({
+        routed,
+        reply: () => Promise.reject(new Error('offline')),
+      });
+      await expect(
+        down.avatar.runAvatarHelper('tree', new AbortController()),
+      ).rejects.toMatchObject({ reason: 'daemon-unreachable' });
+      await expect(
+        down.shareFix.callShareFixModel(lines, new AbortController()),
+      ).rejects.toMatchObject({ reason: 'daemon-unreachable' });
+      expect(down.sent).toHaveLength(2);
+      expect(down.mainHelperCalls()).toBe(0);
+      expect(down.disposed()).toBe(2);
+    },
+  );
+
+  it('projects a policy refusal at daemon dispatch without running in main', async () => {
+    const { client } = await load({});
     const blocked = await load({
       routed: { modelGatewayRouted: true },
-      mainRun: () => {
-        const refusal = new Error('blocked');
-        refusal.name = 'HelperPolicyBlockedError';
-        return Promise.reject(refusal);
-      },
+      reply: () =>
+        Promise.reject(
+          new client.CanopyClientError({
+            kind: 'permission_denied',
+            code: 'worker.agent.helperPolicyBlocked',
+            message: 'blocked',
+            retry: { kind: 'never' },
+          }),
+        ),
     });
     await expect(
       blocked.shareFix.callShareFixModel(
         [{ id: 2, text: 'x' }],
         new AbortController(),
       ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'worker.agent.helperPolicyBlocked',
+    ).rejects.toMatchObject({ name: 'HelperPolicyBlockedError' });
+    expect(blocked.sent).toHaveLength(1);
+    expect(blocked.mainHelperCalls()).toBe(0);
+    expect(blocked.disposed()).toBe(1);
+  });
+
+  it('revokes a broker route on cancellation even before the daemon settles', async () => {
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<unknown>();
+    const f = await load({
+      routed: { modelGatewayRouted: true },
+      reply: () => {
+        started.resolve();
+        return pending.promise;
       },
     });
-    expect(blocked.sent).toEqual([]);
+    const controller = new AbortController();
+    const run = f.avatar.runAvatarHelper('tree', controller);
+    await started.promise;
+    expect(f.disposed()).toBe(0);
+    controller.abort();
+    expect(f.disposed()).toBe(1);
+    pending.reject(new Error('cancelled'));
+    await expect(run).rejects.toThrow('cancelled');
+    expect(f.disposed()).toBe(1);
+    expect(f.mainHelperCalls()).toBe(0);
+  });
+
+  it('runs the Slack kinds as the brokered run on a daemon with credential custody, still leases the Bot kinds, and applies each caller predicate in main', async () => {
+    const reply = (params: Record<string, unknown>): Promise<unknown> =>
+      Promise.resolve({
+        kind: params.kind,
+        helperRunId: params.helperRunId,
+        candidates: [
+          { score: 'high' },
+          { score: 87 },
+          { lines: [{ id: 2, text: 'Read the plan first.' }] },
+          { svg: '<svg viewBox="0 0 1 1"/>' },
+          { scores: [{ id: 'a1', score: 90 }] },
+        ]
+          .filter(
+            (item) =>
+              item.score !== 'high' || params.kind === 'slack_relevance',
+          )
+          .slice(0, 4),
+        usage: {},
+      });
+    for (const [flag, funding] of Object.entries({
+      accountProxyRouted: 'account-proxy',
+      modelGatewayRouted: 'model-gateway',
+      aiCreditsRouted: 'ai-credits',
+    })) {
+      const proxied = await load({
+        routed: { [flag]: true },
+        reply,
+        brokered: true,
+      });
+      await expect(
+        proxied.slack.scoreSlackRelevance(
+          'can someone review the canopy PR?',
+          TERMS,
+        ),
+      ).resolves.toBe(87);
+      await expect(
+        proxied.shareFix.callShareFixModel(
+          [{ id: 2, text: 'Read /Users/ana/plan.md first.' }],
+          new AbortController(),
+        ),
+      ).resolves.toEqual(new Map([[2, 'Read the plan first.']]));
+      await expect(
+        proxied.avatar.runAvatarHelper('a small tree', new AbortController()),
+      ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
+      const bots = await proxied.routing.scoreSlackBots('review my PR?', BOTS);
+      expect(bots && [...bots]).toEqual([['bot-a', 90]]);
+      // Bot kinds keep their one-call lease even when the daemon has custody.
+      expect(proxied.sent.map(({ name }) => name)).toEqual([
+        'worker.agent.helper.run',
+        'worker.agent.helper.request',
+        'worker.agent.helper.request',
+        'worker.agent.helper.run',
+      ]);
+      // Only the two leased Bot calls settle on the owner connection.
+      expect(proxied.settled()).toBe(2);
+      expect(proxied.mainHelperCalls()).toBe(0);
+      expect(proxied.disposed()).toBe(4);
+      expect(proxied.sent.map(({ params }) => params.kind)).toEqual([
+        'slack_relevance',
+        'bot_share_fix',
+        'bot_avatar_generation',
+        'slack_agent_routing',
+      ]);
+      expect(proxied.sent[0].params).toMatchObject({
+        kind: 'slack_relevance',
+        funding,
+        model: 'haiku',
+        thinkingLevel: 'low',
+        maxTurns: 2,
+        timeoutMs: 10_000,
+        localMemoryEnabled: false,
+        routing: { onDeviceOnly: false },
+      });
+      for (const { name, params: request } of proxied.sent) {
+        if (name === 'worker.agent.helper.request') {
+          expect(request).not.toHaveProperty('funding');
+          const proxyTicket: unknown = expect.any(String);
+          expect(request.routing).toEqual({ onDeviceOnly: false, proxyTicket });
+          for (const key of ['envOverride', 'codexConfig', 'route'])
+            expect(request).not.toHaveProperty(key);
+          continue;
+        }
+        expect(request.funding).toBe(funding);
+        expect(request.helperRunId).toEqual(expect.any(String));
+        for (const key of ['cwd', 'envOverride', 'codexConfig', 'route'])
+          expect(request).not.toHaveProperty(key);
+      }
+    }
+    const failed = await load({
+      routed: { accountProxyRouted: true },
+      reply: () => Promise.reject(new Error('daemon went away')),
+      brokered: true,
+    });
+    await expect(
+      failed.slack.scoreSlackRelevance('anything about canopy?', TERMS),
+    ).resolves.toBeNull();
+    expect(failed.sent).toHaveLength(1);
+    expect(failed.mainHelperCalls()).toBe(0);
+    const blocked = await load({
+      routed: { modelGatewayRouted: true },
+      blocked: true,
+      brokered: true,
+    });
+    await expect(
+      blocked.shareFix.callShareFixModel(
+        [{ id: 2, text: 'x' }],
+        new AbortController(),
+      ),
+    ).rejects.toMatchObject({ name: 'HelperPolicyBlockedError' });
+    expect(blocked.sent.map(({ name }) => name)).toEqual([
+      'worker.agent.helper.request',
+    ]);
+    await expect(
+      blocked.slack.scoreSlackRelevance('anything about canopy?', TERMS),
+    ).resolves.toBeNull();
+    expect(blocked.sent.map(({ name }) => name)).toEqual([
+      'worker.agent.helper.request',
+      'worker.agent.helper.run',
+    ]);
+    expect(blocked.mainHelperCalls()).toBe(0);
   });
 });
 
@@ -21086,21 +21792,41 @@ describe('the Gmail trigger poll helper reads one connector tool, locked down (C
     expect(routing).toEqual([]);
   });
 
-  it("main runs the kind on Haiku as a connector read, never as a terminal worker, through the engine's closed launch", async () => {
-    const requests: StructuredHelperRequest<unknown>[] = [];
+  it("runs gmail_trigger_poll on Haiku over core-daemon's portable helper request with no in-main worker path, and the engine keeps its closed connector-read launch", async () => {
+    const wireRequests: Record<string, unknown>[] = [];
+    const inMain = jest.fn((): Promise<{ value: null; usage: object }> => {
+      throw new Error('gmail_trigger_poll must never run in Electron main');
+    });
     const readPreferencesFile = jest.fn(
       (): Promise<object> =>
         Promise.resolve({ canopyBackgroundProcessesMode: 'terminal' }),
     );
-    // One registry: main's runner loads the dispatch module when it runs,
-    // and both must share the helper worker context. This case runs last.
+    jest.doMock('../../canopy-runtime/electron-daemon-owner', () => ({
+      ensureDaemonAgentOwnerSettlement: (): Promise<void> => Promise.resolve(),
+      getDaemonPipelineOwnerClient: (): Promise<object> =>
+        Promise.resolve({
+          signal: new AbortController().signal,
+          instruction: (
+            op: string,
+            wire: Record<string, unknown>,
+          ): Promise<unknown> => {
+            expect(op).toBe('worker.agent.helper.request');
+            wireRequests.push(wire);
+            return Promise.resolve({
+              kind: 'gmail_trigger_poll',
+              candidates: [{ threads: 0 }],
+              usage: { inputTokens: 5, outputTokens: 2 },
+              connectorRead: {
+                status: 'ok',
+                events: [INIT, SEARCH_USE, SEARCH_RESULT, RESULT],
+              },
+            });
+          },
+        }),
+    }));
     jest.doMock('../../helper-runs/helper-runs', () => ({
-      runStructuredHelperThroughWorker: (
-        request: StructuredHelperRequest<unknown>,
-      ): Promise<{ value: null; usage: object }> => {
-        requests.push(request);
-        return Promise.resolve({ value: null, usage: {} });
-      },
+      runStructuredHelperThroughWorker: inMain,
+      runHelperThroughWorker: inMain,
     }));
     jest.doMock('../../lib/preferences-store', () => ({
       readLocalMemoryEnabledPreference: (): Promise<boolean> =>
@@ -21112,101 +21838,152 @@ describe('the Gmail trigger poll helper reads one connector tool, locked down (C
       getEffectiveClaudeWorkerModePreferences: (
         preferences: unknown,
       ): unknown => preferences,
+      // Not daemon-runner eligible: main runs the kind (CAN-9909 B4 Batch 2).
+      isEligibleForDaemonClaudeWorkerRunner: (): boolean => false,
     }));
     jest.doMock('../../integration/claude-worker-session-service', () => ({
       getClaudeWorkerSessionService: (): never => {
         throw new Error('a connector read never runs as a terminal worker');
       },
     }));
+    jest.doMock('../../lib/canopy-cloud-account-store', () => ({
+      ...jest.requireActual<object>('../../lib/canopy-cloud-account-store'),
+      readCanopyCloudAccountWithStatus: (): Promise<{
+        readonly status: 'ok';
+        readonly entry: null;
+      }> => Promise.resolve({ status: 'ok', entry: null }),
+    }));
+    jest.doMock('../../canopy-cloud/daemon-account-provisioning', () => ({
+      resolveDaemonCloudAccountCustodyBinding: (): Promise<{
+        readonly kind: 'signed_out';
+      }> => Promise.resolve({ kind: 'signed_out' }),
+    }));
     const poll: typeof GmailTriggerPoll =
       await import('../gmail-trigger-poll-helper');
     const ports: typeof StructuredHelperPorts =
       await import('../../helper-runs/structured-helper-ports');
     await import('../../integration/structured-helper-dispatch');
-    for (const path of [
-      '../../helper-runs/helper-runs',
-      '../../lib/preferences-store',
-      '../../lib/claude-tui-workers',
-      '../../integration/claude-worker-session-service',
-    ])
-      forgetDoMock(path);
     const events: unknown[] = [];
     const onEvent = (event: unknown): void => {
       events.push(event);
     };
-    await poll.runGmailTriggerPollHelper({
-      systemPrompt: 'system',
-      userMessage: 'poll',
-      schema: { type: 'object' },
-      isResult: isAnswer,
-      disallowedTools: ['mcp__claude_ai_Slack'],
-      onEvent,
-      workOwner: { kind: 'personal' },
-    });
-    expect(requests).toHaveLength(1);
-    const [request] = requests;
-    if (!request) throw new Error('The poll sent no request.');
-    expect(request).toMatchObject({
-      kind: 'gmail_trigger_poll',
-      runnerKind: 'gmail_trigger_poll',
-      model: 'haiku',
-      // The search is the last turn once a deny list is known (CAN-10504).
-      maxTurns: 1,
-      workOwner: { kind: 'personal' },
-      localMemoryEnabled: true,
-      connectorRead: {
-        tool: TOOL,
+    let daemonOutcome: Awaited<
+      ReturnType<typeof poll.runGmailTriggerPollHelper>
+    >;
+    try {
+      daemonOutcome = await poll.runGmailTriggerPollHelper({
+        systemPrompt: 'system',
+        userMessage: 'poll',
+        schema: { type: 'object' },
+        isResult: isAnswer,
         disallowedTools: ['mcp__claude_ai_Slack'],
         onEvent,
-      },
-    });
-    expect(request).not.toHaveProperty('isolated');
-    // A fresh empty folder per run, gone once the run settles.
-    expect(request.cwd).toMatch(/gmail-trigger-poll-/);
-    expect(existsSync(request.cwd)).toBe(false);
-
-    // Main's runner hands the request to the engine's closed launch.
-    const s = script(INIT, SEARCH_USE, SEARCH_RESULT, RESULT);
-    const outcome = await ports
-      .createDesktopStructuredHelperPorts()
-      .runner.run({
-        helperRunId: 'run-1',
-        request: { ...request, cwd: tmpdir() },
-        route: {
-          harness: 'claude',
-          providerType: 'claude',
-          source: 'claude-managed',
-          aiCreditsRouted: false,
-          sdkModel: 'haiku',
-          release: (): void => undefined,
-        },
-        abortController: new AbortController(),
+        workOwner: { kind: 'personal' },
       });
-    expect(outcome.value).toEqual({ threads: 0 });
-    // The dispatch module this case loaded read the mocked preferences, so
-    // terminal workers were on for it.
-    expect(readPreferencesFile).toHaveBeenCalled();
-    expect(only(s.calls)).toMatchObject({
-      permissionMode: 'dontAsk',
-      settingSources: [],
-      tools: [],
-      allowedTools: [TOOL],
-      disallowedTools: ['mcp__claude_ai_Slack'],
-      persistSession: false,
-      model: 'haiku',
-    });
-    expect(events).toEqual([INIT, SEARCH_USE, SEARCH_RESULT, RESULT]);
-    // Without a deny list ToolSearch loads the tool first: one turn more.
-    await poll.runGmailTriggerPollHelper({
-      systemPrompt: 'system',
-      userMessage: 'poll',
-      schema: { type: 'object' },
-      isResult: isAnswer,
-      disallowedTools: [],
-      onEvent,
-      workOwner: { kind: 'personal' },
-    });
-    expect(requests[1]).toMatchObject({ maxTurns: 2 });
+      expect(inMain).not.toHaveBeenCalled();
+      expect(daemonOutcome).toEqual({
+        value: { threads: 0 },
+        usage: { inputTokens: 5, outputTokens: 2 },
+      });
+      expect(events).toEqual([INIT, SEARCH_USE, SEARCH_RESULT, RESULT]);
+      expect(wireRequests).toHaveLength(1);
+      const [request] = wireRequests;
+      if (!request) throw new Error('The poll sent no daemon request.');
+      expect(request).toMatchObject({
+        version: 1,
+        kind: 'gmail_trigger_poll',
+        model: 'haiku',
+        // The search is the last turn once a deny list is known (CAN-10504).
+        maxTurns: 1,
+        workOwner: { kind: 'personal' },
+        localMemoryEnabled: true,
+        connectorRead: {
+          tool: TOOL,
+          disallowedTools: ['mcp__claude_ai_Slack'],
+        },
+      });
+      expect(request).not.toHaveProperty('cwd');
+      expect(request).not.toHaveProperty('envOverride');
+
+      // The engine's closed connector-read launch posture still runs without a
+      // terminal worker even when terminal workers are enabled.
+      const launchEvents: unknown[] = [];
+      const s = script(INIT, SEARCH_USE, SEARCH_RESULT, RESULT);
+      const outcome = await ports
+        .createDesktopStructuredHelperPorts()
+        .runner.run({
+          helperRunId: 'run-1',
+          request: {
+            kind: 'gmail_trigger_poll',
+            runnerKind: 'gmail_trigger_poll',
+            label: 'Gmail Trigger Poll',
+            model: 'haiku',
+            cwd: tmpdir(),
+            systemPrompt: 'system',
+            userMessage: 'poll',
+            schema: { type: 'object' },
+            maxTurns: 1,
+            timeoutMs: 90_000,
+            localMemoryEnabled: true,
+            routing: { onDeviceOnly: false },
+            policyRefusalMessage: 'blocked',
+            connectorRead: {
+              tool: TOOL,
+              disallowedTools: ['mcp__claude_ai_Slack'],
+              onEvent: (event: unknown): void => {
+                launchEvents.push(event);
+              },
+            },
+            isResult: isAnswer,
+          },
+          route: {
+            harness: 'claude',
+            providerType: 'claude',
+            source: 'claude-managed',
+            aiCreditsRouted: false,
+            sdkModel: 'haiku',
+            release: (): void => undefined,
+          },
+          abortController: new AbortController(),
+        });
+      expect(outcome.value).toEqual({ threads: 0 });
+      // The dispatch module this case loaded read the mocked preferences, so
+      // terminal workers were on for it.
+      expect(readPreferencesFile).toHaveBeenCalled();
+      expect(only(s.calls)).toMatchObject({
+        permissionMode: 'dontAsk',
+        settingSources: [],
+        tools: [],
+        allowedTools: [TOOL],
+        disallowedTools: ['mcp__claude_ai_Slack'],
+        persistSession: false,
+        model: 'haiku',
+      });
+      expect(launchEvents).toEqual([INIT, SEARCH_USE, SEARCH_RESULT, RESULT]);
+      // Without a deny list ToolSearch loads the tool first: one turn more.
+      await poll.runGmailTriggerPollHelper({
+        systemPrompt: 'system',
+        userMessage: 'poll',
+        schema: { type: 'object' },
+        isResult: isAnswer,
+        disallowedTools: [],
+        onEvent,
+        workOwner: { kind: 'personal' },
+      });
+      expect(wireRequests[1]).toMatchObject({ maxTurns: 2 });
+      expect(inMain).not.toHaveBeenCalled();
+    } finally {
+      for (const path of [
+        '../../canopy-runtime/electron-daemon-owner',
+        '../../helper-runs/helper-runs',
+        '../../lib/preferences-store',
+        '../../lib/claude-tui-workers',
+        '../../integration/claude-worker-session-service',
+        '../../lib/canopy-cloud-account-store',
+        '../../canopy-cloud/daemon-account-provisioning',
+      ])
+        forgetDoMock(path);
+    }
   });
 
   it('CAN-9910: applySharedBotUpdate refuses aborted signal and scoped reader switch without mutating the copy', async () => {

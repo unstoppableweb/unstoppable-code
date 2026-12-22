@@ -13,6 +13,9 @@ export const RENDERER_RELAY_SURFACES: readonly RendererRelaySurface[] = [
 // Connection setup, lease ownership and host stores stay with the relay's
 // host, never a renderer.
 const ADMIN_METHODS: ReadonlySet<string> = new Set([
+  // Archive storage commits require the desktop archive operation lock.
+  'core.archive.container.setLocked',
+  'core.archive.container.purge',
   'core.runtime.initialize',
   'worker.runtime.initialize',
   // Electron main's own provider-connector read (CAN-3166 S14).
@@ -28,6 +31,27 @@ const ADMIN_METHODS: ReadonlySet<string> = new Set([
   'core.worktree.summary.refresh',
   'core.worktree.summary.schedule',
   'core.worktree.summary.cancel',
+  // CAN-9912 L6: shared multi-repo creation posts to Canopy Cloud and owns the
+  // creation journal; only Electron main's proven peer sends it to core-daemon.
+  'core.workspace.sharedMultiRepo.create',
+  'core.workspace.sharedMultiRepo.resumePending',
+  'core.orgProject.memberMultiRepo.create',
+  // CAN-4167 / CAN-9910: plan diagram generation decides AI Credits fallback
+  // from its caller principal; only Electron main's proven peer reaches it.
+  'core.plan.diagram.generate',
+  // CAN-9912 L6: personal-to-organization project conversion, status, and host
+  // callbacks write personal-organization-upgrade.json and use daemon Cloud
+  // custody; proven peer only.
+  'core.workspace.personalUpgrade.status',
+  'core.workspace.personalUpgrade.convert',
+  'core.workspace.personalUpgrade.hostRequests',
+  'core.workspace.personalUpgrade.hostRespond',
+  // CAN-9907 L0 D1: bound workspace creates write organization bindings;
+  // proven peer only.
+  'core.workspace.bound.create',
+  // CAN-9905: the sign-in's Cloud requests carry passwords, codes and keys,
+  // and a signed-in answer the new credential; only Electron main sends them.
+  'core.integration.cloudAccount.signIn.step',
 ]);
 const ADMIN_PREFIXES: readonly string[] = [
   'core.client.lease.',
@@ -37,6 +61,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.mcpServer.harnessInstall.',
   // Electron main's own MCP account reads and writes under the daemon's cloud credential (CAN-9913).
   'core.catalog.mcpAccount.',
+  'core.catalog.organizationLayer.',
+  'core.catalog.connectorScope.',
   // Electron main's own desktop invocable inventory cache and resolver (CAN-9911).
   'core.catalog.invocableInventory.',
   // Electron main's own skill share nudges and use counts (CAN-9911).
@@ -74,10 +100,18 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.scriptActions.',
   // Deferred tools serve desktop agent tools through Electron main only (CAN-9909).
   'core.agent.deferredTools.',
+  // Only the leased desktop peer may answer a secret request or restart a
+  // managed launch (CAN-9909).
+  'core.agent.secretRequest.',
+  'core.agent.managedSecrets.',
   // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
   'core.agent.processPids.',
+  'core.agent.claudeTerminal.',
   // Electron main's own Codex reconstruction seed publishes (CAN-9909 P4a).
   'core.agent.codexReconstructionSeed.',
+  'core.agent.codexSpeed.',
+  // Electron main's own usage-limited chats registry (CAN-9909).
+  'core.agent.usageLimit.',
   // Electron main's own Claude worker runtime folders (CAN-9909 W-a1').
   'core.agent.claudeWorkerRuntime.',
   // Electron main's own delegated command output spools (CAN-9909).
@@ -88,12 +122,18 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.pullRequest.watchLedger.',
   // Electron main's own external project imports ledger (CAN-9912 L6).
   'core.workspace.externalProjectLedger.',
+  // Electron main's own foreign activity carryover ledger (CAN-9912 L6).
+  'core.workspace.foreignActivity.',
   // Electron main's own plugin catalog and cache publication (CAN-9911 T03).
   'worker.catalog.cache.',
   // Only the desktop adapter can bind a request to its initiating window.
   'worker.agent.provider.antigravityRuntime.',
   // Electron main's own provider usage snapshot (CAN-9909).
   'worker.agent.providerUsage.',
+  // Electron main's own passive usage-limits snapshot (CAN-9909).
+  'worker.agent.usageLimits.',
+  // Electron main's own provider facts for the provider registry (CAN-9909).
+  'worker.agent.provider.facts.',
   // The live-share host's grant list and a viewer's reads serve Electron
   // main's relay transport adapter only: a renderer must never name a
   // viewer attestation (CAN-10120).
@@ -110,6 +150,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.workEntry.',
   // Bot decision Overrides: main's IPC only, after its Bot modes check.
   'core.chat.botDecision.',
+  // Claude Code terminal launch & settlement: main's IPC only (CAN-9905).
+  'core.terminal.claude.',
   // The organization project catalog acts under the daemon's Cloud account
   // and serves Electron main's catalog client only (CAN-9912 L6 A1).
   'core.orgProject.',

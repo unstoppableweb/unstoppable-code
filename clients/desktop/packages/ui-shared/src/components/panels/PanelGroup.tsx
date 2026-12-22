@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type JSX,
@@ -164,6 +165,7 @@ export interface PanelGroupProps {
     panelId: string,
     clientX: number,
     clientY: number,
+    selectedPanelIds?: readonly string[],
   ) => void;
 }
 
@@ -387,6 +389,19 @@ function PanelGroupComponent({
     },
     [callbacks],
   );
+  // Only when the host batches closes; the strip then falls back to
+  // closing one by one.
+  const handleCloseTabs = useMemo(() => {
+    if (!callbacks.onCloseTabs) return undefined;
+    return (tabGroupId: string, panelIds: readonly string[]): void => {
+      callbacks.onCloseTabs?.(tabGroupId, panelIds);
+    };
+  }, [callbacks]);
+  const canBatchCloseTab = useMemo(() => {
+    if (!callbacks.canBatchCloseTab) return undefined;
+    return (tab: PanelTabModel): boolean =>
+      callbacks.canBatchCloseTab?.(tab) ?? true;
+  }, [callbacks]);
   const handleReorderTab = useCallback(
     (tabGroupId: string, panelId: string, toIndex: number): void => {
       callbacks.onReorderTab?.(tabGroupId, panelId, toIndex);
@@ -714,6 +729,8 @@ function PanelGroupComponent({
             activePanelId={group.activePanelId}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
+            onCloseTabs={handleCloseTabs}
+            canBatchCloseTab={canBatchCloseTab}
             onReorderTab={handleReorderTab}
             // A fixed layout keeps every tab in its own group: tabs still
             // reorder within the strip, but never move to another group.

@@ -27,6 +27,9 @@ export const SIDEBAR_VIEWPORT_SELECTOR = `[data-testid="${SIDEBAR_VIEWPORT_TEST_
 /** The More row a host rail pins above everything that scrolls beneath it. */
 export const SIDEBAR_MORE_LEAD_SELECTOR = '[data-sidebar-more-lead]';
 
+/** The Bots section's sticky header, which a host rail seats in its stack. */
+export const SIDEBAR_BOTS_HEADER_SELECTOR = '[data-sidebar-bots-header]';
+
 /** The sticky Projects band the rail's geometry is measured against. */
 export const STICKY_CONTROLS_SELECTOR =
   '[data-testid="sidebar-more-sticky-container"]';

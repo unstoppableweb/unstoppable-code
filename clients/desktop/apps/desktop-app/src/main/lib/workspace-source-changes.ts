@@ -1,3 +1,4 @@
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import type { SourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import type { BrowserWindow } from 'electron';
 import { z } from 'zod';
@@ -38,6 +39,7 @@ export {
 
 /** Host hooks of a source change: the window for setup progress. */
 interface SourceChangesHost<Event> {
+  caller?: CanopyCallerDescriptor;
   getWindow: () => BrowserWindow | null;
   git: SourceChangeGit;
   /** Called once `canopy.json` (and the instructions file) is written. */
@@ -101,7 +103,8 @@ const workspaceOutcomeSchema = projectOutcomeSchema.extend({
  * messages. Optional standalone revisions and retry keys record foreground
  * acceptance including binding publication, not completion of background
  * repository setup.
- * The operation stays unregistered.
+ * Window requests use the daemon after checkout preparation. A standalone
+ * in-process keyed transition retains its own acceptance and receipt.
  */
 export function applySourceChanges(
   request: Extract<WorkspaceSourceChangesRequest, { kind: 'workspace' }>,
@@ -199,6 +202,8 @@ async function applySourceChangesAdmitted(
         request.getWindow,
         request.git,
         request.onApplied,
+        undefined,
+        request.caller,
       );
     return applyWorkspaceSourceChangesToWorktree(
       change,
@@ -223,6 +228,8 @@ async function applySourceChangesAdmitted(
       request.getWindow,
       request.git,
       request.onApplied,
+      undefined,
+      request.caller,
     );
   return applyProjectSourceChangesToWorktree(
     change,

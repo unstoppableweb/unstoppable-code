@@ -1,9 +1,16 @@
+import type * as GitProvisioningRoute from '../canopy-runtime/daemon-git-provisioning-route';
+import type * as GitProvisioningFixture from './fixtures/git-provisioning';
+jest.mock('../canopy-runtime/daemon-git-provisioning-route', () =>
+  jest.requireActual<typeof GitProvisioningFixture>(
+    './fixtures/git-provisioning',
+  ),
+);
 // CAN-4070 rule: captured on the unchanged `repo:get-remote-url` IPC handler
 // and reference-repository health check before CAN-5135 routed their remote
 // reads through `worker.git.remote.get`. Real data root, workspace records,
 // Git checkouts, bare origins and repository shadows; only IPC registration
 // is mocked. Results are recorded as JSON text, so key order is pinned too.
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   type PathLike,
@@ -19,7 +26,8 @@ import {
 } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import {
   BrowserWindow as ElectronBrowserWindow,
   ipcMain as electronIpcMain,
@@ -31,7 +39,27 @@ import {
   type CanopyCallerDescriptor,
   type WorkerGitRemoteGetResult,
 } from '@canopy/protocol/canopy-core';
-import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
+import { DaemonCloneJobRegistry } from '@canopy/core-runtime/node/clone-jobs/registry';
+import {
+  CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+  CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  type CoreMutationFencePublishParams,
+} from '@canopy/protocol/canopy-core';
+import {
+  SCOPES,
+  seedFilesystemRecords,
+  worktreeHome,
+} from '../../../../core-daemon/src/__tests__/filesystem-fixtures';
+import { WorktreePruneRequired } from '../canopy-runtime/worktree-prune-required';
+import {
+  runCloneJobInDaemon,
+  resetDaemonCloneJobsForTests,
+} from '../lib/daemon-clone-jobs-route';
+import {
+  createCanopyOwnerProof,
+  createCanopyDesktopPeerProof,
+} from '@canopy/core-transport';
 import { connectCanopyClient } from '@canopy/core-client/node';
 import {
   deriveLocalAuthorityIdentity,
@@ -1223,7 +1251,7 @@ describe('a file URL origin', () => {
 // CAN-4096 Capture (CAN-7937) pinned a stat-only probe on both channels, so
 // two calls that probed before either created the path shared it. Fix
 // (CAN-7971): each call reserves its destination with an exclusive mkdir.
-describe('repo:add-remote and repo:init-local', () => {
+describe('repo:add-remote via worker.git.repository.clone and repo:init-local via worker.git.repository.initialize', () => {
   const realMkdir =
     jest.requireActual<typeof FsPromises>('node:fs/promises').mkdir;
   afterEach(() => {
@@ -3562,6 +3590,7 @@ describe('CAN-9912 W5 recovery stops an attach already under way', () => {
       dataRootHash: 'a'.repeat(64),
       ports: { descriptor: {}, supervisor: {} },
     },
+    dispose: (): Promise<void> => Promise.resolve(),
     connect: jest.fn(dial),
     owner: {
       isSpawnedDaemon: (): Promise<boolean> => Promise.resolve(spawned),
@@ -7960,3 +7989,385 @@ describe('reference repository status owner on core-daemon (CAN-9912)', () => {
     }
   });
 });
+
+it('projects a repository initialize failure with the fixed message and numeric Git exit code', async () => {
+  const { sendRepositoryCreation } = jest.requireActual<
+    typeof GitProvisioningRoute
+  >('../canopy-runtime/daemon-git-provisioning-route');
+  const message = 'Git could not create the repository.';
+  const instruction = jest.fn().mockRejectedValueOnce(
+    new localRepositoryClient.CanopyClientError({
+      kind: 'internal',
+      message,
+      details: { gitFailure: 'other', exitCode: 128 },
+      retry: { kind: 'never' },
+    }),
+  );
+  const files = jest
+    .spyOn(localRepositoryAccess, 'getElectronDaemonFilesContext')
+    .mockResolvedValue({ authorityId: 'golden', canonicalDataRoot: tmpdir() });
+  const connections = jest
+    .spyOn(localRepositoryAccess, 'getElectronDaemonConnections')
+    .mockImplementation(
+      jest.fn().mockReturnValue({
+        get: () => Promise.resolve({ client: { instruction } }),
+      }),
+    );
+  try {
+    await expect(
+      sendRepositoryCreation(randomUUID(), {
+        operation: 'worker.git.repository.initialize',
+        effect: { kind: 'empty', directory: tmpdir() },
+      }),
+    ).rejects.toMatchObject({ message, code: 128 });
+  } finally {
+    connections.mockRestore();
+    files.mockRestore();
+  }
+});
+
+(hostPlatformOperatingSystem() === 'win32' ? describe.skip : describe)(
+  'desktop Git provisioning over the proven peer',
+  () => {
+    let client: ElectronDaemonClient;
+    const { sendRepositoryCreation, sendWorktreeRemove, sendWorktreePrune } =
+      jest.requireActual<typeof GitProvisioningRoute>(
+        '../canopy-runtime/daemon-git-provisioning-route',
+      );
+    const SINGLE = SCOPES.single;
+    const fenced = (fence: string): object => ({
+      payload: {
+        kind: 'failed_precondition',
+        details: { fence },
+        retry: { kind: 'never' },
+      },
+    });
+    let dataRoot: string;
+    let daemon: Awaited<ReturnType<typeof startCanopyDaemon>>;
+    let publish: (params: CoreMutationFencePublishParams) => Promise<unknown>;
+    let closeOwner: () => Promise<void>;
+    const spies: jest.SpyInstance[] = [];
+    let repository: string;
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', ['-C', cwd, ...args], {
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+
+    beforeEach(async () => {
+      dataRoot = realpathSync(mkdtempSync(join(tmpdir(), 'git-peer-')));
+      await seedFilesystemRecords(dataRoot);
+      const secret = randomBytes(32);
+      daemon = await startCanopyDaemon({
+        dataRoot,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(dataRoot, 'secure'),
+        coworkManagedDirName: '.canopy',
+        environment: { PATH: process.env.PATH },
+        ownerSecret: secret,
+        w5Host: true,
+      });
+      const dataRootHash = createHash('sha256').update(dataRoot).digest('hex');
+      process.env.CANOPY_DATA_DIR = dataRoot;
+      const endpoint = {
+        kind: 'socket',
+        path: daemon.descriptor.endpoint.path,
+        auth: {
+          secret: await readFile(daemon.descriptor.tokenRef, 'utf8'),
+          dataRootHash,
+        },
+      } as const;
+      const owner = await connectCanopyClient({
+        endpoint,
+        clientName: 'owner',
+        clientVersion: '1',
+        ownerProof: (id) => createCanopyOwnerProof(secret, id, dataRootHash),
+        definitions: {
+          queries: {},
+          instructions: {
+            ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+            ...CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+          },
+          streams: CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+        },
+      });
+      closeOwner = (): Promise<void> => owner.close();
+      await owner.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'electron-main:owner',
+        interfaceKind: 'desktop',
+        label: 'desktop',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 15000,
+        _meta: { idempotencyKey: randomUUID() },
+      });
+      await owner.openStream(
+        'core.mutationFence.activity',
+        {},
+        { onFrame: () => undefined },
+      );
+      publish = (params): Promise<unknown> =>
+        owner.instruction('core.mutationFence.publish', {
+          ...params,
+          revision: 2,
+        });
+      client = await connectCanopyClient({
+        endpoint,
+        clientName: 'desktop-git',
+        clientVersion: '1',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+        desktopPeerProof: (id) =>
+          createCanopyDesktopPeerProof(secret, id, dataRootHash),
+      });
+      await client.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'desktop-core-git',
+        interfaceKind: 'desktop',
+        label: 'Git',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 15000,
+        _meta: { idempotencyKey: randomUUID() },
+      });
+      const { authorityId } = client.identity;
+      if (authorityId === null) throw new Error('daemon has no authority');
+      spies.push(
+        jest
+          .spyOn(localRepositoryAccess, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({
+            authorityId,
+            canonicalDataRoot: dataRoot,
+          }),
+        jest
+          .spyOn(localRepositoryAccess, 'getElectronDaemonConnections')
+          .mockImplementation(
+            jest
+              .fn()
+              .mockReturnValue({ get: () => Promise.resolve({ client }) }),
+          ),
+      );
+      repository = join(dataRoot, 'repository');
+      await mkdir(repository);
+      await publish({ kind: 'snapshot', epoch: 1, fenced: [] });
+      await sendRepositoryCreation(randomUUID(), {
+        operation: 'worker.git.repository.initialize',
+        effect: { kind: 'seeded', directory: repository, name: 'Source' },
+      });
+      expect(await readFile(join(repository, 'README.md'), 'utf8')).toBe(
+        '# Source\n',
+      );
+    }, 30000);
+
+    afterEach(async () => {
+      process.env.CANOPY_DATA_DIR = dataDir;
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      await resetDaemonCloneJobsForTests();
+      await client?.close();
+      await closeOwner?.();
+      await daemon?.stop('test');
+      if (dataRoot) await rm(dataRoot, { recursive: true, force: true });
+    });
+
+    it('joins a live clone to the daemon job and maps invalid HEAD details and Git exit codes', async () => {
+      const jobId = randomUUID();
+      const destination = join(dataRoot, 'clone');
+      await mkdir(destination);
+      const checkout = jest.spyOn(DaemonCloneJobRegistry.prototype, 'checkout');
+      try {
+        await runCloneJobInDaemon(
+          { id: jobId, remoteUrl: repository },
+          async ({ signal, progress }) => {
+            await sendRepositoryCreation(randomUUID(), {
+              operation: 'worker.git.repository.clone',
+              effect: {
+                kind: 'live-progress',
+                destination,
+                url: repository,
+                signal,
+                onProgress: progress,
+              },
+            });
+            return { id: 'cloned', name: 'Source' };
+          },
+        );
+        expect(checkout).toHaveBeenCalledTimes(1);
+        expect(checkout).toHaveBeenCalledWith(jobId);
+        const joined = checkout.mock.results[0];
+        if (joined?.type !== 'return')
+          throw new Error('Clone job was not joined');
+        expect(joined.value?.signal).toBeInstanceOf(AbortSignal);
+        expect(joined.value?.progress).toEqual(expect.any(Function));
+        expect(await readFile(join(destination, 'README.md'), 'utf8')).toBe(
+          '# Source\n',
+        );
+      } finally {
+        checkout.mockRestore();
+      }
+      const clone = async (
+        name: string,
+        url: string,
+        owned: boolean,
+      ): Promise<void> => {
+        const directory = join(dataRoot, name);
+        await mkdir(directory);
+        await sendRepositoryCreation(randomUUID(), {
+          operation: 'worker.git.repository.clone',
+          effect: {
+            kind: 'clone',
+            destination: directory,
+            url,
+            destinationCreatedByRequest: owned,
+          },
+        });
+      };
+      await expect(
+        clone('failed', join(dataRoot, 'missing.git'), false),
+      ).rejects.toMatchObject({ code: 128 });
+      const remote = join(dataRoot, 'invalid.git');
+      git(repository, 'clone', '-q', '--bare', repository, remote);
+      git(remote, 'update-ref', 'refs/heads/-bad', 'HEAD');
+      git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/-bad');
+      for (const owned of [true, false]) {
+        const name = owned ? 'owned' : 'reserved';
+        const error = await clone(name, remote, owned).catch(
+          (cause: unknown) => cause,
+        );
+        if (
+          !(
+            error instanceof
+            repoSelectionInProcessGit.InvalidRemoteHeadCloneError
+          )
+        )
+          throw error;
+        expect(error.code).toBe('invalid-remote-default-branch');
+        if (owned) {
+          expect(error.cleanupError).toBeUndefined();
+          await expect(access(join(dataRoot, name))).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        } else {
+          expect(error.cleanupError).toBeInstanceOf(Error);
+          expect(error.message).toContain(join(dataRoot, name));
+          await access(join(dataRoot, name));
+        }
+      }
+    }, 30000);
+
+    it('rolls back a failed source change past a sibling autoDelete hold without losing the original error', async () => {
+      const projectId = 'single';
+      const workspace = join(dataRoot, 'workspaces', projectId);
+      await writeFile(
+        join(workspace, 'workspace.json'),
+        JSON.stringify({
+          version: 1,
+          type: 'single-repo',
+          repoPath: repository,
+          repos: [],
+        }),
+      );
+      await publish({
+        kind: 'snapshot',
+        epoch: 2,
+        fenced: [{ ...SINGLE, hold: 'autoDelete' }],
+      });
+      await expect(
+        sendWorktreePrune({ workspaceId: projectId }, repository),
+      ).rejects.toMatchObject(fenced('held'));
+      const { applyProjectSourceChangesToWorktree } =
+        await import('../lib/project-source-change-apply');
+      const { readWorkspaceWorktrees } =
+        await import('../lib/workspace-persistence');
+      const { createW5DaemonRecordStore, w5RecordPortTransport } =
+        await import('../lib/w5-daemon-record-store');
+      const { __setDesktopW5FileStoreForTests } =
+        await import('../lib/w5-commit-log-file-store');
+      __setDesktopW5FileStoreForTests(
+        createW5DaemonRecordStore({ transport: w5RecordPortTransport(client) }),
+      );
+      const original = new Error('failed after the target was recorded');
+      let checkout: string | undefined;
+      let recorded: string | undefined;
+      try {
+        await expect(
+          applyProjectSourceChangesToWorktree(
+            { projectId, target: { mode: 'new', existingWorktreeIds: [] } },
+            () => null,
+            {
+              createWorktree: (repo, path, branch) => {
+                git(repo, 'worktree', 'add', '-qb', branch, path);
+                checkout = path;
+                return Promise.resolve(branch);
+              },
+              removeWorktree: async (repo, path) => {
+                const row = (await readWorkspaceWorktrees(projectId)).find(
+                  (candidate) => candidate.displayName === basename(path),
+                );
+                if (!row) throw new Error('No recorded checkout');
+                recorded = row.uuid;
+                await sendWorktreeRemove(
+                  { workspaceId: projectId, worktreeId: row.uuid },
+                  repo,
+                  row.displayName,
+                  { rollbackCreated: true },
+                );
+              },
+              bestEffortPruneWorktrees: jest.fn(),
+            },
+            () => {
+              throw original;
+            },
+          ),
+        ).rejects.toBe(original);
+        expect(recorded).toBeDefined();
+        expect(
+          (await readWorkspaceWorktrees(projectId)).map((row) => row.uuid),
+        ).toEqual([SINGLE.worktreeId]);
+        if (!checkout) throw new Error('No checkout created');
+        await expect(access(checkout)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+        await access(worktreeHome(dataRoot, projectId));
+      } finally {
+        __setDesktopW5FileStoreForTests(undefined);
+      }
+    }, 30000);
+
+    it('maps confirmed fallback removal to WorktreePruneRequired and prunes the stale registration', async () => {
+      const scope = SCOPES.single;
+      const target = worktreeHome(dataRoot, 'single');
+      await rm(target, { recursive: true });
+      git(repository, 'worktree', 'add', '-qb', 'task', target);
+      await expect(
+        sendWorktreeRemove(scope, repository, 'wrong'),
+      ).rejects.toThrow();
+      await publish({
+        kind: 'snapshot',
+        epoch: 2,
+        fenced: [{ ...SINGLE, hold: 'autoDelete' }],
+      });
+      await expect(
+        sendWorktreeRemove(scope, repository, 'task', {
+          rollbackCreated: true,
+        }),
+      ).rejects.toMatchObject(fenced('held'));
+      await access(join(target, '.git'));
+      await publish({ kind: 'snapshot', epoch: 3, fenced: [] });
+      // A locked registration needs --force twice. The worker uses one, then
+      // removes the verified folder and reports that the registration remains.
+      git(repository, 'worktree', 'lock', target);
+      await expect(
+        sendWorktreeRemove(scope, repository, 'task'),
+      ).rejects.toBeInstanceOf(WorktreePruneRequired);
+      await expect(access(target)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(git(repository, 'worktree', 'list', '--porcelain')).toContain(
+        target,
+      );
+      git(repository, 'worktree', 'unlock', target);
+      await sendWorktreePrune({ workspaceId: 'single' }, repository);
+      expect(git(repository, 'worktree', 'list', '--porcelain')).not.toContain(
+        target,
+      );
+    }, 30000);
+  },
+);

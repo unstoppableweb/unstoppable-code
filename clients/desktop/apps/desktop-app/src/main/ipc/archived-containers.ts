@@ -865,7 +865,10 @@ export function registerArchivedContainerHandlers(
           deleted: await purgeArchivedContainer(
             request.projectId,
             request.containerId,
-            { onlyIfDeleted: request.onlyIfDeleted },
+            {
+              operation: 'core.archive.container.delete',
+              onlyIfDeleted: request.onlyIfDeleted,
+            },
           ),
           manifest: identity,
         };

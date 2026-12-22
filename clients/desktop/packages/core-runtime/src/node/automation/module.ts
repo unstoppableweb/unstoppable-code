@@ -37,7 +37,8 @@ const noManageHost: AutomationManageHost = {
  * With `scheduler`, the module also runs the automation clock (CAN-9910 A1)
  * from start to stop. Without it (no owner channel to run on), nothing fires.
  * With `manage`, it serves the Automations page (`core.automation.manage.*`,
- * CAN-9910 W611) against this store; without it those answer
+ * CAN-9910 W611, and its installs and review approvals, W622) against this
+ * store; without it those answer
  * `capability_unavailable`.
  */
 export function createAutomationStoreModule(
@@ -138,6 +139,12 @@ export function createAutomationStoreModule(
           manage.runNow(params, ctx.signal),
         'core.automation.manage.moveSchedule': (params, ctx) =>
           manage.moveSchedule(params, ctx.signal),
+        'core.automation.manage.installShared': (params, ctx) =>
+          manage.installShared(params, ctx.signal),
+        'core.automation.manage.installCapabilityPackage': (params, ctx) =>
+          manage.installCapabilityPackage(params, ctx.signal),
+        'core.automation.manage.approveSharedPipelineReview': (params, ctx) =>
+          manage.approveSharedPipelineReview(params, ctx.signal),
       },
       streams: {},
     },

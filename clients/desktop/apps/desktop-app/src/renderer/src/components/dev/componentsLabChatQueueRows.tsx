@@ -118,8 +118,17 @@ const ROW_CASES: readonly RowCase[] = [
     props: { text: MESSAGE, ...BASE_ACTIONS },
   },
   {
-    label: 'Reorderable: drag handle first',
-    props: { text: MESSAGE, ...BASE_ACTIONS, reorder: { handleProps: {} } },
+    label: 'Reorderable: drag handle first, Move up / Move down in More menu',
+    props: {
+      text: MESSAGE,
+      ...BASE_ACTIONS,
+      reorder: {
+        handleProps: {},
+        menuActions: true,
+        onMoveUp: noop,
+        onMoveDown: noop,
+      },
+    },
   },
   {
     label: 'Being dragged: the row is lifted',
@@ -325,7 +334,12 @@ const ROW_CASES: readonly RowCase[] = [
       text: MESSAGE,
       ...BASE_ACTIONS,
       surface: 'drawer',
-      reorder: { handleProps: {} },
+      reorder: {
+        handleProps: {},
+        menuActions: true,
+        onMoveUp: noop,
+        onMoveDown: noop,
+      },
     },
   },
   {
@@ -544,6 +558,17 @@ const CORNER_CASES: readonly ActionsCase[] = [
   [
     'Badge: icon Edit and Clear',
     { placement: 'corner', variant: 'badge', onEdit: noop, onCancel: noop },
+  ],
+  [
+    'Badge: Move up, Move down, Edit and Clear',
+    {
+      placement: 'corner',
+      variant: 'badge',
+      onMoveUp: noop,
+      onMoveDown: noop,
+      onEdit: noop,
+      onCancel: noop,
+    },
   ],
   [
     'Sending: Edit hidden, Clear disabled',

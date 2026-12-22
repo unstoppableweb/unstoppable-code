@@ -143,7 +143,7 @@ async function resolveRoots(
  * No network/device-path refusal: the path is a trusted root plus a safe
  * relative path, and a root on a UNC share keeps reading as it always did.
  */
-async function openContainedRegularFile(
+export async function openContainedRegularFile(
   joinedPath: string,
   roots: FilesystemFileReadInput['roots'],
   io: FilesystemFileReadIo,

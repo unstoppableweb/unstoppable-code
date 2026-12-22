@@ -2,8 +2,10 @@ import { existsSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { RuntimeModule } from '@canopy/core-runtime';
+import type { ApprovalRule } from '@canopy/protocol/approval-policy';
 import {
   type ApprovalRuleRevisions,
+  addApprovalRuleOnce,
   createApprovalRuleRevisions,
   createNodeApprovalsFileIo,
   createWorkspaceApprovalsManifestReader,
@@ -129,12 +131,41 @@ function workspaceRootDirFor(dataRoot: string, workspaceId: string): string {
 }
 
 /**
+ * The approval rules a daemon-owned Claude terminal session evaluates its
+ * tool calls with (CAN-9905), read from the same stores that serve
+ * `core.approval.*`. A tier that cannot be read keeps only its deny rules and
+ * forces a prompt, as Electron main's approval service does.
+ */
+export interface DaemonClaudeTerminalRuleSource {
+  read(workspaceId: string): Promise<{
+    readonly project: readonly ApprovalRule[];
+    readonly global: readonly ApprovalRule[];
+    readonly forcePrompt: boolean;
+  }>;
+  add(
+    scope: 'project' | 'global',
+    workspaceId: string,
+    rule: ApprovalRule,
+  ): Promise<void>;
+}
+
+/**
  * Composes the daemon's `core.approval.*` rules and default-mode module over
  * the canonical data root.
  */
 export function createDaemonApprovalRulesModule(
   options: DaemonApprovalRulesOptions,
 ): RuntimeModule {
+  return createDaemonApprovalRulesRuntime(options).module;
+}
+
+/** The `core.approval.*` module and the rule source its stores back. */
+export function createDaemonApprovalRulesRuntime(
+  options: DaemonApprovalRulesOptions,
+): {
+  readonly module: RuntimeModule;
+  readonly claudeTerminalRules: DaemonClaudeTerminalRuleSource;
+} {
   const { dataRoot } = options;
   const revisions = options.revisions ?? createApprovalRuleRevisions();
   const io = createNodeApprovalsFileIo({
@@ -253,10 +284,45 @@ export function createDaemonApprovalRulesModule(
     return (await isCoworkWorkspace(legacyId)) ? legacyId : undefined;
   }
 
+  const claudeTerminalRules: DaemonClaudeTerminalRuleSource = {
+    async read(workspaceId) {
+      const [fileResult, manifest, preferences] = await Promise.all([
+        workspaceStore.readWorkspaceApprovalsResult(workspaceId),
+        manifestReader.readWorkspaceApprovalsManifest(workspaceId),
+        preferencesStore.readApprovalPreferences(),
+      ]);
+      const projectUnreadable = fileResult.status === 'unreadable';
+      const globalUnreadable = preferences.authority === 'unreadable';
+      const denies = (rules: readonly ApprovalRule[]): ApprovalRule[] =>
+        rules.filter((rule) => rule.behavior === 'deny');
+      return {
+        project: [
+          ...(projectUnreadable
+            ? denies(fileResult.file.rules)
+            : fileResult.file.rules),
+          ...denies(manifest.rules),
+        ],
+        global: globalUnreadable
+          ? denies(preferences.globalApprovalRules)
+          : preferences.globalApprovalRules,
+        forcePrompt: projectUnreadable || globalUnreadable,
+      };
+    },
+    async add(scope, workspaceId, rule) {
+      if (scope === 'project') {
+        await workspaceStore.addWorkspaceApprovalRule(workspaceId, rule);
+        return;
+      }
+      await preferencesStore.updateGlobalApprovalRules((existing) =>
+        addApprovalRuleOnce([...existing], rule),
+      );
+    },
+  };
+
   // Live daemon-hosted agent sessions are composed in the follow-up agent-host
   // / pending-approvals slice (CAN-6995 / ag-approval-pending); until then
   // `onModeSet` is omitted here because no daemon-hosted session exists yet.
-  return createCoreApprovalRulesModule({
+  const module = createCoreApprovalRulesModule({
     workspaceStore,
     manifestReader,
     preferencesStore,
@@ -269,4 +335,5 @@ export function createDaemonApprovalRulesModule(
       return undefined;
     },
   });
+  return { module, claudeTerminalRules };
 }

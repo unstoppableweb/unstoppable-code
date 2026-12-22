@@ -1,34 +1,24 @@
-import { BrowserWindow } from 'electron';
-import { rm } from 'node:fs/promises';
 import {
-  IPC_CHANNELS,
-  type CloneJobSnapshot,
-} from '@canopy/desktop-shared/types';
-import { CloneJobRegistry } from './clone-jobs';
-import { sendToWebContents } from '../lib/web-contents-send';
+  runCloneJobInDaemon,
+  shutdownDaemonCloneJobs,
+  type RunCloneJobInput,
+} from '../lib/daemon-clone-jobs-route';
 import { stopUntrackedWorkspaceClones } from '../lib/workspace-service';
+import type { CloneJobContext } from './clone-jobs';
 
-let registry: CloneJobRegistry | undefined;
-
-function broadcast(jobs: CloneJobSnapshot[]): void {
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed())
-      sendToWebContents(
-        window.webContents,
-        IPC_CHANNELS.cloneJobsChanged,
-        jobs,
-      );
-  }
+export interface CloneJobsHost {
+  run<T extends { id: string; name: string }>(
+    input: RunCloneJobInput,
+    work: (context: CloneJobContext) => Promise<T>,
+  ): Promise<T>;
 }
 
-export function getCloneJobs(): CloneJobRegistry {
-  registry ??= new CloneJobRegistry({
-    changed: broadcast,
-    removeDirectory: (path): Promise<void> =>
-      rm(path, { recursive: true, force: true, maxRetries: 3 }),
-    now: Date.now,
-  });
-  return registry;
+const cloneJobsHost: CloneJobsHost = {
+  run: runCloneJobInDaemon,
+};
+
+export function getCloneJobs(): CloneJobsHost {
+  return cloneJobsHost;
 }
 
 /**
@@ -37,5 +27,5 @@ export function getCloneJobs(): CloneJobRegistry {
  */
 export async function shutdownCloneJobs(): Promise<void> {
   stopUntrackedWorkspaceClones();
-  await registry?.shutdown();
+  await shutdownDaemonCloneJobs();
 }

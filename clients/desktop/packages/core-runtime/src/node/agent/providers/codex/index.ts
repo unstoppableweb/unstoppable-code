@@ -182,3 +182,5 @@ export type {
   CodexSpeedTurnFailureContract as CodexSpeedTurnFailure,
   CodexCapabilityTransitionContract as CodexCapabilityTransition,
 } from './types';
+
+export { codexSpeedRouteProfileFromObservation } from './speed-route';

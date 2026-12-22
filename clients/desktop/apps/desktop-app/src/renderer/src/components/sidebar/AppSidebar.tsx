@@ -77,6 +77,7 @@ import {
 import { MoreStickyLead } from './StickyWorkspaceControls';
 import { DesktopRailPlaceholder } from './DesktopRailPlaceholder';
 import { CustomizeSidebarModal } from './CustomizeSidebarModal';
+import { deriveStickyStackSeats } from './sticky-stack-seats';
 import type { NavigationPage } from '@/stores/navigationStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { publishRecoveryShellSnapshot } from '@/stores/recoveryShellSnapshotStore';
@@ -106,6 +107,8 @@ import {
   desktopSidebarSectionsStore,
   useDesktopSidebarSections,
 } from '@/stores/sidebarSectionsStore';
+import { useLiveShareSharedWithYouNews } from '@/live-share/useLiveShareSharedWithYouNews';
+import { SHARED_WITH_YOU_HIDDEN_NEWS_LABEL } from '@canopy/ui-app/sidebar';
 import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import {
   Surface,
@@ -166,6 +169,7 @@ import {
   CHATS_CONTENT_SELECTOR,
   CHATS_HEADER_SELECTOR,
   CHATS_HEADER_STUCK_ATTR,
+  CHATS_HEADER_SEAT_BOTTOM_ATTR,
   isChatsContentOccluded,
 } from '@canopy/ui-app/sidebar';
 import { formatShortcut as formatShortcutHint } from '@canopy/ui-shared/lib/shortcuts';
@@ -177,6 +181,7 @@ import {
 import {
   PROJECTS_HEADER_SELECTOR,
   PROJECTS_PIN_SELECTOR,
+  SIDEBAR_BOTS_HEADER_SELECTOR,
   SIDEBAR_FLOW_SECTION_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
   SIDEBAR_VIEWPORT_SELECTOR,
@@ -251,12 +256,11 @@ const STICKY_CONTROLS_TOP_PX = 1;
 const DEFAULT_WHEEL_LINE_HEIGHT_PX = 16;
 const WORKSPACE_HEADER_TOP_VAR = '--sidebar-workspace-header-top';
 /**
- * Height of the sticky Chats stack the Projects band stacks beneath: the
- * header, plus the selected chat's pinned copy while it is seated there.
+ * Height of the sticky stack the Projects band seats beneath: More, then the
+ * Bots and Chats headers in the user's order, with the selected chat's
+ * pinned copy while it is seated under the Chats header.
  */
-const CHATS_HEADER_HEIGHT_VAR = '--sidebar-chats-header-height';
-/** Height of the pinned More row that tops the sticky stack. */
-const MORE_HEIGHT_VAR = '--sidebar-more-height';
+const STICKY_STACK_HEIGHT_VAR = '--sidebar-sticky-stack-height';
 
 /**
  * Height of the occlusion band the scroll-driven clip keeps below the stuck
@@ -278,8 +282,14 @@ const EXTERNAL_PROJECTS_HEADER_OFFSET_VAR =
   '--sidebar-external-projects-header-offset';
 
 interface StickyViewportMetrics {
-  moreHeight: number;
+  /** Where the Chats header is seated, viewport-relative. */
+  chatsHeaderTop: number;
   chatsStackHeight: number;
+  /**
+   * The Chats header is seated above the band (ordered above Projects), not
+   * under it. True while Chats is hidden.
+   */
+  chatsAboveProjects: boolean;
   workspaceHeaderTop: number | null;
   selectedPinBottomClip: number;
   /** A host-rendered Projects header's height under the band, else 0. */
@@ -298,8 +308,9 @@ function getStickyViewportMetrics(
   let metrics = stickyViewportMetrics.get(viewport);
   if (!metrics) {
     metrics = {
-      moreHeight: 0,
+      chatsHeaderTop: STICKY_CONTROLS_TOP_PX,
       chatsStackHeight: 0,
+      chatsAboveProjects: true,
       workspaceHeaderTop: null,
       selectedPinBottomClip: 0,
       externalProjectsHeaderHeight: 0,
@@ -333,9 +344,14 @@ function syncViewportScrollPadding(viewport: HTMLElement): void {
     metrics.externalProjectsHeaderHeight +
     metrics.selectedPinTopHeight;
   // The slot's own height is the CSS `2rem` default while it is reserved.
-  const scrollPadding = metrics.workspacesSlotReserved
+  const bandPadding = metrics.workspacesSlotReserved
     ? `calc(${stackPx}px + 2rem)`
     : `${stackPx}px`;
+  // A Chats header ordered after Projects seats under the band, so a chat row
+  // revealed from above must land below that header too (CAN-10648).
+  const scrollPadding = metrics.chatsAboveProjects
+    ? bandPadding
+    : `max(${bandPadding}, ${metrics.chatsHeaderTop + metrics.chatsStackHeight}px)`;
   // Compare against what was written: the browser may serialize the calc()
   // differently when read back from `style.scrollPaddingTop`.
   if (viewport.dataset.sidebarScrollPadding !== scrollPadding) {
@@ -436,10 +452,10 @@ function syncWorkspacesSlotHeightVar(
  * Height of the selected chat's copy while it is seated under the Chats
  * header, per viewport; absent while it is not.
  *
- * The copy stacks between the Chats header and the Projects band, so while it
- * is up it is part of the sticky stack: the band seats beneath it, the Chats
- * rows are cut at its bottom rather than the header's, and the band sticks
- * that much earlier. Folding it into the Chats header term keeps every one of
+ * The copy stacks under the Chats header, so while it is up it is part of
+ * the Chats stack: the Chats rows are cut at its bottom rather than the
+ * header's and, with Chats ordered above Projects, the band seats beneath it
+ * and sticks that much earlier. Folding it into the Chats header term keeps every one of
  * those offsets derived from the one measurement they already share.
  */
 const chatsSelectedPinHeight = new WeakMap<HTMLElement, number>();
@@ -453,8 +469,7 @@ const chatsSelectedPinHeight = new WeakMap<HTMLElement, number>();
 function chatsHeaderSeatBottom(viewport: HTMLElement): number {
   const metrics = getStickyViewportMetrics(viewport);
   return (
-    STICKY_CONTROLS_TOP_PX +
-    metrics.moreHeight +
+    metrics.chatsHeaderTop +
     metrics.chatsStackHeight -
     (chatsSelectedPinHeight.get(viewport) ?? 0)
   );
@@ -497,9 +512,101 @@ interface StickyWorkspaceHeaderOffsetMeasurement {
   readonly chatsHeader: HTMLElement | null;
   readonly chatsHeaderHeight: number;
   readonly moreHeight: number;
+  readonly botsHeader: HTMLElement | null;
+  /** The seated Bots header's height; 0 when it does not join the stack. */
+  readonly botsHeaderHeight: number;
+  /** The user's order puts the Bots header below the Chats header. */
+  readonly botsAfterChats: boolean;
+  /** The user's order puts Chats above Projects, or Chats is hidden. */
+  readonly chatsAboveProjects: boolean;
   readonly stickyControlsHeight: number;
   readonly projectsHeader: HTMLElement | null;
   readonly projectsHeaderHeight: number;
+}
+
+/**
+ * The node the user's section order is tested against: the Projects header,
+ * or the band when that header is not mounted. The band is mounted whenever
+ * the sticky stack is; the project rows are not (Projects collapsed).
+ */
+function resolveProjectsOrderAnchor(viewport: HTMLElement): HTMLElement | null {
+  return (
+    viewport.querySelector<HTMLElement>(PROJECTS_HEADER_SELECTOR) ??
+    viewport.querySelector<HTMLElement>(STICKY_CONTROLS_SELECTOR)
+  );
+}
+
+/**
+ * Whether the user's section order puts `element` above Projects. The one
+ * order test every term of the sticky stack uses: the seats
+ * (`measureStickyWorkspaceHeaderOffset`), the Bots seat
+ * (`resolveSeatedBotsHeader`) and the clip threshold
+ * (`computeWorkspacesStickyThreshold`), so they cannot disagree about which
+ * headers sit above the band (CAN-10648). With no Projects at all, every
+ * section counts as above it.
+ */
+function isAheadOfProjects(
+  element: HTMLElement,
+  projects: HTMLElement | null,
+): boolean {
+  return (
+    projects === null ||
+    (element.compareDocumentPosition(projects) &
+      Node.DOCUMENT_POSITION_FOLLOWING) !==
+      0
+  );
+}
+
+/**
+ * The Bots header when it holds a seat in the sticky stack: stuck (the
+ * Activity view lets it scroll away with its rows) and ahead of Projects in
+ * the user's section order. Seated, it stays a row of its own under More and
+ * above the Chats header and the Projects band, the spacing it has at rest
+ * (CAN-10631). Covered instead, it showed through the band's transparent
+ * top gap, its label touching the Projects header's. The header seat
+ * (`applyStickyWorkspaceHeaderOffset`) and the clip threshold
+ * (`computeWorkspacesStickyThreshold`) both count it through this one test.
+ */
+function resolveSeatedBotsHeader(
+  viewport: HTMLElement,
+  header: HTMLElement | null = viewport.querySelector<HTMLElement>(
+    SIDEBAR_BOTS_HEADER_SELECTOR,
+  ),
+): HTMLElement | null {
+  if (header === null || header.offsetHeight === 0) return null;
+  if (!isAheadOfProjects(header, resolveProjectsOrderAnchor(viewport))) {
+    return null;
+  }
+  const position =
+    header.ownerDocument.defaultView?.getComputedStyle(header).position;
+  return position === 'sticky' ? header : null;
+}
+
+/**
+ * Tells the Chats header's way back where its seat ends when the seat is
+ * under the band, the user's order putting Chats after Projects (CAN-10701);
+ * `null` removes it. Written with the seat itself, from the same numbers.
+ */
+function publishChatsSeatBottom(
+  header: HTMLElement | null,
+  seatBottom: number | null,
+): void {
+  if (header === null) return;
+  if (seatBottom === null) {
+    header.removeAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR);
+    return;
+  }
+  const value = String(seatBottom);
+  if (header.getAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR) !== value) {
+    header.setAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR, value);
+  }
+}
+
+/** Seats the Bots header at `top`, or hands it back to its stylesheet. */
+function seatBotsHeader(header: HTMLElement | null, top: number | null): void {
+  if (header === null) return;
+  const value = top === null ? '' : `${top}px`;
+  if (header.style.top !== value) header.style.top = value;
 }
 
 function measureStickyWorkspaceHeaderOffset(
@@ -522,12 +629,27 @@ function measureStickyWorkspaceHeaderOffset(
     viewport,
     stickyControls,
   );
+  const botsHeader = viewport.querySelector<HTMLElement>(
+    SIDEBAR_BOTS_HEADER_SELECTOR,
+  );
+  const seatedBotsHeader = resolveSeatedBotsHeader(viewport, botsHeader);
   return {
     stickyControls,
     workspacesContent,
     chatsHeader,
     chatsHeaderHeight: chatsHeader?.offsetHeight ?? 0,
     moreHeight: moreLead?.offsetHeight ?? 0,
+    botsHeader,
+    botsHeaderHeight: seatedBotsHeader?.offsetHeight ?? 0,
+    botsAfterChats:
+      botsHeader !== null &&
+      chatsHeader !== null &&
+      (chatsHeader.compareDocumentPosition(botsHeader) &
+        Node.DOCUMENT_POSITION_FOLLOWING) !==
+        0,
+    chatsAboveProjects:
+      chatsHeader === null ||
+      isAheadOfProjects(chatsHeader, resolveProjectsOrderAnchor(viewport)),
     stickyControlsHeight: stickyControls.getBoundingClientRect().height,
     projectsHeader,
     projectsHeaderHeight: projectsHeader?.offsetHeight ?? 0,
@@ -548,6 +670,14 @@ function applyStickyWorkspaceHeaderOffset(
   const metrics = getStickyViewportMetrics(viewport);
   if (!measurement) {
     metrics.workspaceHeaderTop = null;
+    seatBotsHeader(
+      viewport.querySelector<HTMLElement>(SIDEBAR_BOTS_HEADER_SELECTOR),
+      null,
+    );
+    publishChatsSeatBottom(
+      viewport.querySelector<HTMLElement>(CHATS_HEADER_SELECTOR),
+      null,
+    );
     const workspacesContent = viewport.querySelector<HTMLElement>(
       WORKSPACES_ROWS_SELECTOR,
     );
@@ -564,6 +694,10 @@ function applyStickyWorkspaceHeaderOffset(
     chatsHeader,
     chatsHeaderHeight,
     moreHeight,
+    botsHeader,
+    botsHeaderHeight,
+    botsAfterChats,
+    chatsAboveProjects,
     stickyControlsHeight,
     projectsHeader,
     projectsHeaderHeight,
@@ -575,47 +709,59 @@ function applyStickyWorkspaceHeaderOffset(
   // top-level SIBLING of Projects by contract (`chatsOutsideProjects`), so
   // widening that block is not available either.
   //
-  // The Chats header sticks above the Projects controls, so the band's
-  // bottom — the line every workspace-slot and clip offset is measured from —
-  // sits that much lower (CAN-2363).
+  // A Chats header ordered above Projects sticks above the Projects controls,
+  // so the band's bottom — the line every workspace-slot and clip offset is
+  // measured from — sits that much lower (CAN-2363). Ordered after Projects,
+  // it seats right under the band instead and lowers nothing (CAN-10648).
   // The selected chat's copy, while it is seated under the header, is part of
-  // the stack everything below seats beneath. A map read, not a layout read.
-  const chatsStackHeight =
-    chatsHeaderHeight +
-    (chatsHeader !== null ? (chatsSelectedPinHeight.get(viewport) ?? 0) : 0);
-  metrics.moreHeight = moreHeight;
-  metrics.chatsStackHeight = chatsStackHeight;
+  // the Chats stack. A map read, not a layout read.
+  // A seated Bots header keeps its own row in the stack, in the user's order,
+  // rather than being covered by whichever header sticks next (CAN-10631).
+  const seats = deriveStickyStackSeats({
+    topPx: STICKY_CONTROLS_TOP_PX,
+    more: moreHeight,
+    seatedBots: botsHeaderHeight,
+    chatsHeader: chatsHeaderHeight,
+    chatsSelectedPin:
+      chatsHeader !== null ? (chatsSelectedPinHeight.get(viewport) ?? 0) : 0,
+    botsAfterChats,
+    chatsAboveProjects,
+    externalProjectsHeader: projectsHeaderHeight,
+    controls: stickyControlsHeight,
+  });
+  metrics.chatsHeaderTop = seats.chatsHeaderTop;
+  metrics.chatsStackHeight = seats.chatsStackHeight;
+  metrics.chatsAboveProjects = chatsAboveProjects;
   setStylePropertyIfChanged(
     stickyControls,
-    CHATS_HEADER_HEIGHT_VAR,
-    `${chatsStackHeight}px`,
+    STICKY_STACK_HEIGHT_VAR,
+    `${seats.stackHeight}px`,
   );
-  setStylePropertyIfChanged(stickyControls, MORE_HEIGHT_VAR, `${moreHeight}px`);
-  // Seat the Chats header directly under the pinned More row from this same
-  // pass. Driving it imperatively keeps the stack's two offsets derived from
-  // one measurement instead of two independent var resolutions.
-  const chatsHeaderTop = `${STICKY_CONTROLS_TOP_PX + moreHeight}px`;
+  seatBotsHeader(botsHeader, seats.botsTop);
+  // Seat the Chats header from this same pass. Driving the headers
+  // imperatively keeps the stack's offsets derived from one measurement
+  // instead of independent var resolutions.
+  const chatsHeaderTop = `${seats.chatsHeaderTop}px`;
   if (chatsHeader !== null && chatsHeader.style.top !== chatsHeaderTop) {
     chatsHeader.style.top = chatsHeaderTop;
   }
+  publishChatsSeatBottom(
+    chatsHeader,
+    chatsAboveProjects ? null : seats.chatsPinSeatTop,
+  );
   // The selected chat's seat is the header's zero-height sibling, stuck at
   // the header's bottom edge.
   const chatsPinSeat = viewport.querySelector<HTMLElement>(
     CHATS_SELECTED_PIN_SELECTOR,
   );
-  const chatsPinSeatTop = `${
-    STICKY_CONTROLS_TOP_PX + moreHeight + chatsHeaderHeight
-  }px`;
+  const chatsPinSeatTop = `${seats.chatsPinSeatTop}px`;
   if (chatsPinSeat !== null && chatsPinSeat.style.top !== chatsPinSeatTop) {
     chatsPinSeat.style.top = chatsPinSeatTop;
   }
-  // The band's bottom is the whole sticky stack: More, then the Chats header
-  // (and a selected chat seated under it), then the controls themselves.
-  const headerTopPx =
-    stickyControlsHeight +
-    STICKY_CONTROLS_TOP_PX +
-    moreHeight +
-    chatsStackHeight;
+  // The band's bottom is the whole sticky stack: More, the Bots and Chats
+  // headers seated above it (and a selected chat seated under Chats), then
+  // the controls themselves.
+  const headerTopPx = seats.workspaceHeaderTop;
   metrics.workspaceHeaderTop = headerTopPx;
   const value = `${headerTopPx}px`;
   setStylePropertyIfChanged(workspacesContent, WORKSPACE_HEADER_TOP_VAR, value);
@@ -700,14 +846,9 @@ function computeWorkspacesStickyThreshold(
   viewport: HTMLElement,
   sentinelOffsetTop: number,
 ): number {
-  const projects =
-    viewport.querySelector<HTMLElement>(PROJECTS_HEADER_SELECTOR) ??
-    viewport.querySelector<HTMLElement>(WORKSPACES_ROWS_SELECTOR);
+  const projects = resolveProjectsOrderAnchor(viewport);
   const aheadOfProjects = (element: HTMLElement): boolean =>
-    projects === null ||
-    (element.compareDocumentPosition(projects) &
-      Node.DOCUMENT_POSITION_FOLLOWING) !==
-      0;
+    isAheadOfProjects(element, projects);
   const chatsSection = viewport.querySelector<HTMLElement>(
     CHATS_CONTENT_SELECTOR,
   );
@@ -720,15 +861,23 @@ function computeWorkspacesStickyThreshold(
   )) {
     if (aheadOfProjects(section)) aheadHeight += flowSectionHeight(section);
   }
-  // A selected chat seated under the Chats header lowers the band's seat by
-  // its height, so the band reaches that seat — and sticks — that much sooner.
-  // Whatever the order: the seat (`applyStickyWorkspaceHeaderOffset`) counts
-  // the Chats stack whenever a Chats header exists, so the two stay paired.
-  return (
-    sentinelOffsetTop +
-    aheadHeight -
-    (chatsSelectedPinHeight.get(viewport) ?? 0)
+  // A seated Bots header joins the sticky stack, as the Chats header does, so
+  // the band seats that much lower and sticks that much sooner: only its rows
+  // push the band down. Same predicate as the seat, so the two stay paired.
+  aheadHeight -= resolveSeatedBotsHeader(viewport)?.offsetHeight ?? 0;
+  // A selected chat seated under a Chats header ordered above Projects lowers
+  // the band's seat by its height, so the band reaches that seat — and
+  // sticks — that much sooner. Ordered after Projects, the copy seats under
+  // the band and moves nothing. Same order test as the seat
+  // (`applyStickyWorkspaceHeaderOffset`), so the two stay paired.
+  const chatsHeader = viewport.querySelector<HTMLElement>(
+    CHATS_HEADER_SELECTOR,
   );
+  const chatsPinAhead =
+    chatsHeader !== null && aheadOfProjects(chatsHeader)
+      ? (chatsSelectedPinHeight.get(viewport) ?? 0)
+      : 0;
+  return sentinelOffsetTop + aheadHeight - chatsPinAhead;
 }
 
 /**
@@ -947,6 +1096,14 @@ interface StickyWorkspaceRailLayout {
    * clear the stuck mark.
    */
   readonly chatsHeader: HTMLElement | null;
+  /**
+   * Where the Chats header's flow box ends, in scroll content: the rows
+   * block's top, or, with Chats collapsed and nothing in it selected, the
+   * header's own offset when it was measured off its seat. Null when it can't
+   * be known (measured stuck, no rows block): `offsetTop` includes the sticky
+   * offset.
+   */
+  readonly chatsHeaderFlowBottom: number | null;
   /** Flow offset of a host-rendered Projects header, or null when inside the band. */
   readonly externalProjectsHeaderFlowTop: number | null;
   readonly externalProjectsHeaderHeight: number;
@@ -1692,6 +1849,24 @@ function getStickyWorkspaceRailLayout(
   const chatsSectionMask = viewport.querySelector<HTMLElement>(
     CHATS_CONTENT_SELECTOR,
   );
+  const chatsHeader = viewport.querySelector<HTMLElement>(
+    CHATS_HEADER_SELECTOR,
+  );
+  const chatsHeaderOffsetTop =
+    chatsHeader === null
+      ? null
+      : getLayoutOffsetTop(chatsHeader) - viewportFlowTop;
+  const chatsHeaderFlowBottom =
+    chatsSectionMask !== null
+      ? getLayoutOffsetTop(chatsSectionMask) - viewportFlowTop
+      : chatsHeader !== null &&
+          chatsHeaderOffsetTop !== null &&
+          chatsHeaderOffsetTop >
+            viewport.scrollTop +
+              getStickyViewportMetrics(viewport).chatsHeaderTop +
+              0.5
+        ? chatsHeaderOffsetTop + chatsHeader.offsetHeight
+        : null;
   const stickyWorkspaceSlot = viewport.querySelector<HTMLElement>(
     STICKY_WORKSPACE_SLOT_SELECTOR,
   );
@@ -1744,7 +1919,8 @@ function getStickyWorkspaceRailLayout(
       ? getLayoutOffsetTop(chatsSectionMask) - viewportFlowTop
       : 0,
     chatsSectionHeight: chatsSectionMask?.offsetHeight ?? 0,
-    chatsHeader: viewport.querySelector<HTMLElement>(CHATS_HEADER_SELECTOR),
+    chatsHeader,
+    chatsHeaderFlowBottom,
     externalProjectsHeaderFlowTop: externalProjectsHeader
       ? getLayoutOffsetTop(externalProjectsHeader) - viewportFlowTop
       : null,
@@ -2091,9 +2267,10 @@ function syncStickyWorkspaceRail(
     return layout.stickyControlsVisible;
   }
 
-  // A selected chat seats in the sticky stack ABOVE the Projects band, so it
-  // is decided first: seating or releasing it moves the band's seat and the
-  // threshold every term below is measured from.
+  // A selected chat seats in the Chats stack, which sits ABOVE the Projects
+  // band when Chats is ordered above Projects, so it is decided first:
+  // seating or releasing it moves the band's seat and the threshold every
+  // term below is measured from.
   const pin = layout.selectedPin;
   const chatsPinState =
     pin?.seat === 'chats'
@@ -2142,8 +2319,16 @@ function syncStickyWorkspaceRail(
   const pinControls = layout.projectsPinAnchor;
   const pinTarget = layout.projectsPin;
   const measurePin = pinTarget !== null && pinControls !== null;
+  // A Chats header ordered after Projects whose flow position the layout
+  // pass could not know (collapsed, nothing selected, measured on its seat)
+  // is read live instead.
+  const chatsHeaderBelowBand =
+    !getStickyViewportMetrics(viewport).chatsAboveProjects &&
+    layout.chatsHeaderFlowBottom === null
+      ? layout.chatsHeader
+      : null;
   const hostRect =
-    measurePin || layout.chatsSection !== null
+    measurePin || layout.chatsSection !== null || chatsHeaderBelowBand !== null
       ? viewport.getBoundingClientRect()
       : null;
   // `measurePin` already carries `pinControls !== null`.
@@ -2159,6 +2344,10 @@ function syncStickyWorkspaceRail(
     layout.chatsSection !== null && layout.chatsHeader !== null
       ? layout.chatsHeader.getBoundingClientRect()
       : null;
+  const chatsHeaderBelowBandRect =
+    chatsHeaderBelowBand === null
+      ? null
+      : (chatsHeaderRect ?? chatsHeaderBelowBand.getBoundingClientRect());
 
   // ---- Layout WRITES ---------------------------------------------------
 
@@ -2207,21 +2396,21 @@ function syncStickyWorkspaceRail(
     );
   }
 
-  // The Chats section sits between the nav and the sticky Projects controls,
-  // so it needs the same fade as the nav rows as it passes beneath them.
+  // The Chats rows need the same fade as the nav rows as they pass beneath
+  // their header, wherever the user's order puts the section.
   const { chatsSection, chatsHeader } = layout;
   // Whether the header currently stands over a fully hidden list. Only the
   // chevron reads this; the click path measures for itself.
   let chatsOccluded = false;
   if (chatsSection) {
-    // Cut the rows at the Chats header's bottom edge — and only there. The
-    // Projects band sits BELOW this list in flow, so the list never passes
-    // behind it: the band travels up with the list until it reaches its own
-    // sticky top, by which point the list's bottom is already above it.
+    // Cut the rows at the Chats header's seated bottom edge — and only there.
+    // Ordered above Projects, the band sits BELOW this list in flow, so the
+    // list never passes behind it: the band travels up with the list until it
+    // reaches its own sticky top, by which point the list's bottom is already
+    // above it. Ordered after Projects, the header seats right under the band
+    // (CAN-10648), so the rows are cut before they could reach it.
     const chatsHeaderBottom =
-      viewportMetrics.chatsStackHeight +
-      viewportMetrics.moreHeight +
-      STICKY_CONTROLS_TOP_PX;
+      viewportMetrics.chatsHeaderTop + viewportMetrics.chatsStackHeight;
     const rawChatsMaskStart =
       scrollTop > 0
         ? scrollTop + chatsHeaderBottom - layout.chatsSectionOffsetTop
@@ -2240,8 +2429,7 @@ function syncStickyWorkspaceRail(
       '--sidebar-new-task-mask-end',
       `${chatsMaskStart + SIDEBAR_NAVIGATION_MASK_EDGE_PX}px`,
     );
-    // Chats sits above the project list, so a long list (Show all) can reach
-    // the selected-item bottom pin — whose surface is transparent on the
+    // A long Chats list (Show all) can reach the selected-item bottom pin — whose surface is transparent on the
     // macOS translucent sidebar. Cut whatever overlaps that band.
     //
     // A selected chat's band is already decided for THIS pass; a project
@@ -2313,11 +2501,33 @@ function syncStickyWorkspaceRail(
   // below the controls, pushing the slot's replacement line — and therefore
   // when a later "current top" workspace header takes the slot — down by the
   // pinned group's height.
-  // A chat's copy seats above the band and is already part of
-  // `workspaceHeaderTop`, so it adds nothing to the group below the seat.
+  // A chat's copy seats in the Chats stack — above the band, and part of
+  // `workspaceHeaderTop`, or under it with a Chats header ordered after
+  // Projects — so it adds nothing to the group below the seat.
+  //
+  // A Chats header ordered after Projects that has reached its seat under the
+  // band covers the band's lower layers, and every project row is above it by
+  // then. The selected project's copy and the slot copy step aside rather
+  // than show under the header, over the Chats rows (CAN-10648).
+  // Decided from the header's flow position when the layout pass knows it.
+  // Otherwise from its live rect: this frame's, while `scrollTop` is the next
+  // one's, so a header leaving its seat upward may keep the copies aside
+  // until the next scroll pass.
+  const chatsSeatedUnderBand =
+    !viewportMetrics.chatsAboveProjects &&
+    scrollTop > 0 &&
+    (layout.chatsHeaderFlowBottom !== null
+      ? scrollTop + chatsHeaderSeatBottom(viewport) >=
+        layout.chatsHeaderFlowBottom
+      : chatsHeaderBelowBandRect !== null &&
+        hostRect !== null &&
+        chatsHeaderBelowBandRect.top -
+          hostRect.top -
+          Math.max(0, scrollTop - viewport.scrollTop) <=
+          viewportMetrics.chatsHeaderTop + 0.5);
   const pinState: StickySelectedPinState =
     chatsPinState ??
-    (pin
+    (pin && !chatsSeatedUnderBand
       ? computeStickySelectedPinState({
           scrollTop,
           clientHeight: layout.viewportClientHeight,
@@ -2366,9 +2576,10 @@ function syncStickyWorkspaceRail(
         stickyThreshold - WORKSPACE_CLIP_BAND_PX - externalProjectsHeaderHeight
       : layout.externalProjectsHeaderFlowTop - scrollTop <=
         (viewportMetrics.workspaceHeaderTop ?? 0) + WORKSPACE_CLIP_BAND_PX;
-  let activeSection: StickyWorkspaceSectionClip | null = firstHeaderWithinReach
-    ? (layout.workspaceSections[0] ?? null)
-    : null;
+  let activeSection: StickyWorkspaceSectionClip | null =
+    firstHeaderWithinReach && !chatsSeatedUnderBand
+      ? (layout.workspaceSections[0] ?? null)
+      : null;
   if (activeSection && Number.isFinite(workspaceHeaderTop)) {
     // The line a header must cross to own the slot: the band's bottom, which
     // on the shared surface includes a Projects header rendered below the
@@ -2916,6 +3127,12 @@ export function AppSidebar({
   const appAdvisorCollapsed = useDesktopSidebarSections(
     (s) => s.rendered.collapsed[sidebarSectionCollapseKey('bots')] === true,
   );
+  // A new invite or unread activity behind a hidden "Shared with you" puts
+  // the unread dot on More (CAN-10740).
+  const sharedWithYouHidden = useDesktopSidebarSections((s) =>
+    s.rendered.layout.hidden.includes('shared'),
+  );
+  const sharedWithYouNews = useLiveShareSharedWithYouNews();
 
   // The shared Bots section (BOTS-08): while it shows, it replaces the
   // Orchestrator nav row in both regions, before overflow. The stored nav
@@ -3369,6 +3586,9 @@ export function AppSidebar({
       onboardingAnchor="sidebar-more"
       landmarkLabel="Project navigation actions"
       menuSize="sidebar"
+      {...(sharedWithYouHidden && sharedWithYouNews
+        ? { attentionLabel: SHARED_WITH_YOU_HIDDEN_NEWS_LABEL }
+        : {})}
     >
       {rolledMainItems}
       {rolledMainItems.length > 0 && hasCustomGroup && (

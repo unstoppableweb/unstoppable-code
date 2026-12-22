@@ -1,3 +1,8 @@
+import {
+  attachManagedSecrets,
+  forgetBinding,
+  restartManagedSecrets,
+} from './daemon-broker';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
@@ -286,6 +291,8 @@ interface CodexLaunch {
    * process is running yet to restart.
    */
   readonly restart: () => boolean;
+  /** The daemon handle for its next restart; replaced once spent or lost. */
+  binding: ReturnType<typeof attachManagedSecrets>;
   restartRequested: boolean;
 }
 
@@ -387,6 +394,9 @@ export async function openClaudeAmbientSecretEnv(input: {
     withdrawn: () => Promise.resolve(true),
     withdrawNow: () => Promise.resolve(),
   };
+  const previous = launches.get(chatKey(scope));
+  if (previous?.harness === 'codex')
+    void previous.binding.then(forgetBinding).catch(() => undefined);
   launches.set(chatKey(scope), launch);
   let disposed = false;
   let queue: Promise<void> = Promise.resolve();
@@ -510,6 +520,15 @@ export async function openClaudeAmbientSecretEnv(input: {
 }
 
 // Codex ---------------------------------------------------------------------
+
+/** A restart handle; losing the route never suppresses automatic withdrawal. */
+function attachRestart(
+  scope: ChatSecretScope,
+): ReturnType<typeof attachManagedSecrets> {
+  const binding = attachManagedSecrets(scope);
+  void binding.catch(() => undefined);
+  return binding;
+}
 
 /** True when the launch's process holds a value the chat no longer may use. */
 function codexHoldsWithdrawn(launch: CodexLaunch, held: Set<string>): boolean {
@@ -636,8 +655,12 @@ export async function openCodexAmbientSecretEnv(input: {
     appliedFingerprint,
     appliedNames: Object.keys(env).sort(),
     restart: input.restart,
+    binding: attachRestart(scope),
     restartRequested: false,
   };
+  const previous = launches.get(chatKey(scope));
+  if (previous?.harness === 'codex')
+    void previous.binding.then(forgetBinding).catch(() => undefined);
   launches.set(chatKey(scope), launch);
   notifyStatus(scope);
   return {
@@ -647,6 +670,7 @@ export async function openCodexAmbientSecretEnv(input: {
     },
     dispose: (): void => {
       if (launches.get(chatKey(scope)) !== launch) return;
+      void launch.binding.then(forgetBinding).catch(() => undefined);
       launches.delete(chatKey(scope));
       notifyStatus(scope);
     },
@@ -695,11 +719,36 @@ export async function settleAmbientSecretEnv(
  * idle (or at its next message), keeping the thread, so its commands get the
  * chat's current secrets. Returns false when there is nothing to restart.
  */
-export function restartForAmbientSecrets(scope: ChatSecretScope): boolean {
+export async function restartForAmbientSecrets(
+  scope: ChatSecretScope,
+): Promise<boolean> {
   const launch = launches.get(chatKey(scope));
-  if (launch?.harness !== 'codex') return false;
-  requestRestart(launch);
-  return true;
+  if (launch?.harness !== 'codex' || launch.restartRequested) return false;
+  const current = (): boolean => launches.get(chatKey(scope)) === launch;
+  // The daemon spends its handle on every order, and drops it with main's
+  // lease or its own restart. A refused handle is attached afresh and tried
+  // once more, so a revoke can always reach the running process.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const binding = launch.binding;
+    let ordered = false;
+    try {
+      ordered = await restartManagedSecrets(await binding);
+    } catch {
+      ordered = false;
+    }
+    // A replacement session must never inherit an in-flight restart.
+    if (!current()) return false;
+    if (ordered) {
+      // Spent: a click that restarted nothing (no client yet) needs a fresh
+      // handle for the next one. A real restart replaces the launch, which
+      // releases it.
+      launch.binding = attachRestart(scope);
+      requestRestart(launch);
+      return launch.restartRequested;
+    }
+    if (launch.binding === binding) launch.binding = attachRestart(scope);
+  }
+  return false;
 }
 
 /** The chat's ambient status for the Secrets chip. */

@@ -4,6 +4,29 @@ import type * as MutationHost from '../../canopy-runtime/core-catalog-mutation-h
 import type * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
 import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
 
+// Bot sharing exercises the real local install and its source checks. Its
+// fixture peer admits mutations but has no external install host. The route
+// cases below use requireActual and supply their own session.
+// The stub is assigned, not spied: this factory runs in every module set the
+// file relaunches, and a spy nothing restores keeps its target, and so that
+// whole set, until the file ends, which ran the worker out of heap.
+jest.mock('../../plugins/plugin-import-install', () => {
+  const { daemonPluginWriteRoute } = jest.requireActual<typeof Writes>(
+    '../../lib/daemon-plugin-write-route',
+  );
+  const declined: Writes.DaemonPluginWriteRoute['installExternal'] = async (
+    _request,
+    inProcess,
+  ) => ({
+    routed: false,
+    result: await inProcess({ daemonDeclined: true }),
+  });
+  daemonPluginWriteRoute.installExternal = declined;
+  return jest.requireActual<typeof Imports>(
+    '../../plugins/plugin-import-install',
+  );
+});
+
 /** Standalone suite registered by the Bot sharing golden, without a new Jest slot. */
 export function registerPluginImportInstallSuite(): void {
   describe('CAN-9911 I4: main plugin imports', () => {
@@ -228,11 +251,17 @@ export function registerPluginImportInstallSuite(): void {
     }
 
     it.each(KEY_REASONS)(
-      'the route tags a %s outage on the in-process fallback',
+      'the route refuses session failures before any local write (%s)',
       async (reason) => {
-        expect(await fallbackFor(reason)).toEqual([
-          { daemonDeclined: false, outage: reason },
-        ]);
+        if (reason === 'latched') {
+          expect(await fallbackFor(reason)).toEqual([
+            { daemonDeclined: false, outage: reason },
+          ]);
+          return;
+        }
+        await expect(fallbackFor(reason)).rejects.toMatchObject({
+          payload: { kind: 'unavailable', details: { reason } },
+        });
       },
     );
 
@@ -422,7 +451,7 @@ export function registerPluginImportInstallSuite(): void {
     });
 
     it.each(KEY_REASONS)(
-      'over the real route, a %s outage refuses a fail-closed write and runs an unflagged one in main',
+      'over the real route, a %s session failure refuses before the writer',
       async (reason) => {
         const events: string[] = [];
         const host = await mutationHost(await routeIn(reason), events);
@@ -451,6 +480,11 @@ export function registerPluginImportInstallSuite(): void {
           }),
         ).rejects.toMatchObject(refused);
         expect(events).toEqual([]);
+        if (reason !== 'latched') {
+          await expect(writeAll(host)).rejects.toMatchObject(refused);
+          expect(events).toEqual([]);
+          return;
+        }
         await writeAll(host);
         expect(events).toEqual([
           'main:add',
@@ -539,9 +573,13 @@ export function registerPluginImportInstallSuite(): void {
         ]);
         expect(sent).not.toHaveBeenCalled();
         // Only another folder is a data-root outage.
-        expect(await fallbackAt(other, true)).toEqual([
-          { daemonDeclined: false, outage: 'data_root_mismatch' },
-        ]);
+        await expect(fallbackAt(other, true)).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            details: { reason: 'data_root_mismatch' },
+            retry: { kind: 'never' },
+          },
+        });
         const refresh = (host: Host): Promise<unknown> =>
           host.refreshSources({
             operationId: 'root',

@@ -20,8 +20,8 @@ import { inherentOperationErrorSchema } from '../shared';
  * The pull request poller's control surface (CAN-9912 S3): the operations
  * Electron main's GitHub poller (`main/lib/github-poller.ts`) exposes to the
  * rest of the desktop, for core-daemon to serve once the poller moves there.
- * Only the launching desktop's proven peer holds the grant. Nothing serves
- * these yet: the daemon module and the desktop route land in later slices.
+ * Only the launching desktop's proven peer holds the grant. Foreground
+ * selection runs independently of the snapshot writer and sweep host.
  *
  * The PR status schemas mirror `@canopy/desktop-shared/types/github`
  * (`WorktreePrStatus` and its parts). They are non-strict objects because
@@ -161,6 +161,15 @@ export const CorePullRequestPollerForegroundSetParamsSchema = z.strictObject({
 /** `tracked` is false when nothing is in the foreground afterwards. */
 export const CorePullRequestPollerForegroundSetResultSchema = z.strictObject({
   tracked: z.boolean(),
+  /** Until the sweep moves, the desktop timer projects this selection only
+   * onto the same incarnation of the tracked worktree. */
+  foreground: z
+    .strictObject({
+      ...TargetFields,
+      createdAt: TIMESTAMP,
+      focusedIntervalMs: z.number().int().positive().max(2_147_483_647),
+    })
+    .optional(),
 });
 
 /** A worktree row the poller tracks, from the caller's workspace list. */

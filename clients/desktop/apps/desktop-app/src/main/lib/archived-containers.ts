@@ -16,6 +16,7 @@ import {
   type ChatReadSelection,
 } from '../services/chat-state-v2-backend';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { archiveStorageRevision } from '@canopy/core-runtime/node/archive/storage-revision';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -80,6 +81,7 @@ import {
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeDir,
   getDataDir,
+  isAppManagedChatWorkspace,
 } from './paths';
 import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
 import { renameWithRetry } from './atomic-file';
@@ -96,6 +98,14 @@ import {
   releaseArchivedGitState,
   repinArchivedGitState,
 } from './archived-container-git';
+import {
+  prepareArchiveStorageTarget,
+  publishArchiveInDaemon,
+  type ArchivePublicationOperation,
+  purgeArchivedContainerInDaemon,
+  requireArchivePurgeDaemon,
+  setArchivedContainerLockedInDaemon,
+} from './daemon-archive-storage-route';
 import { runArchiveIoRequest } from '../archive/archive-io-runner';
 import { isWorkspaceWorktreeCurrent } from './workspace-persistence';
 import { readMcpServersBefore } from './inherited-plugin-defaults-normalization';
@@ -339,6 +349,7 @@ async function writeSyncedFileAtomic(
   tempPath: string,
   targetPath: string,
   content: string,
+  publish?: () => Promise<void>,
 ): Promise<void> {
   let renamed = false;
   try {
@@ -349,7 +360,34 @@ async function writeSyncedFileAtomic(
     } finally {
       await handle.close();
     }
-    await renameWithRetry(tempPath, targetPath);
+    if (publish) {
+      try {
+        await publish();
+      } catch (error) {
+        // Rename the one-use stage away before allowing a rollback. A late
+        // daemon rename then cannot succeed. If it already won the race,
+        // verify the exact image and finish the directory sync ourselves.
+        const revoked = `${tempPath}.revoked`;
+        try {
+          await renameWithRetry(tempPath, revoked);
+        } catch (revokeError) {
+          if (
+            !isErrnoException(revokeError) ||
+            revokeError.code !== 'ENOENT' ||
+            (await readContainedFile(dirname(targetPath), targetPath)) !==
+              content
+          )
+            throw error;
+          renamed = true;
+        }
+        if (!renamed) {
+          await rm(revoked, { force: true }).catch(() => undefined);
+          throw error;
+        }
+      }
+    } else {
+      await renameWithRetry(tempPath, targetPath);
+    }
     renamed = true;
     await flushDirectory(dirname(targetPath));
   } finally {
@@ -394,6 +432,10 @@ async function clearAppendIntent(
 
 async function writeManifestFileLocked(
   manifest: ArchivedContainerManifest,
+  publication?: {
+    operation: ArchivePublicationOperation;
+    previousRevision: string | null;
+  },
 ): Promise<void> {
   if (!isArchivedContainerManifest(manifest)) {
     throw new Error('Invalid archived container manifest');
@@ -415,15 +457,37 @@ async function writeManifestFileLocked(
     () => true,
     () => false,
   );
-  const tempPath = join(containerDir, `.container-${randomUUID()}.tmp`);
+  const stageId = randomUUID();
+  const tempPath = join(containerDir, `.container-${stageId}.tmp`);
   await mkdir(containerDir, { recursive: true });
   // A Windows confined read holds the manifest without delete sharing.
   // Keep the mutation lock and staged file through bounded sharing retries.
+  const content = `${JSON.stringify(manifest, null, 2)}\n`;
   await writeSyncedFileAtomic(
     tempPath,
     filePath,
-    `${JSON.stringify(manifest, null, 2)}\n`,
+    content,
+    publication
+      ? async (): Promise<void> =>
+          publishArchiveInDaemon({
+            operation: publication.operation,
+            workspaceId: manifest.projectId,
+            worktreeId: manifest.originalWorktree?.uuid,
+            publication: {
+              archiveId: manifest.id,
+              appManaged: isAppManagedChatWorkspace(manifest.projectId),
+              stageId,
+              createdAt: manifest.createdAt,
+              revision: archiveStorageRevision(
+                await lstat(containerDir),
+                content,
+              ),
+              previousRevision: publication.previousRevision,
+            },
+          })
+      : undefined,
   );
+
   if (!containerExisted) {
     await flushDirectory(containersRoot);
   }
@@ -839,6 +903,7 @@ export async function countArchivedContainerExecutions(
 // purge.
 export async function commitArchivedContainer(
   manifest: ArchivedContainerManifest,
+  operation?: ArchivePublicationOperation,
 ): Promise<void> {
   if (!isArchivedContainerManifest(manifest)) {
     throw new Error('Invalid archived container manifest');
@@ -849,11 +914,16 @@ export async function commitArchivedContainer(
       { cancelUnclaimed: true },
     );
     let toWrite = manifest;
+    let previousRevision: string | null = null;
     try {
       const rawExisting = await readManifestFileRaw(
         manifest.projectId,
         manifest.id,
       );
+      if (operation) {
+        previousRevision = (await prepareArchiveStorageTarget(rawExisting))
+          .expectedRevision;
+      }
       if (rawExisting.createdAt === manifest.createdAt) {
         const prior = await reconcileManifestWithPendingIntent(
           manifest.projectId,
@@ -883,7 +953,10 @@ export async function commitArchivedContainer(
         throw error;
       }
     }
-    await writeManifestFileLocked(toWrite);
+    await writeManifestFileLocked(
+      toWrite,
+      operation ? { operation, previousRevision } : undefined,
+    );
     await clearAppendIntent(manifest.projectId, manifest.id);
   });
 }
@@ -1453,8 +1526,6 @@ export function broadcastArchivedContainersChanged(workspaceId: string): void {
   requestDesktopSessionSnapshotInvalidation('archived-containers');
 }
 
-const DAY_MS = 24 * 60 * 60 * 1_000;
-
 /**
  * Locks or unlocks a committed container. Locking stamps `lockedAt` so the
  * retention sweep skips it; unlocking clears the stamp and restarts the full
@@ -1466,7 +1537,6 @@ export async function setArchivedContainerLocked(
   projectId: string,
   containerId: string,
   locked: boolean,
-  now = Date.now(),
 ): Promise<ArchivedContainerSummary> {
   return withArchivedContainerOperationLock(
     projectId,
@@ -1482,21 +1552,21 @@ export async function setArchivedContainerLocked(
       if (locked === (manifest.lockedAt !== undefined)) {
         return archivedContainerSummaryWithCost(manifest);
       }
-      let updated: ArchivedContainerManifest;
-      if (locked) {
-        updated = { ...manifest, lockedAt: new Date(now).toISOString() };
-      } else {
-        const { lockedAt: _lockedAt, ...unlocked } = manifest;
-        void _lockedAt;
-        updated = {
-          ...unlocked,
-          expiresAt: new Date(
-            now + manifest.retentionDays * DAY_MS,
-          ).toISOString(),
-        };
-      }
-      await commitArchivedContainer(updated);
+      const result = await withWorkspaceMutationLock(projectId, async () => {
+        await waitForActiveArchiveCaptureWriters(
+          getArchivedContainerDir(projectId, containerId),
+          { cancelUnclaimed: true },
+        );
+        await guardBotStorage(projectId, [
+          getArchivedContainerManifestPath(projectId, containerId),
+        ]);
+        return setArchivedContainerLockedInDaemon(
+          await prepareArchiveStorageTarget(manifest),
+          locked,
+        );
+      });
       const committed = await readManifestFile(projectId, containerId);
+      if (!result.changed) return archivedContainerSummaryWithCost(committed);
       // Break the archived-container ↔ chat-search initialization cycle; the
       // search service imports archive enumeration during startup.
       const { getChatSearchService } = await import('../chat-search/service');
@@ -1520,14 +1590,18 @@ interface ArchivedContainerDiscardPurge {
   readonly releaseGitState: (gitState: ArchivedGitState) => Promise<void>;
 }
 
+interface ArchivePurgeOptions {
+  /** Only the explicit IPC command uses delete. Internal purges stay on storage. */
+  operation?: 'core.archive.container.delete';
+  onlyIfDeleted?: boolean;
+  preserveLegacyChats?: boolean;
+  discard?: ArchivedContainerDiscardPurge;
+}
+
 async function purgeArchivedContainerWithoutOperationLock(
   projectId: string,
   containerId: string,
-  options?: {
-    onlyIfDeleted?: boolean;
-    preserveLegacyChats?: boolean;
-    discard?: ArchivedContainerDiscardPurge;
-  },
+  options?: ArchivePurgeOptions,
 ): Promise<boolean> {
   // A purge that stops partway can leave a directory without its manifest.
   try {
@@ -1544,11 +1618,7 @@ async function purgeArchivedContainerWithoutOperationLock(
 async function purgeArchivedContainerDirectory(
   projectId: string,
   containerId: string,
-  options?: {
-    onlyIfDeleted?: boolean;
-    preserveLegacyChats?: boolean;
-    discard?: ArchivedContainerDiscardPurge;
-  },
+  options?: ArchivePurgeOptions,
 ): Promise<boolean> {
   const discard = options?.discard;
   const directory = getArchivedContainerDir(projectId, containerId);
@@ -1565,6 +1635,7 @@ async function purgeArchivedContainerDirectory(
   if (options?.onlyIfDeleted === true && manifest.lockedAt !== undefined) {
     return false;
   }
+  await requireArchivePurgeDaemon(options?.operation);
   let stagedGitState: ArchivedGitState | null = null;
   if (manifest.version === 3) {
     if (manifest.recovery.gitCleanupPending) {
@@ -1621,6 +1692,7 @@ async function purgeArchivedContainerDirectory(
         getArchivedContainerDir(projectId, containerId),
         { cancelUnclaimed: true },
       );
+      const target = await prepareArchiveStorageTarget(manifest);
       let directoryRemovalStarted = false;
       try {
         const gitState =
@@ -1735,19 +1807,11 @@ async function purgeArchivedContainerDirectory(
             },
           });
         }
-        await runArchiveIoRequest({
-          version: 1,
-          type: 'remove-directory',
-          requestId: randomUUID(),
-          operationId: `archive:${projectId}:${containerId}:purge-directory`,
-          projectId,
-          containerId,
-          expectedCreatedAt: manifest.createdAt,
-          input: {
-            path: directory,
-            allowedRoot: getArchivedContainersRootDir(projectId),
-          },
-        });
+        await purgeArchivedContainerInDaemon(
+          target,
+          options?.onlyIfDeleted === true,
+          options?.operation,
+        );
       } catch (error) {
         const archiveStillExists = directoryRemovalStarted
           ? await access(directory)
@@ -1787,7 +1851,7 @@ async function purgeArchivedContainerDirectory(
 export async function purgeArchivedContainer(
   projectId: string,
   containerId: string,
-  options?: { onlyIfDeleted?: boolean },
+  options?: Pick<ArchivePurgeOptions, 'onlyIfDeleted' | 'operation'>,
 ): Promise<boolean> {
   return withArchivedContainerOperationLock(projectId, containerId, () =>
     purgeArchivedContainerWithoutOperationLock(projectId, containerId, options),

@@ -93,7 +93,10 @@ import {
   useAntigravityHostSupported,
 } from '@/lib/antigravity-settings';
 import { brand } from '@/lib/brand';
-import { setOnboardingGatewayDraft } from './onboardingGatewayDraft';
+import {
+  setOnboardingGatewayConfigured,
+  setOnboardingGatewayDraft,
+} from './onboardingGatewayDraft';
 import { useAuthTerminalLive } from './authTerminalLive';
 import { InlineAuthTerminal } from './InlineAuthTerminal';
 import { type InlineFailure } from '@/lib/inline-app-error';
@@ -1619,6 +1622,18 @@ function GatewayAgentRow(): JSX.Element | null {
   // on this computer: without one the row offers setup instead.
   const keyReady = useGatewayKeyReady(entry?.summary ?? null);
   const [setup, setSetup] = useState(false);
+  // Told to the account step's Next, which waits for the model catalog to
+  // list a gateway set up here (`onboardingGatewayDraft`).
+  // Only one with models: a gateway with none never lists any.
+  const configured =
+    entry !== null &&
+    entry.summary !== null &&
+    entry.summary.modelCount > 0 &&
+    keyReady !== false;
+  useEffect(() => {
+    setOnboardingGatewayConfigured(configured);
+  }, [configured]);
+  useEffect(() => (): void => setOnboardingGatewayConfigured(false), []);
   if (entry === null) return null;
   const close = (): void => setSetup(false);
   const state: OnboardingAgentRowState = setup

@@ -325,12 +325,15 @@ function memberPathForEntry(
 }
 
 /**
- * Resolve the cached invocation inventory to authoritative local source roots.
- * These paths stay in Electron main and are never serialized to the renderer.
+ * The invocable inventory a package analysis resolves against: refreshed when
+ * missing or stale, with the skills this person's resource context refuses
+ * removed. Also what the load asked the daemon for, so core-daemon's own
+ * analysis (CAN-9911 `analyzeSubject`) reads the same inventory.
  */
-export async function loadPipelinePackageInventorySources(): Promise<{
+export async function loadPipelinePackageInventory(): Promise<{
   inventory: InvocableInventoryCache;
-  sources: Record<string, PipelinePackageSourceDescriptor>;
+  includeDisabled: boolean;
+  extraDisabledPluginRefs: Array<{ marketplaceId: string; pluginName: string }>;
 }> {
   const scopedContext = skillResourceContextEnabled();
   const extraDisabledPluginRefs = scopedContext
@@ -364,14 +367,29 @@ export async function loadPipelinePackageInventorySources(): Promise<{
         });
   }
   const entries = await filterEntriesForSkillContext(response.entries);
-  const inventory: InvocableInventoryCache = {
-    version: 6,
-    builtAt: response.builtAt ?? new Date().toISOString(),
-    entries,
-    ...(response.inheritedFingerprint
-      ? { inheritedFingerprint: response.inheritedFingerprint }
-      : {}),
+  return {
+    inventory: {
+      version: 6,
+      builtAt: response.builtAt ?? new Date().toISOString(),
+      entries,
+      ...(response.inheritedFingerprint
+        ? { inheritedFingerprint: response.inheritedFingerprint }
+        : {}),
+    },
+    includeDisabled: !scopedContext,
+    extraDisabledPluginRefs,
   };
+}
+
+/**
+ * Resolve the cached invocation inventory to authoritative local source roots.
+ * These paths stay in Electron main and are never serialized to the renderer.
+ */
+export async function loadPipelinePackageInventorySources(): Promise<{
+  inventory: InvocableInventoryCache;
+  sources: Record<string, PipelinePackageSourceDescriptor>;
+}> {
+  const { inventory } = await loadPipelinePackageInventory();
   const sources: Record<string, PipelinePackageSourceDescriptor> = {};
   const marketplacesResult = await loadMarketplacesCacheOnly();
   const marketplaces = marketplacesResult.success

@@ -56,6 +56,20 @@ function migratedLegacySlotEntryId(
   return `migrated-${legacySlotId}-${workspaceHash}`;
 }
 
+/**
+ * The Work Entry a flat home chat becomes: its own id, unless it collides
+ * with the home slot itself. core-daemon's bundle install derives the same
+ * id (chat-host-bundle.ts `homeChatEntryId`).
+ */
+export function homeChatWorkEntryId(
+  workspaceId: string,
+  chatId: string,
+): string {
+  return chatId === COWORK_HOME_WORKTREE_ID
+    ? migratedLegacySlotEntryId(workspaceId, COWORK_HOME_WORKTREE_ID)
+    : chatId;
+}
+
 async function moveEntryChatPlugins(
   workspaceId: string,
   chatId: string,

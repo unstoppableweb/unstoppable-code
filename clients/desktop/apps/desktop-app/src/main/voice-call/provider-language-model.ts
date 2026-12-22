@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { app } from 'electron';
 import {
+  clampThinkingLevelForModel,
   getExecutionHarnessForModel,
   getModelSource,
+  getProviderForModel,
   resolveProviderModelConfig,
   type AgentModelConfig,
+  type AgentProviderType,
+  type AiCreditsRoutingState,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { TransientAgentRetryNotice } from '@canopy/execution-engine/agent-failures';
 import { readHelperUsage } from '@canopy/execution-engine/lib/helper-usage';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
@@ -27,6 +32,7 @@ import {
 import {
   finalizeObservedHelperTask,
   markObservedHelperTaskAiCreditsRouted,
+  markObservedHelperTaskModel,
   startObservedHelperTask,
 } from '../lib/helper-observed-task';
 import {
@@ -48,15 +54,37 @@ import { VoiceReplyModelUnavailableError } from './conversation';
  * another. Voice mode and phone calls share it (CAN-8781). It runs through
  * normal helper routing: the provider's own sign-in, AI Credits or the
  * person's AI gateway, with their billing and policy. Only text reaches it;
- * call audio never leaves this computer. Nothing substitutes another model
- * or provider: when the chosen model cannot run, voice is unavailable.
+ * call audio never leaves this computer. Like other helpers, a cloud model
+ * with no way to pay runs on the person's own AI gateway instead (the same
+ * model there, else the closest), and an organization that enforces its
+ * gateway substitutes one of its models, so a signed-out provider doesn't
+ * leave voice unable to answer. A model the organization's model policy
+ * blocks is refused, never replaced. An Ollama model keeps replies on this
+ * computer, so it is never substituted.
  */
 export interface ReplyModelChoice {
   readonly model: string;
   readonly thinkingLevel: ThinkingLevel;
   readonly modelConfig: AgentModelConfig | undefined;
+  /** The person's saved settings per harness, to rebuild the chosen model's
+   * settings at a clamped thinking level. */
+  readonly modelConfigDefaults:
+    | Partial<Record<AgentProviderType, AgentModelConfig>>
+    | undefined;
   /** An Ollama model: replies stay on this computer too. */
   readonly onComputer: boolean;
+}
+
+/**
+ * A local-only build never reaches an unconnected Codex on its own, so voice
+ * is unavailable there rather than launching it, for the chosen model or a
+ * gateway's substitute alike.
+ */
+function unconnectedCodexBlocked(): boolean {
+  return (
+    !allowsAutomaticCall('helpers.unconnected-codex') &&
+    peekProviderNativeAuthAvailability().codex !== true
+  );
 }
 
 /** The voice agent model, or null when it cannot answer now. */
@@ -66,14 +94,7 @@ export async function resolveReplyModel(): Promise<ReplyModelChoice | null> {
   if (findHandoffModelProblem(model) !== undefined) return null;
   const harness = getExecutionHarnessForModel(model);
   if (harness !== 'claude' && harness !== 'codex') return null;
-  // A local-only build never reaches an unconnected Codex on its own; other
-  // helpers switch models there, which voice never does.
-  if (
-    harness === 'codex' &&
-    !allowsAutomaticCall('helpers.unconnected-codex') &&
-    peekProviderNativeAuthAvailability().codex !== true
-  )
-    return null;
+  if (harness === 'codex' && unconnectedCodexBlocked()) return null;
   // The small tasks model's thinking level is set for that model; another
   // voice agent model thinks briefly, since a spoken reply has to be quick.
   const thinkingLevel =
@@ -88,6 +109,7 @@ export async function resolveReplyModel(): Promise<ReplyModelChoice | null> {
       { thinkingLevel },
       preferences.providerModelConfigDefaults,
     ),
+    modelConfigDefaults: preferences.providerModelConfigDefaults,
     onComputer: getModelSource(model) === 'ollama',
   };
 }
@@ -113,6 +135,86 @@ export async function chatWorkOwner(scope: {
       worktreeId: scope.worktreeId,
     }))
   );
+}
+
+/**
+ * The chat's own AI Credits choice, which its voice replies follow. It
+ * applies only where the reply would otherwise be refused: the voice model's
+ * provider is signed out, AI Credits routing is off (CAN-7062), and the
+ * work's owner has no AI gateway that can take it. A provider that can pay,
+ * or a gateway, is never passed over for credits. Only a lasting choice
+ * counts, not a chat's temporary quota fallback for its own provider, and
+ * its model is dropped so credits route the voice model. Bot chats and a chat
+ * whose settings can't be read have no choice.
+ */
+async function chatAiCreditsRouting(
+  model: string,
+  owner: WorkOwner | undefined,
+  scope: ChatScope,
+): Promise<{
+  readonly routing: AiCreditsRoutingState | undefined;
+  /** Whether the chat's choice was read, so a retry needn't read it again. */
+  readonly read: boolean;
+}> {
+  const none = { routing: undefined, read: false };
+  const provider = getProviderForModel(model);
+  if (provider === undefined || isBotProjectId(scope.workspaceId)) return none;
+  // Loaded on first use: it reaches the session manager.
+  const refusal = await import('../agents/no-billing-source-refusal');
+  if (
+    !refusal.isNoBillingSourceRefusalCached(
+      { model, projectId: scope.workspaceId },
+      provider,
+    )
+  )
+    return none;
+  // The owner's own AI gateway goes first. This is the same swap routing
+  // makes, so when it keeps the model, routing won't find a gateway either.
+  const gatewayModel = await refusal.resolveHelperModelForPersonalGateway(
+    model,
+    owner,
+    scope.workspaceId,
+  );
+  if (gatewayModel !== model) return none;
+  return { routing: await chatCreditsChoice(scope), read: true };
+}
+
+/** The chat's lasting AI Credits choice, without the chat's own model. */
+async function chatCreditsChoice(
+  scope: ChatScope,
+): Promise<AiCreditsRoutingState | undefined> {
+  if (isBotProjectId(scope.workspaceId)) return undefined;
+  // Loaded on first use: the chat service is large.
+  const chatService = await import('../services/chat-service');
+  let routing: AiCreditsRoutingState | undefined;
+  try {
+    ({ aiCreditsRouting: routing } =
+      await chatService.buildExistingTabDispatchOptions(
+        scope.workspaceId,
+        scope.worktreeId,
+        scope.chatId,
+      ));
+  } catch (error) {
+    // No choice either way; a chat that is gone isn't worth a log line.
+    if (!(error instanceof chatService.ExistingTabDispatchTargetNotFoundError))
+      logMainProcessInfo("Voice reply didn't read the chat's billing choice", {
+        failure: error instanceof Error ? error.name : 'unknown',
+      });
+    return undefined;
+  }
+  if (routing?.active !== true || routing.scope !== 'persistent')
+    return undefined;
+  return {
+    active: true,
+    scope: 'persistent',
+    activatedAt: routing.activatedAt,
+  };
+}
+
+interface ChatScope {
+  readonly workspaceId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
 }
 
 /** A run this slow, or one that didn't succeed, is logged with its timings. */
@@ -147,6 +249,7 @@ export async function runReplyModel<T>(
   const retries: string[] = [];
   let outcome: 'success' | 'failure' | 'cancelled' = 'failure';
   let failure: string | undefined;
+  let ranModel = choice.model;
   startObservedHelperTask({
     taskKey,
     // Shown in the audit trail and cost views as "Voice call reply".
@@ -158,18 +261,92 @@ export async function runReplyModel<T>(
   let dispose: (() => void) | undefined;
   try {
     const owner = await chatWorkOwner(request.scope);
-    if (await isModelBlockedByStoredPolicy(choice.model, owner))
-      throw new VoiceReplyModelUnavailableError(
-        "Your organization's model policy doesn't allow the model voice uses.",
-      );
-    const invocation = await resolveHelperInvocation(choice.model, undefined, {
-      workOwner: owner,
-      // The chosen model and route, or nothing: never another model.
-      preserveModelSelection: true,
-      signal: request.signal,
-    });
+    const refuseIfBlocked = async (model: string): Promise<void> => {
+      if (await isModelBlockedByStoredPolicy(model, owner))
+        throw new VoiceReplyModelUnavailableError(
+          "Your organization's model policy doesn't allow the model voice uses.",
+        );
+    };
+    // Model policy is a compliance boundary: a chosen model it blocks is
+    // refused, never replaced by another, and before routing starts.
+    await refuseIfBlocked(choice.model);
+    // The chat's Environment credentials, read by routing and by the spawn
+    // alike, as the chat's own turns read them.
+    const workspace = isBotProjectId(request.scope.workspaceId)
+      ? {}
+      : { workspaceId: request.scope.workspaceId };
+    const invoke = (
+      routing: AiCreditsRoutingState | undefined,
+    ): ReturnType<typeof resolveHelperInvocation> =>
+      resolveHelperInvocation(choice.model, routing, {
+        workOwner: owner,
+        ...workspace,
+        // A cloud model that can't be paid for moves to the person's AI
+        // gateway, as other helpers do; an Ollama model stays on this
+        // computer.
+        preserveModelSelection: choice.onComputer,
+        signal: request.signal,
+      });
+    // An Ollama model never routes, so its chat's billing choice is moot.
+    const { routing, read } = choice.onComputer
+      ? { routing: undefined, read: false }
+      : await chatAiCreditsRouting(choice.model, owner, request.scope);
+    let invocation: Awaited<ReturnType<typeof resolveHelperInvocation>>;
+    try {
+      invocation = await invoke(routing);
+    } catch (error) {
+      // The refusal wasn't foreseen: just after launch the sign-in cache is
+      // cold, and while any organization enforces its gateway the cached
+      // check can't tell whose work this is. The refusal itself proves no
+      // sign-in or gateway can pay, so the chat's choice applies.
+      const retryRouting =
+        isHelperNoBillingSourceError(error) && !read && !choice.onComputer
+          ? await chatCreditsChoice(request.scope)
+          : undefined;
+      if (retryRouting === undefined) throw error;
+      invocation = await invoke(retryRouting);
+    }
     dispose = invocation.dispose;
     invocationResolvedAt = Date.now();
+    // The model that runs, which a gateway may have substituted. Routing
+    // finds none when, for example, an organization enforcing its own gateway
+    // can't use the chosen model.
+    if (invocation.resolvedModel === undefined)
+      throw new VoiceReplyModelUnavailableError(
+        "Your AI gateway doesn't offer the model voice uses.",
+      );
+    const runModel = invocation.resolvedModel;
+    const substituted = runModel !== choice.model;
+    if (invocation.harness === 'codex' && unconnectedCodexBlocked())
+      throw new VoiceReplyModelUnavailableError(
+        "The model voice would use runs on Codex, which isn't connected.",
+      );
+    // A substitute must be allowed too.
+    if (substituted) await refuseIfBlocked(runModel);
+    ranModel = runModel;
+    // Clamped for the model and route that run: a substitute or an AI
+    // Credits route may support fewer levels than the chosen model.
+    const thinkingLevel = clampThinkingLevelForModel(
+      choice.thinkingLevel,
+      runModel,
+      undefined,
+      invocation.aiCreditsRouted,
+    );
+    // Codex settings for the run: the chosen model's own when nothing
+    // changed, otherwise rebuilt for the clamped level. A substitute runs at
+    // standard speed, since a gateway route may not offer a saved fast speed.
+    const modelConfig =
+      invocation.harness !== 'codex'
+        ? undefined
+        : !substituted && thinkingLevel === choice.thinkingLevel
+          ? choice.modelConfig
+          : resolveProviderModelConfig(
+              'codex',
+              { thinkingLevel },
+              substituted ? undefined : choice.modelConfigDefaults,
+            );
+    if (substituted || invocation.modelGatewayRouted === true)
+      markObservedHelperTaskModel(taskKey, runModel, invocation, modelConfig);
     markObservedHelperTaskAiCreditsRouted(
       taskKey,
       invocation.aiCreditsRouted,
@@ -181,7 +358,7 @@ export async function runReplyModel<T>(
     try {
       const result = await runHelperThroughWorker({
         kind: 'chat_summary',
-        model: choice.model,
+        model: runModel,
         scope: request.scope,
         origin: 'client',
         workOwner: owner,
@@ -200,15 +377,16 @@ export async function runReplyModel<T>(
             invocation.harness === 'codex'
               ? await codexStructuredHelperRunner.run({
                   repoPath: app.getPath('userData'),
-                  model: invocation.sdkModel ?? choice.model,
+                  model: invocation.sdkModel ?? runModel,
                   systemPrompt: request.systemPrompt,
                   userMessage: request.userMessage,
                   combinedPrompt: request.userMessage,
                   schema: request.schema,
-                  thinkingLevel: choice.thinkingLevel,
-                  modelConfig: choice.modelConfig,
+                  thinkingLevel,
+                  modelConfig,
                   localMemoryEnabled,
                   permissionMode: 'report-only',
+                  ...workspace,
                   isResult: request.isResult,
                   codexConfigOverride: invocation.codexConfig,
                   waitForQuotaRecovery: invocation.waitForQuotaRecovery,
@@ -218,14 +396,15 @@ export async function runReplyModel<T>(
               : await runDesktopClaudeStructuredHelperQuery({
                   spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
                   repoPath: app.getPath('userData'),
-                  model: invocation.sdkModel ?? choice.model,
+                  model: invocation.sdkModel ?? runModel,
                   provider:
                     invocation.providerType === 'ollama' ? 'ollama' : 'claude',
                   maxTurns: 1,
+                  ...workspace,
                   tools: [],
                   systemPrompt: request.systemPrompt,
                   userMessage: request.userMessage,
-                  thinkingLevel: choice.thinkingLevel,
+                  thinkingLevel,
                   localMemoryEnabled,
                   schema: request.schema,
                   isResult: request.isResult,
@@ -271,7 +450,7 @@ export async function runReplyModel<T>(
         : 'Voice agent model run',
       {
         label: request.label,
-        model: choice.model,
+        model: ranModel,
         outcome,
         ...(failure === undefined ? {} : { failure }),
         durationMs: finishedAt - startedAt,

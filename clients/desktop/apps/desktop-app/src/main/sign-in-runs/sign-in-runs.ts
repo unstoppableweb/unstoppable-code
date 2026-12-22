@@ -8,8 +8,14 @@ import type {
 import type { CoreSignInRunResult } from '@canopy/core-runtime/node/agent/sign-in';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { classifyError } from '@canopy/protocol/app-errors';
 import type { AuthTerminalEventSender } from '../ipc/auth-terminal-events';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  describeSignInFailure,
+  takeSignInStartRefusal,
+  type SignInStartRefusal,
+} from './daemon-sign-in-hooks';
 import {
   SignInTerminal,
   type SignInTerminalOptions,
@@ -19,8 +25,14 @@ import {
   stageSignInLaunch,
   type SignInLaunch,
   type SignInLaunchOutcome,
+  type SignInTerminalControl,
 } from './sign-in-worker-host';
 
+/**
+ * The login was refused before anything launched. CAN-10731: recoverable (a
+ * new attempt may start), so it is classified rather than reported as a
+ * defect; `cause` keeps the refusal underneath for the log.
+ */
 export class SignInWorkerUnavailableError extends Error {
   declare readonly cause?: unknown;
 
@@ -28,11 +40,37 @@ export class SignInWorkerUnavailableError extends Error {
     super('Login could not start on the local worker.');
     this.name = 'SignInWorkerUnavailableError';
     if (options && 'cause' in options) this.cause = options.cause;
+    classifyError(this, 'external.sign_in_start_unavailable');
   }
+}
+
+export type SignInRunSettlement =
+  | { readonly ran: true }
+  | { readonly ran: false; readonly error: SignInWorkerUnavailableError };
+
+/** Logs the one warning for a login that did not start, and its error. */
+function refuseSignInStart(
+  provider: WorkerAgentSignInProvider,
+  signInRunId: string | undefined,
+  refusal: SignInStartRefusal,
+): SignInWorkerUnavailableError {
+  logMainProcessWarn('[login-runs] The login did not start', {
+    provider,
+    ...(signInRunId === undefined ? {} : { signInRunId }),
+    step: refusal.step,
+    ...(refusal.cause === undefined
+      ? {}
+      : { cause: describeSignInFailure(refusal.cause) }),
+  });
+  return new SignInWorkerUnavailableError(
+    refusal.cause === undefined ? undefined : { cause: refusal.cause },
+  );
 }
 
 export interface SignInTerminalStartRequest {
   provider: SignInTerminalProvider;
+  /** Exact sender identity, including local windows. Never crosses the wire. */
+  owner: object;
   cols: number;
   rows: number;
   verifiedOpenCodeExecutable?: string;
@@ -57,6 +95,8 @@ let active: {
   sessionId: string;
   terminal: SignInTerminal | AntigravitySignIn;
   generation: number;
+  owner: object;
+  control: SignInTerminalControl | undefined;
 } | null = null;
 let latestStart = 0;
 let terminalOptions: SignInTerminalOptions | null = null;
@@ -80,17 +120,21 @@ export function beginSignInRun(request: {
   provider: WorkerAgentSignInProvider;
   method: WorkerAgentSignInMethod;
   launch: SignInLaunch;
-}): { signInRunId: string; settled: Promise<{ ran: boolean }> } {
-  const runtime = getActiveDesktopRuntimeIfAccepting();
-  if (!runtime) throw new SignInWorkerUnavailableError();
+}): { signInRunId: string; settled: Promise<SignInRunSettlement> } {
   const { provider, method } = request;
+  const runtime = getActiveDesktopRuntimeIfAccepting();
+  if (!runtime)
+    throw refuseSignInStart(provider, undefined, {
+      step: 'runtime-not-accepting',
+    });
   const signInRunId = randomUUID();
   const staged = stageSignInLaunch(signInRunId, request.launch);
   const controller = new AbortController();
   liveRuns.set(signInRunId, controller);
-  const settled = (async (): Promise<{ ran: boolean }> => {
+  const settled = (async (): Promise<SignInRunSettlement> => {
     let record: CoreSignInRunResult | undefined;
     let recordThrew = false;
+    let thrown: unknown;
     let ran: boolean;
     try {
       record = await runtime.signInRuns.run(
@@ -101,11 +145,29 @@ export function beginSignInRun(request: {
         },
         { signal: controller.signal, cancelledBy: 'local-desktop-user' },
       );
-    } catch {
+    } catch (error) {
       recordThrew = true;
+      thrown = error;
     } finally {
       ran = staged.take().ran;
       liveRuns.delete(signInRunId);
+    }
+    // Always taken, so a refusal recorded for a run that launched anyway
+    // does not outlive it.
+    const recorded = takeSignInStartRefusal(signInRunId);
+    if (!ran) {
+      const refusal: SignInStartRefusal =
+        recorded ??
+        (recordThrew
+          ? {
+              step: `run-rejected:${describeSignInRejection(thrown)}`,
+              cause: thrown,
+            }
+          : { step: `not-launched:${record?.status ?? 'unknown'}` });
+      return {
+        ran: false,
+        error: refuseSignInStart(provider, signInRunId, refusal),
+      };
     }
     if (
       ran &&
@@ -116,9 +178,14 @@ export function beginSignInRun(request: {
         provider,
         signInRunId,
       });
-    return { ran };
+    return { ran: true };
   })();
   return { signInRunId, settled };
+}
+
+function describeSignInRejection(error: unknown): string {
+  const failure = describeSignInFailure(error);
+  return failure.code ?? failure.kind ?? failure.name;
 }
 
 function outcomeOf(exit: {
@@ -137,7 +204,10 @@ function outcomeOf(exit: {
 export async function startSignInTerminal(
   request: SignInTerminalStartRequest,
 ): Promise<{ sessionId: string }> {
-  if (active && !active.terminal.exited) active.terminal.forceKill();
+  if (active && !active.terminal.exited) {
+    active.control = undefined;
+    active.terminal.forceKill();
+  }
   const generation = ++latestStart;
   let resolveSpawned: () => void = () => undefined;
   let rejectSpawned: (error: unknown) => void = () => undefined;
@@ -148,7 +218,7 @@ export async function startSignInTerminal(
   const { signInRunId, settled } = beginSignInRun({
     provider: request.provider,
     method: 'terminal',
-    launch: async (signal) => {
+    launch: async (signal, control) => {
       // Before the sign-in exists, so its owner is known from its first event.
       request.onSessionId?.(signInRunId);
       let terminal: SignInTerminal | AntigravitySignIn;
@@ -202,7 +272,13 @@ export async function startSignInTerminal(
         }
         active.terminal.forceKill();
       }
-      active = { sessionId: signInRunId, terminal, generation };
+      active = {
+        sessionId: signInRunId,
+        terminal,
+        generation,
+        owner: request.owner,
+        control,
+      };
       resolveSpawned();
       if (signal.aborted) terminal.stop();
       else
@@ -214,35 +290,51 @@ export async function startSignInTerminal(
       return outcomeOf(exit);
     },
   });
-  void settled.then(({ ran }) => {
-    if (!ran) rejectSpawned(new SignInWorkerUnavailableError());
+  void settled.then((settlement) => {
+    if (!settlement.ran) rejectSpawned(settlement.error);
   });
   await spawned;
   return { sessionId: signInRunId };
 }
 
-function liveTerminal(
+export function controlSignInTerminal(
   sessionId: string,
-): SignInTerminal | AntigravitySignIn | null {
-  return active?.sessionId === sessionId && !active.terminal.exited
-    ? active.terminal
-    : null;
+  owner: object,
+  stillOwned: () => boolean,
+  request: { data: string } | { cols: number; rows: number },
+): Promise<void> {
+  const current = active;
+  if (
+    !current ||
+    current.sessionId !== sessionId ||
+    current.owner !== owner ||
+    current.terminal.exited ||
+    !current.control
+  )
+    return Promise.resolve();
+  const control = current.control;
+  const live = (): boolean =>
+    active === current &&
+    current.control === control &&
+    !current.terminal.exited &&
+    stillOwned();
+  return 'data' in request
+    ? control({ length: request.data.length }, live, () =>
+        current.terminal.write(request.data),
+      )
+    : control({ cols: request.cols, rows: request.rows }, live, () =>
+        current.terminal.resize(request.cols, request.rows),
+      );
 }
 
-export function writeSignInTerminal(sessionId: string, data: string): void {
-  liveTerminal(sessionId)?.write(data);
-}
-
-export function resizeSignInTerminal(
-  sessionId: string,
-  cols: number,
-  rows: number,
-): void {
-  liveTerminal(sessionId)?.resize(cols, rows);
+export function revokeSignInTerminalInput(sessionId: string): void {
+  if (active?.sessionId === sessionId) active.control = undefined;
 }
 
 export function stopSignInTerminal(sessionId: string): void {
-  liveTerminal(sessionId)?.stop();
+  revokeSignInTerminalInput(sessionId);
+  if (active?.sessionId === sessionId && !active.terminal.exited)
+    active.terminal.stop();
 }
 
 export function getActiveSignInTerminalSessionId(): string | null {

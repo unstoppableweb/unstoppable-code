@@ -673,6 +673,8 @@ interface LiveBrowserSession {
    */
   recordedDownloads?: Set<string>;
   navigationSequence: number;
+  /** The `navigationSequence` the main frame last finished loading under. */
+  finishedLoadSequence?: number;
   /**
    * The load in progress and what the tab showed before it. A response saved
    * as a download ends its load without finishing or failing it, and the tab
@@ -12076,6 +12078,8 @@ export class BrowserService {
       state.mainFrameNavigation.domContentLoaded();
     });
     contents.on('did-finish-load', () => {
+      // Set during the event, before loadURL's settle handlers run.
+      state.finishedLoadSequence = state.navigationSequence;
       this.refreshNavigationState(state, { status: 'ready', loading: false });
       void this.observeCommittedFrameTree(state);
       void this.ensureAppOwnedPromptBridge(state);
@@ -13580,33 +13584,44 @@ export class BrowserService {
       return state.snapshot;
     }
 
-    const guardedLoad = loadPromise.then(
-      async () => {
-        await this.ensureAppOwnedPromptBridge(state);
-        if (this.isCurrentNavigation(state, navigationSequence, url)) {
-          this.refreshNavigationState(state, {
-            url,
-            status: 'ready',
-            loading: false,
-            lastError: undefined,
-          });
-        }
-      },
-      async (error) => {
-        // loadURL rejects when its response was saved as a download. That
-        // load did not fail.
-        const code = thrownBrowserLoadErrorCode(error);
-        if (
-          (code === ERR_FAILED_CODE || code === ERR_ABORTED_CODE) &&
-          (await this.downloadAnnounced(state))
-        ) {
-          if (this.isCurrentNavigation(state, navigationSequence, url))
-            this.restoreLoadOrigin(state);
-          return;
-        }
-        this.markNavigationLoadFailed(state, navigationSequence, url, error);
-      },
-    );
+    const settleLoaded = async (): Promise<void> => {
+      await this.ensureAppOwnedPromptBridge(state);
+      if (this.isCurrentNavigation(state, navigationSequence, url)) {
+        this.refreshNavigationState(state, {
+          url,
+          status: 'ready',
+          loading: false,
+          lastError: undefined,
+        });
+      }
+    };
+    const guardedLoad = loadPromise.then(settleLoaded, async (error) => {
+      const code = thrownBrowserLoadErrorCode(error);
+      // A loadURL made while an earlier one is still starting keeps that
+      // load's ERR_ABORTED and rejects with it once its own page has finished
+      // loading. The page loaded. loadURL settles at the first finish after
+      // it starts, so no other abort can follow a finish under this load,
+      // and a response saved as a download never finishes. A same-document
+      // load settles without a finish and is not covered.
+      if (
+        code === ERR_ABORTED_CODE &&
+        state.finishedLoadSequence === navigationSequence
+      ) {
+        await settleLoaded();
+        return;
+      }
+      // loadURL rejects when its response was saved as a download. That
+      // load did not fail.
+      if (
+        (code === ERR_FAILED_CODE || code === ERR_ABORTED_CODE) &&
+        (await this.downloadAnnounced(state))
+      ) {
+        if (this.isCurrentNavigation(state, navigationSequence, url))
+          this.restoreLoadOrigin(state);
+        return;
+      }
+      this.markNavigationLoadFailed(state, navigationSequence, url, error);
+    });
 
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {

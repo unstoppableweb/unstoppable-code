@@ -3,6 +3,11 @@ import {
   readSessionResumeFailure,
 } from '@canopy/protocol/session-recovery';
 import {
+  AI_CREDITS_BILLING_OWNER_EVENT_FIELD,
+  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
+} from '@canopy/protocol/llm-gateway';
+import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
   CHILD_TOOLS_ENDED_EVENT_TYPE,
   indexCodexAgentCallBlocks,
   readChildToolLivenessStamp,
@@ -162,6 +167,11 @@ export interface TranscriptReducerOptions {
   turnCompletedAt?: number | null;
   useNowAsTurnTimestamp?: boolean;
   aiCreditsRouted?: boolean;
+  /**
+   * CAN-5727: the input a wrapped provider event names on its wrapper
+   * (`canopy_turn_user_message_id`), for an inner event that doesn't carry it.
+   */
+  wrapperTurnUserMessageId?: string;
   /** Display-only reducers keep bounded Codex tool-result previews; stored chats keep full output. */
   codexToolResults?: 'canonical' | 'preview';
   /**
@@ -670,6 +680,8 @@ function withNoBillingSourceState(
   /** Which reducer shape ran, NOT necessarily the session's provider. */
   eventShape: 'claude' | 'codex',
   detectedAt: number,
+  /** The input the event's wrapper named, when the event itself names none. */
+  wrapperTurnUserMessageId?: string,
 ): TranscriptReducerState {
   if (!isNoBillingSourceFailureEvent(event, eventShape)) return state;
   // A Codex session reports its turn failure twice: once as the wire-shaped
@@ -681,10 +693,64 @@ function withNoBillingSourceState(
   // `canopy_ai_credits_no_billing_source` event. The tab's own `providerType`
   // is the authority; the shape is only the fallback when it is unset.
   const provider = state.providerType === 'codex' ? 'codex' : eventShape;
+  // The failure names its own turn when main stamped it; a late failure from
+  // an earlier turn then never takes a newer prompt's ID. Transcript order
+  // is the fallback for an event without one.
+  const stamped =
+    typeof event.canopy_turn_user_message_id === 'string' &&
+    event.canopy_turn_user_message_id.length > 0
+      ? event.canopy_turn_user_message_id
+      : wrapperTurnUserMessageId !== undefined &&
+          wrapperTurnUserMessageId.length > 0
+        ? wrapperTurnUserMessageId
+        : undefined;
+  const userMessageId = stamped ?? refusedTurnInputId(state.messages);
   return {
     ...state,
-    aiCreditsNoBillingSource: { provider, detectedAt },
+    aiCreditsNoBillingSource: {
+      provider,
+      detectedAt,
+      ...(userMessageId === undefined ? {} : { userMessageId }),
+      ...(event[AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG] === true
+        ? { signInResolves: true as const }
+        : {}),
+      ...refusedOwnerOf(event),
+      ...(hasNoBillingSourceStamp(event) ? { stamped: true as const } : {}),
+    },
   };
+}
+
+/** The wallet a session stamped on its refusal, when it is one. */
+function refusedOwnerOf(event: Record<string, unknown>): {
+  billingOwner?: string;
+} {
+  const owner = event[AI_CREDITS_BILLING_OWNER_EVENT_FIELD];
+  return typeof owner === 'string' && parseWorkspaceContext(owner) !== null
+    ? { billingOwner: owner }
+    : {};
+}
+
+/**
+ * CAN-5727: the input that opened the turn a refusal ended, so a reader can
+ * tell this mark from one another input left: the chat's latest user message,
+ * or, for a steer folded into a running turn, the root input it joined. A
+ * steer that doesn't name its root counts toward the input before it.
+ */
+function refusedTurnInputId(messages: ChatMessage[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== 'user') continue;
+    const steering = message.blocks.find(
+      (block) => block.type === 'text' && block.steering !== undefined,
+    );
+    const folded =
+      steering?.type === 'text' && steering.steering?.startsTurn === false
+        ? steering.steering
+        : undefined;
+    if (folded === undefined) return message.id;
+    if (folded.rootUserMessageId !== undefined) return folded.rootUserMessageId;
+  }
+  return undefined;
 }
 
 function upsertTaskTodoItem(
@@ -5501,6 +5567,7 @@ function reduceCodexTranscriptEvent(
     event,
     'codex',
     options.now,
+    options.wrapperTurnUserMessageId,
   );
 }
 

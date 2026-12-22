@@ -13,6 +13,10 @@ import {
   type ItemHarnessCompanion,
 } from '@canopy/protocol/plugins';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  CoreWorkspaceRecordsWorkspaceIdSchema,
+  type CatalogMcpServerDeleteProjectOwner,
+} from '@canopy/protocol/canopy-core';
 import type { ApprovalCheck } from '@canopy/desktop-shared/types';
 import type { ApprovalCheckDisplay } from '../approvals/approval-service';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
@@ -29,6 +33,7 @@ import {
 import type { InstalledItemMutationAdmission } from '../installed-items/installed-item-status-service';
 import {
   isSameProjectOwner,
+  resolveProjectOwnerManifestId,
   resolveProjectSavedOwner,
 } from '../lib/project-owner';
 
@@ -66,14 +71,47 @@ async function assertTrustedInstalledItemScope(
     );
 }
 
+/**
+ * The calling project's manifest and the saved owner just read from it, for a
+ * device MCP delete's fence (CAN-10242): the background service refuses the
+ * delete if that manifest records another owner when it commits, as this
+ * admission's `validateCurrent` would. Absent when the owner is not read from
+ * a manifest (the Pipeline Editor) or the lookup fails, where only
+ * `validateCurrent` checks it.
+ */
+async function projectOwnerFence(
+  call: InstalledItemCall,
+  owner: WorkspaceContext,
+): Promise<CatalogMcpServerDeleteProjectOwner | undefined> {
+  if (!call.scope) return undefined;
+  const projectId = await resolveProjectOwnerManifestId({
+    projectId: call.scope.workspaceId,
+    worktreeId: call.scope.worktreeId,
+  });
+  if (
+    projectId === undefined ||
+    !CoreWorkspaceRecordsWorkspaceIdSchema.safeParse(projectId).success
+  )
+    return undefined;
+  return {
+    projectId,
+    owner:
+      owner.kind === 'organization'
+        ? { kind: 'organization', organizationId: owner.organizationId }
+        : { kind: 'personal' },
+  };
+}
+
 async function trustedInstalledItemAdmission(call: InstalledItemCall): Promise<{
   context: WorkspaceContext;
   admission: InstalledItemMutationAdmission;
 }> {
   const context = await resolveTrustedInstalledItemScope(call);
   const base = await installedItemMutationAdmission(context);
+  const projectOwner = await projectOwnerFence(call, context);
   const admission: InstalledItemMutationAdmission = {
     requestedScope: context,
+    ...(projectOwner && { projectOwner }),
     async validateCurrent(): Promise<void> {
       await base.validateCurrent();
       await assertTrustedInstalledItemScope(call, context);
@@ -152,6 +190,7 @@ function uninstallAdmission(
   let started = false;
   return {
     requestedScope: admission.requestedScope,
+    ...(admission.projectOwner && { projectOwner: admission.projectOwner }),
     async validateCurrent(): Promise<void> {
       if (!started) assertUninstallNotCancelled(signal);
       await admission.validateCurrent();

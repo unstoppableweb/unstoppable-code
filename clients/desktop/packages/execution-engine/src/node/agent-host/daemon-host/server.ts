@@ -1,3 +1,4 @@
+import { HelperQuotaError } from '../../../lib/helper-error-usage';
 import { randomUUID } from 'node:crypto';
 import { createTurnSessionEvents } from './session-events';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
@@ -47,12 +48,16 @@ import {
   type DaemonAgentTurnSession,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
 import {
+  WORKER_AGENT_HELPER_CONNECTOR_READ_EVENT_BYTES_MAX,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_TOTAL_BYTES_MAX,
   WORKER_AGENT_SUBAGENT_FAILED_CODE,
   WORKER_AGENT_TURN_FAILED_CODE,
   WORKER_AGENT_TURN_PAYLOAD_FORMAT,
   WORKER_AGENT_TURN_QUESTION_LIMITS,
   WorkerAgentTurnApprovalSchema,
   WorkerAgentTurnQuestionSchema,
+  type WorkerAgentHelperConnectorReadUnavailableStatus,
   type WorkerAgentSubagentRunParams,
   type WorkerAgentTurnApproval,
   type WorkerAgentTurnControlResult,
@@ -387,12 +392,18 @@ export interface DaemonAgentHelperHarness {
     readonly helperRunId: string;
     readonly helper: DaemonAgentHelperInput;
     readonly signal: AbortSignal;
+    /** Captures raw SDK events in order for a connector-read helper. */
+    readonly onEvent?: (event: unknown) => void;
   }): Promise<{
     readonly candidates: readonly unknown[];
     readonly usage: DaemonAgentHelperUsage;
   }>;
   /** The usage a thrown error carries, if any. */
   usageOf?(error: unknown): DaemonAgentHelperUsage;
+  /** The connector-read init status of a thrown unavailability error, if any. */
+  connectorReadUnavailableOf?(
+    error: unknown,
+  ): WorkerAgentHelperConnectorReadUnavailableStatus | undefined;
 }
 
 export interface DaemonAgentHostServeOptions {
@@ -516,32 +527,124 @@ function serveHelper(
     finish({ status: 'failed', reason: 'no_runner', usage: {} });
     return;
   }
+  const isConnectorRead = helper.connectorRead !== undefined;
+  const events: unknown[] = [];
+  let eventBytes = 0;
+  let eventsOverflowed = false;
   controller.signal.addEventListener(
     'abort',
-    () => finish({ status: 'cancelled', usage: {} }),
+    () =>
+      finish({
+        status: 'cancelled',
+        usage: {},
+        ...(isConnectorRead && { events }),
+      }),
     { once: true },
   );
-  harness.run({ helperRunId, helper, signal: controller.signal }).then(
-    ({ candidates, usage }) => {
-      // Only JSON crosses back; a candidate that is not JSON is dropped.
-      const json: unknown[] = [];
-      for (const candidate of candidates.slice(0, 4)) {
-        try {
-          const text = JSON.stringify(candidate);
-          if (text !== undefined) json.push(JSON.parse(text));
-        } catch {
-          // dropped
+  // SDK user tool-result events carry a duplicate top-level `tool_use_result`
+  // copy alongside `message.content`. Drop the duplicate copy so large Gmail
+  // search pages stay well within wire bounds without losing any reader field.
+  const trimConnectorReadEvent = (event: unknown): unknown => {
+    if (
+      typeof event !== 'object' ||
+      event === null ||
+      Array.isArray(event) ||
+      !('tool_use_result' in event)
+    )
+      return event;
+    const copy: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(event)) {
+      if (key !== 'tool_use_result') copy[key] = value;
+    }
+    return copy;
+  };
+  const onEvent = (event: unknown): void => {
+    if (events.length >= WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX) {
+      eventsOverflowed = true;
+      return;
+    }
+    let text: string | undefined;
+    try {
+      text = JSON.stringify(trimConnectorReadEvent(event));
+    } catch {
+      eventsOverflowed = true;
+      return;
+    }
+    if (text === undefined) return;
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (
+      bytes > WORKER_AGENT_HELPER_CONNECTOR_READ_EVENT_BYTES_MAX ||
+      eventBytes + bytes > WORKER_AGENT_HELPER_CONNECTOR_READ_TOTAL_BYTES_MAX
+    ) {
+      eventsOverflowed = true;
+      return;
+    }
+    eventBytes += bytes;
+    events.push(JSON.parse(text));
+  };
+  harness
+    .run({
+      helperRunId,
+      helper,
+      signal: controller.signal,
+      ...(isConnectorRead && { onEvent }),
+    })
+    .then(
+      ({ candidates, usage }) => {
+        if (isConnectorRead && eventsOverflowed) {
+          finish({
+            status: 'failed',
+            reason: 'connector_read_events_overflow',
+            usage: { ...usage },
+            events,
+          });
+          return;
         }
-      }
-      finish({ status: 'completed', candidates: json, usage: { ...usage } });
-    },
-    (error: unknown) =>
-      finish({
-        status: 'failed',
-        reason: 'provider_failed',
-        usage: { ...(harness.usageOf?.(error) ?? {}) },
-      }),
-  );
+        // Only JSON crosses back; a candidate that is not JSON is dropped.
+        const json: unknown[] = [];
+        for (const candidate of candidates.slice(0, 4)) {
+          try {
+            const text = JSON.stringify(candidate);
+            if (text !== undefined) json.push(JSON.parse(text));
+          } catch {
+            // dropped
+          }
+        }
+        finish({
+          status: 'completed',
+          candidates: json,
+          usage: { ...usage },
+          ...(isConnectorRead && { events }),
+        });
+      },
+      (error: unknown) => {
+        const usage = { ...(harness.usageOf?.(error) ?? {}) };
+        const unavailableStatus = isConnectorRead
+          ? harness.connectorReadUnavailableOf?.(error)
+          : undefined;
+        if (unavailableStatus !== undefined) {
+          finish({
+            status: 'failed',
+            reason: 'connector_read_unavailable',
+            unavailableStatus,
+            usage,
+            events,
+          });
+          return;
+        }
+        finish({
+          status: 'failed',
+          reason:
+            isConnectorRead && eventsOverflowed
+              ? 'connector_read_events_overflow'
+              : error instanceof HelperQuotaError
+                ? 'provider_usage_limit'
+                : 'provider_failed',
+          usage,
+          ...(isConnectorRead && { events }),
+        });
+      },
+    );
 }
 
 function serveTurns(

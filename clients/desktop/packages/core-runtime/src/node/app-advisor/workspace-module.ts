@@ -6,6 +6,7 @@ import {
   CORE_APP_ADVISOR_WORKSPACE_INSTRUCTION_DEFINITIONS,
   CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS,
   type CoreAppAdvisorInstructionsSaveResult,
+  type CoreAppAdvisorSettingsLoadResult,
   type CoreAppAdvisorSettingsSaveResult,
 } from '@canopy/protocol/canopy-core';
 import { peerScopedIdempotencyKey } from '../../kernel/peer-scoped-idempotency';
@@ -24,11 +25,21 @@ import {
   type AppAdvisorInstructionsStoreOptions,
 } from './instructions-store';
 import {
+  createAppAdvisorFileIndexReader,
+  type AppAdvisorFileIndexInputs,
+} from './file-index';
+import {
   AppAdvisorSettingsRevisionConflictError,
   createAppAdvisorSettingsStore,
   type AppAdvisorSettingsStore,
   type AppAdvisorSettingsStoreOptions,
 } from './settings-store';
+
+import {
+  advisorViewUnavailable,
+  projectAdvisorSettings,
+  type AdvisorViewInputs,
+} from './settings-view';
 
 const NEVER = { kind: 'never' } as const;
 
@@ -255,6 +266,7 @@ function mapSettingsError(error: unknown): CanopyOperationError {
 }
 
 export interface CoreAppAdvisorWorkspaceModuleOptions {
+  readonly viewInputs?: (signal: AbortSignal) => Promise<AdvisorViewInputs>;
   readonly dataRoot: string;
   readonly projectConfigDirName: string;
   readonly platform?: NodeJS.Platform;
@@ -262,6 +274,12 @@ export interface CoreAppAdvisorWorkspaceModuleOptions {
   readonly warn?: (message: string, error?: unknown) => void;
   /** Stamps `lastTouchedAt` on `app-advisor` Work Entries when Auto Delete turns on. */
   readonly touchAllWorkEntries: AppAdvisorSettingsStoreOptions['touchAllWorkEntries'];
+  /** Absent on hosts without a chat writer. Never skip an enabled sweep. */
+  readonly expireArchives?: (
+    beforeMs: number,
+    signal: AbortSignal,
+    checkActive: () => void,
+  ) => Promise<CoreAppAdvisorSettingsLoadResult['legacyExpiry']>;
   /** Live lease check invoked before queue admission and before disk commit. */
   readonly touchLease?: (leaseId: string) => void;
   /** Replay cache bounds (tests may lower them). */
@@ -272,6 +290,13 @@ export interface CoreAppAdvisorWorkspaceModuleOptions {
   readonly beforeMirrorWrite?: AppAdvisorInstructionsStoreOptions['beforeMirrorWrite'];
   /** Optional clock seam passed through to `createAppAdvisorSettingsStore`. */
   readonly now?: AppAdvisorSettingsStoreOptions['now'];
+  /**
+   * The directory search inputs `core.appAdvisor.fileIndex.get` walks with
+   * (CAN-9909), read lazily: the daemon composes them after this module.
+   */
+  readonly fileIndexInputs?: () => AppAdvisorFileIndexInputs | undefined;
+  /** Tests only: a smaller file index page. */
+  readonly fileIndexLimits?: { pageFiles?: number; pageBytes?: number };
 }
 
 export interface CoreAppAdvisorWorkspaceRuntime {
@@ -282,7 +307,8 @@ export interface CoreAppAdvisorWorkspaceRuntime {
 
 /**
  * `core.appAdvisor.instructions.{scaffold,load,save}` and
- * `core.appAdvisor.settings.save` on `core-daemon` (CAN-9910).
+ * `core.appAdvisor.settings.save` on `core-daemon` (CAN-9910), and the
+ * home's file index `core.appAdvisor.fileIndex.get` (CAN-9909).
  */
 export function createCoreAppAdvisorWorkspaceRuntime(
   options: CoreAppAdvisorWorkspaceModuleOptions,
@@ -303,6 +329,12 @@ export function createCoreAppAdvisorWorkspaceRuntime(
     warn: options.warn,
     touchAllWorkEntries: options.touchAllWorkEntries,
     now: options.now,
+  });
+
+  const fileIndex = createAppAdvisorFileIndexReader({
+    dataRoot: options.dataRoot,
+    inputs: () => options.fileIndexInputs?.(),
+    ...(options.fileIndexLimits && { limits: options.fileIndexLimits }),
   });
 
   const limits = options.replayLimits ?? { entries: 256, bytes: 32 << 20 };
@@ -366,8 +398,64 @@ export function createCoreAppAdvisorWorkspaceRuntime(
             throw mapSettingsError(error);
           }
         },
+        'core.appAdvisor.fileIndex.get': async (params, context) => {
+          admitPeer(
+            context,
+            CORE_APP_ADVISOR_WORKSPACE_GRANTS.instructionsRead,
+          );
+          return fileIndex(params, context);
+        },
       },
       instructions: {
+        'core.appAdvisor.settings.view': async (_params, context) => {
+          admitPeer(context, CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsRead);
+          admitPeer(
+            context,
+            CORE_APP_ADVISOR_WORKSPACE_GRANTS.instructionsRead,
+          );
+          checkNotEnded(context, 'beforeDispatch');
+          if (!options.viewInputs) throw advisorViewUnavailable();
+          const unavailable = (
+            phase: 'discovery' | 'projection',
+            error: unknown,
+          ): never => {
+            checkNotEnded(context, 'beforeDispatch');
+            // Host errors can include paths or account data. Keep the cause
+            // in process and log only its class and the failing phase.
+            const cause =
+              error instanceof Error ? error.constructor.name : typeof error;
+            options.warn?.(`Settings view ${phase} failed (${cause}).`);
+            throw advisorViewUnavailable(
+              phase === 'discovery' ? 'same_request' : 'never',
+              error,
+            );
+          };
+          const inputs = await options
+            .viewInputs(context.signal)
+            .catch((error: unknown) => unavailable('discovery', error));
+          const view = await projectAdvisorSettings(
+            inputs,
+            options.platform,
+          ).catch((error: unknown) => unavailable('projection', error));
+          checkNotEnded(context, 'beforeDispatch');
+          const workspace = await settings.read().catch((error: unknown) => {
+            throw mapSettingsError(error);
+          });
+          // The instruction load can recover a managed pair. Keep the same
+          // serialization and lease checks as the standalone instruction.
+          const draft = await instructions
+            .load(() => checkNotEnded(context, 'beforeDispatch'))
+            .catch((error: unknown) => {
+              throw mapInstructionsError(error, false);
+            });
+          return {
+            ...view,
+            instructions: draft.content,
+            instructionsRevision: draft.revision,
+            archiveRetentionDays: workspace.archiveRetentionDays ?? null,
+            autoArchiveDays: workspace.autoArchiveDays ?? null,
+          };
+        },
         'core.appAdvisor.instructions.scaffold': async (_params, context) => {
           admitPeer(
             context,
@@ -416,6 +504,44 @@ export function createCoreAppAdvisorWorkspaceRuntime(
               }
             },
           );
+        },
+        'core.appAdvisor.settings.load': async (_params, context) => {
+          admitPeer(context, CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsRead);
+          admitPeer(context, CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsWrite);
+          const checkActive = (): void =>
+            checkNotEnded(context, 'beforeDispatch');
+          checkActive();
+          try {
+            return await settings.load(async (current) => {
+              checkActive();
+              const days = current.archiveRetentionDays;
+              if (days === null || days === 0)
+                return { settings: current, legacyExpiry: null };
+              const beforeMs = (options.now ?? Date.now)() - days * 86_400_000;
+              try {
+                if (!options.expireArchives) throw new Error('No chat owner');
+                const legacyExpiry = await options.expireArchives(
+                  beforeMs,
+                  context.signal,
+                  checkActive,
+                );
+                checkActive();
+                return { settings: current, legacyExpiry };
+              } catch (error) {
+                checkActive();
+                throw new CanopyOperationError(
+                  {
+                    kind: 'unavailable',
+                    message: 'Chat archive retention is unavailable.',
+                    retry: NEVER,
+                  },
+                  error,
+                );
+              }
+            });
+          } catch (error) {
+            throw mapSettingsError(error);
+          }
         },
         'core.appAdvisor.settings.save': async (params, context) => {
           admitPeer(context, CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsWrite);

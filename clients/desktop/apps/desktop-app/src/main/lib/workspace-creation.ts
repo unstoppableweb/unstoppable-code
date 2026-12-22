@@ -69,8 +69,9 @@ export type WorkspaceCreationSource =
  */
 type HostDirectWorkspaceCreationVariant =
   /**
-   * Host-only, validated complete clone with its organization binding, or a
-   * new organization copy's staged checkouts (CAN-4856, `copyRepositories`).
+   * Host-only, a new organization copy's staged checkouts with its
+   * organization binding (CAN-4856). A setup's validated clones are
+   * core-daemon's (`core.workspace.bound.create`, CAN-9907 L0 D1).
    */
   | ({ kind: 'bound-multi-repo' } & Parameters<
       typeof registerBoundMultiRepoWorkspace
@@ -238,8 +239,8 @@ async function runCreation(
     case 'bound-multi-repo':
       return {
         workspace: await registerBoundMultiRepoWorkspace(variant),
-        clonedRepoIds: (variant.copyRepositories ?? variant.repositories).map(
-          (entry) => entry.relativePath.slice('repos/'.length),
+        clonedRepoIds: variant.copyRepositories.map((entry) =>
+          entry.relativePath.slice('repos/'.length),
         ),
       };
     case 'cloud-project-multi-repo':

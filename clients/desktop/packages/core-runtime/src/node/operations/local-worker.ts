@@ -63,8 +63,12 @@ function reportsCancelled(operation: string, value: unknown): boolean {
   return result?.success === true && result.data?.status === 'cancelled';
 }
 
-function keepsCancelledResult(kind: string): boolean {
-  return Object.prototype.hasOwnProperty.call(CANCELLED_RESULT_SCHEMAS, kind);
+/** By the dispatched instruction, whatever kind its child is recorded under. */
+function keepsCancelledResult(operation: string): boolean {
+  return Object.prototype.hasOwnProperty.call(
+    CANCELLED_RESULT_SCHEMAS,
+    operation,
+  );
 }
 
 export interface LocalWorkerDispatchRequest {
@@ -155,9 +159,17 @@ export class LocalWorkerExecution {
     private readonly options: {
       operations: OperationServicePort;
       transport: LocalWorkerTransport;
+      /**
+       * The kind each dispatched instruction's child is recorded and claimed
+       * under, when it is not the instruction itself (CAN-9907: core-daemon's
+       * helper runs, beside Electron main's on one ledger).
+       */
+      recordedKinds?: Readonly<Record<string, string>>;
     },
   ) {
-    const kinds = Object.keys(options.transport.instructions);
+    const kinds = Object.keys(options.transport.instructions).map((name) =>
+      this.recordedKind(name),
+    );
     // Children of the bundled worker stop with the process that runs them,
     // so a restart finds them lost (`execution-targets.yaml`).
     if (kinds.length > 0)
@@ -172,6 +184,15 @@ export class LocalWorkerExecution {
   /** The worker instructions this execution dispatches. */
   get operations(): readonly string[] {
     return Object.keys(this.options.transport.instructions);
+  }
+
+  /** The kind an instruction's child is recorded under. */
+  private recordedKind(operation: string): string {
+    const recorded = this.options.recordedKinds;
+    return recorded !== undefined &&
+      Object.prototype.hasOwnProperty.call(recorded, operation)
+      ? (recorded[operation] ?? operation)
+      : operation;
   }
 
   /**
@@ -222,7 +243,7 @@ export class LocalWorkerExecution {
     try {
       const admitted = await this.options.operations.acceptDispatch(
         {
-          kind: request.operation,
+          kind: this.recordedKind(request.operation),
           status: 'queued',
           receipt: {
             // Keys are scoped to their parent, so families need not
@@ -478,7 +499,7 @@ export class LocalWorkerExecution {
       delegation,
       result:
         operation.status === 'completed' ||
-        (keepsCancelledResult(operation.kind) &&
+        (keepsCancelledResult(delegation.operation.name) &&
           operation.status === 'cancelled')
           ? value
           : undefined,
@@ -504,7 +525,7 @@ export class LocalWorkerExecution {
       delegation,
       result:
         operation.status === 'completed' ||
-        (keepsCancelledResult(operation.kind) &&
+        (keepsCancelledResult(delegation.operation.name) &&
           operation.status === 'cancelled')
           ? operation.outcome
           : undefined,

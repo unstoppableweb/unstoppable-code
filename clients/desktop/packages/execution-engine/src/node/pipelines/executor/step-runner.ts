@@ -1,4 +1,5 @@
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
+import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import { executionBotModeBlock } from '../../../pipelines/bot-mode-block';
 import { botModeStepOfAction, effectiveRunsUsing } from './bot-mode-step-kinds';
 import {
@@ -1879,9 +1880,20 @@ async function runNestedPipelineAction(
   await options.onRunningStepPatch?.(parentStepId, {
     child_execution_id: childExecutionId,
   });
+  await options.runtime.assertChildPipelineStart?.(
+    pipelineId,
+    preferenceLocator,
+  );
+  // CAN-9910: checked again inside the executor, after the child's scope,
+  // sandbox and stored state are prepared, right before it commits.
+  const assertNow = options.runtime.assertChildPipelineStartNow;
+  const admitStart = assertNow
+    ? (): void => assertNow(pipelineId, preferenceLocator)
+    : undefined;
   const childHandle = resumeChildExecutionId
     ? await resumePipeline(resumeChildExecutionId, {
         ...childExecutionOptions,
+        ...(admitStart ? { admitStart } : {}),
         ...(options.resumeChildReasonIds?.length
           ? { statusReasonIds: options.resumeChildReasonIds }
           : {}),
@@ -1891,6 +1903,7 @@ async function runNestedPipelineAction(
       })
     : await executePipeline(admittedPipeline, {
         ...childExecutionOptions,
+        ...(admitStart ? { admitStart } : {}),
         executionId: childExecutionId,
       });
 
@@ -3310,6 +3323,8 @@ function createStepResult(
     selected_child_reason_ids: partial.selected_child_reason_ids,
     child_pause: partial.child_pause,
     child_pause_reason_id: partial.child_pause_reason_id,
+    credits_refusal: partial.credits_refusal,
+    failed_child_execution_id: partial.failed_child_execution_id,
   };
 }
 
@@ -6945,6 +6960,12 @@ async function runCompositeAction(
         failure_code: nestedResult.failure_code,
         // A composite's own step the gate refused is the composite's reason.
         bot_mode_block: nestedResult.bot_mode_block,
+        // CAN-5727: a nested reply wait refused for credits, or a nested
+        // child workflow, failed this step; a reader follows it there.
+        credits_refusal: nestedResult.credits_refusal,
+        failed_child_execution_id:
+          nestedResult.failed_child_execution_id ??
+          nestedResult.child_execution_id,
         log_file: options.logFile,
       });
     }
@@ -8505,6 +8526,7 @@ async function runStepBody(
       !options.signal.aborted &&
       !isRunStateSaveError(error) &&
       !(error instanceof DisplacedClaudeLaunchRefusedError) &&
+      !(error instanceof PipelineCreditsRefusalError) &&
       code !== 'Error';
     if (engineFailure)
       reportExecutionEngineError(options.runtime, error, 'step_runner');
@@ -8537,6 +8559,11 @@ async function runStepBody(
       completed_at: new Date().toISOString(),
       error: String(error),
       log_file: logFile,
+      // CAN-5727: the step's model was refused for want of AI Credits.
+      ...(!options.signal.aborted &&
+      error instanceof PipelineCreditsRefusalError
+        ? { credits_refusal: error.creditsRefusal }
+        : {}),
     });
   }
 }

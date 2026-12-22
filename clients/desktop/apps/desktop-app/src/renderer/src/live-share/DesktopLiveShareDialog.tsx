@@ -7,6 +7,7 @@ import {
   useLiveShareDialogStore,
 } from './live-share-dialog-store';
 import { useLiveShareTitleSync } from './live-share-entry-titles';
+import { showLiveSharePresenceNotice } from './live-share-presence-notices';
 import { startOwnerLayoutPublisher } from './owner-layout-publisher';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
 
@@ -41,6 +42,8 @@ export function DesktopLiveShareDialog(): JSX.Element {
       window.api.liveShare.onEvent((event) => {
         if (event.type === 'ownerPresenceChanged')
           noteLiveSharePresenceChanged();
+        else if (event.type === 'ownerPresenceNotice')
+          showLiveSharePresenceNotice(event);
       }),
     [],
   );

@@ -1,3 +1,4 @@
+import { registerLocalModelGatewayGoldenSuite } from '../local-model-gateway-golden-suite';
 import { safeStorage } from 'electron';
 import { gatewayAuthorizationSchema } from '@canopy/protocol/model-gateway';
 import { AI_GATEWAY_LIST_CAPABILITY } from '@canopy/protocol/canopy-server';
@@ -465,7 +466,7 @@ export function installModelGatewayHarness(
       if (writeHook && path.startsWith(storePath)) await writeHook(path);
       return realWrite(path, ...rest);
     });
-  return {
+  const harness: ModelGatewayHarness = {
     requests,
     modelRequests: () =>
       requests.filter((request) =>
@@ -745,4 +746,14 @@ export function installModelGatewayHarness(
       resetLocalModelGatewayStoreForTests();
     },
   };
+  activeHarness = harness;
+  return harness;
 }
+
+// The registered gateway golden owns this fixture and the settings IPC runtime.
+// Keep the device cases in their own suite while sharing that one installation.
+let activeHarness: ModelGatewayHarness | undefined;
+registerLocalModelGatewayGoldenSuite(() => {
+  if (!activeHarness) throw new Error('Gateway fixture was not installed');
+  return activeHarness;
+});

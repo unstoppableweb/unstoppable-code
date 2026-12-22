@@ -16,6 +16,11 @@ import {
 } from '@/components/pipeline/pipelineAssistantScope';
 import type { WorkflowEditTarget } from '@/lib/workflows/edit-target';
 import {
+  backgroundTurnNeedsPersonError,
+  backgroundTurnNeedsPersonSink,
+  requestMayMovePerson,
+} from '@/lib/app-actions/request-presentation';
+import {
   deriveWorkflowTarget,
   workflowTargetsBot,
   type WorkflowTarget,
@@ -3093,6 +3098,12 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
           : invalid('includeClaudeMd'))
       );
     case 'archived.list':
+      // Main's schema checks the paging and filter bounds.
+      return (
+        requireStrings(action, ['workspaceId']) ??
+        optionalStrings(action, ['cursor']) ??
+        valid()
+      );
     case 'archived.open_overview':
     case 'archived.open_empty_trash':
       return requireStrings(action, ['workspaceId']) ?? valid();
@@ -3123,8 +3134,10 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'archived.restore':
       return requireStrings(action, ['workspaceId', 'containerId']) ?? valid();
     case 'archived.set_locked':
+      // Main's schema checks the batch selectors.
       return (
-        requireStrings(action, ['workspaceId', 'containerId']) ??
+        requireStrings(action, ['workspaceId']) ??
+        optionalStrings(action, ['containerId']) ??
         (typeof action.locked === 'boolean' ? valid() : invalid('locked'))
       );
     case 'standalone-chat.update_settings':
@@ -7048,11 +7061,26 @@ function worktreeTabsResultForTarget(
 async function runWorktreeChatActionResult(
   action: Extract<AppAdvisorAction, { type: 'worktree-chat.run_chat_action' }>,
   botModeOrigins?: RoutedBotModeOrigins,
+  /**
+   * CAN-10546: false for a background turn: fork and branch run on their
+   * explicit target without selecting or activating; hand-off, which works
+   * on the chat on screen, is refused before any effect.
+   */
+  mayMovePerson = true,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
+  // CAN-10546: without all three ids the target is the chat on the person's
+  // screen, which a background turn never reads.
+  if (!mayMovePerson && action.action === 'hand_off')
+    return { ok: false, error: backgroundTurnNeedsPersonError() };
+  if (
+    !mayMovePerson &&
+    (!action.projectId || !action.worktreeId || !action.chatId)
+  )
+    return { ok: false, error: BACKGROUND_TURN_NAMES_CHAT };
   const target = await resolveChatHistoryTarget(action);
   if ('error' in target) {
     return { ok: false, error: target.error };
@@ -7068,11 +7096,13 @@ async function runWorktreeChatActionResult(
     return { ok: false, error: lockError };
   }
 
-  useChatStore.getState().selectWorktree(target.projectId, target.worktreeId);
-  useChatStore.getState().switchTab(target.chatId, {
-    projectId: target.projectId,
-    worktreeId: target.worktreeId,
-  });
+  if (mayMovePerson) {
+    useChatStore.getState().selectWorktree(target.projectId, target.worktreeId);
+    useChatStore.getState().switchTab(target.chatId, {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    });
+  }
 
   if (action.action === 'hand_off') {
     // CAN-10162 C1c: a Bot's hand-off carries the Bots main put on the call.
@@ -7107,7 +7137,10 @@ async function runWorktreeChatActionResult(
           retryable: false,
         },
       };
-    const outcome = await forkCloudChat(target);
+    const outcome = await forkCloudChat(
+      target,
+      mayMovePerson ? undefined : { open: false },
+    );
     if (outcome.kind === 'forked')
       return {
         ok: true,
@@ -7132,18 +7165,29 @@ async function runWorktreeChatActionResult(
   }
 
   if (action.action === 'fork') {
-    useChatStore.getState().forkTab(target.chatId, {
-      projectId: target.projectId,
-      worktreeId: target.worktreeId,
-    });
+    const key = worktreeKey(target.projectId, target.worktreeId);
+    const tabIdsBefore = new Set(
+      (useChatStore.getState().worktreeChats[key]?.tabs ?? []).map(
+        (tab) => tab.id,
+      ),
+    );
+    useChatStore
+      .getState()
+      .forkTab(
+        target.chatId,
+        { projectId: target.projectId, worktreeId: target.worktreeId },
+        mayMovePerson ? undefined : { activate: false },
+      );
     const tabs = worktreeTabsResultForTarget(
       target.projectId,
       target.worktreeId,
     );
-    const activeTabId =
-      useChatStore.getState().worktreeChats[
-        worktreeKey(target.projectId, target.worktreeId)
-      ]?.activeTabId ?? null;
+    const worktreeChat = useChatStore.getState().worktreeChats[key];
+    const activeTabId = worktreeChat?.activeTabId ?? null;
+    // CAN-10546: a background fork isn't the active tab, so name it.
+    const forkedChatId = mayMovePerson
+      ? undefined
+      : worktreeChat?.tabs.find((tab) => !tabIdsBefore.has(tab.id))?.id;
     return {
       ok: true,
       result: {
@@ -7152,12 +7196,29 @@ async function runWorktreeChatActionResult(
         worktreeId: target.worktreeId,
         sourceChatId: target.chatId,
         activeTabId,
+        ...(forkedChatId ? { forkedChatId } : {}),
         tabs,
       },
     };
   }
 
-  const branchResult = await useChatStore.getState().branchTab(target.chatId);
+  // Today's branch reads the worktree just selected above; a background
+  // turn's names its target and leaves the new worktree unselected.
+  const branchNeedsPerson = backgroundTurnNeedsPersonSink();
+  const branchResult = mayMovePerson
+    ? await useChatStore.getState().branchTab(target.chatId)
+    : await useChatStore.getState().branchTab(
+        target.chatId,
+        { projectId: target.projectId, worktreeId: target.worktreeId },
+        // CAN-10712: no dirty-source or repair dialog either.
+        { background: true, onNeedsPerson: branchNeedsPerson.onNeedsPerson },
+      );
+  const branchNeedsPersonReason = branchNeedsPerson.reason();
+  if (branchResult.status !== 'created' && branchNeedsPersonReason)
+    return {
+      ok: false,
+      error: backgroundTurnNeedsPersonError(branchNeedsPersonReason),
+    };
   if (branchResult.status === 'cancelled') {
     return {
       ok: false,
@@ -9707,6 +9768,8 @@ async function addOrgProjectFromAdvisor(
   context: Extract<WorkspaceContext, { kind: 'organization' }>,
   project: OrgProjectSummary,
   signal?: AbortSignal,
+  /** CAN-10546: false for a background turn, which opens no setup dialog. */
+  mayMovePerson = true,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
@@ -9836,6 +9899,7 @@ async function addOrgProjectFromAdvisor(
       project,
       destination: orgProjectAddDestination(project, state, folder),
       signal,
+      openSetupDialog: mayMovePerson,
     });
     if (
       outcome.kind === 'setup-started' &&
@@ -9881,7 +9945,9 @@ async function addOrgProjectFromAdvisor(
     case 'setup-requested':
       return reply(
         'awaiting_setup',
-        `${project.name} is not on this computer yet: the setup dialog is open for the member to choose a folder and start it.`,
+        outcome.dialogOpened
+          ? `${project.name} is not on this computer yet: the setup dialog is open for the member to choose a folder and start it.`
+          : `${project.name} is listed but not on this computer yet: the member sets it up from its row in the sidebar${project.kind === 'COWORK' ? '' : ', choosing a folder'}. The setup dialog didn't open because they didn't start this turn.`,
       );
     case 'linked':
       return reply('on_this_computer', alreadyHere);
@@ -10011,6 +10077,19 @@ const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
 function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
   return request.source === 'ui';
 }
+
+/**
+ * CAN-10546: a write that can only run on the person's screen (a native
+ * folder picker, a hand-off of the chat they are looking at), asked for by a
+ * turn they didn't start. Nothing ran; the text never echoes the input.
+ */
+/** CAN-10546: a background turn's chat action never targets the chat on screen. */
+const BACKGROUND_TURN_NAMES_CHAT: AppAdvisorActionError = {
+  code: 'invalid_target',
+  message:
+    "Name the chat with projectId, worktreeId and chatId. The person didn't start this turn, so it doesn't act on the chat on their screen. Nothing changed.",
+  retryable: false,
+};
 
 /**
  * CAN-10391: where a worktree create's refusal goes. An agent's create
@@ -11515,7 +11594,12 @@ async function routeAction(
           },
         };
       }
-      return addOrgProjectFromAdvisor(context, project, signal);
+      return addOrgProjectFromAdvisor(
+        context,
+        project,
+        signal,
+        requestMayMovePerson(request),
+      );
     }
     case 'org_project.setup_start':
     case 'org_project.setup_cancel': {
@@ -11555,6 +11639,10 @@ async function routeAction(
         const preferences = await window.api.loadPreferences();
         let destinationRoot = preferences.orgProjectDefaultDestinationRoot;
         if (!destinationRoot) {
+          // CAN-10546: the folder picker is the person's; a background turn
+          // stops here, before any write.
+          if (!requestMayMovePerson(request))
+            return { ok: false, error: backgroundTurnNeedsPersonError() };
           const choice = await window.api.browseForCloneDirectory();
           if (choice.canceled || !choice.directoryPath)
             return {
@@ -11716,16 +11804,27 @@ async function routeAction(
               destination.branches,
             );
       const linkCreateFailure = worktreeCreateFailure(request);
+      const linkNeedsPerson = backgroundTurnNeedsPersonSink();
       const created = await useProjectsStore
         .getState()
         .createWorktree(destination.workspaceId, {
           suppressStartPage: true,
           select: false,
           background: !createdProjectOpens(request),
+          // CAN-10712: a background turn's create opens no repair dialog.
+          ...(requestMayMovePerson(request)
+            ? {}
+            : { onNeedsPerson: linkNeedsPerson.onNeedsPerson }),
           ...linkCreateOptions,
           ...relayedActionOf(request),
           ...linkCreateFailure.options,
         });
+      const linkNeedsPersonReason = linkNeedsPerson.reason();
+      if (!created && linkNeedsPersonReason)
+        return {
+          ok: false,
+          error: backgroundTurnNeedsPersonError(linkNeedsPersonReason),
+        };
       if (!created)
         return {
           ok: false,
@@ -11783,16 +11882,30 @@ async function routeAction(
         };
       }
       const createFailure = worktreeCreateFailure(request);
+      const createNeedsPerson = backgroundTurnNeedsPersonSink();
       const created = await useProjectsStore
         .getState()
         .createWorktree(action.workspaceId, {
           suppressStartPage: true,
-          background: !(action.select ?? createdProjectOpens(request)),
+          // CAN-10546: a background turn's `select: true` is ignored.
+          background:
+            !requestMayMovePerson(request) ||
+            !(action.select ?? createdProjectOpens(request)),
+          // CAN-10712: and it opens no repair dialog.
+          ...(requestMayMovePerson(request)
+            ? {}
+            : { onNeedsPerson: createNeedsPerson.onNeedsPerson }),
           ...resolved.createOptions,
           ...(action.baseBranch ? { baseBranch: action.baseBranch } : {}),
           ...relayedActionOf(request),
           ...createFailure.options,
         });
+      const createNeedsPersonReason = createNeedsPerson.reason();
+      if (!created && createNeedsPersonReason)
+        return {
+          ok: false,
+          error: backgroundTurnNeedsPersonError(createNeedsPersonReason),
+        };
       if (!created) {
         const state = useProjectsStore.getState();
         const pendingRepair = state.pendingWorkspaceRepair;
@@ -12023,7 +12136,10 @@ async function routeAction(
           .getState()
           .migrateWorktreeTabsToAdhocWorkspace(response);
       }
-      if (action.select !== false) {
+      // CAN-10546: a background turn's move keeps the person's selection; a
+      // selected source the move removed already follows to the destination
+      // through the tab migration above.
+      if (action.select !== false && requestMayMovePerson(request)) {
         useChatStore
           .getState()
           .selectWorktree(
@@ -12120,9 +12236,12 @@ async function routeAction(
             action.rootAction,
           );
         // Mirror SplitWorkspaceModal's post-split navigation: first split
-        // worktree, else the first archive's workspace, else Home.
+        // worktree, else the first archive's workspace, else Home. A
+        // background turn's split navigates nowhere (CAN-10546).
         const target = response.navigationTarget;
-        if (target.kind === 'worktree') {
+        if (!requestMayMovePerson(request)) {
+          // The split's own deselect of the removed worktree stands.
+        } else if (target.kind === 'worktree') {
           useNavigationStore.getState().navigate('main');
           useChatStore
             .getState()
@@ -12355,17 +12474,27 @@ async function routeAction(
         return { ok: false, error: gitActionLockError };
       }
 
-      useChatStore
-        .getState()
-        .selectWorktree(action.projectId, action.worktreeId);
+      // CAN-10546: the git action needs no selection; a background turn's
+      // keeps the person's.
+      if (requestMayMovePerson(request))
+        useChatStore
+          .getState()
+          .selectWorktree(action.projectId, action.worktreeId);
       const github = useGitHubStore.getState();
       // Analytics attribution only; UI requests keep main's manual default.
       const source: GitShippingSource | undefined =
         request.source === 'assistant' ? 'chat' : undefined;
+      // CAN-10712: a background turn's git action opens no commit message
+      // review or GitHub sign-in offer, and a chat it starts stays behind.
+      const needsPerson = backgroundTurnNeedsPersonSink();
+      const background = requestMayMovePerson(request)
+        ? {}
+        : { onNeedsPerson: needsPerson.onNeedsPerson };
       switch (action.action) {
         case 'create-pr':
           await github.createPr(action.projectId, action.worktreeId, repoIds, {
             source,
+            ...background,
           });
           break;
         case 'commit':
@@ -12373,7 +12502,7 @@ async function routeAction(
             action.projectId,
             action.worktreeId,
             context.isMultiRepo ? repoIds : undefined,
-            { source },
+            { source, ...background },
           );
           break;
         case 'merge':
@@ -12392,6 +12521,7 @@ async function routeAction(
               confirmUnresolvedComments:
                 action.ignoreUnresolvedCommentsWarning === true,
               source,
+              ...background,
             },
           );
           if (!response) {
@@ -12570,23 +12700,35 @@ async function routeAction(
         case 'commit-and-push':
           await github.commitAndPush(action.projectId, action.worktreeId, {
             source,
+            ...background,
           });
           break;
         case 'pull-commit-and-push':
           await github.commitAndPush(action.projectId, action.worktreeId, {
             pullFirst: true,
             source,
+            ...background,
           });
           break;
         case 'push':
-          await github.pushOnly(action.projectId, action.worktreeId);
+          await github.pushOnly(
+            action.projectId,
+            action.worktreeId,
+            background,
+          );
           break;
         case 'pull':
-          await github.pull(action.projectId, action.worktreeId);
+          await github.pull(action.projectId, action.worktreeId, background);
           break;
         default:
           throw new Error('Unsupported git action.');
       }
+      const needsPersonReason = needsPerson.reason();
+      if (needsPersonReason)
+        return {
+          ok: false,
+          error: backgroundTurnNeedsPersonError(needsPersonReason),
+        };
 
       return {
         ok: true,
@@ -13020,7 +13162,10 @@ async function routeAction(
         compatibilitySymlinks: joined.compatibilitySymlinks,
         removedTemporaryWorkspaceId: joined.removedTemporaryWorkspaceId,
       });
-      if (action.select !== false) {
+      // CAN-10546: a background turn's move keeps the person's selection; a
+      // selected source the move removed already follows to the destination
+      // through the tab migration above.
+      if (action.select !== false && requestMayMovePerson(request)) {
         useChatStore
           .getState()
           .selectWorktree(
@@ -13106,11 +13251,23 @@ async function routeAction(
       const issue = matchingIssues[0];
       // Launch from the target just audited: an empty id audited the
       // reference checkout, and launch records are keyed by audit target.
+      const fixNeedsPerson = backgroundTurnNeedsPersonSink();
       const launched = await launchWorkspaceReadinessFix(
         action.workspaceId,
         issue,
         action.worktreeId ? action.worktreeId : undefined,
+        // CAN-10546: a background turn's fix chat starts where it is.
+        // CAN-10712: and its create opens no repair dialog.
+        requestMayMovePerson(request)
+          ? undefined
+          : { background: true, onNeedsPerson: fixNeedsPerson.onNeedsPerson },
       );
+      const fixNeedsPersonReason = fixNeedsPerson.reason();
+      if (!launched.ok && fixNeedsPersonReason)
+        return {
+          ok: false,
+          error: backgroundTurnNeedsPersonError(fixNeedsPersonReason),
+        };
       if (!launched.ok) {
         return {
           ok: false,
@@ -13351,9 +13508,10 @@ async function routeAction(
                 : {}),
             });
       await useProjectsStore.getState().loadProjects({ silent: true });
-      useChatStore
-        .getState()
-        .selectWorktree(action.workspaceId, response.worktreeId);
+      if (requestMayMovePerson(request))
+        useChatStore
+          .getState()
+          .selectWorktree(action.workspaceId, response.worktreeId);
       return {
         ok: true,
         result: response as unknown as AppAdvisorJson,
@@ -13776,7 +13934,11 @@ async function routeAction(
         },
       };
     case 'worktree-chat.run_chat_action':
-      return runWorktreeChatActionResult(action, request.botModeOrigins);
+      return runWorktreeChatActionResult(
+        action,
+        request.botModeOrigins,
+        requestMayMovePerson(request),
+      );
     case 'worktree-chat.set_plan_mode': {
       const target = await resolveChatHistoryTarget(action);
       if ('error' in target) {

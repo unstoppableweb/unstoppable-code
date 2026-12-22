@@ -95,6 +95,7 @@ import type { PersistedChatTurnState } from '../turn';
 import type {
   AgentUsage,
   AiCreditsNoBillingSourceState,
+  AiCreditsRefusedInput,
   ChatAttachmentPromptContext,
   ChatTabUsage,
   ClaudeModsSkippedEntry,
@@ -595,6 +596,12 @@ export interface ChatSendMessageRequest {
   agentSenderProvenance?: AgentSenderProvenance;
   /** Host-only origin for a scheduler send on the retained native route. */
   nativeAutomationRunInputId?: string;
+  /**
+   * Host-only (CAN-9910): the schedule a native automation send belongs to,
+   * kept with a queued row so its rollback hold is checked again after a
+   * restart.
+   */
+  nativeAutomationScheduleId?: string;
   /**
    * Host-only (CAN-10162 C2a): the Bot mode origins of an automation's run
    * that main fires on the retained native route, kept on its user message
@@ -1228,6 +1235,12 @@ export interface PersistedChatTab {
    * metadata so a runtime recovery banner can survive transcript hydration.
    */
   aiCreditsNoBillingSource?: AiCreditsNoBillingSourceState;
+  /**
+   * CAN-5727: the inputs AI Credits refusals named, newest last and bounded
+   * by `AI_CREDITS_REFUSED_INPUTS_MAX`. Unlike the mark, a later turn
+   * never clears it.
+   */
+  aiCreditsRefusedInputs?: AiCreditsRefusedInput[];
   /**
    * `dismissKey` of the most recently dismissed usage-limit banner. A later
    * rate-limit event with a different `dismissKey` re-shows the banner. Absent
@@ -4590,6 +4603,12 @@ export type ChatCommand =
       cloneMode?: 'continuation';
       /** Empty target metadata combined with the canonical source transcript. */
       destinationTab?: PersistedChatTab;
+      /**
+       * `false` commits the fork without making it the scope's active tab: a
+       * fork a Bot turn the person didn't start lands beside what they had
+       * open (CAN-10546). Absent or `true` activates the fork, as before.
+       */
+      activate?: boolean;
     }
   | {
       type: 'chat.reset_to_point';
@@ -4717,6 +4736,13 @@ export interface ChatCommandExecutionOptions {
    */
   verifyCanCommitCreate?: () => Promise<string | null | undefined>;
   canCommitSend?: () => boolean;
+  /**
+   * Host-only synchronous check run inside the commit boundary (with no
+   * awaited work between the check and the commit) for local sources such as
+   * an automation rollback hold. Throws `ChatSendCommitRefusedError` to refuse
+   * without triggering remote-pairing semantics.
+   */
+  beforeCommit?: () => void;
   /**
    * Host-only: a one-window controller's queue action acts only on a live
    * queued row, never a terminal's retained input (CAN-8532).

@@ -9,6 +9,8 @@ import { sharedWorkflowInputKinds } from '@canopy/desktop-shared/lib/shared-work
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   readPipelineLocalMetadata,
+  readUserPipelineMetadata,
+  readUserPipelineMetadataEntries,
   type PipelineLocalMetadata,
 } from '../pipelines/pipeline-local-metadata-store';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
@@ -20,15 +22,18 @@ import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
  */
 export function ownedPipelineId(
   activity: Pick<ScheduledActivity, 'id' | 'action'>,
+  metadata?: PipelineLocalMetadata,
 ): string | undefined {
   const { action } = activity;
   if (action.type !== 'worktree_pipeline' || action.pipelineSource !== 'user')
     return undefined;
-  const { ownerAutomationId } = readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: action.pipelineId,
-  });
+  const { ownerAutomationId } =
+    metadata ??
+    readPipelineLocalMetadata({
+      type: 'stored',
+      source: 'user',
+      value: action.pipelineId,
+    });
   return ownerAutomationId === activity.id ? action.pipelineId : undefined;
 }
 
@@ -76,6 +81,7 @@ export function ownedChatPipelineState(
 export function ownsOrchestratorPromptPipeline(
   activity: Pick<ScheduledActivity, 'id' | 'action'> &
     Partial<Pick<ScheduledActivity, 'installedFrom'>>,
+  metadata?: PipelineLocalMetadata,
 ): boolean {
   const { action } = activity;
   if (
@@ -84,7 +90,7 @@ export function ownsOrchestratorPromptPipeline(
     action.inputs.chat_id !== undefined
   )
     return false;
-  const pipelineId = ownedPipelineId(activity);
+  const pipelineId = ownedPipelineId(activity, metadata);
   if (pipelineId === undefined) return false;
   if (activity.installedFrom?.bundledPipelineLocalId !== pipelineId)
     return true;
@@ -110,8 +116,24 @@ export async function deleteOwnedPipeline(
   activity: Pick<ScheduledActivity, 'id' | 'action'>,
   expectedRevision: number | null = null,
 ): Promise<void> {
-  const pipelineId = ownedPipelineId(activity);
-  if (pipelineId === undefined) return;
+  const { action } = activity;
+  if (action.type !== 'worktree_pipeline' || action.pipelineSource !== 'user')
+    return;
+  const metadata = await readUserPipelineMetadata(
+    action.pipelineId,
+    'ownership',
+  );
+  if (!metadata) {
+    logMainProcessError(
+      'Failed to read the deleted automation’s workflow owner',
+      {
+        operation: 'delete-owned-pipeline',
+      },
+    );
+    return;
+  }
+  if (metadata.ownerAutomationId !== activity.id) return;
+  const pipelineId = action.pipelineId;
   const [{ getAutomationsService }, schedules] = await Promise.all([
     import('./service'),
     import('./workflow-schedules'),
@@ -151,11 +173,20 @@ export async function automationOwnedPipelineIds(): Promise<
 > {
   const { getAutomationsService } = await import('./service');
   const { activities } = await getAutomationsService().list();
+  const candidates = activities.flatMap(({ id, action }) =>
+    action.type === 'worktree_pipeline' && action.pipelineSource === 'user'
+      ? [{ id, pipelineId: action.pipelineId }]
+      : [],
+  );
+  const entries = await readUserPipelineMetadataEntries(
+    candidates.map(({ pipelineId }) => pipelineId),
+    'ownership',
+  );
+  if (!entries) throw new Error('Workflow owners are unreadable.');
   return new Set(
-    activities.flatMap((activity) => {
-      const pipelineId = ownedPipelineId(activity);
-      return pipelineId === undefined ? [] : [pipelineId];
-    }),
+    candidates.flatMap(({ id, pipelineId }) =>
+      entries.get(pipelineId)?.ownerAutomationId === id ? [pipelineId] : [],
+    ),
   );
 }
 
@@ -172,12 +203,13 @@ export async function agentHiddenOwnedPipelineIds(
   pipelineIds: readonly string[],
   caller: { projectId: string; worktreeId: string },
 ): Promise<ReadonlySet<string>> {
+  const entries = await readUserPipelineMetadataEntries(
+    pipelineIds,
+    'ownership',
+  );
+  if (!entries) return new Set(pipelineIds);
   const metadataOf = (pipelineId: string): PipelineLocalMetadata =>
-    readPipelineLocalMetadata({
-      type: 'stored',
-      source: 'user',
-      value: pipelineId,
-    });
+    entries.get(pipelineId) ?? {};
   const flagged = pipelineIds.filter(
     (pipelineId) => metadataOf(pipelineId).agentHidden === true,
   );
@@ -204,19 +236,25 @@ export async function agentHiddenOwnedPipelineIds(
     // One synchronous pass: the owners share one index read (CAN-7087).
     withOwnedChatProjectionPass(() => {
       for (const activity of activities) {
-        const pipelineId = ownedPipelineId(activity);
+        if (activity.action.type !== 'worktree_pipeline') continue;
+        const pipelineId = ownedPipelineId(
+          activity,
+          metadataOf(activity.action.pipelineId),
+        );
+        if (pipelineId === undefined || !marked.delete(pipelineId)) continue;
         if (
-          pipelineId !== undefined &&
-          marked.has(pipelineId) &&
-          (ownsOrchestratorPromptPipeline(activity) ||
-            projectOwnedChatAutomation(activity).action.type ===
-              'app_advisor_prompt')
+          ownsOrchestratorPromptPipeline(activity, metadataOf(pipelineId)) ||
+          projectOwnedChatAutomation(activity).action.type ===
+            'app_advisor_prompt'
         )
           advisorOwned.push(pipelineId);
       }
     });
   }
-  const hidden = [...flagged, ...advisorOwned];
+  // The automation can already be gone when cleanup loses the owner
+  // session. Its durable marker still guards the prompt until cleanup or
+  // an explicit release, even though we can no longer classify the owner.
+  const hidden = [...flagged, ...advisorOwned, ...marked];
   if (hidden.length === 0) return new Set();
   const { decideAppAdvisorAccessForCaller } =
     await import('../lib/app-advisor-project-agent-access');

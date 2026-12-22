@@ -1,6 +1,10 @@
+import { WorktreePruneRequired } from '../canopy-runtime/worktree-prune-required';
+import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { applyOnDaemon } from '../canopy-runtime/electron-daemon-source-repo-init-access';
+import { mayHaveBeenInitialized } from './daemon-source-repo-init-route';
 import type { SourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   isHookTriggerName,
@@ -32,6 +36,7 @@ import {
   runWithCapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { generateUniqueAnimalName } from './animals';
+import { logMainProcessWarn } from './main-process-logging';
 import {
   getCanopyJsonPath,
   readCanopyJson,
@@ -198,6 +203,11 @@ async function rollbackCreatedProjectWorktree(
       worktreeId: context.worktreeId,
     },
     {},
+  ).catch((error: unknown) =>
+    logMainProcessWarn(
+      'Could not remove the source change worktree row.',
+      error,
+    ),
   );
 }
 
@@ -207,8 +217,16 @@ async function removeCreatedProjectCheckout(
 ): Promise<void> {
   try {
     await git.removeWorktree(context.referenceRepoPath, context.worktreePath);
-  } catch {
-    await rm(context.worktreePath, { recursive: true, force: true });
+  } catch (error) {
+    if (!(error instanceof WorktreePruneRequired)) {
+      // The daemon may already have removed the folder. Never retry a
+      // refused or unconfirmed removal locally, but still undo the row.
+      logMainProcessWarn(
+        'Could not roll back a source change checkout.',
+        error,
+      );
+      return;
+    }
     git.bestEffortPruneWorktrees(
       context.referenceRepoPath,
       'project-source-change-apply rollbackCreatedProjectWorktree',
@@ -373,6 +391,7 @@ export function applyProjectSourceChangesToWorktree(
   git: SourceChangeGit,
   onApplied?: (event: ProjectSourceChangesAppliedEvent) => void,
   transition?: SourceChangesTransition<ProjectApplySourceChangesResponse>,
+  caller?: CanopyCallerDescriptor,
 ): Promise<ProjectApplySourceChangesResponse> {
   return withStorageAdmission(
     request.target.mode === 'new' ? [WORKTREE_LIST_STORAGE] : [],
@@ -383,6 +402,7 @@ export function applyProjectSourceChangesToWorktree(
         getWindow,
         onApplied,
         transition,
+        caller,
       ),
   );
 }
@@ -393,6 +413,7 @@ async function applyAdmittedProjectSourceChanges(
   getWindow: () => BrowserWindow | null,
   onApplied?: (event: ProjectSourceChangesAppliedEvent) => void,
   transition?: SourceChangesTransition<ProjectApplySourceChangesResponse>,
+  caller?: CanopyCallerDescriptor,
 ): Promise<ProjectApplySourceChangesResponse> {
   const read = await readWorkspaceConfigDetailed(request.projectId);
   if (read.authority === 'unreadable')
@@ -431,28 +452,37 @@ async function applyAdmittedProjectSourceChanges(
     );
   }
 
-  let manifest: CanopyJsonFile;
-  try {
-    manifest = (await readCanopyJson(targetContext.worktreePath)) ?? {
-      version: 1,
-    };
-  } catch (error) {
-    if (!isRecoverableTargetManifestError(targetContext.worktreePath, error)) {
-      throw error;
-    }
-
-    manifest = {
-      version: 1,
-    };
-  }
-
   let acceptanceStarted = false;
   try {
-    applyProjectManifestScripts(manifest, request.scripts);
-    applyProjectManifestHooks(manifest, request.hooks);
-    applyProjectManifestPlugins(manifest, request.plugins);
-    applyProjectManifestStartPage(manifest, request.startPage);
-    await writeCanopyJson(targetContext.worktreePath, manifest);
+    const routed = await applyOnDaemon(
+      request,
+      targetContext.worktreeId,
+      caller,
+    );
+    if (!routed) {
+      let manifest: CanopyJsonFile;
+      try {
+        manifest = (await readCanopyJson(targetContext.worktreePath)) ?? {
+          version: 1,
+        };
+      } catch (error) {
+        if (
+          !isRecoverableTargetManifestError(targetContext.worktreePath, error)
+        ) {
+          throw error;
+        }
+
+        manifest = {
+          version: 1,
+        };
+      }
+
+      applyProjectManifestScripts(manifest, request.scripts);
+      applyProjectManifestHooks(manifest, request.hooks);
+      applyProjectManifestPlugins(manifest, request.plugins);
+      applyProjectManifestStartPage(manifest, request.startPage);
+      await writeCanopyJson(targetContext.worktreePath, manifest);
+    } else acceptanceStarted = true;
     onApplied?.({
       clientRequestId: request.clientRequestId,
       projectId: request.projectId,
@@ -467,7 +497,7 @@ async function applyAdmittedProjectSourceChanges(
       createdWorktree: targetContext.createdWorktree,
       referenceRepoPath,
     };
-    acceptanceStarted = transition !== undefined;
+    acceptanceStarted ||= transition !== undefined;
     const accepted = transition ? await transition.complete(result) : result;
     if (targetContext.createdWorktree) {
       const project = { repoPath: config.repoPath, scripts: config.scripts };
@@ -486,6 +516,7 @@ async function applyAdmittedProjectSourceChanges(
     if (
       targetContext.createdWorktree &&
       !acceptanceStarted &&
+      !mayHaveBeenInitialized(error) &&
       (!transition ||
         !(
           error instanceof W5RevisionConflictError ||
@@ -496,9 +527,9 @@ async function applyAdmittedProjectSourceChanges(
         git,
         request.projectId,
         targetContext,
-      ).catch(() => {});
+      );
     }
 
-    throw error instanceof Error ? error : new Error(String(error));
+    throw error;
   }
 }

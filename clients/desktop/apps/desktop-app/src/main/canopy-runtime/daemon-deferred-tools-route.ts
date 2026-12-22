@@ -15,6 +15,7 @@ import {
   type CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
   type CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS,
   type CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
+  type CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
   type CatalogEntry,
   type CoreAgentDeferredToolsHostError,
@@ -25,6 +26,9 @@ import {
   type DeferredToolsCatalogSnapshotEntry,
   type DeferredToolsLoadParamsSchema,
   type DeferredToolsProvider,
+  type DeferredToolsReloadAck,
+  type DeferredToolsReloadCancelParams,
+  type DeferredToolsReloadStatusParams,
   type DeferredToolsReport,
   type DeferredToolsSearchParamsSchema,
 } from '@canopy/protocol/canopy-core';
@@ -78,6 +82,7 @@ export type DeferredToolsDaemonClient = Pick<
   CanopyClient<
     typeof CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
     typeof CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS &
+      typeof CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS &
       typeof CORE_AGENT_DEFERRED_TOOLS_HOST_INSTRUCTION_DEFINITIONS,
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS
   >,
@@ -103,6 +108,18 @@ export interface DaemonDeferredToolsRoute {
     params: DeferredToolsLoadParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<DeferredToolsReport>;
+  reloadBegin(
+    params: DeferredToolsReloadStatusParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<DeferredToolsReloadAck>;
+  reloadFinish(
+    params: DeferredToolsReloadStatusParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<DeferredToolsReloadAck>;
+  reloadCancel(
+    params: DeferredToolsReloadCancelParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<DeferredToolsReloadAck>;
   ensureHostBridge(): Promise<void>;
   close(): void;
 }
@@ -247,6 +264,35 @@ async function handleDesktopDeferredToolsHostRequest(
 
   const { deferredToolsReloadCoordinator } =
     await import('../deferred-tools/reload-coordinator');
+  if (payload.action === 'reload.begin' || payload.action === 'reload.finish') {
+    // Begin and finish are read-only compatibility: they report the reload
+    // the coordinator drives and never advance it.
+    const ack = deferredToolsReloadCoordinator.status({
+      scope: {
+        projectId: payload.recipient.workspaceId,
+        worktreeId: payload.recipient.worktreeId,
+        chatId: payload.recipient.chatId,
+      },
+      toolCallId: payload.toolCallId,
+      requestId: payload.requestId,
+    });
+    return payload.action === 'reload.begin'
+      ? { action: 'reload.begin', ack }
+      : { action: 'reload.finish', ack };
+  }
+  if (payload.action === 'reload.cancel') {
+    const ack = deferredToolsReloadCoordinator.cancel({
+      scope: {
+        projectId: payload.recipient.workspaceId,
+        worktreeId: payload.recipient.worktreeId,
+        chatId: payload.recipient.chatId,
+      },
+      toolCallId: payload.toolCallId,
+      requestId: payload.requestId,
+      ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+    });
+    return { action: 'reload.cancel', ack };
+  }
   const admission = await deferredToolsReloadCoordinator.request({
     scope: {
       projectId: payload.recipient.workspaceId,
@@ -431,6 +477,30 @@ export function createDaemonDeferredToolsRoute(
       const client = await ensureConnectedWithHostBridge();
       return client.instruction(
         'core.agent.deferredTools.load',
+        params,
+        callOptions,
+      );
+    },
+    reloadBegin: async (params, callOptions) => {
+      const client = await ensureConnectedWithHostBridge();
+      return client.instruction(
+        'core.agent.deferredTools.reload.begin',
+        params,
+        callOptions,
+      );
+    },
+    reloadFinish: async (params, callOptions) => {
+      const client = await ensureConnectedWithHostBridge();
+      return client.instruction(
+        'core.agent.deferredTools.reload.finish',
+        params,
+        callOptions,
+      );
+    },
+    reloadCancel: async (params, callOptions) => {
+      const client = await ensureConnectedWithHostBridge();
+      return client.instruction(
+        'core.agent.deferredTools.reload.cancel',
         params,
         callOptions,
       );

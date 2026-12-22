@@ -16,6 +16,13 @@ import {
   CORE_AGENT_PROCESS_PIDS_MAX,
   CoreAgentClaudeProcessRecordSchema,
   type CoreAgentClaudeProcessRecord,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_EVENT_BYTES_MAX,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_TOTAL_BYTES_MAX,
+  WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES,
+  WorkerAgentHelperConnectorReadParamsSchema,
+  type WorkerAgentHelperConnectorReadParams,
+  type WorkerAgentHelperConnectorReadUnavailableStatus,
   WorkerAgentSubagentRunParamsSchema,
   WorkerAgentSubagentRunResultSchema,
   WorkerAgentTurnControlResultSchema,
@@ -251,6 +258,11 @@ export interface DaemonAgentHelperInput {
    * parse or fails the output schema: three attempts in all (CAN-9910).
    */
   readonly retryMalformedOutput?: true;
+  /**
+   * A connector read (CAN-9909, CAN-10503): runs on native Claude only,
+   * never with `envOverride`, and returns its bounded raw SDK events.
+   */
+  readonly connectorRead?: WorkerAgentHelperConnectorReadParams;
 }
 
 export interface DaemonAgentHostHelperRunRequest {
@@ -283,7 +295,7 @@ export type DaemonAgentHelperUsage = Readonly<
   >
 >;
 
-const DAEMON_AGENT_HELPER_USAGE_KEYS = [
+export const DAEMON_AGENT_HELPER_USAGE_KEYS = [
   'inputTokens',
   'outputTokens',
   'cacheReadInputTokens',
@@ -297,29 +309,51 @@ const DAEMON_AGENT_HELPER_USAGE_KEYS = [
 export const DAEMON_AGENT_HELPER_FAILURE_REASONS = [
   /** The provider failed or answered with an error. */
   'provider_failed',
+  'provider_usage_limit',
   /** This host composes no runner for the helper's provider. */
   'no_runner',
+  /** A connector read stopped at init before its tool was available. */
+  'connector_read_unavailable',
+  /** A connector read's raw SDK events exceeded the capture bounds. */
+  'connector_read_events_overflow',
 ] as const;
 
 /**
  * A helper run's outcome. `candidates` are the JSON values the provider
  * answered with, in the order the caller's predicate should try them. A
- * failure carries a fixed reason, never provider or error text.
+ * failure carries a fixed reason, never provider or error text. A connector
+ * read also returns its bounded raw SDK events (on completion, init
+ * unavailability, overflow, provider failure, or cancellation) so the caller
+ * can inspect init, tool-call pairing, usage and structured failure signals.
  */
 export type DaemonAgentHelperResult =
   | {
       readonly status: 'completed';
       readonly candidates: readonly unknown[];
       readonly usage: DaemonAgentHelperUsage;
+      readonly events?: readonly unknown[];
     }
   | {
       readonly status: 'failed';
-      readonly reason: (typeof DAEMON_AGENT_HELPER_FAILURE_REASONS)[number];
+      readonly reason:
+        | 'provider_failed'
+        | 'provider_usage_limit'
+        | 'no_runner'
+        | 'connector_read_events_overflow';
       readonly usage: DaemonAgentHelperUsage;
+      readonly events?: readonly unknown[];
+    }
+  | {
+      readonly status: 'failed';
+      readonly reason: 'connector_read_unavailable';
+      readonly unavailableStatus: WorkerAgentHelperConnectorReadUnavailableStatus;
+      readonly usage: DaemonAgentHelperUsage;
+      readonly events?: readonly unknown[];
     }
   | {
       readonly status: 'cancelled';
       readonly usage: DaemonAgentHelperUsage;
+      readonly events?: readonly unknown[];
     };
 
 export const DAEMON_AGENT_HOST_REFUSAL_REASONS = [
@@ -513,7 +547,40 @@ const HELPER_INPUT_KEYS = [
   'freshSession',
   'codexSpeed',
   'retryMalformedOutput',
+  'connectorRead',
 ] as const;
+
+function parseHelperConnectorRead(
+  value: unknown,
+): WorkerAgentHelperConnectorReadParams | null {
+  const parsed = WorkerAgentHelperConnectorReadParamsSchema.safeParse(
+    asJson(value),
+  );
+  return parsed.success ? parsed.data : null;
+}
+
+function parseHelperEvents(value: unknown): readonly unknown[] | null {
+  if (!Array.isArray(value)) return null;
+  if (value.length > WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX) return null;
+  const out: unknown[] = [];
+  let totalBytes = 0;
+  for (const event of value) {
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(event);
+    } catch {
+      return null;
+    }
+    if (serialized === undefined) return null;
+    const bytes = Buffer.byteLength(serialized, 'utf8');
+    if (bytes > WORKER_AGENT_HELPER_CONNECTOR_READ_EVENT_BYTES_MAX) return null;
+    totalBytes += bytes;
+    if (totalBytes > WORKER_AGENT_HELPER_CONNECTOR_READ_TOTAL_BYTES_MAX)
+      return null;
+    out.push(event);
+  }
+  return out;
+}
 
 /** A helper run's input as the host reads it; null when malformed. */
 function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
@@ -531,6 +598,10 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
     value.codexSpeed === 'standard' || value.codexSpeed === 'fast'
       ? value.codexSpeed
       : undefined;
+  const connectorRead =
+    value.connectorRead === undefined
+      ? undefined
+      : parseHelperConnectorRead(value.connectorRead);
   if (
     (value.provider !== 'claude' &&
       value.provider !== 'ollama' &&
@@ -538,6 +609,10 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
     // Only a Codex helper carries a Codex provider block.
     (codexConfig !== undefined && value.provider !== 'codex') ||
     codexConfig === null ||
+    // A connector read runs only on native Claude with no env override.
+    connectorRead === null ||
+    (connectorRead !== undefined &&
+      (value.provider !== 'claude' || env !== undefined)) ||
     !isId(value.model) ||
     !isBoundedText(value.cwd, 4_096) ||
     value.cwd.length === 0 ||
@@ -589,6 +664,7 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
     ...(value.retryMalformedOutput === true && {
       retryMalformedOutput: true,
     }),
+    ...(connectorRead !== undefined && { connectorRead }),
   };
 }
 
@@ -618,25 +694,68 @@ function parseHelperResult(value: unknown): DaemonAgentHelperResult | null {
   )
     return null;
   const usage = readDaemonAgentHelperUsage(json.usage);
+  const events =
+    json.events === undefined ? undefined : parseHelperEvents(json.events);
+  if (events === null) return null;
   if (json.status === 'completed')
-    return hasOnlyKeys(json, ['status', 'candidates', 'usage']) &&
+    return hasOnlyKeys(json, ['status', 'candidates', 'usage', 'events']) &&
       Array.isArray(json.candidates) &&
       json.candidates.length <= 4
-      ? { status: 'completed', candidates: json.candidates, usage }
+      ? {
+          status: 'completed',
+          candidates: json.candidates,
+          usage,
+          ...(events !== undefined && { events }),
+        }
       : null;
   if (json.status === 'cancelled')
-    return hasOnlyKeys(json, ['status', 'usage'])
-      ? { status: 'cancelled', usage }
+    return hasOnlyKeys(json, ['status', 'usage', 'events'])
+      ? {
+          status: 'cancelled',
+          usage,
+          ...(events !== undefined && { events }),
+        }
       : null;
+  if (json.status !== 'failed') return null;
+  if (json.reason === 'connector_read_unavailable') {
+    if (
+      !hasOnlyKeys(json, [
+        'status',
+        'reason',
+        'unavailableStatus',
+        'usage',
+        'events',
+      ])
+    )
+      return null;
+    const unavailableStatus =
+      WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES.find(
+        (entry) => entry === json.unavailableStatus,
+      );
+    return unavailableStatus
+      ? {
+          status: 'failed',
+          reason: 'connector_read_unavailable',
+          unavailableStatus,
+          usage,
+          ...(events !== undefined && { events }),
+        }
+      : null;
+  }
   if (
-    json.status !== 'failed' ||
-    !hasOnlyKeys(json, ['status', 'reason', 'usage'])
+    !hasOnlyKeys(json, ['status', 'reason', 'usage', 'events']) ||
+    (json.reason !== 'provider_failed' &&
+      json.reason !== 'provider_usage_limit' &&
+      json.reason !== 'no_runner' &&
+      json.reason !== 'connector_read_events_overflow')
   )
     return null;
-  const reason = DAEMON_AGENT_HELPER_FAILURE_REASONS.find(
-    (entry) => entry === json.reason,
-  );
-  return reason ? { status: 'failed', reason, usage } : null;
+  return {
+    status: 'failed',
+    reason: json.reason,
+    usage,
+    ...(events !== undefined && { events }),
+  };
 }
 
 export function isDaemonAgentHostRequest(

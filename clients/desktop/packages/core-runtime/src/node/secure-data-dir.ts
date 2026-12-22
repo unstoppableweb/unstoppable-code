@@ -109,6 +109,27 @@ export function resolveLegacyPatPaths(options: {
   });
 }
 
+/**
+ * A secure file Electron main reads from its secure folder, then from the data
+ * root itself (not `<data>/secure`), as it reads the AI gateway key file
+ * (CAN-10597): `getLegacyModelGatewayCredentialStorePath`.
+ */
+export function resolveLegacyDataRootFilePaths(options: {
+  readonly dataRoot: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly fileName: string;
+}): readonly string[] {
+  if (basename(options.fileName) !== options.fileName)
+    throw new TypeError('A legacy credential file name has no folder.');
+  const dataRoot = resolve(
+    dataDirectoryOverride(options.environment, 'CANOPY_DATA_DIR') ??
+      options.dataRoot,
+  );
+  return [resolveSecureDataDir(options).path, dataRoot].map((directory) =>
+    join(directory, options.fileName),
+  );
+}
+
 /** A vault family row's legacy ciphertext (`legacy.fileName`), current then legacy folder. */
 export function resolveLegacyCredentialPaths(options: {
   readonly dataRoot: string;

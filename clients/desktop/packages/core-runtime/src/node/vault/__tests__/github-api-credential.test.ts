@@ -2,7 +2,13 @@ import { createGitHubCredentialLeasePort } from '../../git/github-credential-lea
 // CAN-4109: the daemon's pull request reads lease the stored GitHub token
 // under the `github-api` purpose, one dispatch and one operation at a time;
 // the Git purposes and Git operations never cross over (CAN-9912).
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  deriveVaultSeedKey,
+  openVaultFamilySeed,
+  sealVaultFamilySeed,
+} from '@canopy/core-transport';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -29,7 +35,7 @@ import {
   storeFolder,
   type StoreFolder,
 } from '../repository/__tests__/store-fixtures';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_QUERY_DEFINITIONS,
@@ -53,11 +59,27 @@ import type {
 } from '../copilot-grant-contracts';
 import { createCopilotImportControls } from '../copilot-import';
 import {
+  COPILOT_LEGACY_CREDENTIAL_FILE,
+  createCopilotLegacyGenerationReader,
+  createCopilotSealedImport,
+  type CopilotSealedImport,
+  type CopilotSealedImportEpoch,
+  type CopilotSealedImportSelection,
+  type CopilotSealedImportRequest,
+  type CopilotSealedImportResult,
+} from '../copilot-sealed-import';
+import {
+  COPILOT_SEALED_IMPORT_FAMILY,
+  createCopilotSealedImportModule,
+} from '../copilot-sealed-import-module';
+import type { RuntimeModule } from '../../../kernel/runtime-profile-graph';
+import {
   createCopilotMigrationUse,
   type CopilotUseCompletion,
 } from '../copilot-use';
 import type { MigrationLineageContext } from '../migration-ports';
 import type { CopilotPilotState } from '../repository/copilot-pilot-state';
+import type { CopilotHostSelection } from '@canopy/protocol/copilot-selection';
 import type { VaultStore } from '../repository/store';
 
 const identity = { brandId: 'canopy', build: 'development' };
@@ -589,6 +611,55 @@ function copilotHarness(base?: {
   };
 }
 
+const COPILOT_ACCOUNT = { host: 'github.com', login: 'pilot', id: '123' };
+const RETIRED_SETUP = { operationId: 'retire', epoch: 'retired-epoch' };
+/** The disabled receipt a lineage composition retired with a disconnect. */
+function retiredPredecessor(vaultId: string): CopilotHostSelection {
+  return {
+    version: 1,
+    identity: {
+      operationId: 'retired-setup',
+      epoch: RETIRED_SETUP.epoch,
+      account: COPILOT_ACCOUNT,
+      origin: 'setup',
+    },
+    pinGeneration: 'predecessor-nonce',
+    pin: { ref: { vaultId, entryId: 'retired-entry' }, revision: 1 },
+    state: 'disabled',
+  };
+}
+/** The v2 record that disconnect leaves: the completed delete and its retired witness. */
+function retiredRecord(vaultId: string): CopilotAuthorityRecord {
+  return {
+    version: 2,
+    sequence: 1,
+    head: null,
+    mutation: null,
+    removal: null,
+    completed: { ...RETIRED_SETUP, kind: 'delete' },
+    setupLineage: {
+      version: 1,
+      predecessor: retiredPredecessor(vaultId),
+      successor: RETIRED_SETUP,
+      phase: 'retired',
+      successorGeneration: null,
+    },
+  };
+}
+/** The setup successor's own disabled receipt, as the host reports it after a cancellation. */
+function successorReceipt(
+  successor: { operationId: string; epoch: string },
+  pinGeneration: string,
+): CopilotHostSelection {
+  return {
+    version: 1,
+    identity: { ...successor, account: COPILOT_ACCOUNT, origin: 'setup' },
+    pinGeneration,
+    pin: null,
+    state: 'disabled',
+  };
+}
+
 describe('Copilot authority demand, renewal and rejection clear (CAN-10601)', () => {
   it('probes before its durable create, publishes one pin, and demand admits it without provider contact', async () => {
     const h = copilotHarness();
@@ -826,6 +897,85 @@ describe('Copilot setup and pin recovery after restart (CAN-10601)', () => {
     probing.resolve();
     expect((await creating).kind).toBe('blocked');
     expect(h.put).not.toHaveBeenCalled();
+  });
+
+  // CAN-7141: the setup intent mints its successor's nonce, and a cancellation
+  // after restart records the successor's own receipt only with that nonce.
+  it('binds a cancelled setup to the nonce minted with its intent, so a nonce-only survivor keeps the predecessor', async () => {
+    async function cancelAfterRestart(
+      survivorNonce: (minted: string) => string,
+    ): Promise<{
+      h: CopilotHarness;
+      predecessor: CopilotHostSelection;
+      survivor: CopilotHostSelection;
+      minted: string;
+    }> {
+      const h = copilotHarness();
+      const predecessor = retiredPredecessor('vault');
+      expect(
+        await h.options.journal.compareExchange(0, retiredRecord('vault')),
+      ).toBe(true);
+      let hostReceipt = predecessor;
+      h.options.selection.setupPredecessor =
+        (): Promise<CopilotHostSelection> => Promise.resolve(hostReceipt);
+      const atProbe: CopilotAuthorityRecord[] = [];
+      const probing = settles<void>();
+      const started = settles<void>();
+      h.probe.mockImplementationOnce(() => {
+        atProbe.push(h.state());
+        started.resolve();
+        return probing.promise;
+      });
+      const creating = h.create().create(copilotGrant(), 'setup');
+      await started.promise;
+      const witness = atProbe[0]?.setupLineage;
+      if (witness?.phase !== 'creating' || !witness.successorGeneration)
+        throw new Error('The setup intent minted no nonce');
+      const survivor = successorReceipt(
+        witness.successor,
+        survivorNonce(witness.successorGeneration),
+      );
+      h.options.selection.cancelledReceipt =
+        (): Promise<CopilotHostSelection> => Promise.resolve(survivor);
+      // The restarted process cancels the setup it finds pending.
+      const operationId = pendingOperation(await h.create().status());
+      expect(await h.create().cancel(operationId)).toEqual({ kind: 'removed' });
+      probing.resolve();
+      expect((await creating).kind).toBe('blocked');
+      hostReceipt = survivor;
+      return { h, predecessor, survivor, minted: witness.successorGeneration };
+    }
+
+    const valid = await cancelAfterRestart((minted) => minted);
+    expect(valid.h.state().setupLineage).toEqual({
+      version: 1,
+      predecessor: valid.survivor,
+      successor: {
+        operationId: valid.survivor.identity.operationId,
+        epoch: valid.survivor.identity.epoch,
+      },
+      phase: 'cancelled',
+      successorGeneration: valid.minted,
+    });
+    // The user's next setup proceeds from the recorded survivor.
+    const head = readyHead(
+      await valid.h.create().create(copilotGrant(), 'setup'),
+    );
+    expect(head.origin).toBe('setup');
+    expect(valid.h.state().setupLineage).toBeNull();
+
+    const forged = await cancelAfterRestart(() => 'forged-nonce');
+    expect(forged.h.state().setupLineage).toMatchObject({
+      predecessor: forged.predecessor,
+      phase: 'cancelled',
+      successorGeneration: forged.minted,
+    });
+    const before = forged.h.state();
+    expect(await forged.h.create().create(copilotGrant(), 'setup')).toEqual({
+      kind: 'blocked',
+      reason: 'changed',
+    });
+    expect(forged.h.state()).toEqual(before);
   });
 
   it('an import skips the setup probe and stays unselected until its handoff acknowledgement', async () => {
@@ -1440,5 +1590,1320 @@ describe('Copilot import, actual use and source cleanup on the encrypted vault (
         encrypted.openCopilotPilotState({ kind: 'existing' }),
       ).status(),
     ).toEqual({ kind: 'ready', head });
+  });
+
+  // CAN-7141: the successor nonce is authenticated v2 state; the store
+  // refuses a witness that omits, misplaces or misbinds it.
+  it('stores the setup successor nonce under the authority MAC and refuses a witness that misplaces it', async () => {
+    const state = pilotState();
+    const vaultId = store.header?.vaultId;
+    if (!vaultId) throw new Error('Vault has no header');
+    expect(await state.journal.compareExchange(0, retiredRecord(vaultId))).toBe(
+      true,
+    );
+    const successor = { operationId: 'setup', epoch: 'setup-epoch' };
+    const minted = 'minted-nonce';
+    const creating: CopilotAuthorityRecord = {
+      ...retiredRecord(vaultId),
+      sequence: 2,
+      mutation: {
+        ...successor,
+        account: COPILOT_ACCOUNT,
+        origin: 'setup',
+        kind: 'create',
+        from: null,
+        committed: null,
+        probeConfirmed: false,
+        cancelling: false,
+      },
+      setupLineage: {
+        version: 1,
+        predecessor: retiredPredecessor(vaultId),
+        successor,
+        phase: 'creating',
+        successorGeneration: minted,
+      },
+    };
+    function variant(
+      record: CopilotAuthorityRecord,
+      change: (witness: object) => void,
+    ): CopilotAuthorityRecord {
+      const next = structuredClone(record);
+      if (next.setupLineage) change(next.setupLineage);
+      return next;
+    }
+    const stored = store.readCopilotAuthority();
+    const refused = [
+      variant(creating, (w) =>
+        Reflect.deleteProperty(w, 'successorGeneration'),
+      ),
+      variant(creating, (w) => Object.assign(w, { successorGeneration: null })),
+      variant(creating, (w) => Object.assign(w, { successorGeneration: '' })),
+      variant(creating, (w) =>
+        Object.assign(w, { successorGeneration: 'n'.repeat(513) }),
+      ),
+      variant(creating, (w) => Object.assign(w, { extra: minted })),
+      variant({ ...retiredRecord(vaultId), sequence: 2 }, (w) =>
+        Object.assign(w, { successorGeneration: minted }),
+      ),
+    ];
+    for (const record of refused)
+      await expect(state.journal.compareExchange(1, record)).rejects.toThrow();
+    expect(store.readCopilotAuthority()).toBe(stored);
+    expect(
+      await state.journal.compareExchange(
+        1,
+        variant(creating, (w) =>
+          Object.assign(w, { successorGeneration: 'n'.repeat(512) }),
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      await state.journal.compareExchange(2, { ...creating, sequence: 3 }),
+    ).toBe(true);
+
+    // Only the successor's own receipt with the minted nonce may survive it.
+    const cancelled = (pinGeneration: string): CopilotAuthorityRecord => ({
+      ...creating,
+      sequence: 4,
+      mutation: null,
+      completed: {
+        operationId: `${successor.operationId}:cancel`,
+        epoch: successor.epoch,
+        kind: 'delete',
+      },
+      setupLineage: {
+        version: 1,
+        predecessor: successorReceipt(successor, pinGeneration),
+        successor,
+        phase: 'cancelled',
+        successorGeneration: minted,
+      },
+    });
+    await expect(
+      state.journal.compareExchange(3, cancelled('forged-nonce')),
+    ).rejects.toThrow();
+    expect(await state.journal.compareExchange(3, cancelled(minted))).toBe(
+      true,
+    );
+    await reopen();
+    const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
+    expect(await reopened.journal.read()).toEqual(cancelled(minted));
+
+    // The nonce is under the MAC: rewriting it in place reads as corrupt.
+    const sealed = store.readCopilotAuthority();
+    if (!sealed?.includes(minted)) throw new Error('Nonce not stored');
+    expect(
+      store.writeCopilotAuthority({
+        expected: sealed,
+        next: sealed.replaceAll(minted, 'forged-nonce'),
+      }).kind,
+    ).toBe('written');
+    await expect(reopened.journal.read()).rejects.toMatchObject({
+      reason: 'corrupt',
+    });
+  });
+
+  // CAN-10636: the one sealed Copilot import. Main seals the legacy grant to
+  // the daemon's spawn epoch; the daemon imports it under a seed attempt in
+  // this journal, with no qualification channel.
+  describe('the sealed seed import (CAN-10636)', () => {
+    const FAMILY = 'copilot-account';
+    const DATA_ROOT_HASH = 'ab'.repeat(32);
+    let legacyRoot: string;
+    let legacyPath: string;
+    let key: Buffer;
+    let epochOpen: boolean;
+    beforeEach(async () => {
+      legacyRoot = await mkdtemp(join(tmpdir(), 'copilot-legacy-'));
+      legacyPath = join(legacyRoot, COPILOT_LEGACY_CREDENTIAL_FILE);
+      key = await deriveVaultSeedKey(randomBytes(32), DATA_ROOT_HASH, FAMILY);
+      epochOpen = true;
+    });
+    afterEach(async () => {
+      key.fill(0);
+      await rm(legacyRoot, { recursive: true, force: true });
+    });
+
+    function hash(content: string): string {
+      return createHash('sha256').update(Buffer.from(content)).digest('hex');
+    }
+    async function writeLegacy(content: string): Promise<string> {
+      await writeFile(legacyPath, content);
+      return hash(content);
+    }
+    function seal(
+      generation: string,
+      material: Uint8Array = serialized(copilotGrant()),
+      sealKey: Uint8Array = key,
+      family = FAMILY,
+    ): Uint8Array {
+      return Buffer.from(
+        sealVaultFamilySeed({ key: sealKey, family, generation, material }),
+      );
+    }
+    function request(
+      generation: string,
+      envelope: Uint8Array = seal(generation),
+      predecessorGeneration: string | null = null,
+    ): Parameters<CopilotSealedImport['importSealed']>[0] {
+      return { generation, predecessorGeneration, envelope };
+    }
+
+    interface HostReceipt {
+      readonly identity: string;
+      readonly pinGeneration: string;
+      readonly pin: string | null;
+      readonly state: 'prepared' | 'selected' | 'disabled';
+    }
+    interface Host {
+      readonly port: CopilotSealedImportSelection;
+      readonly calls: { prepare: number; confirm: number; abandon: number };
+      receipt(): HostReceipt | undefined;
+      refusePrepare: boolean;
+      unconfirmed: boolean;
+      onPrepare: (() => void) | undefined;
+      onAbandon: (() => Promise<void>) | undefined;
+    }
+    function identityKey(value: {
+      operationId: string;
+      epoch: string;
+      account: { host: string; login: string; id: string };
+      origin: string;
+    }): string {
+      const { operationId, epoch, account, origin } = value;
+      return JSON.stringify([operationId, epoch, account, origin]);
+    }
+    /** Main's selection receipt as selection-receipt.ts keeps it: each new prepare mints a nonce. */
+    function hostSelection(): Host {
+      let record: HostReceipt | undefined;
+      let minted = 0;
+      const host: Host = {
+        calls: { prepare: 0, confirm: 0, abandon: 0 },
+        receipt: () => record && { ...record },
+        refusePrepare: false,
+        unconfirmed: false,
+        onPrepare: undefined,
+        onAbandon: undefined,
+        port: {
+          prepare: (identity, expected) => {
+            host.calls.prepare += 1;
+            host.onPrepare?.();
+            if (host.refusePrepare) return Promise.resolve(false);
+            const id = identityKey(identity);
+            if (record?.identity === id)
+              return Promise.resolve(record.state === 'prepared');
+            if (
+              (record?.pinGeneration ?? null) !== expected ||
+              (record && record.state !== 'disabled')
+            )
+              return Promise.resolve(false);
+            minted += 1;
+            record = {
+              identity: id,
+              pinGeneration: `nonce-${minted}`,
+              pin: null,
+              state: 'prepared',
+            };
+            return Promise.resolve(true);
+          },
+          confirm: (input) => {
+            host.calls.confirm += 1;
+            if (host.unconfirmed)
+              return Promise.resolve({ kind: 'unconfirmed' });
+            const id = identityKey(input);
+            if (record?.identity === id && record.state === 'prepared')
+              record = {
+                ...record,
+                pin: JSON.stringify(input.pin),
+                state: 'selected',
+              };
+            return Promise.resolve(
+              record?.identity === id &&
+                record.state === 'selected' &&
+                record.pin === JSON.stringify(input.pin)
+                ? {
+                    kind: 'confirmed',
+                    receipt: {
+                      ...structuredClone(input),
+                      pinGeneration: record.pinGeneration,
+                    },
+                  }
+                : { kind: 'unconfirmed' },
+            );
+          },
+          disable: () => {
+            if (record) record = { ...record, state: 'disabled' };
+            return Promise.resolve({ kind: 'disabled' });
+          },
+          abandon: async (identity) => {
+            host.calls.abandon += 1;
+            await host.onAbandon?.();
+            if (
+              record?.identity === identityKey(identity) &&
+              record.state === 'prepared'
+            )
+              record = { ...record, state: 'disabled' };
+          },
+        },
+      };
+      return host;
+    }
+
+    interface Harness {
+      readonly importer: CopilotSealedImport;
+      readonly unseal: jest.Mock<Uint8Array, [string, string, Uint8Array]>;
+      readonly read: jest.Mock<Promise<string | null>, []>;
+      readonly published: CopilotGrantHead[];
+    }
+    function sealedImport(
+      state: CopilotPilotState,
+      host: Host,
+      build = 'seed-build',
+      source: Partial<
+        Record<'brand' | 'sourceFlavor' | 'sourceMode', string>
+      > = {},
+    ): Harness {
+      const unseal = jest.fn(
+        (family: string, generation: string, envelope: Uint8Array) =>
+          openVaultFamilySeed({ key, family, generation, envelope }),
+      );
+      const epoch: CopilotSealedImportEpoch = {
+        state: () => (epochOpen ? 'open' : 'closed'),
+        unseal,
+      };
+      const read = jest.fn(
+        createCopilotLegacyGenerationReader({ path: legacyPath }),
+      );
+      const published: CopilotGrantHead[] = [];
+      const importer = createCopilotSealedImport({
+        state,
+        // A later build than COPILOT_SOURCE's: admission never compares it.
+        identity: {
+          brand: COPILOT_SOURCE.brand,
+          build,
+          sourceFlavor: COPILOT_SOURCE.sourceFlavor,
+          sourceMode: COPILOT_SOURCE.sourceMode,
+          ...source,
+        },
+        legacyGeneration: read,
+        epoch,
+        selection: host.port,
+        published: (head) => published.push(head),
+        closeAdmission: () => undefined,
+      });
+      return { importer, unseal, read, published };
+    }
+    const PUBLISHED = { kind: 'published' };
+    const UNRESOLVED = { kind: 'unresolved' };
+    const refused = (reason: string): object => ({ kind: 'refused', reason });
+
+    it('refuses a stale, missing or linked legacy generation before it unseals or writes anything', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const current = await writeLegacy('legacy-ciphertext-1');
+      const older = hash('legacy-ciphertext-0');
+      // Sealed for a generation the file no longer has.
+      expect(await h.importer.importSealed(request(older))).toEqual(
+        refused('stale'),
+      );
+      // A link to the same bytes is not main's file.
+      const target = join(legacyRoot, 'target');
+      await rename(legacyPath, target);
+      await symlink(target, legacyPath);
+      expect(await h.importer.importSealed(request(current))).toEqual(
+        refused('stale'),
+      );
+      await rm(legacyPath);
+      expect(await h.importer.importSealed(request(current))).toEqual(
+        refused('stale'),
+      );
+      await writeFile(legacyPath, '');
+      expect(await h.importer.importSealed(request(current))).toEqual(
+        refused('stale'),
+      );
+      expect(h.read).toHaveBeenCalledTimes(4);
+      expect(h.unseal).not.toHaveBeenCalled();
+      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
+      expect(state.unused()).toBe(true);
+      expect(await encrypted.repository.list()).toEqual([]);
+      // The same request over main's file as it stands imports.
+      await rm(legacyPath);
+      await writeLegacy('legacy-ciphertext-1');
+      expect(await h.importer.importSealed(request(current))).toEqual(
+        PUBLISHED,
+      );
+    });
+
+    it('gives a closed or unproven epoch nothing, and opens only a seal for this family and generation', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      epochOpen = false;
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        refused('denied'),
+      );
+      expect(h.read).not.toHaveBeenCalled();
+      expect(h.unseal).not.toHaveBeenCalled();
+      epochOpen = true;
+      const MIRROR = 'remote-control-device-key.mirror';
+      const otherKey = await deriveVaultSeedKey(
+        randomBytes(32),
+        DATA_ROOT_HASH,
+        FAMILY,
+      );
+      const mirrorKey = await deriveVaultSeedKey(
+        randomBytes(32),
+        DATA_ROOT_HASH,
+        MIRROR,
+      );
+      const grant = serialized(copilotGrant());
+      const envelopes = [
+        seal(hash('another-generation')),
+        seal(generation, grant, otherKey),
+        seal(generation, grant, mirrorKey, MIRROR),
+        Buffer.from('cvs1.forged'),
+        seal(generation, serialized('credential-sentinel')),
+        seal(generation, serialized({ ...copilotGrant(), extra: true })),
+      ];
+      otherKey.fill(0);
+      mirrorKey.fill(0);
+      for (const envelope of envelopes)
+        expect(
+          await h.importer.importSealed(request(generation, envelope)),
+        ).toEqual(refused('denied'));
+      expect(h.unseal).toHaveBeenCalledTimes(envelopes.length);
+      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
+      expect(state.unused()).toBe(true);
+      expect(await encrypted.repository.list()).toEqual([]);
+    });
+
+    it('does nothing on a second import after selection, in this process or after a restart', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      const first = h.importer.importSealed(request(generation));
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        refused('busy'),
+      );
+      expect(await first).toEqual(PUBLISHED);
+      expect(h.importer.current()).toBe(true);
+      const head = state.read().authority.head;
+      expect(h.published).toEqual([head]);
+      expect(head).toMatchObject({
+        origin: 'import',
+        account: IMPORT_ACCOUNT,
+        pinGeneration: 'nonce-1',
+      });
+      const receipt = host.receipt();
+      expect(receipt?.state).toBe('selected');
+      const calls = { ...host.calls };
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      const intents = store.listIntents().length;
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        PUBLISHED,
+      );
+      expect(host.calls).toEqual(calls);
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(store.listIntents()).toHaveLength(intents);
+      // After a restart main's confirm answers again; nothing is prepared or put.
+      await reopen();
+      const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
+      const restarted = sealedImport(reopened, host);
+      expect(restarted.importer.current()).toBe(false);
+      expect(
+        await restarted.importer.importSealed(
+          request(generation, seal(generation), receipt?.pinGeneration),
+        ),
+      ).toEqual(PUBLISHED);
+      expect(host.calls.prepare).toBe(calls.prepare);
+      expect(host.receipt()).toEqual(receipt);
+      expect(reopened.read().authority.sequence).toBe(sequence);
+      expect(reopened.migration.read().revision).toBe(revision);
+      expect(reopened.migration.read().attempts).toHaveLength(1);
+      expect(store.listIntents()).toHaveLength(intents);
+      expect(restarted.importer.current()).toBe(true);
+    });
+
+    it('recovers after a restart as resupply, and a resupply keeps the predecessor it bound', async () => {
+      let state = pilotState();
+      const host = hostSelection();
+      let h = sealedImport(state, host);
+      expect(await h.importer.recover()).toBe('resupply');
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      // Main prepares (and re-mints its nonce), then the epoch closes before the put.
+      host.onPrepare = (): void => {
+        epochOpen = false;
+      };
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        UNRESOLVED,
+      );
+      host.onPrepare = undefined;
+      expect(state.read().binding?.phase).toBe('ingress_accepted');
+      expect(await encrypted.repository.list()).toEqual([]);
+      const prepared = host.receipt();
+      expect(prepared?.state).toBe('prepared');
+      await reopen();
+      state = encrypted.openCopilotPilotState({ kind: 'existing' });
+      // An app update in between: the binding's build is provenance only.
+      h = sealedImport(state, host, 'later-build');
+      // Recovery needs no epoch: a daemon started before main still asks for it.
+      expect(await h.importer.recover()).toBe('resupply');
+      epochOpen = true;
+      // Main now reports its prepared nonce; the binding still holds null.
+      expect(
+        await h.importer.importSealed(
+          request(generation, seal(generation), prepared?.pinGeneration),
+        ),
+      ).toEqual(PUBLISHED);
+      expect(host.receipt()).toMatchObject({
+        pinGeneration: prepared?.pinGeneration,
+        state: 'selected',
+      });
+      expect(state.migration.read().attempts).toHaveLength(1);
+      expect(state.read().binding?.identity.build).toBe('seed-build');
+      expect(h.importer.current()).toBe(true);
+    });
+
+    it('resupplies a put a stop left pending after restart, and commits it once', async () => {
+      let state = pilotState();
+      const host = hostSelection();
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      // The put intent is durable; the process stops before the entry commits.
+      const stop = jest
+        .spyOn(store, 'commitEntry')
+        .mockImplementationOnce(() => {
+          throw new Error('Stopped before commit.');
+        });
+      expect(
+        await sealedImport(state, host).importer.importSealed(
+          request(generation),
+        ),
+      ).toEqual(UNRESOLVED);
+      stop.mockRestore();
+      const pending = store.listIntents().filter((i) => i.family === FAMILY);
+      expect(pending.map((i) => i.state)).toEqual(['pending']);
+      await reopen();
+      state = encrypted.openCopilotPilotState({ kind: 'existing' });
+      const h = sealedImport(state, host);
+      expect(await h.importer.recover()).toBe('resupply');
+      expect(
+        await h.importer.importSealed(
+          request(generation, seal(generation), host.receipt()?.pinGeneration),
+        ),
+      ).toEqual(PUBLISHED);
+      expect(
+        store
+          .listIntents()
+          .filter((i) => i.family === FAMILY)
+          .map((i) => [i.sequence, i.state]),
+      ).toEqual([[pending[0]?.sequence, 'committed']]);
+      expect(state.migration.read().attempts).toHaveLength(1);
+      expect(h.importer.current()).toBe(true);
+    });
+
+    it('recovers a committed import as unresolved until main confirms it, without the epoch', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      host.unconfirmed = true;
+      const h = sealedImport(state, host);
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        UNRESOLVED,
+      );
+      expect(state.read().binding?.phase).toBe('committed');
+      expect(state.read().authority.head).toBeNull();
+      await reopen();
+      // A CLI-first daemon has no spawn epoch; recovery still finishes.
+      epochOpen = false;
+      const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
+      const restarted = sealedImport(reopened, host);
+      expect(await restarted.importer.recover()).toBe('unresolved');
+      expect(restarted.published).toEqual([]);
+      host.unconfirmed = false;
+      expect(await restarted.importer.recover()).toBe('published');
+      expect(restarted.importer.current()).toBe(true);
+      expect(restarted.published).toEqual([reopened.read().authority.head]);
+      expect(host.calls.prepare).toBe(1);
+      expect(restarted.unseal).not.toHaveBeenCalled();
+    });
+
+    it('retires an unaccepted binding when the source refreshed, and imports the new generation', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      host.refusePrepare = true;
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      host.refusePrepare = false;
+      const old = state.read().binding;
+      expect(old?.phase).toBe('ingress_accepted');
+      const second = await writeLegacy('legacy-ciphertext-2');
+      expect(await h.importer.importSealed(request(first))).toEqual(
+        refused('stale'),
+      );
+      // The replacing call only retires; main's resend then imports.
+      expect(await h.importer.importSealed(request(second))).toEqual(
+        UNRESOLVED,
+      );
+      expect(state.read().binding).toMatchObject({
+        phase: 'retired',
+        operationId: old?.operationId,
+      });
+      expect(await h.importer.recover()).toBe('resupply');
+      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
+      const b = state.read().binding;
+      expect(b?.phase).toBe('published');
+      expect(b?.identity.generation).toBe(second);
+      expect(b?.operationId).not.toBe(old?.operationId);
+      expect(state.read().controls).toEqual([
+        expect.objectContaining({
+          kind: 'retirement',
+          operationId: old?.operationId,
+          phase: 'retired',
+        }),
+      ]);
+      expect(state.migration.read().attempts.map((a) => a.disposition)).toEqual(
+        ['cancelled', 'committed'],
+      );
+      expect(host.calls.abandon).toBe(1);
+      expect(h.importer.current()).toBe(true);
+    });
+
+    it("never retires or supersedes another source's unaccepted import for a refreshed generation", async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      /** Each other source leaves the vault, journal and main's receipt as they were. */
+      async function othersRefused(generation: string): Promise<void> {
+        const bundle = structuredClone(state.read());
+        const journal = structuredClone(state.migration.read());
+        const calls = { ...host.calls };
+        const receipt = host.receipt();
+        // Only the build is provenance; each other source field is a different source.
+        for (const source of [
+          { brand: 'other-brand' },
+          { sourceFlavor: 'other-flavor' },
+          { sourceMode: 'production' },
+        ]) {
+          const other = sealedImport(state, host, 'seed-build', source);
+          expect(
+            await other.importer.importSealed(request(generation)),
+          ).toEqual(refused('occupied'));
+          expect(state.read()).toEqual(bundle);
+          expect(state.migration.read()).toEqual(journal);
+          expect(host.calls).toEqual(calls);
+          expect(host.receipt()).toEqual(receipt);
+          expect(other.published).toEqual([]);
+        }
+      }
+      // A stop between the seed attempt and begin leaves it unbound at the head.
+      const held = state.migration.prepare(
+        { ...COPILOT_SOURCE, build: 'seed-build', generation: first },
+        Math.max(
+          state.migration.read().head.epoch,
+          state.read().migrationEpoch,
+        ),
+      );
+      const second = await writeLegacy('legacy-ciphertext-2');
+      await othersRefused(second);
+      await writeLegacy('legacy-ciphertext-1');
+      // Its own source resumes it; main prepares, then the epoch closes before the put.
+      host.onPrepare = (): void => {
+        epochOpen = false;
+      };
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      host.onPrepare = undefined;
+      epochOpen = true;
+      const inFlight = state.read().binding;
+      expect(inFlight).toMatchObject({
+        phase: 'ingress_accepted',
+        attemptId: held.id,
+      });
+      const prepared = host.receipt();
+      expect(prepared?.state).toBe('prepared');
+      await writeLegacy('legacy-ciphertext-2');
+      await othersRefused(second);
+      // The original generation's bytes return; its own source resumes and publishes it.
+      await writeLegacy('legacy-ciphertext-1');
+      expect(
+        await h.importer.importSealed(
+          request(first, seal(first), prepared?.pinGeneration),
+        ),
+      ).toEqual(PUBLISHED);
+      expect(state.read().binding).toMatchObject({
+        phase: 'published',
+        operationId: inFlight?.operationId,
+        identity: { generation: first },
+      });
+      expect(host.receipt()).toMatchObject({
+        pinGeneration: prepared?.pinGeneration,
+        state: 'selected',
+      });
+      expect(state.migration.read().attempts).toHaveLength(1);
+      expect(host.calls.abandon).toBe(0);
+      expect(h.published).toEqual([state.read().authority.head]);
+    });
+
+    it('seeds no replacement attempt when a stop lands while main abandons the old binding', async () => {
+      let state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      host.refusePrepare = true;
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      host.refusePrepare = false;
+      const old = state.read().binding;
+      const second = await writeLegacy('legacy-ciphertext-2');
+      let release = (): void => undefined;
+      let revision = -1;
+      const abandoning = new Promise<void>((reached) => {
+        host.onAbandon = (): Promise<void> =>
+          new Promise<void>((resume) => {
+            revision = state.migration.read().revision;
+            release = resume;
+            reached();
+          });
+      });
+      const replacing = h.importer.importSealed(request(second));
+      await abandoning;
+      h.importer.stop();
+      release();
+      expect(await replacing).toEqual(UNRESOLVED);
+      host.onAbandon = undefined;
+      // The retirement finishes; no attempt for the replacement is journalled.
+      expect(state.read().binding).toMatchObject({
+        phase: 'retired',
+        operationId: old?.operationId,
+      });
+      expect(state.migration.read().revision).toBe(revision);
+      expect(
+        state.migration.read().attempts.map((a) => a.identity.generation),
+      ).toEqual([first]);
+      expect(state.migration.read().head.attemptId).toBeNull();
+      // After a restart the journal and authority agree, and the replacement imports.
+      await reopen();
+      state = encrypted.openCopilotPilotState({ kind: 'existing' });
+      const restarted = sealedImport(state, host);
+      expect(await restarted.importer.recover()).toBe('resupply');
+      expect(await restarted.importer.importSealed(request(second))).toEqual(
+        PUBLISHED,
+      );
+      expect(state.migration.read().attempts.map((a) => a.disposition)).toEqual(
+        ['cancelled', 'committed'],
+      );
+    });
+
+    it('finishes a retirement a stop interrupted before the refreshed generation imports', async () => {
+      let state = pilotState();
+      const host = hostSelection();
+      const first = await writeLegacy('legacy-ciphertext-1');
+      host.refusePrepare = true;
+      expect(
+        await sealedImport(state, host).importer.importSealed(request(first)),
+      ).toEqual(UNRESOLVED);
+      host.refusePrepare = false;
+      const old = state.read().binding;
+      if (!old) throw new Error('Not bound');
+      // The fence commits; the process stops before the retirement does.
+      createCopilotImportControls({
+        state,
+        admitted: () => true,
+        selection: host.port,
+        closeAdmission: () => undefined,
+        published: () => undefined,
+      }).beginCancellation(old.operationId);
+      expect(state.read().binding?.phase).toBe('cancelling');
+      await reopen();
+      state = encrypted.openCopilotPilotState({ kind: 'existing' });
+      const h = sealedImport(state, host);
+      // The fenced generation is refused without finishing the retirement.
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      expect(await h.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(state.read().binding?.phase).toBe('cancelling');
+      expect(host.calls.abandon).toBe(0);
+      // The refreshed generation leaves the cancellation to recover().
+      const second = await writeLegacy('legacy-ciphertext-2');
+      expect(await h.importer.importSealed(request(second))).toEqual(
+        UNRESOLVED,
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls.abandon).toBe(0);
+      expect(await h.importer.recover()).toBe('resupply');
+      expect(state.read().binding?.phase).toBe('retired');
+      expect(host.calls.abandon).toBe(1);
+      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
+      expect(state.read().binding?.identity.generation).toBe(second);
+      expect(state.read().controls).toEqual([
+        expect.objectContaining({
+          operationId: old.operationId,
+          phase: 'retired',
+        }),
+      ]);
+    });
+
+    it('never imports a retired generation again, even under a later build', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const first = await writeLegacy('legacy-ciphertext-1');
+      host.refusePrepare = true;
+      expect(
+        await sealedImport(state, host).importer.importSealed(request(first)),
+      ).toEqual(UNRESOLVED);
+      host.refusePrepare = false;
+      const old = state.read().binding;
+      if (!old) throw new Error('Not bound');
+      await createCopilotImportControls({
+        state,
+        admitted: () => true,
+        selection: host.port,
+        closeAdmission: () => undefined,
+        published: () => undefined,
+      }).cancel(old.operationId);
+      expect(state.read().binding?.phase).toBe('retired');
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      const prepared = host.calls.prepare;
+      // The identity differs only by build; the legacy bytes are the same.
+      const later = sealedImport(state, host, 'later-build');
+      expect(await later.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls.prepare).toBe(prepared);
+      expect(await encrypted.repository.list()).toEqual([]);
+      const second = await writeLegacy('legacy-ciphertext-2');
+      expect(await later.importer.importSealed(request(second))).toEqual(
+        PUBLISHED,
+      );
+    });
+
+    it('refuses a vault that already holds a setup account as occupied, without a migration write', async () => {
+      const state = pilotState();
+      const record = await state.journal.read();
+      expect(
+        await state.journal.compareExchange(0, {
+          ...record,
+          sequence: 1,
+          mutation: {
+            operationId: 'setup',
+            epoch: 'setup-epoch',
+            account: COPILOT_ACCOUNT,
+            origin: 'setup',
+            kind: 'create',
+            from: null,
+            committed: null,
+            probeConfirmed: false,
+            cancelling: false,
+          },
+        }),
+      ).toBe(true);
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.migration.read()).toMatchObject({
+        revision: 0,
+        attempts: [],
+      });
+      expect(state.read().binding).toBeNull();
+      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
+    });
+
+    it('refuses a vault with a completed setup account as occupied, without a migration write', async () => {
+      const state = pilotState();
+      const setup = createCopilotVaultGrantAuthority({
+        repository: () => Promise.resolve(encrypted.repository),
+        writer: () => Promise.resolve(state.writer),
+        probeKeyIfDue: () => encrypted.probeKeyIfDue(),
+        journal: state.journal,
+        probe: () => Promise.resolve(),
+        refresh: () => Promise.reject(new Error('No refresh is due')),
+        selection: {
+          confirm: (input) =>
+            Promise.resolve({
+              kind: 'confirmed',
+              receipt: {
+                ...structuredClone(input),
+                pinGeneration: 'setup-pin',
+              },
+            }),
+          disable: () => Promise.resolve({ kind: 'disabled' }),
+        },
+        recipient: {
+          admitted: () => true,
+          deliver: (): void => undefined,
+          revoke: (): void => undefined,
+        },
+        now: () => COPILOT_NOW,
+      });
+      const head = readyHead(await setup.create(copilotGrant(), 'setup'));
+      expect(head.origin).toBe('setup');
+      expect(state.read().authority.head).toEqual(head);
+      expect(state.read().authority.mutation).toBeNull();
+      const sequence = state.read().authority.sequence;
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const generation = await writeLegacy('legacy-ciphertext-1');
+      expect(await h.importer.importSealed(request(generation))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.migration.read()).toMatchObject({
+        revision: 0,
+        attempts: [],
+      });
+      expect(state.read().binding).toBeNull();
+      expect(state.read().authority.head).toEqual(head);
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
+      expect(h.published).toEqual([]);
+    });
+
+    it('never imports again after an accepted import was removed, even a new generation', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      // Due for refresh, so presenting rotates the entry before removal.
+      expect(
+        await h.importer.importSealed(
+          request(first, seal(first, serialized(copilotGrant('', 600_000)))),
+        ),
+      ).toEqual(PUBLISHED);
+      const head = state.read().authority.head;
+      if (!head) throw new Error('Not published');
+      const authority = createCopilotVaultGrantAuthority({
+        repository: () => Promise.resolve(encrypted.repository),
+        writer: () => Promise.resolve(state.writer),
+        probeKeyIfDue: () => encrypted.probeKeyIfDue(),
+        journal: state.journal,
+        probe: () => Promise.reject(new Error('An import is never probed')),
+        refresh: () =>
+          Promise.resolve({ kind: 'success', grant: copilotGrant('-rotated') }),
+        selection: {
+          confirm: (input) => host.port.confirm(input),
+          disable: (input) => host.port.disable(input),
+        },
+        recipient: {
+          admitted: () => true,
+          deliver: (): void => undefined,
+          revoke: (): void => undefined,
+        },
+        now: () => COPILOT_NOW,
+      });
+      expect((await authority.present('recipient', head.epoch)).kind).toBe(
+        'delivered',
+      );
+      expect(await authority.remove(head.epoch)).toEqual({ kind: 'removed' });
+      // The binding keeps the import's pin; its retirement pins the deleted rotation.
+      const old = state.read().binding;
+      expect(old).toMatchObject({ phase: 'retired', destination: head.pin });
+      expect(state.read().controls).toEqual([
+        expect.objectContaining({
+          kind: 'retirement',
+          operationId: old?.operationId,
+          destination: { ...head.pin, revision: head.pin.revision + 1 },
+        }),
+      ]);
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      expect(await h.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      // Reconnecting after Disconnect is a setup (P8), never a second import.
+      const prepared = host.calls.prepare;
+      const second = await writeLegacy('legacy-ciphertext-2');
+      expect(
+        await h.importer.importSealed(
+          request(second, seal(second), host.receipt()?.pinGeneration),
+        ),
+      ).toEqual(refused('occupied'));
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls.prepare).toBe(prepared);
+      expect(await encrypted.repository.list()).toEqual([]);
+      expect(state.read().binding).toMatchObject({
+        phase: 'retired',
+        identity: { generation: first },
+      });
+      expect(h.published).toEqual([head]);
+    });
+
+    it('never commits a generation the source replaced while main prepared, and imports the replacement', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      // The legacy writer replaces the file while main's prepare is in flight.
+      host.onPrepare = (): void => {
+        writeFileSync(legacyPath, 'legacy-ciphertext-2');
+      };
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      host.onPrepare = undefined;
+      expect(state.read().binding?.phase).toBe('ingress_accepted');
+      expect(state.read().authority.head).toBeNull();
+      expect(h.published).toEqual([]);
+      expect(await encrypted.repository.list()).toEqual([]);
+      expect(store.listIntents().filter((i) => i.family === FAMILY)).toEqual(
+        [],
+      );
+      const prepared = host.receipt();
+      expect(prepared?.state).toBe('prepared');
+      const second = hash('legacy-ciphertext-2');
+      // The replacing call only retires; main's resend then imports.
+      expect(
+        await h.importer.importSealed(
+          request(second, seal(second), prepared?.pinGeneration),
+        ),
+      ).toEqual(UNRESOLVED);
+      expect(state.read().binding).toMatchObject({
+        phase: 'retired',
+        identity: { generation: first },
+      });
+      expect(await h.importer.recover()).toBe('resupply');
+      expect(
+        await h.importer.importSealed(
+          request(second, seal(second), prepared?.pinGeneration),
+        ),
+      ).toEqual(PUBLISHED);
+      expect(state.read().binding?.identity.generation).toBe(second);
+      expect(h.published).toEqual([state.read().authority.head]);
+      expect(host.calls.abandon).toBe(1);
+    });
+
+    it('refuses a retired generation that returns while another awaits main, without recovering that import for it', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      host.refusePrepare = true;
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      host.refusePrepare = false;
+      // The source refreshes; the new generation commits, main doesn't confirm it.
+      const second = await writeLegacy('legacy-ciphertext-2');
+      host.unconfirmed = true;
+      // The first call only retires the old binding; the resend commits.
+      expect(await h.importer.importSealed(request(second))).toEqual(
+        UNRESOLVED,
+      );
+      expect(state.read().binding).toMatchObject({
+        phase: 'retired',
+        identity: { generation: first },
+      });
+      expect(await h.importer.importSealed(request(second))).toEqual(
+        UNRESOLVED,
+      );
+      host.unconfirmed = false;
+      expect(state.read().binding).toMatchObject({
+        phase: 'committed',
+        identity: { generation: second },
+      });
+      // The retired generation's bytes come back as main's file, and a later
+      // build's identity is not in the journal.
+      await writeLegacy('legacy-ciphertext-1');
+      const later = sealedImport(state, host, 'later-build');
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      const calls = { ...host.calls };
+      expect(await later.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls).toEqual(calls);
+      expect(later.published).toEqual([]);
+      // A newer generation neither retires nor recovers the accepted import.
+      const third = await writeLegacy('legacy-ciphertext-3');
+      expect(await later.importer.importSealed(request(third))).toEqual(
+        UNRESOLVED,
+      );
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls).toEqual(calls);
+      expect(later.published).toEqual([]);
+      expect(state.read().binding?.phase).toBe('committed');
+      // The committed generation still publishes through its own recovery.
+      expect(await later.importer.recover()).toBe('published');
+      expect(state.read().binding).toMatchObject({
+        phase: 'published',
+        identity: { generation: second },
+      });
+      expect(later.published).toEqual([state.read().authority.head]);
+    });
+
+    it('refuses a journal-only generation without retiring another generation it could resupply', async () => {
+      const state = pilotState();
+      const host = hostSelection();
+      const h = sealedImport(state, host);
+      const first = await writeLegacy('legacy-ciphertext-1');
+      // A stop between the seed prepare and begin leaves only a journal attempt.
+      const prepare = state.migration.prepare.bind(state.migration);
+      const stop = jest
+        .spyOn(state.migration, 'prepare')
+        .mockImplementationOnce((identity, epoch) => {
+          prepare(identity, epoch);
+          throw new Error('Stopped before begin.');
+        });
+      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
+      stop.mockRestore();
+      expect(state.read().binding).toBeNull();
+      // The source refreshes; the new generation binds but main refuses to prepare.
+      const second = await writeLegacy('legacy-ciphertext-2');
+      host.refusePrepare = true;
+      expect(await h.importer.importSealed(request(second))).toEqual(
+        UNRESOLVED,
+      );
+      host.refusePrepare = false;
+      const resuppliable = state.read().binding;
+      expect(resuppliable).toMatchObject({
+        phase: 'ingress_accepted',
+        identity: { generation: second },
+      });
+      // The superseded generation's bytes come back as main's file.
+      await writeLegacy('legacy-ciphertext-1');
+      const sequence = state.read().authority.sequence;
+      const revision = state.migration.read().revision;
+      expect(await h.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().binding).toEqual(resuppliable);
+      expect(state.read().controls).toEqual([]);
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls.abandon).toBe(0);
+      // A later build's identity for it isn't journalled; the generation is.
+      const calls = { ...host.calls };
+      const later = sealedImport(state, host, 'later-build');
+      expect(await later.importer.importSealed(request(first))).toEqual(
+        refused('occupied'),
+      );
+      expect(state.read().binding).toEqual(resuppliable);
+      expect(state.read().controls).toEqual([]);
+      expect(state.read().authority.sequence).toBe(sequence);
+      expect(state.migration.read().revision).toBe(revision);
+      expect(host.calls).toEqual(calls);
+      expect(later.published).toEqual([]);
+      // The resuppliable generation still imports once its bytes return.
+      await writeLegacy('legacy-ciphertext-2');
+      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
+      expect(state.read().binding).toMatchObject({
+        phase: 'published',
+        operationId: resuppliable?.operationId,
+      });
+      expect(h.importer.current()).toBe(true);
+    });
+  });
+});
+
+// CAN-4513 P9-S1b: the daemon module over the sealed import, and the vault's
+// gated pilot state it opens.
+type Handler = (params: object) => Promise<unknown>;
+function handler(module: RuntimeModule, name: string): Handler {
+  const instructions = module.handlers.instructions as Record<string, Handler>;
+  const found = instructions[name];
+  if (!found) throw new Error(`Missing handler ${name}`);
+  return found;
+}
+
+const GENERATION = 'a'.repeat(64);
+
+function fakeImport(result: CopilotSealedImportResult): {
+  readonly importer: CopilotSealedImport;
+  readonly seen: { generation: string; predecessor: string | null }[];
+  readonly envelopes: Uint8Array[];
+  readonly copies: string[];
+  stopped: number;
+} {
+  const fake = {
+    seen: [] as { generation: string; predecessor: string | null }[],
+    envelopes: [] as Uint8Array[],
+    copies: [] as string[],
+    stopped: 0,
+    importer: undefined as unknown as CopilotSealedImport,
+  };
+  fake.importer = {
+    importSealed: (
+      request: CopilotSealedImportRequest,
+    ): Promise<CopilotSealedImportResult> => {
+      fake.seen.push({
+        generation: request.generation,
+        predecessor: request.predecessorGeneration,
+      });
+      fake.envelopes.push(request.envelope);
+      fake.copies.push(Buffer.from(request.envelope).toString('utf8'));
+      return Promise.resolve(result);
+    },
+    recover: (): Promise<'published'> => Promise.resolve('published'),
+    current: (): boolean => true,
+    stop: (): void => {
+      fake.stopped += 1;
+    },
+  };
+  return fake;
+}
+
+describe('the sealed Copilot import module (CAN-4513 P9-S1b)', () => {
+  it('opens the Copilot pilot state only for a composition that selected the sealed import, and issues it once', async () => {
+    const make = (copilotPilotSelected?: boolean): DaemonVault =>
+      createDaemonVault({
+        secureDataRoot: join(root, `copilot-${String(copilotPilotSelected)}`),
+        platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
+        slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+        ...(copilotPilotSelected !== undefined && { copilotPilotSelected }),
+      });
+    const mode = { kind: 'initialize-unused', hostFence: 'absent' } as const;
+    for (const unselected of [make(), make(false)]) {
+      try {
+        await expect(unselected.copilotPilotState(mode)).rejects.toMatchObject({
+          payload: { code: 'core.vault.entry.writerRefused' },
+        });
+        // The reserved row still mints no writer of its own.
+        await expect(
+          unselected.writer('copilot-account'),
+        ).rejects.toMatchObject({
+          payload: { code: 'core.vault.entry.writerRefused' },
+        });
+      } finally {
+        await unselected.dispose();
+      }
+    }
+    const selected = make(true);
+    try {
+      const state = await selected.copilotPilotState(mode);
+      expect(state.unused()).toBe(true);
+      await expect(selected.copilotPilotState(mode)).rejects.toThrow();
+      await expect(selected.writer('copilot-account')).rejects.toMatchObject({
+        payload: { code: 'core.vault.entry.writerRefused' },
+      });
+    } finally {
+      await selected.dispose();
+    }
+  });
+
+  it('binds the copilot-account family the spawn epoch seals', () => {
+    expect(COPILOT_SEALED_IMPORT_FAMILY).toBe('copilot-account');
+  });
+
+  it('passes the sealed envelope through as its UTF-8 bytes, answers with the import result, and zero-fills the bytes afterwards', async () => {
+    for (const result of [
+      { kind: 'published' },
+      { kind: 'refused', reason: 'stale' },
+      { kind: 'refused', reason: 'denied' },
+      { kind: 'refused', reason: 'busy' },
+      { kind: 'refused', reason: 'occupied' },
+      { kind: 'unresolved' },
+    ] as const) {
+      const fake = fakeImport(result);
+      const { module } = createCopilotSealedImportModule({
+        open: () => Promise.resolve(fake.importer),
+      });
+      await expect(
+        handler(
+          module,
+          'core.vault.copilot.import',
+        )({
+          generation: GENERATION,
+          predecessorGeneration: 'nonce-1',
+          envelope: 'v1.sealed-envelope',
+        }),
+      ).resolves.toEqual(result);
+      expect(fake.seen).toEqual([
+        { generation: GENERATION, predecessor: 'nonce-1' },
+      ]);
+      expect(fake.copies).toEqual(['v1.sealed-envelope']);
+      expect(fake.envelopes[0]?.every((byte) => byte === 0)).toBe(true);
+    }
+  });
+
+  it('opens the import once, and a failed open answers storage unavailable without keeping the failure', async () => {
+    const fake = fakeImport({ kind: 'published' });
+    const open = jest
+      .fn<Promise<CopilotSealedImport>, []>()
+      .mockRejectedValueOnce(new Error('locked /secret/path'))
+      .mockResolvedValue(fake.importer);
+    const { module } = createCopilotSealedImportModule({ open });
+    const params = {
+      generation: GENERATION,
+      predecessorGeneration: null,
+      envelope: 'v1.sealed',
+    };
+    const run = handler(module, 'core.vault.copilot.import');
+    const refusal = await run(params).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({
+      payload: { code: 'core.vault.family.storageUnavailable' },
+    });
+    // The refusal carries a code, never the path or the envelope.
+    expect(JSON.stringify(refusal)).not.toContain('/secret/path');
+    expect(JSON.stringify(refusal)).not.toContain('v1.sealed');
+    await expect(run(params)).resolves.toEqual({ kind: 'published' });
+    await expect(run(params)).resolves.toEqual({ kind: 'published' });
+    await expect(
+      handler(module, 'core.vault.copilot.import.recover')({}),
+    ).resolves.toEqual({ outcome: 'published' });
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it('after stop opens nothing, answers busy and unresolved, and stops the opened import', async () => {
+    const fake = fakeImport({ kind: 'published' });
+    const open = jest.fn(() => Promise.resolve(fake.importer));
+    const composed = createCopilotSealedImportModule({ open });
+    const run = handler(composed.module, 'core.vault.copilot.import');
+    const params = {
+      generation: GENERATION,
+      predecessorGeneration: null,
+      envelope: 'v1.sealed',
+    };
+    await expect(run(params)).resolves.toEqual({ kind: 'published' });
+    composed.stop();
+    expect(fake.stopped).toBe(1);
+    await expect(run(params)).resolves.toEqual({
+      kind: 'refused',
+      reason: 'busy',
+    });
+    await expect(
+      handler(composed.module, 'core.vault.copilot.import.recover')({}),
+    ).resolves.toEqual({ outcome: 'unresolved' });
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops an import whose open settles after stop, and never hands it out', async () => {
+    const fake = fakeImport({ kind: 'published' });
+    let release: (value: CopilotSealedImport) => void = () => undefined;
+    const composed = createCopilotSealedImportModule({
+      open: () =>
+        new Promise<CopilotSealedImport>((resolve) => {
+          release = resolve;
+        }),
+    });
+    const pending = handler(
+      composed.module,
+      'core.vault.copilot.import',
+    )({
+      generation: GENERATION,
+      predecessorGeneration: null,
+      envelope: 'v1.sealed',
+    });
+    composed.stop();
+    release(fake.importer);
+    await expect(pending).resolves.toEqual({ kind: 'refused', reason: 'busy' });
+    expect(fake.stopped).toBe(1);
+    expect(fake.seen).toEqual([]);
   });
 });

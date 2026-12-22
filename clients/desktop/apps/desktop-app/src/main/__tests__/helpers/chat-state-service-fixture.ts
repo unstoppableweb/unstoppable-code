@@ -11,11 +11,20 @@ import {
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   type ChatRuntimeStatus,
 } from '@canopy/desktop-shared/types';
-import { getChatQueueService } from '../../services/chat-queue-service';
-import type { ChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import {
+  getChatQueueService,
+  isMainChatQueueAdmitted,
+} from '../../services/chat-queue-service';
+import {
+  createChatScopeRoute,
+  type ChatScopeRoute,
+  type DaemonChatScopeWrite,
+} from '../../canopy-runtime/daemon-chat-scope-route';
 import type { ChatScopeKey } from '../../services/chat-state-contracts';
 import { ChatStateService } from '../../services/chat-state-service';
 import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
+import { getArchivedContainerDir } from '../../lib/paths';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 
 export interface ChatStateServiceFixture {
   service: ChatStateService;
@@ -37,10 +46,30 @@ export function createChatStateServiceFixture(options?: {
   canonicalPaths?: true;
   /** The scope route the service fences through (default: its own). */
   scopeRoute?: ChatScopeRoute;
+  /**
+   * The compiled scope route, its daemon side answered in process: every
+   * deletion fence begins, completes and wipes nothing. For a test with no
+   * daemon process whose scopes the daemon owns under the compiled rows.
+   */
+  stubDaemonScope?: true;
+  /**
+   * CAN-6995: the storage stands in for core-daemon's, which the compiled
+   * agent host rows hand the chats to: the repository writes as the daemon.
+   * Absent, it writes as Electron main, which only rows that keep chats in
+   * process admit.
+   */
+  daemonStorage?: true;
+  /**
+   * The ownership rows the repository admits its writes under (default: the
+   * compiled rows), for a host whose rows keep chats in process.
+   */
+  ownershipRows?: readonly StorageOwnershipRow[];
 }): ChatStateServiceFixture {
   const tempDir = mkdtempSync(join(tmpdir(), 'canopy-chat-state-fixture-'));
-  const repository = new ChatStateV2Repository(
-    options?.canonicalPaths
+  const repository = new ChatStateV2Repository({
+    ...(options?.daemonStorage && { writerPrincipal: 'daemon' as const }),
+    ...(options?.ownershipRows && { ownershipRows: options.ownershipRows }),
+    ...(options?.canonicalPaths
       ? {}
       : {
           resolvePaths: (
@@ -56,8 +85,8 @@ export function createChatStateServiceFixture(options?: {
               journal: `${prefix}-journal.jsonl`,
             };
           },
-        },
-  );
+        }),
+  });
   let ids = 0;
   const service = new ChatStateService({
     repository,
@@ -78,6 +107,9 @@ export function createChatStateServiceFixture(options?: {
     // Fixture commands must not start the host's observability disk writer.
     recordDiagnostic: (): void => undefined,
     ...(options?.scopeRoute && { scopeRoute: options.scopeRoute }),
+    ...(options?.stubDaemonScope && {
+      scopeRoute: createChatScopeRoute({ daemon: stubDaemonChatScopeWrite }),
+    }),
   });
 
   return {
@@ -152,9 +184,69 @@ export function createChatStateServiceFixture(options?: {
       );
     },
     async dispose(): Promise<void> {
-      getChatQueueService().resetForTests();
+      // Main builds its chat queue only while chats stay in process; once
+      // the compiled rows route chats to the daemon, getChatQueueService()
+      // refuses, and there is no main queue to reset.
+      if (isMainChatQueueAdmitted()) getChatQueueService().resetForTests();
       await repository.drainAll();
       rmSync(tempDir, { recursive: true, force: true });
     },
   };
+}
+
+let stubFences = 0;
+/** Answers each routed scope instruction as an applied no-op. */
+export const stubDaemonChatScopeWrite: DaemonChatScopeWrite = (
+  operation,
+  params,
+  attempt,
+) => {
+  attempt.markReached();
+  attempt.markDispatched();
+  switch (operation) {
+    case 'core.chat.scope.deletion.begin':
+      return Promise.resolve({
+        fenceId: `stub-fence-${(stubFences += 1)}`,
+      } as never);
+    case 'core.chat.scope.deletion.complete':
+      return Promise.resolve({
+        outcome: 'applied',
+        removedChatIds: [],
+      } as never);
+    // CAN-9912 L6: an archive capture inside a fence, of a scope with no
+    // chats on this stub daemon: like core-daemon, it publishes the empty
+    // chat storage into the archived container.
+    case 'core.chat.scope.capture':
+      return stubArchiveCapture(params);
+    default:
+      return Promise.resolve({} as never);
+  }
+};
+
+async function stubArchiveCapture(params: unknown): Promise<never> {
+  const { scope, destination } = params as {
+    scope: ChatScopeKey;
+    destination: { kind: string; projectId: string; containerId: string };
+  };
+  if (destination.kind === 'archivedContainer') {
+    const repository = new ChatStateV2Repository({ writerPrincipal: 'daemon' });
+    try {
+      await repository.captureArchivedScope(
+        scope,
+        getArchivedContainerDir(destination.projectId, destination.containerId),
+        false,
+        true,
+        { check: () => {}, beforePublish: () => {}, checkCount: () => {} },
+        // As core-daemon stores it: under the container ID desktop reads.
+        destination.containerId,
+      );
+    } finally {
+      await repository.drainAll();
+    }
+  }
+  return {
+    location: destination,
+    capturedChatIds: [],
+    capturedArchiveIds: [],
+  } as never;
 }

@@ -701,22 +701,20 @@ static cr_state cr_read_verified(HANDLE file, const cr_identity *root,
 // `present` is checked against it again, so a root moved mid-walk is not
 // misreported as a file's absence or unsafety. A file outside the root's path
 // is root-level without that check, which a root moved and back could pass.
-static cr_state cr_read(const wchar_t *root, size_t root_chars,
-                        const wchar_t *expected, size_t expected_chars,
-                        const cr_string *names, size_t count,
-                        uint32_t maximum, uint8_t **data, size_t *size,
-                        cr_window *window) {
-  nt_create_file_fn create = cr_nt_create_file();
-  if (!create) return CR_IO;
-  HANDLE root_handle = INVALID_HANDLE_VALUE;
+// The walk and read below an already opened and identified root handle, which
+// it always closes.
+static cr_state cr_read_opened(nt_create_file_fn create, HANDLE root_handle,
+                               const cr_identity *root_identity_in,
+                               const wchar_t *root, size_t root_chars,
+                               const wchar_t *expected, size_t expected_chars,
+                               const cr_string *names, size_t count,
+                               uint32_t maximum, uint8_t **data, size_t *size,
+                               cr_window *window) {
   HANDLE current = INVALID_HANDLE_VALUE;
-  cr_identity root_identity;
+  cr_identity root_identity = *root_identity_in;
   cr_name name = CR_UNNAMED;
-  cr_state state = cr_open_root(root, root_chars, FILE_TRAVERSE, &root_handle,
-                                &root_identity);
-  if (state != CR_PRESENT) return state;
-  state = cr_walk(create, root_handle, &root_identity, names, count, true,
-                  &current);
+  cr_state state = cr_walk(create, root_handle, &root_identity, names, count,
+                           true, &current);
   if (state != CR_PRESENT) goto checked;
   name = cr_handle_named(current, expected, expected_chars, root_chars);
   // The file's final path holds the root's, so `present` needs no root check.
@@ -735,6 +733,23 @@ done:
     CloseHandle(current);
   CloseHandle(root_handle);
   return state;
+}
+
+static cr_state cr_read(const wchar_t *root, size_t root_chars,
+                        const wchar_t *expected, size_t expected_chars,
+                        const cr_string *names, size_t count,
+                        uint32_t maximum, uint8_t **data, size_t *size,
+                        cr_window *window) {
+  nt_create_file_fn create = cr_nt_create_file();
+  if (!create) return CR_IO;
+  HANDLE root_handle = INVALID_HANDLE_VALUE;
+  cr_identity root_identity;
+  cr_state state = cr_open_root(root, root_chars, FILE_TRAVERSE, &root_handle,
+                                &root_identity);
+  if (state != CR_PRESENT) return state;
+  return cr_read_opened(create, root_handle, &root_identity, root, root_chars,
+                        expected, expected_chars, names, count, maximum, data,
+                        size, window);
 }
 
 static bool cr_set_text(napi_env env, napi_value object, const char *key,
@@ -1110,6 +1125,62 @@ static napi_value cl_result(napi_env env, cr_state state,
   }
 }
 
+// ---- Claude worker transcript reads (CAN-9909) ----
+//
+// The daemon's pinned transcript reader identifies an allowed root once
+// (transcriptRootIdentityAsync), then reads a transcript below it
+// (readTranscriptWindowAsync) only through a root handle whose identity still
+// matches that stamp. The root is opened as cr_read opens it (exact final
+// path, no reparse point), so a root renamed away and replaced by another
+// directory at the same path between the two calls is `root-changed`, never
+// read. The walk and read are cr_read's.
+
+// The root's identity stamp (as cl_stamp packs it), its volume and file
+// index, and its creation time (FILETIME units).
+static cr_state tr_identify(const wchar_t *root, size_t root_chars,
+                            uint8_t stamp[CL_STAMP_BYTES],
+                            cr_identity *identity, LARGE_INTEGER *created) {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  cr_state state =
+      cr_open_root(root, root_chars, FILE_TRAVERSE, &handle, identity);
+  if (state != CR_PRESENT) return state;
+  state = cl_stamp(handle, stamp);
+  if (state == CR_PRESENT) {
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic,
+                                      sizeof basic))
+      state = CR_IO;
+    else
+      *created = basic.CreationTime;
+  }
+  CloseHandle(handle);
+  // A root that is no longer a plain live directory is root-level.
+  return state == CR_UNSAFE ? CR_ROOT_CHANGED : state;
+}
+
+static cr_state tr_read(const wchar_t *root, size_t root_chars,
+                        const wchar_t *expected, size_t expected_chars,
+                        const cr_string *names, size_t count,
+                        uint32_t maximum, const uint8_t stamp[CL_STAMP_BYTES],
+                        uint8_t **data, size_t *size, cr_window *window) {
+  nt_create_file_fn create = cr_nt_create_file();
+  if (!create) return CR_IO;
+  HANDLE root_handle = INVALID_HANDLE_VALUE;
+  cr_identity root_identity;
+  cr_state state = cr_open_root(root, root_chars, FILE_TRAVERSE, &root_handle,
+                                &root_identity);
+  if (state != CR_PRESENT) return state;
+  uint8_t current[CL_STAMP_BYTES];
+  if (cl_stamp(root_handle, current) != CR_PRESENT ||
+      memcmp(current, stamp, CL_STAMP_BYTES) != 0) {
+    CloseHandle(root_handle);
+    return CR_ROOT_CHANGED;
+  }
+  return cr_read_opened(create, root_handle, &root_identity, root, root_chars,
+                        expected, expected_chars, names, count, maximum, data,
+                        size, window);
+}
+
 // ---- Requests ----
 
 // A validated (root, components, bound) request. `rooted` is the root as
@@ -1228,7 +1299,16 @@ typedef struct {
   uint8_t *data;
   size_t size;
   cl_listing listing;
+  // CAN-9909: TR_NONE, or a transcript read / root identity call.
+  int transcript;
+  uint8_t stamp[CL_STAMP_BYTES];
+  cr_identity root_identity;
+  LARGE_INTEGER created;
 } cr_job;
+
+#define TR_NONE 0
+#define TR_READ 1
+#define TR_IDENTIFY 2
 
 static void cr_job_free(cr_job *job) {
   cr_request_free(&job->request);
@@ -1240,7 +1320,18 @@ static void cr_job_free(cr_job *job) {
 static void cr_job_execute(napi_env env, void *data) {
   (void)env;
   cr_job *job = data;
-  if (!job->list) {
+  if (job->transcript != TR_NONE && !job->request.rooted) {
+    job->state = CR_IO;
+  } else if (job->transcript == TR_IDENTIFY) {
+    job->state = tr_identify(job->request.rooted, job->request.root_chars,
+                             job->stamp, &job->root_identity, &job->created);
+  } else if (job->transcript == TR_READ) {
+    job->state =
+        tr_read(job->request.rooted, job->request.root_chars,
+                job->request.expected, job->request.expected_chars,
+                job->request.names, job->request.count, job->request.bound,
+                job->stamp, &job->data, &job->size, &job->request.window);
+  } else if (!job->list) {
     job->state = cr_read_request(&job->request, &job->data, &job->size);
   } else if (!job->request.rooted) {
     job->state = CR_IO;
@@ -1271,10 +1362,36 @@ static void cr_job_reject(napi_env env, napi_deferred deferred) {
     napi_reject_deferred(env, deferred, error);
 }
 
+// transcriptRootIdentityAsync's `present` result: the stamp the later read
+// must match, and the volume, file index and creation time the JS reader
+// compares as its pinned identity.
+static napi_value tr_identity_result(napi_env env, const cr_job *job) {
+  const cr_identity *id = &job->root_identity;
+  uint64_t volume_id = id->extended ? id->id.volume : (uint64_t)id->serial;
+  napi_value out, stamp, volume, index, created;
+  if (napi_create_object(env, &out) != napi_ok ||
+      !cr_set_text(env, out, "state", "present") ||
+      napi_create_buffer_copy(env, CL_STAMP_BYTES, job->stamp, NULL,
+                              &stamp) != napi_ok ||
+      napi_set_named_property(env, out, "stamp", stamp) != napi_ok ||
+      napi_create_bigint_uint64(env, volume_id, &volume) != napi_ok ||
+      napi_set_named_property(env, out, "volume", volume) != napi_ok ||
+      napi_create_bigint_uint64(env, id->index, &index) != napi_ok ||
+      napi_set_named_property(env, out, "index", index) != napi_ok ||
+      napi_create_bigint_int64(env, job->created.QuadPart, &created) !=
+          napi_ok ||
+      napi_set_named_property(env, out, "created", created) != napi_ok)
+    return NULL;
+  return out;
+}
+
 static void cr_job_complete(napi_env env, napi_status status, void *data) {
   cr_job *job = data;
   napi_value value = NULL;
-  if (status == napi_ok)
+  if (status == napi_ok && job->transcript == TR_IDENTIFY &&
+      job->state == CR_PRESENT) {
+    value = tr_identity_result(env, job);
+  } else if (status == napi_ok)
     value = job->list ? cl_result(env, job->state, &job->listing)
                       : cr_result(env, job->state, job->data, job->size);
   if (value && job->request.windowed && job->state == CR_PRESENT) {
@@ -1360,6 +1477,76 @@ napi_value confined_read_window_async(napi_env env, napi_callback_info info) {
 
 napi_value confined_list_directory(napi_env env, napi_callback_info info) {
   return cr_job_start(env, info, true, false);
+}
+
+// transcriptRootIdentityAsync(root, [], 0) and
+// readTranscriptWindowAsync(root, components, maxBytes, stamp) (CAN-9909).
+static napi_value tr_job_start(napi_env env, napi_callback_info info,
+                               int kind) {
+  size_t argc = 4;
+  napi_value argv[4];
+  napi_value promise = NULL;
+  napi_value name = NULL;
+  bool is_buffer = false;
+  void *stamp = NULL;
+  size_t stamp_length = 0;
+  bool is_read = kind == TR_READ;
+  cr_job *job = calloc(1, sizeof *job);
+  if (!job) {
+    napi_throw_error(env, "ERR_CONFINED_ASYNC",
+                     "Confined call could not start.");
+    return NULL;
+  }
+  job->transcript = kind;
+  job->state = CR_IO;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok ||
+      argc != (is_read ? 4u : 3u) ||
+      !cr_parse(env, 3, argv, is_read ? 1 : 0, is_read ? CR_MAX_BYTES : 0,
+                &job->request) ||
+      (!is_read && job->request.count != 0) ||
+      (is_read && (napi_is_buffer(env, argv[3], &is_buffer) != napi_ok ||
+                !is_buffer ||
+                napi_get_buffer_info(env, argv[3], &stamp, &stamp_length) !=
+                    napi_ok ||
+                !stamp || stamp_length != CL_STAMP_BYTES))) {
+    cr_job_free(job);
+    napi_throw_error(env, "ERR_CONFINED_READ_ARGUMENT",
+                     "Transcript read request is invalid.");
+    return NULL;
+  }
+  if (is_read) {
+    memcpy(job->stamp, stamp, CL_STAMP_BYTES);
+    job->request.windowed = true;
+    job->request.window.mode = CR_FULL;
+  }
+  if (napi_create_promise(env, &job->deferred, &promise) != napi_ok) {
+    cr_job_free(job);
+    napi_throw_error(env, "ERR_CONFINED_ASYNC",
+                     "Confined call could not start.");
+    return NULL;
+  }
+  if (napi_create_string_utf8(env,
+                              is_read ? "readTranscriptWindowAsync"
+                                   : "transcriptRootIdentityAsync",
+                              NAPI_AUTO_LENGTH, &name) == napi_ok &&
+      napi_create_async_work(env, NULL, name, cr_job_execute,
+                             cr_job_complete, job, &job->work) == napi_ok) {
+    if (napi_queue_async_work(env, job->work) == napi_ok) return promise;
+    napi_delete_async_work(env, job->work);
+  }
+  cr_job_reject(env, job->deferred);
+  cr_job_free(job);
+  return promise;
+}
+
+napi_value transcript_root_identity_async(napi_env env,
+                                          napi_callback_info info) {
+  return tr_job_start(env, info, TR_IDENTIFY);
+}
+
+napi_value read_transcript_window_async(napi_env env,
+                                        napi_callback_info info) {
+  return tr_job_start(env, info, TR_READ);
 }
 
 // ---- Handle-relative regular file unlink & rename (CAN-9905) ----

@@ -15,6 +15,7 @@ import type { NativeAccountProvider } from '@canopy/desktop-shared/types';
 import {
   markProviderQuotaReached,
   startQuotaObservation,
+  whenQuotaSettled,
 } from '../agents/ai-credits-quota-state';
 import {
   getNativeAccountChangedAt,
@@ -60,7 +61,8 @@ function isAfterWatermark(
  * and last successful allowance read, with a reset time still in the future.
  * A bare `http_429` with no reset time is not evidence of a plan limit.
  *
- * No I/O or IPC, and never throws: it runs ahead of the renderer publish.
+ * Queues observations without delaying the renderer publish. Resume waits
+ * for the daemon acknowledgement before resolving routing.
  */
 export function latchNativeQuotaFromPipelineReasons(
   reasons: readonly PipelineStatusReason[] | undefined,
@@ -84,7 +86,7 @@ export function latchNativeQuotaFromPipelineReasons(
       resetsAt = Date.parse(reason.resets_at);
       if (!Number.isFinite(resetsAt) || resetsAt <= now) continue;
     }
-    markProviderQuotaReached(
+    void markProviderQuotaReached(
       provider,
       resetsAt,
       startQuotaObservation(detectedAt),
@@ -96,19 +98,15 @@ export function latchNativeQuotaFromPipelineReasons(
  * Resume-service entry: replay the stored reasons a Resume answers. An empty
  * or absent `statusReasonIds` means the Resume answers every reason.
  */
-export function latchNativeQuotaFromResumedReasons(
+export async function latchNativeQuotaFromResumedReasons(
   reasons: readonly PipelineStatusReason[] | undefined,
   statusReasonIds: readonly string[] | undefined,
   now: number = Date.now(),
-): void {
-  if (!reasons || reasons.length === 0) return;
-  if (!statusReasonIds || statusReasonIds.length === 0) {
-    latchNativeQuotaFromPipelineReasons(reasons, now);
-    return;
-  }
+): Promise<void> {
   const ids = new Set(statusReasonIds);
   latchNativeQuotaFromPipelineReasons(
-    reasons.filter((reason) => ids.has(reason.id)),
+    ids.size ? reasons?.filter((reason) => ids.has(reason.id)) : reasons,
     now,
   );
+  await whenQuotaSettled();
 }

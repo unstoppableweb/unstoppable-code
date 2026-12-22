@@ -7,28 +7,47 @@
 // a new group, or a protocol constant spread directly, is added there.
 import {
   CanopyErrorPayloadSchema,
+  CORE_CODEX_SPEED_QUERIES,
+  CORE_CODEX_SPEED_INSTRUCTIONS,
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_COMMAND_SPOOL_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_BUNDLE_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_TERMINAL_TRANSCRIPT_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS,
   CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
+  CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+  CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+  CORE_COWORK_FOLDER_INSTRUCTIONS,
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_SESSION_SNAPSHOT_INSTRUCTIONS,
+  CORE_SESSION_SNAPSHOT_QUERIES,
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
   CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS,
   CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
   CORE_WORK_ENTRY_QUERY_DEFINITIONS,
   CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_IMPORT_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_REPO_MEMBERSHIP_INSTRUCTIONS,
   CORE_WORKTREE_SETUP_INSTRUCTIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_BOUND_CREATE_INSTRUCTION_DEFINITIONS,
   CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS,
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+  CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
   CORE_INTEGRATION_INSTRUCTIONS,
   CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
   CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
@@ -53,6 +72,8 @@ import {
   CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_SHARE_STREAM_DEFINITIONS,
   CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
+  CORE_PLAN_FILE_QUERY_DEFINITIONS,
+  CORE_PLAN_FILE_STREAM_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
   CORE_SCRIPT_DEFINITION_INSTRUCTIONS,
@@ -62,9 +83,14 @@ import {
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
+  CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS,
   CORE_WORKTREE_READ_QUERY_DEFINITIONS,
   CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
   CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS,
+  CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_RECOVERY_QUERIES,
   PIPELINE_PROJECT_INSTRUCTION_DEFINITIONS,
   PIPELINE_PROJECT_QUERY_DEFINITIONS,
   OPERATION_INSTRUCTION_DEFINITIONS,
@@ -85,6 +111,7 @@ import {
   WORKER_CODE_GRAPH_STREAM_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
   WORKER_GIT_FACT_QUERY_DEFINITIONS,
+  WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS,
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
   WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS,
@@ -94,6 +121,7 @@ import {
   WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
   WORKER_STREAM_DEFINITIONS,
   WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
@@ -105,11 +133,13 @@ import {
   CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_QUERIES,
   CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_FOREIGN_ACTIVITY_STREAM_DEFINITIONS,
   CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS,
   CORE_INITIATED_WORK_SOURCE_QUERIES,
   CORE_HOOK_RUN_QUERY_DEFINITIONS,
   CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_RUN_STREAM_DEFINITIONS,
+  CORE_REVIEW_INSTRUCTION_DEFINITIONS,
   CORE_REVIEW_QUERY_DEFINITIONS,
   ANNOTATION_INSTRUCTION_DEFINITIONS,
   ANNOTATION_QUERY_DEFINITIONS,
@@ -122,6 +152,8 @@ import {
   LEDGER_STORE_QUERY_DEFINITIONS,
   LEDGER_HOST_INSTRUCTION_DEFINITIONS,
   LEDGER_HOST_STREAM_DEFINITIONS,
+  CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS,
+  CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS,
   LEDGER_INSTRUCTION_DEFINITIONS,
   LEDGER_QUERY_DEFINITIONS,
   LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
@@ -130,6 +162,9 @@ import {
   LEDGER_BOOKKEEPING_QUERY_DEFINITIONS,
   LEDGER_FEED_QUERY_DEFINITIONS,
   CORE_OBSERVABILITY_INSTRUCTIONS,
+  CORE_OBSERVABILITY_AUDIT_FEED_INSTRUCTIONS,
+  CORE_OBSERVABILITY_STREAMS,
+  ANTIGRAVITY_MODELS_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS,
@@ -151,10 +186,17 @@ import {
   CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS,
   CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS,
   CORE_ARCHIVE_PULL_REQUEST_QUERY_DEFINITIONS,
+  CORE_ARCHIVE_INSTRUCTION_DEFINITIONS,
+  CORE_ARCHIVE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS,
+  CORE_ARCHIVE_STORAGE_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_EXISTING_WORKTREE_JOIN_OPTIONS_QUERY_DEFINITIONS,
   CORE_WORKSPACE_PERSONAL_UPGRADE_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_SPLIT_TEMPORARY_PREVIEW_QUERY_DEFINITIONS,
   CORE_COWORK_FOLDER_QUERIES,
+  CORE_COWORK_DERIVED_INSTRUCTIONS,
   CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
   CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
@@ -181,24 +223,33 @@ import {
   CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS,
   CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
   CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
+  CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
+  CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS,
+  CORE_CHAT_INGEST_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
   CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
   CORE_MANAGED_DELEGATION_READ_QUERY_DEFINITIONS,
   CORE_WORKSPACE_ITEM_QUERIES,
   CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_FOREIGN_ACTIVITY_QUERY_DEFINITIONS,
   CORE_ORG_PROJECT_CATALOG_QUERY_DEFINITIONS,
   CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS,
   CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
   CORE_SLACK_INTEREST_TERMS_QUERY_DEFINITIONS,
   CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
   CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS,
+  CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS,
+  CORE_COWORK_CHAT_PROJECT_QUERY_DEFINITIONS,
   CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
+  CORE_SHARED_MULTI_REPO_INSTRUCTIONS,
+  CORE_SHARED_MULTI_REPO_RECOVERY_INSTRUCTIONS,
   CORE_SHARED_MULTI_REPO_QUERIES,
   CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
   CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS,
   CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_LINEAR_PREVIEW_SCOPE_QUERY_DEFINITIONS,
   CORE_INTEGRATION_QUERIES,
   CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TURN_LAUNCH_INSTRUCTION_DEFINITIONS,
@@ -216,6 +267,7 @@ import {
   WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_SYNC_QUERY_DEFINITIONS,
   CORE_MEMORY_QUERY_DEFINITIONS,
+  CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
   CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_SYNC_STREAM_DEFINITIONS,
@@ -224,6 +276,10 @@ import {
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_SAVE_DEFINITIONS,
+  CORE_INTEGRATION_MODEL_GATEWAY_INSTRUCTION_DEFINITIONS,
+  CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SYNC_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS,
@@ -238,15 +294,21 @@ import {
   CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS,
   CORE_WORKSPACE_CONTEXT_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_FOREIGN_ACTIVITY_INSTRUCTION_DEFINITIONS,
   CORE_ORG_PROJECT_CATALOG_INSTRUCTION_DEFINITIONS,
   CORE_SLACK_INTEREST_TERMS_INSTRUCTION_DEFINITIONS,
   CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
+  CORE_ORG_PROJECT_MEMBER_MULTI_REPO_INSTRUCTION_DEFINITIONS,
   CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_PROXY_HOST_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_RECEIPT_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_PROXY_HOST_STREAM_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_RECEIPT_STREAM_DEFINITIONS,
   CORE_APP_ADVISOR_WORKSPACE_INSTRUCTION_DEFINITIONS,
+  CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
+  CORE_COWORK_CHAT_PROJECT_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
@@ -269,9 +331,21 @@ import {
   WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
   CORE_TERMINAL_SETTINGS_QUERIES,
   CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
+  CORE_PULL_REQUEST_POLLER_INSTRUCTION_DEFINITIONS,
   CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS,
   CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_SPLIT_MAP_INSTRUCTION_DEFINITIONS,
   CORE_PULL_REQUEST_SPLIT_MAP_QUERY_DEFINITIONS,
+  CORE_PULL_REQUEST_COMMIT_MESSAGES_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_BRANCH_NAMING_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_SPLIT_WORKFLOW_QUERY_DEFINITIONS,
+  CORE_PULL_REQUEST_SPLIT_WORKFLOW_INSTRUCTION_DEFINITIONS,
+  CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_QUERY_DEFINITIONS,
+  ACCOUNT_PROXY_DESKTOP_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_INSTRUCTION_DEFINITIONS,
+  ACCOUNT_PROXY_DESKTOP_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_WORKTREE_STATUS_QUERY_DEFINITIONS,
+  CORE_WORKTREE_REMOVAL_ADMISSION_QUERY_DEFINITIONS,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_QUERY_DEFINITIONS,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_FEATURE_FLAG_INSTRUCTION_DEFINITIONS,
@@ -299,6 +373,7 @@ import {
   CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
   CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS,
   CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS,
@@ -329,24 +404,31 @@ import {
   CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
+  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_INSTALLED_ITEM_QUERIES,
+  CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
   CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS,
   CORE_CATALOG_PLUGIN_MARKETPLACE_PROGRESS_STREAM_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_MUTATION_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_INSTRUCTIONS_INSTRUCTIONS,
   CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_MCP_MANAGEMENT_QUERY_DEFINITIONS,
+  CORE_MCP_MANAGEMENT_INSTRUCTION_DEFINITIONS,
   CORE_EXECUTION_QUERIES,
 } from '@canopy/protocol/canopy-core';
 
 // Shared base definitions and streams (Lane 0, CAN-9907): operations that
 // belong to no lane group below. The object stays whole so its key order is
 // unchanged.
-export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
+export const ELECTRON_DAEMON_BASE_DEFINITIONS: LanesBaseDefinitions = {
   queries: {
     ...CORE_TRANSPORT_QUERY_DEFINITIONS,
     // Only the Files reads the opt-in route has a daemon path for (CAN-4305,
@@ -460,6 +542,19 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     'core.workspace.get': CORE_QUERY_DEFINITIONS['core.workspace.get'],
     // A worktree's drift counts, daemon only (CAN-9910).
     ...CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS,
+    // Shared multi-repo creation journal reads, daemon only (CAN-9912).
+    'core.workspace.sharedMultiRepo.getCreation':
+      CORE_SHARED_MULTI_REPO_QUERIES[
+        'core.workspace.sharedMultiRepo.getCreation'
+      ],
+    'core.workspace.sharedMultiRepo.listCreations':
+      CORE_SHARED_MULTI_REPO_QUERIES[
+        'core.workspace.sharedMultiRepo.listCreations'
+      ],
+    // Temporary workspace split preview, daemon only (CAN-9912).
+    ...CORE_WORKSPACE_SPLIT_TEMPORARY_PREVIEW_QUERY_DEFINITIONS,
+    // Existing worktree join options, daemon only (CAN-9912).
+    ...CORE_WORKSPACE_EXISTING_WORKTREE_JOIN_OPTIONS_QUERY_DEFINITIONS,
     // Ad-hoc multi-repo join options, daemon only (CAN-9912).
     ...CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_QUERY_DEFINITIONS,
     // Personal organization upgrade preview list, daemon only (CAN-9912).
@@ -475,15 +570,21 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     ...CORE_WORKTREE_READ_QUERY_DEFINITIONS,
     // Destructive lifecycle journal inspection, proven desktop peer only (CAN-9912).
     ...CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS,
+    // Worktree archive recovery list (CAN-9912).
+    ...CORE_WORKTREE_RECOVERY_QUERIES,
     // The Work Entry registry's rows and revision (CAN-9912 L6 W5).
     ...CORE_WORK_ENTRY_QUERY_DEFINITIONS,
+    // Work entry auto-delete arms and archive-on-merge records (CAN-9905).
+    ...CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS,
     // Read-only sidebar item group listing (CAN-9905).
     ...CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS,
+    ...CORE_SESSION_SNAPSHOT_QUERIES,
     // Eligible local detected-plan list reads.
     'core.plan.detected.list':
       CORE_PLAN_QUERY_DEFINITIONS['core.plan.detected.list'],
     // Eligible local tracked plan reads.
     'core.plan.list': CORE_PLAN_QUERY_DEFINITIONS['core.plan.list'],
+    ...CORE_PLAN_FILE_QUERY_DEFINITIONS,
     'core.plan.get': CORE_PLAN_QUERY_DEFINITIONS['core.plan.get'],
     // Eligible local memory snapshot list reads (CAN-9056).
     'core.memory.snapshot.list':
@@ -500,6 +601,9 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     ...CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
     // CAN-10119: live share comment reads and the owner's quote.
     ...CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS,
+    // CAN-10172: a viewer's transcript page where the daemon hosts chats;
+    // CAN-9907: the viewer's chat list there too.
+    ...CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
     // Eligible local manual memory import lists (CAN-9123).
     'core.memory.import.sources.list':
       CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS[
@@ -546,17 +650,15 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     ...WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS,
     ...WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS,
     ...WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS,
-    // CAN-9221: worktree create's add only; remove and prune stay in process.
-    'worker.git.worktree.add':
-      WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS[
-        'worker.git.worktree.add'
-      ],
+    ...WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
+    ...WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS,
     // CAN-9912: remaining checkout/remote Git writes and action cancellation.
     ...WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
     // CAN-9912: repository shadows, main's own requests only.
     ...WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
     ...CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
+    ...CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
     // CAN-10295: the environments family seed, sent by the credential route.
     ...CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
     // CAN-9907: the source repository star the daemon runs with bundled `gh`.
@@ -570,6 +672,12 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     'core.integration.cloudAccount.provision':
       CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS[
         'core.integration.cloudAccount.provision'
+      ],
+    // CAN-9905: every Cloud request of the desktop's sign-in; the trusted
+    // peer commits the token response to the app's own account record.
+    'core.integration.cloudAccount.signIn.step':
+      CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS[
+        'core.integration.cloudAccount.signIn.step'
       ],
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
@@ -587,6 +695,27 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     // Annotation writes, which only a daemon the rows make file_annotations'
     // writer serves; no build's rows do yet (CAN-4735).
     ...ANNOTATION_INSTRUCTION_DEFINITIONS,
+    // Prepared update, delete, retained worktree removal and restore
+    // publication use the archive storage peer (CAN-9912).
+    ...CORE_ARCHIVE_INSTRUCTION_DEFINITIONS,
+    ...CORE_ARCHIVE_COMMAND_INSTRUCTION_DEFINITIONS,
+    'core.worktree.archive':
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.worktree.archive'],
+    'core.worktree.delete':
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.worktree.delete'],
+    ...CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS,
+    ...CORE_ARCHIVE_STORAGE_INSTRUCTION_DEFINITIONS,
+    // Eligible local window code-review generation, view-open polling, arming
+    // and comment writes (CAN-9910).
+    'core.review.create':
+      CORE_REVIEW_INSTRUCTION_DEFINITIONS['core.review.create'],
+    'core.review.view.setOpen':
+      CORE_REVIEW_INSTRUCTION_DEFINITIONS['core.review.view.setOpen'],
+    'core.review.arm': CORE_REVIEW_INSTRUCTION_DEFINITIONS['core.review.arm'],
+    'core.review.comment.upsert':
+      CORE_REVIEW_INSTRUCTION_DEFINITIONS['core.review.comment.upsert'],
+    'core.review.comment.reply':
+      CORE_REVIEW_INSTRUCTION_DEFINITIONS['core.review.comment.reply'],
     // Eligible local memory Explorer writes (CAN-9910 M1a).
     ...CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS,
     // Every detected-plan scan and update; the daemon is their only writer (CAN-9910).
@@ -601,6 +730,8 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     'core.plan.update': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'],
     'core.plan.delete': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.delete'],
     'core.plan.import': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.import'],
+    'core.plan.diagram.generate':
+      CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.diagram.generate'],
     ...CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
     // Comment saves, agent replies and Cloud comment pulls (CAN-9910).
     ...CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
@@ -634,6 +765,9 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     // peer only (CAN-4737); DAEMON_SETUP_CANCEL_PLATFORMS decides where they
     // leave.
     ...CORE_WORKTREE_SETUP_INSTRUCTIONS,
+    // Multi-repo worktree repo membership add/remove on core-daemon (CAN-9912).
+    ...CORE_WORKTREE_REPO_MEMBERSHIP_INSTRUCTIONS,
+    ...CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS,
     // Main's own hook settings saves, which the daemon grants this app's
     // proven peer only (CAN-4413); DAEMON_HOOK_SETTINGS_PLATFORMS decides
     // where they leave.
@@ -684,6 +818,38 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
       CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
         'core.workspace.type.convert'
       ],
+    'core.workspace.composition.promote':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.composition.promote'
+      ],
+    'core.workspace.sourceChanges.apply':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.sourceChanges.apply'
+      ],
+    // Multi-repo source repository initialization on core-daemon (CAN-9912).
+    'core.workspace.sourceRepo.initialize':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.sourceRepo.initialize'
+      ],
+    // Combine, retry and split, which the daemon refuses as main did
+    // (CAN-9912); DAEMON_WORKSPACE_COMPOSITION_PLATFORMS decides where they
+    // leave.
+    'core.workspace.composition.combine':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.composition.combine'
+      ],
+    'core.workspace.composition.retry':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.composition.retry'
+      ],
+    'core.workspace.composition.split':
+      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[
+        'core.workspace.composition.split'
+      ],
+    // CAN-9912: wire workspace imports, refused on core-daemon as on the desktop
+    // host; DAEMON_WORKSPACE_IMPORT_PLATFORMS decides where they leave.
+    'core.workspace.import':
+      CORE_WORKSPACE_IMPORT_INSTRUCTION_DEFINITIONS['core.workspace.import'],
     // And its renderer worktree builds (CAN-5089).
     'worker.codeGraph.build':
       WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS['worker.codeGraph.build'],
@@ -791,12 +957,248 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
       CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS[
         'core.config.document.update'
       ],
+    'core.config.document.migrateNotificationOffer':
+      CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS[
+        'core.config.document.migrateNotificationOffer'
+      ],
     // CAN-9910: summary regeneration and manual worktree summary refresh on core-daemon.
     ...CORE_SUMMARY_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS,
+    // CAN-9912 L6: user-only worktree discard describe/execute and project
+    // deletion discard describe, proven desktop peer only.
+    ...CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS,
+    'core.workspace.delete':
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.workspace.delete'],
+    // CAN-9912 L6: user-only temporary-workspace split destructive approval
+    // mint and consume, proven desktop peer only.
+    ...CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS,
   },
 };
-export const ELECTRON_DAEMON_BASE_STREAMS = {
+/**
+ * Explicit type of ELECTRON_DAEMON_BASE_DEFINITIONS.
+ * Declaration emit names these parts instead of serializing the inferred
+ * literal, which outgrew the compiler's limit (TS7056). Add every new key or
+ * spread to both.
+ */
+export type LanesBaseDefinitions = {
+  queries: typeof CORE_TRANSPORT_QUERY_DEFINITIONS & {
+    'worker.filesystem.roots.list': (typeof WORKER_QUERY_DEFINITIONS)['worker.filesystem.roots.list'];
+    'worker.filesystem.directory.list': (typeof WORKER_QUERY_DEFINITIONS)['worker.filesystem.directory.list'];
+    'worker.filesystem.file.read': (typeof WORKER_QUERY_DEFINITIONS)['worker.filesystem.file.read'];
+    'worker.filesystem.search': (typeof WORKER_QUERY_DEFINITIONS)['worker.filesystem.search'];
+    'worker.filesystem.link.resolve': (typeof WORKER_QUERY_DEFINITIONS)['worker.filesystem.link.resolve'];
+    'worker.git.branch.list': (typeof WORKER_QUERY_DEFINITIONS)['worker.git.branch.list'];
+    'worker.git.worktree.health.get': (typeof WORKER_QUERY_DEFINITIONS)['worker.git.worktree.health.get'];
+    'worker.git.diff.get': (typeof WORKER_QUERY_DEFINITIONS)['worker.git.diff.get'];
+    'worker.git.remote.get': (typeof WORKER_QUERY_DEFINITIONS)['worker.git.remote.get'];
+    'worker.git.executable.get': (typeof WORKER_QUERY_DEFINITIONS)['worker.git.executable.get'];
+  } & typeof WORKER_GIT_FACT_QUERY_DEFINITIONS &
+    typeof CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS &
+    typeof WORKER_SHARED_ARTIFACT_QUERY_DEFINITIONS & {
+      'worker.codeGraph.query': (typeof WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS)['worker.codeGraph.query'];
+      'worker.codeGraph.status.get': (typeof WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS)['worker.codeGraph.status.get'];
+      'worker.codeGraph.languages.validate': (typeof WORKER_CODE_GRAPH_READ_QUERY_DEFINITIONS)['worker.codeGraph.languages.validate'];
+      'worker.codeGraph.buildQueue.get': (typeof WORKER_CODE_GRAPH_QUERY_DEFINITIONS)['worker.codeGraph.buildQueue.get'];
+      'worker.terminal.list': (typeof WORKER_TERMINAL_QUERY_DEFINITIONS)['worker.terminal.list'];
+    } & typeof WORKER_TERMINAL_PROFILE_QUERY_DEFINITIONS &
+    typeof WORKER_OPERATION_RECEIPT_QUERY_DEFINITIONS &
+    typeof WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS & {
+      'worker.pipeline.execution.get': (typeof WORKER_PIPELINE_QUERY_DEFINITIONS)['worker.pipeline.execution.get'];
+      'worker.pipeline.execution.list': (typeof WORKER_PIPELINE_QUERY_DEFINITIONS)['worker.pipeline.execution.list'];
+      'worker.script.execution.get': (typeof WORKER_SCRIPT_QUERY_DEFINITIONS)['worker.script.execution.get'];
+      'worker.script.execution.list': (typeof WORKER_SCRIPT_QUERY_DEFINITIONS)['worker.script.execution.list'];
+      'worker.script.execution.groupMembers': (typeof WORKER_SCRIPT_QUERY_DEFINITIONS)['worker.script.execution.groupMembers'];
+      'core.script.definition.list': (typeof CORE_SCRIPT_DEFINITION_QUERIES)['core.script.definition.list'];
+      'core.script.definition.get': (typeof CORE_SCRIPT_DEFINITION_QUERIES)['core.script.definition.get'];
+      'core.pullRequest.get': (typeof CORE_PULL_REQUEST_QUERY_DEFINITIONS)['core.pullRequest.get'];
+      'core.pullRequest.list': (typeof CORE_PULL_REQUEST_QUERY_DEFINITIONS)['core.pullRequest.list'];
+      'core.pullRequest.mergeQueue.get': (typeof CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS)['core.pullRequest.mergeQueue.get'];
+    } & typeof OPERATION_QUERY_DEFINITIONS &
+    typeof PIPELINE_PROJECT_QUERY_DEFINITIONS &
+    typeof PIPELINE_DEFINITION_QUERY_DEFINITIONS &
+    typeof CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS &
+    typeof PIPELINE_PACKAGE_QUERY_DEFINITIONS &
+    typeof PIPELINE_PREFERENCE_QUERY_DEFINITIONS &
+    typeof CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS &
+    typeof CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS & {
+      'core.chat.snapshot.get': (typeof CORE_QUERY_DEFINITIONS)['core.chat.snapshot.get'];
+      'core.chat.list': (typeof CORE_QUERY_DEFINITIONS)['core.chat.list'];
+      'core.workspace.list': (typeof CORE_QUERY_DEFINITIONS)['core.workspace.list'];
+      'core.workspace.get': (typeof CORE_QUERY_DEFINITIONS)['core.workspace.get'];
+    } & typeof CORE_WORKSPACE_DRIFT_QUERY_DEFINITIONS & {
+      'core.workspace.sharedMultiRepo.getCreation': (typeof CORE_SHARED_MULTI_REPO_QUERIES)['core.workspace.sharedMultiRepo.getCreation'];
+      'core.workspace.sharedMultiRepo.listCreations': (typeof CORE_SHARED_MULTI_REPO_QUERIES)['core.workspace.sharedMultiRepo.listCreations'];
+    } & typeof CORE_WORKSPACE_SPLIT_TEMPORARY_PREVIEW_QUERY_DEFINITIONS &
+    typeof CORE_WORKSPACE_EXISTING_WORKTREE_JOIN_OPTIONS_QUERY_DEFINITIONS &
+    typeof CORE_WORKSPACE_ADHOC_JOIN_OPTIONS_QUERY_DEFINITIONS &
+    typeof CORE_WORKSPACE_PERSONAL_UPGRADE_QUERY_DEFINITIONS &
+    typeof CORE_COWORK_FOLDER_QUERIES &
+    typeof CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS & {
+      'core.worktree.list': (typeof CORE_QUERY_DEFINITIONS)['core.worktree.list'];
+      'core.worktree.get': (typeof CORE_QUERY_DEFINITIONS)['core.worktree.get'];
+      'core.summary.get': (typeof CORE_QUERY_DEFINITIONS)['core.summary.get'];
+    } & typeof CORE_WORKTREE_READ_QUERY_DEFINITIONS &
+    typeof CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS &
+    typeof CORE_WORKTREE_RECOVERY_QUERIES &
+    typeof CORE_WORK_ENTRY_QUERY_DEFINITIONS &
+    typeof CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS &
+    typeof CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS &
+    typeof CORE_SESSION_SNAPSHOT_QUERIES & {
+      'core.plan.detected.list': (typeof CORE_PLAN_QUERY_DEFINITIONS)['core.plan.detected.list'];
+      'core.plan.list': (typeof CORE_PLAN_QUERY_DEFINITIONS)['core.plan.list'];
+      'core.plan.get': (typeof CORE_PLAN_QUERY_DEFINITIONS)['core.plan.get'];
+      'core.memory.snapshot.list': (typeof CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS)['core.memory.snapshot.list'];
+    } & typeof CORE_PLAN_FILE_QUERY_DEFINITIONS &
+    typeof CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS &
+    typeof CORE_MEMORY_ORG_FEEDBACK_QUERY_DEFINITIONS &
+    typeof CORE_MEMORY_CONSOLIDATION_QUERY_DEFINITIONS &
+    typeof CORE_APPROVAL_PENDING_QUERY_DEFINITIONS &
+    typeof CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS &
+    typeof CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS &
+    typeof CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS & {
+      'core.memory.import.sources.list': (typeof CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS)['core.memory.import.sources.list'];
+      'core.workspace.instructions.get': (typeof CORE_WORKSPACE_INSTRUCTIONS_QUERIES)['core.workspace.instructions.get'];
+      'core.initiatedWork.source.get': (typeof CORE_INITIATED_WORK_SOURCE_QUERIES)['core.initiatedWork.source.get'];
+      'core.initiatedWork.source.list': (typeof CORE_INITIATED_WORK_SOURCE_QUERIES)['core.initiatedWork.source.list'];
+    } & typeof CORE_HOOK_RUN_QUERY_DEFINITIONS & {
+      'core.review.get': (typeof CORE_REVIEW_QUERY_DEFINITIONS)['core.review.get'];
+    } & typeof ANNOTATION_QUERY_DEFINITIONS & {
+      'core.archive.container.list': (typeof CORE_ARCHIVE_QUERY_DEFINITIONS)['core.archive.container.list'];
+      'core.archive.chat.get': (typeof CORE_ARCHIVE_QUERY_DEFINITIONS)['core.archive.chat.get'];
+    } & typeof CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS &
+    typeof CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS &
+    typeof CORE_ARCHIVE_PULL_REQUEST_QUERY_DEFINITIONS & {
+      'core.execution.status.get': (typeof CORE_EXECUTION_QUERIES)['core.execution.status.get'];
+    };
+  instructions: typeof WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_SYNC_WRITE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_COMMIT_PUSH_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS &
+    typeof CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS &
+    typeof CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS &
+    typeof CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS & {
+      'core.integration.sourceRepository.star': (typeof CORE_INTEGRATION_INSTRUCTIONS)['core.integration.sourceRepository.star'];
+      'core.integration.credential.validate': (typeof CORE_INTEGRATION_INSTRUCTIONS)['core.integration.credential.validate'];
+      'core.integration.cloudAccount.provision': (typeof CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS)['core.integration.cloudAccount.provision'];
+      'core.integration.cloudAccount.signIn.step': (typeof CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS)['core.integration.cloudAccount.signIn.step'];
+    } & typeof CORE_TRANSPORT_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS &
+    // The record lifecycle spread below replaces these parts' create, kill,
+    // release and restore, so the type drops them here as the spread does.
+    Omit<
+      typeof WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
+      keyof typeof WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS
+    > &
+    Omit<
+      typeof WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS,
+      keyof typeof WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS
+    > &
+    typeof WORKER_OPERATION_RECEIPT_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_TERMINAL_RECORD_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS &
+    typeof ANNOTATION_INSTRUCTION_DEFINITIONS &
+    typeof CORE_ARCHIVE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_ARCHIVE_COMMAND_INSTRUCTION_DEFINITIONS &
+    Pick<
+      typeof CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+      'core.worktree.archive' | 'core.worktree.delete'
+    > &
+    typeof CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_ARCHIVE_STORAGE_INSTRUCTION_DEFINITIONS & {
+      'core.review.create': (typeof CORE_REVIEW_INSTRUCTION_DEFINITIONS)['core.review.create'];
+      'core.review.view.setOpen': (typeof CORE_REVIEW_INSTRUCTION_DEFINITIONS)['core.review.view.setOpen'];
+      'core.review.arm': (typeof CORE_REVIEW_INSTRUCTION_DEFINITIONS)['core.review.arm'];
+      'core.review.comment.upsert': (typeof CORE_REVIEW_INSTRUCTION_DEFINITIONS)['core.review.comment.upsert'];
+      'core.review.comment.reply': (typeof CORE_REVIEW_INSTRUCTION_DEFINITIONS)['core.review.comment.reply'];
+    } & typeof CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS & {
+      'core.plan.detected.scan': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.detected.scan'];
+      'core.plan.detected.update': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.detected.update'];
+    } & typeof CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS & {
+      'core.plan.create': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.create'];
+      'core.plan.update': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.update'];
+      'core.plan.delete': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.delete'];
+      'core.plan.import': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.import'];
+      'core.plan.diagram.generate': (typeof CORE_PLAN_INSTRUCTION_DEFINITIONS)['core.plan.diagram.generate'];
+    } & typeof CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS &
+    typeof CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS &
+    typeof CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS & {
+      'core.memory.snapshot.restore': (typeof CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS)['core.memory.snapshot.restore'];
+      'core.memory.import.external': (typeof CORE_MEMORY_MAINTENANCE_INSTRUCTION_DEFINITIONS)['core.memory.import.external'];
+    } & typeof CORE_MEMORY_IMPORT_AUTOMATIC_INSTRUCTION_DEFINITIONS & {
+      'core.worktree.hooks.setPaused': (typeof CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS)['core.worktree.hooks.setPaused'];
+      'core.worktree.branch.rename': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.worktree.branch.rename'];
+    } & typeof CORE_WORKTREE_SETUP_INSTRUCTIONS &
+    typeof CORE_WORKTREE_REPO_MEMBERSHIP_INSTRUCTIONS &
+    typeof CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS & {
+      'core.workspace.hooks.update': (typeof CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS)['core.workspace.hooks.update'];
+      'core.worktree.update': (typeof CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS)['core.worktree.update'];
+      'core.worktree.reorder': (typeof CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS)['core.worktree.reorder'];
+      'core.worktree.pipelineResults.markSeen': (typeof CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS)['core.worktree.pipelineResults.markSeen'];
+      'core.workspace.retention.update': (typeof CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS)['core.workspace.retention.update'];
+    } & typeof CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS & {
+      'core.workspace.update': (typeof CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS)['core.workspace.update'];
+      'core.workspace.reorder': (typeof CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS)['core.workspace.reorder'];
+      'core.workspace.planDetection.update': (typeof CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS)['core.workspace.planDetection.update'];
+      'core.workspace.privateMemory.update': (typeof CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS)['core.workspace.privateMemory.update'];
+      'core.workspace.repository.remove': (typeof CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS)['core.workspace.repository.remove'];
+      'core.workspace.type.convert': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.type.convert'];
+      'core.workspace.composition.promote': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.composition.promote'];
+      'core.workspace.sourceChanges.apply': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.sourceChanges.apply'];
+      'core.workspace.sourceRepo.initialize': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.sourceRepo.initialize'];
+      'core.workspace.composition.combine': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.composition.combine'];
+      'core.workspace.composition.retry': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.composition.retry'];
+      'core.workspace.composition.split': (typeof CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS)['core.workspace.composition.split'];
+      'core.workspace.import': (typeof CORE_WORKSPACE_IMPORT_INSTRUCTION_DEFINITIONS)['core.workspace.import'];
+      'worker.codeGraph.build': (typeof WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS)['worker.codeGraph.build'];
+      'worker.codeGraph.builds.cancel': (typeof WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS)['worker.codeGraph.builds.cancel'];
+      'worker.pipeline.execution.start': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.execution.start'];
+      'worker.pipeline.execution.cancel': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.execution.cancel'];
+      'worker.pipeline.execution.resume': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.execution.resume'];
+      'worker.pipeline.execution.retry': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.execution.retry'];
+      'worker.pipeline.matrixJob.retry': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.matrixJob.retry'];
+      'worker.pipeline.matrixVariant.cancel': (typeof WORKER_PIPELINE_INSTRUCTION_DEFINITIONS)['worker.pipeline.matrixVariant.cancel'];
+      'worker.codeGraph.buildQueue.update': (typeof WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS)['worker.codeGraph.buildQueue.update'];
+      'worker.codeGraph.build.cancel': (typeof WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS)['worker.codeGraph.build.cancel'];
+      'worker.script.execute': (typeof WORKER_SCRIPT_INSTRUCTION_DEFINITIONS)['worker.script.execute'];
+      'worker.script.execution.cancel': (typeof WORKER_SCRIPT_INSTRUCTION_DEFINITIONS)['worker.script.execution.cancel'];
+      'worker.script.execution.clear': (typeof WORKER_SCRIPT_INSTRUCTION_DEFINITIONS)['worker.script.execution.clear'];
+      'worker.script.execution.stop': (typeof WORKER_SCRIPT_INSTRUCTION_DEFINITIONS)['worker.script.execution.stop'];
+      'core.script.definition.upsert': (typeof CORE_SCRIPT_DEFINITION_INSTRUCTIONS)['core.script.definition.upsert'];
+      'core.script.definition.delete': (typeof CORE_SCRIPT_DEFINITION_INSTRUCTIONS)['core.script.definition.delete'];
+      'core.pullRequest.create': (typeof CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS)['core.pullRequest.create'];
+      'core.pullRequest.update': (typeof CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS)['core.pullRequest.update'];
+    } & typeof OPERATION_INSTRUCTION_DEFINITIONS &
+    typeof PIPELINE_PROJECT_INSTRUCTION_DEFINITIONS & {
+      'core.pipeline.definition.upsert': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.upsert'];
+      'core.pipeline.definition.delete': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.delete'];
+      'core.pipeline.definition.duplicate': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.duplicate'];
+      'core.pipeline.definition.setEnabled': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.setEnabled'];
+      'core.pipeline.definition.remote.set': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.remote.set'];
+      'core.pipeline.definition.remote.clear': (typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS)['core.pipeline.definition.remote.clear'];
+    } & typeof PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS &
+    typeof PIPELINE_PREFERENCE_INSTRUCTION_DEFINITIONS & {
+      'core.config.document.update': (typeof CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS)['core.config.document.update'];
+      'core.config.document.migrateNotificationOffer': (typeof CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS)['core.config.document.migrateNotificationOffer'];
+    } & typeof CORE_SUMMARY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS &
+    typeof CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS &
+    Pick<
+      typeof CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+      'core.workspace.delete'
+    > &
+    typeof CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS;
+};
+
+export const ELECTRON_DAEMON_BASE_STREAMS: LanesBaseStreams = {
   // File-tree watch route on macOS, Linux and Windows (CAN-3166, CAN-9905).
   'worker.filesystem.watch':
     WORKER_STREAM_DEFINITIONS['worker.filesystem.watch'],
@@ -819,16 +1221,20 @@ export const ELECTRON_DAEMON_BASE_STREAMS = {
   ...CORE_CONFIG_TELEMETRY_SYNC_STREAM_DEFINITIONS,
   // CAN-9911: the daemon's MCP proxy host requests to main's listener.
   ...CORE_CATALOG_MCP_PROXY_HOST_STREAM_DEFINITIONS,
+  ...CORE_CATALOG_COLLECTION_RECEIPT_STREAM_DEFINITIONS,
   // The daemon's execution status for the resource monitor (CAN-5690);
   // a daemon without it refuses the stream and the monitor goes on alone.
   'core.execution.status.events':
     CORE_EXECUTION_STREAMS['core.execution.status.events'],
   // Workspace navigation context change events (CAN-9912).
   ...CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
+  // Foreign activity projection change events (CAN-9912 L6).
+  ...CORE_WORKSPACE_FOREIGN_ACTIVITY_STREAM_DEFINITIONS,
   ...CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS,
   // Shared-run comment events main relays to its windows (CAN-10301 A2).
   ...CORE_PUBLICATION_COMMENT_STREAM_DEFINITIONS,
   // Shared-plan update events main relays to its windows (CAN-9910).
+  ...CORE_PLAN_FILE_STREAM_DEFINITIONS,
   ...CORE_PLAN_SHARE_STREAM_DEFINITIONS,
   // Skill share nudge changes for main's mirror (CAN-9911).
   ...CORE_CATALOG_SKILL_SHARE_NUDGE_STREAM_DEFINITIONS,
@@ -836,6 +1242,8 @@ export const ELECTRON_DAEMON_BASE_STREAMS = {
   ...CORE_CATALOG_SKILL_SUGGESTION_STREAM_DEFINITIONS,
   // CAN-9911: skill host responder callback stream.
   ...CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS,
+  // CAN-9912 L6: personal-upgrade host responder callback stream.
+  ...CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_STREAM_DEFINITIONS,
   // Eligible local window workflows without model steps (CAN-5086).
   'worker.pipeline.execution.events':
     WORKER_PIPELINE_STREAM_DEFINITIONS['worker.pipeline.execution.events'],
@@ -860,6 +1268,8 @@ export const ELECTRON_DAEMON_BASE_STREAMS = {
   ...CORE_OLLAMA_STREAM_DEFINITIONS,
   // The AI Gateway model catalog's state changes (CAN-9909).
   ...CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
+  // CAN-10598 G-2b: which AI gateway key family a write committed to.
+  ...CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS,
   // Native provider auth state (CAN-9909 A3).
   ...CORE_PROVIDER_AUTH_STREAM_DEFINITIONS,
   // Delegation activity and lifetime change streams (CAN-3166).
@@ -870,6 +1280,8 @@ export const ELECTRON_DAEMON_BASE_STREAMS = {
   ...CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
   // CAN-10119: a live-share viewer's comment events.
   ...CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS,
+  // CAN-10172: a live-share viewer's chat changes where the daemon hosts chats.
+  ...CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS,
   // Live started/output/complete events for daemon hook runs (CAN-3166).
   ...CORE_HOOK_RUN_STREAM_DEFINITIONS,
   // CAN-9910 advwatch S2: core-daemon watcher store live admission stream.
@@ -878,21 +1290,81 @@ export const ELECTRON_DAEMON_BASE_STREAMS = {
   ...COST_INDEX_STREAM_DEFINITIONS,
   // The Agent Ledger host channel (CAN-9905 LG-3a).
   ...LEDGER_HOST_STREAM_DEFINITIONS,
+  // The installed-item uninstall's host channel (CAN-9911 L5).
+  ...CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS,
   // Reference repository status on core-daemon (CAN-9912).
   ...CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
+  // The audit events feed core-daemon serves from main's published changes (CAN-9905).
+  ...CORE_OBSERVABILITY_STREAMS,
 };
+/**
+ * Explicit type of ELECTRON_DAEMON_BASE_STREAMS.
+ * Declaration emit names these parts instead of serializing the inferred
+ * literal, which outgrew the compiler's limit (TS7056). Add every new key or
+ * spread to both.
+ */
+export type LanesBaseStreams = {
+  'worker.filesystem.watch': (typeof WORKER_STREAM_DEFINITIONS)['worker.filesystem.watch'];
+  'core.runtime.events': (typeof CORE_TRANSPORT_STREAM_DEFINITIONS)['core.runtime.events'];
+  'core.events.subscribe': (typeof CORE_TRANSPORT_STREAM_DEFINITIONS)['core.events.subscribe'];
+} & typeof WORKER_TERMINAL_STREAM_DEFINITIONS &
+  typeof WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS &
+  typeof WORKER_SCRIPT_STREAM_DEFINITIONS &
+  typeof CORE_FEATURE_FLAG_STREAM_DEFINITIONS &
+  typeof CORE_FEATURE_FLAG_LABS_STREAM_DEFINITIONS &
+  typeof CORE_NOTIFICATION_STREAM_DEFINITIONS &
+  typeof CORE_CONFIG_TELEMETRY_SYNC_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_MCP_PROXY_HOST_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_COLLECTION_RECEIPT_STREAM_DEFINITIONS & {
+    'core.execution.status.events': (typeof CORE_EXECUTION_STREAMS)['core.execution.status.events'];
+  } & typeof CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS &
+  typeof CORE_WORKSPACE_FOREIGN_ACTIVITY_STREAM_DEFINITIONS &
+  typeof CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS &
+  typeof CORE_PUBLICATION_COMMENT_STREAM_DEFINITIONS &
+  typeof CORE_PLAN_FILE_STREAM_DEFINITIONS &
+  typeof CORE_PLAN_SHARE_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_SKILL_SHARE_NUDGE_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_SKILL_SUGGESTION_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS &
+  typeof CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_STREAM_DEFINITIONS & {
+    'worker.pipeline.execution.events': (typeof WORKER_PIPELINE_STREAM_DEFINITIONS)['worker.pipeline.execution.events'];
+    'worker.codeGraph.buildQueue.events': (typeof WORKER_CODE_GRAPH_STREAM_DEFINITIONS)['worker.codeGraph.buildQueue.events'];
+    'worker.codeGraph.events': (typeof WORKER_CODE_GRAPH_STREAM_DEFINITIONS)['worker.codeGraph.events'];
+  } & typeof OPERATION_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_PLUGIN_READ_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_PLUGIN_MARKETPLACE_PROGRESS_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS &
+  typeof ANTIGRAVITY_RUNTIME_STREAM_DEFINITIONS &
+  typeof CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS &
+  typeof CORE_OLLAMA_STREAM_DEFINITIONS &
+  typeof CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS &
+  typeof CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS &
+  typeof CORE_PROVIDER_AUTH_STREAM_DEFINITIONS &
+  typeof CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS &
+  typeof CORE_APPROVAL_PENDING_STREAM_DEFINITIONS &
+  typeof CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS &
+  typeof CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS &
+  typeof CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS &
+  typeof CORE_HOOK_RUN_STREAM_DEFINITIONS &
+  typeof CORE_WATCHER_STORE_STREAM_DEFINITIONS &
+  typeof COST_INDEX_STREAM_DEFINITIONS &
+  typeof LEDGER_HOST_STREAM_DEFINITIONS &
+  typeof CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS &
+  typeof CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS &
+  typeof CORE_OBSERVABILITY_STREAMS;
 
 // Runtime read query definitions (Lane 1, CAN-9905).
 // Workspace item/context, cost, observability, bot-registry, and delegation
 // query definitions, composed through a named type so the client's definition
 // type stays within what the compiler serializes (TS7056).
-export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
+export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES: LanesRuntimeReads = {
   // Code-workspace attachment reads and workspace context snapshot (CAN-9912).
   'core.workspace.item.get':
     CORE_WORKSPACE_ITEM_QUERIES['core.workspace.item.get'],
   'core.workspace.item.list':
     CORE_WORKSPACE_ITEM_QUERIES['core.workspace.item.list'],
   ...CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
+  ...CORE_WORKSPACE_FOREIGN_ACTIVITY_QUERY_DEFINITIONS,
   ...CORE_ORG_PROJECT_CATALOG_QUERY_DEFINITIONS,
   ...CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS,
   ...CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
@@ -901,10 +1373,14 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
   // The Slack interest block list, the daemon its one writer (CAN-9910).
   ...CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
   ...CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS,
+  // Cowork (chat project) instructions and template share reads (CAN-9912 L6).
+  ...CORE_COWORK_CHAT_PROJECT_QUERY_DEFINITIONS,
   // The deep-link landing's share read (CAN-9913 L7).
   ...CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
   // The external project import's provider presence probe (CAN-9912 L6).
   ...CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
+  // Chunked workspace document/media preview bytes read (CAN-9912 L6).
+  ...WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS,
   // The Create shared project preview, main's peer session only (CAN-9912 L6).
   'core.workspace.sharedMultiRepo.prepare':
     CORE_SHARED_MULTI_REPO_QUERIES['core.workspace.sharedMultiRepo.prepare'],
@@ -920,6 +1396,15 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
   // The bundled GitHub CLI status, main's peer session only (CAN-9912 L6).
   'core.integration.githubCli.status.read':
     CORE_INTEGRATION_QUERIES['core.integration.githubCli.status.read'],
+  // The integration connection and resource reads (CAN-9907 L0).
+  'core.integration.get': CORE_INTEGRATION_QUERIES['core.integration.get'],
+  'core.integration.list': CORE_INTEGRATION_QUERIES['core.integration.list'],
+  'core.integration.resource.list':
+    CORE_INTEGRATION_QUERIES['core.integration.resource.list'],
+  'core.integration.resource.get':
+    CORE_INTEGRATION_QUERIES['core.integration.resource.get'],
+  // The Linear reference-preview scope, on the same peer session (CAN-9912 L6).
+  ...CORE_INTEGRATION_LINEAR_PREVIEW_SCOPE_QUERY_DEFINITIONS,
   // The daemon's feature flag snapshot, which main mirrors and relays (CAN-9905).
   ...CORE_FEATURE_FLAG_QUERY_DEFINITIONS,
   ...CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS,
@@ -959,6 +1444,9 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
     CORE_QUERY_DEFINITIONS['core.config.usageDataPolicy.get'],
   // CAN-9913: Personal AI gateway per-computer opt-outs on main's proven peer.
   ...CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS,
+  // CAN-10598 G-2b: AI gateway key custody reads; sent only while the
+  // owned-custody const is on.
+  ...CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS,
   // Bot registry and monitor reads served by core-daemon (CAN-9910).
   'core.bots.list': BOT_QUERY_DEFINITIONS['core.bots.list'],
   'core.bots.get': BOT_QUERY_DEFINITIONS['core.bots.get'],
@@ -976,9 +1464,85 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
   ...CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS,
   // The legacy PR split map read; main stays its writer (CAN-9912 L6 row 21).
   ...CORE_PULL_REQUEST_SPLIT_MAP_QUERY_DEFINITIONS,
+  // PR split workflow lock-state read, proven peer only (CAN-9912 L6).
+  ...CORE_PULL_REQUEST_SPLIT_WORKFLOW_QUERY_DEFINITIONS,
+  // Account proxy session attribution read (CAN-9912 L6 row 33).
+  ...CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_QUERY_DEFINITIONS,
+  ...ACCOUNT_PROXY_DESKTOP_QUERY_DEFINITIONS,
+  // Live read-only worktree PR status (CAN-9912 L6 row 16, github:get-pr-state).
+  ...CORE_PULL_REQUEST_WORKTREE_STATUS_QUERY_DEFINITIONS,
+  // Read-only worktree removal source admission (CAN-9912 L6 row 67).
+  ...CORE_WORKTREE_REMOVAL_ADMISSION_QUERY_DEFINITIONS,
   // The external project imports ledger read, core-daemon's alone (CAN-9912 L6).
   ...CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_QUERY_DEFINITIONS,
 };
+/**
+ * Explicit type of ELECTRON_DAEMON_RUNTIME_READS_QUERIES.
+ * Declaration emit names these parts instead of serializing the inferred
+ * literal, which outgrew the compiler's limit (TS7056). Add every new key or
+ * spread to both.
+ */
+export type LanesRuntimeReads = {
+  'core.workspace.item.get': (typeof CORE_WORKSPACE_ITEM_QUERIES)['core.workspace.item.get'];
+  'core.workspace.item.list': (typeof CORE_WORKSPACE_ITEM_QUERIES)['core.workspace.item.list'];
+} & typeof CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS &
+  typeof CORE_WORKSPACE_FOREIGN_ACTIVITY_QUERY_DEFINITIONS &
+  typeof CORE_ORG_PROJECT_CATALOG_QUERY_DEFINITIONS &
+  typeof CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS &
+  typeof CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS &
+  typeof CORE_SLACK_INTEREST_TERMS_QUERY_DEFINITIONS &
+  typeof CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS &
+  typeof CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS &
+  typeof CORE_COWORK_CHAT_PROJECT_QUERY_DEFINITIONS &
+  typeof CORE_SHARE_RESOLVE_QUERY_DEFINITIONS &
+  typeof CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS &
+  typeof WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS & {
+    'core.workspace.sharedMultiRepo.prepare': (typeof CORE_SHARED_MULTI_REPO_QUERIES)['core.workspace.sharedMultiRepo.prepare'];
+  } & typeof CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS &
+  typeof CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS &
+  typeof CORE_INTEGRATION_LINEAR_CREDENTIAL_PRESENCE_QUERY_DEFINITIONS &
+  typeof CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS & {
+    'core.integration.githubCli.status.read': (typeof CORE_INTEGRATION_QUERIES)['core.integration.githubCli.status.read'];
+    'core.integration.get': (typeof CORE_INTEGRATION_QUERIES)['core.integration.get'];
+    'core.integration.list': (typeof CORE_INTEGRATION_QUERIES)['core.integration.list'];
+    'core.integration.resource.list': (typeof CORE_INTEGRATION_QUERIES)['core.integration.resource.list'];
+    'core.integration.resource.get': (typeof CORE_INTEGRATION_QUERIES)['core.integration.resource.get'];
+  } & typeof CORE_INTEGRATION_LINEAR_PREVIEW_SCOPE_QUERY_DEFINITIONS &
+  typeof CORE_FEATURE_FLAG_QUERY_DEFINITIONS &
+  typeof CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS &
+  typeof CORE_NOTIFICATION_QUERY_DEFINITIONS &
+  typeof CORE_FEEDBACK_QUERY_DEFINITIONS & {
+    'core.cost.scope.get': (typeof CORE_QUERY_DEFINITIONS)['core.cost.scope.get'];
+    'core.cost.chat.get': (typeof CORE_QUERY_DEFINITIONS)['core.cost.chat.get'];
+    'core.cost.pipelineRun.get': (typeof CORE_QUERY_DEFINITIONS)['core.cost.pipelineRun.get'];
+  } & typeof COST_INDEX_QUERY_DEFINITIONS &
+  typeof LEDGER_STORE_QUERY_DEFINITIONS &
+  typeof LEDGER_QUERY_DEFINITIONS &
+  typeof LEDGER_LIFECYCLE_QUERY_DEFINITIONS &
+  typeof LEDGER_BOOKKEEPING_QUERY_DEFINITIONS &
+  typeof LEDGER_FEED_QUERY_DEFINITIONS & {
+    'core.observability.audit.list': (typeof CORE_QUERY_DEFINITIONS)['core.observability.audit.list'];
+    'core.observability.audit.transcript.get': (typeof CORE_QUERY_DEFINITIONS)['core.observability.audit.transcript.get'];
+    'core.observability.usage.query': (typeof CORE_QUERY_DEFINITIONS)['core.observability.usage.query'];
+    'core.observability.summary.get': (typeof CORE_QUERY_DEFINITIONS)['core.observability.summary.get'];
+    'core.config.usageDataPolicy.get': (typeof CORE_QUERY_DEFINITIONS)['core.config.usageDataPolicy.get'];
+  } & typeof CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS &
+  typeof CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS & {
+    'core.bots.list': (typeof BOT_QUERY_DEFINITIONS)['core.bots.list'];
+    'core.bots.get': (typeof BOT_QUERY_DEFINITIONS)['core.bots.get'];
+    'core.bots.monitors.list': (typeof BOT_QUERY_DEFINITIONS)['core.bots.monitors.list'];
+    'core.bots.archive.progress': (typeof BOT_QUERY_DEFINITIONS)['core.bots.archive.progress'];
+  } & typeof CORE_MANAGED_DELEGATION_READ_QUERY_DEFINITIONS &
+  typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS & {
+    'core.terminal.settings.get': (typeof CORE_TERMINAL_SETTINGS_QUERIES)['core.terminal.settings.get'];
+  } & typeof CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS &
+  typeof CORE_PULL_REQUEST_SPLIT_MAP_QUERY_DEFINITIONS &
+  typeof CORE_PULL_REQUEST_SPLIT_WORKFLOW_QUERY_DEFINITIONS &
+  typeof CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_QUERY_DEFINITIONS &
+  typeof ACCOUNT_PROXY_DESKTOP_QUERY_DEFINITIONS &
+  typeof CORE_PULL_REQUEST_WORKTREE_STATUS_QUERY_DEFINITIONS &
+  typeof CORE_WORKTREE_REMOVAL_ADMISSION_QUERY_DEFINITIONS &
+  typeof CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_QUERY_DEFINITIONS;
 
 // Chat definitions (Lane 2, CAN-9908).
 /**
@@ -1009,6 +1573,8 @@ export const ELECTRON_DAEMON_CHAT_READ_QUERIES = {
   'core.chat.locate': CORE_QUERY_DEFINITIONS['core.chat.locate'],
   'core.chat.archives.list': CORE_QUERY_DEFINITIONS['core.chat.archives.list'],
   'core.chat.archive.get': CORE_QUERY_DEFINITIONS['core.chat.archive.get'],
+  // CAN-6995: legacy standalone archives, migrated by the daemon on read.
+  ...CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS,
   // CAN-9199 B2-A: the daemon chat host's queue snapshot read.
   'core.chat.queue.snapshot.get':
     CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
@@ -1027,6 +1593,10 @@ export const ELECTRON_DAEMON_CHAT_READ_QUERIES = {
  * stays within what the compiler serializes (TS7056).
  */
 export const ELECTRON_DAEMON_CHAT_INSTRUCTIONS = {
+  // CAN-6995 (rulings 2a-1..3): a project bundle's chats, copied by the daemon.
+  ...CORE_CHAT_BUNDLE_INSTRUCTION_DEFINITIONS,
+  // CAN-6995 (push 12 item 4c): terminal transcript imports, daemon-merged.
+  ...CORE_CHAT_TERMINAL_TRANSCRIPT_INSTRUCTION_DEFINITIONS,
   // CAN-9908 / CAN-9199 L2 T1: the chat transfer delete, Cloud only.
   'core.chat.transfer.delete':
     CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS['core.chat.transfer.delete'],
@@ -1085,6 +1655,32 @@ export const ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS = {
   // CAN-9199 L2-2: bots:decision-override (daemon-chat-bot-decision-route.ts).
   'core.chat.botDecision.override':
     CORE_INSTRUCTION_DEFINITIONS['core.chat.botDecision.override'],
+  // CAN-9909 Z-ING-b: Electron main's host turn pauses (daemon-chat-ingest-route.ts).
+  'core.chat.turnPause.commit':
+    CORE_CHAT_INGEST_INSTRUCTION_DEFINITIONS['core.chat.turnPause.commit'],
+  // CAN-9905: claude-terminal:launch (daemon-claude-terminal-launch-route.ts).
+  'core.terminal.claude.launch':
+    CORE_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch'],
+  'core.terminal.claude.launch.settle':
+    CORE_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch.settle'],
+  // CAN-9905: daemon-owned Claude terminal sessions and their forwarded hooks
+  // (daemon-claude-terminal-hook-route.ts).
+  'core.terminal.claude.session.open':
+    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
+      'core.terminal.claude.session.open'
+    ],
+  'core.terminal.claude.session.update':
+    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
+      'core.terminal.claude.session.update'
+    ],
+  'core.terminal.claude.session.close':
+    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
+      'core.terminal.claude.session.close'
+    ],
+  'core.terminal.claude.hook':
+    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
+      'core.terminal.claude.hook'
+    ],
 };
 /**
  * CAN-9199 S27a: the chat scope flush and deletion fence ChatStateService
@@ -1093,6 +1689,10 @@ export const ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS = {
  * client's definition type stays within what the compiler serializes (TS7056).
  */
 export const ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS = {
+  'core.chat.scope.capture':
+    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.capture'],
+  'core.chat.scope.import':
+    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.import'],
   'core.chat.scope.flush':
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.flush'],
   'core.chat.scope.deletion.begin':
@@ -1113,8 +1713,10 @@ export const ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS = {
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.split'],
   'core.chat.scope.split.undo':
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.split.undo'],
-  'core.chat.scope.capture':
-    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.capture'],
+  // CAN-6995: the workflow assistant Library archive when main does not
+  // compose its own chat state service.
+  'core.chat.scope.workflowArchive':
+    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.workflowArchive'],
 };
 
 // Delegation control instruction definitions (Lane 3, CAN-9909).
@@ -1127,8 +1729,12 @@ export const ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS = {
   ...CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
   ...CORE_MANAGED_DELEGATION_CONTROL_EXTENSION_INSTRUCTION_DEFINITIONS,
   ...WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
+  // Electron main's usage-limited chats registry (CAN-9909).
+  ...CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS,
+  ...CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS,
   // Electron main's Codex reconstruction seed publishes (CAN-9909 P4a).
   ...CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
+  ...CORE_CODEX_SPEED_INSTRUCTIONS,
   // Electron main's Claude worker runtime folders (CAN-9909 W-a1').
   ...CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
   // Electron main's delegated command output spools (CAN-9909).
@@ -1155,6 +1761,7 @@ export const ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS = {
       CORE_MEMORY_QUERY_DEFINITIONS['core.memory.scopes.list'],
   },
   instructions: {
+    ...CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
     ...CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
     'core.memory.entry.append':
       CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.entry.append'],
@@ -1184,7 +1791,7 @@ export const ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS = {
 // Catalog source, shared/read plugin, MCP harness/curated/removal/recommended,
 // and agent-definitions query definitions composed through a named type so the
 // base object's inferred type stays within what the compiler serializes (TS7056).
-export const ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES = {
+export const ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES: LanesCatalogQueries = {
   // Org shared connections reads, relayed by the daemon (CAN-9911).
   ...CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS,
   // A shared chat's comments and seen marker (CAN-10301 A2).
@@ -1257,14 +1864,18 @@ export const ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES = {
   // Local Agent definitions on core-daemon (CAN-3166).
   ...ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS,
   ...CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
+  ...CORE_CODEX_SPEED_QUERIES,
   // The local Ollama server's state and connection probe (CAN-9909 P1).
   ...CORE_OLLAMA_QUERY_DEFINITIONS,
   // Native provider auth state (CAN-9909 A3).
   ...CORE_PROVIDER_AUTH_QUERY_DEFINITIONS,
   // The Cursor connection's core-owned status (CAN-9909).
   ...CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS,
+  ...CORE_CATALOG_INSTALLED_ITEM_QUERIES,
+  ...CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
   // CAN-9911 S12: daemon-served MCP account read queries (get, list, tools.listUpstream).
   ...CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
+  ...CORE_MCP_MANAGEMENT_QUERY_DEFINITIONS,
   // The managed OpenCode connection's status (CAN-9909).
   ...CORE_OPENCODE_QUERY_DEFINITIONS,
   // Speech recognition and voice synthesis model status reads (CAN-9909).
@@ -1281,9 +1892,68 @@ export const ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES = {
   // CAN-9905: telemetry sync status and PR reconcile reads on main's proven peer.
   ...CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS,
 };
-// Catalog/MCP/PR/bot/workspace-item instruction definitions composed through a
-// named type so the base object's inferred type stays serializable (TS7056).
-export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
+/**
+ * Explicit type of ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES.
+ * Declaration emit names these parts instead of serializing the inferred
+ * literal, which outgrew the compiler's limit (TS7056). Add every new key or
+ * spread to both.
+ */
+export type LanesCatalogQueries =
+  typeof CORE_INTEGRATION_SHARED_CONNECTION_QUERY_DEFINITIONS &
+    typeof CORE_PUBLICATION_COMMENT_QUERY_DEFINITIONS &
+    typeof WORKER_MARKETPLACE_SCAN_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SOURCE_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS & {
+      'core.catalog.snapshot.get': (typeof CORE_CATALOG_QUERY_DEFINITIONS)['core.catalog.snapshot.get'];
+      'core.catalog.selection.get': (typeof CORE_CATALOG_QUERY_DEFINITIONS)['core.catalog.selection.get'];
+    } & typeof CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS &
+    typeof CORE_PIPELINE_SHARED_QUERY_DEFINITIONS &
+    typeof CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_HARNESS_INSTALL_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_PACKAGE_ANALYSIS_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_SHARE_NUDGE_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_SKILL_SUGGESTION_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS &
+    typeof CORE_AUTOMATION_STORE_QUERY_DEFINITIONS &
+    typeof CORE_AUTOMATION_MANAGE_QUERY_DEFINITIONS &
+    typeof CORE_AUTOMATION_RUN_QUERY_DEFINITIONS &
+    typeof CORE_WATCHER_STORE_QUERY_DEFINITIONS &
+    typeof CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS & {
+      'core.catalog.recommendedConnectors.list': (typeof CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS)['core.catalog.recommendedConnectors.list'];
+    } & typeof CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS & {
+      'core.catalog.recommendedConnectors.candidates': (typeof CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS)['core.catalog.recommendedConnectors.candidates'];
+      'core.catalog.recommendedConnectors.organization.list': (typeof CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS)['core.catalog.recommendedConnectors.organization.list'];
+    } & typeof ANTIGRAVITY_RUNTIME_QUERY_DEFINITIONS &
+    typeof CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS &
+    typeof CORE_CODEX_SPEED_QUERIES &
+    typeof CORE_OLLAMA_QUERY_DEFINITIONS &
+    typeof CORE_PROVIDER_AUTH_QUERY_DEFINITIONS &
+    typeof CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS &
+    typeof CORE_CATALOG_INSTALLED_ITEM_QUERIES &
+    typeof CORE_CATALOG_ORGANIZATION_LAYER_QUERIES &
+    typeof CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS &
+    typeof CORE_MCP_MANAGEMENT_QUERY_DEFINITIONS &
+    typeof CORE_OPENCODE_QUERY_DEFINITIONS &
+    typeof DICTATION_QUERY_DEFINITIONS & {
+      'core.voice.model.status.get': (typeof VOICE_QUERY_DEFINITIONS)['core.voice.model.status.get'];
+      'core.voice.speech.availability.get': (typeof VOICE_QUERY_DEFINITIONS)['core.voice.speech.availability.get'];
+    } & typeof CORE_MODEL_GATEWAY_CATALOG_QUERY_DEFINITIONS &
+    typeof CORE_CONFIG_PROVIDER_CARRYOVER_QUERY_DEFINITIONS &
+    typeof CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS;
+
+// Keep each inferred group small enough for declaration emit (TS7056).
+const catalogAndIntegrationInstructions = {
   // A catalog selection change, for every caller (CAN-9911 T05).
   'core.catalog.selection.update':
     CORE_CATALOG_INSTRUCTION_DEFINITIONS['core.catalog.selection.update'],
@@ -1297,9 +1967,15 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   // The daemon's MCP proxy port change and main's listener replies (CAN-9911).
   ...CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS,
   ...CORE_CATALOG_MCP_PROXY_HOST_INSTRUCTION_DEFINITIONS,
+  ...CORE_CATALOG_COLLECTION_RECEIPT_INSTRUCTION_DEFINITIONS,
   // A plugin's publish without a package, for every caller (CAN-9911 S-E3a).
   'core.catalog.entry.publish':
     CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS['core.catalog.entry.publish'],
+  // Removing a published custom skill's private cloud copy (CAN-9911).
+  'core.catalog.entry.unpublish':
+    CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS[
+      'core.catalog.entry.unpublish'
+    ],
   // Shared-plugin cloud CRUD writes (CAN-9911).
   ...CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS,
   ...CORE_PIPELINE_SHARED_INSTRUCTION_DEFINITIONS,
@@ -1310,8 +1986,24 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   // preferences.
   'core.terminal.settings.update':
     CORE_TERMINAL_SETTINGS_INSTRUCTIONS['core.terminal.settings.update'],
+  // The timer projects core's foreground cadence. Other poller writes
+  // await the snapshot host.
+  'core.pullRequest.poller.foreground.set':
+    CORE_PULL_REQUEST_POLLER_INSTRUCTION_DEFINITIONS[
+      'core.pullRequest.poller.foreground.set'
+    ],
   // The PR watcher refresh ledger writes, core-daemon's alone (CAN-9912 L6).
   ...CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS,
+  // The PR split map writes, core-daemon's alone (CAN-9912 L6).
+  ...CORE_PULL_REQUEST_SPLIT_MAP_INSTRUCTION_DEFINITIONS,
+  // Commit message generation and task branch naming on core-daemon (CAN-9912 L6).
+  ...CORE_PULL_REQUEST_COMMIT_MESSAGES_INSTRUCTION_DEFINITIONS,
+  ...CORE_WORKTREE_BRANCH_NAMING_INSTRUCTION_DEFINITIONS,
+  // PR split workflow lock & lifecycle writes, proven peer only (CAN-9912 L6).
+  ...CORE_PULL_REQUEST_SPLIT_WORKFLOW_INSTRUCTION_DEFINITIONS,
+  // Account proxy session attribution record (CAN-9912 L6 row 33).
+  ...CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_INSTRUCTION_DEFINITIONS,
+  ...ACCOUNT_PROXY_DESKTOP_INSTRUCTION_DEFINITIONS,
   // The external project imports ledger writes, core-daemon's alone (CAN-9912 L6).
   ...CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_INSTRUCTION_DEFINITIONS,
   // CAN-9905: targeting publish, context refresh and retry for the daemon's
@@ -1326,9 +2018,13 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_PIPELINE_EXECUTION_INSTRUCTION_DEFINITIONS,
   // MCP harness install record commits and removal (CAN-3166 S14).
   ...CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
+  ...CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
+  // installed-items:set-status intent commits (CAN-9911).
+  ...CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   // CAN-9911 S12: MCP account writes (remove, disconnect, tools.set) served on
   // the daemon under core.catalog.mcpAccount.write.
   ...CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  ...CORE_MCP_MANAGEMENT_INSTRUCTION_DEFINITIONS,
   // Curated Cowork blueprint catalog refresh (CAN-9199 S38).
   ...CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
   // Desktop invocable inventory cache refresh (CAN-9911).
@@ -1361,8 +2057,14 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
     CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
       'core.catalog.entry.upsert'
     ],
+  'core.catalog.entry.import':
+    CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
+      'core.catalog.entry.import'
+    ],
   // The local Collection duplicate on core-daemon (CAN-9911 L5).
   ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
+  // Collection package install and shared update on core-daemon (CAN-9911 L5).
+  ...CORE_CATALOG_COLLECTION_PACKAGE_INSTRUCTION_DEFINITIONS,
   // Catalog source upsert, delete and refresh on core-daemon (CAN-9911 L5).
   'core.catalog.source.upsert':
     CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS['core.catalog.source.upsert'],
@@ -1406,6 +2108,9 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
     CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
       'core.catalog.recommendedConnectors.projects.update'
     ],
+};
+
+const pullRequestAndRuntimeInstructions = {
   // CAN-9912: close and reopen route to the daemon; merge stays in-process
   // (projection coupling); labels.replace and reviewers.request stay in-process
   // (write-grant pending). All four definition objects are typed here for the
@@ -1414,6 +2119,7 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_PULL_REQUEST_LIFECYCLE_INSTRUCTION_DEFINITIONS,
   ...CORE_PULL_REQUEST_METADATA_INSTRUCTION_DEFINITIONS,
   // Local Agent definitions mutations on core-daemon (CAN-3166).
+  ...ANTIGRAVITY_MODELS_INSTRUCTION_DEFINITIONS,
   ...ANTIGRAVITY_RUNTIME_INSTRUCTION_DEFINITIONS,
   ...CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS,
   // The local Ollama server's writes and app-quit stop (CAN-9909 P1).
@@ -1428,12 +2134,16 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   // The Agent Ledger's writes and host channel on core-daemon (CAN-9905 LG-3a).
   ...LEDGER_INSTRUCTION_DEFINITIONS,
   ...LEDGER_HOST_INSTRUCTION_DEFINITIONS,
+  // Installed-item uninstall and its host channel on core-daemon (CAN-9911 L5).
+  ...CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS,
   // The Agent Ledger lifecycle's participants (CAN-9905 LG-3b1) and main's
   // bookkeeping writes (LG-3b2).
   ...LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
   ...LEDGER_BOOKKEEPING_INSTRUCTION_DEFINITIONS,
   // The diagnostics log's appends and worktree purge, its only writer (CAN-9905).
   ...CORE_OBSERVABILITY_INSTRUCTIONS,
+  // The audit changes main publishes to the daemon's audit events feed (CAN-9905).
+  ...CORE_OBSERVABILITY_AUDIT_FEED_INSTRUCTIONS,
   // The Cursor connection's setup admission and enable/disable writes (CAN-9909).
   ...CORE_CURSOR_CONNECTION_INSTRUCTION_DEFINITIONS,
   // The managed OpenCode connection's setup: connect, enable, cancel and
@@ -1458,6 +2168,7 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   // CAN-10119: live share comment writes (main's proven peer).
   ...CORE_LIVE_SHARE_COMMENT_INSTRUCTION_DEFINITIONS,
   // Local plugin and marketplace writes routed by main's proven peer (CAN-3166 S9).
+  ...CORE_CATALOG_PLUGIN_MUTATION_INSTRUCTION_DEFINITIONS,
   ...CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
   // The catalog install alias, on the same session (CAN-9911 I3).
   'core.catalog.plugin.install':
@@ -1469,6 +2180,10 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   // CAN-9913: Personal AI gateway per-computer opt-outs on the daemon (main's proven peer).
   ...CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_INSTRUCTION_DEFINITIONS,
+  // CAN-10598 G-2b: AI gateway key custody writes and the keyed save; sent
+  // only while the owned-custody const is on.
+  ...CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_SAVE_DEFINITIONS,
+  ...CORE_INTEGRATION_MODEL_GATEWAY_INSTRUCTION_DEFINITIONS,
   // CAN-9905: telemetry sync single-writer instructions on the daemon (main's proven peer).
   ...CORE_CONFIG_TELEMETRY_SYNC_INSTRUCTION_DEFINITIONS,
   // CAN-9912: Settings' Browse for Git, on the same proven peer session.
@@ -1487,12 +2202,32 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
       'core.workspace.item.rollbackPromoted'
     ],
   ...CORE_WORKSPACE_CONTEXT_INSTRUCTION_DEFINITIONS,
+  ...CORE_WORKSPACE_FOREIGN_ACTIVITY_INSTRUCTION_DEFINITIONS,
   ...CORE_ORG_PROJECT_CATALOG_INSTRUCTION_DEFINITIONS,
   ...CORE_SLACK_INTEREST_TERMS_INSTRUCTION_DEFINITIONS,
   ...CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
+  ...CORE_ORG_PROJECT_MEMBER_MULTI_REPO_INSTRUCTION_DEFINITIONS,
   ...CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
   ...CORE_APP_ADVISOR_WORKSPACE_INSTRUCTION_DEFINITIONS,
+  // Cowork (chat project) instructions, template share, and provisioning writes (CAN-9912 L6).
+  ...CORE_COWORK_CHAT_PROJECT_INSTRUCTION_DEFINITIONS,
+  // Shared multi-repo project creation coordinator (CAN-9912 L6).
+  ...CORE_SHARED_MULTI_REPO_RECOVERY_INSTRUCTIONS,
+  'core.workspace.sharedMultiRepo.create':
+    CORE_SHARED_MULTI_REPO_INSTRUCTIONS[
+      'core.workspace.sharedMultiRepo.create'
+    ],
 };
+
+type ElectronDaemonCatalogAndPrInstructions =
+  typeof catalogAndIntegrationInstructions &
+    typeof pullRequestAndRuntimeInstructions;
+
+export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS: ElectronDaemonCatalogAndPrInstructions =
+  {
+    ...catalogAndIntegrationInstructions,
+    ...pullRequestAndRuntimeInstructions,
+  };
 
 // Workspace definitions (Lane 6, CAN-9912).
 /**
@@ -1565,8 +2300,9 @@ export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
   'core.workspace.create': workspaceCreateClientDefinition,
   // A code project's sidebar group writes (CAN-9912 B-1).
   ...CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+  ...CORE_SESSION_SNAPSHOT_INSTRUCTIONS,
   // A Cowork or Bot project's Work Entry order and pin (CAN-9912 L6 W5), plus
-  // admission-only create/delete definitions gated on work_entries ownership.
+  // the desktop peer’s lifecycle writes under the shared registry lock.
   'core.workEntry.create':
     CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.create'],
   'core.workEntry.delete':
@@ -1575,4 +2311,28 @@ export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
     CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.reorder'],
   'core.workEntry.update':
     CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.update'],
+  // Worktree create (routed on darwin/linux/win32, CAN-9912 / CAN-10304).
+  'core.worktree.create':
+    CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.worktree.create'],
+  // Work entry auto-delete arms and archive-on-merge writes (CAN-9905).
+  ...CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
+  // A Cowork workspace's derived folder, daemon only (CAN-9912 L6).
+  ...CORE_COWORK_DERIVED_INSTRUCTIONS,
+  // Unstarted Cowork send rollback (CAN-9912 L6, stacked on CAN-6995).
+  'core.workspace.cowork.send.rollback':
+    CORE_COWORK_FOLDER_INSTRUCTIONS['core.workspace.cowork.send.rollback'],
+  // CAN-9912 L6: personal-to-organization project conversion, status, and host reply.
+  'core.workspace.personalUpgrade.status':
+    CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS[
+      'core.workspace.personalUpgrade.status'
+    ],
+  'core.workspace.personalUpgrade.convert':
+    CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS[
+      'core.workspace.personalUpgrade.convert'
+    ],
+  ...CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_INSTRUCTION_DEFINITIONS,
+  // Worktree archive recovery instructions (CAN-9912).
+  ...CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
+  // CAN-9907 L0 D1: the organization project setup's bound workspace creates.
+  ...CORE_WORKSPACE_BOUND_CREATE_INSTRUCTION_DEFINITIONS,
 };

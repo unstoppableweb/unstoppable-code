@@ -65,8 +65,12 @@ export type OrgProjectAddOutcome =
   | { kind: 'cancelled' }
   /** A linked Personal checkout already puts the project on this computer. */
   | { kind: 'linked' }
-  /** The setup dialog asks the member for a folder; nothing is set up yet. */
-  | { kind: 'setup-requested' }
+  /**
+   * Setup needs the member to choose a folder; nothing is set up yet.
+   * `dialogOpened` is false when the caller held the dialog back
+   * (CAN-10546): the project's sidebar row offers setup instead.
+   */
+  | { kind: 'setup-requested'; dialogOpened: boolean }
   | { kind: 'setup-started' }
   /** `message` is the raw reason, for agents; `cause` is what was thrown. */
   | { kind: 'setup-failed'; message: string; cause: unknown };
@@ -123,6 +127,7 @@ export async function addOrgProjectToComputer(
     onBeforeSetup,
     signal,
     offerGitHubConnect = false,
+    openSetupDialog = true,
   }: {
     context: OrganizationContext;
     project: OrgProjectSummary;
@@ -135,6 +140,11 @@ export async function addOrgProjectToComputer(
     signal?: AbortSignal;
     /** Offer the GitHub sign-in when the clone needs it (CAN-4466). */
     offerGitHubConnect?: boolean;
+    /**
+     * CAN-10546: false for a Bot turn the person didn't start, which lists
+     * the project but opens no setup dialog on their screen.
+     */
+    openSetupDialog?: boolean;
   },
 ): Promise<OrgProjectAddOutcome> {
   let setupDestination = destination;
@@ -169,8 +179,9 @@ export async function addOrgProjectToComputer(
   if (signal?.aborted) return { kind: 'cancelled' };
   onBeforeSetup?.();
   if (setupDestination === null || project.kind === 'COWORK') {
-    store.getState().requestSetup(context.organizationId, project.id);
-    return { kind: 'setup-requested' };
+    if (openSetupDialog)
+      store.getState().requestSetup(context.organizationId, project.id);
+    return { kind: 'setup-requested', dialogOpened: openSetupDialog };
   }
   return startOrgProjectSetup(
     store,

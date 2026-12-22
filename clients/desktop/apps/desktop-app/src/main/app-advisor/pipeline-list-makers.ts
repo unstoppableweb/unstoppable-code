@@ -69,7 +69,7 @@ export async function dispatchAppAdvisorPipelineList(
   // Only the renderer's rows are decorated, and a maker's chat address
   // stays only when the caller may read that chat.
   const rows = await withReadableMakerChats(
-    withWorkflowMakers(result.pipelines.filter(isRow), createdBy, caller),
+    await withWorkflowMakers(result.pipelines.filter(isRow), createdBy, caller),
     callerProvenanceChatReadDecider(caller),
   );
   if (createdBy === undefined)

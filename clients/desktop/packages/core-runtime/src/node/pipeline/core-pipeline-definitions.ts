@@ -45,12 +45,15 @@ import type { CanopyHandlerContext } from '../../runtime/types';
 import {
   PipelineDefinitionCommittedDrift,
   pipelineDefinitionError,
+  PipelineDefinitionResumableDelete,
   PipelineDefinitionResumableWrite,
   type PipelineDefinitionCreateReplay,
   type PipelineDefinitionOwnerReplay,
   type PipelineDefinitionWriteCaller,
   type PipelineDefinitionPendingEnablement,
+  type PipelineDefinitionIncarnation,
   type PipelineDefinitionService,
+  samePipelineDefinitionIncarnation,
 } from './definitions';
 
 export const DAEMON_PIPELINE_DEFINITION_PLATFORMS: Readonly<
@@ -395,6 +398,19 @@ interface Replay<T> {
   readonly receipt?: PipelineDefinitionReplayReceipt;
   /** Whether the host has stored this entry's receipt. */
   readonly stored?: boolean;
+  /**
+   * CAN-9910: the write committed but its owner effects (a package install's
+   * retirement) are still owed. Only `resume` finishes them, so a newer
+   * enabled state keeps it, a receipt lookup reports it in flight, and a
+   * restart, which loses `resume`, fails a resend closed.
+   */
+  readonly ownerEffectsPending?: true;
+  /**
+   * CAN-9910: the order this process admitted the entry's intent in. A
+   * committed write supersedes only intents admitted before it started; one
+   * loaded from disk is older than every write here.
+   */
+  readonly admittedSeq?: number;
 }
 
 interface ReplayHandling<T, P extends object = object> {
@@ -411,6 +427,7 @@ interface ReplayHandling<T, P extends object = object> {
     | {
         resume: (signal: AbortSignal, onWrite?: () => void) => Promise<T>;
         receipt: PipelineDefinitionReplayReceipt;
+        ownerEffectsPending?: true;
       }
     | undefined;
   /**
@@ -432,7 +449,15 @@ interface ReplayIntent<T> {
    * What the write touches and what it held; absent records none. An older
    * intent naming one of `supersedes` (default `targets`) is superseded.
    */
-  prepare(signal: AbortSignal): Promise<
+  /**
+   * With `recorded`, the `before` of this key's own intent that resolved as
+   * never run: what it prepares now must still be that state, or it records
+   * none and the key stays refused (CAN-9910).
+   */
+  prepare(
+    signal: AbortSignal,
+    recorded?: Record<string, unknown>,
+  ): Promise<
     | {
         readonly targets: readonly string[];
         readonly supersedes?: readonly string[];
@@ -481,8 +506,14 @@ interface ReplaySection {
    * Marks every recorded intent, other than `key`'s, that touches one of
    * `targets` as superseded, for good: nothing takes a mark back. One still
    * running here keeps its answer and records its receipt if it commits.
+   * Returns true when at least one intent was updated.
    */
-  supersedeIntents(targets: ReadonlySet<string>, key: string | undefined): void;
+  supersedeIntents(
+    targets: ReadonlySet<string>,
+    key: string | undefined,
+    /** Only intents admitted at or before this order (CAN-9910). */
+    admittedBy?: number,
+  ): boolean;
   recordRecoveredReceipt(
     input: RecordRecoveredReplayReceiptInput,
     persistMutation: PersistReplayMutation,
@@ -493,6 +524,36 @@ interface ReplaySection {
   ): Promise<boolean>;
   isReceiptStored(key: string): boolean;
   getReceipt(key: string): CorePipelineDefinitionReplayLookup;
+}
+
+/**
+ * CAN-9910: durable version-1 marker for a committed write whose owner
+ * effects were still owed when persisted. Uses the existing `intent` receipt
+ * shape so the version-1 replay store preserves pending status across restarts
+ * rather than collapsing it into plain `superseded`.
+ */
+const OWNER_EFFECTS_PENDING_RECEIPT: PipelineDefinitionReplayReceipt = {
+  kind: 'intent',
+  targets: [],
+  before: { ownerEffectsPending: true },
+};
+
+function isOwnerEffectsPendingReceipt(
+  receipt: PipelineDefinitionReplayReceipt | undefined,
+): boolean {
+  return (
+    receipt?.kind === 'intent' && receipt.before.ownerEffectsPending === true
+  );
+}
+
+function hasUnconfirmedOwnerEffects(
+  receipt: PipelineDefinitionReplayReceipt | undefined,
+): boolean {
+  return (
+    receipt?.kind === 'intent' &&
+    (receipt.before.ownerEffectsPending === true ||
+      receipt.before.ownerEffects === true)
+  );
 }
 
 function sameReceipt(
@@ -509,6 +570,7 @@ function upsertResumeOf(error: unknown):
         onWrite?: () => void,
       ) => Promise<PipelineDefinitionUpsertResult>;
       receipt: PipelineDefinitionReplayReceipt;
+      ownerEffectsPending?: true;
     }
   | undefined {
   const cause =
@@ -544,6 +606,38 @@ function upsertResumeOf(error: unknown):
       receipt.kind === 'enablement' && cause.superseded()
         ? supersededReceipt(receipt)
         : receipt,
+    ...(cause.ownerEffects ? { ownerEffectsPending: true as const } : {}),
+  };
+}
+
+/**
+ * A delete whose owner effects failed after it committed (CAN-9910): a retry
+ * of the same request finishes them before it answers, never success alone.
+ */
+function deleteResumeOf(error: unknown):
+  | {
+      resume: (
+        signal: AbortSignal,
+        onWrite?: () => void,
+      ) => Promise<PipelineDefinitionDeleteResult>;
+      receipt: PipelineDefinitionReplayReceipt;
+      ownerEffectsPending: true;
+    }
+  | undefined {
+  const cause =
+    error instanceof CanopyOperationError ? error.runtimeCause : undefined;
+  if (!(cause instanceof PipelineDefinitionResumableDelete)) return undefined;
+  const result = { ...cause.result };
+  return {
+    resume: async (
+      signal,
+      onWrite,
+    ): Promise<PipelineDefinitionDeleteResult> => {
+      await cause.resume(signal, onWrite);
+      return { ...result };
+    },
+    receipt: { kind: 'result', result: { ...result } },
+    ownerEffectsPending: true,
   };
 }
 
@@ -570,6 +664,7 @@ function importResumeOf(error: unknown):
         onWrite?: () => void,
       ) => Promise<PipelineDefinitionImportResult>;
       receipt: PipelineDefinitionReplayReceipt;
+      ownerEffectsPending?: true;
     }
   | undefined {
   const cause =
@@ -617,6 +712,7 @@ function importResumeOf(error: unknown):
       receipt.kind === 'enablement' && cause.superseded()
         ? supersededReceipt(receipt)
         : receipt,
+    ...(cause.ownerEffects ? { ownerEffectsPending: true as const } : {}),
   };
 }
 
@@ -743,6 +839,8 @@ function createReplayLedger(
   ): Promise<CorePipelineDefinitionReplayLookup>;
 } {
   const sections: ReplaySection[] = [];
+  // CAN-9910: the order intents are admitted in, shared by every section.
+  let intentSeq = 0;
   let loaded: Promise<void> | undefined;
   let saving: Promise<void> = Promise.resolve();
   let recoveryQueue: Promise<void> = Promise.resolve();
@@ -1005,7 +1103,13 @@ function createReplayLedger(
                   operation,
                   key,
                   fingerprint: replay.fingerprint,
-                  receipt: replay.receipt,
+                  // CAN-9910: persist pending owner effects durably as pending
+                  // so a restart retains the pending guard across recovery and
+                  // resends rather than collapsing it into plain `superseded`.
+                  receipt:
+                    replay.ownerEffectsPending === true
+                      ? OWNER_EFFECTS_PENDING_RECEIPT
+                      : replay.receipt,
                   ...(pinned.has(key) ? { pinnedUntilPromoted: true } : {}),
                 },
               ]
@@ -1029,10 +1133,16 @@ function createReplayLedger(
             if (entry.operation === operation) {
               expired.delete(entry.key);
               if (entry.pinnedUntilPromoted === true) pinnedKeys.add(entry.key);
+              const ownerEffectsPending = isOwnerEffectsPendingReceipt(
+                entry.receipt,
+              );
               replays.set(entry.key, {
                 fingerprint: entry.fingerprint,
                 receipt: entry.receipt,
                 stored: true,
+                ...(ownerEffectsPending
+                  ? { ownerEffectsPending: true as const }
+                  : {}),
               });
             }
         },
@@ -1047,6 +1157,17 @@ function createReplayLedger(
               replays.set(key, {
                 fingerprint: replay.fingerprint,
                 receipt: supersededReceipt(receipt),
+                // CAN-9910: a newer enabled state supersedes only the
+                // enablement; owed owner effects (idle or in flight) keep
+                // their running result, resume step, and pending flag.
+                ...(replay.ownerEffectsPending === true &&
+                (replay.resume || replay.result)
+                  ? {
+                      ...(replay.result ? { result: replay.result } : {}),
+                      ...(replay.resume ? { resume: replay.resume } : {}),
+                      ownerEffectsPending: true as const,
+                    }
+                  : {}),
               });
           }
         },
@@ -1067,6 +1188,12 @@ function createReplayLedger(
             await inflight.result.catch(() => undefined);
           }
           await withKeyMutation(input.key, async () => {
+            const existing = replays.get(input.key);
+            if (
+              existing?.ownerEffectsPending === true ||
+              hasUnconfirmedOwnerEffects(existing?.receipt)
+            )
+              throw receiptSuperseded();
             try {
               await persistMutation(() => {
                 const nextEntry: Replay<T> = {
@@ -1162,6 +1289,7 @@ function createReplayLedger(
           const entry = replays.get(key);
           return (
             entry?.receipt !== undefined &&
+            entry.ownerEffectsPending !== true &&
             entry.receipt.kind !== 'intent' &&
             entry.receipt.kind !== 'superseded' &&
             (store === undefined || entry.stored === true)
@@ -1169,7 +1297,11 @@ function createReplayLedger(
         },
         getReceipt: (key: string): CorePipelineDefinitionReplayLookup => {
           const entry = replays.get(key);
-          if (entry?.receipt !== undefined && entry.receipt.kind !== 'intent') {
+          if (
+            entry?.receipt !== undefined &&
+            entry.receipt.kind !== 'intent' &&
+            entry.ownerEffectsPending !== true
+          ) {
             return {
               status: 'found',
               fingerprint: entry.fingerprint,
@@ -1185,21 +1317,34 @@ function createReplayLedger(
           if (expired.has(key)) return { status: 'expired' };
           return { status: 'missing' };
         },
-        supersedeIntents: (targets, current): void => {
+        supersedeIntents: (targets, current, admittedBy): boolean => {
+          let changed = false;
           for (const [key, replay] of Array.from(replays)) {
             const receipt = replay.receipt;
             if (
               key === current ||
               receipt?.kind !== 'intent' ||
-              !receipt.targets.some((target) => targets.has(target))
+              !receipt.targets.some((target) => targets.has(target)) ||
+              (admittedBy !== undefined &&
+                (replay.admittedSeq ?? 0) > admittedBy)
             )
               continue;
+            const keepOwnerEffectsPending =
+              replay.ownerEffectsPending === true ||
+              hasUnconfirmedOwnerEffects(receipt);
             replays.set(key, {
               ...replay,
-              receipt: { kind: 'superseded' },
+              receipt: keepOwnerEffectsPending
+                ? OWNER_EFFECTS_PENDING_RECEIPT
+                : { kind: 'superseded' },
               stored: false,
+              ...(keepOwnerEffectsPending
+                ? { ownerEffectsPending: true as const }
+                : {}),
             });
+            changed = true;
           }
+          return changed;
         },
       });
 
@@ -1282,9 +1427,15 @@ function createReplayLedger(
           if (previous?.result)
             return acknowledge(key, previous, await previous.result);
         }
-        if (previous?.receipt?.kind === 'superseded') throw receiptSuperseded();
+        if (
+          previous?.receipt?.kind === 'superseded' ||
+          (previous?.ownerEffectsPending === true && !previous.resume)
+        )
+          throw receiptSuperseded();
+        let resolvedBefore: Record<string, unknown> | undefined;
         if (previous?.receipt?.kind === 'intent') {
           // An earlier process recorded this write but not its outcome.
+          const recordedBefore = previous.receipt.before;
           const resolving = previous;
           const resolution = intent
             ? await intent
@@ -1307,7 +1458,9 @@ function createReplayLedger(
             settle(key, answered);
             return acknowledge(key, answered, resolution.committed);
           }
-          // It never ran: run it as a first attempt, recording it again.
+          // It never ran: run it as a first attempt, recording it again,
+          // from the very state its intent recorded (CAN-9910).
+          resolvedBefore = recordedBefore;
           previous = undefined;
         }
         let recorded: PipelineDefinitionReplayReceipt | undefined;
@@ -1316,7 +1469,7 @@ function createReplayLedger(
         if (!previous && intent) {
           const preparing = replays.get(key);
           const prepared = await intent
-            .prepare(context.signal)
+            .prepare(context.signal, resolvedBefore)
             .catch((error: unknown): never => {
               throw writeError(error);
             });
@@ -1347,7 +1500,12 @@ function createReplayLedger(
                 section.operation === operation ? key : undefined,
               );
             const kept = replays.get(key);
-            settle(key, { fingerprint, receipt: recorded });
+            intentSeq += 1;
+            settle(key, {
+              fingerprint,
+              receipt: recorded,
+              admittedSeq: intentSeq,
+            });
             try {
               await save();
             } catch (error) {
@@ -1383,6 +1541,10 @@ function createReplayLedger(
         // definite; a resume or a stored receipt's restore marks only just
         // before it writes the enabled state it still owes.
         if (!previous?.resume && !stored) wrote();
+        // CAN-9910: a fresh run supersedes, once it commits, only the intents
+        // admitted before it started; a resume or a stored receipt's replay
+        // supersedes none.
+        const admittedBy = !previous?.resume && !stored ? intentSeq : undefined;
         const result = previous?.resume
           ? previous.resume(context.signal, () => {
               context.signal.throwIfAborted();
@@ -1401,6 +1563,10 @@ function createReplayLedger(
               result,
               receipt: previous.receipt,
               stored: previous.stored,
+              ...(previous.resume ? { resume: previous.resume } : {}),
+              ...(previous.ownerEffectsPending === true
+                ? { ownerEffectsPending: true as const }
+                : {}),
             }
           : recorded
             ? {
@@ -1409,6 +1575,9 @@ function createReplayLedger(
                 // A newer write may have marked it superseded meanwhile.
                 receipt: replays.get(key)?.receipt ?? recorded,
                 stored: replays.get(key)?.stored ?? true,
+                ...(replays.get(key)?.admittedSeq !== undefined
+                  ? { admittedSeq: replays.get(key)?.admittedSeq }
+                  : {}),
               }
             : { fingerprint, result };
         const reorderedOnAdmit =
@@ -1454,25 +1623,41 @@ function createReplayLedger(
                 );
                 if (saved && replays.get(key) === settledEntry)
                   replays.set(key, { ...settledEntry, stored: true });
-              } else if (entry.receipt?.kind === 'superseded') {
-                settle(key, { fingerprint, receipt: entry.receipt });
+              } else if (
+                entry.receipt?.kind === 'superseded' ||
+                isOwnerEffectsPendingReceipt(entry.receipt)
+              ) {
+                settle(key, {
+                  fingerprint,
+                  receipt: entry.receipt,
+                  ...(isOwnerEffectsPendingReceipt(entry.receipt)
+                    ? { ownerEffectsPending: true as const }
+                    : {}),
+                });
               } else if (previous) {
                 const reorderedOnRestore =
                   reorderedOnAdmit || lastKeyOf(replays) !== key;
-                const restored: Replay<T> = reorderedOnRestore
-                  ? {
-                      fingerprint: previous.fingerprint,
-                      ...(previous.receipt
-                        ? { receipt: previous.receipt }
-                        : {}),
-                      ...(previous.resume ? { resume: previous.resume } : {}),
-                    }
-                  : previous;
+                const receiptChanged = entry.receipt !== previous.receipt;
+                const restoredReceipt = entry.receipt ?? previous.receipt;
+                const restored: Replay<T> =
+                  reorderedOnRestore || receiptChanged
+                    ? {
+                        fingerprint: previous.fingerprint,
+                        ...(restoredReceipt
+                          ? { receipt: restoredReceipt }
+                          : {}),
+                        ...(previous.resume ? { resume: previous.resume } : {}),
+                        ...(previous.ownerEffectsPending === true
+                          ? { ownerEffectsPending: true as const }
+                          : {}),
+                      }
+                    : previous;
                 const evicted = settle(key, restored);
                 if (
                   (restored.receipt && !restored.stored) ||
                   evicted.length > 0 ||
-                  reorderedOnRestore
+                  reorderedOnRestore ||
+                  receiptChanged
                 ) {
                   const saved = await save().then(
                     () => true,
@@ -1510,6 +1695,34 @@ function createReplayLedger(
         )
           await gate;
         const nextReceipt = handling.receiptOf(value);
+        let supersededOnCommit = false;
+        if (
+          admittedBy !== undefined &&
+          (nextReceipt.kind === 'definition' ||
+            nextReceipt.kind === 'enablement')
+        ) {
+          // Only what the write changed: a link write leaves the content,
+          // so a content intent it overlaps still resends (CAN-9910).
+          const targets = new Set(
+            operation === 'core.pipeline.definition.remote.set' ||
+              operation === 'core.pipeline.definition.remote.clear'
+              ? [linkTarget(nextReceipt.definitionId)]
+              : [
+                  contentTarget(nextReceipt.definitionId),
+                  linkTarget(nextReceipt.definitionId),
+                ],
+          );
+          for (const section of sections) {
+            if (
+              section.supersedeIntents(
+                targets,
+                section.operation === operation ? key : undefined,
+                admittedBy,
+              )
+            )
+              supersededOnCommit = true;
+          }
+        }
         const reorderedOnCommit =
           reorderedOnAdmit || lastKeyOf(replays) !== key;
         // Omit `result` whenever a receipt is present so every post-settlement
@@ -1520,6 +1733,7 @@ function createReplayLedger(
           stored !== undefined &&
           previous.stored === true &&
           !reorderedOnCommit &&
+          !supersededOnCommit &&
           sameReceipt(previous.receipt, nextReceipt);
         const committed: Replay<T> = {
           fingerprint,
@@ -1862,14 +2076,21 @@ function upsertIntent(
   return {
     prepare: async () => {
       assertServingAuthority(host, params.scope.authorityId);
-      const revision = await (await host.load()).storedRevision(definitionId);
+      const service = await host.load();
+      const revision = await service.storedRevision(definitionId);
       // A write the store will refuse records nothing.
       if (
         revision === null ||
         (expectedRevision !== null && expectedRevision !== revision)
       )
         return undefined;
-      return { targets: [contentTarget(definitionId)], before: { revision } };
+      return {
+        targets: [contentTarget(definitionId)],
+        before: {
+          revision,
+          ...(service.hasOwnerEffects ? { ownerEffects: true } : {}),
+        },
+      };
     },
     resolve: async (before, signal) => {
       assertServingAuthority(host, params.scope.authorityId);
@@ -1878,6 +2099,10 @@ function upsertIntent(
       if (revision === null || typeof before.revision !== 'number')
         return 'superseded';
       if (revision === before.revision) return 'notCommitted';
+      // CAN-9910: when owner effects apply, an intent without a settled
+      // receipt cannot confirm that post-commit retirement completed across a
+      // restart; fail closed rather than answering success from the document.
+      if (before.ownerEffects === true) return 'superseded';
       // Every write moves the revision by one, so this write's commit is
       // the next one; a later write ending on the same content is not it.
       if (revision !== before.revision + 1) return 'superseded';
@@ -1894,34 +2119,132 @@ function upsertIntent(
   };
 }
 
-/** A delete's intent: the revision it found. Gone, it committed. */
+/** The incarnation a delete intent recorded; undefined when it has none. */
+function recordedIncarnation(
+  before: Record<string, unknown>,
+): PipelineDefinitionIncarnation | undefined {
+  const { revision, checksum, name, description, icon, createdAt, updatedAt } =
+    before;
+  const stamp = (value: unknown): value is string | null =>
+    value === null || typeof value === 'string';
+  if (
+    typeof revision !== 'number' ||
+    typeof checksum !== 'string' ||
+    typeof name !== 'string' ||
+    typeof description !== 'string' ||
+    typeof icon !== 'string' ||
+    !stamp(createdAt) ||
+    !stamp(updatedAt)
+  )
+    return undefined;
+  return { revision, checksum, name, description, icon, createdAt, updatedAt };
+}
+
+/**
+ * A delete's intent: the incarnation it found. Gone, it committed; the same
+ * incarnation, it never ran; anything else, including an intent that recorded
+ * no incarnation, is a later write (CAN-9910). The run deletes only the
+ * incarnation its intent recorded.
+ */
 function deleteIntent(
   host: CorePipelineDefinitionHost,
   params: PipelineDefinitionDeleteParams,
-): ReplayIntent<PipelineDefinitionDeleteResult> {
+): ReplayIntent<PipelineDefinitionDeleteResult> & {
+  /** The incarnation the delete may remove, once its intent is prepared. */
+  expected(): PipelineDefinitionIncarnation | undefined;
+} {
   const { definitionId, expectedRevision } = params;
+  let expected: PipelineDefinitionIncarnation | undefined;
   return {
-    prepare: async () => {
-      const revision = await (await host.load()).storedRevision(definitionId);
+    expected: () => expected,
+    prepare: async (signal, recorded) => {
+      const service = await host.load();
+      // An unavailable read is treated as a host that records no incarnation:
+      // the write itself answers for its host, and a resend of an intent
+      // with no incarnation is refused as a later write, never deleted.
+      const incarnation = service.storedIncarnation
+        ? await service
+            .storedIncarnation(definitionId, signal)
+            .catch((error: unknown) => {
+              if (
+                error instanceof CanopyOperationError &&
+                error.payload.kind === 'unavailable'
+              )
+                return undefined;
+              throw error;
+            })
+        : undefined;
+      const revision =
+        incarnation !== undefined
+          ? (incarnation?.revision ?? null)
+          : await service.storedRevision(definitionId);
       if (
         revision === null ||
         (expectedRevision !== null && expectedRevision !== revision)
       )
         return undefined;
+      // A resend whose intent resolved as never run deletes only what that
+      // intent found, never a workflow recreated since.
+      if (recorded !== undefined) {
+        const before = recordedIncarnation(recorded);
+        if (
+          !incarnation ||
+          before === undefined ||
+          !samePipelineDefinitionIncarnation(incarnation, before)
+        )
+          return undefined;
+      }
+      expected = incarnation ?? undefined;
       // A delete removes the link too.
       return {
         targets: [contentTarget(definitionId), linkTarget(definitionId)],
-        before: { revision },
+        before: {
+          revision,
+          ...(incarnation
+            ? {
+                checksum: incarnation.checksum,
+                name: incarnation.name,
+                description: incarnation.description,
+                icon: incarnation.icon,
+                createdAt: incarnation.createdAt,
+                updatedAt: incarnation.updatedAt,
+              }
+            : {}),
+          ...(service.hasOwnerEffects ? { ownerEffects: true } : {}),
+        },
       };
     },
-    resolve: async (before) => {
-      const revision = await (await host.load()).storedRevision(definitionId);
+    resolve: async (before, signal) => {
+      const service = await host.load();
       if (typeof before.revision !== 'number') return 'superseded';
+      const recorded = recordedIncarnation(before);
+      const incarnation =
+        service.storedIncarnation && recorded !== undefined
+          ? await service.storedIncarnation(definitionId, signal)
+          : undefined;
+      const revision = incarnation
+        ? incarnation.revision
+        : await service.storedRevision(definitionId);
       if (revision === null)
-        return {
-          committed: { definitionId, deleted: true, revision: before.revision },
-        };
-      return revision === before.revision ? 'notCommitted' : 'superseded';
+        return before.ownerEffects === true
+          ? 'superseded'
+          : {
+              committed: {
+                definitionId,
+                deleted: true,
+                revision: before.revision,
+              },
+            };
+      // A workflow stands: only the incarnation this intent recorded is one
+      // it never deleted. Without one recorded, or readable now, a workflow
+      // recreated at the same revision can't be told apart (CAN-9910).
+      if (
+        recorded === undefined ||
+        !incarnation ||
+        !samePipelineDefinitionIncarnation(incarnation, recorded)
+      )
+        return 'superseded';
+      return 'notCommitted';
     },
   };
 }
@@ -2038,6 +2361,7 @@ export function createCorePipelineDefinitionHandlers(
         if (!result?.success) return Promise.reject(receiptMismatch());
         return Promise.resolve(result.data);
       },
+      resumeOf: deleteResumeOf,
     },
   );
   const replayDuplicate = ledger.cache<
@@ -2174,7 +2498,10 @@ export function createCorePipelineDefinitionHandlers(
         )) as PipelineDefinitionReceiptGetResult;
       },
       'core.pipeline.definition.metadata.read': async (params, { caller }) =>
-        (await localMetadataOf(host, caller)).read(params.definitionIds),
+        (await localMetadataOf(host, caller)).read(
+          params.definitionIds,
+          params.projection,
+        ),
     },
     instructions: {
       'core.pipeline.definition.upsert': (
@@ -2187,6 +2514,7 @@ export function createCorePipelineDefinitionHandlers(
             message: 'An edit names its workflow; it takes no create id.',
             retry: { kind: 'never' },
           });
+        const replay = upsertReplay(params, context);
         return replayUpsert(
           context,
           params,
@@ -2195,12 +2523,7 @@ export function createCorePipelineDefinitionHandlers(
             return {
               definition: await (
                 await host.load()
-              ).upsert(
-                params,
-                context.signal,
-                upsertReplay(params, context),
-                writeCaller(context),
-              ),
+              ).upsert(params, context.signal, replay, writeCaller(context)),
             };
           },
           upsertIntent(host, params),
@@ -2209,8 +2532,9 @@ export function createCorePipelineDefinitionHandlers(
       'core.pipeline.definition.delete': (
         params,
         context,
-      ): Promise<PipelineDefinitionDeleteResult> =>
-        replayDelete(
+      ): Promise<PipelineDefinitionDeleteResult> => {
+        const intent = deleteIntent(host, params);
+        return replayDelete(
           context,
           params,
           async () =>
@@ -2219,22 +2543,29 @@ export function createCorePipelineDefinitionHandlers(
               context.signal,
               writeCaller(context),
               ownerReplay(context),
+              intent.expected(),
             ),
-          deleteIntent(host, params),
-        ),
+          intent,
+        );
+      },
       'core.pipeline.definition.duplicate': (
         params,
         context,
-      ): Promise<PipelineDefinitionDuplicateResult> =>
-        replayDuplicate(context, params, async () => {
+      ): Promise<PipelineDefinitionDuplicateResult> => {
+        const replay = createReplay(
+          'core.pipeline.definition.duplicate',
+          context,
+        );
+        return replayDuplicate(context, params, async () => {
           assertServingAuthority(host, params.scope.authorityId);
           return (await host.load()).duplicate(
             params,
             context.signal,
-            createReplay('core.pipeline.definition.duplicate', context),
+            replay,
             writeCaller(context),
           );
-        }),
+        });
+      },
       'core.pipeline.definition.import': async (
         params,
         context,

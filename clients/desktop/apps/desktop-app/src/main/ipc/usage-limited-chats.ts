@@ -1161,6 +1161,11 @@ export async function handleResumeUsageLimitedChats(
       }
     | {
         scheduledInputId: string;
+        /**
+         * CAN-9910: the automation schedule the resume runs for, kept on a
+         * queued row so its rollback hold is checked again on delivery.
+         */
+        scheduleId?: string;
         gate?: {
           interruption: UsageLimitResumeInterruption;
           requireClearUsage: boolean;
@@ -1520,7 +1525,12 @@ export async function handleResumeUsageLimitedChats(
               userMessageId: durableResumeMessageId,
               // The usage check's turn is its automation run's (CAN-8505).
               ...(scheduled?.gate
-                ? { nativeAutomationRunInputId: durableResumeMessageId }
+                ? {
+                    nativeAutomationRunInputId: durableResumeMessageId,
+                    ...(scheduled.scheduleId !== undefined
+                      ? { nativeAutomationScheduleId: scheduled.scheduleId }
+                      : {}),
+                  }
                 : {}),
               resumesInterruptedTurn: true,
               autoResume: resumePrompt.autoResume,
@@ -1557,7 +1567,12 @@ export async function handleResumeUsageLimitedChats(
             autoResume: resumePrompt.autoResume,
             initiationSource: 'automation',
             ...(scheduled
-              ? { nativeAutomationRunInputId: scheduled.scheduledInputId }
+              ? {
+                  nativeAutomationRunInputId: scheduled.scheduledInputId,
+                  ...(scheduled.scheduleId !== undefined
+                    ? { nativeAutomationScheduleId: scheduled.scheduleId }
+                    : {}),
+                }
               : {}),
             ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
               ? { inputMode: resumePrompt.inputMode }

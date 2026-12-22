@@ -1,3 +1,4 @@
+import * as usageAuthority from './helpers/provider-usage-authority';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type * as FsPromises from 'node:fs/promises';
@@ -109,6 +110,12 @@ const mockResolveSessionWorkOwner = jest.fn<
   ReturnType<typeof WorkOwnerModule.resolveSessionWorkOwner>,
   Parameters<typeof WorkOwnerModule.resolveSessionWorkOwner>
 >(() => Promise.resolve({ kind: 'personal' as const }));
+
+jest.mock('../agents/daemon-usage-lock-route', () =>
+  jest
+    .requireActual<typeof usageAuthority>('./helpers/provider-usage-authority')
+    .usageLockTransport(),
+);
 
 jest.mock('electron', () => ({
   app: { isPackaged: false },
@@ -2567,7 +2574,7 @@ describe('Claude turn launch routing (CAN-9909)', () => {
   afterEach(async () => {
     jest.restoreAllMocks();
     const quota = await import('../agents/ai-credits-quota-state');
-    quota.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(quota);
   });
 
   it.each<[string, Partial<AgentSessionOptions>]>([
@@ -2611,7 +2618,7 @@ describe('Claude turn launch routing (CAN-9909)', () => {
     );
     for (const [index, enabled] of keys.entries()) {
       flags.mockImplementation((key) => key === enabled);
-      quota.markProviderQuotaReached(
+      await quota.markProviderQuotaReached(
         'claude',
         index === 0 ? undefined : Date.now() - 1,
         quota.startQuotaObservation(),
@@ -4188,6 +4195,127 @@ describe('CAN-9909 A3 main follows the provider auth owner', () => {
         expect(get).toHaveBeenCalledTimes(4);
       });
     });
+
+    it('routes settings:claude-auth-status through core.providerAuth.claude.status, syncs mirror sink, and fails closed when unavailable', async () => {
+      const daemonStatus = {
+        authenticated: true,
+        accountLabel: 'claude@example.com',
+        detail: 'claude.ai (pro)',
+        error: null,
+        accountEmail: 'claude@example.com',
+        planType: 'pro',
+        accountKind: 'subscription' as const,
+      };
+      const daemonResult = {
+        status: daemonStatus,
+        snapshot,
+        transition: null,
+      };
+      const instruction = jest.fn().mockResolvedValue(daemonResult);
+      const offered = {
+        client: {
+          manifest: { has: (): boolean => true },
+          identity: { runtimeId: 'daemon', daemonEpoch: 'epoch' },
+          signal: new AbortController().signal,
+          query: jest.fn().mockResolvedValue(snapshot),
+          instruction,
+        },
+      };
+      const get = jest.fn().mockResolvedValue(offered);
+      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
+      await withRoute(get, getDaemonOwnerSession, async (route) => {
+        const sink = jest.fn();
+        await expect(
+          route.readClaudeAuthStatusOnDaemon({ forceRefresh: true }, sink),
+        ).resolves.toEqual(daemonStatus);
+        expect(instruction).toHaveBeenCalledWith(
+          'core.providerAuth.claude.status',
+          { forceRefresh: true },
+        );
+        expect(sink).toHaveBeenCalledWith(snapshot, undefined);
+      });
+
+      const unoffered = jest.fn(() =>
+        Promise.resolve(providerAuthSession(false)),
+      );
+      await withRoute(unoffered, getDaemonOwnerSession, async (route) => {
+        await expect(
+          route.readClaudeAuthStatusOnDaemon({ forceRefresh: true }, jest.fn()),
+        ).resolves.toEqual({
+          authenticated: false,
+          accountLabel: null,
+          detail: null,
+          error: 'Could not verify Claude authentication.',
+          probeFailed: true,
+        });
+      });
+    });
+
+    it('routes settings:codex-auth-status through core.providerAuth.codex.status, syncs mirror sink, and fails closed when unavailable', async () => {
+      const daemonStatus = {
+        authenticated: true,
+        accountLabel: 'codex@example.com',
+        detail: 'pro',
+        error: null,
+        accountEmail: 'codex@example.com',
+        planType: 'pro',
+        accountKind: 'subscription' as const,
+      };
+      const daemonResult = {
+        status: daemonStatus,
+        snapshot,
+        transition: null,
+      };
+      const instruction = jest.fn().mockResolvedValue(daemonResult);
+      const offered = {
+        client: {
+          manifest: { has: (): boolean => true },
+          identity: { runtimeId: 'daemon', daemonEpoch: 'epoch' },
+          signal: new AbortController().signal,
+          query: jest.fn().mockResolvedValue(snapshot),
+          instruction,
+        },
+      };
+      const get = jest.fn().mockResolvedValue(offered);
+      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
+      await withRoute(get, getDaemonOwnerSession, async (route) => {
+        const sink = jest.fn();
+        await expect(
+          route.readCodexAuthStatusOnDaemon({ forceRefresh: true }, sink),
+        ).resolves.toEqual(daemonStatus);
+        expect(instruction).toHaveBeenCalledWith(
+          'core.providerAuth.codex.status',
+          { forceRefresh: true },
+        );
+        expect(sink).toHaveBeenCalledWith(snapshot, undefined);
+        // A typed refusal is not an outage: it propagates, as for Claude.
+        const refusal = new Error('permission_denied');
+        instruction.mockRejectedValueOnce(refusal);
+        await expect(route.readCodexAuthStatusOnDaemon({}, sink)).rejects.toBe(
+          refusal,
+        );
+        expect(instruction).toHaveBeenLastCalledWith(
+          'core.providerAuth.codex.status',
+          {},
+        );
+        expect(sink).toHaveBeenCalledTimes(1);
+      });
+
+      const unoffered = jest.fn(() =>
+        Promise.resolve(providerAuthSession(false)),
+      );
+      await withRoute(unoffered, getDaemonOwnerSession, async (route) => {
+        await expect(
+          route.readCodexAuthStatusOnDaemon({ forceRefresh: true }, jest.fn()),
+        ).resolves.toEqual({
+          authenticated: false,
+          accountLabel: null,
+          detail: null,
+          error: 'Could not verify Codex authentication.',
+          probeFailed: true,
+        });
+      });
+    });
   });
 });
 
@@ -4892,14 +5020,35 @@ describe('CAN-9909 displaced Claude launch gate', () => {
     mockApprovalCheck.mockReset();
   });
 
+  // The daemon-runner eligibility check (CAN-9909 B4 Batch 2) reads the same
+  // workspace terminal env before the launch does, so a test's terminal holds
+  // for the whole run rather than one read, then the default comes back.
+  async function withTerminalEnvironment<T>(
+    env: Record<string, string>,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const defaultTerminalEnv = terminalEnvFor.getMockImplementation();
+    if (defaultTerminalEnv === undefined) {
+      throw new Error('terminalEnvFor has no default implementation');
+    }
+    terminalEnvFor.mockImplementation(() => env);
+    try {
+      return await run();
+    } finally {
+      terminalEnvFor.mockImplementation(defaultTerminalEnv);
+    }
+  }
+
   it('takes Bedrock and Vertex inputs from the terminal alone', async () => {
-    terminalEnvFor.mockReturnValueOnce({
-      AWS_REGION: 'terminal-region',
-      AWS_PROFILE: 'terminal-profile',
-      GOOGLE_APPLICATION_CREDENTIALS: '/terminal/google',
-      LD_EXAMPLE: 'blocked',
-    });
-    const { options } = await displaced(runHelper('pr_generation'));
+    const { options } = await withTerminalEnvironment(
+      {
+        AWS_REGION: 'terminal-region',
+        AWS_PROFILE: 'terminal-profile',
+        GOOGLE_APPLICATION_CREDENTIALS: '/terminal/google',
+        LD_EXAMPLE: 'blocked',
+      },
+      () => displaced(runHelper('pr_generation')),
+    );
     expect([
       options?.env?.AWS_REGION,
       options?.env?.AWS_PROFILE,
@@ -4917,12 +5066,14 @@ describe('CAN-9909 displaced Claude launch gate', () => {
       hostOperatingSystem: (): 'win32' => 'win32',
     }));
     try {
-      terminalEnvFor.mockReturnValueOnce({
-        Claude_Config_Dir: 'C:/profile',
-        Home: 'C:/home',
-        UserProfile: 'C:/user',
-      });
-      const { options } = await displaced(runHelper('pr_generation'));
+      const { options } = await withTerminalEnvironment(
+        {
+          Claude_Config_Dir: 'C:/profile',
+          Home: 'C:/home',
+          UserProfile: 'C:/user',
+        },
+        () => displaced(runHelper('pr_generation')),
+      );
       expect(mockGateModAdmission.mock.calls.at(-1)?.[0]).toMatchObject({
         home: 'C:/home',
       });

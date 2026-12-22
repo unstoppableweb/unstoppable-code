@@ -78,6 +78,10 @@ interface QueuedMessageBubbleProps {
   message: QueuedChatMessage;
   index: number;
   onClear?: (index: number) => void;
+  /** Moves this queued message one slot earlier in the queue. */
+  onMoveUp?: () => void;
+  /** Moves this queued message one slot later in the queue. */
+  onMoveDown?: () => void;
   /** Interrupt: stops the running turn so this message sends now. */
   onForce?: (index: number) => void;
   /** Retry a send that failed, for example a Claude terminal launch. */
@@ -121,6 +125,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   receivingContext: explicitContext,
   index,
   onClear,
+  onMoveUp,
+  onMoveDown,
   onForce,
   onRetry,
   onRunNow,
@@ -359,8 +365,12 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
               placement="corner"
               variant="badge"
               cornerLeading={<BubbleCopyBadge copyText={copyText} />}
+              onMoveUp={!isScheduled ? onMoveUp : undefined}
+              onMoveDown={!isScheduled ? onMoveDown : undefined}
               onEdit={showEdit && !isScheduled ? handleEdit : undefined}
               onCancel={onClear && !isScheduled ? handleClear : undefined}
+              editLocked={!isScheduled && message.editLocked === true}
+              anyEditing={!isScheduled && anyEditing}
               pending={message.pendingSend === true}
               editLabel="Edit queued message"
               cancelLabel="Clear queued message"

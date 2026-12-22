@@ -206,6 +206,15 @@ export function registerSharedMultiRepoPrepareRouteSuite(): void {
         for (const spy of spies.splice(0)) spy.mockRestore();
       });
 
+      // The test closures keep this describe's scope until the file ends;
+      // drop the isolated graph from it (CAN-9907).
+      afterAll(() => {
+        register = undefined as never;
+        access = undefined as never;
+        ipc = undefined as never;
+        channels = undefined as never;
+      });
+
       function registerHandlers(resolved: CanopyCallerDescriptor): {
         prepare: (event: unknown, request: unknown) => unknown;
         asked: jest.SpyInstance;
@@ -229,7 +238,7 @@ export function registerSharedMultiRepoPrepareRouteSuite(): void {
         spies.push(asked);
         const query = jest.fn();
         ipc.registerSharedMultiRepoHandlers({
-          dispatcher: { query, instruction: jest.fn() } as never,
+          dispatcher: { query, instruction: jest.fn() },
           resolveCaller: (): CanopyCallerDescriptor => resolved,
         });
         const prepare = handlers.get(

@@ -42,14 +42,43 @@ export interface DesktopBotTriggers {
   readonly failure: BotsWriteFailureReason | null;
   readonly retry: () => void;
   readonly change: (change: BotTriggerChange) => void;
+  /**
+   * CAN-10654: changes planned from the triggers as saved, read inside this
+   * save, then written in order as one save (New trigger's Add). `plan`
+   * also runs on what is shown, for the shown value until main answers.
+   */
+  readonly changePlanned: (
+    plan: (saved: BotTriggerSettings) => readonly BotTriggerChange[],
+  ) => void;
   /** Answer Telegram messages; `null` until read, as `triggers`. */
   readonly answersTelegram: boolean | null;
+  /**
+   * CAN-10646: whether the Bot has an Answer Telegram switch at all, as the
+   * read says: the default Bot has none, as it answers every Telegram
+   * message no other Bot takes. `null` until read, as `triggers`.
+   */
+  readonly hasTelegramSwitch: boolean | null;
   readonly setAnswersTelegram: (answersTelegram: boolean) => void;
   /**
    * CAN-10493: the template the Bot was created from, as last read; `null`
    * when none, or until read.
    */
   readonly createdFromTemplate: BotTemplateProvenance | null;
+}
+
+/**
+ * The Bot's triggers as saved now (CAN-10653: Delete plans from them), or
+ * `null` when the read fails. Nothing shown changes.
+ */
+export async function readSavedDesktopBotTriggers(
+  botId: string,
+): Promise<BotTriggerSettings | null> {
+  try {
+    return (await window.api.bots.loadTriggers({ botId })).triggers;
+  } catch (error: unknown) {
+    reportClientAppError(error);
+    return null;
+  }
 }
 
 /**
@@ -99,6 +128,9 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
   const saves = botSaves(botId);
   const [triggers, setTriggers] = useState<BotTriggerSettings | null>(null);
   const [answersTelegram, setAnswers] = useState<boolean | null>(null);
+  const [hasTelegramSwitch, setHasTelegramSwitch] = useState<boolean | null>(
+    null,
+  );
   const [createdFromTemplate, setCreatedFromTemplate] =
     useState<BotTemplateProvenance | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -117,14 +149,15 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
       saves.latest === savesAtStart &&
       saves.inFlight === 0;
     void window.api.bots
-      .loadSettings({ botId })
+      .loadTriggers({ botId })
       .then((settings) => {
         if (!current()) return;
         loaded.current = true;
         saves.guessed = false;
         setLoadFailed(false);
         setTriggers(settings.triggers);
-        setAnswers(settings.answersTelegram);
+        setAnswers(settings.answersTelegram ?? false);
+        setHasTelegramSwitch(settings.answersTelegram !== undefined);
         setCreatedFromTemplate(settings.createdFromTemplate);
       })
       .catch((error: unknown) => {
@@ -132,6 +165,7 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
         if (!current() || (loaded.current && !saves.guessed)) return;
         setTriggers(null);
         setAnswers(null);
+        setHasTelegramSwitch(null);
         setLoadFailed(true);
       });
     return (): void => {
@@ -203,6 +237,30 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
     [botId, save],
   );
 
+  const changePlanned = useCallback(
+    (
+      plan: (saved: BotTriggerSettings) => readonly BotTriggerChange[],
+    ): void => {
+      const now = new Date().toISOString();
+      setTriggers((current) =>
+        current === null
+          ? current
+          : plan(current).reduce(
+              (shown, next) => applyBotTriggerChange(shown, next, now),
+              current,
+            ),
+      );
+      save(async () => {
+        // A failed read fails the save: nothing is written from a guess.
+        let saved = (await window.api.bots.loadTriggers({ botId })).triggers;
+        for (const next of plan(saved))
+          saved = await saveDesktopBotTriggerChange(botId, next);
+        return saved;
+      }, setTriggers);
+    },
+    [botId, save],
+  );
+
   const setAnswersTelegram = useCallback(
     (next: boolean): void => {
       setAnswers(next);
@@ -217,7 +275,9 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
     failure,
     retry: (): void => setReadAttempt((attempt) => attempt + 1),
     change,
+    changePlanned,
     answersTelegram,
+    hasTelegramSwitch,
     setAnswersTelegram,
     createdFromTemplate,
   };

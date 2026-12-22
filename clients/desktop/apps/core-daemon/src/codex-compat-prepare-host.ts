@@ -5,26 +5,24 @@ import type { PluginCacheStore } from '@canopy/core-runtime/node/catalog/plugin-
 import { isLegacyCodexChatPluginMarketplace } from '@canopy/core-runtime/node/catalog/plugin-cache-sources';
 import { toPortablePluginRow } from '@canopy/core-runtime/node/catalog/plugin-read-handlers';
 import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
-import { isManagedPluginMarketplaceId } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import { readPluginCatalogUnobservedAsync } from '@canopy/execution-engine/node/plugins/catalog-read-health';
-import {
-  buildCodexQualifiedReferenceMap,
-  ensureCodexCompatibleClaudePlugin,
-  readClaudePluginCompatibilitySource,
-} from '@canopy/execution-engine/node/plugins/codex-plugin-compat';
 import { observePluginCopyReferences } from '@canopy/execution-engine/node/plugins/plugin-copy-references';
-import { scanPluginDetails } from '@canopy/execution-engine/node/plugins/plugin-scanner';
 import {
   type CatalogPluginCodexCompatResult,
   CatalogPluginCodexCompatResultSchema,
-  CORE_CATALOG_PLUGIN_WRITE_CODES,
   WORKER_CATALOG_CACHE_CODES,
 } from '@canopy/protocol/canopy-core';
+import {
+  buildCodexCompatCopy,
+  type CodexCompatBuilder,
+  createOffThreadCodexCompatBuilder,
+  embeddedCodexCompatBuildWorker,
+} from './codex-compat-build';
 
 /**
- * CAN-9911 P1 (Ruling 08:13 Q5): the daemon builds in process with sync fs,
- * so a plugin source over this bound, or one it cannot measure in time, is
- * declined and main builds it in its materialization worker instead.
+ * CAN-9911 P1 (Ruling 08:13 Q5): the daemon builds in process with sync fs
+ * only within this bound. A plugin source over it, or one it cannot measure
+ * in time, builds on the daemon's worker thread instead.
  */
 export const DAEMON_CODEX_COMPAT_BUILD_BOUND = {
   maxFiles: 2_000,
@@ -122,34 +120,51 @@ async function withinBuildBound(root: string): Promise<boolean> {
   }
 }
 
+/** Publishes raced by another writer before a prepare gives up. */
+export const DAEMON_CODEX_COMPAT_STALE_ATTEMPTS = 3;
+
+type PrepareRequest = Parameters<
+  CoreCatalogPluginWriteHost['prepareCodexCompatibility']
+>[0];
+
+const failure = (error: string): CatalogPluginCodexCompatResult => ({
+  success: false,
+  error,
+});
+
 /**
- * CAN-9911 P1: `core.catalog.plugin.codexCompat.prepare` on the daemon, the
- * writer of `plugins_cache`. It builds the plugin's MCP compatibility copy
- * into the immutable key dir P0 publishes (`ensureCodexCompatibleClaudePlugin`
- * never replaces a published key, so main's worker may build beside it) and
- * commits the `codexCompatibility` facet main's in-process prepare would,
- * through this daemon's catalog store. The copies it reads are leased first.
- * Declined before the catalog changes, so main runs it in process: a catalog
- * that is not valid or was recovered, a managed or legacy marketplace, a
- * source over the build bound, a reply the wire cannot carry, or another
- * writer publishing meanwhile. Each decline is that request's alone
- * (hostDeclined, CAN-9911 P2): main runs it in process but never marks the
- * session hostless, so a later prepare whose reply is lost is not rerun in
- * main. A key dir built before a decline is harmless: main's build of the
- * same key keeps it.
+ * CAN-9911: `core.catalog.plugin.codexCompat.prepare` on the daemon, the
+ * writer of `plugins_cache` and the only one that prepares (main's in-process
+ * prepare is gone from the resolve path). It builds the plugin's MCP
+ * compatibility copy into the immutable key dir P0 publishes
+ * (`ensureCodexCompatibleClaudePlugin` never replaces a published key) and
+ * commits the `codexCompatibility` facet through this daemon's catalog store,
+ * with the reply main's prepare sent. The copies it reads are leased first.
+ * A source within {@link DAEMON_CODEX_COMPAT_BUILD_BOUND} builds in process;
+ * a larger one, or one it cannot measure in time, builds on a worker thread
+ * (the compiled daemon's embedded worker; a source run builds in process).
+ * Managed marketplaces build as any other, as main's prepare did. A publish
+ * another writer raced is read and tried again, up to
+ * {@link DAEMON_CODEX_COMPAT_STALE_ATTEMPTS} times. It never hands a prepare
+ * back to main: what it cannot do is a failed prepare, with main's message
+ * where main had one.
  */
 export function createDaemonCodexCompatPrepareHost(options: {
   readonly dataRoot: string;
   readonly store: Pick<PluginCacheStore, 'token' | 'publish'>;
+  /** Builds a source over the bound; defaults as above. */
+  readonly offThreadBuild?: CodexCompatBuilder;
 }): CoreCatalogPluginWriteHost['prepareCodexCompatibility'] {
   const managedRoot = join(options.dataRoot, 'plugin-cache');
-  const declined = (): CanopyOperationError =>
-    new CanopyOperationError({
-      kind: 'capability_unavailable',
-      code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
-      message: 'Codex compatibility is prepared by the desktop app.',
-      retry: { kind: 'never' },
-    });
+  const cacheRoot = join(managedRoot, 'codex-compatibility');
+  const inProcess: CodexCompatBuilder = (input) =>
+    Promise.resolve().then(() => buildCodexCompatCopy(input));
+  const embedded = embeddedCodexCompatBuildWorker();
+  const offThread =
+    options.offThreadBuild ??
+    (embedded
+      ? createOffThreadCodexCompatBuilder({ workerSource: embedded })
+      : inProcess);
   /** The reply main would send, or undefined when the wire cannot carry it. */
   const reply = (row: unknown): CatalogPluginCodexCompatResult | undefined => {
     const parsed = CatalogPluginCodexCompatResultSchema.safeParse({
@@ -158,92 +173,81 @@ export function createDaemonCodexCompatPrepareHost(options: {
     });
     return parsed.success ? parsed.data : undefined;
   };
-  return async ({ marketplaceId, pluginName }) => {
+  const unreturnable = (): CatalogPluginCodexCompatResult =>
+    failure('The prepared plugin could not be returned.');
+
+  /** One read, build and publish; `stale` when another writer published first. */
+  const attempt = async ({
+    marketplaceId,
+    pluginName,
+  }: PrepareRequest): Promise<CatalogPluginCodexCompatResult | 'stale'> => {
     const expected = await options.store.token();
     const read = await readPluginCatalogUnobservedAsync(
       join(options.dataRoot, 'plugins-cache.json'),
     );
-    if (
-      read.state !== 'valid' ||
-      read.recovered !== undefined ||
-      isManagedPluginMarketplaceId(marketplaceId)
-    ) {
-      throw declined();
-    }
+    if (read.state !== 'valid')
+      return failure('Plugin cache is not initialized.');
+    // A damaged catalog reads as recovered: publish nothing over it.
+    if (read.recovered !== undefined)
+      return failure('The plugin catalog could not be read.');
     const lower = pluginName.toLowerCase();
     const marketplace = read.data.marketplaces.find(
       (entry) => entry.id === marketplaceId,
     );
-    if (marketplace && isLegacyCodexChatPluginMarketplace(marketplace))
-      throw declined();
-    const plugin = marketplace?.plugins.find(
-      (entry) => entry.name.toLowerCase() === lower,
-    );
-    if (!marketplace || !plugin)
-      return { success: false, error: 'Plugin not found.' };
-    if (plugin.facets.codex || plugin.facets.codexCompatibility) {
-      const prepared = reply(plugin);
-      if (!prepared) throw declined();
-      return prepared;
-    }
+    // Main's catalog hides the legacy Codex chat marketplace.
+    const plugin =
+      marketplace && !isLegacyCodexChatPluginMarketplace(marketplace)
+        ? marketplace.plugins.find(
+            (entry) => entry.name.toLowerCase() === lower,
+          )
+        : undefined;
+    if (!marketplace || !plugin) return failure('Plugin not found.');
+    if (plugin.facets.codex || plugin.facets.codexCompatibility)
+      return reply(plugin) ?? unreturnable();
     const claude = plugin.facets.claude;
-    if (!claude) {
-      return {
-        success: false,
-        error: 'Codex compatibility requires a Claude plugin facet.',
-      };
-    }
+    if (!claude)
+      return failure('Codex compatibility requires a Claude plugin facet.');
     const pluginPath = claude.cachePath ?? claude.installLocation;
     // Leased before the read, so no sweep retires the copy under the build.
     observePluginCopyReferences([pluginPath], managedRoot);
-    if (!(await withinBuildBound(pluginPath))) throw declined();
-    let facet;
+    const build = (await withinBuildBound(pluginPath)) ? inProcess : offThread;
+    let built;
     try {
-      const source = readClaudePluginCompatibilitySource({
+      built = await build({
         pluginName: claude.name,
         pluginPath,
         marketplaceId,
         category: claude.category ?? plugin.category ?? '',
+        cacheRoot,
       });
-      const built = ensureCodexCompatibleClaudePlugin(
-        source,
-        buildCodexQualifiedReferenceMap([source]),
-        {
-          cacheRoot: join(managedRoot, 'codex-compatibility'),
-          includeMcpServers: true,
-        },
-      );
-      observePluginCopyReferences([built.cacheDir], managedRoot);
-      facet = {
-        provider: 'codex' as const,
-        mode: 'compat' as const,
-        name: built.pluginName,
-        description: claude.description,
-        version: claude.version,
-        author: claude.author,
-        category: built.category || claude.category,
-        homepage: claude.homepage,
-        installLocation: built.cacheDir,
-        sourcePath: '',
-        marketplacePath: claude.marketplacePath,
-        cachePath: built.cacheDir,
-        cachedAt: new Date().toISOString(),
-        details: scanPluginDetails(built.cacheDir, { manifestKind: 'codex' }),
-      };
     } catch (error) {
       // Main's prepare answers a failed build the same way.
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return failure(error instanceof Error ? error.message : String(error));
     }
+    observePluginCopyReferences([built.cacheDir], managedRoot);
+    const facet = {
+      provider: 'codex' as const,
+      mode: 'compat' as const,
+      name: built.pluginName,
+      description: claude.description,
+      version: claude.version,
+      author: claude.author,
+      category: built.category || claude.category,
+      homepage: claude.homepage,
+      installLocation: built.cacheDir,
+      sourcePath: '',
+      marketplacePath: claude.marketplacePath,
+      cachePath: built.cacheDir,
+      cachedAt: new Date().toISOString(),
+      details: built.details,
+    };
     const updated = {
       ...plugin,
       providerSupport: { ...plugin.providerSupport, codex: 'compat' as const },
       facets: { ...plugin.facets, codexCompatibility: facet },
     };
     const answer = reply(updated);
-    if (!answer) throw declined();
+    if (!answer) return unreturnable();
     const catalog = {
       ...read.data,
       lastRefreshed: new Date().toISOString(),
@@ -271,14 +275,25 @@ export function createDaemonCodexCompatPrepareHost(options: {
       if (
         error instanceof CanopyOperationError &&
         error.payload.code === WORKER_CATALOG_CACHE_CODES.stale
-      ) {
-        throw declined();
-      }
+      )
+        return 'stale';
       throw error;
     }
     const stored = (committed as typeof catalog | undefined)?.marketplaces
       .find((entry) => entry.id === marketplaceId)
       ?.plugins.find((entry) => entry.name.toLowerCase() === lower);
     return (stored && reply(stored)) ?? answer;
+  };
+
+  return async (request) => {
+    for (
+      let tries = 0;
+      tries < DAEMON_CODEX_COMPAT_STALE_ATTEMPTS;
+      tries += 1
+    ) {
+      const result = await attempt(request);
+      if (result !== 'stale') return result;
+    }
+    return failure('The plugin catalog changed during preparation. Try again.');
   };
 }

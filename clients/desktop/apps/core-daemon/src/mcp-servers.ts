@@ -15,9 +15,11 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
+import type { McpServerSecretsStore } from '@canopy/core-runtime/node/vault';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
+  createMcpDeleteProjectOwnerCheck,
   McpConfigStateError,
   McpRemovalRefusedError,
   McpServerDiskRepository,
@@ -25,12 +27,18 @@ import {
   McpServerProbeService,
   SAFE_MCP_SERVER_ID_RE,
   type FindMcpAccountConnection,
+  type McpAccountProbePort,
   type McpDeleteScopeGate,
+  type McpDeleteWriteGuard,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
 import type {
   DaemonWorkspaceContextHeld,
   DaemonWorkspaceContextStore,
 } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import {
+  runInW5CommitQueue,
+  type W5CommitLogHostPort,
+} from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import type { McpServerData } from '@canopy/protocol/mcp-servers';
 import {
   CATALOG_GRANTS,
@@ -38,6 +46,7 @@ import {
   CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
   type CanopyCallerDescriptor,
+  type CatalogMcpServerDeleteProjectOwner,
   type CatalogMcpServerDeleteScopeFence,
 } from '@canopy/protocol/canopy-core';
 
@@ -105,10 +114,16 @@ export function createDaemonMcpServerRepository(
      * it (CAN-10242). Without it, only the cached copy is read.
      */
     curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
+    /**
+     * The `mcp-server` vault document (CAN-10581 M-1b), composed only where
+     * the daemon's flag selects the family. Without it nothing is kept.
+     */
+    secrets?: McpServerSecretsStore;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
   const curatedCatalog = options?.curatedCatalog;
+  const secrets = options?.secrets;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
@@ -118,6 +133,7 @@ export function createDaemonMcpServerRepository(
       ...(curatedCatalog && {
         listCuratedCatalog: () => curatedCatalog.list(),
       }),
+      ...(secrets && { secrets }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -158,7 +174,7 @@ export function readDaemonMcpServerForCopy(
  * context revision, and the requested scope still current (a membership, or
  * scoping still off).
  */
-function fenceHolds(
+export function fenceHolds(
   current: DaemonWorkspaceContextHeld,
   fence: CatalogMcpServerDeleteScopeFence,
 ): boolean {
@@ -186,18 +202,47 @@ function fenceHolds(
  * fence check and the writes run in one turn of the context's queue, so no
  * sync or switch lands between them. Main is the context's only writer and
  * syncs every account or workspace change here. No store holds no scope.
+ * A fence's `project` is checked as the delete's write guard, inside the W5
+ * host's final-decision queue, where every manifest commit (main's owner
+ * changes included) is decided: no transfer commits between that check and
+ * the delete's last write, so one arriving then lands after the delete. A
+ * core serving without that host checks the owner right before the writes.
  */
 function workspaceScopeGate(
   store: Pick<DaemonWorkspaceContextStore, 'hold'> | undefined,
   fence: CatalogMcpServerDeleteScopeFence,
+  checkProjectOwner: (
+    project: CatalogMcpServerDeleteProjectOwner,
+  ) => Promise<void>,
+  manifestCommits: W5CommitLogHostPort | undefined,
 ): McpDeleteScopeGate {
   return (commit) => {
     if (!store)
       return Promise.reject(new McpRemovalRefusedError('scope_changed'));
-    return store.hold((current) => {
+    return store.hold(async (current) => {
       if (!fenceHolds(current, fence))
         throw new McpRemovalRefusedError('scope_changed');
-      return commit();
+      const { project } = fence;
+      if (!project) return commit();
+      const checkThenWrite: McpDeleteWriteGuard = async (write) => {
+        await checkProjectOwner(project);
+        await write();
+      };
+      // Degraded (`writer_unavailable`), this core decides no manifest commit
+      // to hold off: the owner is checked right before the writes, unqueued.
+      if (!manifestCommits) return commit(checkThenWrite);
+      return commit((write) =>
+        // Held over the in-process W5 worker, local reads and the delete's
+        // own writes only: never another process or the network.
+        runInW5CommitQueue(manifestCommits, async () => {
+          // As the record port's commits do: a change decided before a worker
+          // failure is applied before the manifest is read. A worker that
+          // can't report commits nothing either, so the manifest as read
+          // decides.
+          await manifestCommits.recoveryReport().catch(() => undefined);
+          await checkThenWrite(write);
+        }),
+      );
     });
   };
 }
@@ -233,6 +278,12 @@ export function createDaemonUserEnvironment(): UserEnvironmentPort {
 export function createDaemonMcpServers(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
+  /**
+   * The Cloud MCP proxy access account-handler probes, status and
+   * `accountTools.discover` use (CAN-10372). Absent (no Cloud custody, a
+   * local-only build), those servers are refused and listed not connected.
+   */
+  accountMcpProbe?: McpAccountProbePort;
   /** The daemon's shared resolver; absent, this module creates its own. */
   userEnvironment?: UserEnvironmentPort;
   /**
@@ -242,6 +293,12 @@ export function createDaemonMcpServers(options: {
   repository?: McpServerDiskRepository;
   /** The scope a delete's `scopeFence` is checked against at its commit. */
   workspaceContext?: DaemonWorkspaceContextStore;
+  /**
+   * The daemon's W5 host, whose final-decision queue a fenced project's
+   * owner check and the delete's writes run in. Absent, that check runs
+   * unqueued, right before the writes.
+   */
+  manifestCommits?: W5CommitLogHostPort;
 }): DaemonMcpServers {
   const withProcessFileLock = daemonProcessFileLock(options.dataRoot);
   const repository =
@@ -265,9 +322,13 @@ export function createDaemonMcpServers(options: {
     ...(options.findAccountConnection
       ? { findAccountConnection: options.findAccountConnection }
       : {}),
+    ...(options.accountMcpProbe
+      ? { accountMcpProbe: options.accountMcpProbe }
+      : {}),
   });
+  const checkProjectOwner = createMcpDeleteProjectOwnerCheck(options.dataRoot);
   const handlers = createCoreMcpServerHandlers({
-    listStatuses: () => probe.listStatuses(),
+    listStatuses: (statusOptions) => probe.listStatuses(statusOptions),
     loadIndex: () => repository.loadIndexWithUrlBackfill(),
     loadServer: (serverId) => repository.loadServerView(serverId),
     saveServer: (params, signal) => repository.saveServer(params, signal),
@@ -278,7 +339,13 @@ export function createDaemonMcpServers(options: {
           serverId,
           signal,
           precondition,
-          scopeFence && workspaceScopeGate(workspaceContext, scopeFence),
+          scopeFence &&
+            workspaceScopeGate(
+              workspaceContext,
+              scopeFence,
+              checkProjectOwner,
+              options.manifestCommits,
+            ),
         )
         .catch(logDeleteFailure('MCP server delete failed'));
       probe.clearHealthForServer(serverId);
@@ -289,15 +356,18 @@ export function createDaemonMcpServers(options: {
         .catch(logDeleteFailure('MCP server delete plan failed')),
     setConfigEnabled: (serverId, configId, enabled, signal) =>
       repository.setConfigEnabled(serverId, configId, enabled, signal),
-    checkHealth: (serverId, configId, signal) =>
-      probe.checkHealth(serverId, configId, signal),
-    testConnection: (serverId, configId, signal) =>
-      probe.testConnection(serverId, configId, signal),
+    checkHealth: (serverId, configId, signal, expectedAccountId) =>
+      probe.checkHealth(serverId, configId, signal, expectedAccountId),
+    testConnection: (serverId, configId, signal, expectedAccountId) =>
+      probe.testConnection(serverId, configId, signal, expectedAccountId),
+    discoverAccountTools: (connectionId, expectedAccountId, signal) =>
+      probe.discoverAccountTools(connectionId, expectedAccountId, signal),
     getTools: (serverId, configId, oauthRevision, signal) =>
       probe.getTools(serverId, configId, oauthRevision, signal),
     listDetected: (selections) => probe.listDetected(selections),
   });
 
+  let secretsImport: Promise<void> = Promise.resolve();
   const module = defineRuntimeModule({
     name: 'core.catalog.mcpServer',
     plane: 'core',
@@ -312,7 +382,8 @@ export function createDaemonMcpServers(options: {
       streams: {},
     },
     // Revision 2: `index.list` and `get` carry every stored value (CAN-10371);
-    // `delete` takes a precondition and scope fence (CAN-10242).
+    // `delete` takes a precondition and scope fence, and revision 3 the
+    // fence's project owner (CAN-10242).
     schemaRevisions: CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
     services: [
       {
@@ -329,6 +400,26 @@ export function createDaemonMcpServers(options: {
           }
         },
       },
+      {
+        // CAN-10581 M-1b: the first import into the `mcp-server` vault
+        // document, then each start's re-import. In the background: opening
+        // the vault can take seconds, and nothing at startup needs it.
+        // Shutdown aborts it, which stops it between file reads and before
+        // its write, and its stop waits for it (within the phase deadline)
+        // before the vault is disposed.
+        name: 'core.catalog.mcpServer.secretsImport',
+        plane: 'core',
+        required: false,
+        start: (signal: AbortSignal): Promise<void> => {
+          secretsImport = repository
+            .importSecrets(signal)
+            .catch((error: unknown) => {
+              daemonWarn('MCP server secrets import failed', error);
+            });
+          return Promise.resolve();
+        },
+        stop: { 3: (): Promise<void> => secretsImport },
+      },
     ],
   });
   return {
@@ -341,6 +432,7 @@ export function createDaemonMcpServers(options: {
 export function createDaemonMcpServersModule(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
+  accountMcpProbe?: McpAccountProbePort;
   repository?: McpServerDiskRepository;
 }): RuntimeModule {
   return createDaemonMcpServers(options).module;

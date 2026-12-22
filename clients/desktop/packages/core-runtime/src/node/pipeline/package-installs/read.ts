@@ -7,18 +7,25 @@ import {
 import {
   PIPELINE_PACKAGE_GRANTS,
   type PipelinePackageInstallRecord,
+  type CapabilityPackageInstallRecord,
   type PipelinePackageInstallsListParams,
   type PipelinePackageInstallsListResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../../runtime/errors';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 
-/*
- * Read-only reader for `<data>/pipeline-package-installs.json` (CAN-9910 S6).
- * Writes remain with Electron main until Lane 5 moves package installs; the
- * daemon never mutates or repairs this file.
- */
+import {
+  isInstallLedger,
+  parsePipelinePackageInstallRow,
+  pipelinePackageInstallOwnerKey,
+} from './records';
+export {
+  parsePipelinePackageInstallRow,
+  pipelinePackageInstallOwnerKey,
+  wireInstalledAt,
+} from './records';
 
+// A read never repairs or mutates the daemon-owned ledger.
 export const PIPELINE_PACKAGE_INSTALLS_FILE_NAME =
   'pipeline-package-installs.json';
 
@@ -28,6 +35,37 @@ export function pipelinePackageInstallStorePath(dataRoot: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Every readable row. A missing file, or one this build cannot parse at all
+ * or from a newer version, reads as empty so package resolution keeps
+ * working; rows of no known shape are skipped. Keyed by owner, last row wins.
+ */
+export async function readCapabilityPackageInstalls(
+  dataRoot: string,
+): Promise<CapabilityPackageInstallRecord[]> {
+  let raw: string;
+  try {
+    raw = await readFile(pipelinePackageInstallStorePath(dataRoot), 'utf8');
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return [];
+    throw error;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!isInstallLedger(value)) return [];
+  const byOwner = new Map<string, CapabilityPackageInstallRecord>();
+  for (const row of value.records) {
+    const record = parsePipelinePackageInstallRow(row);
+    if (record)
+      byOwner.set(pipelinePackageInstallOwnerKey(record.owner), record);
+  }
+  return Array.from(byOwner.values());
 }
 
 function parsePipelineOwnerId(value: Record<string, unknown>): string | null {
@@ -129,20 +167,7 @@ export async function readPipelinePackageInstalls(
   } catch {
     return [];
   }
-  if (
-    isRecord(value) &&
-    typeof value.version === 'number' &&
-    value.version > 1
-  ) {
-    return [];
-  }
-  if (
-    !isRecord(value) ||
-    value.version !== 1 ||
-    !Array.isArray(value.records)
-  ) {
-    return [];
-  }
+  if (!isInstallLedger(value)) return [];
   const byPipelineId = new Map<string, PipelinePackageInstallRecord>();
   for (const entry of value.records) {
     const parsed = parsePipelineInstallRecord(entry);
@@ -186,7 +211,7 @@ interface PackageInstallRecordSubset {
   localContentHash?: string;
 }
 
-/** Read-only Agent install lookup; writes remain with the main install store. */
+/** Read-only Agent install lookup. */
 export async function findPackageInstallByAgentId(
   dataRoot: string,
   localId: string,
@@ -195,12 +220,33 @@ export async function findPackageInstallByAgentId(
   try {
     const raw = await readFile(storePath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    if (
-      !isRecord(parsed) ||
-      parsed.version !== 1 ||
-      !Array.isArray(parsed.records)
-    ) {
-      return null;
+    if (!isInstallLedger(parsed)) return null;
+    // CAN-9910: the daemon's ledger keeps the last valid row per owner, as its
+    // writer does; a row it cannot parse never answers.
+    if (parsed.version === 2) {
+      let matched: PackageInstallRecordSubset | null = null;
+      for (const entry of parsed.records) {
+        const record = parsePipelinePackageInstallRow(entry);
+        if (record?.owner.kind !== 'agent' || record.owner.localId !== localId)
+          continue;
+        matched = {
+          owner: { kind: 'agent', localId },
+          ...(record.distributionMode !== undefined && {
+            distributionMode: record.distributionMode,
+          }),
+          ...(record.distributionMode !== 'definition_only' &&
+            record.packageDigest !== undefined && {
+              packageDigest: record.packageDigest,
+            }),
+          ...(record.originExternalId !== undefined && {
+            originExternalId: record.originExternalId,
+          }),
+          ...(record.localContentHash !== undefined && {
+            localContentHash: record.localContentHash,
+          }),
+        };
+      }
+      return matched;
     }
     for (const entry of parsed.records) {
       if (!isRecord(entry) || !isRecord(entry.owner)) continue;

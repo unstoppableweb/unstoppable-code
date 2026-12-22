@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import {
+  CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
+  CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+} from '@canopy/protocol/canopy-core';
 import { RESUME_START_SPACING_MS } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import type {
   ResumeQueueEntry,
@@ -133,6 +137,12 @@ function suppressionIsLive(
 const pending = (entry: ResumeQueueEntry): boolean =>
   entry.status === 'waiting' || entry.status === 'resuming';
 
+function boundError(error: string | undefined): string | undefined {
+  return error === undefined
+    ? undefined
+    : error.slice(0, CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+}
+
 /** Core-owned admission policy. Dispatch never holds the command/persistence lock. */
 export class ResumeQueueService {
   private state: ResumeQueueSnapshot = {
@@ -173,7 +183,12 @@ export class ResumeQueueService {
             error:
               'Could not verify the interrupted resume. Check the session before trying again.',
           }));
-        Object.assign(entry, result);
+        Object.assign(
+          entry,
+          result.error !== undefined
+            ? { ...result, error: boundError(result.error) }
+            : result,
+        );
         changed = true;
       }
       if (changed) await this.commit(recovered);
@@ -364,9 +379,9 @@ export class ResumeQueueService {
           await this.deps.readLiveAutomaticResumeInterruptionKeys?.(
             Array.from(suppressed.values()),
           );
-        next.suppressedAutomaticResumes = Array.from(
-          suppressed.values(),
-        ).filter((entry) => !liveKeys || suppressionIsLive(entry, liveKeys));
+        next.suppressedAutomaticResumes = Array.from(suppressed.values())
+          .filter((entry) => !liveKeys || suppressionIsLive(entry, liveKeys))
+          .slice(-CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED);
         next.entries = [];
         next.paused = false;
       } else throw new Error('Invalid resume queue action.');
@@ -386,9 +401,9 @@ export class ResumeQueueService {
       const liveKeys =
         await this.deps.readLiveAutomaticResumeInterruptionKeys?.(previous);
       if (!liveKeys) return;
-      const retained = previous.filter((entry) =>
-        suppressionIsLive(entry, liveKeys),
-      );
+      const retained = previous
+        .filter((entry) => suppressionIsLive(entry, liveKeys))
+        .slice(-CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED);
       if (previous.length === retained.length) return;
       next.suppressedAutomaticResumes = retained;
       await this.commit(next);
@@ -460,7 +475,9 @@ export class ResumeQueueService {
         // Keep that claim for recovery rather than recording a terminal failure.
         if (this.stopped) return;
         status = 'failed';
-        error = failure instanceof Error ? failure.message : String(failure);
+        error = boundError(
+          failure instanceof Error ? failure.message : String(failure),
+        );
       }
       await this.finish(entry.id, status, error);
       this.nextStartAt = this.deps.now() + RESUME_START_SPACING_MS;
@@ -482,7 +499,7 @@ export class ResumeQueueService {
       const entry = next.entries.find((candidate) => candidate.id === id);
       if (!entry || entry.status === 'stopped') return;
       entry.status = status;
-      if (error) entry.error = error;
+      if (error) entry.error = boundError(error);
       await this.commit(next);
     });
   }
@@ -500,7 +517,7 @@ export class ResumeQueueService {
         ...this.state,
         revision: this.state.revision + 1,
         paused: true,
-        error: this.state.error ?? error,
+        error: this.state.error ?? boundError(error),
       };
       this.deps.changed(this.snapshot());
     }

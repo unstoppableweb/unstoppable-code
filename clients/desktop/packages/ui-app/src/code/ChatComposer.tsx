@@ -126,6 +126,14 @@ export interface ChatComposerProps {
    */
   readonly sendButton?: 'label' | 'arrow';
   /**
+   * The arrow send's tone: `neutral` (the inverse fill, never the accent)
+   * when the message starts no turn, such as a live share viewer's room
+   * message, which everyone in the chat sees and the agent never receives
+   * (CAN-10560). Defaults to the accent. `neutral` also names the send
+   * "Send to everyone": the one composer that takes it posts to a room.
+   */
+  readonly sendTone?: 'accent' | 'neutral';
+  /**
    * A host's `@` list (live share room mode, CAN-10563), shown above the
    * composer while the caret is in an `@` word. `tokens` are the rows that
    * can be picked for the word typed so far, in order: arrows move the
@@ -211,6 +219,7 @@ function ChatComposerContent({
   restoreDraftOnReject = false,
   insertChatId,
   sendButton = 'label',
+  sendTone = 'accent',
   mentions,
 }: ChatComposerProps): JSX.Element {
   // Remounting the editor (bumping the key + recreating the instance) is the
@@ -544,6 +553,10 @@ function ChatComposerContent({
                 onSend={send}
                 disabled={!canSend}
                 pending={false}
+                tone={sendTone}
+                {...(sendTone === 'neutral' && {
+                  actionLabel: 'Send to everyone',
+                })}
                 dataTestId="chat-composer-send"
               />
             ) : (

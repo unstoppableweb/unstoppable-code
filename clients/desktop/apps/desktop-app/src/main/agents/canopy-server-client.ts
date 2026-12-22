@@ -252,11 +252,11 @@ export async function automationAgentPackageMatches(
   // Defer the install ledger until needed; its services also use this client.
   const { findCapabilityPackageInstallByOwner } =
     await import('../pipelines/pipeline-package-install-store');
-  const { getPipelinePackageInstallStorePath } = await import('../lib/paths');
-  const receipt = await findCapabilityPackageInstallByOwner(
-    getPipelinePackageInstallStorePath(),
-    { kind: 'agent', localId: local.id },
-  );
+  const { getDataDir } = await import('../lib/paths');
+  const receipt = await findCapabilityPackageInstallByOwner(getDataDir(), {
+    kind: 'agent',
+    localId: local.id,
+  });
   return (
     receipt !== null &&
     receipt.distributionMode !== 'definition_only' &&

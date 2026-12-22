@@ -6,6 +6,8 @@ import { CoreW5MaintenanceRequestSchema } from '@canopy/protocol/canopy-core';
 import { W5BackupRecoveryError } from '@canopy/core-runtime/node/w5/backup';
 import {
   executeW5Recovery,
+  prepareW5Recovery,
+  type W5RecoveryHostOptions,
   launcherStorageOverride,
 } from '@canopy/core-client/node';
 import {
@@ -25,11 +27,7 @@ import {
 } from '@canopy/core-runtime/node/w5/maintenance-types';
 
 /** Native launch adapter only; no canonical writer, bootstrap host or fallback. */
-export async function runElectronW5Maintenance(
-  dataRoot: string,
-  request: W5MaintenanceRequest,
-  signal: AbortSignal,
-): Promise<W5MaintenanceResult> {
+async function recoveryHost(dataRoot: string): Promise<W5RecoveryHostOptions> {
   const os = hostPlatformOperatingSystem();
   const { platform, ownedChildPath } = await getW5RecoveryPlatform();
   const name = `${daemonName(BRAND)}${os === 'win32' ? '.exe' : ''}`;
@@ -58,7 +56,7 @@ export async function runElectronW5Maintenance(
               'core-owned-child.node',
             ),
   });
-  const reply = await executeW5Recovery({
+  return {
     dataRoot,
     runtimeMode: app.isPackaged ? getCanopyRuntimeMode() : 'dev',
     executable,
@@ -66,9 +64,25 @@ export async function runElectronW5Maintenance(
     children,
     endpointFor: (name) =>
       platform.endpoints.address({ dataRoot, endpointName: name }).path,
+    platform: os,
+  };
+}
+
+export async function prepareElectronW5Recovery(
+  dataRoot: string,
+): Promise<void> {
+  await prepareW5Recovery(await recoveryHost(dataRoot));
+}
+
+export async function runElectronW5Maintenance(
+  dataRoot: string,
+  request: W5MaintenanceRequest,
+  signal: AbortSignal,
+): Promise<W5MaintenanceResult> {
+  const reply = await executeW5Recovery({
+    ...(await recoveryHost(dataRoot)),
     request: CoreW5MaintenanceRequestSchema.parse(request),
     signal,
-    platform: os,
   });
   if (reply.state === 'complete') return reply.result;
   if (reply.state === 'recovery-required')

@@ -1,7 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
 import { BRAND } from '@canopy/brand/current';
-import { parseAgentRouteModelId } from '@canopy/protocol/agents';
+import {
+  isValidSharedAgentModelId,
+  parseAgentRouteModelId,
+} from '@canopy/protocol/agents';
 import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
 import type { BackgroundCapabilities } from '@canopy/desktop-shared/node/background-execution-context';
 import {
@@ -29,7 +32,7 @@ import {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { getPipelinePluginDefaultKey } from '@canopy/execution-engine/pipelines/plugin-collections';
 import type { ShareablePluginCatalog } from '../plugins/shareable-plugin-resolution';
-import { getAgentModelsFilePath, getMcpServerFilePath } from '../lib/paths';
+import { getMcpServerFilePath } from '../lib/paths';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { accountMcpConnectionUnusableReason } from '../canopy-cloud/mcp-connection-usable';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
@@ -70,11 +73,6 @@ class InventoryRefusal extends Error {
   }
 }
 
-function isMissingOrTornFile(error: unknown): boolean {
-  return (
-    error instanceof SyntaxError || (isRecord(error) && error.code === 'ENOENT')
-  );
-}
 const RECEIPT_LOOKUP_PARTITION = 'background-capability-lookup';
 const LOCAL_PROVIDER_MARKETPLACE_SOURCE_TYPES = new Set([
   'github',
@@ -89,35 +87,41 @@ type ConfiguredAgent = Pick<
   'remoteId' | 'importedFromRemoteId' | 'pluginSelections'
 >;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-/** Read only the fields authorization needs from a version 1 agent models file. */
-function findConfiguredAgent(
-  parsed: unknown,
+/**
+ * Only the fields authorization needs from the Agent core-daemon serves:
+ * core-daemon is agent-models.json's only writer (CAN-9909); this read goes
+ * through it, never the file.
+ * Across contexts: this authorization is the context check.
+ */
+async function readConfiguredAgent(
   id: string,
-): ConfiguredAgent | undefined {
-  if (
-    !isRecord(parsed) ||
-    parsed.version !== 1 ||
-    !Array.isArray(parsed.agents)
-  )
-    return undefined;
-  const row: unknown = parsed.agents.find(
-    (agent: unknown) => isRecord(agent) && agent.id === id,
-  );
-  if (!isRecord(row)) return undefined;
-  const remoteId = optionalString(row.remoteId);
-  const importedFromRemoteId = optionalString(row.importedFromRemoteId);
+): Promise<ConfiguredAgent | undefined> {
+  // No stored Agent can have this id; the daemon would refuse the argument.
+  if (!isValidSharedAgentModelId(id)) return undefined;
+  let agent: AgentModelDefinition | null;
+  try {
+    const { getDaemonAgentDefinitionsRoute } =
+      await import('../canopy-runtime/daemon-agent-definitions-route');
+    ({ agent } = await getDaemonAgentDefinitionsRoute().get({
+      id,
+      resourceContextEnabled: false,
+    }));
+  } catch {
+    // The daemon is down, or it can't read its file: retried within
+    // CAN-6900's bound, never a grant.
+    throw new InventoryRefusal(unavailable);
+  }
+  if (!agent) return undefined;
+  const remoteId = optionalString(agent.remoteId);
+  const importedFromRemoteId = optionalString(agent.importedFromRemoteId);
   return {
     ...(remoteId ? { remoteId } : {}),
     ...(importedFromRemoteId ? { importedFromRemoteId } : {}),
-    pluginSelections: normalizePluginSelections(row.pluginSelections),
+    pluginSelections: normalizePluginSelections(agent.pluginSelections),
   };
 }
 
@@ -519,15 +523,7 @@ export function createBackgroundCapabilityResolver(
     if (!id?.startsWith('agent_model_')) return { allow: true };
     // A chat route id is authorized as the Agent it pins.
     const agentId = parseAgentRouteModelId(id)?.agentId ?? id;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(getAgentModelsFilePath(), 'utf8'));
-    } catch (error) {
-      // Not written yet, or read mid-write.
-      if (isMissingOrTornFile(error)) throw new InventoryRefusal(unavailable);
-      throw error;
-    }
-    const agent = findConfiguredAgent(parsed, agentId);
+    const agent = await readConfiguredAgent(agentId);
     if (!agent) return missing;
     const result = await installed(
       'agents',

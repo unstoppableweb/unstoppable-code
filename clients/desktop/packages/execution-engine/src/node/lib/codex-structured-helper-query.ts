@@ -10,7 +10,11 @@ import {
   normalizeCodexStructuredOutput,
 } from '../../lib/codex-structured-output';
 import { parseStructuredJsonResult } from '../../lib/claude-structured-output';
-import { StructuredHelperQueryError } from '../../lib/helper-error-usage';
+import { classifyAgentFailure } from '../../agent-failures/classifier';
+import {
+  HelperQuotaError,
+  StructuredHelperQueryError,
+} from '../../lib/helper-error-usage';
 import { mergeHelperUsage, type HelperUsage } from '../../lib/helper-usage';
 import type { ThinkingLevel } from '../../types/thinking';
 import { isJsonValue } from '../codex-runtime/rollout-seed';
@@ -234,6 +238,18 @@ export async function runCodexStructuredHelperQuery(
       const usage =
         attempt === 1 ? turnUsage : mergeHelperUsage(spent, turnUsage);
       if (outcome.status !== 'completed') {
+        if (
+          options.codexConfig?.model_provider === 'canopy_account_proxy' &&
+          outcome.status === 'failed' &&
+          classifyAgentFailure({
+            provider: 'codex',
+            model: options.model,
+            accountScope: 'native',
+            events: [],
+            error: new Error(outcome.error ?? ''),
+          })?.kind === 'provider_usage_limit'
+        )
+          throw new HelperQuotaError(usage);
         if (!last && isStructuredOutputFailure(outcome.error)) {
           spent = usage;
           continue;

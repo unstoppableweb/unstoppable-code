@@ -876,6 +876,30 @@ export function isAccountMcpConnectionEnabled(
 }
 
 /**
+ * The copy for an account MCP probe with no usable Cloud login, or another
+ * account's (CAN-10372's D1 refusal). Shared by main and the daemon as the
+ * refusal's message, and the fixed copy main's stable IPC rejection shows for
+ * its code (`MCP_ACCOUNT_SIGN_IN_REQUIRED`).
+ */
+export const ACCOUNT_MCP_SIGN_IN_MESSAGE =
+  'Log in to use account MCP connections.';
+
+/**
+ * Why chats, agents and probes cannot use `connection`, or null when they
+ * can: it is signed in and the user has not turned it off in the cloud.
+ * Shared by Electron main and the core daemon (CAN-10372).
+ */
+export function accountMcpConnectionUnusableReason(
+  connection: Pick<AccountMcpConnection, 'status' | 'enabled'>,
+): string | null {
+  if (!isAccountMcpConnectionEnabled(connection))
+    return 'Account MCP connection is turned off.';
+  if (connection.status !== 'CONNECTED')
+    return `Account MCP connection is ${connection.status}.`;
+  return null;
+}
+
+/**
  * Advertised by clouds that accept `PATCH /mcp-connections/{id}` and remove a
  * connection outright with `DELETE /mcp-connections/{id}?remove=1`.
  */

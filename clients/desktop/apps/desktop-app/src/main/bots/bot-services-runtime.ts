@@ -17,7 +17,7 @@ import {
   type BotVisibility,
   type BotVisibilityDependencies,
 } from '@canopy/core-runtime/node/bots/registry-store';
-import type { BotRecord } from '@canopy/protocol/canopy-core';
+import type { BotPin, BotRecord } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
@@ -33,7 +33,11 @@ import { syncDirectory } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getAppAdvisorHomeDir, getDataDir } from '../lib/paths';
 import { isBotsExperimentEnabled } from './gate';
-import { getBotRegistryStore, savedLocalProjectExists } from './store-runtime';
+import {
+  getBotRegistryStore,
+  mainBotPinScope,
+  savedLocalProjectExists,
+} from './store-runtime';
 import { markBotSessionsForInstructionsChange } from '@canopy/core-runtime/node/agent/session';
 
 export {
@@ -212,6 +216,7 @@ export function getBotVisibility(): BotVisibility {
         store,
         isEnabled: isBotsExperimentEnabled,
         projectExists: savedLocalProjectExists,
+        pinScope: mainBotPinScope,
       }),
     };
   }
@@ -228,6 +233,11 @@ export async function readVisibleBot(botId: string): Promise<BotRecord> {
 
 export function projectVisible(record: BotRecord): Promise<BotRecord> {
   return getBotVisibility().projectVisible(record);
+}
+
+/** CAN-10694: the pins that count, those in the Bot's scope. */
+export function readBotPinsInScope(record: BotRecord): Promise<BotPin[]> {
+  return getBotVisibility().pinsInScope(record);
 }
 
 export async function readBotPinnedProjectIds(

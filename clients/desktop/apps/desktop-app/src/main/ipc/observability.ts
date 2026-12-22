@@ -39,6 +39,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { getObservabilityService } from '../observability';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import { getProviderUsageDaemonRoute } from '../agent-providers/provider-usage-refresh';
 import { getStablePostHogAnonymousKey } from '../lib/anonymous-id';
 import {
   readUsageDataPolicySnapshotOnDaemon,
@@ -403,7 +404,14 @@ export function registerObservabilityHandlers(
           new Error(`Invalid provider: ${String(provider)}`),
         );
       }
-      return service.refreshProviderUsage(provider);
+      // CAN-9905: the same worker.agent.providerUsage.refresh coordinator as
+      // provider-usage:refresh. core-daemon owns single-flight and the
+      // epoch and revision fences and tickets main's native read (Claude,
+      // Codex, Cursor and Copilot credentials stay in main; OpenCode and
+      // Antigravity discovery runs on the daemon). An outage refuses typed.
+      return getProviderUsageDaemonRoute()
+        .refresh(provider, { scope: 'native' })
+        .then((): void => undefined);
     },
   );
 

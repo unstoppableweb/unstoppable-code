@@ -5,16 +5,21 @@ import {
   CORE_SHARED_MULTI_REPO_QUERIES,
 } from '@canopy/protocol/canopy-core';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import { createSharedMultiRepoInDaemon } from '../canopy-runtime/electron-daemon-shared-multi-repo-create-access';
 import {
   prepareSharedMultiRepoInDaemon,
   requireSharedMultiRepoCaller,
 } from '../canopy-runtime/electron-daemon-shared-multi-repo-access';
+import {
+  getDaemonSharedMultiRepoCreation,
+  listDaemonSharedMultiRepoCreations,
+} from '../lib/daemon-shared-multi-repo-creations-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
 /** Authenticated thin projections; native paths never enter core DTOs. */
 export function registerSharedMultiRepoHandlers(runtime: {
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
+  dispatcher?: Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
   // CAN-9912 L6: core-daemon answers the preview; main authenticates the
@@ -30,47 +35,35 @@ export function registerSharedMultiRepoHandlers(runtime: {
   registerIpcHandler(
     IPC_CHANNELS.orgProjectsSharedMultiRepoCreate,
     (event, request: unknown) =>
-      runtime.dispatcher.instruction(
-        'core.workspace.sharedMultiRepo.create',
+      createSharedMultiRepoInDaemon(
+        runtime.resolveCaller(event),
         SharedMultiRepoCreateCommandSchema.parse(request),
-        {
-          caller: {
-            ...runtime.resolveCaller(event),
-            grants: ['core.workspace.write'],
-          },
-        },
       ),
   );
   registerIpcHandler(
     IPC_CHANNELS.orgProjectsSharedMultiRepoGetCreation,
     (event, request: unknown) =>
-      runtime.dispatcher.query(
-        'core.workspace.sharedMultiRepo.getCreation',
+      getDaemonSharedMultiRepoCreation(
+        {
+          ...runtime.resolveCaller(event),
+          grants: ['core.workspace.read'],
+        },
         CORE_SHARED_MULTI_REPO_QUERIES[
           'core.workspace.sharedMultiRepo.getCreation'
         ].params.parse(request),
-        {
-          caller: {
-            ...runtime.resolveCaller(event),
-            grants: ['core.workspace.read'],
-          },
-        },
       ),
   );
   registerIpcHandler(
     IPC_CHANNELS.orgProjectsSharedMultiRepoListCreations,
     (event, request: unknown) =>
-      runtime.dispatcher.query(
-        'core.workspace.sharedMultiRepo.listCreations',
+      listDaemonSharedMultiRepoCreations(
+        {
+          ...runtime.resolveCaller(event),
+          grants: ['core.workspace.read'],
+        },
         CORE_SHARED_MULTI_REPO_QUERIES[
           'core.workspace.sharedMultiRepo.listCreations'
         ].params.parse(request),
-        {
-          caller: {
-            ...runtime.resolveCaller(event),
-            grants: ['core.workspace.read'],
-          },
-        },
       ),
   );
 }

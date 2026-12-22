@@ -1,4 +1,5 @@
 import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
+import type * as ChatIngestRouteModule from '../../canopy-runtime/daemon-chat-ingest-route';
 import {
   registerApprovalSecretConsumer,
   resetPendingApprovalsForTests,
@@ -82,6 +83,24 @@ jest.mock('../../lib/workspace-registry', () => ({
   ...jest.requireActual<object>('../../lib/workspace-registry'),
   isCoworkWorkspace: (): boolean => false,
 }));
+
+// CAN-9909 Z-ING-b: the compiled rows send an approval card's turn pause to
+// core-daemon. This world keeps chats in process (pauseTurnsInProcess), so
+// its pauses stay with main's chat state.
+jest.mock('../../canopy-runtime/daemon-chat-ingest-route', () => {
+  const actual = jest.requireActual<typeof ChatIngestRouteModule>(
+    '../../canopy-runtime/daemon-chat-ingest-route',
+  );
+  return {
+    ...actual,
+    commitChatTurnPause: (
+      ...[pause, inProcess]: Parameters<typeof actual.commitChatTurnPause>
+    ): Promise<void> =>
+      actual.commitChatTurnPause(pause, inProcess, {
+        route: () => 'in_process',
+      }),
+  };
+});
 
 jest.mock('../../project-discovery/bots', () => ({
   isBotAccessAllowed: (): Promise<boolean> => Promise.resolve(false),
@@ -402,6 +421,7 @@ import type {
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
+import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   createDesktopEnvironmentPort,
   desktopEnvironmentPortDeps,
@@ -445,7 +465,47 @@ import {
   type SharedArtifact,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
-import { getChatStateService } from '../../services/chat-state-service';
+import {
+  getChatStateService,
+  resetChatStateServiceForTests,
+} from '../../services/chat-state-service';
+import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+
+const inProcessRoute = (): AgentHostRoute => 'in_process';
+
+/**
+ * The compiled rows less the two chat writer rows, as a host that keeps chats
+ * in process reads them: Electron main writes its own chats.
+ */
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) =>
+    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
+);
+
+/**
+ * CAN-6995: an approval card pauses its calling turn through main's chat
+ * state, which the compiled rows refuse to build: core-daemon owns chats.
+ * The boundaries below run main's chat state on a host that keeps chats in
+ * process, and stub the pause itself (CAN-5827).
+ */
+function pauseTurnsInProcess(): { restore: () => Promise<void> } {
+  const chats = createChatStateServiceFixture({
+    ownershipRows: IN_PROCESS_CHAT_ROWS,
+  });
+  resetChatStateServiceForTests(chats.service);
+  const pause = jest
+    .spyOn(chats.service, 'commitTurnPause')
+    .mockResolvedValue(undefined);
+  return {
+    restore: async (): Promise<void> => {
+      pause.mockRestore();
+      resetChatStateServiceForTests();
+      await chats.dispose();
+    },
+  };
+}
 
 function sharedRunCommentsFake(): AgentSharedRunCommentsPort<CanopyInjectedToolRuntime> {
   let state = commentState([]).comments;
@@ -919,6 +979,12 @@ function makeDesktopHost(world: ConformanceWorld): {
     getChatStatePort: () => port,
     chatServices: { getPort: () => port },
     chatCommandPort: port,
+    // CAN-6995: the compiled rows route chat reads to core-daemon. This
+    // world's chats live in its in-process chat port, Electron main's
+    // in-process read host, so the reads name that route.
+    chatStateReadRoute: { route: inProcessRoute },
+    chatContentReadRoute: { route: inProcessRoute },
+    chatAttachmentPreviewRoute: { route: inProcessRoute },
   });
 
   const withdrawnModels = new Set<string>();
@@ -1395,6 +1461,13 @@ describe('shared artifact republish on chat surfaces', () => {
       }),
       markRefused: () => Promise.resolve(),
       recordPublished: () => Promise.resolve(),
+      // CAN-10634: a bound run hears every outcome, so a refusal fails it.
+      recordRunRepublish: (id, executionId, notPublished) => {
+        calls.push(
+          `run:${id}:${executionId ?? 'turn'}:${notPublished ?? 'updated'}`,
+        );
+        return Promise.resolve();
+      },
       publishDeps: () => ({
         publisher: {
           findBySource: (): Promise<null> => Promise.resolve(null),
@@ -1486,6 +1559,7 @@ describe('shared artifact republish on chat surfaces', () => {
         'find:automation-1',
         'resolve:file:chat-1',
         'publish:automation-1:grant-1',
+        "run:automation-1:turn:The shared artifact wasn't updated: publishing is turned off on the server right now.",
       ]);
     },
   );
@@ -1763,21 +1837,19 @@ describe('shared run comments desktop boundaries', () => {
 
   // The calling chat isn't in this world's chat state; pausing its turn
   // while a card stands is chat state's own concern (CAN-5827).
-  let pause: jest.SpyInstance;
+  let inProcessChats: ReturnType<typeof pauseTurnsInProcess>;
   beforeEach(() => {
     sender.send.mockClear();
     resetApprovals();
-    pause = jest
-      .spyOn(getChatStateService(), 'commitTurnPause')
-      .mockResolvedValue(undefined);
+    inProcessChats = pauseTurnsInProcess();
     setDesktopChatWaitPresence({
       getMainWindow: () => chatWindow,
       remoteControllerAttached: () => false,
     });
   });
-  afterEach(() => {
+  afterEach(async () => {
     for (const session of sessions.splice(0)) session.dispose();
-    pause.mockRestore();
+    await inProcessChats.restore();
     setDesktopChatWaitPresence(null);
   });
 
@@ -2551,7 +2623,7 @@ describe('installed item removal approvals in the calling chat', () => {
 
   // The calling chat isn't in this world's chat state; pausing its turn
   // while a card stands is chat state's own concern (CAN-5827).
-  let pause: jest.SpyInstance;
+  let inProcessChats: ReturnType<typeof pauseTurnsInProcess>;
   beforeEach(() => {
     sender.send.mockClear();
     resetApprovals();
@@ -2562,20 +2634,18 @@ describe('installed item removal approvals in the calling chat', () => {
     mockInstalledItems.forceRemoval
       .mockReset()
       .mockResolvedValue({ serverId: 'removals-server', status: 'complete' });
-    pause = jest
-      .spyOn(getChatStateService(), 'commitTurnPause')
-      .mockResolvedValue(undefined);
+    inProcessChats = pauseTurnsInProcess();
     setDesktopChatWaitPresence({
       getMainWindow: () => chatWindow,
       remoteControllerAttached: () => false,
     });
   });
-  afterEach(() => {
+  afterEach(async () => {
     for (const controller of controllers.splice(0)) controller.abort();
     for (const session of sessions.splice(0)) session.dispose();
     resetApprovals();
     mockInstalledItems.active = false;
-    pause.mockRestore();
+    await inProcessChats.restore();
     setDesktopChatWaitPresence(null);
   });
 

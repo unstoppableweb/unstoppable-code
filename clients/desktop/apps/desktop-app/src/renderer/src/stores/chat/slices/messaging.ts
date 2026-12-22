@@ -180,6 +180,7 @@ import {
   retryFailedProvisionalFirstSendOnTab,
   withdrawProvisionalFirstSendFromTab,
   rejectUndispatchedProvisionalFirstSend,
+  withoutOwnPresentedFirstSend,
 } from '../provisional-first-send';
 import {
   type ChatBackendCancelResult,
@@ -698,13 +699,22 @@ export const createMessagingSlice: StateCreator<
     let eagerTab = eagerScope?.tabs.find(
       (entry) => entry.id === (target?.chatId ?? eagerScope.activeTabId),
     );
+    // This send's own early echo (a Home first send, a quick prompt) leaves
+    // its chat empty to the checks below, which settle an empty chat on its
+    // defaults before its first turn.
+    const presentedUserMessageId = options?.userMessageId;
+    const hasContentBeyondEcho = (tab: ChatTab): boolean =>
+      chatTabHasConversationContent(
+        withoutOwnPresentedFirstSend(tab, presentedUserMessageId),
+      );
+    const presentedSync = { presentedUserMessageId };
     if (
       eagerScope &&
       (!eagerTab ||
         (eagerTab.kind !== 'file' &&
           !eagerTab.readOnly &&
           eagerTab.status === 'idle' &&
-          !chatTabHasConversationContent(eagerTab) &&
+          !hasContentBeyondEcho(eagerTab) &&
           usesStampedChatDefault(eagerTab)))
     ) {
       const settled = await get().settleAntigravityDefault(sel.projectId);
@@ -714,7 +724,7 @@ export const createMessagingSlice: StateCreator<
       }
       if (settled && eagerTab) {
         const capturedTarget = { ...sel, chatId: eagerTab.id };
-        await get().syncActiveEmptyTabToDefaults(capturedTarget);
+        await get().syncActiveEmptyTabToDefaults(capturedTarget, presentedSync);
         target = capturedTarget;
         eagerTab = get().worktreeChats[eagerKey]?.tabs.find(
           (entry) => entry.id === capturedTarget.chatId,
@@ -765,7 +775,7 @@ export const createMessagingSlice: StateCreator<
       eagerTab &&
       eagerTab.status === 'idle' &&
       eagerTab.queuedMessages.length === 0 &&
-      !chatTabHasConversationContent(eagerTab) &&
+      !hasContentBeyondEcho(eagerTab) &&
       eagerTab.modelExplicitlyChosen !== true &&
       eagerTab.billingExplicitlyChosen !== true &&
       eagerTab.interfaceMode !== 'claude-code' &&
@@ -786,7 +796,7 @@ export const createMessagingSlice: StateCreator<
           options?.onPreDispatchRejected?.();
           return;
         }
-        await get().syncActiveEmptyTabToDefaults();
+        await get().syncActiveEmptyTabToDefaults(undefined, presentedSync);
         const currentTab = get().worktreeChats[eagerKey]?.tabs.find(
           (entry) => entry.id === eagerTab.id,
         );
@@ -821,13 +831,16 @@ export const createMessagingSlice: StateCreator<
       unstampedTab.executionHarnessExplicitlyChosen !== true &&
       unstampedTab.status === 'idle' &&
       unstampedTab.queuedMessages.length === 0 &&
-      !chatTabHasConversationContent(unstampedTab)
+      !hasContentBeyondEcho(unstampedTab)
     ) {
-      await get().syncActiveEmptyTabToDefaults({
-        projectId: sel.projectId,
-        worktreeId: sel.worktreeId,
-        chatId: unstampedTab.id,
-      });
+      await get().syncActiveEmptyTabToDefaults(
+        {
+          projectId: sel.projectId,
+          worktreeId: sel.worktreeId,
+          chatId: unstampedTab.id,
+        },
+        presentedSync,
+      );
     }
 
     if (rejectIfObsolete()) return;

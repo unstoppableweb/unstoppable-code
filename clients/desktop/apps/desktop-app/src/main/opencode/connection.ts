@@ -54,6 +54,7 @@ import { OpenCodeRuntimeInstaller } from './runtime-installer';
 import {
   connectOpenCodeOnDaemon,
   instructOpenCodeOnDaemon,
+  listOpenCodeModelsOnDaemon,
   OpenCodeDaemonRefusal,
   OpenCodeDaemonUnavailableError,
   readOpenCodeStatusOnDaemon,
@@ -66,9 +67,6 @@ import {
 } from '@canopy/core-runtime/node/agent/providers/opencode';
 
 let generation = 0;
-let cached:
-  | { generation: number; expires: number; models: OpenCodeModelEntry[] }
-  | undefined;
 interface DiscoveryResult {
   models: OpenCodeModelEntry[];
   accounts: OpenCodeAccountSnapshot;
@@ -315,7 +313,6 @@ export async function openManagedOpenCodeRuntime(options: {
 export async function revokeOpenCodeRuntimes(): Promise<void> {
   generation++;
   if (!connecting) observedAccountIdentities = undefined;
-  cached = undefined;
   publishOpenCodeAccounts(undefined);
   invalidateOpenCodeRuntimeAvailability();
   discovery?.controller.abort();
@@ -398,20 +395,6 @@ async function discover(
     }
     assertOpenCodeConnectionGeneration(managed.generation);
     managed.signal.throwIfAborted();
-    // Publish only after native session deletion and runtime teardown succeed.
-    if (requireEnabled && !context) {
-      cached = {
-        generation: managed.generation,
-        expires: Date.now() + 60_000,
-        models,
-      };
-      initOpenCodeModels(models);
-      publishOpenCodeAccounts(accounts);
-      observeOpenCodeConnection(
-        pendingInAppAccountConnection ? 'in_app' : 'read',
-      );
-      pendingInAppAccountConnection = false;
-    }
     return { models, accounts };
   } finally {
     if (!context) await managed.close();
@@ -421,29 +404,42 @@ async function discover(
 
 export async function listOpenCodeModels(
   signal: AbortSignal,
+  options?: { readonly refresh?: boolean },
 ): Promise<OpenCodeModelEntry[]> {
   signal.throwIfAborted();
-  const preferences = await readPreferencesFile();
-  signal.throwIfAborted();
-  if (!preferences.opencodeEnabled || connecting) return [];
+  if (connecting) return [];
   const clone = (models: readonly OpenCodeModelEntry[]): OpenCodeModelEntry[] =>
     models.map((entry) => ({
       ...entry,
       supportedThinkingLevels: [...entry.supportedThinkingLevels],
     }));
-  if (cached?.generation === generation && cached.expires > Date.now())
-    return clone(cached.models);
   if (!discovery) {
     const controller = new AbortController();
     const epoch = generation;
     const current: Discovery = {
       controller,
       waiters: 0,
-      promise: discover(
-        AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]),
-        true,
+      promise: listOpenCodeModelsOnDaemon(
+        options?.refresh ? { refresh: true } : {},
+        AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)]),
       )
-        .then((result) => result.models)
+        .then((result) => {
+          assertOpenCodeConnectionGeneration(epoch);
+          controller.signal.throwIfAborted();
+          const models = clone(result.models);
+          if (result.accounts !== undefined) {
+            initOpenCodeModels(models);
+            publishOpenCodeAccounts(result.accounts);
+            observeOpenCodeConnection(
+              pendingInAppAccountConnection ? 'in_app' : 'read',
+            );
+            pendingInAppAccountConnection = false;
+          } else {
+            initOpenCodeModels([]);
+            publishOpenCodeAccounts(undefined);
+          }
+          return models;
+        })
         .catch((error: unknown) => {
           if (epoch === generation && !controller.signal.aborted)
             publishOpenCodeAccounts(unavailableAccounts());
@@ -706,7 +702,6 @@ async function connectOpenCodeImpl(
     signal.throwIfAborted();
     assertOpenCodeConnectionGeneration(epoch);
     settledEnabled = true;
-    cached = { generation: epoch, expires: Date.now() + 60_000, models };
     initOpenCodeModels(models);
     publishOpenCodeAccounts(accounts);
     const status: OpenCodeConnectionStatus = {
@@ -840,8 +835,7 @@ export async function refreshOpenCodeAccounts(
       return;
     }
     // An in-flight model discovery already reads accounts; keep its waiters alive.
-    if (!discovery) cached = undefined;
-    await listOpenCodeModels(signal);
+    await listOpenCodeModels(signal, { refresh: true });
   } catch {
     if (epoch === generation) publishOpenCodeAccounts(unavailableAccounts());
   } finally {

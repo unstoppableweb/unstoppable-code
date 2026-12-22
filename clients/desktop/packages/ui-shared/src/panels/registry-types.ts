@@ -223,6 +223,20 @@ export interface PanelIntentCallbacks {
   onSelectTab(groupId: string, panelId: string): void;
   /** Close one tab; closing the last tab implies closing the group. */
   onCloseTab(groupId: string, panelId: string): void;
+  /**
+   * Close several tabs of one group as one action. Optional: hosts that guard
+   * a close (a schedule warning, busy chats) apply that guard once to the
+   * whole batch. Omitted, the chrome closes them one by one through
+   * {@link onCloseTab}.
+   */
+  onCloseTabs?(groupId: string, panelIds: readonly string[]): void;
+  /**
+   * Whether {@link onCloseTabs} would close `tab`, beyond what `canCloseTab`
+   * already refuses (a desktop batch leaves a file with unsaved edits open,
+   * while closing that tab alone asks to save it). Omitted, every tab
+   * `canCloseTab` allows is in the batch.
+   */
+  canBatchCloseTab?(tab: PanelTabModel): boolean;
   /** Close a whole group and all of its tabs. */
   onCloseGroup(groupId: string): void;
   /** Split a group, creating a new group next to it. */

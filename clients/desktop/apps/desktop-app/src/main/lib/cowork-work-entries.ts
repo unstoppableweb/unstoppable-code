@@ -1,3 +1,8 @@
+import { workEntryReuseFingerprint } from '@canopy/core-runtime/node/work-entries';
+import type {
+  CoreWorkEntryCreateParams,
+  CoreWorkEntryCreateResult,
+} from '@canopy/protocol/canopy-core';
 import { assertCoworkChatRootPresent } from './cowork-folder-guard';
 import {
   captureLocalBotEffectAdmission,
@@ -83,6 +88,8 @@ import {
 import { deriveWorktreeChatBadgesSummary } from './chat-badge-sync';
 import { readChatTabsFile, readChatTabsFileForIndex } from './chat-tabs-reader';
 import { readChatArchivesFile } from './chat-archives';
+import { desktopChatReader, readChatSnapshot } from './chat-snapshot-reader';
+import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
@@ -1282,6 +1289,135 @@ async function loadWorkEntryPanelLayoutForReuse(
   return readWorkEntryPanelLayoutOfflineReadOnly(workspaceId, entryId);
 }
 
+async function seedWorkEntryMode(
+  workspaceId: string,
+  id: string,
+): Promise<void> {
+  try {
+    const mode = await readWorkspaceDefaultLayoutMode();
+    await panelLayoutModePersistenceStore.initialize(workspaceId, id, mode);
+  } catch (error) {
+    logMainProcessWarn('Failed to seed cowork Work Entry panel layout mode', {
+      workspaceId,
+      entryId: id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+async function inspectEmptyEntries(
+  workspaceId: string,
+  source: CoworkWorkEntriesFile,
+  sidebarItemGroupId?: string,
+): Promise<{ file: CoworkWorkEntriesFile; candidate?: CoworkWorkEntryMeta }> {
+  const hydrated = await hydrateMissingSummaries(workspaceId, source);
+  const file = hydrated.file;
+  const emptyCandidates = file.entries
+    .flatMap((entry) => {
+      const summary = summaryForEntry(workspaceId, entry);
+      // A Task a Bot made is that Bot's work, even before its first
+      // message, so a person's New chat never takes it over (CAN-8689).
+      if (
+        !summary ||
+        summary.chatCount > 1 ||
+        entry.createdBy !== undefined ||
+        entry.hasUserChanges === true ||
+        normalizeLabel(entry.title) ||
+        entry.pinned === true ||
+        entry.status === 'done'
+      )
+        return [];
+      return [entryMetaFromSummary(workspaceId, entry, summary)];
+    })
+    .sort((a, b) => entryRecencyMs(b) - entryRecencyMs(a))
+    .filter(
+      (meta) =>
+        meta.lastMessageAt === undefined &&
+        (!sidebarItemGroupId || meta.pinned !== true),
+    );
+  for (const candidate of emptyCandidates) {
+    const layoutCheck = await loadWorkEntryPanelLayoutForReuse(
+      workspaceId,
+      candidate.id,
+    );
+    if (layoutCheck.status === 'unavailable') {
+      continue;
+    }
+    if (layoutCheck.status === 'present') {
+      const { layout } = layoutCheck;
+      if (
+        typeof layout !== 'object' ||
+        layout === null ||
+        !('hasUserChanges' in layout) ||
+        layout.hasUserChanges !== false
+      ) {
+        const row = file.entries.find((entry) => entry.id === candidate.id);
+        if (row) row.hasUserChanges = true;
+        continue;
+      }
+    }
+    // Reuse checks inspect unopened history too. A legacy archive read via
+    // the repository would migrate every rejected candidate under this lock.
+    const legacyPath = getWorkspaceChatTabsFilePath(workspaceId, candidate.id);
+    const store = new ChatStorageV2(dirname(dirname(legacyPath)), candidate.id);
+    let empty: boolean;
+    if ((await store.authority()) === 'v1') {
+      const recovered = await readLegacyCatalog(workspaceId, candidate.id, '');
+      empty =
+        !recovered.hasArchives && recovered.summary.lastMessageAt === undefined;
+    } else {
+      const archives = await readChatArchivesFile(workspaceId, candidate.id);
+      empty = archives.archived.length === 0;
+    }
+    if (empty) {
+      return { file, candidate };
+    }
+  }
+  return { file };
+}
+
+/** Only evidence from this registry snapshot can authorize daemon reuse. */
+export async function inspectWorkEntryReuse(
+  workspaceId: string,
+  sidebarItemGroupId?: string,
+): Promise<NonNullable<CoreWorkEntryCreateParams['reuseInspection']>> {
+  const source = await readWorkEntriesFileStrict(workspaceId);
+  const fingerprint = workEntryReuseFingerprint(source.entries);
+  const { file, candidate } = await inspectEmptyEntries(
+    workspaceId,
+    source,
+    sidebarItemGroupId,
+  );
+  return {
+    fingerprint,
+    ...(candidate && { emptyEntryId: candidate.id }),
+    customizedEntryIds: file.entries
+      .filter((row) => row.hasUserChanges)
+      .map((row) => row.id)
+      .slice(0, 10_000),
+  };
+}
+
+export async function projectCreatedWorkEntry(
+  workspaceId: string,
+  result: CoreWorkEntryCreateResult,
+): Promise<CoworkWorkEntryMeta> {
+  const entry = await readWorkEntryMeta(workspaceId, result.entryId);
+  if (!entry || entry.createdAt !== result.createdAt)
+    throw new Error('Work Entry changed before it could be displayed.');
+  if (!result.reusedExistingEmpty && !isBotProjectId(workspaceId))
+    await seedWorkEntryMode(workspaceId, result.entryId);
+  return entry;
+}
+
+export function forgetRemovedWorkEntry(
+  workspaceId: string,
+  entryId: string,
+): void {
+  liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
+  notifyWorkEntryListChanged(workspaceId);
+}
+
 /** The planned entry a replay expected was removed before its transaction. */
 class ReplayedEntryGoneError extends Error {}
 
@@ -1324,118 +1460,50 @@ async function createWorkEntryNow(
       !options?.id &&
       options?.skipEmptyEntryReuse !== true
     ) {
-      const hydrated = await hydrateMissingSummaries(workspaceId, file);
-      file = hydrated.file;
-      const emptyCandidates = file.entries
-        .flatMap((entry) => {
-          const summary = summaryForEntry(workspaceId, entry);
-          // A Task a Bot made is that Bot's work, even before its first
-          // message, so a person's New chat never takes it over (CAN-8689).
-          if (
-            !summary ||
-            summary.chatCount > 1 ||
-            entry.createdBy !== undefined ||
-            entry.hasUserChanges === true ||
-            normalizeLabel(entry.title) ||
-            entry.pinned === true ||
-            entry.status === 'done'
-          )
-            return [];
-          return [entryMetaFromSummary(workspaceId, entry, summary)];
-        })
-        .sort((a, b) => entryRecencyMs(b) - entryRecencyMs(a))
-        .filter(
-          (meta) =>
-            meta.lastMessageAt === undefined &&
-            (!options?.sidebarItemGroupId || meta.pinned !== true),
+      const inspection = await inspectEmptyEntries(
+        workspaceId,
+        file,
+        options?.sidebarItemGroupId,
+      );
+      file = inspection.file;
+      const candidate = inspection.candidate;
+      if (candidate) {
+        const reused = file.entries.find((entry) => entry.id === candidate.id);
+        if (!reused)
+          throw new Error('Empty Work Entry disappeared during inspection.');
+        // Reuse only avoids stacking empty duplicates; to the user this is
+        // a new chat. It leads the manual order like a prepended entry,
+        // reopens as active, and its activity watermark makes it the most
+        // recent. createdAt stays: archive capture fences on it.
+        const row: CoworkWorkEntryData = {
+          ...reused,
+          lastTouchedAt: laterIso(reused.lastTouchedAt, new Date()),
+        };
+        delete row.status;
+        await runResolvedBotEffect(effectTarget, admission, () =>
+          tx.write(
+            {
+              ...file,
+              entries: [
+                row,
+                ...file.entries.filter((entry) => entry.id !== row.id),
+              ],
+            },
+            {
+              sidebarItemGroupId: options?.sidebarItemGroupId,
+              newItemId: row.id,
+              assertCanCommit,
+            },
+          ),
         );
-      for (const candidate of emptyCandidates) {
-        const layoutCheck = await loadWorkEntryPanelLayoutForReuse(
-          workspaceId,
-          candidate.id,
-        );
-        if (layoutCheck.status === 'unavailable') {
-          continue;
-        }
-        if (layoutCheck.status === 'present') {
-          const { layout } = layoutCheck;
-          if (
-            typeof layout !== 'object' ||
-            layout === null ||
-            !('hasUserChanges' in layout) ||
-            layout.hasUserChanges !== false
-          ) {
-            const row = file.entries.find((entry) => entry.id === candidate.id);
-            if (row) row.hasUserChanges = true;
-            continue;
-          }
-        }
-        // Reuse checks inspect unopened history too. A legacy archive read via
-        // the repository would migrate every rejected candidate under this lock.
-        const legacyPath = getWorkspaceChatTabsFilePath(
-          workspaceId,
-          candidate.id,
-        );
-        const store = new ChatStorageV2(
-          dirname(dirname(legacyPath)),
-          candidate.id,
-        );
-        let empty: boolean;
-        if ((await store.authority()) === 'v1') {
-          const recovered = await readLegacyCatalog(
-            workspaceId,
-            candidate.id,
-            '',
-          );
-          empty =
-            !recovered.hasArchives &&
-            recovered.summary.lastMessageAt === undefined;
-        } else {
-          const archives = await readChatArchivesFile(
-            workspaceId,
-            candidate.id,
-          );
-          empty = archives.archived.length === 0;
-        }
-        if (empty) {
-          const reused = file.entries.find(
-            (entry) => entry.id === candidate.id,
-          );
-          if (!reused) continue;
-          // Reuse only avoids stacking empty duplicates; to the user this is
-          // a new chat. It leads the manual order like a prepended entry,
-          // reopens as active, and its activity watermark makes it the most
-          // recent. createdAt stays: archive capture fences on it.
-          const row: CoworkWorkEntryData = {
-            ...reused,
-            lastTouchedAt: laterIso(reused.lastTouchedAt, new Date()),
-          };
-          delete row.status;
-          await runResolvedBotEffect(effectTarget, admission, () =>
-            tx.write(
-              {
-                ...file,
-                entries: [
-                  row,
-                  ...file.entries.filter((entry) => entry.id !== row.id),
-                ],
-              },
-              {
-                sidebarItemGroupId: options?.sidebarItemGroupId,
-                newItemId: row.id,
-                assertCanCommit,
-              },
-            ),
-          );
-          const summary = summaryForEntry(workspaceId, row);
-          return {
-            entry: summary
-              ? entryMetaFromSummary(workspaceId, row, summary)
-              : candidate,
-            reusedExistingEmpty: true,
-            listChanged: true,
-          };
-        }
+        const summary = summaryForEntry(workspaceId, row);
+        return {
+          entry: summary
+            ? entryMetaFromSummary(workspaceId, row, summary)
+            : candidate,
+          reusedExistingEmpty: true,
+          listChanged: true,
+        };
       }
     }
 
@@ -1498,23 +1566,7 @@ async function createWorkEntryNow(
         !isBotProjectId(projectId) &&
         options?.seedPanelLayoutMode !== false
       ) {
-        try {
-          const mode = await readWorkspaceDefaultLayoutMode();
-          await panelLayoutModePersistenceStore.initialize(
-            workspaceId,
-            id,
-            mode,
-          );
-        } catch (error) {
-          logMainProcessWarn(
-            'Failed to seed cowork Work Entry panel layout mode',
-            {
-              workspaceId,
-              entryId: id,
-              error: error instanceof Error ? error.message : String(error),
-            },
-          );
-        }
+        await seedWorkEntryMode(workspaceId, id);
       }
       assertCanCommit?.();
     } catch (error) {
@@ -1579,16 +1631,16 @@ export interface UpdateWorkEntryPatch {
   lastTouchedAt?: string;
 }
 
-/** Applies UI edits and their activity watermark under the deletion fence. */
-export async function updateWorkEntry(
-  projectId: string,
+// Main owns these two guards even when the daemon owns the registry edit.
+// Pin-only and internal patches do not count as activity or block removal.
+export async function withWorkEntryUpdateGuards<T>(
+  workspaceId: string,
   entryId: string,
   patch: UpdateWorkEntryPatch,
-): Promise<boolean> {
-  if (patch.title === undefined && patch.status === undefined) {
-    return updateWorkEntryWithoutActivity(projectId, entryId, patch);
-  }
-  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  commit: (touchesActivity: boolean) => Promise<T>,
+): Promise<T> {
+  if (patch.title === undefined && patch.status === undefined)
+    return commit(false);
   const { withWorkspaceTargetRuntimeStartReservation } =
     await import('./workspace-target-exclusion');
   return withWorkspaceTargetRuntimeStartReservation(
@@ -1598,17 +1650,36 @@ export async function updateWorkEntry(
       const { withArchivedWorkspaceOperationLock } =
         await import('./archived-containers');
       return withArchivedWorkspaceOperationLock(workspaceId, () =>
-        updateWorkEntryWithoutActivity(workspaceId, entryId, {
-          ...patch,
-          lastTouchedAt: new Date().toISOString(),
-        }),
+        commit(true),
       );
     },
   );
 }
 
-async function updateWorkEntryWithoutActivity(
+/** Applies UI edits and their activity watermark under the deletion fence. */
+export async function updateWorkEntry(
   projectId: string,
+  entryId: string,
+  patch: UpdateWorkEntryPatch,
+): Promise<boolean> {
+  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  return withWorkEntryUpdateGuards(
+    workspaceId,
+    entryId,
+    patch,
+    (touchesActivity) =>
+      updateWorkEntryWithoutActivity(
+        workspaceId,
+        entryId,
+        touchesActivity
+          ? { ...patch, lastTouchedAt: new Date().toISOString() }
+          : patch,
+      ),
+  );
+}
+
+async function updateWorkEntryWithoutActivity(
+  workspaceId: string,
   entryId: string,
   patch: UpdateWorkEntryPatch,
 ): Promise<boolean> {
@@ -1621,7 +1692,6 @@ async function updateWorkEntryWithoutActivity(
   ) {
     return false;
   }
-  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   return workEntryRepository.transact(workspaceId, async (tx) => {
     const file = await tx.read();
     let updated = false;
@@ -1835,9 +1905,7 @@ export async function removeWorkEntryRow(
     await workEntryRepository.removeRow(workspaceId, entryId);
   }
   if (removed) {
-    liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
-    // Removal shifts the registry index of every later sibling.
-    notifyWorkEntryListChanged(workspaceId);
+    forgetRemovedWorkEntry(workspaceId, entryId);
   } else {
     options?.onKept?.();
   }
@@ -1851,6 +1919,80 @@ export async function appendWorkEntryRows(
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   const appended = await workEntryRepository.appendRows(workspaceId, rows);
   if (appended) notifyWorkEntryListChanged(workspaceId);
+}
+
+/**
+ * CAN-6995 (push 8, S4): appends the rows whose ids are new, deciding and
+ * writing in one registry transaction, and answers exactly the rows it
+ * wrote, so a caller can later roll back only its own insertions. Runs in
+ * the registry's existing queue and canonical writer
+ * ({@link updateWorkEntryRegistry}).
+ */
+export async function appendWorkEntryRowsReportingInserted(
+  projectId: string,
+  rows: readonly CoworkWorkEntryData[],
+): Promise<CoworkWorkEntryData[]> {
+  let inserted: CoworkWorkEntryData[] = [];
+  await updateWorkEntryRegistry(projectId, (entries) => {
+    const present = new Set(entries.map((entry) => entry.id));
+    const fresh: CoworkWorkEntryData[] = [];
+    for (const row of rows) {
+      if (present.has(row.id)) continue;
+      present.add(row.id);
+      fresh.push(row);
+    }
+    inserted = fresh;
+    return Promise.resolve(fresh.length > 0 ? [...entries, ...fresh] : entries);
+  });
+  return inserted;
+}
+
+/**
+ * CAN-6995 (push 8, S4): removes a row {@link appendWorkEntryRowsReportingInserted}
+ * wrote, only while it is still that row: the same incarnation (createdAt),
+ * creator and activity watermark (push 9: an empty-entry reuse keeps
+ * createdAt and only advances lastTouchedAt, so another window's claim shows
+ * there), and no user change since (customization, rename, pin or status).
+ * Decided in the registry's write queue ({@link updateWorkEntryRegistry});
+ * true when it removed the row.
+ */
+export async function removeInsertedWorkEntryRow(
+  projectId: string,
+  inserted: CoworkWorkEntryData,
+): Promise<boolean> {
+  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  let removed = false;
+  await updateWorkEntryRegistry(
+    projectId,
+    (entries) => {
+      removed = false;
+      const row = entries.find((entry) => entry.id === inserted.id);
+      if (
+        !row ||
+        row.createdAt !== inserted.createdAt ||
+        row.lastTouchedAt !== inserted.lastTouchedAt ||
+        JSON.stringify(row.createdBy) !== JSON.stringify(inserted.createdBy) ||
+        row.hasUserChanges === true ||
+        row.title !== inserted.title ||
+        row.pinned !== inserted.pinned ||
+        row.status !== inserted.status
+      )
+        return Promise.resolve(entries);
+      removed = true;
+      return Promise.resolve(
+        entries.filter((entry) => entry.id !== inserted.id),
+      );
+    },
+    {
+      // Before the list-changed signal, as the row's own transaction did.
+      afterWrite: () => {
+        if (removed)
+          liveSummaries.delete(summaryCacheKey(workspaceId, inserted.id));
+        return Promise.resolve();
+      },
+    },
+  );
+  return removed;
 }
 
 /** All registry entry ids (unsorted), for cleanup/export/retention loops. */
@@ -1947,6 +2089,37 @@ export async function workEntryHoldsChat(
   return archives.archived.some((archived) => archived.tab.id === chatId);
 }
 
+const UNSTARTED_ROLLBACK_CHAT_READER = desktopChatReader(
+  'work-entry-unstarted-rollback',
+);
+
+/**
+ * Whether the entry's chat scope holds no live or archived chat. Main's
+ * in-process chat state answers while it is admitted. Under the daemon route
+ * (CAN-9908) main builds no chat state, so the scope's committed snapshot is
+ * read through `core.chat.snapshot.get`; a failed read rejects, so the entry
+ * is kept.
+ */
+async function isWorkEntryChatScopeEmpty(
+  workspaceId: string,
+  entryId: string,
+): Promise<boolean> {
+  const { getAdmittedChatStateService } =
+    await import('../services/chat-state-service');
+  if (!getAdmittedChatStateService() && peekDesktopCanopyRuntime()) {
+    const snapshot = await readChatSnapshot(
+      { projectId: workspaceId, worktreeId: entryId },
+      UNSTARTED_ROLLBACK_CHAT_READER,
+    );
+    return !snapshot.tabs.items.length && !snapshot.archives.length;
+  }
+  const [tabs, archives] = await Promise.all([
+    readChatTabsFile(workspaceId, entryId),
+    readChatArchivesFile(workspaceId, entryId),
+  ]);
+  return !tabs.tabs.length && !archives.archived.length;
+}
+
 /** Rollback only this incarnation, and only while no concurrent chat survives. */
 export async function removeUnstartedWorkEntry(
   projectId: string,
@@ -1955,13 +2128,7 @@ export async function removeUnstartedWorkEntry(
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   await workEntryRepository.removeIfUnstarted(workspaceId, entryId, createdAt, {
-    isEmpty: async () => {
-      const [tabs, archives] = await Promise.all([
-        readChatTabsFile(workspaceId, entryId),
-        readChatArchivesFile(workspaceId, entryId),
-      ]);
-      return !tabs.tabs.length && !archives.archived.length;
-    },
+    isEmpty: () => isWorkEntryChatScopeEmpty(workspaceId, entryId),
     // Inside the queue, as before: the signal precedes the next write.
     onRemoved: () => {
       liveSummaries.delete(summaryCacheKey(workspaceId, entryId));

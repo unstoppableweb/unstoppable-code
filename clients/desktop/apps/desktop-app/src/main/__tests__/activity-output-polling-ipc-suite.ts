@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -8,34 +9,61 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { DESKTOP_DISPATCH_TAG_PRINCIPAL } from '@canopy/core-runtime';
+import {
+  type CanopyHandlerContext,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+} from '@canopy/core-runtime';
 import {
   createCoreActivityOutputPollingModule,
   DaemonActivityOutputPoller,
 } from '@canopy/core-runtime/node/activity/output-poller';
+import { createCoreActivityBgTasksHostBridge } from '@canopy/core-runtime/node/activity/bg-tasks-host-bridge';
+import {
+  createCoreCloneJobModule,
+  DaemonCloneJobRegistry,
+} from '@canopy/core-runtime/node/clone-jobs/registry';
 import {
   IPC_CHANNELS,
   type ActivityBgProcessOutputEvent,
+  type CloneJobSnapshot,
 } from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
-import type { CoreActivityOutputPollingEventsItem } from '@canopy/protocol/canopy-core';
+import type {
+  CoreActivityBgTasksHostRequestPayload,
+  CoreActivityBgTasksHostRequestsItem,
+  CoreActivityBgTasksHostResponsePayload,
+  CoreActivityOutputPollingEventsItem,
+  CoreCloneJobEventsItem,
+} from '@canopy/protocol/canopy-core';
 import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
 import { markUnreachable } from '../canopy-runtime/electron-daemon-connection';
 import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
 import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
 import { registerActivityPanelHandlers } from '../ipc/activity-panel';
+import { registerCloneJobHandlers } from '../ipc/clone-jobs';
 import * as ipcRegister from '../ipc/register';
 import {
   flushAndStopOutputPollingForSession,
   stopAllOutputPolling,
 } from '../lib/bg-output-poller';
-import { createDaemonActivityBgTasksClient } from '../lib/daemon-activity-bg-tasks-access';
+import {
+  createDaemonActivityBgTasksRoute,
+  DAEMON_ACTIVITY_BG_TASKS_PLATFORMS,
+  listLiveBgTasksInDaemon,
+  resetDaemonActivityBgTasksForTests,
+  stopBgProcessInDaemon,
+} from '../lib/daemon-activity-bg-tasks-route';
 import {
   DAEMON_ACTIVITY_OUTPUT_POLLING_PLATFORMS,
   resetDaemonActivityOutputPollingForTests,
 } from '../lib/daemon-activity-output-polling-route';
-import { createDaemonCloneJobsClient } from '../lib/daemon-clone-jobs-access';
+import {
+  DAEMON_CLONE_JOBS_PLATFORMS,
+  resetDaemonCloneJobsForTests,
+} from '../lib/daemon-clone-jobs-route';
+import * as sessionEndedTasks from '../lib/session-ended-background-tasks';
 import * as windowSend from '../lib/window-send';
+import { getCloneJobs, shutdownCloneJobs } from '../services/clone-jobs-host';
 
 type RegisteredIpcHandler = (event: unknown, ...args: unknown[]) => unknown;
 
@@ -410,41 +438,185 @@ export function registerActivityOutputPollingIpcSuite(): void {
       }
     });
 
-    it('exercises Path C desktop daemon-access clients for activity bg-tasks and clone-jobs', async () => {
-      const query = jest.fn((op: string) => {
-        if (op === 'core.activity.liveBgTasks.list') {
-          return Promise.resolve({ chats: {} });
+    it('selects darwin, linux, and win32 for the daemon live background-task host', () => {
+      expect(DAEMON_ACTIVITY_BG_TASKS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+    });
+
+    it('answers the daemon live background-task host bridge from the agent session host (CAN-9912)', async () => {
+      const bridge = createCoreActivityBgTasksHostBridge({ timeoutMs: 2_000 });
+      const asked: CoreActivityBgTasksHostRequestPayload[] = [];
+      const handleHostRequest = (
+        payload: CoreActivityBgTasksHostRequestPayload,
+      ): Promise<CoreActivityBgTasksHostResponsePayload> => {
+        asked.push(payload);
+        switch (payload.action) {
+          case 'liveTasks.snapshot':
+            return Promise.resolve({
+              action: 'liveTasks.snapshot',
+              chats: {
+                c1: {
+                  sessionActive: true,
+                  liveTasks: [{ taskId: 't1', status: 'running' }],
+                },
+              },
+            });
+          case 'taskOutput.resolve':
+            return Promise.resolve({
+              action: 'taskOutput.resolve',
+              recorded: { outputFile: '/tmp/t1.output', live: true },
+            });
+          case 'task.stop':
+            return Promise.resolve({
+              action: 'task.stop',
+              outcome: 'already-finished',
+            });
         }
-        if (op === 'core.activity.taskOutput.read') {
-          return Promise.resolve({ status: 'not_found' as const });
-        }
-        if (op === 'core.cloneJob.list') {
-          return Promise.resolve({ jobs: [] });
-        }
+      };
+      const clientId = 'electron-main:activity-bg-tasks';
+      const abort = new AbortController();
+      const streamOps: string[] = [];
+      type HostFrameListener = (frame: {
+        kind: 'item';
+        item: CoreActivityBgTasksHostRequestsItem;
+      }) => void;
+      interface FakeHostStream {
+        onFrame: (next: HostFrameListener | undefined) => () => void;
+        close: () => void;
+      }
+      const fakeClient = {
+        signal: abort.signal,
+        manifest: { has: (): boolean => true },
+        openStream: (op: string): Promise<FakeHostStream> => {
+          streamOps.push(op);
+          let listener: HostFrameListener | undefined;
+          const unsubscribe = bridge.subscribe(clientId, (item) => {
+            listener?.({ kind: 'item', item });
+          });
+          return Promise.resolve({
+            onFrame: (next: HostFrameListener | undefined): (() => void) => {
+              listener = next;
+              return (): void => {
+                listener = undefined;
+              };
+            },
+            close: unsubscribe,
+          });
+        },
+        instruction: (
+          op: string,
+          params: {
+            requestId: string;
+            outcome: Parameters<typeof bridge.respond>[2];
+          },
+        ): Promise<ReturnType<typeof bridge.respond>> => {
+          expect(op).toBe('core.activity.bgTasks.hostRequest.respond');
+          return Promise.resolve(
+            bridge.respond(clientId, params.requestId, params.outcome),
+          );
+        },
+      };
+      const route = createDaemonActivityBgTasksRoute({
+        connect: () => Promise.resolve(fakeClient as never),
+        handleHostRequest,
+      });
+      try {
+        await route.connected();
+        expect(streamOps).toEqual(['core.activity.bgTasks.hostRequests']);
+        expect(bridge.hasSubscriber()).toBe(true);
+
+        await expect(
+          bridge.port.getLiveBackgroundTaskSnapshot('p1', 'w1'),
+        ).resolves.toEqual({
+          c1: {
+            sessionActive: true,
+            liveTasks: [{ taskId: 't1', status: 'running' }],
+          },
+        });
+        await expect(
+          bridge.port.getRecordedTaskOutput('p1', 'w1', 'c1', 't1'),
+        ).resolves.toEqual({ outputFile: '/tmp/t1.output', live: true });
+        await expect(
+          bridge.port.stopTaskForSession('p1', 'w1', 'c1', 't1'),
+        ).resolves.toBe('already-finished');
+        expect(asked.map((payload) => payload.action)).toEqual([
+          'liveTasks.snapshot',
+          'taskOutput.resolve',
+          'task.stop',
+        ]);
+
+        // A second connected() reuses the open bridge.
+        await route.connected();
+        expect(streamOps).toHaveLength(1);
+
+        // Closing the route detaches the host: the daemon refuses as
+        // capability_unavailable, which main answers in process.
+        route.close();
+        expect(bridge.hasSubscriber()).toBe(false);
+        await expect(
+          bridge.port.stopTaskForSession('p1', 'w1', 'c1', 't1'),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'capability_unavailable',
+            code: 'core.activity.agentHostUnavailable',
+          },
+        });
+      } finally {
+        route.close();
+        bridge.dispose();
+        abort.abort();
+      }
+    });
+
+    it('sends activity:list-live-bg-tasks, activity:read-task-output and activity:stop-bg-process to the daemon live background-task host (CAN-9912)', async () => {
+      const handlers = new Map<string, RegisteredIpcHandler>();
+      const regSpy = jest
+        .spyOn(ipcRegister, 'registerIpcHandler')
+        .mockImplementation((channel, fn) => {
+          handlers.set(channel, fn as RegisteredIpcHandler);
+        });
+      const notifySpy = jest
+        .spyOn(sessionEndedTasks, 'emitSessionEndedBackgroundTaskNotification')
+        .mockImplementation(() => undefined);
+      const calls: Array<{ op: string; params: unknown }> = [];
+      const query = jest.fn((op: string, params: unknown) => {
+        calls.push({ op, params });
+        if (op === 'core.activity.liveBgTasks.list')
+          return Promise.resolve({
+            chats: {
+              chat: {
+                sessionActive: true,
+                liveTasks: [{ taskId: 'bg-1', status: 'running' }],
+              },
+            },
+          });
+        if (op === 'core.activity.taskOutput.read')
+          return Promise.resolve({
+            status: 'ok',
+            lines: ['done'],
+            nextOffset: 5,
+            reset: false,
+            truncated: false,
+            done: true,
+          });
         throw new Error(`Unexpected query ${op}`);
       });
-      const instruction = jest.fn((op: string) => {
-        if (op === 'core.activity.bgProcess.stop') {
-          return Promise.resolve({ outcome: 'stopped' as const });
-        }
-        if (op === 'core.cloneJob.background') {
-          return Promise.resolve({ backgrounded: true });
-        }
-        if (op === 'core.cloneJob.cancel') {
-          return Promise.resolve({ cancelled: true as const });
-        }
-        if (op === 'core.cloneJob.dismiss') {
-          return Promise.resolve({ dismissed: true });
-        }
+      const instruction = jest.fn((op: string, params: unknown) => {
+        calls.push({ op, params });
+        if (op === 'core.activity.bgProcess.stop')
+          return Promise.resolve({ outcome: 'session-ended' as const });
         throw new Error(`Unexpected instruction ${op}`);
       });
-      const openStream = jest.fn(() =>
-        Promise.resolve({
+      const openStream = jest.fn((op: string) => {
+        calls.push({ op, params: null });
+        return Promise.resolve({
           onFrame: (): (() => void) => (): void => undefined,
           close: (): void => undefined,
-        }),
-      );
-
+        });
+      });
       const filesSpy = jest
         .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -456,45 +628,895 @@ export function registerActivityOutputPollingIpcSuite(): void {
         .mockReturnValue({
           get: () =>
             Promise.resolve({
-              client: { query, instruction, openStream },
+              client: {
+                signal: new AbortController().signal,
+                manifest: { has: (): boolean => true },
+                query,
+                instruction,
+                openStream,
+              },
             }),
         } as unknown as ReturnType<
           typeof electronDaemonAccess.getElectronDaemonConnections
         >);
-
+      const healthSpy = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+      resetDaemonActivityBgTasksForTests();
+      registerActivityPanelHandlers(() => null, {
+        dispatcher: {} as never,
+        resolveCaller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'test',
+          authorityId: 'auth-test',
+          interfaceKind: 'desktop',
+          grants: [],
+        }),
+      });
+      const call = (channel: string, request: unknown): Promise<unknown> => {
+        const handler = handlers.get(channel);
+        if (!handler) throw new Error(`${channel} not registered`);
+        return Promise.resolve(handler({ sender: { id: 1 } }, request));
+      };
+      const ids = {
+        projectId: 'project',
+        worktreeId: 'worktree',
+        chatId: 'chat',
+        taskId: 'bg-1',
+      };
       try {
-        const bgClient = createDaemonActivityBgTasksClient();
+        // activity:list-live-bg-tasks -> core.activity.liveBgTasks.list
         await expect(
-          bgClient.listLiveBgTasks({ projectId: 'p1', worktreeId: 'w1' }),
-        ).resolves.toEqual({ chats: {} });
-        await expect(
-          bgClient.readTaskOutput({
-            projectId: 'p1',
-            worktreeId: 'w1',
-            chatId: 'c1',
-            taskId: 't1',
+          call('activity:list-live-bg-tasks', {
+            projectId: 'project',
+            worktreeId: 'worktree',
           }),
-        ).resolves.toEqual({ status: 'not_found' });
+        ).resolves.toEqual({
+          chats: {
+            chat: {
+              sessionActive: true,
+              liveTasks: [{ taskId: 'bg-1', status: 'running' }],
+            },
+          },
+        });
+        // activity:read-task-output -> core.activity.taskOutput.read
         await expect(
-          bgClient.stopBgProcess({
-            projectId: 'p1',
-            worktreeId: 'w1',
-            chatId: 'c1',
-            taskId: 't1',
-          }),
-        ).resolves.toBe('stopped');
-
-        const cloneClient = createDaemonCloneJobsClient();
-        await expect(cloneClient.list()).resolves.toEqual([]);
-        await expect(cloneClient.background('j1')).resolves.toBe(true);
-        await expect(cloneClient.cancel('j1')).resolves.toBeUndefined();
-        await expect(cloneClient.dismiss('j1')).resolves.toBe(true);
-        const unsub = await cloneClient.subscribe(() => undefined);
-        unsub();
+          call('activity:read-task-output', { ...ids, fromOffset: 0 }),
+        ).resolves.toMatchObject({ status: 'ok', lines: ['done'], done: true });
+        // activity:stop-bg-process -> core.activity.bgProcess.stop; a dead
+        // session still gets main's synthetic terminal notification.
+        await expect(call('activity:stop-bg-process', ids)).resolves.toBe(
+          'session-ended',
+        );
+        expect(notifySpy).toHaveBeenCalledWith(
+          { projectId: 'project', worktreeId: 'worktree', chatId: 'chat' },
+          { taskId: 'bg-1' },
+        );
+        expect(calls).toEqual([
+          { op: 'core.activity.bgTasks.hostRequests', params: null },
+          {
+            op: 'core.activity.liveBgTasks.list',
+            params: { projectId: 'project', worktreeId: 'worktree' },
+          },
+          {
+            op: 'core.activity.taskOutput.read',
+            params: { ...ids, fromOffset: 0 },
+          },
+          { op: 'core.activity.bgProcess.stop', params: ids },
+        ]);
       } finally {
+        resetDaemonActivityBgTasksForTests();
+        regSpy.mockRestore();
+        notifySpy.mockRestore();
         filesSpy.mockRestore();
         connSpy.mockRestore();
+        healthSpy.mockRestore();
       }
+    });
+
+    it('routes the live background-task controls to core-daemon and falls back in process when the daemon hosts no bridge', async () => {
+      const query = jest.fn((op: string) => {
+        if (op === 'core.activity.liveBgTasks.list')
+          return Promise.resolve({
+            chats: { c1: { sessionActive: false, liveTasks: [] } },
+          });
+        throw new Error(`Unexpected query ${op}`);
+      });
+      const instruction = jest.fn((op: string) => {
+        if (op === 'core.activity.bgProcess.stop')
+          return Promise.resolve({ outcome: 'session-ended' as const });
+        throw new Error(`Unexpected instruction ${op}`);
+      });
+      let hostsBridge = true;
+      const openStream = jest.fn(() =>
+        Promise.resolve({
+          onFrame: (): (() => void) => (): void => undefined,
+          close: (): void => undefined,
+        }),
+      );
+      const filesSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'auth-test',
+          canonicalDataRoot: tmpdir(),
+        });
+      const connSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (kind: string): boolean =>
+                    kind !== 'streams' || hostsBridge,
+                },
+                query,
+                instruction,
+                openStream,
+              },
+            }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >);
+      const healthSpy = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+      resetDaemonActivityBgTasksForTests();
+      try {
+        const inProcessList = jest.fn(() => ({ chats: {} }));
+        await expect(
+          listLiveBgTasksInDaemon(
+            { projectId: 'p1', worktreeId: 'w1' },
+            inProcessList,
+          ),
+        ).resolves.toEqual({
+          chats: { c1: { sessionActive: false, liveTasks: [] } },
+        });
+        expect(inProcessList).not.toHaveBeenCalled();
+        expect(openStream).toHaveBeenCalledWith(
+          'core.activity.bgTasks.hostRequests',
+          { cursor: null },
+        );
+        const inProcessStop = jest.fn(() =>
+          Promise.resolve('stopped' as const),
+        );
+        await expect(
+          stopBgProcessInDaemon(
+            { projectId: 'p1', worktreeId: 'w1', chatId: 'c1', taskId: 't1' },
+            inProcessStop,
+          ),
+        ).resolves.toBe('session-ended');
+        expect(inProcessStop).not.toHaveBeenCalled();
+
+        // An older daemon without the host bridge: main answers in process.
+        resetDaemonActivityBgTasksForTests();
+        hostsBridge = false;
+        await expect(
+          stopBgProcessInDaemon(
+            { projectId: 'p1', worktreeId: 'w1', chatId: 'c1', taskId: 't1' },
+            inProcessStop,
+          ),
+        ).resolves.toBe('stopped');
+        expect(inProcessStop).toHaveBeenCalledTimes(1);
+      } finally {
+        resetDaemonActivityBgTasksForTests();
+        filesSpy.mockRestore();
+        connSpy.mockRestore();
+        healthSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('clone-jobs:{list,background,cancel,dismiss,changed} on core-daemon (CAN-9912)', () => {
+    function makeContext(
+      clientInstanceId: string,
+      leaseId?: string,
+    ): CanopyHandlerContext {
+      return {
+        requestId: 'clone-job-request',
+        metadata: {},
+        signal: new AbortController().signal,
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId,
+          authorityId: 'auth-test',
+          interfaceKind: 'desktop',
+          dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+          grants: ['core.cloneJob.read', 'core.cloneJob.write'],
+        },
+        ...(leaseId ? { lease: { leaseId } } : {}),
+      };
+    }
+
+    it('selects darwin, linux, and win32 for daemon clone-jobs routing', () => {
+      expect(DAEMON_CLONE_JOBS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+    });
+
+    it('routes clone-jobs IPC and host run lifecycle through core-daemon, streams clone-jobs:changed, and settles cancel and shutdown', async () => {
+      const handlers = new Map<string, RegisteredIpcHandler>();
+      const regSpy = jest
+        .spyOn(ipcRegister, 'registerIpcHandler')
+        .mockImplementation((channel, fn) => {
+          handlers.set(channel, fn as RegisteredIpcHandler);
+        });
+      const pushSpy = jest
+        .spyOn(windowSend, 'sendToAllWindows')
+        .mockImplementation(() => undefined);
+
+      const registry = new DaemonCloneJobRegistry({ progressThrottleMs: 0 });
+      const module = createCoreCloneJobModule({ registry });
+      const calls: Array<{
+        kind: 'query' | 'instruction';
+        op: string;
+        params: unknown;
+      }> = [];
+      const streamListeners = new Set<
+        (frame: { kind: 'item'; item: CoreCloneJobEventsItem }) => void
+      >();
+      const unsubscribeRegistry = registry.subscribe((jobs) => {
+        for (const listener of Array.from(streamListeners)) {
+          listener({ kind: 'item', item: { jobs } });
+        }
+      });
+
+      const peerContext = makeContext('electron-main:clone-jobs');
+
+      const offeredOps = new Set([
+        'core.cloneJob.list',
+        'core.cloneJob.background',
+        'core.cloneJob.cancel',
+        'core.cloneJob.dismiss',
+        'core.cloneJob.report',
+      ]);
+      const mockClient = {
+        signal: new AbortController().signal,
+        manifest: {
+          has: (section: string, name: string): boolean =>
+            section === 'streams'
+              ? name === 'core.cloneJob.events'
+              : offeredOps.has(name),
+        },
+        query: jest.fn((op: string, params: unknown) => {
+          calls.push({ kind: 'query', op, params });
+          const handler = module.handlers.queries[op];
+          if (!handler) throw new Error(`Missing query handler ${op}`);
+          return Promise.resolve(handler(params, peerContext));
+        }),
+        instruction: jest.fn((op: string, params: unknown) => {
+          calls.push({ kind: 'instruction', op, params });
+          const handler = module.handlers.instructions[op];
+          if (!handler) throw new Error(`Missing instruction handler ${op}`);
+          return Promise.resolve(handler(params, peerContext));
+        }),
+        openStream: jest.fn(() =>
+          Promise.resolve({
+            onFrame: (
+              cb: (frame: {
+                kind: 'item';
+                item: CoreCloneJobEventsItem;
+              }) => void,
+            ) => {
+              streamListeners.add(cb);
+              return (): void => {
+                streamListeners.delete(cb);
+              };
+            },
+            close: () => {
+              streamListeners.clear();
+            },
+          }),
+        ),
+      };
+
+      const filesSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'auth-test',
+          canonicalDataRoot: tmpdir(),
+        });
+      const connSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () => Promise.resolve({ client: mockClient }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >);
+      const healthSpy = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+
+      registerCloneJobHandlers();
+      const list = handlers.get(IPC_CHANNELS.cloneJobsList);
+      const background = handlers.get(IPC_CHANNELS.cloneJobsBackground);
+      const cancel = handlers.get(IPC_CHANNELS.cloneJobsCancel);
+      const dismiss = handlers.get(IPC_CHANNELS.cloneJobsDismiss);
+      if (!list || !background || !cancel || !dismiss) {
+        throw new Error('Clone job handlers not registered');
+      }
+
+      const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'can9912-cj-')));
+      const pushedLists = (): CloneJobSnapshot[][] =>
+        pushSpy.mock.calls
+          .filter(([channel]) => channel === IPC_CHANNELS.cloneJobsChanged)
+          .map(([, jobs]) => jobs as CloneJobSnapshot[]);
+
+      try {
+        // 1. Backgrounded job keeps terminal outcome until dismissed.
+        let finishBg: (res: { id: string; name: string }) => void = () =>
+          undefined;
+        const bgRun = getCloneJobs().run(
+          {
+            id: 'ipc-job-bg',
+            remoteUrl: 'https://tok:secret@example.com/org/alpha.git',
+            preserveDestinationOnFailure: true,
+          },
+          (ctx) => {
+            ctx.setDestination(join(tempRoot, 'alpha'));
+            ctx.progress({
+              phase: 'receiving',
+              percent: 50,
+              processed: 5,
+              total: 10,
+              received: '1.0 MiB',
+              throughput: '2.0 MiB/s',
+            });
+            return new Promise<{ id: string; name: string }>((resolve) => {
+              finishBg = (res): void => {
+                ctx.finishing();
+                resolve(res);
+              };
+            });
+          },
+        );
+        await waitUntil(() =>
+          pushedLists().some((jobs) =>
+            jobs.some(
+              (j) => j.id === 'ipc-job-bg' && j.destinationPath !== null,
+            ),
+          ),
+        );
+        const listed = (await list({})) as CloneJobSnapshot[];
+        expect(listed).toEqual([
+          expect.objectContaining({
+            id: 'ipc-job-bg',
+            repoName: 'alpha',
+            remoteUrl: 'https://example.com/org/alpha.git',
+            destinationPath: join(tempRoot, 'alpha'),
+            status: 'running',
+          }),
+        ]);
+        await expect(background({}, 'ipc-job-bg')).resolves.toBe(true);
+        finishBg({ id: 'ws-alpha', name: 'alpha' });
+        await expect(bgRun).resolves.toEqual({ id: 'ws-alpha', name: 'alpha' });
+        expect(await list({})).toEqual([
+          expect.objectContaining({
+            id: 'ipc-job-bg',
+            status: 'succeeded',
+            background: true,
+            workspaceId: 'ws-alpha',
+          }),
+        ]);
+        await dismiss({}, 'ipc-job-bg');
+        expect(await list({})).toEqual([]);
+
+        // 2. Cancel via IPC aborts the host clone, removes partial checkout, and releases reservation.
+        const cancelDir = join(tempRoot, 'beta-partial');
+        mkdirSync(cancelDir);
+        let released = false;
+        let cancelStarted = false;
+        const cancelRun = getCloneJobs().run(
+          {
+            id: 'ipc-job-cancel',
+            remoteUrl: 'https://example.com/org/beta.git',
+            preserveDestinationOnFailure: true,
+          },
+          (ctx) => {
+            ctx.setDestination(cancelDir, () => {
+              released = true;
+              return Promise.resolve();
+            });
+            cancelStarted = true;
+            return new Promise<{ id: string; name: string }>((_, reject) => {
+              ctx.signal.addEventListener('abort', () =>
+                reject(new Error('aborted')),
+              );
+            });
+          },
+        );
+        await waitUntil(() => cancelStarted);
+        await cancel({}, 'ipc-job-cancel');
+        await expect(cancelRun).rejects.toMatchObject({
+          name: 'CloneCancelledError',
+          message: 'Clone cancelled',
+        });
+        expect(existsSync(cancelDir)).toBe(false);
+        expect(released).toBe(true);
+        expect(await list({})).toEqual([]);
+
+        // 3. Shutdown preserves checkout when preserveDestinationOnFailure is true and drops backgrounded job.
+        const quitDir = join(tempRoot, 'gamma-quit');
+        mkdirSync(quitDir);
+        let quitStarted = false;
+        const quitRun = getCloneJobs().run(
+          {
+            id: 'ipc-job-quit',
+            remoteUrl: 'https://example.com/org/gamma.git',
+            preserveDestinationOnFailure: true,
+          },
+          (ctx) => {
+            ctx.setDestination(quitDir);
+            quitStarted = true;
+            return new Promise<{ id: string; name: string }>((_, reject) => {
+              ctx.signal.addEventListener('abort', () =>
+                reject(new Error('aborted')),
+              );
+            });
+          },
+        );
+        await waitUntil(() => quitStarted);
+        await background({}, 'ipc-job-quit');
+        await shutdownCloneJobs();
+        await expect(quitRun).rejects.toMatchObject({
+          name: 'CloneCancelledError',
+        });
+        expect(existsSync(quitDir)).toBe(true);
+        expect(registry.list()).toEqual([]);
+
+        expect(
+          calls.find(
+            (c) =>
+              c.op === 'core.cloneJob.report' &&
+              (c.params as { event?: string; jobId?: string }).event ===
+                'start' &&
+              (c.params as { jobId?: string }).jobId === 'ipc-job-bg',
+          )?.params,
+        ).toEqual({
+          event: 'start',
+          jobId: 'ipc-job-bg',
+          remoteUrl: 'https://example.com/org/alpha.git',
+        });
+
+        expect(calls.map((c) => c.op)).toEqual(
+          expect.arrayContaining([
+            'core.cloneJob.report',
+            'core.cloneJob.list',
+            'core.cloneJob.background',
+            'core.cloneJob.dismiss',
+            'core.cloneJob.cancel',
+          ]),
+        );
+      } finally {
+        unsubscribeRegistry();
+        await resetDaemonCloneJobsForTests();
+        filesSpy.mockRestore();
+        connSpy.mockRestore();
+        healthSpy.mockRestore();
+        pushSpy.mockRestore();
+        regSpy.mockRestore();
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('records noteFallback and falls back to in-process registry when daemon is unreachable', async () => {
+      const handlers = new Map<string, RegisteredIpcHandler>();
+      const regSpy = jest
+        .spyOn(ipcRegister, 'registerIpcHandler')
+        .mockImplementation((channel, fn) => {
+          handlers.set(channel, fn as RegisteredIpcHandler);
+        });
+      const pushSpy = jest
+        .spyOn(windowSend, 'sendToAllWindows')
+        .mockImplementation(() => undefined);
+      const noteFallback = jest.fn();
+      const filesSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(
+          markUnreachable(new Error('daemon down'), 'connect_timeout'),
+        );
+      const healthSpy = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback,
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+
+      registerCloneJobHandlers();
+      const list = handlers.get(IPC_CHANNELS.cloneJobsList);
+      const background = handlers.get(IPC_CHANNELS.cloneJobsBackground);
+      const dismiss = handlers.get(IPC_CHANNELS.cloneJobsDismiss);
+      if (!list || !background || !dismiss) {
+        throw new Error('Clone job handlers not registered');
+      }
+
+      try {
+        let finishFb: (res: { id: string; name: string }) => void = () =>
+          undefined;
+        let started = false;
+        const run = getCloneJobs().run(
+          {
+            id: 'fb-job-1',
+            remoteUrl: 'https://example.com/org/fallback.git',
+          },
+          () => {
+            started = true;
+            return new Promise<{ id: string; name: string }>((resolve) => {
+              finishFb = resolve;
+            });
+          },
+        );
+        await waitUntil(() => started);
+        expect(noteFallback).toHaveBeenCalledWith(
+          'local_repositories',
+          'connect_timeout',
+        );
+        await expect(background({}, 'fb-job-1')).resolves.toBe(true);
+        finishFb({ id: 'ws-fb', name: 'fallback' });
+        await run;
+        expect(await list({})).toEqual([
+          expect.objectContaining({
+            id: 'fb-job-1',
+            status: 'succeeded',
+            workspaceId: 'ws-fb',
+          }),
+        ]);
+        await dismiss({}, 'fb-job-1');
+        expect(await list({})).toEqual([]);
+      } finally {
+        await resetDaemonCloneJobsForTests();
+        filesSpy.mockRestore();
+        healthSpy.mockRestore();
+        pushSpy.mockRestore();
+        regSpy.mockRestore();
+      }
+    });
+
+    it('ignores a racing cancel after local finishing() before the report drains and preserves the published checkout', async () => {
+      const handlers = new Map<string, RegisteredIpcHandler>();
+      const regSpy = jest
+        .spyOn(ipcRegister, 'registerIpcHandler')
+        .mockImplementation((channel, fn) => {
+          handlers.set(channel, fn as RegisteredIpcHandler);
+        });
+      const pushSpy = jest
+        .spyOn(windowSend, 'sendToAllWindows')
+        .mockImplementation(() => undefined);
+
+      const registry = new DaemonCloneJobRegistry({ progressThrottleMs: 0 });
+      const module = createCoreCloneJobModule({ registry });
+      const streamListeners = new Set<
+        (frame: { kind: 'item'; item: CoreCloneJobEventsItem }) => void
+      >();
+      const unsubscribeRegistry = registry.subscribe((jobs) => {
+        for (const listener of Array.from(streamListeners)) {
+          listener({ kind: 'item', item: { jobs } });
+        }
+      });
+
+      const peerContext = makeContext('electron-main:clone-jobs');
+
+      let releaseFinishingReport: () => void = () => undefined;
+      let finishingReportQueued = false;
+      const finishingReportGate = new Promise<void>((resolve) => {
+        releaseFinishingReport = resolve;
+      });
+
+      const offeredOps = new Set([
+        'core.cloneJob.list',
+        'core.cloneJob.background',
+        'core.cloneJob.cancel',
+        'core.cloneJob.dismiss',
+        'core.cloneJob.report',
+      ]);
+      const mockClient = {
+        signal: new AbortController().signal,
+        manifest: {
+          has: (section: string, name: string): boolean =>
+            section === 'streams'
+              ? name === 'core.cloneJob.events'
+              : offeredOps.has(name),
+        },
+        query: jest.fn((op: string, params: unknown) => {
+          const handler = module.handlers.queries[op];
+          if (!handler) throw new Error(`Missing query handler ${op}`);
+          return Promise.resolve(handler(params, peerContext));
+        }),
+        instruction: jest.fn(async (op: string, params: unknown) => {
+          if (
+            op === 'core.cloneJob.report' &&
+            typeof params === 'object' &&
+            params !== null &&
+            'event' in params &&
+            params.event === 'finishing'
+          ) {
+            finishingReportQueued = true;
+            await finishingReportGate;
+          }
+          const handler = module.handlers.instructions[op];
+          if (!handler) throw new Error(`Missing instruction handler ${op}`);
+          return handler(params, peerContext);
+        }),
+        openStream: jest.fn(() =>
+          Promise.resolve({
+            onFrame: (
+              cb: (frame: {
+                kind: 'item';
+                item: CoreCloneJobEventsItem;
+              }) => void,
+            ) => {
+              streamListeners.add(cb);
+              return (): void => {
+                streamListeners.delete(cb);
+              };
+            },
+            close: () => {
+              streamListeners.clear();
+            },
+          }),
+        ),
+      };
+
+      const filesSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'auth-test',
+          canonicalDataRoot: tmpdir(),
+        });
+      const connSpy = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () => Promise.resolve({ client: mockClient }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >);
+      const healthSpy = jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+
+      registerCloneJobHandlers();
+      const list = handlers.get(IPC_CHANNELS.cloneJobsList);
+      const background = handlers.get(IPC_CHANNELS.cloneJobsBackground);
+      const dismiss = handlers.get(IPC_CHANNELS.cloneJobsDismiss);
+      if (!list || !background || !dismiss) {
+        throw new Error('Clone job handlers not registered');
+      }
+
+      const tempRoot = realpathSync(
+        mkdtempSync(join(tmpdir(), 'can9912-cj-race-')),
+      );
+      const destDir = join(tempRoot, 'published-repo');
+      mkdirSync(destDir);
+
+      try {
+        let enterFinishing: () => void = () => undefined;
+        let finishWork: (res: { id: string; name: string }) => void = () =>
+          undefined;
+        let started = false;
+        let signalAborted = false;
+
+        const runPromise = getCloneJobs().run(
+          {
+            id: 'ipc-job-finishing-race',
+            remoteUrl: 'https://example.com/org/published-repo.git',
+          },
+          (ctx) => {
+            ctx.setDestination(destDir);
+            ctx.signal.addEventListener('abort', () => {
+              signalAborted = true;
+            });
+            started = true;
+            return new Promise<{ id: string; name: string }>((resolve) => {
+              enterFinishing = (): void => {
+                ctx.finishing();
+              };
+              finishWork = resolve;
+            });
+          },
+        );
+
+        await waitUntil(() => started);
+        await expect(background({}, 'ipc-job-finishing-race')).resolves.toBe(
+          true,
+        );
+
+        // Local host crosses the point of no return into finishing, queueing
+        // the `finishing` report (held on finishingReportGate before daemon).
+        enterFinishing();
+        await waitUntil(() => finishingReportQueued);
+
+        // A racing cancel hits the daemon BEFORE the finishing report drains,
+        // moving the daemon entry to `cancelling` and broadcasting to the host.
+        const cancelHandler =
+          module.handlers.instructions['core.cloneJob.cancel'];
+        if (!cancelHandler) throw new Error('Missing cancel handler');
+        const racingCancelPromise = Promise.resolve(
+          cancelHandler({ jobId: 'ipc-job-finishing-race' }, peerContext),
+        );
+
+        await waitUntil(() =>
+          registry
+            .list()
+            .some(
+              (j) =>
+                j.id === 'ipc-job-finishing-race' && j.status === 'cancelling',
+            ),
+        );
+
+        // Host ignored the cancelling broadcast after local finishing().
+        expect(signalAborted).toBe(false);
+
+        // Now let the finishing report drain and complete workspace publication.
+        releaseFinishingReport();
+        await expect(racingCancelPromise).resolves.toEqual({ cancelled: true });
+
+        finishWork({ id: 'ws-published', name: 'published-repo' });
+        await expect(runPromise).resolves.toEqual({
+          id: 'ws-published',
+          name: 'published-repo',
+        });
+
+        expect(signalAborted).toBe(false);
+        expect(existsSync(destDir)).toBe(true);
+        expect(await list({})).toEqual([
+          expect.objectContaining({
+            id: 'ipc-job-finishing-race',
+            status: 'succeeded',
+            background: true,
+            workspaceId: 'ws-published',
+          }),
+        ]);
+        await dismiss({}, 'ipc-job-finishing-race');
+        expect(await list({})).toEqual([]);
+      } finally {
+        unsubscribeRegistry();
+        await resetDaemonCloneJobsForTests();
+        filesSpy.mockRestore();
+        connSpy.mockRestore();
+        healthSpy.mockRestore();
+        pushSpy.mockRestore();
+        regSpy.mockRestore();
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('marks host-tracked jobs failed and dismissable on owner disconnect or reconnect and bounds cancel on unresponsive orphans', async () => {
+      const registry = new DaemonCloneJobRegistry({
+        progressThrottleMs: 0,
+        hostCancelTimeoutMs: 50,
+      });
+      const module = createCoreCloneJobModule({ registry });
+      const reportHandler =
+        module.handlers.instructions['core.cloneJob.report'];
+      const cancelHandler =
+        module.handlers.instructions['core.cloneJob.cancel'];
+      const dismissHandler =
+        module.handlers.instructions['core.cloneJob.dismiss'];
+      const listHandler = module.handlers.queries['core.cloneJob.list'];
+      const eventsHandler = module.handlers.streams['core.cloneJob.events'];
+      if (
+        !reportHandler ||
+        !cancelHandler ||
+        !dismissHandler ||
+        !listHandler ||
+        !eventsHandler
+      ) {
+        throw new Error('Missing core.cloneJob module handlers');
+      }
+
+      // 1. Owner disconnects (events stream closes) -> running job becomes failed + dismissable.
+      const ctxA = makeContext('peer-a', 'lease-a1');
+      const closeStreamA = await eventsHandler({ cursor: null }, ctxA, {
+        emit: () => ({ daemonEpoch: 'e', sequence: 1 }),
+        emitAt: () => null,
+        end: () => undefined,
+        endAt: () => undefined,
+      });
+      await reportHandler(
+        {
+          event: 'start',
+          jobId: 'orphan-disconnect',
+          remoteUrl: 'https://example.com/org/orphan-a.git',
+        },
+        ctxA,
+      );
+      closeStreamA?.();
+      expect(registry.list()).toEqual([
+        expect.objectContaining({
+          id: 'orphan-disconnect',
+          status: 'failed',
+          background: true,
+          cancellable: false,
+        }),
+      ]);
+      expect(
+        await dismissHandler({ jobId: 'orphan-disconnect' }, ctxA),
+      ).toEqual({ dismissed: true });
+      expect(registry.list()).toEqual([]);
+
+      // 2. Same clientInstanceId reconnects under a new lease -> prior lease job becomes failed + dismissable.
+      const ctxB1 = makeContext('peer-b', 'lease-b1');
+      const ctxB2 = makeContext('peer-b', 'lease-b2');
+      await reportHandler(
+        {
+          event: 'start',
+          jobId: 'orphan-reconnect',
+          remoteUrl: 'https://example.com/org/orphan-b.git',
+        },
+        ctxB1,
+      );
+      const afterReconnect = await listHandler({}, ctxB2);
+      expect(afterReconnect).toEqual({
+        jobs: [
+          expect.objectContaining({
+            id: 'orphan-reconnect',
+            status: 'failed',
+            background: true,
+            cancellable: false,
+          }),
+        ],
+      });
+      expect(
+        await dismissHandler({ jobId: 'orphan-reconnect' }, ctxB2),
+      ).toEqual({ dismissed: true });
+
+      // 3. Cancel on an unresponsive orphan resolves within hostCancelTimeoutMs and marks it failed + dismissable.
+      const ctxC = makeContext('peer-c', 'lease-c1');
+      const ctxD = makeContext('peer-d', 'lease-d1');
+      await reportHandler(
+        {
+          event: 'start',
+          jobId: 'orphan-timeout',
+          remoteUrl: 'https://example.com/org/orphan-c.git',
+        },
+        ctxC,
+      );
+      await expect(
+        cancelHandler({ jobId: 'orphan-timeout' }, ctxD),
+      ).resolves.toEqual({ cancelled: true });
+      expect(registry.list()).toEqual([
+        expect.objectContaining({
+          id: 'orphan-timeout',
+          status: 'failed',
+          background: true,
+          cancellable: false,
+        }),
+      ]);
+      expect(await dismissHandler({ jobId: 'orphan-timeout' }, ctxD)).toEqual({
+        dismissed: true,
+      });
+
+      await registry.shutdown();
     });
   });
 }

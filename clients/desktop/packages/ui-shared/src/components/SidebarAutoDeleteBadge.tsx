@@ -44,7 +44,7 @@ export function SidebarAutoDeleteBadge({
     );
   const origin =
     autoDelete.origin === 'archive-on-merge' ? (
-      'Its pull request merged, and Archive on merge is on.'
+      'Its pull request merged, and Delete on merge is on.'
     ) : autoDelete.armedByChatTitle ? (
       <>
         An agent armed this in “

@@ -1,9 +1,9 @@
 import { onGitHubPullRequestInvalidated } from '@canopy/desktop-shared/node/github/github-pr-read-model';
+import { parsePullRequestId } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
-  parsePullRequestId,
   type CorePullRequestHandlers,
   type CorePullRequestInstructionHandlers,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/core-pull-request';
 import type {
   CanopyInstructionParams,
   CorePullRequest,

@@ -4,6 +4,7 @@ import type {
   InstallSharedAutomationResponse,
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
   buildApplyUpdateRequest,
@@ -42,11 +43,26 @@ import type {
 import { assertCanopyCloudCapability } from '../canopy-cloud/client';
 import { deleteUserPipeline } from '../canopy-runtime/pipeline-definition-dispatch';
 import { saveEditorPipeline } from '../pipelines/pipeline-handlers';
-import { readPipelineLocalMetadata } from '../pipelines/pipeline-local-metadata-store';
+import { readUserPipelineMetadata } from '../pipelines/pipeline-local-metadata-store';
 import {
   installAutomationCapabilityPackage,
   removeAutomationCapabilityPackageInstall,
+  type AutomationPackageInstallWrite,
 } from '../pipelines/pipeline-package-service';
+import { restorePackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
+import { KeyedAsyncLock } from '../lib/keyed-async-lock';
+import { getDataDir } from '../lib/paths';
+import { findCapabilityPackageInstallByOwner } from '../pipelines/pipeline-package-install-store';
+import {
+  clearScheduleDisabledByFailedRollback,
+  holdScheduleFailClosed,
+  noteScheduleDisabledByFailedRollback,
+  onlyRunSettled,
+} from './schedule-fail-closed-hold';
+import {
+  pipelineSchedules,
+  scheduledUserPipelineId,
+} from './workflow-schedules';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import type { RequiredPluginMissingHere } from '../plugins/shareable-plugin-resolution';
 import {
@@ -60,6 +76,7 @@ import {
   installWrittenSchedules,
   isInstallScheduleCurrent,
   newScheduleInstall,
+  outsideScheduleInstall,
   runInScheduleInstall,
   SCHEDULE_CHANGED_DURING_INSTALL,
   trackInstallSchedule,
@@ -101,6 +118,19 @@ type SavedBundledPipeline =
 
 interface InstallProgress {
   pipeline?: SavedBundledPipeline;
+  /**
+   * The automation's install ledger write as last sent: the row it replaced
+   * under the ledger lock (`previous`, read at write time, compare-and-swap)
+   * and the row it sent (`wrote`, null: a removal). Absent: nothing was
+   * sent. Rollback swaps `previous` back only while the ledger still holds
+   * `wrote`, so it never overwrites a pin a concurrent update wrote, and
+   * restores the schedule and workflow only once that is confirmed
+   * (CAN-9910).
+   */
+  packageInstall?: {
+    readonly schedule: ScheduledActivity;
+    readonly write: AutomationPackageInstallWrite;
+  };
 }
 
 /** The installed copy as the install dialog shows it (CAN-6065). */
@@ -194,14 +224,15 @@ async function saveBundledPipeline(
         AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
       );
   }
-  const previousLog =
-    previous && recordedId !== undefined
-      ? readPipelineLocalMetadata({
-          type: 'stored',
-          source: 'user',
-          value: recordedId,
-        }).workflowProvenance
-      : undefined;
+  let previousLog: WorkflowProvenanceLog | undefined;
+  if (previous && recordedId !== undefined) {
+    const metadata = await readUserPipelineMetadata(recordedId);
+    if (!metadata)
+      throw new SharedAutomationInstallError(
+        backgroundExecutionDeniedMessage('unknown-provenance'),
+      );
+    previousLog = metadata.workflowProvenance;
+  }
   const saved = await saveEditorPipeline(
     {
       ...(previous && recordedId !== undefined
@@ -238,10 +269,24 @@ async function saveBundledPipeline(
   return saved.data.id;
 }
 
+/** The hook that records each package write the install sends. */
+function notePackageInstall(
+  progress: InstallProgress,
+  saved: ScheduledActivity,
+): (write: AutomationPackageInstallWrite) => void {
+  return (write) => {
+    progress.packageInstall = {
+      schedule: saved,
+      write,
+    };
+  };
+}
+
 async function installCapabilities(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
   saved: ScheduledActivity | undefined,
+  progress: InstallProgress,
 ): Promise<void> {
   const capabilityPackage = request.share.automation.capabilityPackage;
   const localAutomationId = saved?.id;
@@ -261,20 +306,28 @@ async function installCapabilities(
           );
     if (request.source === 'curated')
       await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-    await installAutomationCapabilityPackage({
-      remoteId: request.share.id,
-      localAutomationId,
-      packageRef: capabilityPackage,
-      localContentHash,
-      ...(request.source !== 'shared' ? { source: request.source } : {}),
-      ...(request.source === 'public' ? { publicShare: true } : {}),
-    });
+    const onWrite = notePackageInstall(progress, saved);
+    await installAutomationCapabilityPackage(
+      {
+        remoteId: request.share.id,
+        localAutomationId,
+        packageRef: capabilityPackage,
+        localContentHash,
+        ...(request.source !== 'shared' ? { source: request.source } : {}),
+        ...(request.source === 'public' ? { publicShare: true } : {}),
+      },
+      { restoresOnFailure: true, onWrite },
+    );
   } else if (existing?.installedFrom?.capabilityPackage !== undefined) {
-    if (!localAutomationId)
+    if (!localAutomationId || !saved)
       throw new SharedAutomationInstallError(
         'The capability package could not be removed. Try again.',
       );
-    await removeAutomationCapabilityPackageInstall(localAutomationId);
+    const onWrite = notePackageInstall(progress, saved);
+    await removeAutomationCapabilityPackageInstall(localAutomationId, {
+      restoresOnFailure: true,
+      onWrite,
+    });
   }
 }
 
@@ -824,7 +877,7 @@ async function runInstall(
     );
   }
   if (!response.ok) throw new SharedAutomationInstallError(response.error);
-  await installCapabilities(request, existing, response.activity);
+  await installCapabilities(request, existing, response.activity, progress);
   const localAutomationId = response.activity?.id;
   let leftOff: InstallLeftOff | null = null;
   // A fresh copy goes on only once everything it needs is in place, so a
@@ -860,10 +913,199 @@ async function runInstall(
   };
 }
 
+type RollbackFailure = { part: 'workflow' | 'schedule'; message: string };
+
+/**
+ * Puts the automation's package pin back first: swaps the row this install
+ * replaced back in while the ledger still holds the row it sent. Answers
+ * null once the ledger is confirmed to hold the previous row again (also
+ * when the write never landed), else why not. A refused swap (`restored:
+ * false`) is not confirmed: the ledger holds a row someone else wrote.
+ */
+async function putPackagePinBack(
+  progress: InstallProgress,
+): Promise<string | null> {
+  const packageInstall = progress.packageInstall;
+  if (!packageInstall) return null;
+  const owner = {
+    kind: 'automation' as const,
+    localAutomationId: packageInstall.schedule.id,
+  };
+  const { previous, wrote, refused } = packageInstall.write;
+  try {
+    if (
+      !refused &&
+      (await restorePackageInstallInDaemon(owner, wrote, previous))
+    )
+      return null;
+    // Not the row this install sent: fine only if the write never landed
+    // and the ledger still holds the previous row (checked under the lock).
+    if (await restorePackageInstallInDaemon(owner, previous, previous))
+      return null;
+    return 'the automation was given another package install since this update wrote it.';
+  } catch (error) {
+    return errorText(error, 'Unknown rollback error.');
+  }
+}
+
+const sharedUpdates = new KeyedAsyncLock();
+
+/** Retry waits for saving a held schedule off; the last one repeats. */
+const HELD_OFF_RETRY_MS = [1_000, 5_000, 15_000, 60_000] as const;
+
+/**
+ * Holds the failed revision (and any sibling schedules on its workflows)
+ * until it is saved off, removed or superseded by a revision with a matching
+ * install. Only the failed revision and its enabled siblings may be disabled.
+ */
+async function turnHeldScheduleOff(
+  saved: ScheduledActivity,
+  pipelineIds: ReadonlySet<string>,
+  release: () => void,
+  service: AutomationsService,
+  installer: SharedAutomationInstaller,
+): Promise<RollbackFailure> {
+  const { id } = saved;
+  // The revision this rollback saved off. A retry after a sibling's save
+  // failed sees it, not an edit by someone else, and goes on to the siblings.
+  let ownDisabled: ScheduledActivity | undefined;
+  const isRevision = (
+    revision: ScheduledActivity,
+    current: ScheduledActivity,
+  ): boolean =>
+    current.updatedAt === revision.updatedAt ||
+    onlyRunSettled(revision, current);
+  const saveOff = async (): Promise<
+    { ok: true; superseded?: boolean } | { ok: false; error: string }
+  > => {
+    const activities = await service.allActivities();
+    const current = activities.find((activity) => activity.id === id);
+    if (!current) {
+      await clearScheduleDisabledByFailedRollback(id);
+      return { ok: true };
+    }
+    const alreadyOff =
+      ownDisabled !== undefined &&
+      !current.enabled &&
+      isRevision(ownDisabled, current);
+    if (!alreadyOff && !isRevision(saved, current)) {
+      // Never disable another revision. Retain the hold until its pin agrees
+      // with the replacement schedule, including removal of the package.
+      const pin = await findCapabilityPackageInstallByOwner(getDataDir(), {
+        kind: 'automation',
+        localAutomationId: id,
+      });
+      const required = current.installedFrom?.capabilityPackage;
+      const repaired = required
+        ? pin?.packageDigest === required.digest &&
+          pin.originExternalId === current.installedFrom?.remoteId
+        : pin === null;
+      if (repaired) await clearScheduleDisabledByFailedRollback(id);
+      return repaired
+        ? { ok: true, superseded: true }
+        : { ok: false, error: SCHEDULE_CHANGED_DURING_INSTALL };
+    }
+    let disabledSnapshot: ScheduledActivity;
+    if (alreadyOff) {
+      disabledSnapshot = current;
+    } else {
+      // Record the hold durably first: a restart before the save off lands
+      // still refuses this revision's runs. A failed write does not hold the
+      // save off back; the final record below must still land.
+      await noteScheduleDisabledByFailedRollback(current, pipelineIds, {
+        pending: true,
+      }).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[automations] Could not record a failed update hold before turning the schedule off',
+          error,
+        );
+      });
+      // This disable retains the update. A fresh, revision-guarded edit
+      // preserves its provenance instead of restoring the pre-install log.
+      const disable = newScheduleInstall(installer.provenance);
+      trackInstallSchedule(disable, current, false);
+      const off = await runInScheduleInstall(disable, () =>
+        updateAutomationFromForm({ id, enabled: false }, service, installer),
+      );
+      if (!off.ok) return { ok: false, error: off.error };
+      disabledSnapshot = off.activity ?? { ...current, enabled: false };
+      ownDisabled = disabledSnapshot;
+    }
+    // Record the saved-off revision durably before the siblings, so a restart
+    // or a sibling that cannot be saved off yet still refuses manual runs.
+    await noteScheduleDisabledByFailedRollback(disabledSnapshot, pipelineIds);
+    // Also disable enabled sibling schedules sharing the same workflow so
+    // releasing the in-memory hold cannot let a sibling run the unconfirmed pin.
+    const siblings = new Map<string, ScheduledActivity>();
+    for (const pid of pipelineIds) {
+      for (const sibling of pipelineSchedules(activities, pid)) {
+        if (sibling.id !== id && sibling.enabled)
+          siblings.set(sibling.id, sibling);
+      }
+    }
+    for (const sibling of siblings.values()) {
+      const disableSibling = newScheduleInstall(installer.provenance);
+      trackInstallSchedule(disableSibling, sibling, false);
+      const siblingOff = await runInScheduleInstall(disableSibling, () =>
+        updateAutomationFromForm(
+          { id: sibling.id, enabled: false },
+          service,
+          installer,
+        ),
+      );
+      if (!siblingOff.ok) return { ok: false, error: siblingOff.error };
+    }
+    return { ok: true };
+  };
+  const first = await saveOff().catch((error: unknown) => ({
+    ok: false as const,
+    error: errorText(error, 'Unknown rollback error.'),
+  }));
+  if (first.ok) {
+    release();
+    return {
+      part: 'schedule',
+      message: first.superseded
+        ? SCHEDULE_CHANGED_DURING_INSTALL
+        : 'The schedule was turned off: its package install could not be put back.',
+    };
+  }
+  // The save goes through the background service; until it lands, the hold
+  // keeps the schedule from running here.
+  outsideScheduleInstall(() => {
+    const retry = (attempt: number): void => {
+      const wait =
+        HELD_OFF_RETRY_MS[Math.min(attempt, HELD_OFF_RETRY_MS.length - 1)];
+      const timer = setTimeout(() => {
+        void sharedUpdates
+          .run(id, saveOff)
+          .catch(() => ({ ok: false as const }))
+          .then((saved) => {
+            if (saved.ok) release();
+            else retry(attempt + 1);
+          });
+      }, wait);
+      timer.unref?.();
+    };
+    retry(0);
+  });
+  return {
+    part: 'schedule',
+    message: `The schedule is held off until it can be saved off: ${first.error}`,
+  };
+}
+
 /**
  * Puts back what a failed install wrote, history included, and leaves
  * anything saved by someone else since as it is. Answers what could not be
  * put back.
+ *
+ * The package pin goes back first, with the schedules held off meanwhile.
+ * When it can't be confirmed, nothing else is undone: the workflow and the
+ * schedule stay as the install wrote them, so the schedule never points at
+ * reverted or deleted workflow content, and the schedule is turned off
+ * (fail closed). The hold does not depend on the background service: it is
+ * kept here, honored before any run, until the schedule is saved off.
  */
 async function rollBack(
   request: InstallSharedAutomationRequest,
@@ -872,10 +1114,69 @@ async function rollBack(
   service: AutomationsService,
   transaction: ScheduleInstallTransaction,
   progress: InstallProgress,
-): Promise<Array<{ part: 'workflow' | 'schedule'; message: string }>> {
+): Promise<RollbackFailure[]> {
   transaction.rollingBack = true;
-  const failures: Array<{ part: 'workflow' | 'schedule'; message: string }> =
-    [];
+  const revisions = new Map<string, ScheduledActivity>();
+  if (existing) revisions.set(existing.id, existing);
+  const saved = progress.packageInstall?.schedule;
+  if (saved) revisions.set(saved.id, saved);
+  const pipelineIds = new Set<string>();
+  if (progress.pipeline) pipelineIds.add(progress.pipeline.id);
+  for (const schedule of revisions.values()) {
+    if (schedule.installedFrom?.bundledPipelineLocalId)
+      pipelineIds.add(schedule.installedFrom.bundledPipelineLocalId);
+    const userPipelineId = scheduledUserPipelineId(schedule);
+    if (userPipelineId) pipelineIds.add(userPipelineId);
+  }
+  const holds = Array.from(revisions.values(), (schedule) => ({
+    schedule,
+    release: holdScheduleFailClosed(schedule.id, pipelineIds),
+  }));
+  let keepHolds = false;
+  try {
+    const pin = await putPackagePinBack(progress);
+    if (pin === null)
+      return await undoInstallWrites(
+        request,
+        existing,
+        installer,
+        service,
+        transaction,
+        progress,
+      );
+    keepHolds = true;
+    const failures: RollbackFailure[] = [
+      {
+        part: 'schedule',
+        message: `The capability package install was not put back: ${pin}`,
+      },
+    ];
+    for (const { schedule, release } of holds)
+      failures.push(
+        await turnHeldScheduleOff(
+          schedule,
+          pipelineIds,
+          release,
+          service,
+          installer,
+        ),
+      );
+    return failures;
+  } finally {
+    if (!keepHolds) for (const { release } of holds) release();
+  }
+}
+
+/** Undoes the workflow and schedule writes, once the pin is back. */
+async function undoInstallWrites(
+  request: InstallSharedAutomationRequest,
+  existing: ScheduledActivity | undefined,
+  installer: SharedAutomationInstaller,
+  service: AutomationsService,
+  transaction: ScheduleInstallTransaction,
+  progress: InstallProgress,
+): Promise<RollbackFailure[]> {
+  const failures: RollbackFailure[] = [];
   const pipeline = progress.pipeline;
   // A workflow saved by someone else since the install wrote it is theirs.
   let keepCreatedPipeline = false;
@@ -1009,6 +1310,20 @@ export async function installSharedAutomation(
   request: InstallSharedAutomationRequest,
   installer: SharedAutomationInstaller,
   service: AutomationsService = getAutomationsService(),
+): Promise<InstallSharedAutomationResponse> {
+  // Read the installed copy only after the previous update has finished
+  // its download, pin change and any rollback for this automation.
+  const install = (): Promise<InstallSharedAutomationResponse> =>
+    installSharedCopy(request, installer, service);
+  return request.existingAutomationId === undefined
+    ? install()
+    : sharedUpdates.run(request.existingAutomationId, install);
+}
+
+async function installSharedCopy(
+  request: InstallSharedAutomationRequest,
+  installer: SharedAutomationInstaller,
+  service: AutomationsService,
 ): Promise<InstallSharedAutomationResponse> {
   const transaction = newScheduleInstall(installer.provenance);
   return runInScheduleInstall(transaction, async () => {

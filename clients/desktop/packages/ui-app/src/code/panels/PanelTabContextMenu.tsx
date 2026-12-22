@@ -66,6 +66,11 @@ export interface PanelTabContextMenuTarget {
   readonly panelId: string;
   readonly x: number;
   readonly y: number;
+  /**
+   * The strip's selection when the tab right-clicked is in one of two or
+   * more; the menu then offers rows for the selection instead of the tab.
+   */
+  readonly selectedPanelIds?: readonly string[];
 }
 
 export type ClosePanelTab = (
@@ -142,6 +147,11 @@ export interface PanelTabContextMenuProps {
    * offer an action the host will refuse.
    */
   canCloseTab?: (tab: PanelTabModel) => boolean;
+  /**
+   * Whether the host's batch close takes a tab (a desktop batch leaves a file
+   * with unsaved edits open). The selection rows count only these.
+   */
+  canBatchCloseTab?: (tab: PanelTabModel) => boolean;
   /** Copies a file panel's bound absolute path to the host clipboard. */
   onCopyFilePath?: (absolutePath: string) => void;
   /** Copies a file panel's path relative to its owning workspace. */
@@ -158,7 +168,8 @@ export interface PanelTabContextMenuProps {
   onToggleStartPage?: (tab: PanelTabModel) => void;
   /**
    * Minimal mode's fixed layout. With classic tabs the menu offers only the
-   * eligible single-tab Close. With `fill` tabs it leaves out the actions
+   * close rows (Close, Close others, to the right, to the left; never Close
+   * All, which a fixed group refuses). With `fill` tabs it leaves out the actions
    * that change the layout's groups (split, new window, full screen) and
    * Close All, which a fixed group refuses; tab-level actions (pin, close,
    * close others, share, copy path) stay.
@@ -237,6 +248,7 @@ export function PanelTabContextMenu({
   onCloseTab = closeTabWithStore,
   onCloseTabs = closeTabsWithStore,
   canCloseTab,
+  canBatchCloseTab,
   onCopyFilePath,
   onCopyRelativeFilePath,
   onOpenFileInFileManager,
@@ -250,7 +262,7 @@ export function PanelTabContextMenu({
   getArchiveAction,
   getLeadingActions,
 }: PanelTabContextMenuProps): JSX.Element | null {
-  // Classic tabs in a fixed layout keep the single Close item.
+  // Classic tabs in a fixed layout keep only the close rows.
   const closeOnly = layoutLocked && tabStyle !== 'fill';
   const viewModel = usePanelLayoutViewModel(layoutKey);
   const group = viewModel?.groups.find(
@@ -262,6 +274,75 @@ export function PanelTabContextMenu({
     ) ?? -1;
   const tab = tabIndex >= 0 ? group?.tabs[tabIndex] : undefined;
   if (!group || !tab) return null;
+
+  // Right-clicking a tab in the strip's selection acts on the selection, and
+  // only on it while the menu is open: a selected tab closing meanwhile
+  // shrinks the rows, never turns them into the tab's own (Close others).
+  const selectedTabs = group.tabs.filter((candidate) =>
+    target.selectedPanelIds?.includes(candidate.panelId),
+  );
+  if ((target.selectedPanelIds?.length ?? 0) >= 2) {
+    if (selectedTabs.length === 0) return null;
+    const closableIds = selectedTabs
+      .filter(
+        (candidate) =>
+          candidate.pinned !== true &&
+          (canCloseTab?.(candidate) ?? true) &&
+          (canBatchCloseTab?.(candidate) ?? true),
+      )
+      .map((candidate) => candidate.panelId);
+    const unreadChatIds = onSetChatUnread
+      ? selectedTabs.flatMap((candidate) => {
+          const chatId =
+            candidate.kind === 'chat'
+              ? candidate.instance?.chatTabId
+              : undefined;
+          return chatId && getChatReadState?.(chatId) === 'unread'
+            ? [chatId]
+            : [];
+        })
+      : [];
+    const selectionItems: TabContextMenuItem[] = [
+      ...(onSetChatUnread && unreadChatIds.length > 0
+        ? [
+            {
+              key: 'mark-selection-read',
+              label: `Mark ${String(unreadChatIds.length)} as read`,
+              icon: <MailCheckIcon />,
+              testId: 'panel-tab-context-mark-selection-read',
+              onSelect: (): void => {
+                for (const chatId of unreadChatIds)
+                  onSetChatUnread(chatId, false);
+              },
+            },
+          ]
+        : []),
+      {
+        key: 'close-selection',
+        label:
+          closableIds.length === 1
+            ? 'Close 1 tab'
+            : `Close ${String(closableIds.length)} tabs`,
+        icon: <PanelCloseIcon />,
+        testId: 'panel-tab-context-close-selection',
+        separatorBefore:
+          onSetChatUnread !== undefined && unreadChatIds.length > 0,
+        disabled: closableIds.length === 0,
+        onSelect: (): void =>
+          onCloseTabs(layoutKey, target.groupId, closableIds),
+      },
+    ];
+    return (
+      <TabContextMenu
+        x={target.x}
+        y={target.y}
+        items={selectionItems}
+        onClose={onClose}
+        ownerDocument={ownerDocument}
+        dataTestId="panel-tab-context-menu"
+      />
+    );
+  }
 
   const store = usePanelLayoutStore.getState;
   const isPinned = tab.pinned === true;
@@ -550,8 +631,11 @@ export function PanelTabContextMenu({
 
   // Each group starts a new section; empty groups drop out, and the divider
   // goes on the first row of every group after the first.
+  // Close rows only, as fill tabs in a fixed layout offer them: Close,
+  // Close others, to the right and to the left (never Close all, which a
+  // fixed group refuses), then the host's archive row.
   const groups: TabContextMenuItem[][] = closeOnly
-    ? [[closeItem, ...archiveItems]]
+    ? [closeItems]
     : (fileFirstGroups ?? [
         [pinItem, ...present([renameItem, readStateItem])],
         layoutItems,

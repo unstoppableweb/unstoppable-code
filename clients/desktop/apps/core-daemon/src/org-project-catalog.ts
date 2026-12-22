@@ -22,7 +22,10 @@ export function createDaemonOrgProjectCatalogModule(options: {
 }): {
   readonly module: RuntimeModule;
   /** The catalog the daemon's org project links and folder inspection read (CAN-10302, CAN-9912). */
-  readonly service: Pick<OrgProjectCatalogService, 'peek' | 'refresh'>;
+  readonly service: Pick<
+    OrgProjectCatalogService,
+    'peek' | 'refresh' | 'getInstallId'
+  >;
 } {
   const { cloudAccount, workspaceContext } = options;
   const deps: OrgProjectCatalogDeps = {

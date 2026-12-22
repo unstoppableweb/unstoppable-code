@@ -17,7 +17,6 @@ import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 import { stringifyAgentWatcherPayload } from '@canopy/agent-actions/watchers/fired-message';
 import {
-  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   isBotId,
   projectIdForBotId,
@@ -60,11 +59,17 @@ export type BotTriggerDeliveryResult =
   | { readonly kind: 'accepted' | 'duplicate' }
   | {
       readonly kind: 'dropped';
-      readonly reason: 'too_old' | 'superseded' | 'trigger_off' | 'capped';
+      readonly reason:
+        | 'too_old'
+        | 'superseded'
+        | 'trigger_off'
+        | 'capped'
+        /** CAN-10682: the Bot is paused; stored, so it never runs later. */
+        | 'paused';
     }
   | {
       readonly kind: 'refused';
-      readonly reason: 'off' | 'invalid' | 'not_custom_bot' | 'unavailable';
+      readonly reason: 'off' | 'invalid' | 'unavailable';
     };
 
 /** Sends started per event before it is dropped. */
@@ -139,6 +144,36 @@ async function readTriggers(botId: BotId): Promise<BotTriggerSettings | null> {
     (settings) => settings.triggers,
     () => null,
   );
+}
+
+/**
+ * The one gate every store and send reads (CAN-10682): `'paused'` while the
+ * Bot is paused (Hide and pause), its triggers otherwise, and `null` when
+ * either can't be read.
+ */
+async function readTriggerGate(
+  botId: BotId,
+): Promise<BotTriggerSettings | 'paused' | null> {
+  const { isBotPaused } = await import('./bot-pause');
+  const paused = await isBotPaused(botId).catch((error: unknown) => {
+    logMainProcessWarn('Bot triggers: the paused Bots are unreadable', error);
+    return null;
+  });
+  if (paused === null) return null;
+  return paused ? 'paused' : readTriggers(botId);
+}
+
+/** What a paused Bot's event leaves in its ledger: never run, even later. */
+function pausedDrop(event: BotTriggerEvent): BotTriggerEntry {
+  return {
+    source: event.source,
+    kind: event.kind,
+    itemKey: event.itemKey,
+    occurredAt: event.occurredAt,
+    recordedAt: new Date(Date.now()).toISOString(),
+    caughtUp: false,
+    state: 'dropped',
+  };
 }
 
 /**
@@ -223,8 +258,20 @@ function accept(
     if (ledger.entries[key] !== undefined) return { kind: 'duplicate' };
     if (caughtUp && itemHandledSince(ledger, event))
       return { kind: 'dropped', reason: 'superseded' };
-    const triggers = await readTriggers(botId);
+    const triggers = await readTriggerGate(botId);
     if (triggers === null) return { kind: 'refused', reason: 'unavailable' };
+    if (triggers === 'paused') {
+      // Stored as dropped and settled, so a source reading it again (the
+      // Gmail cursor) moves on and it never runs after Resume.
+      if (!isBotTriggersEnabled()) return { kind: 'refused', reason: 'off' };
+      try {
+        await write(botId, withEntry(ledger, key, pausedDrop(event)));
+      } catch (error) {
+        logMainProcessWarn('Bot triggers: an event could not be stored', error);
+        return { kind: 'refused', reason: 'unavailable' };
+      }
+      return { kind: 'dropped', reason: 'paused' };
+    }
     if (!isBotTriggerEventRunnable(triggers, event))
       return { kind: 'dropped', reason: 'trigger_off' };
     let next = ledger;
@@ -271,9 +318,9 @@ function admit(
   if (!isBotTriggersEnabled()) return { kind: 'refused', reason: 'off' };
   const event = parseBotTriggerEvent(value);
   if (event === null) return { kind: 'refused', reason: 'invalid' };
+  // CAN-10646: the default Bot takes events too; its stored triggers decide.
   const botId = event.botId;
-  if (!isBotId(botId) || botId === APP_ADVISOR_BOT_ID)
-    return { kind: 'refused', reason: 'not_custom_bot' };
+  if (!isBotId(botId)) return { kind: 'refused', reason: 'invalid' };
   const now = Date.now();
   const at = Date.parse(event.occurredAt);
   if (isTooOld(event.occurredAt, now))
@@ -442,11 +489,11 @@ async function sendNext(botId: BotId): Promise<boolean> {
   const event = entry.event;
   if (event === undefined || isTooOld(entry.occurredAt, Date.now()))
     return settle('dropped', entry, ledger);
-  const triggers = await readTriggers(botId);
+  const triggers = await readTriggerGate(botId);
   if (triggers === null) return wait();
   // Read again at each send: a trigger turned off, or Gmail set up again
-  // after this mail arrived, never runs.
-  if (!isBotTriggerEventRunnable(triggers, entry))
+  // after this mail arrived, never runs; nor does one of a paused Bot.
+  if (triggers === 'paused' || !isBotTriggerEventRunnable(triggers, entry))
     return settle('dropped', entry, ledger);
   const { readPersonSendPrimaryChatId } = await import('./bot-chat-scope');
   const primary = await readPersonSendPrimaryChatId(botId);
@@ -472,13 +519,13 @@ async function sendNext(botId: BotId): Promise<boolean> {
   await write(botId, ledger);
   // Once more right before the send: a save may have landed while the tab
   // was found (Gmail removed and set up again stamps a later `since`).
-  const latest = await readTriggers(botId);
+  const latest = await readTriggerGate(botId);
   if (latest === null) {
     // Nothing was sent: the event waits as it was.
     await write(botId, withEntry(ledger, key, entry));
     return wait();
   }
-  if (!isBotTriggerEventRunnable(latest, entry))
+  if (latest === 'paused' || !isBotTriggerEventRunnable(latest, entry))
     return settle('dropped', sending, ledger);
   // A Gmail turn also starts at the Read-only floor (CAN-10502).
   const runnable = (): boolean =>
@@ -533,6 +580,25 @@ async function sendNext(botId: BotId): Promise<boolean> {
 }
 
 /**
+ * CAN-10682: a paused Bot's events already waiting (held on a usage limit
+ * or a retry) are settled as dropped, so none runs after Resume. Runs after
+ * any pass under way, under the same lock; it never reads the pause.
+ */
+export function dropWaitingBotTriggerEvents(botId: string): Promise<void> {
+  if (!isBotId(botId)) return Promise.resolve();
+  return withBot(botId, async () => {
+    let ledger = await read(botId);
+    // An unreadable ledger runs nothing either.
+    if (ledger === null) return;
+    const before = ledger;
+    for (const [key, entry] of Object.entries(ledger.entries))
+      if (entry.state === 'pending')
+        ledger = withEntry(ledger, key, settled(entry, 'dropped'));
+    if (ledger !== before) await write(botId, ledger);
+  });
+}
+
+/**
  * The Bot's pass: pending events, oldest first, until one waits. It runs
  * after any pass already under way.
  */
@@ -553,8 +619,7 @@ async function drainAll(): Promise<void> {
   const names = await readdir(ledgerDir()).catch((): string[] => []);
   for (const name of names.sort()) {
     const botId = name.replace(/\.json$/, '');
-    if (isBotId(botId) && botId !== APP_ADVISOR_BOT_ID)
-      await drainBotTriggerEvents(botId);
+    if (isBotId(botId)) await drainBotTriggerEvents(botId);
   }
 }
 
@@ -668,14 +733,17 @@ export async function recordDroppedBotTriggerEvents(
           results[index] = { kind: 'refused', reason };
       };
       const ledger = await read(botId);
-      const triggers = ledger === null ? null : await readTriggers(botId);
+      const triggers = ledger === null ? null : await readTriggerGate(botId);
       if (ledger === null || triggers === null) return refuse('unavailable');
       let next = ledger;
       for (const { event, index } of admitted) {
         const key = botTriggerLedgerKey(botId, event.source, event.dedupeKey);
         if (next.entries[key] !== undefined)
           results[index] = { kind: 'duplicate' };
-        else if (!isBotTriggerEventRunnable(triggers, event))
+        else if (triggers === 'paused') {
+          next = withEntry(next, key, pausedDrop(event));
+          results[index] = { kind: 'dropped', reason: 'paused' };
+        } else if (!isBotTriggerEventRunnable(triggers, event))
           results[index] = { kind: 'dropped', reason: 'trigger_off' };
         else
           next = withEntry(next, key, {

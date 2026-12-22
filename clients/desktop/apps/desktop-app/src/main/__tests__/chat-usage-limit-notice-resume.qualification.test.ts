@@ -1,3 +1,5 @@
+import type * as UsageLockRoute from '../agents/daemon-usage-lock-route';
+import * as usageAuthority from './helpers/provider-usage-authority';
 /**
  * CAN-8413: the usage-limit notice of an Orchestrator or Bot chat. The notice
  * reads its own chat's recorded interruption and reset through
@@ -80,6 +82,10 @@ import {
 } from '../automations/usage-limit-resume-gate';
 import type * as ResumeModule from '../ipc/usage-limited-chats';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
+import { usageLimitDaemon } from './helpers/usage-limit-daemon';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type * as AutomationsModule from '../automations/service';
 import type * as PathsModule from '../lib/paths';
 import type * as RunArchiveModule from '@canopy/core-runtime/node/automation/run-archive';
@@ -159,6 +165,12 @@ const mockBots: { experimentOn: boolean; records: Record<string, unknown>[] } =
 const mockTaskProjects: { items: { id: string; type: string }[] | null } = {
   items: null,
 };
+jest.mock('../agents/daemon-usage-lock-route', () =>
+  jest
+    .requireActual<typeof usageAuthority>('./helpers/provider-usage-authority')
+    .usageLockTransport(),
+);
+
 jest.mock('../project-discovery/sources', () =>
   mockPartially('../project-discovery/sources', {
     readProjectInventory: (): Promise<unknown> =>
@@ -791,9 +803,40 @@ async function endDiagnostics(): Promise<void> {
   await peekObservabilityService()?.dispose();
 }
 
+/**
+ * One app process. CAN-6995: it keeps its chats in process. The compiled
+ * rows hand chat storage to core-daemon, where main reads no chat itself, so
+ * the process runs on the in-process rows (the compiled rows less the two
+ * chat writer rows; the usage-limit rows stay the daemon's), as
+ * chat-storage-newer-manifest does. Lazy: the hosting module reads these
+ * rows while it loads.
+ */
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
+    jest.doMock('@canopy/core-runtime/storage', () => {
+      const actual = jest.requireActual<typeof StorageModule>(
+        '@canopy/core-runtime/storage',
+      );
+      let inProcessRows: readonly StorageOwnershipRow[] | undefined;
+      return {
+        __esModule: true,
+        ...actual,
+        get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+          if (!inProcessRows) {
+            const chatWriters: ReadonlySet<string> = new Set(
+              jest.requireActual<typeof HostingModule>(
+                '@canopy/core-runtime/node/agent/hosting',
+              ).CHAT_STORAGE_WRITER_NAMESPACES,
+            );
+            inProcessRows = actual.STORAGE_OWNERSHIP.filter(
+              (row) => !chatWriters.has(row.id),
+            );
+          }
+          return inProcessRows;
+        },
+      };
+    });
     const paths = await import('../lib/paths');
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
     const simulated: SimulatedProcess = { schedulers: new Set(), quit: false };
@@ -819,6 +862,7 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
     } finally {
       runningProcess = null;
       uninstallRowSource();
+      jest.dontMock('@canopy/core-runtime/storage');
     }
   });
   if (!outcome) throw new Error('The app process returned no result.');
@@ -5369,6 +5413,9 @@ async function loadUsageClock(record: object): Promise<UsageClockModules> {
     };
   });
   if (!modules) throw new Error('modules did not load');
+  // The host imports its transport lazily after the isolated module load.
+  // A simulated process start must also replace that transport's worker.
+  await usageAuthority.restartUsageAuthority(modules.latch);
   modules.accounts.startNativeAccountChangeTracking({
     subscribe: () => (): undefined => undefined,
     clearRoutingCaches: () => undefined,
@@ -5411,12 +5458,12 @@ describe('CAN-9814 one clock for usage observations', () => {
     bars: Effect[];
     /** The durable account record at startup. */
     record?: object;
-    raise?: (modules: UsageClockModules) => void;
+    raise?: (modules: UsageClockModules) => Promise<void>;
   }[] = [
     {
       barrier: 'newest limit, even once its reset has passed',
       bars: ['release'],
-      raise: ({ latch }) =>
+      raise: ({ latch }): Promise<void> =>
         latch.markProviderQuotaReached(
           'claude',
           CLOCK.BARRIER + 500,
@@ -5426,9 +5473,9 @@ describe('CAN-9814 one clock for usage observations', () => {
     {
       barrier: 'verified recovery',
       bars: ['set'],
-      raise: ({ latch }) => {
+      raise: async ({ latch }): Promise<void> => {
         expect(
-          latch.reconcileProviderQuotaReached(
+          await latch.reconcileProviderQuotaReached(
             'claude',
             latch.startQuotaObservation(CLOCK.BARRIER),
           ),
@@ -5457,42 +5504,42 @@ describe('CAN-9814 one clock for usage observations', () => {
         record ?? { accountKey: CLOCK.ACCOUNT_1 },
       );
       const { latch } = modules;
-      latch.markProviderQuotaReached(
+      await latch.markProviderQuotaReached(
         'claude',
         undefined,
         latch.startQuotaObservation(),
       );
       jest.setSystemTime(CLOCK.BARRIER);
-      raise?.(modules);
+      await raise?.(modules);
       jest.setSystemTime(CLOCK.LATER);
-      // A routing read evicts an entry whose reset has passed.
+      // Routing stops using a window whose reset has passed.
       latch.isProviderQuotaReached('claude');
 
       // Before the barrier, and at the same millisecond: equality fails closed.
       for (const startedAt of [CLOCK.BEFORE, CLOCK.BARRIER]) {
         const stale = latch.startQuotaObservation(startedAt);
         // Release: a usage read showing allowance.
-        expect(latch.reconcileProviderQuotaReached('claude', stale)).toBe(
+        expect(await latch.reconcileProviderQuotaReached('claude', stale)).toBe(
           !bars.includes('release'),
         );
         // Set: a stored limit observation.
-        latch.clearProviderQuotaReached('claude');
-        latch.markProviderQuotaReached('claude', undefined, stale);
+        await latch.clearProviderQuotaReached('claude');
+        await latch.markProviderQuotaReached('claude', undefined, stale);
         expect(latch.isProviderQuotaReached('claude')).toBe(
           !bars.includes('set'),
         );
-        latch.clearProviderQuotaReached('claude');
+        await latch.clearProviderQuotaReached('claude');
       }
 
       // The same inputs started after every barrier apply.
-      latch.markProviderQuotaReached(
+      await latch.markProviderQuotaReached(
         'claude',
         undefined,
         latch.startQuotaObservation(CLOCK.AFTER),
       );
       expect(latch.isProviderQuotaReached('claude')).toBe(true);
       expect(
-        latch.reconcileProviderQuotaReached(
+        await latch.reconcileProviderQuotaReached(
           'claude',
           latch.startQuotaObservation(CLOCK.AFTER + 1),
         ),
@@ -5500,6 +5547,36 @@ describe('CAN-9814 one clock for usage observations', () => {
       expect(latch.isProviderQuotaReached('claude')).toBe(false);
     },
   );
+
+  it('retains the last confirmed lock if a release cannot reach the daemon', async () => {
+    const { latch } = await loadUsageClock({ accountKey: CLOCK.ACCOUNT_1 });
+    await latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    const snapshot = latch.usageSnapshot('claude');
+    expect(snapshot?.held).toBeDefined();
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(Object.isFrozen(snapshot?.held)).toBe(true);
+    const transport = jest.requireMock<typeof UsageLockRoute>(
+      '../agents/daemon-usage-lock-route',
+    );
+    const offline = jest
+      .spyOn(transport, 'applyUsageLock')
+      .mockRejectedValueOnce(new Error('offline'));
+    try {
+      await expect(latch.clearProviderQuotaReached('claude')).rejects.toThrow(
+        'offline',
+      );
+      expect(latch.usageSnapshot('claude')).toBe(snapshot);
+      expect(latch.isProviderQuotaReached('claude')).toBe(true);
+    } finally {
+      offline.mockRestore();
+    }
+    await latch.clearProviderQuotaReached('claude');
+    expect(latch.usageSnapshot('claude')?.held).toBeUndefined();
+  });
 
   it('a restart keeps a saved quota reason: startup hydration and Resume restore it', async () => {
     jest.setSystemTime(CLOCK.LATER);
@@ -5515,14 +5592,18 @@ describe('CAN-9814 one clock for usage observations', () => {
     const reason = savedClaudeQuotaReason(CLOCK.AFTER);
     // Startup hydration replays the stored reason; nothing invalidated it.
     pipelineLatch.latchNativeQuotaFromPipelineReasons([reason]);
+    await latch.whenQuotaSettled();
     expect(latch.isProviderQuotaReached('claude')).toBe(true);
 
     // Resume restores it again; an identical observation is a no-op.
-    pipelineLatch.latchNativeQuotaFromResumedReasons([reason], [reason.id]);
+    await pipelineLatch.latchNativeQuotaFromResumedReasons(
+      [reason],
+      [reason.id],
+    );
     expect(latch.isProviderQuotaReached('claude')).toBe(true);
     // A usage read from before the saved limit still cannot release it.
     expect(
-      latch.reconcileProviderQuotaReached(
+      await latch.reconcileProviderQuotaReached(
         'claude',
         latch.startQuotaObservation(CLOCK.BARRIER),
       ),
@@ -5570,7 +5651,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     during?: (
       provider: 'claude' | 'codex',
       check: LatchModuleNamespace.QuotaObservation,
-    ) => void;
+    ) => void | Promise<void>;
   }
 
   function probeStub(): Probe {
@@ -5615,7 +5696,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       probe: (provider, check) => {
         probe.calls.push({ provider, startedAt: check.startedAt });
         probe.checks.push(check);
-        probe.during?.(provider, check);
+        void probe.during?.(provider, check);
         if (probe.hold)
           return new Promise((resolve) =>
             probe.pending.push((reply) => resolve(toResult(reply, check))),
@@ -5681,7 +5762,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     jest.useFakeTimers({ now: T0, doNotFake: ['nextTick', 'setImmediate'] });
     lockModule = await import('../agents/provider-usage-lock');
     latch = await import('../agents/ai-credits-quota-state');
-    latch.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(latch);
   });
 
   afterEach(async () => {
@@ -5689,7 +5770,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       lock.stop();
       await lock.whenSaved();
     }
-    latch.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(latch);
     jest.useRealTimers();
   });
 
@@ -5713,7 +5794,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   it('checks every five minutes while limited without a reset, and once at a known reset', async () => {
     const probe = probeStub();
     const lock = await startLock(probe);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -5735,7 +5816,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // Codex with a reported reset: nothing before it, one check 5 s after.
     const resetsAt = Date.now() + 60 * MINUTE;
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'codex',
       resetsAt,
       latch.startQuotaObservation(),
@@ -5756,7 +5837,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const probe = probeStub();
     probe.hold = true;
     const lock = await startLock(probe);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -5768,6 +5849,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       lock.readThroughLock('claude'),
       lock.readThroughLock('claude'),
     ];
+    await jest.advanceTimersByTimeAsync(0);
     expect(probe.calls).toHaveLength(1);
     expect(lock.getState('claude').checking).toBe(true);
     for (const resolve of probe.pending.splice(0)) resolve({ kind: 'unknown' });
@@ -5778,7 +5860,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await lock.readThroughLock('claude');
     expect(probe.calls).toHaveLength(1);
     // A limit recorded after the check began makes its result stale.
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -5794,13 +5876,13 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // A different native account: the account tracking clears the latch and
     // the lock releases now, once.
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
     );
-    latch.clearProviderQuotaReached('claude');
-    latch.clearProviderQuotaReached('claude');
+    await latch.clearProviderQuotaReached('claude');
+    await latch.clearProviderQuotaReached('claude');
     expect(events).toEqual([
       { provider: 'claude', releasedAt: Date.now(), verified: false },
     ]);
@@ -5811,14 +5893,14 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // Limited again: the five-minute check's read reconciles the latch and
     // the lock releases verified.
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
     );
     probe.results.push({ kind: 'available' });
-    probe.during = (provider, check): void => {
-      latch.reconcileProviderQuotaReached(provider, check);
+    probe.during = async (provider, check): Promise<void> => {
+      await latch.reconcileProviderQuotaReached(provider, check);
     };
     await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
     expect(probe.calls).toHaveLength(0);
@@ -5833,7 +5915,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   it('resumes the saved schedule after a restart without a burst of checks', async () => {
     const probe = probeStub();
     const before = await startLock(probe);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -5841,7 +5923,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await before.whenSaved();
     before.stop();
     // The process ends: the in-memory latch is gone, the saved file stays.
-    latch.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(latch);
     await jest.advanceTimersByTimeAsync(3 * MINUTE);
 
     const after = await startLock(probe);
@@ -5858,7 +5940,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     after.stop();
 
     // A schedule already due at startup runs once, a jitter after startup.
-    latch.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(latch);
     await jest.advanceTimersByTimeAsync(30 * MINUTE);
     const startedAt = Date.now();
     await startLock(probe);
@@ -5878,7 +5960,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // A known reset: nothing is read, and the lock lets one item try after it.
     const resetsAt = Date.now() + 60 * MINUTE;
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       resetsAt,
       latch.startQuotaObservation(),
@@ -5892,7 +5974,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     // No reset: nothing is read either; the lock waits five minutes from the
     // limit, then releases unverified.
     const reachedAt = Date.now();
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'codex',
       undefined,
       latch.startQuotaObservation(),
@@ -5920,7 +6002,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // A check that finds a reset the limit lacked moves the latch's reset
     // with the lock.
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'codex',
       undefined,
       latch.startQuotaObservation(),
@@ -5939,7 +6021,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     expect(latch.isProviderQuotaReached('codex')).toBe(true);
 
     // The latch entry already expired; a different account still releases.
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       Date.now() + MINUTE,
       latch.startQuotaObservation(),
@@ -5947,7 +6029,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await jest.advanceTimersByTimeAsync(MINUTE + 1);
     expect(latch.isProviderQuotaReached('claude')).toBe(false);
     expect(lock.getState('claude').locked).toBe(true);
-    latch.clearProviderQuotaReached('claude');
+    await latch.clearProviderQuotaReached('claude');
     expect(events).toEqual([
       { provider: 'claude', releasedAt: Date.now(), verified: false },
     ]);
@@ -5994,7 +6076,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   it('S a reader and the timer share one schedule: one read per five minutes', async () => {
     const probe = probeStub();
     const lock = await startLock(probe);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -6029,7 +6111,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
         account = 'acct-2';
       },
     ]) {
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       account = undefined;
       let finishLoad: (value: Record<string, unknown>) => void = () =>
         undefined;
@@ -6063,7 +6145,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
           claude: { accountKey: 'acct-1', changedAt: reachedAt + 1 },
         }),
     ]) {
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       const restarted = await startLock(probe, {
         load: () => Promise.resolve(saved),
         loadAccounts,
@@ -6072,7 +6154,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       expect(latch.isProviderQuotaReached('claude')).toBe(false);
     }
     // The same account restores it.
-    latch.clearAllProviderQuotaReached();
+    await usageAuthority.restartUsageAuthority(latch);
     const same = await startLock(probe, {
       load: () => Promise.resolve(saved),
       loadAccounts: () => Promise.resolve({ claude: { accountKey: 'acct-1' } }),
@@ -6086,7 +6168,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const lock = await startLock(probe);
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'codex',
       undefined,
       latch.startQuotaObservation(),
@@ -6097,7 +6179,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     // A newer rejection with a reset 10 s ahead, while the probe is out.
     await jest.advanceTimersByTimeAsync(1_000);
     const resetsAt = Date.now() + 10_000;
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'codex',
       resetsAt,
       latch.startQuotaObservation(),
@@ -6124,7 +6206,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     probe.hold = true;
     let allowed = true;
     const lock = await startLock(probe, { allowsAutomaticRead: () => allowed });
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -6134,7 +6216,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
     // A newer limit while the check is out, so the reader cannot join it.
     await jest.advanceTimersByTimeAsync(1_000);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -6162,7 +6244,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     expect(probe.calls).toHaveLength(3);
     allowed = false;
     await jest.advanceTimersByTimeAsync(1_000);
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       undefined,
       latch.startQuotaObservation(),
@@ -6179,7 +6261,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
   it.each<{
     barrier: string;
-    during?: (l: LatchModule) => void;
+    during?: (l: LatchModule) => Promise<void>;
     known?: {
       accountKey: string;
       changedAt?: number;
@@ -6188,10 +6270,13 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   }>([
     {
       barrier: 'verified recovery while loading',
-      during: (l: LatchModule): void => {
+      during: async (l: LatchModule): Promise<void> => {
         // No entry is left to delete; the read still verified recovery.
         expect(
-          l.reconcileProviderQuotaReached('claude', l.startQuotaObservation()),
+          await l.reconcileProviderQuotaReached(
+            'claude',
+            l.startQuotaObservation(),
+          ),
         ).toBe(true);
       },
     },
@@ -6229,7 +6314,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
         },
       });
       await jest.advanceTimersByTimeAsync(0);
-      during?.(latch);
+      await during?.(latch);
       finishLoad(saved);
       const lock = await starting;
       expect(lock.getState('claude').locked).toBe(false);
@@ -6297,7 +6382,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await lock.start();
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       resetsAt,
       latch.startQuotaObservation(),
@@ -6322,7 +6407,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const probe = probeStub();
     const lock = await startLock(probe);
     const resetsAt = Date.now() + 60 * MINUTE;
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       resetsAt,
       latch.startQuotaObservation(),
@@ -6462,7 +6547,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const probe = probeStub();
     const lock = await startLock(probe);
     const resetsAt = Date.now() + 60 * MINUTE;
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       resetsAt,
       latch.startQuotaObservation(),
@@ -6528,7 +6613,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     // A verified recovery releases the lock; then the same summary answers.
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
-    latch.reconcileProviderQuotaReached(
+    await latch.reconcileProviderQuotaReached(
       'claude',
       latch.startQuotaObservation(),
     );
@@ -6580,7 +6665,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const lock = await startLock(probeStub(), {
       probe: lockModule.createNativeUsageProbe(() => Promise.resolve(reader)),
     });
-    latch.markProviderQuotaReached(
+    await latch.markProviderQuotaReached(
       'claude',
       resetsAt,
       latch.startQuotaObservation(),
@@ -6644,6 +6729,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       gate.readResumeUsageThroughLock('claude', lock),
       gate.readResumeUsageThroughLock('claude', lock),
     ];
+    await jest.advanceTimersByTimeAsync(0);
     expect(probe.calls).toHaveLength(1);
     probe.pending.splice(0).forEach((reply) => reply({ kind: 'available' }));
     await Promise.all(reading);
@@ -6663,6 +6749,7 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       gate.readResumeUsageThroughLock('claude', lock),
       gate.readResumeUsageThroughLock('claude', lock),
     ];
+    await jest.advanceTimersByTimeAsync(0);
     expect(probe.calls).toHaveLength(2);
     probe.pending.splice(0).forEach((reply) => reply({ kind: 'available' }));
     await Promise.all(again);
@@ -6756,8 +6843,8 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             await import('@canopy/execution-engine/model-catalog')
           ).initClaudeModels([{ id: 'opus[1m]', label: 'Opus' }]);
           const latch = await import('../agents/ai-credits-quota-state');
-          latch.clearAllProviderQuotaReached();
-          latch.markProviderQuotaReached(
+          await usageAuthority.restartUsageAuthority(latch);
+          await latch.markProviderQuotaReached(
             'claude',
             Date.now() + HOUR,
             latch.startQuotaObservation(),
@@ -6810,7 +6897,7 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             // The release's provider-clear event alone drains it. The pass
             // advances and saves the routine before it adds the run to the
             // run history, so wait for the run, not the routine.
-            latch.clearProviderQuotaReached('claude');
+            await latch.clearProviderQuotaReached('claude');
             for (let i = 0; i < 500; i += 1) {
               if ((await heldRuns()).length > 0) break;
               await new Promise((resolve) => setTimeout(resolve, 20));
@@ -6892,9 +6979,9 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
       const lock = await import('../agents/provider-usage-lock');
       const { startBotRunUsageResume } =
         await import('../pipelines/bot-run-usage-resume');
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       for (const provider of ['claude', 'codex'] as const)
-        latch.markProviderQuotaReached(
+        await latch.markProviderQuotaReached(
           provider,
           Date.now() + 60 * MINUTE,
           latch.startQuotaObservation(Date.now() - 10 * MINUTE),
@@ -6945,11 +7032,11 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
       // The resume service's compare-and-set: only ids still current resume,
       // and they leave the stored state. Its latch replay runs unless the
       // caller opts out, as in production.
-      const resume: Resume = (request) => {
+      const resume: Resume = async (request) => {
         const state = stored.get(request.executionId);
         if (!state) return Promise.reject(new Error('not found'));
         if (request.replayQuotaLatch !== false)
-          quotaLatch.latchNativeQuotaFromResumedReasons(
+          await quotaLatch.latchNativeQuotaFromResumedReasons(
             state.status_reasons,
             request.statusReasonIds,
           );
@@ -6998,7 +7085,7 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
         expect(outcomes).toEqual([]);
 
         // An unverified Claude release resumes the Claude-only Bot runs.
-        latch.clearProviderQuotaReached('claude');
+        await latch.clearProviderQuotaReached('claude');
         await settle(2);
         expect(outcomes).toEqual([
           { id: 'bot-in-user-repo', status: 'started' },
@@ -7011,12 +7098,12 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
         // were consumed (a lost reply, or another reader racing it).
         listing = (): ExecutionState[] =>
           staleRead ? [structuredClone(staleRead)] : [];
-        latch.markProviderQuotaReached(
+        await latch.markProviderQuotaReached(
           'claude',
           Date.now() + 60 * MINUTE,
           latch.startQuotaObservation(),
         );
-        latch.clearProviderQuotaReached('claude');
+        await latch.clearProviderQuotaReached('claude');
         await settle(3);
         expect(outcomes.slice(2)).toEqual([
           { id: 'bot-in-user-repo', status: 'stale-noop' },
@@ -7028,7 +7115,7 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
 
         // The Codex release resumes the Codex run and the run limited on
         // both, now that both read clear.
-        latch.clearProviderQuotaReached('codex');
+        await latch.clearProviderQuotaReached('codex');
         await settle(4);
         expect(outcomes.slice(3)).toEqual([
           { id: 'bot-codex', status: 'started' },
@@ -7051,7 +7138,7 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
       const { startBotRunUsageResume } =
         await import('../pipelines/bot-run-usage-resume');
       // Nothing saved and no limit in the latch: Claude reads clear.
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
       const state = run('bot-after-restart', [reason('r-restart', 'claude')], {
         projectId: BOT.projectId,
@@ -7273,7 +7360,7 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
       // No clean quit recorded yet (first launch after the upgrade): nothing.
       const first = runStore([
@@ -7406,8 +7493,8 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      latch.clearAllProviderQuotaReached();
-      latch.markProviderQuotaReached(
+      await usageAuthority.restartUsageAuthority(latch);
+      await latch.markProviderQuotaReached(
         'claude',
         Date.now() + 60 * MINUTE,
         latch.startQuotaObservation(Date.now() - 10 * MINUTE),
@@ -7431,7 +7518,7 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
         expect(store.outcomes).toEqual([]);
         // Skipped while limited: nothing recorded, so the clear may resume.
         expect((await ledger.readRestartResumeLedger(fileIo()))?.k).toEqual([]);
-        latch.clearProviderQuotaReached('claude');
+        await latch.clearProviderQuotaReached('claude');
         await running.settle(2);
         expect(store.outcomes).toEqual([
           { id: 'limited', status: 'started', ids: ['r-limited'] },
@@ -7448,7 +7535,7 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
       await ledger.updateRestartResumeLedger(fileIo(), {
         window: [quitFrom, quitTo],
@@ -7651,7 +7738,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         const latch = await import('../agents/ai-credits-quota-state');
         const lock = await import('../agents/provider-usage-lock');
         const ledger = await import('../pipelines/bot-run-restart-resume');
-        latch.clearAllProviderQuotaReached();
+        await usageAuthority.restartUsageAuthority(latch);
         const disposeLock = lock.startProviderUsageLock();
         // A person's chat is never continued, even if a record named it.
         await ledger.updateRestartResumeLedger(fileIo(), {
@@ -7809,8 +7896,8 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      latch.clearAllProviderQuotaReached();
-      latch.markProviderQuotaReached(
+      await usageAuthority.restartUsageAuthority(latch);
+      await latch.markProviderQuotaReached(
         'claude',
         Date.now() + 60 * MINUTE,
         latch.startQuotaObservation(Date.now() - 10 * MINUTE),
@@ -7822,7 +7909,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       });
       // The Bot was deleted while the app was down: skipped, unclaimed.
       mockBots.records = [];
-      latch.clearProviderQuotaReached('claude');
+      await latch.clearProviderQuotaReached('claude');
       const deleted = await launch(resume, lock);
       await deleted.settle(1);
       deleted.dispose();
@@ -7836,7 +7923,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
           deletedAt: null,
         },
       ];
-      latch.markProviderQuotaReached(
+      await latch.markProviderQuotaReached(
         'claude',
         Date.now() + 60 * MINUTE,
         latch.startQuotaObservation(Date.now() - 10 * MINUTE),
@@ -7847,7 +7934,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         // Limited: nothing sent or claimed, so the clear may continue it.
         expect(mockChat.composerSends).toEqual([]);
         expect((await ledger.readRestartResumeLedger(fileIo()))?.k).toEqual([]);
-        latch.clearProviderQuotaReached('claude');
+        await latch.clearProviderQuotaReached('claude');
         await running.settle(2);
         expect(mockChat.composerSends).toHaveLength(1);
         expect(mockChat.composerSends[0]?.request.text).toBe('Continue');
@@ -7865,7 +7952,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      latch.clearAllProviderQuotaReached();
+      await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
       await ledger.updateRestartResumeLedger(fileIo(), {
         window: [quitFrom, quitTo],
@@ -7950,7 +8037,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         const latch = await import('../agents/ai-credits-quota-state');
         const lock = await import('../agents/provider-usage-lock');
         const ledger = await import('../pipelines/bot-run-restart-resume');
-        latch.clearAllProviderQuotaReached();
+        await usageAuthority.restartUsageAuthority(latch);
         const disposeLock = lock.startProviderUsageLock();
         await writeTasks();
         await registry.recordInterruptedChats([
@@ -8442,7 +8529,7 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       const latch = await import('../agents/ai-credits-quota-state');
       const lock = await import('../agents/provider-usage-lock');
       const resetsAt = Date.now() + 2 * 60 * 60_000;
-      latch.markProviderQuotaReached(
+      await latch.markProviderQuotaReached(
         'claude',
         resetsAt,
         latch.startQuotaObservation(),
@@ -8619,7 +8706,7 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         await import('../bots/bot-usage-auto-resume');
       const latch = await import('../agents/ai-credits-quota-state');
       // The lock holds, so the armed checks wait instead of sending.
-      latch.markProviderQuotaReached(
+      await latch.markProviderQuotaReached(
         'claude',
         Date.now() + 2 * 60 * 60_000,
         latch.startQuotaObservation(),
@@ -9028,6 +9115,197 @@ describe('CAN-9910 settling an automation workflow', () => {
     });
   });
 
+  // CAN-10634: a workflow that ran without updating the artifact its
+  // automation keeps up to date did not do its job, so its run fails with
+  // why; a publication later in the same run clears that.
+  // Each outcome replaces the last under its own key. One key never clears
+  // another's refusal: a failed run over a false success when a run can't be
+  // told apart, and another run's publication never hides this run's.
+  it.each([
+    ['its workflow', 'failure', execution, undefined, 'success'],
+    [
+      'its workflow, then published',
+      'success',
+      execution,
+      execution,
+      'success',
+    ],
+    ['a chat turn of the run', 'failure', undefined, undefined, 'success'],
+    [
+      'a chat turn, then its workflow published',
+      'failure',
+      undefined,
+      execution,
+      'success',
+    ],
+    [
+      'its workflow, then a chat turn published',
+      'failure',
+      execution,
+      null,
+      'success',
+    ],
+    [
+      'a chat turn, then a chat turn published',
+      'success',
+      undefined,
+      null,
+      'success',
+    ],
+    [
+      'its workflow, while another run published',
+      'failure',
+      execution,
+      'another-workflow',
+      'success',
+    ],
+    [
+      'its workflow, which failed on its own',
+      'failure',
+      execution,
+      undefined,
+      'failure',
+    ],
+  ] as const)(
+    'settles a run whose republish was refused in %s as a %s',
+    async (_by, expected, refusedIn, publishedIn, workflow) => {
+      await inProcess(async (app) => {
+        const { service, run } = await fixture(app, true);
+        const grants = await import('../automations/artifact-republish-grants');
+        jest
+          .spyOn(grants, 'revokeArtifactRepublishGrant')
+          .mockResolvedValue('keep');
+        const notPublished =
+          "The shared artifact wasn't updated: the file or folder wasn't found in the run's workspace.";
+        // Another routine's refusal and another run's never touch this run.
+        service.recordRunArtifactRepublish('other', undefined, notPublished);
+        service.recordRunArtifactRepublish(
+          run.activityId,
+          'another-workflow',
+          notPublished,
+        );
+        service.recordRunArtifactRepublish(
+          run.activityId,
+          refusedIn,
+          notPublished,
+        );
+        if (publishedIn !== undefined)
+          service.recordRunArtifactRepublish(
+            run.activityId,
+            publishedIn ?? undefined,
+            null,
+          );
+        await service.settleWorkflowRun(execution, {
+          version: 10,
+          id: execution,
+          status: workflow,
+          jobs: {},
+          pipeline_id: 'daily',
+          pipeline_snapshot: { name: 'Daily', scope: ['directory'], jobs: {} },
+          started_at: run.startedAt,
+          cwd: root,
+          env: {},
+          inputs: {},
+          job_definitions: {},
+          job_groups: {},
+          pending_pauses: [],
+          status_reasons: [],
+          initiator: { kind: 'automation', automationId: run.activityId },
+        });
+        const { recentRuns, activities } = await service.list();
+        const settled = recentRuns.find(({ id }) => id === run.id);
+        const routine = activities.find(({ id }) => id === run.activityId);
+        if (workflow === 'failure') {
+          // The workflow's own failure keeps its own outcome.
+          expect(settled?.status).toBe('failure');
+          expect(settled?.failureReason).toBeUndefined();
+          expect(settled?.error).toBeUndefined();
+        } else if (expected === 'failure') {
+          expect(settled).toMatchObject({
+            status: 'failure',
+            failureReason: 'artifact_not_published',
+            error: notPublished,
+          });
+          // An automation_run watcher reads the same outcome from the
+          // execution after settlement.
+          const { executionNotPublished } =
+            await import('../automations/run-republish-refusals');
+          expect(executionNotPublished(execution)).toBe(notPublished);
+          // A resumed or retried execution that publishes clears it.
+          service.recordRunArtifactRepublish(run.activityId, execution, null);
+          expect(executionNotPublished(execution)).toBeUndefined();
+          expect(routine).toMatchObject({
+            failureCount: 1,
+            lastResult: { status: 'failure', message: notPublished },
+          });
+        } else {
+          expect(settled?.status).toBe('success');
+          expect(settled?.failureReason).toBeUndefined();
+          expect(settled?.error).toBeUndefined();
+        }
+        await service.dispose();
+      });
+    },
+  );
+
+  it('keeps a run’s refusal for a settlement retried after a refused save', async () => {
+    await inProcess(async (app) => {
+      const { service, run } = await fixture(app, true);
+      const grants = await import('../automations/artifact-republish-grants');
+      jest
+        .spyOn(grants, 'revokeArtifactRepublishGrant')
+        .mockResolvedValue('keep');
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const notPublished =
+        "The shared artifact wasn't updated: the file or folder wasn't found in the run's workspace.";
+      service.recordRunArtifactRepublish(
+        run.activityId,
+        execution,
+        notPublished,
+      );
+      // The first save of the run's end is refused before anything lands.
+      jest.spyOn(service['archive'], 'appendRun').mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'Archive refused',
+          retry: { kind: 'never' },
+        }),
+      );
+      const end: Parameters<typeof service.settleWorkflowRun>[1] = {
+        version: 10,
+        id: execution,
+        status: 'success',
+        jobs: {},
+        pipeline_id: 'daily',
+        pipeline_snapshot: { name: 'Daily', scope: ['directory'], jobs: {} },
+        started_at: run.startedAt,
+        cwd: root,
+        env: {},
+        inputs: {},
+        job_definitions: {},
+        job_groups: {},
+        pending_pauses: [],
+        status_reasons: [],
+        initiator: { kind: 'automation', automationId: run.activityId },
+      };
+      await expect(service.settleWorkflowRun(execution, end)).rejects.toThrow(
+        'Archive refused',
+      );
+      await service.list();
+      service['drainSettlementRetries']();
+      await service['waitForRunHistoryWrites']();
+      const settled = (await service.list()).recentRuns.find(
+        ({ id }) => id === run.id,
+      );
+      expect(settled).toMatchObject({
+        status: 'failure',
+        failureReason: 'artifact_not_published',
+        error: notPublished,
+      });
+      await service.dispose();
+    });
+  });
+
   it.each(['confirmed', 'lost reply'])(
     'sends the dropped grant on the first sweep after settlement (%s)',
     async (scenario) => {
@@ -9064,4 +9342,286 @@ describe('CAN-9910 settling an automation workflow', () => {
       });
     },
   );
+});
+
+describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
+  const target: UsageLimitedChatTarget = {
+    projectId: BOT.projectId,
+    worktreeId: BOT.worktreeId,
+    chatId: 'chat-daemon-registry',
+  };
+  const registryFile = (): string => join(root, 'usage-limited-chats.json');
+  const missing = (path: string): Promise<boolean> =>
+    readFile(path, 'utf8').then(
+      () => false,
+      // An fs error comes from another realm under Jest: no instanceof.
+      (error: unknown) =>
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT',
+    );
+
+  afterEach(() => {
+    usageLimitDaemon.reset();
+  });
+
+  it("Electron main never writes the registry: with the daemon away, main's real route refuses before any send, a record saves nothing, and strict reads, claims and grants reject", async () => {
+    usageLimitDaemon.reachable = false;
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const registry = await import('../lib/usage-limited-chats-registry');
+      await expect(
+        registry.recordUsageLimitedChat(limitedEntry(target)),
+      ).resolves.toBeUndefined();
+      await expect(
+        registry.clearUsageLimitedChat(target),
+      ).resolves.toBeUndefined();
+      await expect(registry.readUsageLimitedChats()).resolves.toEqual([]);
+      await expect(registry.readUsageLimitedChats(true)).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.agent.usageLimit.unavailable',
+        },
+      });
+      await expect(
+        registry.claimUsageResumeAutoArm(
+          target,
+          { detectedAt: 1, userMessageId: 'user-1' },
+          2,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        registry.recordCodexAuthenticationGrant('attempt-1', 'fingerprint'),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        registry.claimCodexAuthenticationResume('claim-1'),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      // The route refused each call before it reached the daemon, and
+      // nothing reached the files.
+      expect(usageLimitDaemon.sent).toEqual([]);
+      expect(await missing(registryFile())).toBe(true);
+      expect(
+        await missing(`${registryFile()}.authentication-grants.json`),
+      ).toBe(true);
+      expect(
+        await missing(`${registryFile()}.authentication-resume-claims.json`),
+      ).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it.each(['window', 'cli'] as const)(
+    'only the launching desktop peer reaches the registry: a %s caller is refused permission_denied and nothing is written',
+    async (caller) => {
+      usageLimitDaemon.caller = caller;
+      const registry = await import('../lib/usage-limited-chats-registry');
+      await expect(registry.readUsageLimitedChats(true)).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      await expect(
+        registry.recordInterruptedChats([limitedEntry(target)]),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        registry.recordCodexAuthenticationGrant('attempt-1', 'fingerprint'),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(usageLimitDaemon.sent).toEqual([
+        'core.agent.usageLimit.list',
+        'core.agent.usageLimit.recordInterrupted',
+        'core.agent.usageLimit.recordCodexAuthenticationGrant',
+      ]);
+      expect(await missing(registryFile())).toBe(true);
+      expect(
+        await missing(`${registryFile()}.authentication-grants.json`),
+      ).toBe(true);
+    },
+  );
+
+  it('one malformed stored entry does not hide the others, and an empty optional ID still saves the record and the quit batch', async () => {
+    const good = { ...limitedEntry(target), detectedAt: 3 };
+    await writeFile(
+      registryFile(),
+      JSON.stringify({
+        version: 1,
+        entries: [
+          // Written by an older main, outside the wire bounds.
+          { ...limitedEntry({ ...target, chatId: 'other' }), projectId: '' },
+          {
+            ...limitedEntry({ ...target, chatId: 'long' }),
+            usageResumeAccountEmail: 'x'.repeat(600),
+          },
+          good,
+        ],
+      }),
+    );
+    const registry = await import('../lib/usage-limited-chats-registry');
+    expect(await registry.readUsageLimitedChats(true)).toEqual([
+      expect.objectContaining({ ...target, detectedAt: 3 }),
+    ]);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await registry.recordUsageLimitedChat({
+        ...limitedEntry({ ...target, chatId: 'empty-turn' }),
+        interruptedUserMessageId: '',
+        accountProxyConnectionId: '',
+      });
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
+    await registry.recordInterruptedChats([
+      {
+        ...limitedEntry({ ...target, chatId: 'quit-a' }),
+        resumeReason: 'app_shutdown',
+        interruptedUserMessageId: '',
+      },
+      {
+        ...limitedEntry({ ...target, chatId: 'quit-b' }),
+        resumeReason: 'app_shutdown',
+        accountProxyConnectionId: '',
+      },
+    ]);
+    const chats = (await registry.readUsageLimitedChats(true)).map(
+      (entry) => entry.chatId,
+    );
+    expect(chats).toEqual(
+      expect.arrayContaining(['empty-turn', 'quit-a', 'quit-b', target.chatId]),
+    );
+  });
+
+  it('a registry that is not valid JSON fails a strict read as unreadable, never retried', async () => {
+    await writeFile(registryFile(), '{"version":1,"entries":[');
+    const registry = await import('../lib/usage-limited-chats-registry');
+    await expect(registry.readUsageLimitedChats(true)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.agent.usageLimit.unreadable',
+        retry: { kind: 'never' },
+      },
+    });
+    await expect(registry.readUsageLimitedChats()).resolves.toEqual([]);
+  });
+
+  it('a clear issued after a record cannot overtake it', async () => {
+    const registry = await import('../lib/usage-limited-chats-registry');
+    let releaseRecord: () => void = () => undefined;
+    const recordHeld = new Promise<void>((resolve) => {
+      releaseRecord = resolve;
+    });
+    let recordSent: () => void = () => undefined;
+    const recordReached = new Promise<void>((resolve) => {
+      recordSent = resolve;
+    });
+    usageLimitDaemon.beforeSend = (call): Promise<void> => {
+      if (call.operation !== 'core.agent.usageLimit.record')
+        return Promise.resolve();
+      recordSent();
+      return recordHeld;
+    };
+    const recorded = registry.recordUsageLimitedChat({
+      ...limitedEntry(target),
+      detectedAt: 11,
+    });
+    const cleared = registry.clearUsageLimitedChat(target);
+    // Once the record is at the daemon, the clear still waits for its reply.
+    await recordReached;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(usageLimitDaemon.sent).toEqual(['core.agent.usageLimit.record']);
+    releaseRecord();
+    await Promise.all([recorded, cleared]);
+    expect(usageLimitDaemon.sent).toEqual([
+      'core.agent.usageLimit.record',
+      'core.agent.usageLimit.clear',
+    ]);
+    await expect(registry.readUsageLimitedChats(true)).resolves.toEqual([]);
+  });
+
+  it('a version 1 registry Electron main wrote reads back through the daemon, which writes it as the daemon; rows that keep it legacy refuse with nothing written', async () => {
+    const { createUsageLimitedChatsStore } =
+      await import('@canopy/core-runtime/node/chat/usage-limited-chats-store');
+    const { STORAGE_OWNERSHIP, StorageWriteRefusedError } =
+      await import('@canopy/core-runtime/storage');
+    const legacy = {
+      version: 1,
+      entries: [{ ...limitedEntry(target), detectedAt: 5 }],
+    };
+    await writeFile(registryFile(), JSON.stringify(legacy));
+    const registry = await import('../lib/usage-limited-chats-registry');
+    expect(await registry.readUsageLimitedChats(true)).toEqual([
+      expect.objectContaining({ ...target, detectedAt: 5 }),
+    ]);
+    // The compiled rows name the daemon the writer of both namespaces.
+    for (const id of [
+      'usage_limited_chats',
+      'usage_limit_resume_authorizations',
+    ]) {
+      const row = STORAGE_OWNERSHIP.find((candidate) => candidate.id === id);
+      expect(row?.transitionOwner).toBe('daemon');
+      expect(row?.currentWriters).toEqual(['daemon']);
+    }
+    const legacyRows: StorageOwnershipRow[] = [
+      ...STORAGE_OWNERSHIP.filter(
+        (row) =>
+          row.id !== 'usage_limited_chats' &&
+          row.id !== 'usage_limit_resume_authorizations',
+      ),
+      ...['usage_limited_chats', 'usage_limit_resume_authorizations'].map(
+        (id): StorageOwnershipRow => ({
+          id,
+          transitionOwner: 'legacy',
+          currentWriters: ['electron_main'],
+          schemaVersion: 1,
+          backupPolicy: 'none',
+        }),
+      ),
+    ];
+    const refused = createUsageLimitedChatsStore({
+      dataRoot: root,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      rows: legacyRows,
+    });
+    await expect(
+      refused.record({
+        ...target,
+        provider: 'claude',
+        detectedAt: 9,
+        workspaceName: '',
+        chatTitle: '',
+      }),
+    ).rejects.toBeInstanceOf(StorageWriteRefusedError);
+    await expect(
+      refused.recordCodexAuthenticationGrant('attempt-1', 'fingerprint'),
+    ).rejects.toBeInstanceOf(StorageWriteRefusedError);
+    expect(JSON.parse(await readFile(registryFile(), 'utf8'))).toEqual(legacy);
+    expect(await missing(`${registryFile()}.authentication-grants.json`)).toBe(
+      true,
+    );
+    // Through main's route the daemon's own writer saves, claims once and clears.
+    await registry.recordUsageLimitedChat({
+      ...limitedEntry(target),
+      detectedAt: 7,
+      interruptedUserMessageId: 'user-7',
+    });
+    await expect(
+      registry.claimUsageResumeAutoArm(
+        target,
+        { detectedAt: 7, userMessageId: 'user-7' },
+        8,
+      ),
+    ).resolves.toBe(true);
+    await expect(
+      registry.claimUsageResumeAutoArm(
+        target,
+        { detectedAt: 7, userMessageId: 'user-7' },
+        9,
+      ),
+    ).resolves.toBe(false);
+    await registry.recordCodexAuthenticationGrant('attempt-1', 'fingerprint');
+    await expect(
+      registry.hasCodexAuthenticationGrant('attempt-1', 'fingerprint'),
+    ).resolves.toBe(true);
+    await registry.clearUsageLimitedChat(target);
+    await expect(registry.readUsageLimitedChats(true)).resolves.toEqual([]);
+  });
 });

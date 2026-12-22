@@ -116,7 +116,7 @@ async function writeStore(
   requiresWrite = false,
 ): Promise<void> {
   const path = getAccountProxyCredentialStorePath();
-  await mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   if (requiresWrite) availableStorage().assertCanWrite();
   await writeFileAtomically(path, JSON.stringify(file, null, 2), {
     encoding: 'utf8',

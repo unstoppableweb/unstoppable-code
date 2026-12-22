@@ -1,5 +1,6 @@
 import {
   CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
+  type CoreWorktreeBranchRenameParams,
   type CoreWorktreeBranchRenameResult,
 } from '@canopy/protocol/canopy-core';
 import type { WorkerGitCheckoutScope } from '@canopy/protocol/canopy-core';
@@ -98,6 +99,7 @@ export interface W5BranchRenameGitHost {
     scope: WorkerGitCheckoutScope,
     name: string,
     context: CanopyHandlerContext,
+    expectedBranch?: string,
   ): Promise<void>;
 }
 
@@ -113,6 +115,118 @@ export interface W5HostedBranchRenameModuleOptions extends W5DaemonMetadataBindi
 }
 
 const BRANCH_RENAME = 'core.worktree.branch.rename';
+
+/**
+ * Runs one guarded W5 branch rename: workspace/worktree admission, mutation
+ * fence (`core.worktree.branch.rename`), Git rename (with optional
+ * `expectedBranch` compare-and-swap precondition), and durable W5 recording.
+ */
+export async function runGuardedW5BranchRename(
+  options: Pick<W5HostedBranchRenameModuleOptions, 'guard' | 'branchRenameGit'>,
+  binding: W5DaemonMetadataBinding,
+  params: CoreWorktreeBranchRenameParams,
+  context: CanopyHandlerContext,
+  expectedBranch?: string,
+): Promise<CoreWorktreeBranchRenameResult> {
+  const releases: (() => void)[] = [];
+  const definition =
+    CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[BRANCH_RENAME];
+  try {
+    return await binding.branchRename.runKeyedRename(
+      BRANCH_RENAME,
+      w5DaemonReceiptCaller(context.caller.principalId, 'desktop'),
+      params,
+      async () => {
+        if (params.workspaceId === W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID)
+          throw new CoreLifecycleRefusedError(
+            'read-only-scope',
+            W5_READ_ONLY_SCOPE_MESSAGE,
+          );
+        await admitW5Workspace(binding, params.workspaceId);
+        await admitWorktree(binding, params.workspaceId, params.worktreeId);
+        const release = await options.guard?.(BRANCH_RENAME, params, context);
+        if (release) releases.push(release);
+      },
+      async () => {
+        // Convert git refusals to lifecycle refusals so they survive
+        // the wire (worker codes fail the operation's error schema).
+        try {
+          await options.branchRenameGit.rename(
+            {
+              workspaceId: params.workspaceId,
+              worktreeId: params.worktreeId,
+              ...(params.repoId !== undefined && {
+                repoId: params.repoId,
+              }),
+            },
+            params.branchName,
+            context,
+            expectedBranch,
+          );
+        } catch (error) {
+          if (error instanceof CanopyOperationError) {
+            const { code } = error.payload;
+            if (code === 'worker.git.branch.invalidName')
+              throw new CoreLifecycleRefusedError(
+                'invalid-branch-name',
+                error.payload.message,
+                error,
+              );
+            if (code === 'worker.git.branch.nameUnavailable')
+              throw new CoreLifecycleRefusedError(
+                'branch-unavailable',
+                error.payload.message,
+                error,
+              );
+            if (code === 'worker.git.branch.scopeUnsupported')
+              throw new CoreLifecycleRefusedError(
+                'checkout-unavailable',
+                error.payload.message,
+                error,
+              );
+            if (code === 'worker.git.branch.invalidScope')
+              throw new CoreLifecycleRefusedError(
+                'invalid-request',
+                error.payload.message,
+                error,
+              );
+          }
+          throw error;
+        }
+      },
+      params.repoId === undefined || params.repoId === WORKSPACE_ROOT_REPO_ID,
+    );
+  } catch (error) {
+    let normalized: unknown = error;
+    if (error instanceof CanopyOperationError) {
+      const { retry, code, ...rest } = error.payload;
+      const mappedRetry =
+        retry.kind === 'after_refresh' &&
+        retry.resource === 'worker.git.branch.list'
+          ? { ...retry, resource: 'core.worktree.get' }
+          : retry.kind === 'same_request'
+            ? { ...retry, kind: 'same_idempotency_key' as const }
+            : retry;
+      const withRetry = {
+        ...rest,
+        retry: mappedRetry,
+        ...(code !== undefined && { code }),
+      };
+      const conformedPayload = definition.error.safeParse(withRetry).success
+        ? withRetry
+        : { ...rest, retry: mappedRetry };
+      if (conformedPayload.code !== code || conformedPayload.retry !== retry) {
+        normalized = new CanopyOperationError(
+          conformedPayload,
+          error.runtimeCause ?? error,
+        );
+      }
+    }
+    throw toCoreLifecycleWireError(definition, BRANCH_RENAME, normalized);
+  } finally {
+    for (const release of releases) release();
+  }
+}
 
 /** `core.worktree.branch.rename` on the daemon's W5 host (CAN-3820). */
 export function createW5HostedBranchRenameModule(
@@ -133,127 +247,11 @@ export function createW5HostedBranchRenameModule(
     handlers: {
       queries: {},
       instructions: {
-        [BRANCH_RENAME]: async (
+        [BRANCH_RENAME]: (
           params,
           context,
-        ): Promise<CoreWorktreeBranchRenameResult> => {
-          const releases: (() => void)[] = [];
-          const definition =
-            CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[BRANCH_RENAME];
-          try {
-            return await binding.branchRename.runKeyedRename(
-              BRANCH_RENAME,
-              w5DaemonReceiptCaller(context.caller.principalId, 'desktop'),
-              params,
-              async () => {
-                if (
-                  params.workspaceId === W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID
-                )
-                  throw new CoreLifecycleRefusedError(
-                    'read-only-scope',
-                    W5_READ_ONLY_SCOPE_MESSAGE,
-                  );
-                await admitW5Workspace(binding, params.workspaceId);
-                await admitWorktree(
-                  binding,
-                  params.workspaceId,
-                  params.worktreeId,
-                );
-                const release = await options.guard?.(
-                  BRANCH_RENAME,
-                  params,
-                  context,
-                );
-                if (release) releases.push(release);
-              },
-              async () => {
-                // Convert git refusals to lifecycle refusals so they survive
-                // the wire (worker codes fail the operation's error schema).
-                try {
-                  await options.branchRenameGit.rename(
-                    {
-                      workspaceId: params.workspaceId,
-                      worktreeId: params.worktreeId,
-                      ...(params.repoId !== undefined && {
-                        repoId: params.repoId,
-                      }),
-                    },
-                    params.branchName,
-                    context,
-                  );
-                } catch (error) {
-                  if (error instanceof CanopyOperationError) {
-                    const { code } = error.payload;
-                    if (code === 'worker.git.branch.invalidName')
-                      throw new CoreLifecycleRefusedError(
-                        'invalid-branch-name',
-                        error.payload.message,
-                        error,
-                      );
-                    if (code === 'worker.git.branch.nameUnavailable')
-                      throw new CoreLifecycleRefusedError(
-                        'branch-unavailable',
-                        error.payload.message,
-                        error,
-                      );
-                    if (code === 'worker.git.branch.scopeUnsupported')
-                      throw new CoreLifecycleRefusedError(
-                        'checkout-unavailable',
-                        error.payload.message,
-                        error,
-                      );
-                    if (code === 'worker.git.branch.invalidScope')
-                      throw new CoreLifecycleRefusedError(
-                        'invalid-request',
-                        error.payload.message,
-                        error,
-                      );
-                  }
-                  throw error;
-                }
-              },
-              params.repoId === undefined ||
-                params.repoId === WORKSPACE_ROOT_REPO_ID,
-            );
-          } catch (error) {
-            let normalized: unknown = error;
-            if (error instanceof CanopyOperationError) {
-              const { retry, code, ...rest } = error.payload;
-              const mappedRetry =
-                retry.kind === 'after_refresh' &&
-                retry.resource === 'worker.git.branch.list'
-                  ? { ...retry, resource: 'core.worktree.get' }
-                  : retry.kind === 'same_request'
-                    ? { ...retry, kind: 'same_idempotency_key' as const }
-                    : retry;
-              const withRetry = {
-                ...rest,
-                retry: mappedRetry,
-                ...(code !== undefined && { code }),
-              };
-              const conformedPayload = definition.error.safeParse(withRetry)
-                .success
-                ? withRetry
-                : { ...rest, retry: mappedRetry };
-              if (
-                conformedPayload.code !== code ||
-                conformedPayload.retry !== retry
-              ) {
-                normalized = new CanopyOperationError(
-                  conformedPayload,
-                  error.runtimeCause ?? error,
-                );
-              }
-            }
-            throw toCoreLifecycleWireError(
-              definition,
-              BRANCH_RENAME,
-              normalized,
-            );
-          } finally {
-            for (const release of releases) release();
-          }
-        },
+        ): Promise<CoreWorktreeBranchRenameResult> =>
+          runGuardedW5BranchRename(options, binding, params, context),
       },
       streams: {},
     },

@@ -75,8 +75,14 @@ import {
   applyProviderSwitchToSession,
   resetSessionForHarnessChange,
 } from './chat-provider-sessions';
+import { reduceChatSetModelTab } from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { automationDispatchRequestFields } from '../agent-messaging/automation-dispatch';
+import {
+  isWorkflowRunHeldNow,
+  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+  whenRollbackDisabledLoaded,
+} from '../automations/schedule-fail-closed-hold';
 import {
   isTransientRetryStateEventData,
   TRANSIENT_RETRY_STATE_EVENT_TYPE,
@@ -276,7 +282,9 @@ import {
   CHAT_ANSWER_WAIT_CLOSED_MESSAGE,
   CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatSendAuthorizationRevokedError,
+  ChatSendCommitRefusedError,
   type ChatPairingCheck,
+  type ChatSendBeforeCommitCheck,
 } from './chat-dispatch-authorization';
 import type {
   ChatTranscriptPageRequest,
@@ -345,7 +353,6 @@ import {
   CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
   CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
-  canSwitchProviderInPlace,
   CODE_REVIEW_CHAT_PROJECT_ID,
   FAIL_CLOSED_APPROVAL_MODE,
   getEffectiveModelContextWindow,
@@ -399,8 +406,6 @@ import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-
 import {
   canonicalizeAgentModelConfig,
   isCodexSpeed,
-  readCodexSpeedRecord,
-  withCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
 import {
   clearAskUserRequestCancellation,
@@ -733,6 +738,7 @@ export interface ChatStateServiceOptions {
       startsTurn: boolean;
     }) => Promise<void>,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ) => Promise<void>;
   authorizeSend?: (
     target: ChatScopeKey & {
@@ -1372,6 +1378,8 @@ interface AdmittedHeldDispatch {
   };
   /** A remote sender's pairing check, in memory only (CAN-7877). */
   readonly canCommit?: ChatPairingCheck;
+  /** Local source commit guard (for example an automation rollback hold). */
+  readonly beforeCommit?: ChatSendBeforeCommitCheck;
 }
 
 /**
@@ -2138,7 +2146,10 @@ function modelChangePublishGuard(options: TrustedChatCommandExecutionOptions): {
   beforePublish?: () => void;
 } {
   const settings = settingsCommitGuard(options).beforePublish;
-  const create = chatCreationPublishCheck(options.canCommitCreate);
+  const create = chatCreationPublishCheck(
+    options.canCommitCreate,
+    options.beforeCommit,
+  );
   if (!settings) return create ? { beforePublish: create } : {};
   if (!create) return { beforePublish: settings };
   return {
@@ -2151,13 +2162,15 @@ function modelChangePublishGuard(options: TrustedChatCommandExecutionOptions): {
 
 function chatCreationPublishCheck(
   canCommitCreate?: () => boolean,
+  beforeCommit?: ChatSendBeforeCommitCheck,
 ): (() => void) | undefined {
-  if (!canCommitCreate) return undefined;
+  if (!canCommitCreate && !beforeCommit) return undefined;
   return () => {
-    if (!canCommitCreate())
+    if (canCommitCreate && !canCommitCreate())
       throw new ChatSendAuthorizationRevokedError(
         'The paired session no longer authorizes this chat creation.',
       );
+    beforeCommit?.();
   };
 }
 
@@ -2416,6 +2429,7 @@ export class ChatStateService implements ChatStateCommandPort {
       startsTurn: boolean;
     }) => Promise<void>,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ) => Promise<void>;
   private readonly withPlanReviewRevision: NonNullable<
     ChatStateServiceOptions['withPlanReviewRevision']
@@ -2656,6 +2670,10 @@ export class ChatStateService implements ChatStateCommandPort {
   >();
   private readonly heldSends = new Map<string, HeldSend>();
   private readonly setupHolds = new Map<string, SetupHold>();
+  private readonly retainedTerminalCommitGuards = new Map<
+    string,
+    ChatSendBeforeCommitCheck
+  >();
   /** Unaccepted turns whose end is not durable yet (`awaitingSetupKey`). */
   private readonly unrecordedTurnEnds = new Set<string>();
   private draining = false;
@@ -2833,8 +2851,10 @@ export class ChatStateService implements ChatStateCommandPort {
             origin,
             beforeImmediateDispatch,
             canCommit,
+            beforeCommit,
           ): Promise<void> => {
             assertChatPairingAuthorized(canCommit);
+            beforeCommit?.();
             await beforeImmediateDispatch({
               cancelledBeforeDispatch: false,
               startsTurn: true,
@@ -2846,18 +2866,24 @@ export class ChatStateService implements ChatStateCommandPort {
             origin,
             beforeImmediateDispatch,
             canCommit,
+            beforeCommit,
           ): Promise<void> => {
             assertChatPairingAuthorized(canCommit);
+            beforeCommit?.();
             // Lazy to preserve the chat-state/queue startup boundary.
             const { getChatQueueService } =
               await import('./chat-queue-service');
-            // A queued row keeps the sender's pairing check (CAN-7877).
-            await (canCommit
+            // A queued row keeps the sender's pairing check (CAN-7877) and
+            // local source commit guard without turning a local send remote.
+            await (canCommit || beforeCommit
               ? getChatQueueService().submit(
                   request,
                   origin,
                   beforeImmediateDispatch,
-                  { canCommit },
+                  {
+                    ...(canCommit ? { canCommit } : {}),
+                    ...(beforeCommit ? { beforeCommit } : {}),
+                  },
                 )
               : getChatQueueService().submit(
                   request,
@@ -5693,6 +5719,7 @@ export class ChatStateService implements ChatStateCommandPort {
     try {
       await this.assertCommandPrimaryTargetsUnprotected(envelope);
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) return refusal;
       throw error;
@@ -5846,6 +5873,7 @@ export class ChatStateService implements ChatStateCommandPort {
     try {
       return await this.executeCommand(envelope, options);
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) return refusal;
       if (
@@ -6018,6 +6046,7 @@ export class ChatStateService implements ChatStateCommandPort {
           options.verifyCanCommitCreate,
           options.remoteController === true,
           options.legacyCodexEffort,
+          options.beforeCommit,
         );
       case 'chat.create_file_tab':
         return this.createTab(scope, envelope, true);
@@ -6154,6 +6183,7 @@ export class ChatStateService implements ChatStateCommandPort {
                 command.mode,
                 options.canCommitCreate,
                 options.remoteController === true,
+                options.beforeCommit,
               )
             : this.closeTab(scope, envelope, command.tabId, 'archive'),
         );
@@ -6744,8 +6774,10 @@ export class ChatStateService implements ChatStateCommandPort {
     request: ChatSendMessageRequest,
     canCommit?: ChatPairingCheck,
     heldPrompt?: { message: PersistedChatMessage; timestamp: number },
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<boolean> {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     const scope = {
       projectId: request.projectId,
       worktreeId: request.worktreeId,
@@ -6999,10 +7031,11 @@ export class ChatStateService implements ChatStateCommandPort {
               mutationId: `trusted-send-tab:${request.chatId}`,
             }),
         chatIds: [request.chatId],
-        ...(canCommit || verifyPersistent || verifyPrompt
+        ...(canCommit || beforeCommit || verifyPersistent || verifyPrompt
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                beforeCommit?.();
                 verifyPersistent?.();
                 verifyPrompt?.();
               },
@@ -7013,7 +7046,7 @@ export class ChatStateService implements ChatStateCommandPort {
     // A held prompt's banner committed with it; a later write here could
     // fail after its turn is durable and leave that turn without an owner.
     if (!canCommit && !installed) {
-      await this.commitAutomationStartBanner(request);
+      await this.commitAutomationStartBanner(request, beforeCommit);
     }
     return installed;
   }
@@ -7192,8 +7225,10 @@ export class ChatStateService implements ChatStateCommandPort {
 
   public async commitAutomationStartBanner(
     request: ChatSendMessageRequest,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<void> {
     if (request.initiationSource !== 'automation') return;
+    beforeCommit?.();
     const scope: ChatScopeKey = {
       projectId: request.projectId,
       worktreeId: request.worktreeId,
@@ -7231,6 +7266,7 @@ export class ChatStateService implements ChatStateCommandPort {
         source: 'automation',
         mutationId: `${request.chatId}:${request.userMessageId}:automation-info`,
         chatIds: [request.chatId],
+        ...(beforeCommit ? { beforePublish: beforeCommit } : {}),
       },
     );
   }
@@ -7528,25 +7564,30 @@ export class ChatStateService implements ChatStateCommandPort {
   public async retainTrustedTerminalInput(
     request: ChatSendMessageRequest,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<void> {
-    await this.retainTerminalInput(request, canCommit);
+    await this.retainTerminalInput(request, canCommit, beforeCommit);
   }
 
   /** False means this scheduler input already has a durable pickup receipt. */
   public async retainNativeAutomationTerminalInput(
     request: ChatSendMessageRequest,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<boolean> {
-    return this.retainTerminalInput(request, canCommit);
+    return this.retainTerminalInput(request, canCommit, beforeCommit);
   }
 
   private async retainTerminalInput(
     request: ChatSendMessageRequest,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<boolean> {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     await revalidateAgentSenderRequest(request);
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     if (
       request.nativeAutomationRunInputId !== request.userMessageId &&
       request.agentSenderProvenance?.acceptedInputId !== request.userMessageId
@@ -7677,15 +7718,22 @@ export class ChatStateService implements ChatStateCommandPort {
               commandResult: receipt,
             }
           : {}),
-        ...(canCommit
+        ...(canCommit || beforeCommit
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                beforeCommit?.();
               },
             }
           : {}),
       },
     );
+    if (beforeCommit && shouldDeliver) {
+      this.retainedTerminalCommitGuards.set(
+        `${request.projectId}\0${request.worktreeId}\0${request.chatId}\0${request.userMessageId}`,
+        beforeCommit,
+      );
+    }
     if (receipt) reportAgentSendAccepted(request, acceptance);
     return shouldDeliver;
   }
@@ -7696,6 +7744,9 @@ export class ChatStateService implements ChatStateCommandPort {
     inputId: string,
     phase: 'picked-up' | 'unknown',
   ): Promise<void> {
+    this.retainedTerminalCommitGuards.delete(
+      `${target.projectId}\0${target.worktreeId}\0${target.chatId}\0${inputId}`,
+    );
     await this.repository.transactWith(
       target,
       (current) => {
@@ -7854,6 +7905,7 @@ export class ChatStateService implements ChatStateCommandPort {
       hiddenContext: trusted.hiddenContext,
       initiationSource: trusted.initiationSource,
       nativeAutomationRunInputId: trusted.nativeAutomationRunInputId,
+      nativeAutomationScheduleId: trusted.nativeAutomationScheduleId,
       // The run's Bot mode origins stay with the held input (CAN-10162 C2a).
       botModeOrigins: trusted.botModeOrigins ?? request.botModeOrigins,
       ...(trusted.nativeAutomationRunInputId && trusted.autoResume
@@ -8095,6 +8147,11 @@ export class ChatStateService implements ChatStateCommandPort {
         'cancelled',
         'Cancelled',
       );
+    if (commit.applied) {
+      this.retainedTerminalCommitGuards.delete(
+        `${target.projectId}\0${target.worktreeId}\0${target.chatId}\0${entryId}`,
+      );
+    }
     return outcome;
   }
 
@@ -8105,6 +8162,7 @@ export class ChatStateService implements ChatStateCommandPort {
   ): Promise<void> {
     const refusal =
       'The agent that sent this message can no longer reach this chat.';
+    const guardKey = `${target.projectId}\0${target.worktreeId}\0${target.chatId}\0${acceptedInputId}`;
     const withdrawn = (tab: PersistedChatTab | undefined): boolean => {
       const row = isInputLedger(tab?.inputDelivery)
         ? tab.inputDelivery.rows.find(
@@ -8133,27 +8191,22 @@ export class ChatStateService implements ChatStateCommandPort {
     const tab = state.tabsFile.tabs.find(
       (candidate) => candidate.id === target.chatId,
     );
-    if (withdrawn(tab)) throw new Error(refusal);
+    if (withdrawn(tab)) {
+      this.retainedTerminalCommitGuards.delete(guardKey);
+      throw new Error(refusal);
+    }
     const payload = tab
       ? retainedTerminalInput(tab, acceptedInputId)
       : undefined;
-    if (!payload) return;
-    try {
-      await withAgentSenderAuthority(
-        payload,
-        () => undefined,
-        revalidateAgentSenderRequest,
-      );
-    } catch (error) {
-      const refusalError = new AgentSenderContextError(
-        isAgentSenderContextError(error)
-          ? error.code
-          : 'owner_context_unavailable',
-        refusal,
-      );
-      const reason = isAgentSenderContextError(error)
-        ? `agent_send:${error.code}`
-        : 'agent_send:owner_context_unavailable';
+    if (!payload) {
+      this.retainedTerminalCommitGuards.delete(guardKey);
+      return;
+    }
+    const withdrawRefused = async (
+      refusalError: Error,
+      reason: string,
+    ): Promise<never> => {
+      this.retainedTerminalCommitGuards.delete(guardKey);
       let endedTurn = false;
       try {
         const commit = await this.repository.transactWith(
@@ -8229,6 +8282,48 @@ export class ChatStateService implements ChatStateCommandPort {
         throw refusalError;
       }
       throw refusalError;
+    };
+    let commitGuard = this.retainedTerminalCommitGuards.get(guardKey);
+    if (
+      !commitGuard &&
+      payload.agentSenderProvenance?.sender.kind === 'pipeline'
+    ) {
+      const sender = payload.agentSenderProvenance.sender;
+      const scheduleId =
+        'automationId' in sender ? sender.automationId : undefined;
+      const pipelineId = 'pipelineId' in sender ? sender.pipelineId : undefined;
+      if (scheduleId !== undefined || pipelineId !== undefined) {
+        await whenRollbackDisabledLoaded();
+        const initiator =
+          scheduleId !== undefined
+            ? ({ kind: 'automation', automationId: scheduleId } as const)
+            : undefined;
+        commitGuard = (): void => {
+          if (isWorkflowRunHeldNow(pipelineId, initiator)) {
+            throw new ChatSendCommitRefusedError(
+              SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+            );
+          }
+        };
+      }
+    }
+    try {
+      await withAgentSenderAuthority(
+        payload,
+        () => undefined,
+        revalidateAgentSenderRequest,
+      );
+    } catch (error) {
+      const refusalError = new AgentSenderContextError(
+        isAgentSenderContextError(error)
+          ? error.code
+          : 'owner_context_unavailable',
+        refusal,
+      );
+      const reason = isAgentSenderContextError(error)
+        ? `agent_send:${error.code}`
+        : 'agent_send:owner_context_unavailable';
+      await withdrawRefused(refusalError, reason);
     }
     // A cancel may commit while validation awaits. An empty transaction orders
     // this read after it; the caller writes in this continuation.
@@ -8245,7 +8340,24 @@ export class ChatStateService implements ChatStateCommandPort {
       },
       { source: 'provider', chatIds: [target.chatId] },
     );
-    if (withdrawnDuringValidation) throw new Error(refusal);
+    if (withdrawnDuringValidation) {
+      this.retainedTerminalCommitGuards.delete(guardKey);
+      throw new Error(refusal);
+    }
+    if (commitGuard) {
+      try {
+        commitGuard();
+      } catch (error) {
+        const refusalError =
+          error instanceof ChatSendCommitRefusedError
+            ? error
+            : new ChatSendCommitRefusedError(
+                error instanceof Error ? error.message : String(error),
+              );
+        await withdrawRefused(refusalError, 'agent_send:commit_refused');
+      }
+    }
+    this.retainedTerminalCommitGuards.delete(guardKey);
   }
 
   /** Canonical edit for a trusted terminal input still waiting in a renderer queue. */
@@ -10585,6 +10697,15 @@ export class ChatStateService implements ChatStateCommandPort {
       : null;
   }
 
+  public async expireAppAdvisorArchives(
+    worktreeId: string,
+    beforeMs: number,
+  ): Promise<void> {
+    const { expireAppAdvisorArchives } =
+      await import('@canopy/core-runtime/node/app-advisor/archive-retention');
+    await expireAppAdvisorArchives(this.repository, worktreeId, beforeMs);
+  }
+
   public async removeCompatibilityArchive(
     scope: ChatScopeKey,
     chatId: string,
@@ -11076,19 +11197,6 @@ export class ChatStateService implements ChatStateCommandPort {
   }
 
   /**
-   * CAN-9909 8a-H SC-5a: the deletion lifecycle for a cleanup whose only chat
-   * storage write is `deleteScope`, which takes the daemon's fenced wipe
-   * under the daemon route. Unlike `runWithScopeDeletionLifecycle` it is not
-   * refused there: it holds main's admission and the daemon's service fence.
-   */
-  public async runWithRoutedScopeDeletionLifecycle<T>(
-    scope: ChatScopeKey,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    return this.withScopeDeletionLifecycle(scope, operation);
-  }
-
-  /**
    * Under the daemon route, refuses a chat storage write Electron main would
    * make on a scope the daemon owns: capture, import, copy and the cleanups
    * that run them inside a fence (CAN-9199 S27b). No I/O.
@@ -11311,6 +11419,7 @@ export class ChatStateService implements ChatStateCommandPort {
     verifyCanCommitCreate?: ChatCommandExecutionOptions['verifyCanCommitCreate'],
     remoteCaller = false,
     legacyCodexEffort = false,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<ChatCommandResult> {
     let command = envelope.command;
     let onCommitted: (() => void) | undefined;
@@ -11323,11 +11432,13 @@ export class ChatStateService implements ChatStateCommandPort {
         throw new ChatSendAuthorizationRevokedError(
           'The paired session no longer authorizes this chat creation.',
         );
+      beforeCommit?.();
       const prepared = await prepareCreateTab(scope, command);
       if (canCommitCreate?.() === false)
         throw new ChatSendAuthorizationRevokedError(
           'The paired session no longer authorizes this chat creation.',
         );
+      beforeCommit?.();
       if (prepared.outcome === 'rejected') {
         const revision = await this.repository
           .getRevision(scope)
@@ -11387,10 +11498,12 @@ export class ChatStateService implements ChatStateCommandPort {
         throw new ChatSendAuthorizationRevokedError(
           'The paired session no longer authorizes this chat creation.',
         );
+      beforeCommit?.();
       if (verifyCanCommitCreate) {
         const refusal = await verifyCanCommitCreate();
         if (refusal) throw new ChatSendAuthorizationRevokedError(refusal);
       }
+      beforeCommit?.();
     };
     const commit = await this.repository.transactWith(
       scope,
@@ -11433,13 +11546,14 @@ export class ChatStateService implements ChatStateCommandPort {
               preparePublish: assertVerifiedCreateCommit,
             }
           : {}),
-        ...(canCommitCreate || verifyPersistent
+        ...(canCommitCreate || beforeCommit || verifyPersistent
           ? {
               beforePublish: (): void => {
                 if (canCommitCreate?.() === false)
                   throw new ChatSendAuthorizationRevokedError(
                     'The paired session no longer authorizes this chat creation.',
                   );
+                beforeCommit?.();
                 verifyPersistent?.();
               },
             }
@@ -12248,6 +12362,7 @@ export class ChatStateService implements ChatStateCommandPort {
         ...(reason === null ? {} : { reason }),
       });
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const revision = await this.repository.getRevision(scope);
       return commandResult(
         envelope,
@@ -12370,6 +12485,7 @@ export class ChatStateService implements ChatStateCommandPort {
         entityId: tabId,
       });
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const revision = await this.repository.getRevision(scope);
       return commandResult(
         envelope,
@@ -12439,48 +12555,9 @@ export class ChatStateService implements ChatStateCommandPort {
       envelope,
       command.tabId,
       (tab, runtime) => {
-        if (
-          options.legacyCodexEffort &&
-          (hasPersistentEffort(tab) || hasPersistentEffort(command.settings))
-        )
-          throw new LegacyEffortRefusal();
         const currentProvider =
           tab.providerType ??
           (tab.model ? getProviderForModel(tab.model) : command.providerType);
-        if (
-          options.expectedProviderType !== undefined &&
-          currentProvider !== options.expectedProviderType
-        ) {
-          throw new Error(
-            'This chat moved to another provider meanwhile. Choose the model again.',
-          );
-        }
-        // Whether the chat has started is decided here, not on what the
-        // caller read before its wait: a first send may have landed since.
-        if (
-          options.requireProviderSwitchConfirmation === true &&
-          (hasChatContinuationSession(tab) || tab.messages.length > 0) &&
-          currentProvider !== command.providerType
-        ) {
-          throw new Error(
-            'Moving this chat to another provider needs your confirmation.',
-          );
-        }
-        // Another device's move, which names the provider it was decided on,
-        // always waits for the running turn: it still writes to the session
-        // the move would park (CAN-7868).
-        if (
-          runtime?.activeTurn !== undefined &&
-          ((options.expectedProviderType !== undefined &&
-            currentProvider !== command.providerType) ||
-            (canSwitchProviderInPlace(currentProvider, command.providerType) &&
-              (currentProvider === 'antigravity' ||
-                command.providerType === 'antigravity')))
-        ) {
-          throw new Error(
-            'Wait for the current turn to finish before switching providers.',
-          );
-        }
         const currentHarness =
           tab.executionHarness ??
           (currentProvider === 'opencode' ? 'opencode' : undefined) ??
@@ -12492,241 +12569,74 @@ export class ChatStateService implements ChatStateCommandPort {
         );
         const targetHarness =
           keptHarness ?? getExecutionHarnessForModel(command.model);
-        // `targetHarness` only compares; a saved one from the model's
-        // assignment is a fresh pin.
-        const savedTargetHarness = (): ModelHarness | undefined =>
-          keptHarness ??
-          resolveFreshPinHarness(command.model, { intent: 'model-change' });
-        const started =
-          hasChatContinuationSession(tab) ||
-          tab.messages.length > 0 ||
-          (runtime?.queuedMessageIds.length ?? 0) > 0 ||
-          Boolean(
-            runtime &&
-            [
-              'queued',
-              'starting',
-              'streaming',
-              'awaiting_input',
-              'completing',
-            ].includes(runtime.status),
-          );
-        if (
-          command.executionHarness !== undefined ||
-          targetHarness === 'opencode'
-        ) {
-          if (
-            !targetHarness ||
-            !supportsChatHarnessChoice(command.model, targetHarness)
-          ) {
-            throw new Error(
-              'This model does not support the selected harness.',
-            );
-          }
-          const autoStartingFirstTurn =
-            command.preserveModelSelectionMode === true &&
-            tab.sdkSessionId === undefined &&
-            tab.messages.length === 1 &&
-            runtime?.status === 'starting';
-          // A started chat changes harness only with its provider, where
-          // the pair switches in place (CAN-6445).
-          if (
-            !autoStartingFirstTurn &&
-            started &&
-            currentHarness !== targetHarness &&
-            !canSwitchProviderInPlace(currentProvider, command.providerType)
-          ) {
-            throw new Error('Start a new chat to change its harness.');
-          }
-        }
-        if (
-          targetHarness === 'opencode' &&
-          command.providerType !== 'opencode'
-        ) {
-          throw new Error(
-            'The selected provider does not match the OpenCode harness.',
-          );
-        }
-        if (
-          currentHarness === 'opencode' &&
-          started &&
-          (targetHarness !== 'opencode' ||
-            isNativeOpenCodeSelection(tab.model) !==
-              isNativeOpenCodeSelection(command.model))
-        ) {
-          throw new Error(
-            'Start a new chat to change the OpenCode billing selection.',
-          );
-        }
-        const harnessChanged =
-          currentHarness !== undefined &&
-          targetHarness !== undefined &&
-          currentHarness !== targetHarness;
-        const leavesTerminalMode =
-          isTerminalBackedInterfaceMode(tab.interfaceMode) &&
-          !isTerminalBackedInterfaceMode(
-            command.settings
-              ? (command.settings.interfaceMode ?? undefined)
-              : tab.interfaceMode,
-          );
-        const next: PersistedChatTab = {
-          ...tab,
-          model: command.model,
-          providerType: command.providerType,
-          ...(command.notice ? {} : { modelExplicitlyChosen: true }),
-          messages:
-            command.notice &&
-            !tab.messages.some((message) => message.id === command.notice?.id)
-              ? [
-                  ...tab.messages,
-                  {
-                    id: command.notice.id,
-                    role: 'system',
-                    timestamp: command.notice.timestamp,
-                    blocks: [{ type: 'text', text: command.notice.text }],
-                  },
-                ]
-              : tab.messages,
-          ...(command.autoRoutedMessageId !== undefined
-            ? {
-                autoRoutedModels: {
-                  ...tab.autoRoutedModels,
-                  [command.autoRoutedMessageId]: command.model,
-                },
+        return reduceChatSetModelTab({
+          tab,
+          command: {
+            model: command.model,
+            providerType: command.providerType,
+            ...(command.executionHarness !== undefined
+              ? { executionHarness: command.executionHarness }
+              : {}),
+            ...(command.settings !== undefined
+              ? { settings: command.settings }
+              : {}),
+            ...(command.notice !== undefined ? { notice: command.notice } : {}),
+            ...(command.preserveModelSelectionMode !== undefined
+              ? {
+                  preserveModelSelectionMode:
+                    command.preserveModelSelectionMode,
+                }
+              : {}),
+            ...(command.autoRoutedMessageId !== undefined
+              ? { autoRoutedMessageId: command.autoRoutedMessageId }
+              : {}),
+          },
+          guards: {
+            ...(options.expectedProviderType !== undefined
+              ? { expectedProviderType: options.expectedProviderType }
+              : {}),
+            ...(options.requireProviderSwitchConfirmation !== undefined
+              ? {
+                  requireProviderSwitchConfirmation:
+                    options.requireProviderSwitchConfirmation,
+                }
+              : {}),
+            ...(options.legacyCodexEffort !== undefined
+              ? { legacyCodexEffort: options.legacyCodexEffort }
+              : {}),
+          },
+          runtime: {
+            hasActiveTurn: runtime?.activeTurn !== undefined,
+            hasQueuedMessages: (runtime?.queuedMessageIds.length ?? 0) > 0,
+            ...(runtime?.status !== undefined
+              ? { status: runtime.status }
+              : {}),
+          },
+          policy: {
+            getProviderForModel,
+            hasContinuationSession: hasChatContinuationSession,
+            currentHarness,
+            targetHarness,
+            resolveSavedTargetHarness: () =>
+              keptHarness ??
+              resolveFreshPinHarness(command.model, { intent: 'model-change' }),
+            supportsHarnessChoice: targetHarness
+              ? supportsChatHarnessChoice(command.model, targetHarness)
+              : false,
+            isNativeOpenCodeCurrent: isNativeOpenCodeSelection(tab.model),
+            isNativeOpenCodeNext: isNativeOpenCodeSelection(command.model),
+            onLegacyCodexEffort: () => {
+              throw new LegacyEffortRefusal();
+            },
+            verifyPersistent: (next) => {
+              assertPersistentSelection(next);
+              if (command.settings) {
+                if (!verifyPersistent) throw new PersistentSettingsRefusal();
+                verifyPersistent(next);
               }
-            : {}),
-        };
-        if (command.preserveModelSelectionMode !== true) {
-          delete next.modelSelectionMode;
-        }
-        if (currentProvider !== command.providerType) {
-          delete next.modelConfig;
-          delete next.thinkingLevel;
-          delete next.codexFastModeEnabled;
-          delete next.interfaceMode;
-          if (currentProvider === 'codex') {
-            // Keep the requested Codex speed while the chat runs another
-            // provider, in this same durable command, so returning to Codex
-            // restores the user's choice instead of the provider default.
-            const retainedCodexSpeed = readCodexSpeedRecord(
-              tab.modelConfig,
-              tab.codexFastModeEnabled,
-            );
-            if (retainedCodexSpeed === undefined) {
-              delete next.retainedCodexSpeed;
-            } else {
-              next.retainedCodexSpeed = retainedCodexSpeed;
-            }
-          } else if (command.providerType === 'codex') {
-            // Returning to Codex consumes the retained speed atomically. The
-            // model-change path restores it into `settings`, which replaces
-            // this below; a settings-less change (such as a Remote Control
-            // model pick) restores it here instead of dropping it.
-            if (isCodexSpeed(tab.retainedCodexSpeed)) {
-              next.modelConfig = withCodexSpeed(
-                undefined,
-                tab.retainedCodexSpeed,
-              );
-            }
-            delete next.retainedCodexSpeed;
-          }
-          // The harness is pinned only while a conversation stays on the same
-          // provider family. A cross-provider model change (including an
-          // organization-policy fallback) must let the next send resolve and
-          // persist the new model's harness; retaining the old pin would route a
-          // visibly Claude model through Codex, or vice versa. A pick that names
-          // the new model's harness pins that one.
-          if (command.executionHarness !== undefined && targetHarness) {
-            next.executionHarness = savedTargetHarness();
-            next.executionHarnessExplicitlyChosen = true;
-          } else {
-            delete next.executionHarness;
-          }
-          // The outgoing provider's session is parked, never deleted, so
-          // switching back can resume it (CAN-6445).
-          applyProviderSwitchToSession(
-            tab,
-            next,
-            currentProvider,
-            command.providerType,
-          );
-        } else if (harnessChanged) {
-          resetSessionForHarnessChange(tab, next);
-        } else if (leavesTerminalMode) {
-          delete next.sdkSessionId;
-          delete next.globalInstructionsSnapshot;
-          delete next.codexReconstructionSeedId;
-          delete next.claudeForkSessionOnNextSend;
-          delete next.claudeTerminal;
-        }
-        if (
-          targetHarness === 'cursor' ||
-          command.providerType === 'cursor' ||
-          targetHarness === 'copilot' ||
-          targetHarness === 'antigravity' ||
-          command.providerType === 'copilot' ||
-          command.providerType === 'antigravity' ||
-          targetHarness === 'opencode' ||
-          command.providerType === 'opencode'
-        ) {
-          // Cursor bills only through the connected Cursor account. Clear the
-          // incompatible routing in the same durable command as the model so no
-          // caller-dependent follow-up patch can leave a Cursor tab routed to
-          // AI Credits, which the provider rejects on every send.
-          delete next.aiCreditsRouting;
-          delete next.subscriptionBillingOverride;
-          delete next.billingExplicitlyChosen;
-        }
-        if (command.settings) {
-          const settingsModelConfig = canonicalizeAgentModelConfig(
-            command.settings.modelConfig,
-          );
-          next.thinkingLevel = command.settings.thinkingLevel;
-          next.modelConfig = settingsModelConfig;
-          // The deprecated alias only projects the stored speed.
-          next.codexFastModeEnabled =
-            settingsModelConfig.fastMode ??
-            command.settings.codexFastModeEnabled;
-          if (command.settings.interfaceMode) {
-            next.interfaceMode = command.settings.interfaceMode;
-          } else {
-            delete next.interfaceMode;
-          }
-        }
-        if (
-          (tab.model !== command.model || harnessChanged) &&
-          (next.modelConfig?.thinkingLevel ?? next.thinkingLevel) ===
-            'persistent'
-        ) {
-          delete next.thinkingLevel;
-          const modelConfig = { ...next.modelConfig };
-          delete modelConfig.thinkingLevel;
-          next.modelConfig = modelConfig;
-        }
-        if (targetHarness === 'opencode') {
-          next.executionHarness = savedTargetHarness();
-          next.executionHarnessExplicitlyChosen = true;
-        } else if (tab.messages.length === 0) {
-          if (
-            command.executionHarness !== undefined ||
-            (tab.model === command.model &&
-              tab.executionHarnessExplicitlyChosen === true)
-          ) {
-            next.executionHarness = savedTargetHarness();
-            next.executionHarnessExplicitlyChosen = true;
-          } else {
-            delete next.executionHarness;
-            delete next.executionHarnessExplicitlyChosen;
-          }
-        }
-        if (hasPersistentEffort(next)) {
-          assertPersistentSelection(next);
-          if (command.settings) {
-            if (!verifyPersistent) throw new PersistentSettingsRefusal();
-            verifyPersistent(next);
-          }
-        }
-        return next;
+            },
+          },
+        });
       },
       withPersistentPublication(
         workflowSettingsPublishGuard(
@@ -13576,6 +13486,7 @@ export class ChatStateService implements ChatStateCommandPort {
             };
             return [];
           }
+          options.beforeCommit?.();
           if (transaction.hasRemovedMessage(command.userMessageId)) {
             precommitResult = {
               outcome: 'not_found',
@@ -13864,6 +13775,7 @@ export class ChatStateService implements ChatStateCommandPort {
           },
           chatIds: [command.chatId],
           ...(options.canCommitSend ||
+          options.beforeCommit ||
           terminalTurnState ||
           staleAnswer ||
           verifyPersistent
@@ -13871,6 +13783,7 @@ export class ChatStateService implements ChatStateCommandPort {
                 beforePublish: (): void => {
                   if (options.canCommitSend?.() === false)
                     throw new ChatSendAuthorizationRevokedError();
+                  options.beforeCommit?.();
                   verifyPersistent?.();
                   if (staleQuestionAtAdmission) {
                     if (isQuestionForOtherOwner(staleQuestionAtAdmission))
@@ -14006,6 +13919,7 @@ export class ChatStateService implements ChatStateCommandPort {
               undefined,
               { cancelledBeforeDispatch: false, startsTurn: true },
               options.canCommitSend,
+              options.beforeCommit,
             ).then((installed) => {
               if (installed)
                 this.holdTurnForSetup(setupHold, {
@@ -14036,6 +13950,9 @@ export class ChatStateService implements ChatStateCommandPort {
                     ...(options.canCommitSend
                       ? { canCommit: options.canCommitSend }
                       : {}),
+                    ...(options.beforeCommit
+                      ? { beforeCommit: options.beforeCommit }
+                      : {}),
                   },
                 });
               return installed;
@@ -14051,6 +13968,7 @@ export class ChatStateService implements ChatStateCommandPort {
         if (
           !staleAnswer &&
           !(error instanceof ChatSendAuthorizationRevokedError) &&
+          !(error instanceof ChatSendCommitRefusedError) &&
           !(error instanceof PersistentSettingsRefusal)
         )
           throw error;
@@ -14069,6 +13987,7 @@ export class ChatStateService implements ChatStateCommandPort {
             entityId: command.chatId,
             messageId: command.userMessageId,
           });
+        if (error instanceof ChatSendCommitRefusedError) throw error;
         return commandResult(envelope, rollback.revision, 'rejected', {
           reason,
         });
@@ -14095,6 +14014,7 @@ export class ChatStateService implements ChatStateCommandPort {
       },
       questionSettlement,
       options.canCommitSend,
+      options.beforeCommit,
     );
   }
 
@@ -14512,11 +14432,37 @@ export class ChatStateService implements ChatStateCommandPort {
     }
     // A pipeline override's model commits again over a change made during
     // setup, as at acceptance: host routing and the session follow the chat.
+    if (dispatch.beforeCommit) {
+      try {
+        dispatch.beforeCommit();
+      } catch (error) {
+        await this.settleHeldSend(
+          held,
+          'failed',
+          error instanceof Error ? error.message : String(error),
+        );
+        return;
+      }
+    }
     const override = admittedCommand.turnOverride;
-    const routedTab =
-      override?.model !== undefined || override?.providerType !== undefined
-        ? await this.commitTurnOverrideModel(scope, admittedCommand, tab)
-        : tab;
+    let routedTab = tab;
+    if (override?.model !== undefined || override?.providerType !== undefined) {
+      try {
+        routedTab = await this.commitTurnOverrideModel(
+          scope,
+          admittedCommand,
+          tab,
+          dispatch.canCommit,
+          dispatch.beforeCommit,
+        );
+      } catch (error) {
+        if (error instanceof ChatSendCommitRefusedError) {
+          await this.settleHeldSend(held, 'failed', error.message);
+          return;
+        }
+        throw error;
+      }
+    }
     // A Stop can end the send while that write is saved: cancelling its
     // preparation settles it at once (CAN-7873).
     if (held.state !== 'held' || this.draining) return;
@@ -14537,6 +14483,18 @@ export class ChatStateService implements ChatStateCommandPort {
     if (dispatch.canCommit?.() === false) {
       await this.settleHeldSend(held, 'cancelled');
       return;
+    }
+    if (dispatch.beforeCommit) {
+      try {
+        dispatch.beforeCommit();
+      } catch (error) {
+        await this.settleHeldSend(
+          held,
+          'failed',
+          error instanceof Error ? error.message : String(error),
+        );
+        return;
+      }
     }
     if (
       request.legacyCodexEffort &&
@@ -14580,6 +14538,7 @@ export class ChatStateService implements ChatStateCommandPort {
       },
       undefined,
       dispatch.canCommit,
+      dispatch.beforeCommit,
     );
   }
 
@@ -14590,8 +14549,10 @@ export class ChatStateService implements ChatStateCommandPort {
   public async commitTurnOverrideModelFor(
     request: ChatSendMessageRequest,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<void> {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     const override = request.turnOverride;
     const { userMessageId } = request;
     if (
@@ -14620,6 +14581,7 @@ export class ChatStateService implements ChatStateCommandPort {
       },
       tab,
       canCommit,
+      beforeCommit,
     );
   }
 
@@ -14632,8 +14594,10 @@ export class ChatStateService implements ChatStateCommandPort {
     >,
     tab: PersistedChatTab,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<PersistedChatTab> {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     if (tabWithSendModel(tab, command) === tab) return tab;
     const commit = await this.repository.transactWith(
       scope,
@@ -14649,10 +14613,11 @@ export class ChatStateService implements ChatStateCommandPort {
         source: 'automation',
         mutationId: `${command.chatId}:${command.userMessageId}:override-model`,
         chatIds: [command.chatId],
-        ...(canCommit
+        ...(canCommit || beforeCommit
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                beforeCommit?.();
               },
             }
           : {}),
@@ -14918,8 +14883,10 @@ export class ChatStateService implements ChatStateCommandPort {
     asyncAnswer: AsyncQuestionSend | undefined,
     options: { cancelledBeforeDispatch: boolean; startsTurn: boolean },
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<boolean> {
     assertChatPairingAuthorized(canCommit);
+    beforeCommit?.();
     const verifyPrompt = persistentPromptProof(command);
     let installed = false;
     await this.repository.transactWith(
@@ -15040,10 +15007,11 @@ export class ChatStateService implements ChatStateCommandPort {
         source: 'renderer-command',
         mutationId: `${this.mutationKeyOf(envelope)}:immediate-prompt`,
         chatIds: [command.chatId],
-        ...(canCommit || verifyPrompt
+        ...(canCommit || beforeCommit || verifyPrompt
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                beforeCommit?.();
                 verifyPrompt?.();
               },
             }
@@ -15196,6 +15164,7 @@ export class ChatStateService implements ChatStateCommandPort {
     },
     questionSettlement?: QuestionSendSettlement,
     canCommit?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<ChatCommandResult> {
     const asyncAnswer =
       questionSettlement?.kind === 'async' ? questionSettlement : undefined;
@@ -15216,6 +15185,7 @@ export class ChatStateService implements ChatStateCommandPort {
           asyncAnswer,
           options,
           canCommit,
+          beforeCommit,
         )
       )
         installedStartingRuntime = true;
@@ -15231,6 +15201,7 @@ export class ChatStateService implements ChatStateCommandPort {
         envelope.origin ?? 'desktop',
         commitImmediatePrompt,
         canCommit,
+        beforeCommit,
       );
       if (asyncAnswer) {
         await this.retireQuestionSendAdmission(
@@ -15422,7 +15393,8 @@ export class ChatStateService implements ChatStateCommandPort {
         // revoked pairing is a final rejection. Any other pre-handoff failure
         // leaves the command retryable under the same id.
         const retryAttempt =
-          error instanceof ChatSendAuthorizationRevokedError
+          error instanceof ChatSendAuthorizationRevokedError ||
+          error instanceof ChatSendCommitRefusedError
             ? undefined
             : (this.commandAttempts.get(envelope) ?? 0) + 1;
         const rollback = await this.rollbackAdmission(
@@ -15446,6 +15418,7 @@ export class ChatStateService implements ChatStateCommandPort {
             messageId: command.userMessageId,
           });
         }
+        if (error instanceof ChatSendCommitRefusedError) throw error;
         return commandResult(envelope, rollback.revision, 'rejected', {
           reason,
         });
@@ -15458,14 +15431,23 @@ export class ChatStateService implements ChatStateCommandPort {
       ) {
         await this.transactWithTurnHandoff(
           scope,
-          (current) => {
+          (current): ChatCoreMutation[] => {
             const runtime = current.runtimeByChatId[command.chatId];
             if (
               runtime !== undefined &&
               runtime.activeTurn?.userMessageId !== command.userMessageId &&
               UNFINISHED_RUNTIME_STATUSES.includes(runtime.status)
             )
-              return [];
+              return error instanceof ChatSendCommitRefusedError &&
+                current.tabsFile.tabs.some((tab) => tab.id === command.chatId)
+                ? [
+                    {
+                      type: 'tab.metadata_patched',
+                      tabId: command.chatId,
+                      patch: {},
+                    },
+                  ]
+                : [];
             const failedRuntime: ChatRuntimeState = {
               status: 'failed',
               queuedMessageIds: runtime?.queuedMessageIds ?? [],
@@ -15520,6 +15502,15 @@ export class ChatStateService implements ChatStateCommandPort {
             source: 'provider',
             mutationId: `${this.mutationKeyOf(envelope)}:dispatch-failed`,
             checkpoint: true,
+            ...(error instanceof ChatSendCommitRefusedError
+              ? {
+                  commandResult: {
+                    commandId: envelope.commandId,
+                    outcome: 'rejected' as const,
+                    reason,
+                  },
+                }
+              : {}),
             chatIds: [command.chatId],
           },
         );
@@ -15533,24 +15524,52 @@ export class ChatStateService implements ChatStateCommandPort {
           reason,
         );
         dispatchFailure = reason;
-        if (command.agentSenderProvenance)
+        if (
+          command.agentSenderProvenance ||
+          error instanceof ChatSendCommitRefusedError
+        )
           await this.repository.transactWith(
             scope,
-            (current) =>
-              settleRefusedAgentInput(
-                current.tabsFile.tabs.find(
-                  (candidate) => candidate.id === command.chatId,
-                ),
+            (current): ChatCoreMutation[] => {
+              const tab = current.tabsFile.tabs.find(
+                (candidate) => candidate.id === command.chatId,
+              );
+              const mutations = settleRefusedAgentInput(
+                tab,
                 command.userMessageId,
                 reason,
-              ),
+              );
+              if (
+                mutations.length === 0 &&
+                error instanceof ChatSendCommitRefusedError &&
+                tab
+              )
+                return [
+                  {
+                    type: 'tab.metadata_patched',
+                    tabId: tab.id,
+                    patch: {},
+                  },
+                ];
+              return mutations;
+            },
             {
               source: 'provider',
               mutationId: `${envelope.commandId}:agent-input-refused`,
+              ...(error instanceof ChatSendCommitRefusedError
+                ? {
+                    commandResult: {
+                      commandId: envelope.commandId,
+                      outcome: 'rejected' as const,
+                      reason,
+                    },
+                  }
+                : {}),
               chatIds: [command.chatId],
             },
           );
       }
+      if (error instanceof ChatSendCommitRefusedError) throw error;
     }
     return commandResult(envelope, revision, 'applied', {
       entityId: command.chatId,
@@ -16573,8 +16592,12 @@ export class ChatStateService implements ChatStateCommandPort {
     mode: 'archive' | 'discard_empty' | 'discard',
     canCommitCreate?: () => boolean,
     remoteCaller = false,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): Promise<ChatCommandResult> {
-    const beforePublish = chatCreationPublishCheck(canCommitCreate);
+    const beforePublish = chatCreationPublishCheck(
+      canCommitCreate,
+      beforeCommit,
+    );
     const workflow = isWorkflowChatScope(scope.projectId, scope.worktreeId);
     let outcome: ChatCommandResult['outcome'] = 'applied';
     let reason: string | undefined;
@@ -16758,6 +16781,7 @@ export class ChatStateService implements ChatStateCommandPort {
           : {}),
       });
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) result = refusal;
       else {
@@ -17014,6 +17038,7 @@ export class ChatStateService implements ChatStateCommandPort {
           : {}),
       });
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) result = refusal;
       else {
@@ -17204,6 +17229,7 @@ export class ChatStateService implements ChatStateCommandPort {
         entityId: targetTabId,
       });
     } catch (error) {
+      if (error instanceof ChatSendCommitRefusedError) throw error;
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) return refusal;
       const revision = await this.repository.getRevision(scope);
@@ -17873,7 +17899,10 @@ export class ChatStateService implements ChatStateCommandPort {
             tab: fork,
             transcriptSourceChatId: source.id,
           },
-          { type: 'tab.active_changed' as const, activeTabId: fork.id },
+          // CAN-10546: a background fork keeps the scope's active tab.
+          ...(command.activate === false
+            ? []
+            : [{ type: 'tab.active_changed' as const, activeTabId: fork.id }]),
         ];
       },
       {

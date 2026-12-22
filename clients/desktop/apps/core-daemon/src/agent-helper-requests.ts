@@ -1,29 +1,52 @@
+import { parseBotJobSuggestion } from '@canopy/protocol/bots';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   CanopyOperationError,
   type CanopyHandlerContext,
   type PlatformOperatingSystem,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import type { StructuredHelperService } from '@canopy/core-runtime/node/agent/helpers';
-import { AgentHostRequestRefusedError } from '@canopy/core-runtime/node/agent/host-requests';
+import {
+  HelperConnectorReadRouteError,
+  type StructuredHelperService,
+  type ConnectorReadDispatchGuard,
+} from '@canopy/core-runtime/node/agent/helpers';
+import {
+  AgentHostRequestRefusedError,
+  AgentHostRouteUnavailableError,
+} from '@canopy/core-runtime/node/agent/host-requests';
 import type { ProcessPidFiles } from '@canopy/core-runtime/node/agent/process-pid-files';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX,
+  isBotHelperKind,
+  isLeasedHelperKind,
   WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
+  WorkerAgentHelperConnectorReadResultSchema,
   type WorkerAgentHelperRequestParams,
   type WorkerAgentHelperRequestResult,
 } from '@canopy/protocol/canopy-core';
 import {
   createDaemonHelperHost,
+  DaemonConnectorReadOverflowError,
+  DaemonConnectorReadUnavailableError,
+  DaemonHelperRunError,
   type DaemonHelperHost,
+  type BrokeredHelperBinding,
 } from './agent-helper-runs';
 import {
   createDaemonAgentWorker,
   type DaemonAgentWorker,
 } from './agent-host-worker';
 import { createDaemonAgentHostPort } from './execution-hosts';
+import {
+  bindConnectorReadAdmission,
+  withConnectorReadAdmission,
+  type DaemonConnectorReadDecisionDeps,
+} from './connector-read-helper-policy';
 import type { createExecutionProcessServices } from '@canopy/core-platform';
 
 /*
@@ -31,11 +54,12 @@ import type { createExecutionProcessServices } from '@canopy/core-platform';
  *
  * Electron main sends `worker.agent.helper.request` on its owner connection
  * for every kind in `HELPER_DAEMON_KINDS`, except on an account proxy, model
- * gateway or AI Credits route, which main runs itself (QR-4). The request is
+ * gateway or AI Credits route without lease support (QR-4). Generators,
+ * Split PR and all three Bot helpers use an owner ticket on these routes. The request is
  * plain data. The daemon runs it through its structured helper
  * host: the stored-policy check and route resolution go back to the owner
  * over `worker.agent.hostRequests` (QR-4: proxy, gateway and AI Credits
- * routes answer `unavailable`), the operation ledger records a
+ * routes require an owner ticket), the operation ledger records a
  * `core.helper.run`, and the in-process agent host runs the provider
  * report-only in the daemon's data root. The reply carries usage and the JSON
  * values the provider answered with; main's predicate picks among them.
@@ -66,7 +90,11 @@ function unavailable(message: string): CanopyOperationError {
  */
 function requestError(error: unknown, signal: AbortSignal): unknown {
   if (signal.aborted) return error;
-  if (error instanceof Error && error.message === POLICY_REFUSED)
+  if (
+    error instanceof Error &&
+    (error.message === POLICY_REFUSED ||
+      error.name === 'HelperPolicyBlockedError')
+  )
     return new CanopyOperationError({
       kind: 'permission_denied',
       code: 'worker.agent.helperPolicyBlocked',
@@ -89,68 +117,213 @@ function requestError(error: unknown, signal: AbortSignal): unknown {
   });
 }
 
+function isConnectorReadRouteError(error: unknown): boolean {
+  return (
+    error instanceof HelperConnectorReadRouteError ||
+    error instanceof AgentHostRouteUnavailableError ||
+    (error instanceof Error && error.name === 'HelperConnectorReadRouteError')
+  );
+}
+
 /** Runs one portable request on the daemon's structured helper service. */
 export async function runDaemonHelperRequest(
   service: StructuredHelperService,
   dataRoot: string,
   params: WorkerAgentHelperRequestParams,
   signal: AbortSignal,
+  revalidateConnectorReadBeforeDispatch?: ConnectorReadDispatchGuard,
 ): Promise<WorkerAgentHelperRequestResult> {
-  const candidates: unknown[] = [];
-  const abortController = new AbortController();
-  try {
-    const { usage } = await service.run({
-      kind: params.kind,
-      runnerKind: params.kind,
-      label: params.label,
-      model: params.model,
-      ...(params.thinkingLevel !== undefined && {
-        thinkingLevel: params.thinkingLevel,
-      }),
-      ...(params.workspaceId !== undefined && {
-        workspaceId: params.workspaceId,
-      }),
-      ...(params.workOwner !== undefined && { workOwner: params.workOwner }),
-      cwd: dataRoot,
-      systemPrompt: params.systemPrompt,
-      userMessage: params.userMessage,
-      schema: params.schema,
-      maxTurns: params.maxTurns,
-      timeoutMs: params.timeoutMs,
-      localMemoryEnabled: params.localMemoryEnabled,
-      routing: params.routing,
-      policyRefusalMessage: POLICY_REFUSED,
-      signal,
-      abortController,
-      // Keeps every answer for the owner's predicate, as the agent host's
-      // own runner does; no answer is chosen here.
-      isResult: (value): value is unknown => {
-        if (candidates.length < WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX)
-          candidates.push(value);
-        return false;
-      },
-    });
-    return {
-      kind: params.kind,
-      candidates: candidates as WorkerAgentHelperRequestResult['candidates'],
-      usage: { ...usage },
-    };
-  } catch (error) {
-    throw requestError(error, signal);
+  const bot = isBotHelperKind(params.kind);
+  const job = params.kind === 'bot_job_suggestion';
+  if (
+    params.routing.proxyTicket &&
+    (!isLeasedHelperKind(params.kind) || params.routing.onDeviceOnly)
+  ) {
+    throw unavailable('The helper cannot redeem a proxy route.');
   }
+  const candidates: unknown[] = [];
+  const events: unknown[] = [];
+  const abortController = new AbortController();
+  const connectorReadParams = params.connectorRead;
+  // A connector read runs in a fresh empty folder removed after it: the turn
+  // loads no project settings, and nothing it could leave there outlives the
+  // run.
+  let tempCwd: string | undefined;
+  const runRequest = async (): Promise<WorkerAgentHelperRequestResult> => {
+    try {
+      if (connectorReadParams !== undefined) {
+        tempCwd = await mkdtemp(join(tmpdir(), 'gmail-trigger-poll-'));
+      }
+      const { usage } = await service.run({
+        kind: params.kind,
+        runnerKind: params.kind,
+        label: params.label,
+        model: params.model,
+        ...(params.thinkingLevel !== undefined && {
+          thinkingLevel: params.thinkingLevel,
+        }),
+        ...(params.workspaceId !== undefined && {
+          workspaceId: params.workspaceId,
+        }),
+        ...(params.workOwner !== undefined && { workOwner: params.workOwner }),
+        cwd: tempCwd ?? dataRoot,
+        systemPrompt: params.systemPrompt,
+        userMessage: params.userMessage,
+        schema: params.schema,
+        maxTurns: bot ? Math.min(params.maxTurns, 2) : params.maxTurns,
+        timeoutMs: bot
+          ? Math.min(params.timeoutMs, job ? 30_000 : 60_000)
+          : params.timeoutMs,
+        ...(bot && { ephemeralSession: true }),
+        localMemoryEnabled: params.localMemoryEnabled,
+        routing: params.routing,
+        policyRefusalMessage: POLICY_REFUSED,
+        signal,
+        abortController,
+        ...(connectorReadParams !== undefined && {
+          connectorRead: {
+            ...(revalidateConnectorReadBeforeDispatch && {
+              beforeDispatch: bindConnectorReadAdmission(
+                revalidateConnectorReadBeforeDispatch,
+              ),
+            }),
+            tool: connectorReadParams.tool,
+            disallowedTools: connectorReadParams.disallowedTools,
+            onEvent: (event): void => {
+              events.push(event);
+            },
+          },
+        }),
+        // New Bot receives only the first safe prefill. Other kinds keep their owner predicates.
+        isResult: (value): value is unknown => {
+          if (job) {
+            const checked = parseBotJobSuggestion(value);
+            if (!checked) return false;
+            if (candidates.length === 0) candidates.push(checked);
+            return true;
+          }
+          if (candidates.length < WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX)
+            candidates.push(value);
+          return false;
+        },
+      });
+      return {
+        kind: params.kind,
+        candidates: candidates as WorkerAgentHelperRequestResult['candidates'],
+        usage: { ...usage },
+        ...(connectorReadParams !== undefined && {
+          connectorRead: WorkerAgentHelperConnectorReadResultSchema.parse({
+            events,
+            status: 'ok',
+          }),
+        }),
+      };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (connectorReadParams !== undefined) {
+        if (error instanceof DaemonConnectorReadUnavailableError) {
+          return {
+            kind: params.kind,
+            candidates: [],
+            usage: { ...error.usage },
+            connectorRead: WorkerAgentHelperConnectorReadResultSchema.parse({
+              events,
+              status: 'unavailable',
+              unavailableStatus: error.status,
+            }),
+          };
+        }
+        if (error instanceof DaemonConnectorReadOverflowError) {
+          return {
+            kind: params.kind,
+            candidates: [],
+            usage: { ...error.usage },
+            connectorRead: WorkerAgentHelperConnectorReadResultSchema.parse({
+              events,
+              status: 'overflow',
+            }),
+          };
+        }
+        if (error instanceof DaemonHelperRunError) {
+          return {
+            kind: params.kind,
+            candidates: [],
+            usage: { ...error.usage },
+            connectorRead: WorkerAgentHelperConnectorReadResultSchema.parse({
+              events,
+              status: 'failed',
+            }),
+          };
+        }
+        if (abortController.signal.aborted) {
+          // The helper's own deadline (not the caller's signal) aborted the run;
+          // preserve any events captured before the timeout so the caller can
+          // keep a verified search result and token usage.
+          return {
+            kind: params.kind,
+            candidates: [],
+            usage: {},
+            connectorRead: WorkerAgentHelperConnectorReadResultSchema.parse({
+              events,
+              status: 'failed',
+            }),
+          };
+        }
+        if (isConnectorReadRouteError(error)) {
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            code: 'worker.agent.helperConnectorReadRoute',
+            message: 'This helper runs only on your own Claude sign-in.',
+            retry: { kind: 'never' },
+          });
+        }
+      }
+      if (params.routing.proxyTicket && error instanceof DaemonHelperRunError)
+        throw new CanopyOperationError({
+          kind: 'internal',
+          code: 'worker.agent.helperFailed',
+          message: 'The helper model run failed.',
+          details: { usage: { ...error.usage } },
+          retry: { kind: 'never' },
+        });
+      throw requestError(error, signal);
+    } finally {
+      if (tempCwd !== undefined) {
+        try {
+          await rm(tempCwd, { recursive: true, force: true, maxRetries: 3 });
+        } catch {
+          // Best-effort cleanup: Windows EBUSY/EPERM must never replace a
+          // settled connector-read result.
+        }
+      }
+    }
+  };
+  return connectorReadParams !== undefined
+    ? withConnectorReadAdmission(connectorReadParams.custody, runRequest)
+    : runRequest();
 }
 
 /** Adds `worker.agent.helper.request` to the owner channel module. */
 function withHelperRequests(
   module: RuntimeModule,
   service: StructuredHelperService,
+  connectorReadService: StructuredHelperService,
+  revalidateConnectorReadBeforeDispatch: ConnectorReadDispatchGuard,
   dataRoot: string,
 ): RuntimeModule {
   const request = (
     params: WorkerAgentHelperRequestParams,
     context: CanopyHandlerContext,
   ): Promise<WorkerAgentHelperRequestResult> =>
-    runDaemonHelperRequest(service, dataRoot, params, context.signal);
+    runDaemonHelperRequest(
+      params.connectorRead !== undefined ? connectorReadService : service,
+      dataRoot,
+      params,
+      context.signal,
+      params.connectorRead !== undefined
+        ? revalidateConnectorReadBeforeDispatch
+        : undefined,
+    );
   return {
     ...module,
     definitions: {
@@ -171,6 +344,7 @@ function withHelperRequests(
 }
 
 export interface DaemonHelperRequestOptions {
+  readonly brokered?: BrokeredHelperBinding;
   /** The helper host the agent-host gate composed, if it did. */
   readonly helperHost: DaemonHelperHost | undefined;
   /** The daemon's operation ledger; absent, no helper is served. */
@@ -184,6 +358,8 @@ export interface DaemonHelperRequestOptions {
   >;
   readonly pidFiles: ProcessPidFiles;
   readonly ownership: readonly StorageOwnershipRow[];
+  /** Daemon-local policy and native-route dependencies for connector reads. */
+  readonly connectorRead?: DaemonConnectorReadDecisionDeps;
 }
 
 /**
@@ -198,7 +374,13 @@ export function composeDaemonHelperRequests(
   if (gated)
     return {
       ...gated,
-      module: withHelperRequests(gated.module, gated.service, options.dataRoot),
+      module: withHelperRequests(
+        gated.module,
+        gated.service,
+        gated.connectorReadService,
+        gated.revalidateConnectorReadBeforeDispatch,
+        options.dataRoot,
+      ),
     };
   const operations = options.operations;
   if (!operations) return undefined;
@@ -230,10 +412,20 @@ export function composeDaemonHelperRequests(
     operations,
     systemOwnerId: options.systemOwnerId,
     helpers,
+    ...(options.brokered && { brokered: options.brokered }),
+    ...(options.connectorRead !== undefined && {
+      connectorRead: options.connectorRead,
+    }),
   });
   return {
     ...host,
-    module: withHelperRequests(host.module, host.service, options.dataRoot),
+    module: withHelperRequests(
+      host.module,
+      host.service,
+      host.connectorReadService,
+      host.revalidateConnectorReadBeforeDispatch,
+      options.dataRoot,
+    ),
     close: async () => {
       lifetime.abort();
       await host.close();

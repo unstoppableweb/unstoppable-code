@@ -65,7 +65,7 @@ const CLAUDE_BUILTIN_SIDE_MODELS: readonly string[] = [
   'claude-haiku-4-5',
 ];
 
-export type DaemonModelRouteBlocker = 'policy' | 'ai-credits';
+export type DaemonModelRouteBlocker = 'policy' | 'ai-credits' | 'gateway';
 
 export interface DaemonModelRouteBinding {
   readonly executionId: string;

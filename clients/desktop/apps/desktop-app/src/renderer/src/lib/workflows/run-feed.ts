@@ -394,6 +394,8 @@ const FAILURE_REASON_DETAIL: Readonly<
   memory_pressure: "Couldn't start: memory was low",
   service_unavailable:
     "Couldn't start: the app's background service wasn't running",
+  // CAN-5727: the schedule now waits for credits instead of running again.
+  no_credits: "Couldn't finish: out of credits",
 };
 
 function describeMissed(run: ScheduledActivityRun): string {
@@ -569,10 +571,15 @@ function buildAutomationRow(
     input.executionsKnown !== false;
   // While the linked execution is retained it is the live source of truth:
   // the automation's own record keeps the first end of its workflow, and only
-  // `running` while that workflow is paused (CAN-9951).
-  const status: WorkflowRunStatus = execution
-    ? workflowRunStatusFromPipeline(execution.status)
-    : recorded;
+  // `running` while that workflow is paused (CAN-9951). A run that ended
+  // without updating the artifact its automation keeps up to date failed
+  // though its workflow succeeded (CAN-10634), so its record wins, even over
+  // a later resume or retry of that execution: the scheduled run itself
+  // didn't publish.
+  const status: WorkflowRunStatus =
+    execution && run.failureReason !== 'artifact_not_published'
+      ? workflowRunStatusFromPipeline(execution.status)
+      : recorded;
   const result = automationRowResult(
     run,
     activity,

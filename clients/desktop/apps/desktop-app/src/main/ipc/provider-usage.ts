@@ -4,20 +4,13 @@ import {
   type RemoteControlProviderUsageRefreshProvider,
 } from '@canopy/protocol/remote-control/shell';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { selectDaemonProviderUsage } from '../agent-providers/daemon-provider-usage-route';
-import {
-  getProviderUsageDaemonRoute,
-  getProviderUsageReader,
-} from '../agent-providers/provider-usage-refresh';
+import { getProviderUsageDaemonRoute } from '../agent-providers/provider-usage-refresh';
 import { registerIpcHandler } from './register';
 
 /**
  * The curated provider quota projection for Remote Control controllers
- * (CAN-7433). `provider-usage:load` reads core-daemon's snapshot of it on
- * darwin, linux and win32 (CAN-9909); `provider-usage:refresh` stays an
- * Electron handler, since its provider reads need main's credentials. `observability:*` stays off the
- * browser list; these answer no audit rows, credentials or raw provider
- * responses.
+ * (CAN-7433). The daemon answers both reads and refreshes. Neither exposes
+ * observability records, credentials or raw provider responses.
  */
 
 function hasOnlyKey(
@@ -52,14 +45,14 @@ export function registerProviderUsageHandlers(): void {
         throw new Error('Provider usage load takes no arguments');
       // CAN-9909: answered by core-daemon from main's published snapshot,
       // refused typed when the daemon or a current snapshot is missing.
-      return selectDaemonProviderUsage()
-        ? getProviderUsageDaemonRoute().load()
-        : getProviderUsageReader().load();
+      return getProviderUsageDaemonRoute().load();
     },
   );
   registerIpcHandler<unknown[], RemoteControlProviderUsageProjection>(
     IPC_CHANNELS.providerUsageRefresh,
     async (_event, ...args) =>
-      getProviderUsageReader().refresh(parseProviderUsageRefreshRequest(args)),
+      getProviderUsageDaemonRoute().refresh(
+        parseProviderUsageRefreshRequest(args),
+      ),
   );
 }

@@ -87,6 +87,7 @@ import { previewAccountProxySessionRoute } from '../account-proxy/routing';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getOllamaService } from '../ollama';
 import {
+  decideBotStartModel,
   readSeededDefaultBotSelection,
   seedDefaultBotModelPreferences,
 } from '@canopy/core-runtime/node/preferences/domain';
@@ -1068,9 +1069,36 @@ export async function resolveConcreteModelDispatchability(
   model: ChatModel,
   credentialScope: LaneCredentialScope,
 ): Promise<'dispatchable' | 'no-billing-lane'> {
+  return (await judgeConcreteModelBilling(model, credentialScope)).verdict;
+}
+
+/**
+ * CAN-5727: a billing dead end that AI Credits alone left: the native lane
+ * is confirmed signed out (or the model never had one) and the credits read
+ * settled ineligible for `billingOwner`. `signInProvider` is the provider
+ * whose own sign-in also runs the model.
+ */
+export interface ConcreteModelCreditsRefusal {
+  billingOwner?: WorkOwner;
+  signInProvider?: 'claude' | 'codex' | 'either';
+}
+
+/**
+ * {@link resolveConcreteModelDispatchability}, with the credits refusal when
+ * the dead end is a settled ineligible credits read.
+ */
+export async function judgeConcreteModelBilling(
+  model: ChatModel,
+  credentialScope: LaneCredentialScope,
+): Promise<
+  | { verdict: 'dispatchable' }
+  | { verdict: 'no-billing-lane'; credits?: ConcreteModelCreditsRefusal }
+> {
+  const dispatchable = { verdict: 'dispatchable' } as const;
+  const dead = { verdict: 'no-billing-lane' } as const;
   // Not in the registry: dispatch owns that diagnosis ("Unsupported model …"),
   // and refusing it here as a BILLING dead end is the wrong error entirely.
-  if (resolveKnownModel(model) === undefined) return 'dispatchable';
+  if (resolveKnownModel(model) === undefined) return dispatchable;
   // An Agent on the default model runs on the destination default it is
   // pinned to at send time, so that model is the one judged.
   if (isInheritingAgentModel(model)) {
@@ -1082,16 +1110,14 @@ export async function resolveConcreteModelDispatchability(
         credentialScope.workspaceId ?? undefined,
       );
     } catch (error) {
-      return error instanceof NoDispatchableModelError
-        ? 'no-billing-lane'
-        : 'dispatchable';
+      return error instanceof NoDispatchableModelError ? dead : dispatchable;
     }
     return isAgentModel(pinned)
-      ? 'dispatchable'
-      : resolveConcreteModelDispatchability(pinned, credentialScope);
+      ? dispatchable
+      : judgeConcreteModelBilling(pinned, credentialScope);
   }
   // Local, free, and never billed. This is the false refusal above.
-  if (isSelectableOllamaModel(model)) return 'dispatchable';
+  if (isSelectableOllamaModel(model)) return dispatchable;
   // Cursor bills to the Cursor account. None of the Claude, Codex, or AI
   // Credits probes below can say anything about it, and the Claude probe a
   // Cursor model would otherwise fall to refuses a Codex-only or credits-only
@@ -1103,7 +1129,7 @@ export async function resolveConcreteModelDispatchability(
     getExecutionHarnessForModel(model) === 'antigravity' ||
     getExecutionHarnessForModel(model) === 'opencode'
   )
-    return 'dispatchable';
+    return dispatchable;
   // An organization or Personal AI gateway model bills to the member's own
   // gateway key, never AI Credits, so with a key for the gateway's current URL
   // on this device the credits
@@ -1121,7 +1147,7 @@ export async function resolveConcreteModelDispatchability(
       resolveGatewayModelEntry(model)?.aiGatewayId,
     ).catch(() => false))
   )
-    return 'dispatchable';
+    return dispatchable;
   // A GATEWAY-ONLY model skips the native shortcut entirely.
   //
   // It still reports a Claude or Codex execution harness — that is which
@@ -1131,6 +1157,7 @@ export async function resolveConcreteModelDispatchability(
   // user with exhausted or absent credits then had the chat and user message
   // persisted before startup aborted: the exact partial state this preflight
   // exists to prevent, for the one model class that cannot use native billing.
+  let signInProvider: 'claude' | 'codex' | undefined;
   if (!isGatewayOnlyModel(model)) {
     const provider =
       getExecutionHarnessForModel(model) === 'codex' ? 'codex' : 'claude';
@@ -1148,7 +1175,7 @@ export async function resolveConcreteModelDispatchability(
         ? true
         : probed;
     // `undefined` is UNKNOWN, never a confirmed logout — fail open.
-    if (nativeAuth !== false) return 'dispatchable';
+    if (nativeAuth !== false) return dispatchable;
     // A ready account proxy runs the harness's own models (CAN-4020).
     if (
       await previewAccountProxySessionRoute({
@@ -1165,14 +1192,15 @@ export async function resolveConcreteModelDispatchability(
           }),
       })
     )
-      return 'dispatchable';
+      return dispatchable;
+    signInProvider = provider;
   }
   // The native lane is confirmed dead (or the model is gateway-only and never
   // had one), so AI Credits are the only remaining
   // route. Fail open while the gateway catalog is genuinely cold, exactly as
   // `isRunnableOnLane` does for the credits lane.
   if (hasHydratedGatewayCatalog() && !isGatewayRoutableModel(model)) {
-    return 'no-billing-lane';
+    return dead;
   }
   const owner = await resolveLaneWorkOwner({
     ...(credentialScope.workspaceId !== null
@@ -1190,10 +1218,43 @@ export async function resolveConcreteModelDispatchability(
     // failed (`loadCanopyCloudAccount` folds `unavailable`/`error` into it), and
     // refusing on that told a credits-only user with a funded balance to add a
     // billing source after a keychain lock or decrypt blip.
-    return credits.degraded ? 'dispatchable' : 'no-billing-lane';
+    return credits.degraded ? dispatchable : dead;
   }
-  if (!creditsContext.creditsEligibilityKnown) return 'dispatchable';
-  return creditsContext.creditsEligible ? 'dispatchable' : 'no-billing-lane';
+  if (!creditsContext.creditsEligibilityKnown) return dispatchable;
+  if (creditsContext.creditsEligible) return dispatchable;
+  return {
+    ...dead,
+    credits: {
+      ...(owner === undefined ? {} : { billingOwner: owner }),
+      ...(signInProvider === undefined ? {} : { signInProvider }),
+    },
+  };
+}
+
+/**
+ * CAN-5727: for a default-model dead end on the billing lanes, the credits
+ * refusal behind it: the wallet a new chat in `workspaceId` bills, when its
+ * balance read settled ineligible. Undefined when the read failed or was
+ * inconclusive, or the wallet has credits, so only a confirmed empty balance
+ * holds a schedule.
+ */
+export async function confirmDefaultLaneCreditsRefusal(
+  workspaceId: string,
+  /** The provider whose own sign-in would open a lane for the default. */
+  signInProvider?: 'claude' | 'codex' | 'either',
+): Promise<ConcreteModelCreditsRefusal | undefined> {
+  const owner = await resolveLaneWorkOwner({ workspaceId });
+  const { context } = await getAiCreditsRoutingContextWithStatus({ owner });
+  if (
+    context === null ||
+    !context.creditsEligibilityKnown ||
+    context.creditsEligible
+  )
+    return undefined;
+  return {
+    ...(owner === undefined ? {} : { billingOwner: owner }),
+    ...(signInProvider === undefined ? {} : { signInProvider }),
+  };
 }
 
 /** Unattended prompt defaults must support Canopy write approval. */
@@ -1313,73 +1374,40 @@ async function resolveBotStartModel(
   workspaceId: string,
   persistLane?: boolean,
 ): Promise<ChatModel> {
-  const explicit = configured !== DEFAULT_APP_ADVISOR_MODEL;
-  // An explicit choice changes only when a Personal gateway could carry it,
-  // or when this account confirmed it can't bill it (its sign-in is missing
-  // and AI Credits can't pay), which would open every new chat on a model
-  // that refuses to run. The saved choice is never rewritten, so a later
-  // sign-in brings it back.
-  //
-  // The same scope as the renderer seed's `unbillableBuiltInProvider`: a
-  // built-in Claude or Codex model (not a gateway route) whose sign-in the
-  // cached probe already confirms missing. Everyone else answers from that
-  // synchronous read, so an explicit start probes nothing new. Main stays the
-  // more conservative side where the two read credits differently: an unknown
-  // or failed credits read keeps the model here, while the renderer moves it
-  // once both sign-ins are confirmed missing.
   const builtInProvider = getProviderForModel(configured);
-  const explicitUnbillable =
-    explicit &&
-    !isAgentModel(configured) &&
-    !isGatewayOnlyModel(configured) &&
-    resolveOrgGatewayOrganizationId(configured) === undefined &&
-    (builtInProvider === 'claude' || builtInProvider === 'codex') &&
-    peekProviderNativeAuthAvailability()[builtInProvider] === false &&
-    (await resolveConcreteModelDispatchability(configured, { workspaceId })) ===
-      'no-billing-lane';
-  if (
-    explicit &&
-    !explicitUnbillable &&
-    listPersonalGatewayDefaultModels(
-      getCurrentModelGatewayIndex(),
-      AI_GATEWAY_MODELS,
-    ).length === 0
-  ) {
-    return configured;
-  }
-  const resolution = await resolveLaneAwareDefaultSelection(
-    preferences,
-    'chat',
-    { workspaceId },
-    undefined,
-    undefined,
-    false,
-    persistLane,
-  );
-  if (resolution.outcome !== 'resolved') return configured;
-  // On the user's own AI gateway standing in for credits, any configured
-  // model moves to the gateway's route for the same model, as the composer's
-  // App Advisor tabs do. A hosted route there bills credits the account
-  // doesn't have, so the untouched seed can't stay on one.
-  const personalGateway = resolution.personalGateway;
-  // Only models the next send would accept: allowed by policy and runnable.
-  const gatewayRoute = personalGateway
-    ? personalGatewayEquivalentModel(configured, {
-        models: personalGateway.models.filter(
-          (model) =>
-            !isModelBlockedByCurrentPolicy(model) &&
-            isModelRunnableOnLane('ai-credits', model),
-        ),
-      })
-    : undefined;
-  if (gatewayRoute) return gatewayRoute;
-  if (explicit) {
-    return explicitUnbillable ? resolution.selection.model : configured;
-  }
-  return personalGateway !== undefined ||
-    !isModelRunnableOnLane(resolution.lane, configured)
-    ? resolution.selection.model
-    : configured;
+  return decideBotStartModel(configured, {
+    builtInProvider,
+    nativeAuth:
+      builtInProvider === 'claude' || builtInProvider === 'codex'
+        ? peekProviderNativeAuthAvailability()[builtInProvider]
+        : undefined,
+    agent: isAgentModel(configured),
+    gatewayOnly: isGatewayOnlyModel(configured),
+    organizationRoute:
+      resolveOrgGatewayOrganizationId(configured) !== undefined,
+    unbillable: async () =>
+      (await resolveConcreteModelDispatchability(configured, {
+        workspaceId,
+      })) === 'no-billing-lane',
+    hasPersonalGateway: () =>
+      listPersonalGatewayDefaultModels(
+        getCurrentModelGatewayIndex(),
+        AI_GATEWAY_MODELS,
+      ).length > 0,
+    resolve: () =>
+      resolveLaneAwareDefaultSelection(
+        preferences,
+        'chat',
+        { workspaceId },
+        undefined,
+        undefined,
+        false,
+        persistLane,
+      ),
+    allowed: (model) => !isModelBlockedByCurrentPolicy(model),
+    runnable: isModelRunnableOnLane,
+    equivalent: personalGatewayEquivalentModel,
+  });
 }
 
 let defaultBotSeedInFlight: Promise<PreferencesData> | undefined;

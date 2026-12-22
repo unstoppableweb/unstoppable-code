@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ensureE2eProcessSnapshot } from '../../../../scripts/build-e2e-process-snapshot.mjs';
-import { resetScenarios } from '../electron/seeders/index.mjs';
+import { resetScenarios } from '../electron/seeders/registerScenario.mjs';
 import { SUPERVISOR_GRACE_MS } from './process-tree-supervisor.mjs';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -51,10 +51,13 @@ async function isHealthy(baseUrl = PERFORMANCE_MOCK_BASE_URL, instance) {
 async function stopChild(child) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill('SIGTERM');
-  await Promise.race([
-    new Promise((resolve) => child.once('exit', resolve)),
-    delay(SUPERVISOR_GRACE_MS + 1_000),
-  ]);
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, SUPERVISOR_GRACE_MS + 1_000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
   if (child.exitCode === null && child.signalCode === null) {
     child.kill('SIGKILL');
   }

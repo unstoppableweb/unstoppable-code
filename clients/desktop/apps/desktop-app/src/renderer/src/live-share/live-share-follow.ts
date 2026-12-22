@@ -323,6 +323,28 @@ export function setLiveShareFollowing(
   void window.api.liveShare.viewer({ type: 'follow', grantId, following });
 }
 
+/**
+ * How each mounted grid follows the owner again: the viewer's bar asks
+ * through these, since only the grid knows its size (CAN-10560).
+ */
+const followHandlers = new Map<string, () => void>();
+
+/** The grid registers how to follow again; returns the cleanup. */
+export function registerLiveShareFollowHandler(
+  grantId: string,
+  handler: () => void,
+): () => void {
+  followHandlers.set(grantId, handler);
+  return (): void => {
+    if (followHandlers.get(grantId) === handler) followHandlers.delete(grantId);
+  };
+}
+
+/** Applies the owner's layout and follows again, when a grid is mounted. */
+export function followLiveShareOwner(grantId: string): void {
+  followHandlers.get(grantId)?.();
+}
+
 /** The view closed: its layout and follow state go. */
 export function disposeLiveShareFollow(grantId: string): void {
   applied.delete(grantId);

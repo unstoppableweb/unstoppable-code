@@ -23,12 +23,18 @@ import {
   CORE_CLIENT_LEASE_EVICTED,
   CORE_ERROR_REFERENCE_CAPABILITY,
   WORKER_GIT_BRANCH_LIST_CANCEL,
+  CORE_CATALOG_ENTRY_IMPORT_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
+  CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   CORE_SUMMARY_REGENERATE_CANCEL,
   CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
   CORE_WORKSPACE_ITEM_IMPORT_CANCEL,
   CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL,
   CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
+  CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL,
+  CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   CoreClientLeaseEvictedSchema,
@@ -643,7 +649,13 @@ class ClientSession {
                 : method === 'core.worktree.summary.refresh' &&
                     this.accepted?.manifest.has('operations', method)
                   ? CORE_WORKTREE_SUMMARY_REFRESH_CANCEL
-                  : undefined;
+                  : method === 'core.pullRequest.commitMessages.generate' &&
+                      this.accepted?.manifest.has('operations', method)
+                    ? CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL
+                    : method === 'core.worktree.branchNaming.run' &&
+                        this.accepted?.manifest.has('operations', method)
+                      ? CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
+                      : undefined;
         if (!draining && drainCancel !== undefined) {
           void this.sendCancel(drainCancel, id).catch((failure: unknown) =>
             this.failClosed(toCanopyClientError(failure)),
@@ -657,7 +669,8 @@ class ClientSession {
             if (
               drainCancel === CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL ||
               drainCancel === CORE_SUMMARY_REGENERATE_CANCEL ||
-              drainCancel === CORE_WORKTREE_SUMMARY_REFRESH_CANCEL
+              drainCancel === CORE_WORKTREE_SUMMARY_REFRESH_CANCEL ||
+              drainCancel === CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
             )
               unacknowledged = new CanopyOutcomeUnknownError();
             this.pending.set(id, {
@@ -701,6 +714,34 @@ class ClientSession {
           void this.sendCancel(CORE_WORKSPACE_ITEM_IMPORT_CANCEL, id).catch(
             () => undefined,
           );
+        // CAN-9911: abort an in-flight collection entry import on the daemon so
+        // pending downloads stop before writing to disk.
+        if (
+          !draining &&
+          method === 'core.catalog.entry.import' &&
+          this.accepted?.manifest.has('operations', method)
+        )
+          void this.sendCancel(CORE_CATALOG_ENTRY_IMPORT_CANCEL, id).catch(
+            () => undefined,
+          );
+        // CAN-9912: an abandoned discovery is told to stop its provider. A
+        // read has nothing to drain, so the call settles now; a lost cancel
+        // never fails the connection (the core's own timeout bounds it).
+        // CAN-10598: so is a gateway re-probe, which then never sends the key.
+        const discoveryCancel =
+          method === 'core.workspace.homeEnvironment.discover'
+            ? CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
+            : method === 'core.workspace.worktreeEnvironment.discover'
+              ? CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
+              : method === 'core.integration.modelGateway.credential.probe'
+                ? CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL
+                : undefined;
+        if (
+          !draining &&
+          discoveryCancel !== undefined &&
+          this.accepted?.manifest.has('operations', method)
+        )
+          void this.sendCancel(discoveryCancel, id).catch(() => undefined);
         // Expired or not opted in: a late answer is retired as abandoned.
         this.pending.delete(id);
         this.rememberAbandoned(id);
@@ -1066,11 +1107,17 @@ class ClientSession {
   private async sendCancel(
     method:
       | typeof WORKER_GIT_BRANCH_LIST_CANCEL
+      | typeof CORE_CATALOG_ENTRY_IMPORT_CANCEL
       | typeof CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL
       | typeof CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL
       | typeof CORE_WORKSPACE_ITEM_IMPORT_CANCEL
       | typeof CORE_SUMMARY_REGENERATE_CANCEL
-      | typeof CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
+      | typeof CORE_WORKTREE_SUMMARY_REFRESH_CANCEL
+      | typeof CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL
+      | typeof CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
+      | typeof CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
+      | typeof CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
+      | typeof CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
     requestId: number,
   ): Promise<void> {
     await this.connection.send({

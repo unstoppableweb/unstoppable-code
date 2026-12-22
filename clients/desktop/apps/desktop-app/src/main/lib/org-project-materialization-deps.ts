@@ -43,7 +43,8 @@ import {
 import { recordOrganizationPrivateMemory } from './workspace-private-memory';
 import {
   buildWorkspaceId,
-  findOrCreateSingleRepoWorkspaceForRepo,
+  createBoundMultiRepoSetupWorkspace,
+  createBoundSingleRepoWorkspace,
 } from './workspace-service';
 import { createWorkspace } from './workspace-creation';
 import { multiRepoSetupManifest } from './org-project-multi-repo';
@@ -217,12 +218,10 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
         }),
     },
     workspace: {
+      // core-daemon decides and commits a setup's bound workspaces
+      // (`core.workspace.bound.create`, CAN-9907 L0 D1).
       createBoundMultiRepoWorkspace: async (input): Promise<void> => {
-        await createWorkspace({
-          source: 'org-shared-multi-repo-setup',
-          idempotencyKey: `org-shared-setup:${input.owner.instanceId}:${input.owner.bindingGeneration}`,
-          variant: { kind: 'bound-multi-repo', ...input },
-        });
+        await createBoundMultiRepoSetupWorkspace(input);
       },
       // A new organization copy (CAN-4856) runs inside the fork's own W5
       // boundary, so it takes the fork's commit and no key of its own: a
@@ -261,7 +260,9 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
         owner,
         preferredName,
       ): Promise<void> => {
-        await findOrCreateSingleRepoWorkspaceForRepo(path, preferredName, {
+        await createBoundSingleRepoWorkspace({
+          repoPath: path,
+          ...(preferredName !== undefined && { preferredName }),
           owner,
           localWorkspaceId,
         });

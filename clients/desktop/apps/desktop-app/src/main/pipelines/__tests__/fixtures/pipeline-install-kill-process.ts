@@ -22,7 +22,7 @@ import {
   beginPipelineInstallIntent,
   recoverInterruptedPipelineInstalls,
 } from '../../pipeline-install-intents';
-import { upsertPipelinePackageInstall } from '../../pipeline-package-install-store';
+import { upsertPipelinePackageInstall } from '../../../__tests__/helpers/package-install-writer';
 import {
   daemonDefinitionStore,
   registerDaemonStoreDefinitionRoute,

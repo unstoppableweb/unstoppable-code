@@ -1,5 +1,3 @@
-import { mkdir, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import {
   APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -13,17 +11,27 @@ import {
   type ResumeQueueEntry,
   type UsageLimitedChatGroup,
   type UsageLimitedChatItem,
-  type UsageLimitedChatsFile,
   type UsageLimitedChatTarget,
 } from '@canopy/desktop-shared/types';
-import { getAttentionTracker } from '../services/attention-tracker';
-import { getUsageLimitedChatsFilePath } from './paths';
-import { isRecord } from './type-guards';
-import { writeFileAtomically } from './atomic-file';
 import {
-  worktreeIdForSavedReference,
-  worktreeSavedReferences,
-} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+  CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS as OPERATIONS,
+  CORE_AGENT_USAGE_LIMIT_MAX_LABEL,
+  type CoreAgentUsageLimitEntry,
+} from '@canopy/protocol/canopy-core';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { getAttentionTracker } from '../services/attention-tracker';
+import { sendUsageLimitedChatsCall } from '../canopy-runtime/daemon-usage-limited-chats-route';
+
+/*
+ * The usage-limited chats registry (CAN-9909). Core-daemon is the single
+ * writer of `<data>/usage-limited-chats.json` and its resume authorization
+ * side files on macOS, Linux and Windows; this module keeps the registry's
+ * API for Electron main's callers and sends every read and write to the
+ * daemon (`core.agent.usageLimit.*`), never touching the files. While the
+ * daemon is down a call fails closed: a strict read or a claim rejects, and
+ * the fire-and-forget record and clear log the failure and save nothing.
+ * The attention marker and the usage-limit listeners stay here, in main.
+ */
 
 const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
   APP_ADVISOR_PROJECT_ID,
@@ -44,27 +52,6 @@ function currentWorktreeId(target: UsageLimitedChatTarget): string {
   return !hasWorktreeChatIdentity(target)
     ? target.worktreeId
     : worktreeIdForSavedReference(target.projectId, target.worktreeId);
-}
-
-function targetReferences(
-  target: UsageLimitedChatTarget,
-): UsageLimitedChatTarget[] {
-  if (!hasWorktreeChatIdentity(target)) return [target];
-  const worktreeId = currentWorktreeId(target);
-  return worktreeSavedReferences(target.projectId, worktreeId).map(
-    (savedWorktreeId) => ({ ...target, worktreeId: savedWorktreeId }),
-  );
-}
-
-function sameTarget(
-  a: UsageLimitedChatTarget,
-  b: UsageLimitedChatTarget,
-): boolean {
-  return (
-    a.projectId === b.projectId &&
-    currentWorktreeId(a) === currentWorktreeId(b) &&
-    a.chatId === b.chatId
-  );
 }
 
 /**
@@ -98,10 +85,6 @@ function formatUsageLimitResetDetail(resetsAt: number): string | undefined {
   return `resets ${label}`;
 }
 
-function targetKey(target: UsageLimitedChatTarget): string {
-  return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
-}
-
 function currentTargetKey(target: UsageLimitedChatTarget): string {
   return `${target.projectId}/${currentWorktreeId(target)}/${target.chatId}`;
 }
@@ -120,139 +103,93 @@ function displayWorkspaceType(
     : (entry.workspaceType ?? 'single-repo');
 }
 
-function normalizeEntry(value: unknown): UsageLimitedChatEntry | null {
-  if (!isRecord(value)) return null;
-  const { projectId, worktreeId, chatId, provider } = value;
-  if (
-    typeof projectId !== 'string' ||
-    typeof worktreeId !== 'string' ||
-    typeof chatId !== 'string' ||
-    (provider !== 'claude' &&
-      provider !== 'codex' &&
-      provider !== 'ollama' &&
-      provider !== 'cursor')
-  ) {
-    return null;
-  }
-  const workspaceType =
-    value.workspaceType === 'single-repo' ||
-    value.workspaceType === 'multi-repo' ||
-    value.workspaceType === 'cowork'
-      ? value.workspaceType
-      : undefined;
-  const resumeReason =
-    value.resumeReason === 'provider_sign_in'
-      ? 'provider_sign_in'
-      : value.resumeReason === 'app_shutdown'
-        ? 'app_shutdown'
-        : value.resumeReason === 'authentication'
-          ? 'authentication'
-          : 'usage_limit';
+function wireTarget(target: UsageLimitedChatTarget): UsageLimitedChatTarget {
   return {
-    projectId,
-    worktreeId,
-    chatId,
-    provider,
-    ...(typeof value.interruptedUserMessageId === 'string' &&
-    value.interruptedUserMessageId
-      ? { interruptedUserMessageId: value.interruptedUserMessageId }
-      : {}),
-    detectedAt: typeof value.detectedAt === 'number' ? value.detectedAt : 0,
-    ...(typeof value.usageResumeAccountEmail === 'string'
-      ? { usageResumeAccountEmail: value.usageResumeAccountEmail }
-      : {}),
-    ...(typeof value.resetsAt === 'number' ? { resetsAt: value.resetsAt } : {}),
-    resumeReason,
-    ...(value.accountProxyAutoResumeSuppressed === true
-      ? { accountProxyAutoResumeSuppressed: true }
-      : {}),
-    ...(typeof value.usageResumeAutoArmedAt === 'number'
-      ? { usageResumeAutoArmedAt: value.usageResumeAutoArmedAt }
-      : {}),
-    ...(typeof value.accountProxyConnectionId === 'string' &&
-    value.accountProxyConnectionId
-      ? { accountProxyConnectionId: value.accountProxyConnectionId }
-      : {}),
-    ...(typeof value.authenticationAttemptId === 'string'
-      ? { authenticationAttemptId: value.authenticationAttemptId }
-      : {}),
-    workspaceName:
-      typeof value.workspaceName === 'string' ? value.workspaceName : '',
-    chatTitle: typeof value.chatTitle === 'string' ? value.chatTitle : '',
-    ...(workspaceType ? { workspaceType } : {}),
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
   };
 }
 
-async function readStoredUsageLimitedChats(
+/** The entry's stored fields, display labels cut to the wire bound. */
+function wireEntry(entry: UsageLimitedChatEntry): CoreAgentUsageLimitEntry {
+  return {
+    projectId: entry.projectId,
+    worktreeId: entry.worktreeId,
+    chatId: entry.chatId,
+    provider: entry.provider,
+    // Empty is no ID, as the stored entry reads it.
+    ...(entry.interruptedUserMessageId && {
+      interruptedUserMessageId: entry.interruptedUserMessageId,
+    }),
+    detectedAt: entry.detectedAt,
+    ...(entry.usageResumeAccountEmail !== undefined && {
+      usageResumeAccountEmail: entry.usageResumeAccountEmail,
+    }),
+    ...(entry.resetsAt !== undefined && { resetsAt: entry.resetsAt }),
+    ...(entry.resumeReason !== undefined && {
+      resumeReason: entry.resumeReason,
+    }),
+    ...(entry.accountProxyAutoResumeSuppressed === true && {
+      accountProxyAutoResumeSuppressed: true,
+    }),
+    ...(entry.usageResumeAutoArmedAt !== undefined && {
+      usageResumeAutoArmedAt: entry.usageResumeAutoArmedAt,
+    }),
+    // Empty is no ID, as the stored entry reads it.
+    ...(entry.accountProxyConnectionId && {
+      accountProxyConnectionId: entry.accountProxyConnectionId,
+    }),
+    ...(entry.authenticationAttemptId !== undefined && {
+      authenticationAttemptId: entry.authenticationAttemptId,
+    }),
+    workspaceName: entry.workspaceName.slice(
+      0,
+      CORE_AGENT_USAGE_LIMIT_MAX_LABEL,
+    ),
+    chatTitle: entry.chatTitle.slice(0, CORE_AGENT_USAGE_LIMIT_MAX_LABEL),
+    ...(entry.workspaceType !== undefined && {
+      workspaceType: entry.workspaceType,
+    }),
+  };
+}
+
+function logFailure(error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.error('Failed to persist usage-limited chats registry:', error);
+}
+
+/**
+ * Return live IDs for callers while leaving the saved owner ID untouched. A
+ * strict read rejects when the registry can't be read; otherwise an
+ * unreadable registry, or a daemon that is down, reads as empty.
+ */
+export async function readUsageLimitedChats(
   strict = false,
 ): Promise<UsageLimitedChatEntry[]> {
   try {
-    const raw = await readFile(getUsageLimitedChatsFilePath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !Array.isArray(parsed.entries)) return [];
-    return parsed.entries
-      .map(normalizeEntry)
-      .filter((e): e is UsageLimitedChatEntry => e !== null);
+    const { entries } = OPERATIONS['core.agent.usageLimit.list'].result.parse(
+      await sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.list',
+        params: {},
+      }),
+    );
+    return entries;
   } catch (error) {
-    if (
-      strict &&
-      !(
-        error &&
-        typeof error === 'object' &&
-        'code' in error &&
-        error.code === 'ENOENT'
-      )
-    )
-      throw error;
+    if (strict) throw error;
     return [];
   }
 }
 
-/** Return live IDs for callers while leaving the saved owner ID untouched. */
-export async function readUsageLimitedChats(
-  strict = false,
-): Promise<UsageLimitedChatEntry[]> {
-  const entries = await readStoredUsageLimitedChats(strict);
-  return entries.map((entry) => ({
-    ...entry,
-    worktreeId: currentWorktreeId(entry),
-  }));
-}
-
-// Serialize writes so concurrent detection/clear calls do not clobber the file.
-// Callers (recordUsageLimitedChat/clearUsageLimitedChat) are invoked
-// fire-and-forget (`void ...`) from session code, so the promise returned here
-// must never reject — a failed write is logged and swallowed instead of
-// poisoning the chain, so subsequent writes keep running.
-let writeChain: Promise<void> = Promise.resolve();
-function enqueueWrite(
-  mutate: (entries: UsageLimitedChatEntry[]) => UsageLimitedChatEntry[],
-  strict = false,
-): Promise<void> {
-  const attempt = async (): Promise<void> => {
-    const current = await readStoredUsageLimitedChats(strict);
-    const next: UsageLimitedChatsFile = {
-      version: 1,
-      entries: mutate(current),
-    };
-    const filePath = getUsageLimitedChatsFilePath();
-    await mkdir(dirname(filePath), { recursive: true });
-    // CAN-10174 rule D: always replaced whole, so a read outside this chain
-    // sees the old file or the new one, never a partial one.
-    await writeFileAtomically(filePath, JSON.stringify(next, null, 2), {
-      encoding: 'utf8',
-    });
-  };
-  // Run `attempt` regardless of whether the prior write succeeded or failed,
-  // then catch so `writeChain` (and the promise returned to the caller) is
-  // always a resolved promise.
-  const pending = writeChain.then(attempt, attempt);
-  const next = pending.catch((error: unknown) => {
-    // eslint-disable-next-line no-console
-    console.error('Failed to persist usage-limited chats registry:', error);
-  });
-  writeChain = next;
-  return strict ? pending : next;
+// Every write, claim and grant call starts only after the one before it has
+// answered, in call order, as the in-process write chain kept them before
+// CAN-9909: a clear issued after a record never reaches the daemon first,
+// and a revoke never overtakes the grant it cancels. Reads go on their own.
+let mutationTail: Promise<unknown> = Promise.resolve();
+function inOrder<T>(send: () => Promise<T>): Promise<T> {
+  const pending = mutationTail.then(send, send);
+  mutationTail = pending.catch(() => undefined);
+  return pending;
 }
 
 const usageLimitRecordedListeners = new Set<
@@ -262,6 +199,8 @@ const usageLimitRecordedListeners = new Set<
 /**
  * CAN-10174: told after each usage-limit record's write settles. A listener
  * runs synchronously and must not await, so it never holds the record back.
+ * Every record goes through this module, so main tells its listeners once
+ * core-daemon has answered the record.
  */
 export function subscribeUsageLimitRecorded(
   listener: (target: UsageLimitedChatTarget) => void,
@@ -272,42 +211,33 @@ export function subscribeUsageLimitRecorded(
   };
 }
 
-function sameInterruption(
-  entry: UsageLimitedChatEntry,
-  target: UsageLimitedChatTarget,
-  interruption: { detectedAt: number; userMessageId?: string },
-): boolean {
-  return (
-    sameTarget(entry, target) &&
-    entry.detectedAt === interruption.detectedAt &&
-    entry.interruptedUserMessageId === interruption.userMessageId
-  );
-}
-
 /**
  * CAN-10174 rule B: claims this exact interruption for its Bot's setting,
- * decided from the stored file inside the write chain. True only for the one
- * claim that stamped it; a stamped, newer or missing interruption is false.
- * Rejects when the claim could not be saved.
+ * decided by core-daemon from the stored file inside its write chain. True
+ * only for the one claim that stamped it; a stamped, newer or missing
+ * interruption is false. Rejects when the claim could not be saved.
  */
 export async function claimUsageResumeAutoArm(
   target: UsageLimitedChatTarget,
   interruption: { detectedAt: number; userMessageId: string },
   armedAt: number,
 ): Promise<boolean> {
-  let claimed = false;
-  await enqueueWrite(
-    (entries) =>
-      entries.map((entry) => {
-        if (
-          !sameInterruption(entry, target, interruption) ||
-          entry.usageResumeAutoArmedAt !== undefined
-        )
-          return entry;
-        claimed = true;
-        return { ...entry, usageResumeAutoArmedAt: armedAt };
+  const { claimed } = OPERATIONS[
+    'core.agent.usageLimit.claimAutoArm'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.claimAutoArm',
+        params: {
+          target: wireTarget(target),
+          interruption: {
+            detectedAt: interruption.detectedAt,
+            userMessageId: interruption.userMessageId,
+          },
+          armedAt,
+        },
       }),
-    true,
+    ),
   );
   return claimed;
 }
@@ -322,19 +252,19 @@ export async function releaseUsageResumeAutoArm(
   target: UsageLimitedChatTarget,
   interruption: { detectedAt: number; userMessageId: string },
 ): Promise<void> {
-  await enqueueWrite(
-    (entries) =>
-      entries.map((entry) => {
-        if (
-          !sameInterruption(entry, target, interruption) ||
-          entry.usageResumeAutoArmedAt === undefined
-        )
-          return entry;
-        const released = { ...entry };
-        delete released.usageResumeAutoArmedAt;
-        return released;
+  OPERATIONS['core.agent.usageLimit.releaseAutoArm'].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.releaseAutoArm',
+        params: {
+          target: wireTarget(target),
+          interruption: {
+            detectedAt: interruption.detectedAt,
+            userMessageId: interruption.userMessageId,
+          },
+        },
       }),
-    true,
+    ),
   );
 }
 
@@ -345,21 +275,20 @@ export async function recordUsageLimitedChat(
     ...entry,
     worktreeId: currentWorktreeId(entry),
   };
-  await enqueueWrite((entries) => {
-    // The same interruption recorded again keeps its claim (rule B).
-    const claim = entries.find((e) =>
-      sameInterruption(e, currentEntry, {
-        detectedAt: currentEntry.detectedAt,
-        userMessageId: currentEntry.interruptedUserMessageId,
-      }),
-    )?.usageResumeAutoArmedAt;
-    return [
-      ...entries.filter((e) => !sameTarget(e, currentEntry)),
-      claim === undefined
-        ? currentEntry
-        : { ...currentEntry, usageResumeAutoArmedAt: claim },
-    ];
-  });
+  // Callers record fire-and-forget (`void ...`): a failed save is logged,
+  // never a rejection.
+  try {
+    OPERATIONS['core.agent.usageLimit.record'].result.parse(
+      await inOrder(() =>
+        sendUsageLimitedChatsCall({
+          operation: 'core.agent.usageLimit.record',
+          params: { entry: wireEntry(currentEntry) },
+        }),
+      ),
+    );
+  } catch (error) {
+    logFailure(error);
+  }
   if (!currentEntry.resumeReason || currentEntry.resumeReason === 'usage_limit')
     for (const listener of usageLimitRecordedListeners) {
       try {
@@ -401,39 +330,6 @@ export type InterruptedChatRecord = UsageLimitedChatEntry & {
   turnStartedAt?: number;
 };
 
-function storedEntry(record: InterruptedChatRecord): UsageLimitedChatEntry {
-  const entry = { ...record };
-  delete entry.turnStartedAt;
-  return entry;
-}
-
-/**
- * A later shutdown record for a stored shutdown entry's chat that knows a
- * turn other than the entry's own.
- */
-function laterShutdownTurn(
-  existing: UsageLimitedChatEntry,
-  incoming: InterruptedChatRecord[],
-): InterruptedChatRecord | undefined {
-  if (existing.resumeReason !== 'app_shutdown') return undefined;
-  return incoming.find(
-    (entry) =>
-      entry.resumeReason === 'app_shutdown' &&
-      entry.interruptedUserMessageId &&
-      entry.interruptedUserMessageId !== existing.interruptedUserMessageId &&
-      sameTarget(existing, entry),
-  );
-}
-
-function startedAfter(
-  record: InterruptedChatRecord,
-  detectedAt: number,
-): boolean {
-  return (
-    record.turnStartedAt !== undefined && record.turnStartedAt > detectedAt
-  );
-}
-
 /**
  * Shutdown must await durable recovery writes; preserve existing usage/auth
  * reasons. A later shutdown record whose turn is known to have started after
@@ -441,55 +337,26 @@ function startedAfter(
  * to it, even when the entry has its own turn. Otherwise a stored shutdown
  * entry without its turn takes the record's turn, and one with a turn keeps
  * it. Other reasons never take another record's turn: it could belong to a
- * later interruption.
+ * later interruption. Core-daemon decides it inside its write chain.
  */
 export async function recordInterruptedChats(
   entries: readonly InterruptedChatRecord[],
 ): Promise<void> {
-  const currentEntries = entries.map((entry) => ({
-    ...entry,
-    worktreeId: currentWorktreeId(entry),
-  }));
-  const uniqueEntries = Array.from(
-    new Map(currentEntries.map((entry) => [targetKey(entry), entry])).values(),
+  OPERATIONS['core.agent.usageLimit.recordInterrupted'].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.recordInterrupted',
+        params: {
+          entries: entries.map((entry) => ({
+            ...wireEntry(entry),
+            ...(entry.turnStartedAt !== undefined && {
+              turnStartedAt: entry.turnStartedAt,
+            }),
+          })),
+        },
+      }),
+    ),
   );
-  await enqueueWrite((current) => {
-    const kept: UsageLimitedChatEntry[] = [];
-    const superseded = new Set<UsageLimitedChatEntry>();
-    for (const existing of current) {
-      if (
-        uniqueEntries.some(
-          (entry) =>
-            entry.resumeReason === 'provider_sign_in' &&
-            sameTarget(existing, entry),
-        )
-      )
-        continue;
-      const turn = laterShutdownTurn(existing, uniqueEntries);
-      if (!turn) kept.push(existing);
-      else if (startedAfter(turn, existing.detectedAt))
-        superseded.add(existing);
-      else if (existing.interruptedUserMessageId) kept.push(existing);
-      else
-        kept.push({
-          ...existing,
-          interruptedUserMessageId: turn.interruptedUserMessageId,
-        });
-    }
-    return [
-      ...kept,
-      ...uniqueEntries
-        .filter(
-          (entry) =>
-            entry.resumeReason === 'provider_sign_in' ||
-            !current.some(
-              (existing) =>
-                !superseded.has(existing) && sameTarget(existing, entry),
-            ),
-        )
-        .map(storedEntry),
-    ];
-  }, true);
 }
 
 /**
@@ -523,7 +390,10 @@ export async function hasShutdownRecordForTurn(
 export async function suppressDismissedAccountProxyRecovery(
   attempts: ResumeQueueEntry[],
 ): Promise<void> {
-  const dismissed = new Set<string>();
+  const interruptions: {
+    target: UsageLimitedChatTarget;
+    interruptionId: string;
+  }[] = [];
   for (const entry of attempts) {
     if (
       !entry.accountProxyConnectionId ||
@@ -533,19 +403,19 @@ export async function suppressDismissedAccountProxyRecovery(
         entry.status !== 'skipped')
     )
       continue;
-    for (const reference of targetReferences(entry.target))
-      dismissed.add(`${targetKey(reference)}:${entry.interruptionId}`);
+    interruptions.push({
+      target: wireTarget(entry.target),
+      interruptionId: entry.interruptionId,
+    });
   }
-  if (!dismissed.size) return;
-  await enqueueWrite(
-    (entries) =>
-      entries.map((entry) => {
-        const keys = targetReferences(entry).map(targetKey);
-        return keys.some((key) => dismissed.has(`${key}:${entry.detectedAt}`))
-          ? { ...entry, accountProxyAutoResumeSuppressed: true }
-          : entry;
+  if (!interruptions.length) return;
+  OPERATIONS['core.agent.usageLimit.suppressAccountProxyRecovery'].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.suppressAccountProxyRecovery',
+        params: { interruptions },
       }),
-    true,
+    ),
   );
 }
 
@@ -570,14 +440,13 @@ export async function clearAuthenticationInterruptedChat(
   target: UsageLimitedChatTarget,
   attemptId: string,
 ): Promise<void> {
-  await enqueueWrite(
-    (entries) =>
-      entries.filter(
-        (entry) =>
-          !sameTarget(entry, target) ||
-          entry.authenticationAttemptId !== attemptId,
-      ),
-    true,
+  OPERATIONS['core.agent.usageLimit.clearAuthentication'].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.clearAuthentication',
+        params: { target: wireTarget(target), attemptId },
+      }),
+    ),
   );
 }
 
@@ -585,26 +454,30 @@ export async function clearUsageLimitedChat(
   target: UsageLimitedChatTarget,
   options?: ClearUsageLimitedChatOptions,
 ): Promise<void> {
-  const cutoff = options?.onlyIfDetectedBefore;
-  const exact = options?.onlyIfDetectedAt;
   let preservedNewerRecord = false;
-  await enqueueWrite((entries) =>
-    entries.filter((e) => {
-      if (!sameTarget(e, target)) return true;
-      if (exact !== undefined) {
-        const keep = e.detectedAt !== exact;
-        if (keep) preservedNewerRecord = true;
-        return keep;
-      }
-      // Keep a record the dispatched turn itself produced. `>=` rather than
-      // `>` because `Date.now()` has millisecond resolution: a record written
-      // in the same millisecond we started the dispatch is ambiguous, and
-      // keeping a resumable chat is the safe side of that ambiguity.
-      const keep = cutoff !== undefined && e.detectedAt >= cutoff;
-      if (keep) preservedNewerRecord = true;
-      return keep;
-    }),
-  );
+  // Like the record, a failed clear is logged, never a rejection.
+  try {
+    ({ preservedNewerRecord } = OPERATIONS[
+      'core.agent.usageLimit.clear'
+    ].result.parse(
+      await inOrder(() =>
+        sendUsageLimitedChatsCall({
+          operation: 'core.agent.usageLimit.clear',
+          params: {
+            target: wireTarget(target),
+            ...(options?.onlyIfDetectedBefore !== undefined && {
+              onlyIfDetectedBefore: options.onlyIfDetectedBefore,
+            }),
+            ...(options?.onlyIfDetectedAt !== undefined && {
+              onlyIfDetectedAt: options.onlyIfDetectedAt,
+            }),
+          },
+        }),
+      ),
+    ));
+  } catch (error) {
+    logFailure(error);
+  }
   // A preserved record means the chat is usage-limited again right now, so its
   // attention marker belongs to that new block, not to the one we just
   // finished resuming — dropping it here would leave a blocked chat unbadged.
@@ -617,231 +490,87 @@ export async function clearUsageLimitedChat(
   );
 }
 
-interface CodexAuthenticationGrant {
-  attemptId: string;
-  authFingerprint: string;
-  verifiedAt: number;
-}
-
-const MAX_CODEX_AUTHENTICATION_GRANTS = 32;
-let authenticationGrantWriteChain: Promise<void> = Promise.resolve();
-
-function authenticationGrantsPath(): string {
-  return `${getUsageLimitedChatsFilePath()}.authentication-grants.json`;
-}
-
-async function readCodexAuthenticationGrants(): Promise<
-  CodexAuthenticationGrant[]
-> {
-  try {
-    const parsed: unknown = JSON.parse(
-      await readFile(authenticationGrantsPath(), 'utf8'),
-    );
-    if (!isRecord(parsed) || !Array.isArray(parsed.grants)) return [];
-    return parsed.grants.filter(
-      (grant): grant is CodexAuthenticationGrant =>
-        isRecord(grant) &&
-        typeof grant.attemptId === 'string' &&
-        typeof grant.authFingerprint === 'string' &&
-        typeof grant.verifiedAt === 'number',
-    );
-  } catch (error) {
-    if (
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    )
-      return [];
-    throw error;
-  }
-}
-
 export async function recordCodexAuthenticationGrant(
   attemptId: string,
   authFingerprint: string,
 ): Promise<void> {
-  const writeGrant = async (): Promise<void> => {
-    const current = await readCodexAuthenticationGrants();
-    const grants = [
-      ...current.filter((grant) => grant.attemptId !== attemptId),
-      { attemptId, authFingerprint, verifiedAt: Date.now() },
-    ].slice(-MAX_CODEX_AUTHENTICATION_GRANTS);
-    const filePath = authenticationGrantsPath();
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFileAtomically(
-      filePath,
-      JSON.stringify({ version: 1, grants }, null, 2),
-      { encoding: 'utf8' },
-    );
-  };
-  const pending = authenticationGrantWriteChain.then(writeGrant, writeGrant);
-  authenticationGrantWriteChain = pending.catch(() => undefined);
-  await pending;
+  OPERATIONS[
+    'core.agent.usageLimit.recordCodexAuthenticationGrant'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.recordCodexAuthenticationGrant',
+        params: { attemptId, authFingerprint },
+      }),
+    ),
+  );
 }
 
 /** Serialized after any in-flight grant write so cancellation cannot leave it behind. */
 export async function revokeCodexAuthenticationGrant(
   attemptId: string,
 ): Promise<void> {
-  const revoke = async (): Promise<void> => {
-    const current = await readCodexAuthenticationGrants();
-    const grants = current.filter((grant) => grant.attemptId !== attemptId);
-    if (grants.length === current.length) return;
-    const filePath = authenticationGrantsPath();
-    await writeFileAtomically(
-      filePath,
-      JSON.stringify({ version: 1, grants }, null, 2),
-      { encoding: 'utf8' },
-    );
-  };
-  const pending = authenticationGrantWriteChain.then(revoke, revoke);
-  authenticationGrantWriteChain = pending.catch(() => undefined);
-  await pending;
+  OPERATIONS[
+    'core.agent.usageLimit.revokeCodexAuthenticationGrant'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.revokeCodexAuthenticationGrant',
+        params: { attemptId },
+      }),
+    ),
+  );
 }
 
 export async function hasCodexAuthenticationGrant(
   attemptId: string,
   authFingerprint: string,
 ): Promise<boolean> {
-  await authenticationGrantWriteChain;
-  return (await readCodexAuthenticationGrants()).some(
-    (grant) =>
-      grant.attemptId === attemptId &&
-      grant.authFingerprint === authFingerprint,
+  const { granted } = OPERATIONS[
+    'core.agent.usageLimit.hasCodexAuthenticationGrant'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.hasCodexAuthenticationGrant',
+        params: { attemptId, authFingerprint },
+      }),
+    ),
   );
-}
-
-interface CodexAuthenticationResumeClaim {
-  key: string;
-  claimedAt: number;
-}
-
-const MAX_CODEX_AUTHENTICATION_RESUME_CLAIMS = 128;
-let authenticationResumeClaimWriteChain: Promise<void> = Promise.resolve();
-
-function authenticationResumeClaimsPath(): string {
-  return `${getUsageLimitedChatsFilePath()}.authentication-resume-claims.json`;
-}
-
-async function readCodexAuthenticationResumeClaims(): Promise<
-  CodexAuthenticationResumeClaim[]
-> {
-  try {
-    const parsed: unknown = JSON.parse(
-      await readFile(authenticationResumeClaimsPath(), 'utf8'),
-    );
-    if (!isRecord(parsed) || !Array.isArray(parsed.claims)) return [];
-    return parsed.claims.filter(
-      (claim): claim is CodexAuthenticationResumeClaim =>
-        isRecord(claim) &&
-        typeof claim.key === 'string' &&
-        typeof claim.claimedAt === 'number',
-    );
-  } catch (error) {
-    if (
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    )
-      return [];
-    throw error;
-  }
+  return granted;
 }
 
 export async function claimCodexAuthenticationResume(
   key: string,
   equivalentKeys: readonly string[] = [key],
 ): Promise<boolean> {
-  const equivalent = new Set(
-    [key, ...equivalentKeys].flatMap(authenticationResumeClaimReferences),
+  const { claimed } = OPERATIONS[
+    'core.agent.usageLimit.claimCodexAuthenticationResume'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.claimCodexAuthenticationResume',
+        params: { key, equivalentKeys: [...equivalentKeys] },
+      }),
+    ),
   );
-  let claimed = false;
-  const writeClaim = async (): Promise<void> => {
-    const current = await readCodexAuthenticationResumeClaims();
-    if (current.some((claim) => equivalent.has(claim.key))) return;
-    claimed = true;
-    const claims = [...current, { key, claimedAt: Date.now() }].slice(
-      -MAX_CODEX_AUTHENTICATION_RESUME_CLAIMS,
-    );
-    const filePath = authenticationResumeClaimsPath();
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFileAtomically(
-      filePath,
-      JSON.stringify({ version: 1, claims }, null, 2),
-      { encoding: 'utf8' },
-    );
-  };
-  const pending = authenticationResumeClaimWriteChain.then(
-    writeClaim,
-    writeClaim,
-  );
-  authenticationResumeClaimWriteChain = pending.catch(() => undefined);
-  await pending;
   return claimed;
 }
 
 export async function clearCodexAuthenticationResumeClaim(
   key: string | readonly string[],
 ): Promise<void> {
-  const keys = new Set(
-    (typeof key === 'string' ? [key] : key).flatMap(
-      authenticationResumeClaimReferences,
+  const keys = typeof key === 'string' ? [key] : [...key];
+  if (!keys.length) return;
+  OPERATIONS[
+    'core.agent.usageLimit.clearCodexAuthenticationResumeClaim'
+  ].result.parse(
+    await inOrder(() =>
+      sendUsageLimitedChatsCall({
+        operation: 'core.agent.usageLimit.clearCodexAuthenticationResumeClaim',
+        params: { keys },
+      }),
     ),
   );
-  const clearClaim = async (): Promise<void> => {
-    const current = await readCodexAuthenticationResumeClaims();
-    const claims = current.filter((claim) => !keys.has(claim.key));
-    if (claims.length === current.length) return;
-    const filePath = authenticationResumeClaimsPath();
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFileAtomically(
-      filePath,
-      JSON.stringify({ version: 1, claims }, null, 2),
-      { encoding: 'utf8' },
-    );
-  };
-  const pending = authenticationResumeClaimWriteChain.then(
-    clearClaim,
-    clearClaim,
-  );
-  authenticationResumeClaimWriteChain = pending.catch(() => undefined);
-  await pending;
-}
-
-function authenticationResumeClaimReferences(key: string): string[] {
-  const references = new Set([key]);
-  let value: unknown;
-  try {
-    value = JSON.parse(key);
-  } catch {
-    return Array.from(references);
-  }
-  if (!Array.isArray(value) || value.length !== 2)
-    return Array.from(references);
-  const attemptId: unknown = value[0];
-  const savedTarget: unknown = value[1];
-  if (!isRecord(savedTarget)) return Array.from(references);
-  const { projectId, worktreeId, chatId } = savedTarget;
-  if (
-    typeof attemptId !== 'string' ||
-    typeof projectId !== 'string' ||
-    typeof worktreeId !== 'string' ||
-    typeof chatId !== 'string' ||
-    !hasWorktreeChatIdentity({ projectId, worktreeId, chatId })
-  )
-    return Array.from(references);
-  const currentWorktreeId = worktreeIdForSavedReference(projectId, worktreeId);
-  for (const reference of worktreeSavedReferences(
-    projectId,
-    currentWorktreeId,
-  )) {
-    references.add(
-      JSON.stringify([attemptId, { ...savedTarget, worktreeId: reference }]),
-    );
-  }
-  return Array.from(references);
 }
 
 export function buildUsageLimitedChatGroups(

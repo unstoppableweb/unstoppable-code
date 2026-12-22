@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  CORE_HOOK_QUEUE_CHAT_CONTROLS_REVISION as CHAT_CONTROLS,
   CORE_HOOK_QUEUE_HOOK_ACTION_REVISION as ACTIONS,
   CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_QUEUE_PLAN_REVISION as PLAN,
@@ -47,6 +48,10 @@ import {
   type HookQueueHost,
 } from './hook-queue';
 import {
+  HookQueueChatControls,
+  type HookQueueChatEditSync,
+} from './hook-queue-chat-controls';
+import {
   HookQueuePayloadStore,
   type HookQueueKind,
   type HookQueueSavedEntry,
@@ -87,13 +92,19 @@ export interface DaemonHookQueueOptions {
   readonly onError?: (error: unknown, context: string) => void;
 }
 
-type Step = 'resume' | 'reconcile' | 'cancel' | 'hookAction';
+type Step =
+  | 'resume'
+  | 'reconcile'
+  | 'cancel'
+  | 'hookAction'
+  | 'forceStart'
+  | 'syncChatEdit';
 type Build = (generation: number, cancel?: true) => CoreHookQueueHostRequest;
 interface Pending {
   readonly step: Step;
   readonly build: Build;
   readonly resolve: (answer: CoreHookQueueHostAnswer) => void;
-  /** A `hookAction` fails when its owner leaves; other steps wait for the next. */
+  /** An owner-scoped step (`hookAction`, `forceStart`, `syncChatEdit`) settles when its owner leaves; recovery steps wait for the next. */
   readonly reject?: (error: Error) => void;
   /** Emitted to some subscription; until then it waits in the outbox. */
   delivered: boolean;
@@ -108,8 +119,10 @@ interface Owner {
   readonly run: string;
   readonly clientInstanceId: string;
   readonly generation: number;
-  /** 2: launches `hookAction` steps; 3: terminals too; 4: gets the plan; 0: neither. */
+  /** 2: launches `hookAction` steps; 3: terminals too; 4: gets the plan; 5: queued chat controls; 0: none. */
   readonly revision: number;
+  /** Explicit opt-in to revision-5 queued chat controls when `revision < 5`. */
+  readonly chatControls: boolean;
   readonly emit: (item: CoreHookQueueHostRequest) => boolean;
 }
 
@@ -151,9 +164,14 @@ const ANSWERS: Record<Step, readonly CoreHookQueueHostAnswer['status'][]> = {
   reconcile: ['started', 'not_started', 'lost'],
   cancel: ['cancelled', 'cancel_refused'],
   hookAction: ['finished', 'invalidated', 'terminalOutput'],
+  forceStart: ['forced', 'force_failed'],
+  syncChatEdit: ['synced'],
 };
 const revisionFor = (kind: string): number =>
   kind === 'terminal' ? TERMINAL : ACTIONS;
+const supportsChatControls = (current: Owner | null): current is Owner =>
+  current !== null &&
+  (current.revision >= CHAT_CONTROLS || current.chatControls);
 
 function ownerUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
@@ -282,7 +300,7 @@ export function createDaemonHookQueue(
     operation: ref.operation,
   });
   const ask = (
-    step: Exclude<Step, 'hookAction'>,
+    step: 'resume' | 'reconcile' | 'cancel',
     kind: HookQueueKind,
     ref: HookQueueEntryRef,
     saved?: HookQueueSavedEntry & { wire: CoreHookQueuePayload },
@@ -473,6 +491,116 @@ export function createDaemonHookQueue(
       };
     },
   };
+  const askForceStart = (
+    ref: HookQueueEntryRef,
+    signal?: AbortSignal,
+  ): Promise<{ forced: boolean }> =>
+    new Promise((resolve, reject) => {
+      const current = owner;
+      if (!supportsChatControls(current)) return reject(ownerUnavailable());
+      if (signal?.aborted)
+        return reject(new Error('Forced hook chat start was cancelled.'));
+      const requestId = randomUUID();
+      const build: Build = (g) => ({
+        ...entry('chat', ref),
+        step: 'forceStart',
+        requestId,
+        generation: g,
+      });
+      const settle = (): void => {
+        pending.delete(requestId);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        settle();
+        reject(new Error('Forced hook chat start was cancelled.'));
+      };
+      const waiting: Pending = {
+        step: 'forceStart',
+        build,
+        resolve: (answer) => {
+          settle();
+          if (answer.status === 'forced') {
+            resolve({ forced: answer.forced });
+            return;
+          }
+          if (answer.status === 'force_failed') {
+            reject(
+              new CanopyOperationError({
+                kind: 'internal',
+                message: answer.message,
+                retry: { kind: 'never' },
+              }),
+            );
+            return;
+          }
+          reject(
+            new CanopyOperationError({
+              kind: 'internal',
+              message: 'Unexpected answer to forced hook chat start.',
+              retry: { kind: 'never' },
+            }),
+          );
+        },
+        reject: (error) => {
+          settle();
+          reject(error);
+        },
+        delivered: true,
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pending.set(requestId, waiting);
+      if (!current.emit(build(current.generation)))
+        waiting.reject?.(ownerUnavailable());
+    });
+
+  const askSyncChatEdit = (
+    ref: HookQueueEntryRef,
+    update: HookQueueChatEditSync,
+  ): Promise<{ applied: boolean }> =>
+    new Promise((resolve) => {
+      const current = owner;
+      // Without a revision-5 / chatControls owner attached, main did not
+      // receive the live launch projection update.
+      if (!supportsChatControls(current)) return resolve({ applied: false });
+      const requestId = randomUUID();
+      const build: Build = (g) => ({
+        ...entry('chat', ref),
+        step: 'syncChatEdit',
+        requestId,
+        generation: g,
+        revision: update.revision,
+        ...(update.interfaceMode !== undefined
+          ? { interfaceMode: update.interfaceMode }
+          : {}),
+      });
+      const finish = (applied: boolean): void => {
+        pending.delete(requestId);
+        resolve({ applied });
+      };
+      const waiting: Pending = {
+        step: 'syncChatEdit',
+        build,
+        resolve: (answer) =>
+          finish(answer.status === 'synced' ? answer.applied : false),
+        reject: () => finish(false),
+        delivered: true,
+      };
+      pending.set(requestId, waiting);
+      if (!current.emit(build(current.generation))) finish(false);
+    });
+
+  const chatControls = new HookQueueChatControls({
+    operations,
+    payloads,
+    queue,
+    checkoutDir: options.checkoutDir,
+    host: {
+      forceStart: askForceStart,
+      syncChatEdit: askSyncChatEdit,
+    },
+  });
+
   const queueOperation = async (
     kind: HookQueueKind,
     operationId: string,
@@ -573,7 +701,10 @@ export function createDaemonHookQueue(
               queueId: params.queueId,
               runOperationId: params.runOperationId,
               actionIndex: params.actionIndex,
-              scope: params.scope,
+              scope:
+                params.payload.kind === 'chat'
+                  ? { ...params.scope, chatId: params.payload.chat.chatId }
+                  : params.scope,
               payload: inner(params.payload),
             });
             return { admission };
@@ -581,28 +712,53 @@ export function createDaemonHookQueue(
         'core.initiatedWork.queue.edit': (params, context) =>
           translated(async () => {
             currentOwner(context);
-            const found = await queue.lookup(
-              'chat',
-              params.queueId,
-              params.runOperationId,
-              params.actionIndex,
-            );
-            const read = await payloads.read(params.queueId);
-            if (
-              found.status !== 'waiting' ||
-              read.status !== 'ok' ||
-              read.entry.kind !== 'chat' ||
-              params.revision < read.entry.revision ||
-              params.payload.identity.operationId !== params.runOperationId
-            )
-              throw refused('This queued hook chat can no longer be edited.');
-            await queue.saveEdit({
-              ...read.entry,
-              revision: params.revision,
-              savedAt: new Date().toISOString(),
-              payload: inner({ kind: 'chat', chat: params.payload }),
+            return queue.runSerialized(params.queueId, async () => {
+              const found = await queue.lookup(
+                'chat',
+                params.queueId,
+                params.runOperationId,
+                params.actionIndex,
+              );
+              const read = await payloads.read(params.queueId);
+              if (
+                found.status !== 'waiting' ||
+                read.status !== 'ok' ||
+                read.entry.kind !== 'chat' ||
+                params.revision < read.entry.revision ||
+                params.payload.identity.operationId !== params.runOperationId
+              )
+                throw refused('This queued hook chat can no longer be edited.');
+              await queue.saveEdit({
+                ...read.entry,
+                revision: params.revision,
+                savedAt: new Date().toISOString(),
+                payload: inner({ kind: 'chat', chat: params.payload }),
+              });
+              return { status: 'saved' as const };
             });
-            return { status: 'saved' as const };
+          }),
+        'core.initiatedWork.queue.chat.cancel': (params, context) =>
+          translated(async () => {
+            currentOwner(context);
+            return chatControls.cancel(
+              params.queueId,
+              context.caller.principalId,
+            );
+          }),
+        'core.initiatedWork.queue.chat.force': (params, context) =>
+          translated(async () => {
+            currentOwner(context);
+            return chatControls.force(params.queueId, context.signal);
+          }),
+        'core.initiatedWork.queue.chat.setInterfaceMode': (params, context) =>
+          translated(async () => {
+            currentOwner(context);
+            return chatControls.setInterfaceMode({
+              workspaceId: params.workspaceId,
+              worktreeId: params.worktreeId,
+              chatId: params.chatId,
+              interfaceMode: params.interfaceMode,
+            });
           }),
         'core.initiatedWork.queue.markStarting': (params, context) =>
           translated(async () => {
@@ -692,6 +848,7 @@ export function createDaemonHookQueue(
             clientInstanceId: context.caller.clientInstanceId,
             generation: ++generation,
             revision: params.revision ?? 0,
+            chatControls: params.chatControls === true,
             emit: (item) => open && sink.emit(item) !== null,
           };
           failHookActions();

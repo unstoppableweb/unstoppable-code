@@ -26,11 +26,18 @@ import type {
   LoadWorktreeTerminalStateResponse,
   SaveWorktreeTerminalStateRequest,
 } from '@canopy/desktop-shared/types';
+import type { WorkerTerminalRecordOp } from '@canopy/protocol/canopy-core';
 import type * as Paths from '../../lib/paths';
 import { isRecord } from '../../lib/type-guards';
 import { isPresentationFile, type TerminalRecords } from '../persistence-codec';
-import { TerminalPersistenceStore } from '../persistence';
-import type { TerminalRecordClientPort } from '../record-client';
+import {
+  enqueueTerminalRecordOp,
+  TerminalPersistenceStore,
+} from '../persistence';
+import {
+  recordApplyParamsFor,
+  type TerminalRecordClientPort,
+} from '../record-client';
 import { TerminalRecordOutbox } from '../record-outbox';
 import { fixture, session } from './fixtures/terminal-persistence';
 
@@ -78,8 +85,7 @@ jest.mock('@canopy/core-runtime/storage', () => {
         ? actual.STORAGE_OWNERSHIP.map((row) =>
             row.id === mockRefuse ||
             (mockRefuseReplayWitnessWithRecord &&
-              (mockRefuse === 'terminal_record' ||
-                mockRefuse === 'terminal_presentation') &&
+              mockRefuse === 'terminal_record' &&
               row.id === 'terminal_replay_witness')
               ? { ...row, transitionOwner: 'offline' }
               : row,
@@ -152,6 +158,8 @@ const ORDERED = new Set([
 let up = true;
 let authority: TerminalRecordAuthority;
 let applies = 0;
+/** The `record.apply` revision the daemon advertises (CAN-9905 layouts: 3). */
+let applyRevision = 3;
 function newAuthority(): TerminalRecordAuthority {
   return new TerminalRecordAuthority({
     repository: new TerminalRecordRepository({
@@ -177,7 +185,7 @@ function recordsFor(owner: number): TerminalRecordClientPort {
     apply: (params) =>
       reach(() => {
         applies += 1;
-        return authority.apply(params);
+        return authority.apply(recordApplyParamsFor(params, applyRevision));
       }),
     retire: (params) =>
       reach(() => {
@@ -213,14 +221,32 @@ function readRecord(w = 'w', p = 'p'): TerminalRecordEnvelope {
   if (!isTerminalRecordEnvelope(value)) throw new Error('Expected a record');
   return value;
 }
+/** The record's worker plane: everything but the layout it also holds. */
 function readWorker(w = 'w'): TerminalRecords['worker'] {
   const { lineage, record } = readRecord(w);
-  return { version: 2, lineage, ...record };
+  const worker = { ...record };
+  delete worker.presentation;
+  return { version: 2, lineage, ...worker };
 }
-function readPresentation(): TerminalRecords['presentation'] {
-  const value = read(presentationPath());
+/** The drawer layout: the record's since CAN-9905, never a file of main's. */
+function readPresentation(w = 'w'): TerminalRecords['presentation'] {
+  const value = readRecord(w).record.presentation;
   if (!isPresentationFile(value)) throw new Error('Expected presentation v1');
   return value;
+}
+/**
+ * Replaces the layout the record holds on disk (CAN-9905), as damage or
+ * another writer would, and restarts the daemon so it reads it back.
+ */
+function seedRecordPresentation(presentation: unknown): void {
+  const envelope: Record<string, unknown> = { ...readRecord() };
+  const record: Record<string, unknown> = { ...readRecord().record };
+  if (presentation === undefined) delete record.presentation;
+  else record.presentation = presentation;
+  envelope.record = record;
+  seed(envelope, recordPath());
+  authority.dispose();
+  authority = newAuthority();
 }
 function newStore(): TerminalPersistenceStore {
   const root = mockRoot;
@@ -259,10 +285,14 @@ async function save(
     ...patch,
   });
 }
-/** Every queued write applied or durable, and the layout that waited on it. */
+/**
+ * Every queued write applied or durable, and the layout that waited on it,
+ * which is a record write of its own (CAN-9905).
+ */
 async function settle(store: TerminalPersistenceStore): Promise<void> {
   await store.drainAll();
   store.flushAllSync();
+  await store.drainAll();
   authority.flushSync();
 }
 /** A restarted main run against the same daemon. */
@@ -283,6 +313,8 @@ async function pair(): Promise<TerminalPersistenceStore> {
   const store = await open();
   await settle(store);
   mockEvents = [];
+  // The import's own layout apply is setup, not the test's.
+  applies = 0;
   return store;
 }
 function expectedLineage(bytes: string, worktreeId = 'w'): string {
@@ -346,6 +378,7 @@ beforeEach(() => {
   mockEvents = [];
   up = true;
   applies = 0;
+  applyRevision = 3;
   authority = newAuthority();
 });
 afterEach(() => {
@@ -357,26 +390,28 @@ afterEach(() => {
   fs.rmSync(mockRoot, { recursive: true, force: true });
 });
 
-it('R1: a fresh presentation-install failure retries the complete migration in order', async () => {
+it('R1: a layout the record has not taken leaves v1 exact; once it has, the fence lands last (CAN-9905)', async () => {
   const bytes = seed();
   const store = newStore();
-  mockFailure = presentationPath();
   await load(store);
-  // The record is imported; main's v1 file stays exact until its layout is.
+  // The record is imported; main's v1 file stays exact until the record
+  // holds its layout too: the layout is queued, not yet applied.
   expect(fs.readFileSync(workerPath(), 'utf8')).toBe(bytes);
-  expect(fs.existsSync(presentationPath())).toBe(false);
   expect(readWorker()).toEqual(expectedWorker(expectedLineage(bytes)));
+  expect(readRecord().record.presentation).toBeUndefined();
+  mockFailure = recordPath();
+  await expect(settle(store)).rejects.toThrow();
+  expect(fs.readFileSync(workerPath(), 'utf8')).toBe(bytes);
   mockFailure = undefined;
   mockEvents = [];
-  await load(store);
-  expect(installs()).toEqual([
-    'terminal-presentation.json',
-    'terminal-state.json',
-  ]);
+  await settle(store);
+  expect(installs()).toEqual(['record.json', 'terminal-state.json']);
   expect(readPresentation()).toEqual(
     expectedPresentation(expectedLineage(bytes)),
   );
   expect(read()).toMatchObject({ ...FENCE, lineage: expectedLineage(bytes) });
+  // Main never writes a layout file of its own.
+  expect(fs.existsSync(presentationPath())).toBe(false);
 });
 
 it.each([false, true])(
@@ -384,16 +419,16 @@ it.each([false, true])(
   async (installFailure) => {
     const bytes = seed();
     const store = newStore();
-    if (installFailure) mockFailure = presentationPath();
+    if (installFailure) mockFailure = recordPath();
     store.registerLiveSession(session('writer'));
     store.appendTerminalOutput('p', 'w', 'writer', Buffer.from('first write'));
-    await settle(store);
     if (installFailure) {
+      await expect(settle(store)).rejects.toThrow();
       expect(fs.readFileSync(workerPath(), 'utf8')).toBe(bytes);
       mockFailure = undefined;
-      await settle(store);
     }
-    // A second write also retries the fence if presentation installation failed.
+    await settle(store);
+    // A second write also retries the fence if the record could not take the layout.
     store.appendTerminalOutput('p', 'w', 'writer', Buffer.from(' again'));
     await settle(store);
     expect(readPresentation()).toEqual(
@@ -419,28 +454,39 @@ it('R2: fresh worker-install failure retains exact v1 and reuses its installed l
   expect(served.terminals).toEqual(fixture().terminals);
   expect(fs.readFileSync(workerPath(), 'utf8')).toBe(bytes);
   expect(fs.existsSync(recordPath())).toBe(false);
-  expect(readPresentation()).toEqual(
-    expectedPresentation(expectedLineage(bytes)),
-  );
+  expect(fs.existsSync(presentationPath())).toBe(false);
   mockFailure = undefined;
   mockEvents = [];
   await load(store);
-  expect(installs()).toEqual(['record.json', 'terminal-state.json']);
+  await settle(store);
+  // The import, then the layout it served, then the fence.
+  expect(installs()).toEqual([
+    'record.json',
+    'record.json',
+    'terminal-state.json',
+  ]);
+  expect(readPresentation()).toEqual(
+    expectedPresentation(expectedLineage(bytes)),
+  );
 });
 
-it('R11: quit synchronously installs a pending presentation change and cancels its debounce', async () => {
+it('R11: quit seals a pending layout change into the outbox and cancels its debounce; the next run applies it', async () => {
   seed();
   const store = await open();
   await settle(store);
+  const sent = applies;
   mockEvents = [];
   await save(store, { drawerCollapsed: true });
-  expect(installs()).toEqual([]);
   store.markAllLiveTerminalsExited('app-quit');
-  expect(installs()).toEqual(['terminal-presentation.json']);
   await new Promise((resolve) => setTimeout(resolve, 150));
-  expect(installs()).toEqual(['terminal-presentation.json']);
-  expect(applies).toBe(0);
-  expect((await load(await open())).drawerCollapsed).toBe(true);
+  // Nothing is sent after the seal, and main writes no layout file.
+  expect(applies).toBe(sent);
+  expect(installs()).toEqual([]);
+  expect(readPresentation().drawerCollapsed).toBe(false);
+  const next = await open();
+  expect((await load(next)).drawerCollapsed).toBe(true);
+  await settle(next);
+  expect(readPresentation().drawerCollapsed).toBe(true);
 });
 
 it('R9 partial collapse survives an offline restart without replacing saved geometry or authority membership', async () => {
@@ -464,16 +510,21 @@ it('R9 partial collapse survives an offline restart without replacing saved geom
   });
   await offline.drainAll();
   offline.markAllLiveTerminalsExited('app-quit');
+  // The daemon was down: the toggle waits in the sealed outbox.
+  expect(readPresentation()).toEqual(presentation);
+  expect(fs.readFileSync(workerPath(), 'utf8')).toBe(fence);
+  up = true;
+  const next = newStore();
+  next.start();
+  const restarted = await load(next);
+  expect(restarted.drawerCollapsed).toBe(!partial.drawerCollapsed);
+  await settle(next);
+  expect(readRecord().record.bindings).toEqual(bindings);
+  // Only the toggle lands on the record's layout.
   expect(readPresentation()).toEqual({
     ...presentation,
     drawerCollapsed: !partial.drawerCollapsed,
   });
-  expect(fs.readFileSync(workerPath(), 'utf8')).toBe(fence);
-  up = true;
-  const restarted = await load(newStore());
-  expect(restarted.drawerCollapsed).toBe(!partial.drawerCollapsed);
-  expect(readRecord().record.bindings).toEqual(bindings);
-  expect(readPresentation().groups).toEqual(presentation.groups);
 });
 
 it('load-live merge marks both records pending without scheduling an ordinary write', async () => {
@@ -554,7 +605,7 @@ it('layout-only recovery keeps ungrouped history and terminal names; missing bin
   const p = readPresentation();
   p.groups = [p.groups[1]];
   p.drawerCollapsed = true;
-  seed(p, presentationPath());
+  seedRecordPresentation(p);
   const record = fs.readFileSync(recordPath(), 'utf8');
   mockEvents = [];
   const restarted = await open();
@@ -579,15 +630,15 @@ it('layout-only recovery keeps ungrouped history and terminal names; missing bin
   expect(fs.readFileSync(recordPath(), 'utf8')).toBe(record);
 });
 
-it('R1/R2: presentation failure leaves exact v1; worker failure reuses unchanged presentation', async () => {
+it('R1/R2: an unapplied layout leaves exact v1; a failed fence keeps the record layout', async () => {
   const bytes = seed();
   const store = newStore();
-  mockFailure = presentationPath();
   await load(store);
   expect(fs.readFileSync(workerPath(), 'utf8')).toBe(bytes);
   expect(fs.existsSync(presentationPath())).toBe(false);
   // The fence is the legacy file's only write; while it fails, v1 is exact.
   mockFailure = workerPath();
+  await settle(store);
   await load(store);
   expect(readPresentation()).toEqual(
     expectedPresentation(expectedLineage(bytes)),
@@ -610,7 +661,8 @@ it('R1/R2: presentation failure leaves exact v1; worker failure reuses unchanged
 it('R3: pending migration commits the latest names and layout before worker', async () => {
   seed();
   const store = newStore();
-  mockFailure = presentationPath();
+  // The fence fails: the migration stays pending.
+  mockFailure = workerPath();
   await load(store);
   await save(store, {
     drawerCollapsed: true,
@@ -633,7 +685,7 @@ it('R3: pending migration commits the latest names and layout before worker', as
   // fence lands last.
   expect(installs()).toEqual([
     'record.json',
-    'terminal-presentation.json',
+    'record.json',
     'terminal-state.json',
   ]);
   expect(await load(await open())).toMatchObject({
@@ -653,7 +705,7 @@ it('R3: pending migration commits the latest names and layout before worker', as
 it('R4: registration and output during pending migration survive retry', async () => {
   seed();
   const store = newStore();
-  mockFailure = presentationPath();
+  mockFailure = workerPath();
   await load(store);
   store.registerLiveSession(session('c'));
   store.appendTerminalOutput('p', 'w', 'c', Buffer.from('new output'));
@@ -706,7 +758,10 @@ it('R6: matching partial presentation is adopted', async () => {
   const store = newStore();
   mockFailure = workerPath();
   await load(store);
+  await settle(store);
+  // Main only reads its legacy layout, imported into the record.
   expect(fs.readFileSync(presentationPath(), 'utf8')).toBe(pbytes);
+  expect(readPresentation()).toEqual(p);
   mockFailure = undefined;
   await load(store);
   expect(read()).toMatchObject(FENCE);
@@ -762,7 +817,8 @@ it('forget preserves a surviving equal-ID binding and publishes removal of an un
   mockEvents = [];
   store.forget('a');
   await settle(store);
-  expect(installs()).toEqual(['record.json', 'terminal-presentation.json']);
+  // The forget, then the layout that no longer shows it.
+  expect(installs()).toEqual(['record.json', 'record.json']);
   expect(readWorker().bindings).toEqual([
     {
       key: 'legacy-group/1',
@@ -780,48 +836,48 @@ it('forget preserves a surviving equal-ID binding and publishes removal of an un
   ]);
 });
 
-it('R8: ordinary worker failure cannot publish dependent presentation', async () => {
+it('R8: a layout queued behind names reaches the record only with them, through the outbox when the record fails', async () => {
   const store = await pair();
-  const bytes = fs.readFileSync(presentationPath(), 'utf8');
+  const before = readPresentation();
   const outbox = join(mockRoot, 'terminal-record-outbox.json');
   await save(store, {
     drawerCollapsed: true,
     terminalCustomNames: { a: 'New' },
   });
-  // Neither applied nor durable in main's outbox: the layout waits.
+  // Neither applied nor durable in main's outbox.
   mockFailures = [recordPath(), outbox];
   await expect(settle(store)).rejects.toThrow(
     'Terminal record flush failed for 1 scopes.',
   );
-  expect(fs.readFileSync(presentationPath(), 'utf8')).toBe(bytes);
-  // Durable in the outbox (q-28 (1)): the layout may land.
+  expect(readPresentation()).toEqual(before);
+  // Durable in the outbox (q-28 (1)), still not in the record.
   mockFailures = [recordPath()];
   await expect(settle(store)).rejects.toThrow(
     'Terminal record flush failed for 1 scopes.',
   );
   expect(fs.existsSync(outbox)).toBe(true);
-  expect(fs.readFileSync(presentationPath(), 'utf8')).not.toBe(bytes);
+  expect(readPresentation()).toEqual(before);
   mockFailures = [];
   mockEvents = [];
   await settle(store);
-  expect(installs()).toEqual(['record.json']);
+  expect(new Set(installs())).toEqual(new Set(['record.json']));
   expect(readWorker().terminalCustomNames).toEqual({ a: 'New' });
+  expect(readPresentation().drawerCollapsed).toBe(true);
   expect(fs.existsSync(outbox)).toBe(false);
+  expect(fs.existsSync(presentationPath())).toBe(false);
 });
 
-it('R9/R10: committed forget survives stale layout; presentation retry does not rewrite worker', async () => {
+it('R9/R10: a committed forget survives the layout that showed it, and a later settle rewrites nothing', async () => {
   const store = await pair();
   store.forget('a');
-  mockFailure = presentationPath();
   await settle(store);
   expect((await load(await open())).terminals.map((t) => t.session.id)).toEqual(
     ['b'],
   );
   expect((await load(await open())).groups[0].terminalIds).toEqual(['b']);
-  mockFailure = undefined;
   mockEvents = [];
   await settle(store);
-  expect(installs()).toEqual(['terminal-presentation.json']);
+  expect(installs()).toEqual([]);
 });
 
 it('R11: 100ms coalescing and synchronous quit cancel the timer', async () => {
@@ -1062,7 +1118,7 @@ it('R14: repeated save forget/rebind discards forgotten bytes without disturbing
   }
 });
 
-it('R15: unique-ID reorder, focus, sizes and group name write presentation only', async () => {
+it('R15: unique-ID reorder, focus, sizes and group name change only the record layout', async () => {
   const f = fixture();
   f.groups.push({
     id: 'h',
@@ -1091,12 +1147,80 @@ it('R15: unique-ID reorder, focus, sizes and group name write presentation only'
     terminalCustomNames: { b: 'Build', a: 'API' },
   });
   await settle(store);
-  expect(installs()).toEqual(['terminal-presentation.json']);
-  expect(readRecord()).toEqual(record);
+  // One apply: the layout replacement, with membership, sessions and names
+  // as they were.
+  expect(installs()).toEqual(['record.json']);
+  const { presentation: before, ...membership } = record.record;
+  const { presentation: after, ...unchanged } = readRecord().record;
+  expect(unchanged).toEqual(membership);
+  expect(after).not.toEqual(before);
+  expect(after?.groupCustomNames).toEqual({ g: 'Layout name' });
   expect(readWorker().terminalCustomNames).toEqual({ a: 'API', b: 'Build' });
   expect((await load(await open())).groups.map((g) => g.id)).toEqual([
     'h',
     'g',
+  ]);
+});
+
+it('CAN-9905: a runtime without record.apply revision 3 keeps no layout, and the rest of the batch still applies', async () => {
+  applyRevision = 2;
+  const store = await pair();
+  expect(readRecord().record.presentation).toBeUndefined();
+  await save(store, { terminalCustomNames: { a: 'Renamed', b: 'Build' } });
+  await settle(store);
+  expect(readWorker().terminalCustomNames).toEqual({
+    a: 'Renamed',
+    b: 'Build',
+  });
+  expect(readRecord().record.presentation).toBeUndefined();
+  // Main still writes no layout file of its own.
+  expect(fs.existsSync(presentationPath())).toBe(false);
+  // Revision 3 sends the layout it holds with the next change.
+  applyRevision = 3;
+  await save(store, { drawerCollapsed: true });
+  await settle(store);
+  expect(readPresentation().drawerCollapsed).toBe(true);
+});
+
+it('CAN-9905: queued layout ops coalesce: a replacement supersedes earlier layout ops, a collapse earlier collapses', () => {
+  const layout = (drawerCollapsed: boolean): WorkerTerminalRecordOp => ({
+    op: 'presentation.replace',
+    presentation: {
+      ...expectedPresentation('lineage'),
+      drawerCollapsed,
+    },
+  });
+  const collapse = (drawerCollapsed: boolean): WorkerTerminalRecordOp => ({
+    op: 'presentation.collapse',
+    drawerCollapsed,
+  });
+  const ops: WorkerTerminalRecordOp[] = [];
+  for (const op of [layout(false), collapse(true), layout(true)])
+    enqueueTerminalRecordOp(ops, op);
+  expect(ops).toEqual([layout(true)]);
+  for (const op of [collapse(false), collapse(true)])
+    enqueueTerminalRecordOp(ops, op);
+  expect(ops).toEqual([layout(true), collapse(true)]);
+  // Layout saves still compose across a queued layout op, which follows them.
+  const bind = (terminalId: string): WorkerTerminalRecordOp => ({
+    op: 'layout.save',
+    servedIds: [],
+    referencedIds: [terminalId],
+    bindings: [
+      {
+        key: `k-${terminalId}`,
+        groupId: `g-${terminalId}`,
+        members: [{ key: `m-${terminalId}`, terminalId }],
+      },
+    ],
+    terminalCustomNames: {},
+  });
+  const composed: WorkerTerminalRecordOp[] = [];
+  for (const op of [bind('a'), layout(false), bind('b')])
+    enqueueTerminalRecordOp(composed, op);
+  expect(composed.map((op) => op.op)).toEqual([
+    'layout.save',
+    'presentation.replace',
   ]);
 });
 
@@ -1255,37 +1379,25 @@ it.each(['{', JSON.stringify({ version: 1, terminals: [{}] })])(
   },
 );
 
-it('failed aside blocks replacement for the session and pruning failure retains evidence', async () => {
+it('a damaged legacy layout file is only read: main never sets it aside or writes over it, and the record takes the save (CAN-9905)', async () => {
   seed('{', presentationPath());
-  mockAsideFailure = true;
   const store = await open();
   await save(store, { drawerCollapsed: true });
   await settle(store);
-  mockAsideFailure = false;
-  await save(store, { drawerCollapsed: true });
-  await settle(store);
   expect(fs.readFileSync(presentationPath(), 'utf8')).toBe('{');
-  for (let i = 0; i < 6; i++) seed('old', `${presentationPath()}.damaged-${i}`);
-  mockPruneFailure = true;
-  const restarted = await open();
-  await save(restarted, { drawerCollapsed: true });
-  await settle(restarted);
   expect(
     fs
       .readdirSync(dirname(presentationPath()))
-      .some(
-        (n) =>
-          n.includes('damaged') &&
-          fs.readFileSync(join(dirname(presentationPath()), n), 'utf8') === '{',
-      ),
-  ).toBe(true);
+      .filter((n) => n.includes('damaged')),
+  ).toEqual([]);
+  expect(readPresentation().drawerCollapsed).toBe(true);
+  expect((await load(await open())).drawerCollapsed).toBe(true);
 });
 
-it.each(['record.json', 'terminal-presentation.json'])(
+it.each(['record.json'])(
   'recovering %s twice within a clock tick preserves both damaged copies',
   async (filename) => {
-    const target =
-      filename === 'record.json' ? recordPath() : presentationPath();
+    const target = recordPath();
     const previousEvidence = `${target}.damaged-${Date.now()}`;
     seed('earlier damaged bytes', previousEvidence);
     seed('{', target);
@@ -1312,13 +1424,17 @@ it('empty v1 and final forget retain the v2 fence; absent read/quit materializes
   expect(fs.existsSync(workerPath('none'))).toBe(false);
   seed({ version: 1 }, workerPath('empty'));
   await settle(await open('empty'));
-  // An empty v1 file is imported, then fenced; the record holds nothing.
+  // An empty v1 file is imported, then fenced; the record holds no
+  // terminal, only the file's empty layout (CAN-9905).
   expect(read(workerPath('empty'))).toMatchObject(FENCE);
-  expect(readRecord('empty').record).toEqual({
+  const { presentation: emptyPresentation, ...emptyWorker } =
+    readRecord('empty').record;
+  expect(emptyWorker).toEqual({
     bindings: [],
     terminals: [],
     terminalCustomNames: {},
   });
+  expect(emptyPresentation).toMatchObject({ version: 1, groups: [] });
   const store = await pair();
   store.forget('a');
   store.forget('b');
@@ -1332,7 +1448,8 @@ it('empty v1 and final forget retain the v2 fence; absent read/quit materializes
   expect(readRecord().record.terminals).toEqual([]);
 });
 
-it.each(['terminal_record', 'terminal_presentation'])(
+// The layout has no writer of its own since CAN-9905: it is the record's.
+it.each(['terminal_record'])(
   'owner refusal for %s preflights before mkdir, rename or pruning',
   async (namespace) => {
     mockRefuse = namespace;
@@ -1341,17 +1458,13 @@ it.each(['terminal_record', 'terminal_presentation'])(
     await load(store);
     store.registerLiveSession(session('a'));
     await save(store, { drawerCollapsed: true });
-    if (namespace === 'terminal_record')
-      await expect(settle(store)).rejects.toThrow(
-        'Terminal record flush failed for 1 scopes.',
-      );
-    else await settle(store);
-    // A refused writer creates nothing; a refused record defers its batch
-    // to main's outbox instead, and the layout waits for a known lineage.
-    expect(fs.existsSync(join(mockRoot, 'workspaces'))).toBe(false);
-    expect(fs.existsSync(join(mockRoot, 'terminal-records'))).toBe(
-      namespace !== 'terminal_record',
+    await expect(settle(store)).rejects.toThrow(
+      'Terminal record flush failed for 1 scopes.',
     );
+    // A refused writer creates nothing; a refused record defers its batch,
+    // layout included, to main's outbox instead.
+    expect(fs.existsSync(join(mockRoot, 'workspaces'))).toBe(false);
+    expect(fs.existsSync(join(mockRoot, 'terminal-records'))).toBe(false);
     mockRefuse = undefined;
     await settle(store);
     expect((await load(newStore())).terminals.map((t) => t.session.id)).toEqual(
@@ -1429,13 +1542,11 @@ it.each(['absent', 'damaged', 'mismatched'])(
   async (mode) => {
     seed(fixture(true));
     await settle(await open());
-    if (mode === 'absent') fs.unlinkSync(presentationPath());
-    if (mode === 'damaged') seed('{', presentationPath());
-    if (mode === 'mismatched') {
-      const p = readPresentation();
-      p.lineage = 'other';
-      seed(p, presentationPath());
-    }
+    // The record's layout (CAN-9905): one that does not read is left out.
+    if (mode === 'absent') seedRecordPresentation(undefined);
+    if (mode === 'damaged') seedRecordPresentation('{');
+    if (mode === 'mismatched')
+      seedRecordPresentation({ ...readPresentation(), lineage: 'other' });
     const state = await load(await open());
     expect(state.terminals.map((t) => t.scrollbackLines)).toEqual([
       ['first-a'],
@@ -1455,7 +1566,7 @@ it('internal worker key collisions damage the record; presentation repeats/stale
   const p = readPresentation();
   p.groups[0].paneOrder = ['legacy-pane/1', 'legacy-pane/1', 'stale'];
   p.groups.push(p.groups[0]);
-  seed(p, presentationPath());
+  seedRecordPresentation(p);
   expect((await load(await open())).groups[0]).toMatchObject({
     terminalIds: ['b', 'a'],
     splitSizes: [0.5, 0.5],
@@ -1718,12 +1829,11 @@ describe('real process termination around the real atomic writer', () => {
       ).toEqual(['B0']);
     }
   });
+  // The layout installs with the record (CAN-9905): no crash point of its own.
   it.each([
     'temp-write',
     'before-record',
     'after-record',
-    'before-presentation',
-    'after-presentation',
     'before-worker',
     'after-worker',
   ])(
@@ -1751,9 +1861,13 @@ describe('real process termination around the real atomic writer', () => {
   it('pending migration forget may be lost before the worker boundary; old-v1 rewrite invalidates lineage', async () => {
     seed();
     crash('before-record', true, true);
-    expect(
-      (await load(await open())).terminals.map((t) => t.session.id),
-    ).toEqual(['a', 'b']);
+    const first = await open();
+    expect((await load(first)).terminals.map((t) => t.session.id)).toEqual([
+      'a',
+      'b',
+    ]);
+    // The record takes the imported layout before the fence lands.
+    await settle(first);
     // Imported now; a later rewrite of the fenced file by an older build is
     // never read again.
     const changed = fixture();
@@ -1772,7 +1886,7 @@ describe('real process termination around the real atomic writer', () => {
       (await load(await open())).terminals.map((t) => t.session.id),
     ).toEqual(['b']);
   });
-  it.each(['before-record', 'after-record', 'after-presentation'])(
+  it.each(['before-record', 'after-record'])(
     'ordinary forget crash at %s respects the installed worker truth',
     async (point) => {
       await pair();

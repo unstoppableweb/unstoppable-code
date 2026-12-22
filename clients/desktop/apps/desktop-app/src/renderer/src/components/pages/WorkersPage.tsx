@@ -300,6 +300,11 @@ function WorkerCard({
                 focused={false}
                 onFocus={(): void => {}}
               />
+            ) : worker.liveOutput === false ? (
+              // Daemon-run worker: its terminal is not attachable here.
+              <div className="flex flex-1 items-center justify-center px-4 text-center text-xs fg-secondary">
+                Live output isn't available for this worker.
+              </div>
             ) : (
               // No PTY yet (a `starting` worker before its terminal spawns).
               // Render a placeholder rather than attaching to an empty id.
@@ -323,7 +328,7 @@ function WorkerCard({
         </Button>
         {unsettled && (
           <div className="flex items-center gap-2">
-            {!compact && (
+            {!compact && worker.restartable !== false && (
               <Button
                 size="compact"
                 onClick={() => onRetry(worker.workerId)}

@@ -5,6 +5,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { PreferencesSavePatch } from '@canopy/desktop-shared/types';
 import type { ProfileRoleId } from '@canopy/protocol/plugin-catalog';
 import {
+  Button,
   FieldError,
   OnboardingBotIdentity,
   OnboardingDataChoices,
@@ -12,6 +13,7 @@ import {
   OnboardingWelcomeScene,
   RoleBubbles,
   Select,
+  ShimmerCopies,
   TextInput,
   type BubbleTuning,
   type OnboardingDirection,
@@ -196,6 +198,52 @@ const ACCOUNT_STEP_COPY = {
     'Your bot and your chats run on an AI account. Use a Claude or Codex subscription you already pay for at no extra cost, or pay as you go with AI Credits.',
 } as const;
 
+/** What the account step's Next waits for: the gateway's models, or the bot. */
+export type OnboardingAccountWait = 'gateway' | 'bot';
+
+/** Why a wait failed: what it waited for, or the account changed under it. */
+export type OnboardingAccountFailure = OnboardingAccountWait | 'account';
+
+/** The account step's foot while Next waits. */
+const ACCOUNT_WAITING_COPY: Readonly<Record<OnboardingAccountWait, string>> = {
+  gateway: 'Loading your gateway’s models…',
+  bot: 'Getting your bot ready…',
+};
+
+/** The account step's foot when the wait failed. */
+const ACCOUNT_FAILED_COPY: Readonly<Record<OnboardingAccountFailure, string>> =
+  {
+    gateway: 'Couldn’t load your gateway’s models.',
+    bot: 'Couldn’t get your bot ready.',
+    account: 'Your account changed while this was loading.',
+  };
+
+/**
+ * The account step's Next past the gateway's save, owned by the host: it
+ * decides the bot steps once their facts are in (`SplitStepOnboardingHost`).
+ * `waiting` keeps the step with Next off; `failed` says the facts didn't
+ * come, with Try again and a way on without the bot.
+ */
+export interface OnboardingAccountNext {
+  readonly status:
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'waiting'; readonly waitingFor: OnboardingAccountWait }
+    | { readonly kind: 'failed'; readonly reason: OnboardingAccountFailure };
+  /** Decide and move on; `gatewaySaved` when this press saved a gateway. */
+  readonly run: (gatewaySaved: boolean) => void;
+  /** Go on to the projects, without the bot steps. */
+  readonly skip: () => void;
+}
+
+/** An action in the account step's foot, in a link's look. */
+function footAction(label: string, run: () => void): ReactNode {
+  return (
+    <Button variant="link" onClick={run}>
+      {label}
+    </Button>
+  );
+}
+
 /** Save the chosen role as Settings does (`ProfileRoleSection`). */
 async function saveRole(role: ProfileRoleId, detail: string): Promise<void> {
   await window.api.savePreferences({
@@ -213,7 +261,7 @@ async function saveRole(role: ProfileRoleId, detail: string): Promise<void> {
 export function useOnboardingSteps({
   step,
   steps,
-  chooseSteps,
+  accountNext,
   bot,
   firstJob,
   go,
@@ -229,10 +277,10 @@ export function useOnboardingSteps({
   /** The steps this run shows (`onboardingSteps`). */
   readonly steps: readonly OnboardingStepId[];
   /**
-   * Decides, as the account step's Next is pressed, whether the bot step
-   * follows, and returns the steps from there on.
+   * Decides, once the account step's Next is pressed and the bot steps'
+   * facts are in, whether the bot step follows, and moves on.
    */
-  readonly chooseSteps: () => readonly OnboardingStepId[];
+  readonly accountNext: OnboardingAccountNext;
   /** The bot step's name and avatar (`useOnboardingBotIdentity`). */
   readonly bot: BotIdentity;
   /** The first-job step's jobs and answer (`useOnboardingFirstJob`). */
@@ -278,6 +326,7 @@ export function useOnboardingSteps({
   const savingTerms = useRef(false);
   const [termsSaving, setTermsSaving] = useState(false);
   const roleErrorId = useId();
+  const accountErrorId = useId();
   const [gatewaySaving, setGatewaySaving] = useState(false);
   const [roleSave, setRoleSave] = useState<'idle' | 'saving' | 'failed'>(
     'idle',
@@ -291,8 +340,8 @@ export function useOnboardingSteps({
   // the step for the person to press Next again.
   const draft = useRef({ role, roleDetail });
   draft.current = { role, roleDetail };
-  const forward = (list: readonly OnboardingStepId[] = steps): void => {
-    const next = list[list.indexOf(step) + 1];
+  const forward = (): void => {
+    const next = steps[steps.indexOf(step) + 1];
     if (next) go(next, 'forward');
   };
   const back = (): void => {
@@ -458,41 +507,71 @@ export function useOnboardingSteps({
         ),
       },
     };
-  if (step === 'agents')
+  if (step === 'agents') {
+    const next = (): void => {
+      if (gatewaySaving || accountNext.status.kind === 'waiting') return;
+      const save = useOnboardingGatewayDraftStore.getState().save;
+      if (save === null) {
+        accountNext.run(false);
+        return;
+      }
+      setGatewaySaving(true);
+      void save().then(
+        (saved): void => {
+          setGatewaySaving(false);
+          if (saved && current.current === 'agents') accountNext.run(true);
+        },
+        (error: unknown): void => {
+          reportClientAppError(error);
+          setGatewaySaving(false);
+        },
+      );
+    };
     return {
       ...base,
+      // While Next waits for the bot steps' facts, and if they don't come.
+      foot:
+        accountNext.status.kind === 'waiting' ? (
+          <span
+            role="status"
+            data-testid="onboarding-account-waiting"
+            className="canopy-text-shimmer-strong text-s"
+          >
+            {ACCOUNT_WAITING_COPY[accountNext.status.waitingFor]}
+            <ShimmerCopies>
+              {ACCOUNT_WAITING_COPY[accountNext.status.waitingFor]}
+            </ShimmerCopies>
+          </span>
+        ) : accountNext.status.kind === 'failed' ? (
+          <FieldError
+            id={accountErrorId}
+            announce
+            data-testid="onboarding-account-error"
+            action={
+              <span className="inline-flex gap-2">
+                {footAction('Try again', next)}
+                {footAction('Continue without your bot', accountNext.skip)}
+              </span>
+            }
+          >
+            {ACCOUNT_FAILED_COPY[accountNext.status.reason]}
+          </FieldError>
+        ) : undefined,
       parts: {
         primary: {
           label: 'Next',
-          disabled: gatewaySaving,
+          disabled: gatewaySaving || accountNext.status.kind === 'waiting',
           // A gateway connected with models chosen is saved first, as its
           // own Save would; a failed save keeps the step, with the setup's
-          // error, for Next to try again.
-          // The bot step is decided here, once (`chooseSteps`), after a
-          // gateway's save, so a gateway connected on this step counts.
-          run: (): void => {
-            const save = useOnboardingGatewayDraftStore.getState().save;
-            if (save === null) {
-              forward(chooseSteps());
-              return;
-            }
-            setGatewaySaving(true);
-            void save().then(
-              (saved): void => {
-                setGatewaySaving(false);
-                if (saved && current.current === 'agents')
-                  forward(chooseSteps());
-              },
-              (error: unknown): void => {
-                reportClientAppError(error);
-                setGatewaySaving(false);
-              },
-            );
-          },
+          // error, for Next to try again. The host then decides the bot
+          // step once, when the facts it needs are in, so a gateway
+          // connected on this step counts.
+          run: next,
         },
         content: <OnboardingAgents />,
       },
     };
+  }
   if (step === 'bot')
     return {
       ...base,

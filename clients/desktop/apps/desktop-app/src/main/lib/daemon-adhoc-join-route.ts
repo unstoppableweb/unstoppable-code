@@ -56,8 +56,7 @@ async function readLocalSingleRepoPath(
 
 /**
  * Desktop route entry point for `workspace:list-adhoc-multi-repo-join-options`
- * (CAN-9912). Ready to be called from `listAdhocMultiRepoJoinOptions` once
- * #14443 clears `apps/desktop-app/src/main/lib/adhoc-multi-repo-workspaces.ts`.
+ * (CAN-9912). Only the legacy single-repo path projection runs locally.
  */
 export async function listDaemonAdhocMultiRepoJoinOptions(
   request: AdhocMultiRepoJoinOptionsRequest,

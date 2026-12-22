@@ -5,6 +5,10 @@ import {
   type ExternalAgentSender,
 } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
+  REMOTE_CONTROL_FILE_READ_RANGE_CHANNEL,
+  fileReadRangeArgsAllowed,
+} from '@canopy/protocol/remote-control/file-read-range';
+import {
   DEVICE_RELAY_FEATURE_DEVICE_KIND,
   deviceKindOrDefault,
   type DeviceKind,
@@ -44,7 +48,11 @@ import type {
   ClaudeModSurfaceUpdate,
 } from '@canopy/protocol/extension-ui';
 import type { RemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  isPromptSuggestionEventData,
+  type ChatInterestDeclaration,
+} from '@canopy/desktop-shared/types';
 import { importEd25519PublicKey } from '../crypto/device-key';
 
 /**
@@ -75,8 +83,8 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
  * window reads its own computer's, with the full view. `bots:changed` is a
  * phone's cue to read the Orchestrator's avatar again (CAN-10020). A
  * custom Bot's triggers (CAN-10466) and schedules (CAN-10512) are for web
- * Remote Control's read-only Bot settings only: a desktop window shows its
- * own computer's.
+ * Remote Control's read-only Bot settings only, and a Bot's work record for
+ * its read-only Work panel: a desktop window shows its own computer's.
  */
 const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
@@ -86,6 +94,7 @@ const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.botsChanged,
   REMOTE_IPC_CHANNELS.botsTriggersRead,
   REMOTE_IPC_CHANNELS.botsSchedulesRead,
+  REMOTE_IPC_CHANNELS.botWorkRead,
 ]);
 
 /**
@@ -184,6 +193,7 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
   REMOTE_IPC_CHANNELS.botsTriggersRead,
   REMOTE_IPC_CHANNELS.botsSchedulesRead,
+  REMOTE_IPC_CHANNELS.botWorkRead,
   REMOTE_IPC_CHANNELS.slackInterestListTerms,
   REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   REMOTE_IPC_CHANNELS.chatCommand,
@@ -218,6 +228,9 @@ export function controllerInvokeDecision(
     channel === 'file:read-content'
   )
     return scopedFileReadAllowed(args) ? 'allow' : 'channel';
+  // A phone's download range is held to one worktree the same way.
+  if (kind === 'mobile' && channel === REMOTE_CONTROL_FILE_READ_RANGE_CHANNEL)
+    return fileReadRangeArgsAllowed(args) ? 'allow' : 'channel';
   if (
     channel === CLAUDE_MOD_SURFACE_COMMAND_CHANNEL &&
     !controllerMaySendSurfaceCommand(nestedKind(args, 'command'))
@@ -344,6 +357,61 @@ export function controllerPushWithheld(
 ): boolean {
   if (channel !== CLAUDE_MOD_SURFACE_PUSH_CHANNEL) return false;
   return !kindAllowed(CONTROLLER_SURFACE_PUSHES, nestedKind(args, 'push'));
+}
+
+/**
+ * Whether the host withholds this push from a controller of `kind`, given
+ * the chats it declared on `chat:set-interest`. A phone hears `chat:event`
+ * only for a next prompt suggestion of a chat it has open, which its
+ * composer offers; it reads everything else about a chat from
+ * `chat:state-changed`, so a turn's streaming events never cross the relay
+ * to it, and neither does another chat's suggestion.
+ */
+export function controllerKindPushWithheld(
+  kind: DeviceKind,
+  channel: string,
+  args: readonly unknown[],
+  interest: ChatInterestDeclaration | undefined,
+): boolean {
+  if (kind !== 'mobile' || channel !== IPC_CHANNELS.chatEvent) return false;
+  const event = args[0];
+  if (
+    typeof event !== 'object' ||
+    event === null ||
+    !('data' in event) ||
+    !isPromptSuggestionEventData(event.data)
+  )
+    return true;
+  return !interest?.focused.some(
+    (chat) =>
+      'projectId' in event &&
+      'worktreeId' in event &&
+      'chatId' in event &&
+      chat.projectId === event.projectId &&
+      chat.worktreeId === event.worktreeId &&
+      chat.chatId === event.chatId,
+  );
+}
+
+/**
+ * A push's arguments as a controller of `kind` gets them. A phone hears a
+ * preferences save only for its next prompt suggestions switch, so no other
+ * preference crosses the relay to it.
+ */
+export function controllerKindPushArgs(
+  kind: DeviceKind,
+  channel: string,
+  args: unknown[],
+): unknown[] {
+  if (kind !== 'mobile' || channel !== IPC_CHANNELS.preferencesSynced)
+    return args;
+  const preferences = args[0];
+  const off =
+    typeof preferences === 'object' &&
+    preferences !== null &&
+    'promptSuggestionsEnabled' in preferences &&
+    preferences.promptSuggestionsEnabled === false;
+  return [{ promptSuggestionsEnabled: !off }];
 }
 
 /**

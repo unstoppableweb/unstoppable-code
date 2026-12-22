@@ -140,13 +140,28 @@ async function revalidateCatalog(
 const DEFAULT_DEPS: DesktopDeferredToolReloadHostDeps = {
   revalidateCatalog,
   readCanonicalTab: async ({ projectId, worktreeId, chatId }) => {
-    const { getChatStateService } =
+    const { getAdmittedChatStateService } =
       await import('../services/chat-state-service');
-    const { tabs } = await getChatStateService().getCompatibilityTabs({
-      projectId,
-      worktreeId,
-    });
-    return tabs.find((tab) => tab.id === chatId) ?? null;
+    const admitted = getAdmittedChatStateService();
+    if (admitted) {
+      const { tabs } = await admitted.getCompatibilityTabs({
+        projectId,
+        worktreeId,
+      });
+      return tabs.find((tab) => tab.id === chatId) ?? null;
+    }
+    const { getChatStateCommandPort } = await import('../ipc/chat-state');
+    const port = getChatStateCommandPort();
+    if (port) {
+      const snapshot = await port.getState({ projectId, worktreeId });
+      return snapshot.tabsFile.tabs.find((tab) => tab.id === chatId) ?? null;
+    }
+    const { getActiveDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
+    const daemonPort = getActiveDesktopRuntime().daemonChatStatePort;
+    if (!daemonPort) return null;
+    const snapshot = await daemonPort.getState({ projectId, worktreeId });
+    return snapshot.tabsFile.tabs.find((tab) => tab.id === chatId) ?? null;
   },
   readLiveTurnUserMessageId: async (scope) => {
     const { getClaudeTerminalSessionService } =
@@ -175,6 +190,12 @@ const DEFAULT_DEPS: DesktopDeferredToolReloadHostDeps = {
     );
   },
   applyChatPluginSelectionsUpdate: async (req) => {
+    if (!req.materializeCodexThread) {
+      const { updateDaemonChatPlugins } =
+        await import('../canopy-runtime/daemon-chat-sessions-route');
+      const daemonResult = await updateDaemonChatPlugins(req);
+      if (daemonResult !== null) return daemonResult;
+    }
     const { applyChatPluginSelectionsUpdate } = await import('../ipc/chat');
     return applyChatPluginSelectionsUpdate(req);
   },

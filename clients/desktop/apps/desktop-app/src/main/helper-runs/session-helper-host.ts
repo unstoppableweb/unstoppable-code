@@ -17,10 +17,13 @@ import {
   reportCodexSpeedTurnFailure,
 } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
+import { runDaemonClaudeWorker } from '../canopy-runtime/daemon-workers-ipc-bridge';
+import { helperProfileEnvironment } from './helper-claude-profile';
 import { prepareCodexReportOnlyThread } from '../integration/codex-report-only';
 import {
   getEffectiveClaudeWorkerModePreferences,
   isClaudeWorkerHostUnavailable,
+  isEligibleForDaemonClaudeWorkerRunner,
 } from '../lib/claude-tui-workers';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { admitDisplacedClaudeHelperLaunch } from '../integration/displaced-claude-launch-gate';
@@ -50,8 +53,30 @@ export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExec
         },
       });
     },
-    runClaudeWorker: (request) =>
-      getClaudeWorkerSessionService().runWorker(request),
+    runClaudeWorker: (request) => {
+      // Profile parity: the legacy worker resolves the workspace profile with
+      // its default worktree, so eligibility inspects that same environment.
+      if (
+        isEligibleForDaemonClaudeWorkerRunner({
+          ...request,
+          ...helperProfileEnvironment(request.projectId, undefined),
+        })
+      ) {
+        return runDaemonClaudeWorker(request);
+      }
+      return getClaudeWorkerSessionService().runWorker(request);
+    },
+    canRunClaudeTextWorkerOnDaemon: (input) =>
+      isEligibleForDaemonClaudeWorkerRunner({
+        // Text helpers: no tools, settings, MCP servers, plugins, or resume.
+        settingSources: [],
+        permission: { tools: [] },
+        ...(input.projectId !== undefined && { projectId: input.projectId }),
+        ...(input.claudeEnvOverride !== undefined && {
+          claudeEnvOverride: input.claudeEnvOverride,
+        }),
+        ...helperProfileEnvironment(input.projectId, undefined),
+      }),
     resolveClaudeModAdmissionLaunch,
     admitDisplacedClaudeTextLaunch: async (request) => {
       // Displaced exactly when structured helpers are: a saved terminal mode

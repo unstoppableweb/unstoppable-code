@@ -1,4 +1,5 @@
 import { registeredHostedSettingsClient } from '@/client/hosted-settings-client-registry';
+import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import { recommendationAudience } from '@/lib/organizationRecommendations';
 import {
   resolveClientAppError,
@@ -2245,6 +2246,12 @@ export interface CreateWorktreeOptions {
    * sidebar does not scroll to it and a collapsed project stays collapsed.
    */
   background?: boolean;
+  /**
+   * CAN-10712: set only for a Bot turn the person didn't start. A create
+   * that needs repair opens no repair dialog: its reservation is discarded
+   * as the dialog's Cancel would, and this is called instead.
+   */
+  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
   existingBranch?: string;
   branchName?: string;
   suggestedBranch?: string;
@@ -3820,6 +3827,31 @@ function finalizeArchiveUiRemoval(
     snapshot.projectId,
     snapshot.worktreeId,
     get,
+  );
+}
+
+/**
+ * What the repair dialog's Cancel does, and what a background turn's create
+ * does instead of opening that dialog (CAN-10712): archive the reservation
+ * main kept for the repair and tear down the chat state kept alive for it
+ * (including any message queued before setup). Throws when the archive fails.
+ */
+export async function discardWorkspaceRepairReservation(
+  workspaceId: string,
+  worktreeId: string,
+  get: () => ProjectsState,
+  set: (state: Partial<ProjectsState>) => void,
+): Promise<void> {
+  const response = await window.api.archiveWorkspaceWorktree({
+    workspaceId,
+    worktreeId,
+  });
+  useChatStore.getState().cleanupWorktree(workspaceId, worktreeId);
+  useChatStore.getState().dropWorktreeQueuedState(workspaceId, worktreeId);
+  removeTemporaryWorkspaceFromUi(
+    response.removedTemporaryWorkspaceId,
+    get,
+    set,
   );
 }
 
@@ -5764,6 +5796,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       finalizeCreatedWorktree,
       drainPendingTaskBranchNaming,
       removeTemporaryWorkspaceFromUi,
+      discardWorkspaceRepairReservation,
       refreshDiffStatsForWorktrees,
     }),
 
@@ -5779,28 +5812,15 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       });
 
       try {
-        const response = await window.api.archiveWorkspaceWorktree({
-          workspaceId: pending.workspaceId,
-          worktreeId: pending.id,
-        });
-        set({
-          pendingWorkspaceRepair: null,
-        });
-        // Cancelling is the terminal outcome for a deferred-creation
-        // needs-repair rollback — the chat state (including any message
-        // queued before setup) was kept alive for the repair flow and must be
-        // torn down with the worktree now.
-        useChatStore
-          .getState()
-          .cleanupWorktree(pending.workspaceId, pending.id);
-        useChatStore
-          .getState()
-          .dropWorktreeQueuedState(pending.workspaceId, pending.id);
-        removeTemporaryWorkspaceFromUi(
-          response.removedTemporaryWorkspaceId,
+        await discardWorkspaceRepairReservation(
+          pending.workspaceId,
+          pending.id,
           get,
           set,
         );
+        set({
+          pendingWorkspaceRepair: null,
+        });
       } catch (error) {
         const appError = toAppError(resolveClientAppError(error));
         if (appError)

@@ -32,8 +32,13 @@ import type * as Store from '../../lib/daemon-automation-store-route';
 import type * as Runs from '../../lib/daemon-automation-run-route';
 import type * as Manage from '../../automations/daemon-automation-manage-route';
 import {
+  automationManageApproveParams,
   automationManageDeleteParams,
+  automationManageInstallCapabilityPackageParams,
+  automationManageInstallSharedParams,
   automationManageMoveParams,
+  readAutomationManageCapabilityPackage,
+  readAutomationManageInstallShared,
   readAutomationManageList,
   readAutomationManageMove,
   readAutomationManageMutation,
@@ -366,6 +371,40 @@ export const automationManageDaemon: typeof Manage.automationManageDaemon = {
         'core.automation.manage.moveSchedule',
         automationManageMoveParams(request),
       ),
+    );
+  },
+  installShared(request, caller) {
+    return withAutomationManageTicket(
+      'installShared',
+      caller,
+      async (callerTicket) =>
+        readAutomationManageInstallShared(
+          await manage(
+            'core.automation.manage.installShared',
+            automationManageInstallSharedParams(request, callerTicket),
+          ),
+        ),
+    );
+  },
+  async installCapabilityPackage(request) {
+    return readAutomationManageCapabilityPackage(
+      await manage(
+        'core.automation.manage.installCapabilityPackage',
+        automationManageInstallCapabilityPackageParams(request),
+      ),
+    );
+  },
+  approveSharedPipelineReview(request, caller) {
+    return withAutomationManageTicket(
+      'approveSharedPipelineReview',
+      caller,
+      async (callerTicket) =>
+        readAutomationManageMutation(
+          await manage(
+            'core.automation.manage.approveSharedPipelineReview',
+            automationManageApproveParams(request, callerTicket),
+          ),
+        ),
     );
   },
 };

@@ -32,6 +32,13 @@ export class StructuredHelperQueryError extends Error {
   }
 }
 
+/** A classified usage limit, never the underlying provider message. */
+export class HelperQuotaError extends StructuredHelperQueryError {
+  constructor(usage: HelperUsage) {
+    super('Helper quota reached.', usage);
+  }
+}
+
 export function getStructuredHelperQueryErrorUsage(
   error: unknown,
 ): HelperUsage | undefined {

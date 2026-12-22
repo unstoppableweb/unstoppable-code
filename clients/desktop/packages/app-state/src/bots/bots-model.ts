@@ -45,6 +45,11 @@ export interface BotsListFilter {
   readonly query?: string;
   /** Only Bots pinned to this project. */
   readonly projectId?: string | null;
+  /**
+   * CAN-10683: only Bots listed in the selected context
+   * (`BotsScopeFilter.shows`). Omitted, every Bot.
+   */
+  readonly inScope?: (bot: BotRecord) => boolean;
 }
 
 const EMPTY_ROWS: readonly BotRecord[] = [];
@@ -284,7 +289,9 @@ export function deriveBotsList(
   const bots = snapshot.bots.filter(live);
   const query = (filter.query ?? '').trim().toLocaleLowerCase();
   const projectId = filter.projectId ?? null;
+  const inScope = filter.inScope;
   const shown = (bot: BotRecord): boolean =>
+    (inScope === undefined || inScope(bot)) &&
     matchesQuery(bot, query) &&
     (projectId === null || bot.pins.some((pin) => pin.projectId === projectId));
   const defaultBot = bots.find((bot) => bot.kind === 'default') ?? null;
@@ -299,6 +306,7 @@ export function deriveBotsList(
       .filter((bot) => bot.pins.length > 0 && shown(bot))
       .sort(compareByName),
     archived: archived.filter(shown),
+    // Every Bot, listed here or not: another context's Bots aren't a first run.
     firstRun: custom.length === 0 && archived.length === 0,
   };
 }

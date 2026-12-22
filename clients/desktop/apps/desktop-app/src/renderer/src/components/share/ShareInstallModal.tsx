@@ -1392,6 +1392,9 @@ export function ShareInstallModalHost(): JSX.Element | null {
         link={link}
         origin={origin}
         onClose={handleClose}
+        {...(pending.suggestion === undefined
+          ? {}
+          : { onHideSuggestion: pending.suggestion.hide })}
       />
     );
   }

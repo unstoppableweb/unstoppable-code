@@ -54,6 +54,12 @@ import {
 import type { SharedLinkKind } from './marketplaceShareLink';
 import { RemovePublicLinkConfirmDialog } from './RemovePublicLinkConfirmDialog';
 import {
+  formatPublicationTime,
+  SharePublicationCard,
+  SHARE_PUBLICATION_COPY,
+  type SharePublicationStatus,
+} from './SharePublicationCard';
+import {
   PUBLIC_LINK_REMOVED_TOAST,
   type ShareDialogLink,
   type ShareNotify,
@@ -556,6 +562,12 @@ export interface ShareResourceDialogProps {
    */
   readonly publishesUpdates?: boolean;
   /**
+   * CAN-10655, with `publishesUpdates`: what changed since the published
+   * version, shown only once the person presses Publish update, beside how
+   * people get the update. The version shows as one status row.
+   */
+  readonly publishChanges?: ReactNode;
+  /**
    * Identifies the content a share or Publish update would send now, e.g.
    * its content hash. A share or update this panel made counts only while
    * this stays the same: a newer preview shows the host's own answer again
@@ -793,6 +805,7 @@ export function ShareResourceDialog({
   audienceAvailability,
   landing,
   publishesUpdates = false,
+  publishChanges,
   contentRevision,
   reviewRevision,
   accountId,
@@ -2057,13 +2070,63 @@ export function ShareResourceDialog({
     rawExistingShare !== undefined &&
     rawExistingShare.unpublishedChanges !== false &&
     !(access.kind === 'public' && publicOwnerLocked);
-  // A blocked state says why nothing can change: no Changes not published
-  // or Publish update beside it.
-  const publication =
-    copiesShare &&
+  // CAN-10655: a host that publishes updates (the Bot) shows one status
+  // row; Publish update opens what changed before it sends anything.
+  const versionTime =
+    versionDate === undefined ? null : formatPublicationTime(versionDate);
+  const publicationStatus: SharePublicationStatus = published
+    ? 'published'
+    : publishError !== null
+      ? 'failed'
+      : unpublished
+        ? 'unpublished'
+        : offerPublish
+          ? 'unknown'
+          : 'up-to-date';
+  const publicationCard =
+    publishesUpdates &&
     shared &&
     rawExistingShare !== undefined &&
     blocked === undefined ? (
+      <SharePublicationCard
+        testIdPrefix={p}
+        resourceNoun={resourceNoun}
+        status={publicationStatus}
+        versionLine={
+          versionDate === undefined
+            ? SHARE_RESOURCE_COPY.versionUnknown
+            : access.kind === 'public' && rawExistingShare.publicLinkPinnedAt
+              ? SHARE_RESOURCE_COPY.publicLinkVersion(
+                  formatMonthDay(versionDate),
+                )
+              : versionTime === null
+                ? SHARE_RESOURCE_COPY.versionUnknown
+                : SHARE_PUBLICATION_COPY.lastUpdated(versionTime)
+        }
+        {...(publishError === null ? {} : { error: publishError })}
+        publishable={unpublished || offerPublish}
+        publishing={publishing}
+        publishDisabled={
+          busy || !accountReady || !preflightReady || contentsReason !== null
+        }
+        onPublish={handlePublishUpdate}
+        {...(publishChanges === undefined ? {} : { changes: publishChanges })}
+        reviewKey={
+          reviewRevision === undefined
+            ? undefined
+            : JSON.stringify([reviewRevision, contentRevision ?? null])
+        }
+      />
+    ) : null;
+  // A blocked state says why nothing can change: no Changes not published
+  // or Publish update beside it.
+  const publication =
+    publicationCard !== null || publishesUpdates ? (
+      publicationCard
+    ) : copiesShare &&
+      shared &&
+      rawExistingShare !== undefined &&
+      blocked === undefined ? (
       <div
         className="flex items-center gap-3"
         data-testid={`${p}-publication`}
@@ -2169,7 +2232,7 @@ export function ShareResourceDialog({
           {completionError}
         </Notice>
       )}
-      {publishError !== null && (
+      {publishError !== null && publicationCard === null && (
         <Notice
           intent="destructive"
           errorSource="share-resource-publish"

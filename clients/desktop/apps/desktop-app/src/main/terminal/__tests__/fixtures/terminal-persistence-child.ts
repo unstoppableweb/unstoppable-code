@@ -9,6 +9,7 @@ import {
   TerminalRecordRepository,
 } from '@canopy/core-runtime/node/terminal/record';
 import { TerminalPersistenceStore } from '../../persistence';
+import { WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION } from '@canopy/protocol/canopy-core';
 import type { TerminalRecordClientPort } from '../../record-client';
 import { TerminalRecordOutbox } from '../../record-outbox';
 
@@ -51,7 +52,15 @@ const records: TerminalRecordClientPort = {
   available: () => Promise.resolve(true),
   open: (client) => reach(() => authority.open(client)),
   historyRead: (params) => reach(() => authority.historyRead(params)),
-  apply: (params) => reach(() => authority.apply(params)),
+  // A current runtime: every batch under the newest `record.apply` revision.
+  // (The real record-client is not bundled into this child.)
+  apply: (params) =>
+    reach(() =>
+      authority.apply({
+        ...params,
+        revision: WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION,
+      }),
+    ),
   retire: (params) =>
     reach(() => {
       authority.retire(params);

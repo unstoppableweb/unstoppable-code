@@ -1622,6 +1622,13 @@
       "class": "approximate",
       "note": "Lucide rotate-ccw, 2px stroke. Replaces replay; regular 20px, compact 14px."
     },
+    "repeat": {
+      "source": "lucide",
+      "name": "repeat",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide repeat, 2px stroke. Repeating Bot work after its title; regular 20px, compact 14px."
+    },
     "requestClosed": {
       "source": "lucide",
       "name": "git-pull-request-closed",

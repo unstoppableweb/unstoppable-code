@@ -32,13 +32,20 @@ import {
   BotDescriptionSchema,
   BotGlyphSchema,
   BotNameSchema,
+  BotOwnerScopeSchema,
   BotRecordSchema,
   readStoredBotGlyph,
   type BotArchiveState,
+  type BotOwnerScope,
   type BotPin,
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core/bots/record';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  pinsInOwnScope,
+  readBotPinScopeEvidence,
+  type BotPinScopeSource,
+} from './pin-scope';
 import {
   isStorageOutcomeUnknownError,
   StorageOutcomeUnknownError,
@@ -55,6 +62,8 @@ const DEFAULT_LOCK_MAX_AGE_MS = 5 * 60_000;
 const RECLAIM_LOCK_STALE_MS = 5_000;
 const LOCK_RETRY_BASE_MS = 10;
 const LOCK_RETRY_JITTER_MS = 20;
+
+export type { BotPinScopeSource } from './pin-scope';
 
 export interface BotFileLockOptions {
   readonly timeoutMs?: number;
@@ -448,8 +457,11 @@ export function createBotIdGenerator(now: () => Date): () => BotId {
  * is written as version 2 (CAN-9943), so a build that predates image glyphs
  * reads it as newer (read-only) instead of quarantining it; any other file
  * stays version 1. Widening what a stored glyph may be needs another bump.
+ * A file holding a Bot's `ownerScope` is version 3 (CAN-10681) for the same
+ * reason.
  */
-const REGISTRY_VERSION = 2;
+const REGISTRY_VERSION = 3;
+const REGISTRY_IMAGE_GLYPH_VERSION = 2;
 const REGISTRY_IMAGE_FREE_VERSION = 1;
 const DEFAULT_TIMESTAMP = new Date(0).toISOString();
 const MAX_RECEIPTS = 256;
@@ -540,6 +552,7 @@ export interface BotCreateInput {
   pins?: readonly string[];
   showInSidebar?: boolean;
   pinnedToTop?: boolean;
+  ownerScope?: BotOwnerScope;
 }
 
 export interface BotUpdatePatch {
@@ -548,6 +561,9 @@ export interface BotUpdatePatch {
   glyph?: BotGlyph;
   showInSidebar?: boolean;
   pinnedToTop?: boolean;
+  ownerScope?: BotOwnerScope;
+  /** CAN-10684: stored pins a move removes; only with `ownerScope`. */
+  unpin?: readonly string[];
 }
 
 export interface BotRegistryStore {
@@ -580,6 +596,11 @@ export interface BotRegistryStore {
     expectedRevision: number,
     receipt?: BotRegistryReceipt,
   ): Promise<BotRecord>;
+  /**
+   * CAN-10626: the Bot a create saved under this receipt scope, while the
+   * receipt is kept (the same bounds a keyed replay uses); null otherwise.
+   */
+  createdUnder(scope: string): Promise<BotId | null>;
   /**
    * Main-internal (no protocol operation): name a Bot's current Primary
    * chat, the default Bot's included (BOTS-20). Increments `primaryRevision`
@@ -680,6 +701,11 @@ export interface BotRegistryStoreDependencies {
   /** ID of a new Primary chat tab; defaults to a random UUID, as for every tab. */
   newChatId?: () => string;
   /**
+   * CAN-10694: pinned projects' owners. With it, create and setPins store
+   * only the pins in the Bot's scope; without it every pin is stored.
+   */
+  pinScope?: BotPinScopeSource;
+  /**
    * The host's folder flush for durable writes (CAN-9910). Default
    * `syncBotDirectory`, whose read-only handle Windows refuses to flush.
    */
@@ -693,12 +719,15 @@ interface ParsedCreateInput {
   projectIds: string[];
   showInSidebar: boolean | undefined;
   pinnedToTop: boolean | undefined;
+  ownerScope: BotOwnerScope | undefined;
 }
 
 interface ParsedUpdatePatch {
   fields: Record<string, unknown>;
   hasName: boolean;
   name: string | undefined;
+  /** CAN-10684: stored pins a move removes. */
+  unpin?: string[];
 }
 
 export type RegistryFileParseResult =
@@ -796,10 +825,31 @@ function hasImageGlyph(record: BotRecord): boolean {
   return record.glyph.kind === 'image';
 }
 
+/** The oldest file version that can hold every one of `bots`. */
+function registryFileVersion(bots: readonly BotRecord[]): number {
+  if (bots.some((bot) => bot.ownerScope !== undefined)) return REGISTRY_VERSION;
+  return bots.some(hasImageGlyph)
+    ? REGISTRY_IMAGE_GLYPH_VERSION
+    : REGISTRY_IMAGE_FREE_VERSION;
+}
+
+function parseOwnerScope(value: unknown): BotOwnerScope {
+  const result = BotOwnerScopeSchema.safeParse(value);
+  if (!result.success) throw new BotRegistryError('invalid_input');
+  return result.data;
+}
+
 function parseGlyph(value: unknown): BotGlyph {
   const result = BotGlyphSchema.safeParse(value);
   if (!result.success) throw new BotRegistryError('invalid_input');
   return result.data;
+}
+
+/** The string ids of a request, for reading their owners before it is parsed. */
+function requestedProjectIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((id): id is string => typeof id === 'string')
+    : [];
 }
 
 function parseStringList(value: unknown): string[] {
@@ -815,6 +865,24 @@ function parseStringList(value: unknown): string[] {
     result.push(item);
   }
   return result;
+}
+
+/**
+ * CAN-10684: `pins` without `unpin`, every other pin in place with its
+ * `pinnedAt` (hidden pins to deleted projects included). Each unpin must be
+ * a stored pin: an update only drops pins.
+ */
+function withoutPins(
+  pins: readonly BotPin[],
+  unpin: readonly string[],
+): BotPin[] {
+  const stored = new Set(pins.map((pin) => pin.projectId));
+  if (unpin.some((projectId) => !stored.has(projectId)))
+    throw new BotRegistryError('invalid_input');
+  const dropped = new Set(unpin);
+  return pins
+    .filter((pin) => !dropped.has(pin.projectId))
+    .map((pin) => ({ ...pin }));
 }
 
 function hasOwn(value: object, key: string): boolean {
@@ -840,6 +908,7 @@ function parseCreateInput(value: unknown): ParsedCreateInput {
       'pins',
       'showInSidebar',
       'pinnedToTop',
+      'ownerScope',
     ])
   ) {
     throw new BotRegistryError('invalid_input');
@@ -859,6 +928,10 @@ function parseCreateInput(value: unknown): ParsedCreateInput {
     projectIds,
     showInSidebar: parseOptionalBoolean(value, 'showInSidebar'),
     pinnedToTop: parseOptionalBoolean(value, 'pinnedToTop'),
+    ownerScope:
+      hasOwn(value, 'ownerScope') && value.ownerScope !== undefined
+        ? parseOwnerScope(value.ownerScope)
+        : undefined,
   };
 }
 
@@ -870,6 +943,8 @@ function parseUpdatePatch(value: unknown): ParsedUpdatePatch {
       'glyph',
       'showInSidebar',
       'pinnedToTop',
+      'ownerScope',
+      'unpin',
     ])
   ) {
     throw new BotRegistryError('invalid_input');
@@ -891,7 +966,18 @@ function parseUpdatePatch(value: unknown): ParsedUpdatePatch {
   if (hasOwn(value, 'pinnedToTop')) {
     fields.pinnedToTop = parseOptionalBoolean(value, 'pinnedToTop');
   }
-  return { fields, hasName, name };
+  if (hasOwn(value, 'ownerScope')) {
+    fields.ownerScope = parseOwnerScope(value.ownerScope);
+  }
+  // CAN-10684: a move's unpins ride with its scope, never alone.
+  let unpin: string[] | undefined;
+  if (hasOwn(value, 'unpin')) {
+    if (!hasOwn(value, 'ownerScope'))
+      throw new BotRegistryError('invalid_input');
+    unpin = parseStringList(value.unpin);
+    if (unpin.length === 0) throw new BotRegistryError('invalid_input');
+  }
+  return { fields, hasName, name, ...(unpin === undefined ? {} : { unpin }) };
 }
 
 /** A tab ID: never empty and never the host-resolved alias itself. */
@@ -1001,6 +1087,7 @@ export function parseRegistryFile(value: unknown): RegistryFileParseResult {
   }
   if (
     (value.version !== REGISTRY_IMAGE_FREE_VERSION &&
+      value.version !== REGISTRY_IMAGE_GLYPH_VERSION &&
       value.version !== REGISTRY_VERSION) ||
     !Array.isArray(value.bots) ||
     !Object.keys(value).every(
@@ -1604,11 +1691,10 @@ export function createBotRegistryStore(
     const boundedReceipts = nextReceipts.slice(-MAX_RECEIPTS);
     const serializedFile = `${JSON.stringify(
       {
-        version:
-          nextRecords.some(hasImageGlyph) ||
-          boundedReceipts.some((receipt) => hasImageGlyph(receipt.bot))
-            ? REGISTRY_VERSION
-            : REGISTRY_IMAGE_FREE_VERSION,
+        version: registryFileVersion([
+          ...nextRecords,
+          ...boundedReceipts.map((receipt) => receipt.bot),
+        ]),
         bots: nextRecords,
         receipts: boundedReceipts,
       },
@@ -1705,6 +1791,19 @@ export function createBotRegistryStore(
   const store: BotRegistryStore = {
     load,
     loadForRead: (): Promise<void> => serialize(loadForReadIfNeeded),
+    createdUnder: (scope: string): Promise<BotId | null> =>
+      serialize(async (): Promise<BotId | null> => {
+        await loadForReadIfNeeded();
+        const cutoff = Date.parse(currentTime()) - RECEIPT_MAX_AGE_MS;
+        const found = receipts
+          .filter((candidate) => Date.parse(candidate.completedAt) >= cutoff)
+          .slice(-MAX_RECEIPTS)
+          .find(
+            (candidate) =>
+              candidate.scope === scope && candidate.operation === 'create',
+          );
+        return found?.bot.botId ?? null;
+      }),
     snapshot: (): readonly BotRecord[] => records.map(cloneRecord),
     onCommitted: (listener: BotRegistryCommitListener): (() => void) => {
       commitListeners.add(listener);
@@ -1712,11 +1811,16 @@ export function createBotRegistryStore(
         commitListeners.delete(listener);
       };
     },
-    create: (
+    create: async (
       input: BotCreateInput,
       receipt?: BotRegistryReceipt,
-    ): Promise<BotRecord> =>
-      mutate(
+    ): Promise<BotRecord> => {
+      // CAN-10694: owners are read before the lock is taken.
+      const evidence = await readBotPinScopeEvidence(
+        dependencies.pinScope,
+        requestedProjectIds(input.pins),
+      );
+      return mutate(
         'create',
         receipt,
         (): void => undefined,
@@ -1724,6 +1828,11 @@ export function createBotRegistryStore(
           const parsedInput = parseCreateInput(input);
           assertNameAvailable(parsedInput.name);
           await requirePinsExist(parsedInput.projectIds);
+          const pinnedIds = pinsInOwnScope(
+            { kind: 'custom', ownerScope: parsedInput.ownerScope },
+            parsedInput.projectIds.map((projectId) => ({ projectId })),
+            evidence,
+          ).map((pin) => pin.projectId);
           const timestamp = currentTime();
           let botId: BotId;
           try {
@@ -1748,7 +1857,7 @@ export function createBotRegistryStore(
             name: parsedInput.name,
             description: parsedInput.description,
             glyph: parsedInput.glyph,
-            pins: parsedInput.projectIds.map((projectId) => ({
+            pins: pinnedIds.map((projectId) => ({
               projectId,
               pinnedAt: timestamp,
             })),
@@ -1760,6 +1869,9 @@ export function createBotRegistryStore(
             updatedAt: timestamp,
             revision: 1,
             deletedAt: null,
+            ...(parsedInput.ownerScope === undefined
+              ? {}
+              : { ownerScope: parsedInput.ownerScope }),
           };
           const parsedRecord = BotRecordSchema.safeParse(candidate);
           if (!parsedRecord.success)
@@ -1776,7 +1888,8 @@ export function createBotRegistryStore(
           );
           return cloneRecord(parsedRecord.data);
         },
-      ),
+      );
+    },
     update: (
       botId: string,
       expectedRevision: number,
@@ -1792,6 +1905,9 @@ export function createBotRegistryStore(
           const parsedPatch = parseUpdatePatch(patch);
           const record = requireBot(botId);
           assertRevision(record, expectedRevision);
+          // CAN-10681: the default Bot belongs to every scope.
+          if (record.kind === 'default' && 'ownerScope' in parsedPatch.fields)
+            throw new BotRegistryError('invalid_input');
           if (parsedPatch.hasName && parsedPatch.name !== undefined) {
             assertNameAvailable(parsedPatch.name, botId);
           }
@@ -1800,6 +1916,9 @@ export function createBotRegistryStore(
           const candidate: unknown = {
             ...record,
             ...parsedPatch.fields,
+            ...(parsedPatch.unpin === undefined
+              ? {}
+              : { pins: withoutPins(record.pins, parsedPatch.unpin) }),
             updatedAt,
             revision: record.revision + 1,
           };
@@ -1824,13 +1943,20 @@ export function createBotRegistryStore(
           return cloneRecord(parsedRecord.data);
         },
       ),
-    setPins: (
+    setPins: async (
       botId: string,
       expectedRevision: number,
       projectIds: readonly string[],
       receipt?: BotRegistryReceipt,
-    ): Promise<BotRecord> =>
-      mutate(
+    ): Promise<BotRecord> => {
+      // CAN-10694: owners are read before the lock is taken. A kept pin to
+      // a gone project isn't among them: its owner is unknown, so it stays.
+      // The default Bot keeps every pin, so it needs none.
+      const evidence = await readBotPinScopeEvidence(
+        botId === APP_ADVISOR_BOT_ID ? undefined : dependencies.pinScope,
+        requestedProjectIds(projectIds),
+      );
+      return mutate(
         'pins.set',
         receipt,
         (): void => undefined,
@@ -1853,15 +1979,21 @@ export function createBotRegistryStore(
             new Set(parsedProjectIds),
           );
           const updatedAt = updatedTimestamp(record, timestamp);
-          const candidate: unknown = {
-            ...record,
-            pins: [
+          // The scope the Bot has with the pins written, never the old ones.
+          const pins = pinsInOwnScope(
+            record,
+            [
               ...parsedProjectIds.map((projectId) => ({
                 projectId,
                 pinnedAt: previousPinnedAt.get(projectId) ?? timestamp,
               })),
               ...hiddenPins,
             ],
+            evidence,
+          );
+          const candidate: unknown = {
+            ...record,
+            pins,
             updatedAt,
             revision: record.revision + 1,
           };
@@ -1885,7 +2017,8 @@ export function createBotRegistryStore(
           );
           return cloneRecord(parsedRecord.data);
         },
-      ),
+      );
+    },
     delete: (
       botId: string,
       expectedRevision: number,
@@ -2159,19 +2292,25 @@ export interface BotVisibilityDependencies {
   isEnabled: () => boolean;
   projectExists: (projectId: string) => Promise<boolean>;
   log?: (message: string) => void;
+  /** CAN-10694: pinned projects' owners, for `pinsInScope`; absent: every pin counts. */
+  pinScope?: BotPinScopeSource;
 }
 
 /**
  * Bots as callers see them. Their pins leave out gone projects only: a
  * caller edits the list it read and saves it whole, so a pin that can't be
  * checked stays in it. `pinnedProjectIds`, a scope hint, has only the
- * projects confirmed now.
+ * projects confirmed now, in the Bot's scope. Behaviour reads pins through
+ * `pinsInScope` (CAN-10694): a pin outside the Bot's scope is listed here
+ * until the next pin write drops it, but wakes, names and reaches nothing.
  */
 export interface BotVisibility {
   readVisibleBots(): Promise<BotRecord[]>;
   readVisibleBot(botId: string): Promise<BotRecord>;
   projectVisible(record: BotRecord): Promise<BotRecord>;
   pinnedProjectIds(botId: string): Promise<string[]>;
+  /** The record's pins that count: those in its scope (CAN-10680 rule C). */
+  pinsInScope(record: BotRecord): Promise<BotPin[]>;
   memoryBotIds(): Promise<BotId[]>;
 }
 
@@ -2235,11 +2374,23 @@ export function createBotVisibility(
     return withVisiblePins(record, { logged: false });
   }
 
+  async function pinsInScope(record: BotRecord): Promise<BotPin[]> {
+    // The default Bot belongs to every scope: no owner reads.
+    if (record.kind === 'default') return [...record.pins];
+    const evidence = await readBotPinScopeEvidence(
+      dependencies.pinScope,
+      record.pins.map((pin) => pin.projectId),
+    );
+    return pinsInOwnScope(record, record.pins, evidence);
+  }
+
   async function pinnedProjectIds(botId: string): Promise<string[]> {
     if (!dependencies.isEnabled()) return [];
     try {
       const confirmed: string[] = [];
-      for (const { projectId } of (await readVisibleBot(botId)).pins) {
+      for (const { projectId } of await pinsInScope(
+        await readVisibleBot(botId),
+      )) {
         const state = await pinProjectState(
           dependencies.projectExists,
           projectId,
@@ -2264,6 +2415,7 @@ export function createBotVisibility(
     readVisibleBot,
     projectVisible,
     pinnedProjectIds,
+    pinsInScope,
     memoryBotIds,
   };
 }
@@ -2310,6 +2462,17 @@ export function isTrustedLocalDesktopBotCaller(
   );
 }
 
+/** The principal every trusted local desktop caller's receipts are kept under. */
+export const LOCAL_DESKTOP_RECEIPT_PRINCIPAL = 'local-desktop-user';
+
+/** A keyed write's receipt scope: one per principal and idempotency key. */
+export function botRegistryReceiptScope(
+  principal: string,
+  key: string,
+): string {
+  return sha256(`${principal}\0${key}`);
+}
+
 /**
  * Canonical idempotency receipt for a keyed Bot registry write, shared between
  * `@canopy/core-runtime/node/bots/module` and desktop's `core-bots-adapter`.
@@ -2327,7 +2490,7 @@ export function buildBotRegistryReceipt(
       : `${operation}\0${idempotencyKey}`;
   const trustedLocal = isTrustedLocalDesktopBotCaller(context);
   const principal = trustedLocal
-    ? 'local-desktop-user'
+    ? LOCAL_DESKTOP_RECEIPT_PRINCIPAL
     : context.caller.principalId;
   const legacyScopes =
     operation !== undefined && trustedLocal
@@ -2338,7 +2501,7 @@ export function buildBotRegistryReceipt(
   const { _meta: metadata, ...replayed } = params;
   void metadata;
   return {
-    scope: sha256(`${principal}\0${key}`),
+    scope: botRegistryReceiptScope(principal, key),
     fingerprint: sha256(stableStringify(replayed) ?? 'null'),
     ...(legacyScopes === undefined ? {} : { legacyScopes }),
   };

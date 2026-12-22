@@ -17,6 +17,8 @@ import {
 } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
+  PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED,
+  pipelineDefinitionChecksum,
   pipelineDefinitionError,
   pipelineDefinitionOwnerKey,
   pipelineDefinitionReplayKey,
@@ -64,6 +66,11 @@ import {
   listStoredPipelines,
   type StoredPipelineInfo,
 } from '@canopy/execution-engine/pipelines/store-read';
+import { getDataDir } from '../lib/paths';
+import {
+  clearBoundPipelineRetirement,
+  hasBoundPipelineRetirement,
+} from '../pipelines/pipeline-package-install-store';
 import {
   removeStoredPipeline,
   removeUnlistedStoredPipelineDocument,
@@ -376,6 +383,7 @@ async function sendDefinitionWrite<Result>(
     route.claimsOwnerBeforeCommit?.(operation) === true
   )
     return sendRoutedDefinitionWrite(route, idempotencyKey, routed, {
+      operation,
       pending: markedWriteOwner(marker, write.isNew),
       marked: {
         marker,
@@ -402,7 +410,10 @@ async function sendDefinitionWrite<Result>(
   if (!route?.serves(operation)) return inProcess();
   if (!routeImplements(route, operation)) throw unservedRouteWrite();
   const pending = typeof owner === 'function' ? await owner() : owner;
-  return sendRoutedDefinitionWrite(route, idempotencyKey, routed, { pending });
+  return sendRoutedDefinitionWrite(route, idempotencyKey, routed, {
+    operation,
+    pending,
+  });
 }
 
 export function assertInterfaceDelete(
@@ -488,6 +499,7 @@ export async function sendRuntimeDefinitionWrite<Result>(
   if (!routeImplements(route, operation)) throw unservedRouteWrite();
   try {
     return await sendRoutedDefinitionWrite(route, idempotencyKey, routed, {
+      operation,
       pending: undefined,
       delivery,
     });
@@ -526,11 +538,13 @@ async function sendRoutedDefinitionWrite<Result>(
     options: DefinitionInstructionOptions,
   ) => Promise<Result>,
   {
+    operation,
     pending,
     marked,
     delivery,
     sentAs = route.clientInstanceId,
   }: {
+    operation?: PipelineDefinitionWriteOperation;
     pending: PendingDefinitionOwner | undefined;
     marked?: {
       readonly marker: RequiredUserPipelineMarker;
@@ -546,6 +560,26 @@ async function sendRoutedDefinitionWrite<Result>(
   // the commit from what is registered here (CAN-7507). The caller still
   // records it once the write answers.
   const ownerKey = pipelineDefinitionOwnerKey(sentAs, idempotencyKey);
+  const retirement =
+    operation === 'upsert' || operation === 'delete'
+      ? { op: operation, ownerKey }
+      : undefined;
+  const clearRetirementBinding = async (): Promise<void> => {
+    if (retirement === undefined) return;
+    await clearBoundPipelineRetirement(getDataDir(), retirement).catch(
+      () => undefined,
+    );
+  };
+  // CAN-9910: a binding already on disk belongs to an earlier attempt of this
+  // key, which may have committed and still owe its retirement, so a refusal
+  // clears only a binding absent before this attempt, and only when the write
+  // itself was refused. An unreadable state keeps the binding. The read runs
+  // beside the send, never ahead of it: one that observes this attempt's own
+  // binding only keeps it, the same as an unreadable state.
+  const boundBefore: Promise<boolean> =
+    retirement === undefined
+      ? Promise.resolve(false)
+      : hasBoundPipelineRetirement(getDataDir(), retirement).catch(() => true);
   // A write with no owner to record is registered as such (CAN-7524), so its
   // marked effect is answered rather than refused.
   const release = pending
@@ -561,12 +595,32 @@ async function sendRoutedDefinitionWrite<Result>(
     );
   } catch (error) {
     const unknown = error instanceof CanopyOutcomeUnknownError;
+    // CAN-9910: a committed write whose owner effects failed is no refusal.
+    // Its author was never recorded, so the mark stays held and the content
+    // stays refused for runs until a later save is confirmed; a resend of
+    // this key still finds its owner.
+    const committed =
+      !unknown &&
+      (error instanceof CanopyClientError ||
+        error instanceof CanopyOperationError) &&
+      isOwnerEffectsFailure(error.payload);
     const cleared = settlePendingDefinitionMark(
       ownerKey,
-      unknown ? 'unknown' : 'refused',
+      unknown ? 'unknown' : committed ? 'unconfirmed' : 'refused',
     );
     if (cleared !== undefined) clearUserPipelineMarkerWritePending(cleared);
-    release?.(unknown ? 'unknown' : 'settled');
+    release?.(unknown || committed ? 'unknown' : 'settled');
+    // Only the write's own refusal (a `core.pipeline.*` code) says this key
+    // committed nothing. A replay refusal, such as a conflicting payload, a
+    // superseded or expired key, or a send that never went out, can answer
+    // while another attempt of the key committed and still owes retirement.
+    const writeRefused =
+      (error instanceof CanopyClientError ||
+        error instanceof CanopyOperationError) &&
+      typeof error.payload.code === 'string' &&
+      error.payload.code.startsWith('core.pipeline.');
+    if (!unknown && !committed && writeRefused && !(await boundBefore))
+      await clearRetirementBinding();
     throw error;
   }
   try {
@@ -580,6 +634,7 @@ async function sendRoutedDefinitionWrite<Result>(
     else settlePendingDefinitionMark(ownerKey, 'answered');
   } finally {
     release?.('settled');
+    await clearRetirementBinding();
   }
   return result;
 }
@@ -741,6 +796,14 @@ async function deliverDefinitionWrite<Result>(
       } catch (error) {
         const failure = toCanopyClientError(error).payload;
         if (!inFlight && isDefinitionNotSent(error)) throw error;
+        // The daemon's answer for this key: the write committed and its
+        // owner's effects failed (CAN-9910). Definite, whatever an earlier
+        // attempt left unknown; a resend finishes the effects.
+        if (isOwnerEffectsFailure(failure)) {
+          uncertain = false;
+          inFlight = false;
+          throw error;
+        }
         mayHaveSent = true;
         // A cancel after the send is never the daemon's refusal: the session
         // fence answers it in place of whatever the daemon said once the
@@ -760,6 +823,12 @@ async function deliverDefinitionWrite<Result>(
     },
     { replay: 'same_idempotency_key', signal: delivery?.signal, timeoutMs },
   ).catch((error: unknown) => {
+    if (
+      (error instanceof CanopyClientError ||
+        error instanceof CanopyOperationError) &&
+      isOwnerEffectsFailure(error.payload)
+    )
+      throw error;
     throw uncertain ||
       inFlight ||
       (mayHaveSent &&
@@ -768,6 +837,18 @@ async function deliverDefinitionWrite<Result>(
       ? new CanopyOutcomeUnknownError()
       : error;
   });
+}
+
+/** A committed edit's or delete's failed owner effects (CAN-9910). */
+function isOwnerEffectsFailure(payload: {
+  readonly details?: unknown;
+}): boolean {
+  const { details } = payload;
+  return (
+    typeof details === 'object' &&
+    details !== null &&
+    Reflect.get(details, PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED) === true
+  );
 }
 
 /**
@@ -929,6 +1010,17 @@ async function republishPipelineSchedules(pipelineId: string): Promise<void> {
       )
         return;
     }
+    // CAN-5727: any save, an agent's or the editor's, may change what the
+    // workflow bills, so its schedules stop waiting for credits. A failed
+    // write stays queued in the service and the next due pass retries it.
+    await service
+      .endCreditsHoldsForPipeline(pipelineId)
+      .catch((error: unknown) =>
+        logMainProcessWarn(
+          "[pipelines] A saved workflow's credits holds didn't end; retrying on the next due pass",
+          error,
+        ),
+      );
     await service.republish();
   } catch {
     // Nothing to tell the windows; their next snapshot carries the change.
@@ -1080,6 +1172,7 @@ function savedPipelineInfo(
     ),
     scopes: definition.executionScopes,
     revision: definition.revision,
+    textChecksum: pipelineDefinitionChecksum(definition.document),
     source: 'user',
     readonly: false,
   };
@@ -1773,7 +1866,10 @@ function desktopPipelineData(
           // The revision is the document's own, never a later save's: a
           // caller sends it back as the write's precondition.
           ...(definition.source === 'user'
-            ? { revision: definition.revision }
+            ? {
+                revision: definition.revision,
+                textChecksum: pipelineDefinitionChecksum(definition.document),
+              }
             : {}),
           scopes: entry.scopes ?? definition.executionScopes,
           source: definition.source,

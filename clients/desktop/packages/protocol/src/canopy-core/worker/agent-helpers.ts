@@ -27,6 +27,7 @@ export const WORKER_AGENT_GRANTS = {
 export const WORKER_AGENT_HELPER_KINDS = [
   'automation_if_command_generation',
   'bot_avatar_generation',
+  'bot_job_suggestion',
   'bot_share_fix',
   'branch_naming',
   'chat_archive_summary',
@@ -49,6 +50,20 @@ export const WORKER_AGENT_HELPER_KINDS = [
   'worktree_summary',
 ] as const;
 export type WorkerAgentHelperKind = (typeof WORKER_AGENT_HELPER_KINDS)[number];
+
+/** Window-scoped, report-only Bot requests use the same owner broker. */
+export type BotHelperKind =
+  | 'bot_avatar_generation'
+  | 'bot_share_fix'
+  | 'bot_job_suggestion';
+
+export function isBotHelperKind(kind: string): kind is BotHelperKind {
+  return (
+    kind === 'bot_avatar_generation' ||
+    kind === 'bot_share_fix' ||
+    kind === 'bot_job_suggestion'
+  );
+}
 
 export const WORKER_AGENT_HELPER_ERROR_CODES = [
   'worker.agent.helperLaunchUnavailable',
@@ -149,8 +164,9 @@ export const WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS =
       // kind, which a version 3 reader rejects. 5 (CAN-10030): the
       // `bot_share_fix` kind, which a version 4 reader rejects. 6
       // (CAN-10503): the `gmail_trigger_poll` kind, which a version 5 reader
-      // rejects.
-      version: 6,
+      // rejects. 7 (CAN-10625): the `bot_job_suggestion` kind, which a
+      // version 6 reader rejects.
+      version: 7,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

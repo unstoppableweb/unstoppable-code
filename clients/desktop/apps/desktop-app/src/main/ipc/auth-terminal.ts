@@ -13,14 +13,18 @@ import {
   type AuthTerminalWriteRequest,
   type AuthTerminalProvider,
 } from '@canopy/desktop-shared/types';
+import {
+  SIGN_IN_TERMINAL_MAX_LENGTH,
+  SIGN_IN_TERMINAL_MAX_DIMENSION,
+} from '@canopy/protocol/canopy-core';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
 import {
   getActiveSignInTerminalSessionId,
-  resizeSignInTerminal,
+  controlSignInTerminal,
+  revokeSignInTerminalInput,
   setSignInTerminalEventSender,
   startSignInTerminal,
   stopSignInTerminal,
-  writeSignInTerminal,
 } from '../sign-in-runs/sign-in-runs';
 import { registerIpcHandler } from './register';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
@@ -101,11 +105,13 @@ const REMOTE_SIGN_IN_DEADLINE_MS = 660_000;
 // Allow the 30-minute managed install and its verification before waiting for input.
 const REMOTE_ANTIGRAVITY_SETUP_DEADLINE_MS = 35 * 60_000;
 
-/**
- * The most one write may carry. A pasted code or a typed key is far below
- * it; a larger write is refused before any sign-in reads it.
- */
-const MAX_WRITE_LENGTH = 16_384;
+function validDimension(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= SIGN_IN_TERMINAL_MAX_DIMENSION
+  );
+}
 
 export { SIGN_IN_ALREADY_RUNNING_MESSAGE };
 
@@ -383,6 +389,7 @@ export function registerAuthTerminalHandlers(
               provider,
               cols: request.cols,
               rows: request.rows,
+              owner: event.sender,
               verifiedOpenCodeExecutable: runtime.executable,
               ...remoteStart,
             });
@@ -412,6 +419,7 @@ export function registerAuthTerminalHandlers(
         // Nothing has waited since the check above, so it still holds.
         const startNow = (): Promise<string> =>
           startSignInTerminal({
+            owner: event.sender,
             provider,
             cols: request.cols,
             rows: request.rows,
@@ -447,31 +455,63 @@ export function registerAuthTerminalHandlers(
     },
   );
 
+  const writer =
+    (sender: WebContents, sessionId: string): (() => boolean) =>
+    () => {
+      if (sender.isDestroyed()) return false;
+      assertSessionWriter(sender, sessionId);
+      return true;
+    };
+
   registerIpcHandler<[AuthTerminalWriteRequest], void>(
     IPC_CHANNELS.authTerminalWrite,
-    (event, request): void => {
+    async (event, request): Promise<void> => {
       if (typeof request.data !== 'string')
         throw new Error('Invalid sign-in input.');
-      if (request.data.length > MAX_WRITE_LENGTH)
+      if (request.data.length > SIGN_IN_TERMINAL_MAX_LENGTH)
         throw new Error('Sign-in input is too long.');
       assertSessionWriter(event.sender, request.sessionId);
-      writeSignInTerminal(request.sessionId, request.data);
+      if (!request.data.length) return;
+      await controlSignInTerminal(
+        request.sessionId,
+        event.sender,
+        writer(event.sender, request.sessionId),
+        { data: request.data },
+      );
     },
   );
 
   registerIpcHandler<[AuthTerminalResizeRequest], void>(
     IPC_CHANNELS.authTerminalResize,
-    (event, request): void => {
+    async (event, request): Promise<void> => {
       assertSessionWriter(event.sender, request.sessionId);
-      resizeSignInTerminal(request.sessionId, request.cols, request.rows);
+      if (!validDimension(request.cols) || !validDimension(request.rows))
+        return;
+      await controlSignInTerminal(
+        request.sessionId,
+        event.sender,
+        writer(event.sender, request.sessionId),
+        { cols: request.cols, rows: request.rows },
+      );
     },
   );
 
   registerIpcHandler<[AuthTerminalStopRequest], void>(
     IPC_CHANNELS.authTerminalStop,
-    (event, request): void => {
+    async (event, request): Promise<void> => {
       assertSessionWriter(event.sender, request.sessionId);
-      stopSignInTerminal(request.sessionId);
+      revokeSignInTerminalInput(request.sessionId);
+      // CAN-9909 auth-terminal flip: core-daemon owns the sign-in attempt
+      // (the session id is its run id) and stops it, asking main to end the
+      // terminal it staged. When the daemon holds no such attempt or cannot
+      // be reached, main still ends its own terminal: stopping only ends the
+      // window in which the provider writes its credentials.
+      try {
+        const route = await import('../sign-in-runs/daemon-sign-in-route');
+        await route.cancelSignInOnDaemon(request.sessionId);
+      } catch {
+        stopSignInTerminal(request.sessionId);
+      }
     },
   );
 }

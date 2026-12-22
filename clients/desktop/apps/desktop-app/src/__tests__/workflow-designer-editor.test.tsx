@@ -68,34 +68,49 @@ import {
   BotSchedulePresetPicker,
   BotSchedulesPanel,
   BotTriggersPanel,
-  NewBotDialog,
-  type BotScheduleActions,
   type BotSchedulesPanelProps,
   type BotTriggersPanelProps,
 } from '@canopy/ui-app/bots';
-import type {
-  BotsClient,
-  BotsNewBotRequest,
-  BotsNewBotResult,
-  BotsSnapshot,
-} from '@canopy/app-core';
-import { renderBotTemplateInstructions } from '@canopy/app-core/bots';
-import { useNewBotDialog } from '@canopy/app-state/bots';
-import {
-  BOT_TEMPLATES,
-  botTemplate,
-  botTemplateProvenance,
-  type BotTemplateRef,
-} from '@canopy/protocol/bots/bot-templates';
+import { botTemplateProvenance } from '@canopy/protocol/bots/bot-templates';
 import {
   EMPTY_BOT_TRIGGER_SETTINGS,
   type BotTriggerChange,
 } from '@canopy/protocol/bots/bot-triggers';
-import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { buildTimeSlotOptions } from '../renderer/src/lib/timeSlotOptions';
 import { scheduleTimeZoneNote } from '../renderer/src/lib/scheduleRunsIn';
 import { designerCardLines } from '../renderer/src/lib/designerCardLines';
 import { getDraftValidation } from '../renderer/src/lib/pipelineEditor';
+import type { AutomationAction } from '@canopy/desktop-shared/types';
+import {
+  getAutomationChatRunMode,
+  getAutomationChatRunModeLabel,
+  getAutomationExistingChatTarget,
+} from '@canopy/desktop-shared/lib/automations';
+import {
+  chatAutomationToPipeline,
+  ownedPipelineToChatAction,
+} from '@canopy/desktop-shared/lib/chat-automation-conversion';
+import {
+  APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+} from '@canopy/protocol/chat-targets';
+import { pipelineTaskEntries } from '@canopy/ui-app/workflows';
+import {
+  activityToFormState,
+  applyAppAdvisorActionCategorySelection,
+  applyAppAdvisorRunModeSelection,
+  applyAutomationFormBot,
+  automationDraftFromSeed,
+  automationFormChatRunMode,
+  automationFormChatTarget,
+  automationFormCustomBotId,
+  botRunInModes,
+  botTargetRunMode,
+  buildAction,
+  emptyFormState,
+  type FormState,
+} from '../renderer/src/components/automations/form/automationFormState';
+import { withBotPrimaryTaskChoice } from '../renderer/src/lib/workflowTaskChoices';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 // The editor opens in Flow, whose canvas measures itself; jsdom cannot.
@@ -714,16 +729,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     );
   }
 
-  function actions(): jest.Mocked<BotScheduleActions> {
-    return {
-      setEnabled: jest.fn(),
-      review: jest.fn(),
-      edit: jest.fn(),
-      remove: jest.fn(),
-      create: jest.fn(),
-    };
-  }
-
   function render(props: BotSchedulesPanelProps): void {
     act(() => root.render(<BotSchedulesPanel {...props} />));
   }
@@ -758,7 +763,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
       now,
       onRetry,
       testIdPrefix: 'bot',
-      mode: 'read-only',
     } as const;
     render({ ...common, schedules: { status: 'loading' } });
     act(() => {
@@ -779,29 +783,18 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it('offers New schedule when there are none, only where schedules change', () => {
-    const edit = actions();
-    const common = {
+  it('says there are none, in the computer’s zone, and where schedules change', () => {
+    render({
       schedules: { status: 'ok', rows: [] },
       timeZone: zone,
       now,
       onRetry: jest.fn(),
       testIdPrefix: 'bot',
-    } as const;
-    render({ ...common, mode: 'edit', actions: edit });
+    });
     expect(text('bot-schedules-empty')).toContain('No schedules yet');
-    expect(text('bot-schedules-empty')).toContain(
-      'Have this Bot start work on its own, like a summary every weekday at 09:00.',
-    );
     expect(text('bot-schedules-time-zone')).toBe(
       'Times are in Tokyo time (UTC+9).',
     );
-    expect(byId('bot-schedules-read-only')).toBeNull();
-    click('bot-schedules-new');
-    expect(edit.create).toHaveBeenCalledTimes(1);
-
-    render({ ...common, mode: 'read-only' });
-    expect(text('bot-schedules-empty')).toContain('No schedules yet');
     expect(byId('bot-schedules-new')).toBeNull();
     expect(text('bot-schedules-read-only')).toContain(
       'Change this Bot’s schedules in the app on your computer.',
@@ -809,11 +802,8 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
   });
 
   it("lists each schedule's words, status and times in the computer's zone", () => {
-    const edit = actions();
     render({
       schedules: { status: 'ok', rows: storedRows() },
-      mode: 'edit',
-      actions: edit,
       timeZone: zone,
       now,
       onRetry: jest.fn(),
@@ -824,7 +814,7 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     expect(text(row('routine-1'))).toContain('Morning summary');
     expect(text(`${row('routine-1')}-when`)).toBe('Every weekday at 09:00');
     expect(text(`${row('routine-1')}-status`)).toBe(
-      'Next: Today, 9:00 AM · Last run failed 2h ago',
+      'On · Next: Today, 9:00 AM · Last run failed 2h ago',
     );
     expect(text(`${row('off')}-status`)).toBe('Off · Its Bot was deleted.');
     expect(text(`${row('shared')}-status`)).toBe(
@@ -841,7 +831,7 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     // A cron that isn't a preset also shows itself.
     expect(text(`${row('custom')}-when`)).toContain('*/7 * * * *');
     expect(text(`${row('once')}-when`)).toBe('Once, Dec 31 at 9:30 AM');
-    expect(text(`${row('once')}-status`)).toBe('Next: Dec 31, 9:30 AM');
+    expect(text(`${row('once')}-status`)).toBe('On · Next: Dec 31, 9:30 AM');
     // A trigger this build can't read: shown, with no switch.
     expect(text(`${row('unknown')}-when`)).toBe(
       'This schedule can’t be shown here',
@@ -854,7 +844,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     // A browser that doesn't know the zone names no time at all.
     render({
       schedules: { status: 'ok', rows: storedRows() },
-      mode: 'read-only',
       timeZone: 'Not/AZone',
       now,
       onRetry: jest.fn(),
@@ -866,91 +855,9 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
     expect(text(`${row('once')}-when`)).toBe('Once');
   });
 
-  it('switches unheld schedules, sends held ones to review, and waits on a pending save', () => {
-    const edit = actions();
-    const props = {
-      schedules: { status: 'ok', rows: storedRows() },
-      mode: 'edit',
-      actions: edit,
-      timeZone: zone,
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    } as const;
-    render(props);
-    click(`${row('routine-1')}-switch`);
-    expect(edit.setEnabled).toHaveBeenLastCalledWith('routine-1', false);
-    click(`${row('off')}-switch`);
-    expect(edit.setEnabled).toHaveBeenLastCalledWith('off', true);
-    for (const held of ['shared', 'template', 'held-other']) {
-      expect(byId(`${row(held)}-switch`)).toBeNull();
-      click(`${row(held)}-review`);
-      expect(edit.review).toHaveBeenLastCalledWith(held);
-    }
-    expect(edit.setEnabled).toHaveBeenCalledTimes(2);
-
-    render({ ...props, pendingIds: new Set(['routine-1']) });
-    const pending = byId(`${row('routine-1')}-switch`);
-    const pendingControl =
-      pending instanceof HTMLInputElement ||
-      pending instanceof HTMLButtonElement
-        ? pending
-        : pending?.querySelector('input, button');
-    expect(pendingControl?.hasAttribute('disabled')).toBe(true);
-
-    render({ ...props, failure: 'The schedule couldn’t be changed.' });
-    expect(text('bot-schedules-failure')).toBe(
-      'The schedule couldn’t be changed.',
-    );
-  });
-
-  it('edits any schedule, deletes a chat schedule only after the confirm, and drops a stale confirm', () => {
-    const edit = actions();
-    const props = {
-      schedules: { status: 'ok', rows: storedRows() },
-      mode: 'edit',
-      actions: edit,
-      timeZone: zone,
-      now,
-      onRetry: jest.fn(),
-      testIdPrefix: 'bot',
-    } as const;
-    render(props);
-    click(`${row('workflow')}-more`);
-    expect(byId(`${row('workflow')}-delete`)).toBeNull();
-    click(`${row('workflow')}-edit`);
-    expect(edit.edit).toHaveBeenLastCalledWith('workflow');
-
-    click(`${row('routine-1')}-more`);
-    click(`${row('routine-1')}-delete`);
-    expect(text('bot-schedules-delete-dialog')).toContain(
-      'Delete this schedule?',
-    );
-    click('bot-schedules-delete-cancel');
-    expect(byId('bot-schedules-delete-dialog')).toBeNull();
-    expect(edit.remove).not.toHaveBeenCalled();
-
-    click(`${row('routine-1')}-more`);
-    click(`${row('routine-1')}-delete`);
-    click('bot-schedules-delete-confirm');
-    expect(edit.remove).toHaveBeenCalledTimes(1);
-    expect(edit.remove).toHaveBeenCalledWith('routine-1');
-
-    // Deleted elsewhere while the confirm is open: it closes and sends nothing.
-    click(`${row('off')}-more`);
-    click(`${row('off')}-delete`);
-    const without = storedRows().filter((entry) => entry.id !== 'off');
-    render({ ...props, schedules: { status: 'ok', rows: without } });
-    expect(byId('bot-schedules-delete-dialog')).toBeNull();
-    render(props);
-    expect(byId('bot-schedules-delete-dialog')).toBeNull();
-    expect(edit.remove).toHaveBeenCalledTimes(1);
-  });
-
   it('read-only shows the same rows with no switch, review, menu or New schedule', () => {
     render({
       schedules: { status: 'ok', rows: storedRows() },
-      mode: 'read-only',
       timeZone: zone,
       now,
       onRetry: jest.fn(),
@@ -1192,324 +1099,6 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
 });
 
 /**
- * New Bot's template gallery (CAN-10494), the shared dialog over the real
- * `useNewBotDialog`, the real catalog and the real instructions composer.
- * The host's `newBot` answers as main does: the Bot, whether the edited
- * instructions were saved, and, when a template was named, whether its
- * setup (provenance and held routines) was saved.
- */
-describe('New Bot template gallery (CAN-10494)', () => {
-  const at = '2026-12-18T00:00:00.000Z';
-  function record(name: string): BotRecord {
-    return {
-      botId: 'bot_01jabcdefghjkmnpqrstvwxyt3',
-      kind: 'custom',
-      name,
-      description: null,
-      glyph: { kind: 'default' },
-      pins: [],
-      showInSidebar: true,
-      pinnedToTop: false,
-      primaryChatId: 'chat-1',
-      primaryRevision: 1,
-      createdAt: at,
-      updatedAt: at,
-      revision: 0,
-      deletedAt: null,
-    };
-  }
-  const unavailable = { ok: false, reason: 'unavailable' } as const;
-  function client(
-    newBot: (request: BotsNewBotRequest) => Promise<BotsNewBotResult>,
-  ): BotsClient {
-    return {
-      list: () =>
-        Promise.resolve({ status: 'ready', bots: [], writable: true }),
-      create: () => Promise.resolve(unavailable),
-      newBot,
-      update: () => Promise.resolve(unavailable),
-      setPins: () => Promise.resolve(unavailable),
-      updatePlacement: () => Promise.resolve(unavailable),
-      setPlacementPins: () => Promise.resolve(unavailable),
-      delete: () => Promise.resolve(unavailable),
-      archive: () => Promise.resolve({ ...unavailable, message: null }),
-      unarchive: () => Promise.resolve({ ...unavailable, message: null }),
-      archiveProgress: () => Promise.resolve({ status: 'unavailable' }),
-      subscribe: () => (): void => undefined,
-    };
-  }
-
-  let root: Root;
-  let container: HTMLDivElement;
-  let requests: BotsNewBotRequest[];
-  let answers: BotsNewBotResult[];
-  let counted: BotTemplateRef[];
-  let created: BotRecord[];
-
-  function Harness({
-    bots,
-    showSuggestedTriggers,
-  }: {
-    readonly bots: readonly BotRecord[];
-    readonly showSuggestedTriggers: boolean;
-  }): JSX.Element {
-    const snapshot: BotsSnapshot = { status: 'ready', bots, writable: true };
-    let key = 0;
-    const dialog = useNewBotDialog(
-      client((request) => {
-        requests.push(request);
-        const answer = answers.shift();
-        return Promise.resolve(answer ?? { ok: false, reason: 'offline' });
-      }),
-      snapshot,
-      {
-        onCreated: (bot) => created.push(bot),
-        onCreatedFromTemplate: (template) => counted.push(template),
-        newKey: () => `key-${(key += 1)}`,
-      },
-    );
-    return (
-      <>
-        <button type="button" data-testid="open" onClick={dialog.open} />
-        <NewBotDialog
-          dialog={dialog}
-          projects={[]}
-          showSuggestedTriggers={showSuggestedTriggers}
-        />
-      </>
-    );
-  }
-
-  const byId = (id: string): HTMLElement | null =>
-    document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`);
-  const text = (id: string): string => byId(id)?.textContent ?? '';
-  const value = (id: string): string => {
-    const field = byId(id);
-    return field instanceof HTMLInputElement ||
-      field instanceof HTMLTextAreaElement
-      ? field.value
-      : '';
-  };
-  const click = (id: string): void => {
-    const element = byId(id);
-    if (element === null) throw new Error(`no ${id}`);
-    act(() => element.click());
-  };
-  const type = (id: string, next: string): void => {
-    const field = byId(id);
-    if (
-      !(
-        field instanceof HTMLInputElement ||
-        field instanceof HTMLTextAreaElement
-      )
-    )
-      throw new Error(`no field ${id}`);
-    const proto =
-      field instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    act(() => {
-      Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(field, next);
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-  };
-  const settle = async (): Promise<void> => {
-    await act(async () => {
-      await Promise.resolve();
-    });
-  };
-  function render(
-    bots: readonly BotRecord[] = [],
-    showSuggestedTriggers = true,
-  ): void {
-    act(() =>
-      root.render(
-        <Harness bots={bots} showSuggestedTriggers={showSuggestedTriggers} />,
-      ),
-    );
-  }
-  function template(id: string): NonNullable<ReturnType<typeof botTemplate>> {
-    const found = botTemplate(id);
-    if (found === undefined) throw new Error(`no template ${id}`);
-    return found;
-  }
-
-  beforeEach(() => {
-    container = document.createElement('div');
-    document.body.append(container);
-    root = createRoot(container);
-    requests = [];
-    answers = [];
-    counted = [];
-    created = [];
-  });
-
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-  });
-
-  it('opens on the gallery: Start from scratch first, then every template in list order', () => {
-    render();
-    click('open');
-    expect(byId('new-bot-form')).toBeNull();
-    const rows = [
-      ...document.body.querySelectorAll<HTMLElement>(
-        '[data-testid="new-bot-gallery-list"] [data-testid^="new-bot-template-"]',
-      ),
-    ].map((row) => row.dataset.testid);
-    expect(rows).toEqual([
-      'new-bot-template-scratch',
-      ...BOT_TEMPLATES.map((entry) => `new-bot-template-${entry.id}`),
-    ]);
-    for (const entry of BOT_TEMPLATES)
-      expect(text(`new-bot-template-${entry.id}`)).toContain(entry.name);
-  });
-
-  it('a pick fills a free name, the description and the job; the instructions follow the name until edited', () => {
-    const ci = template('ci-failures');
-    render([record(ci.name)]);
-    click('open');
-    click('new-bot-template-ci-failures');
-    expect(value('new-bot-name')).toBe(`${ci.name} 2`);
-    expect(value('new-bot-description')).toBe(ci.description);
-    expect(value('new-bot-instructions')).toBe(
-      renderBotTemplateInstructions(ci, {
-        name: `${ci.name} 2`,
-        description: ci.description,
-      }),
-    );
-    expect(text('new-bot-template-name')).toBe(`From the ${ci.name} template`);
-    expect(text('new-bot-comes-with')).toContain('GitHub: CI failed');
-    // One item: the singular line (CAN-10616 P3).
-    expect(text('new-bot-comes-with')).toContain(
-      'It stays off until you turn it on.',
-    );
-    type('new-bot-name', 'Build doctor');
-    expect(value('new-bot-instructions')).toBe(
-      renderBotTemplateInstructions(ci, {
-        name: 'Build doctor',
-        description: ci.description,
-      }),
-    );
-  });
-
-  it('lists suggested triggers only where the host shows the Triggers tab, and routines always', () => {
-    render([], false);
-    click('open');
-    click('new-bot-template-pr-reviewer');
-    expect(byId('new-bot-comes-with')).toBeNull();
-    click('new-bot-change-template');
-    click('new-bot-template-release-coordinator');
-    const comes = text('new-bot-comes-with');
-    expect(comes).not.toContain('GitHub');
-    expect(comes).toContain('Weekly release status: Every Thursday at 15:00');
-  });
-
-  it('Change template switches the fields, keeps edited instructions and says so', () => {
-    render();
-    click('open');
-    click('new-bot-template-ci-failures');
-    click('new-bot-change-template');
-    expect(byId('new-bot-gallery')).not.toBeNull();
-    // Back returns to the form unchanged.
-    click('new-bot-gallery-cancel');
-    expect(value('new-bot-name')).toBe('CI fixer');
-    click('new-bot-change-template');
-    click('new-bot-template-daily-standup');
-    const standup = template('daily-standup');
-    expect(value('new-bot-name')).toBe(standup.name);
-    expect(value('new-bot-description')).toBe(standup.description);
-    expect(value('new-bot-instructions')).toBe(
-      renderBotTemplateInstructions(standup, {
-        name: standup.name,
-        description: standup.description,
-      }),
-    );
-    expect(text('new-bot-comes-with')).toContain('Every weekday at 09:00');
-    expect(byId('new-bot-kept-instructions')).toBeNull();
-    type('new-bot-instructions', 'My own instructions');
-    click('new-bot-change-template');
-    click('new-bot-template-docs-keeper');
-    expect(value('new-bot-name')).toBe(template('docs-keeper').name);
-    expect(value('new-bot-instructions')).toBe('My own instructions');
-    expect(byId('new-bot-kept-instructions')).not.toBeNull();
-  });
-
-  it('Create names the template; an unfinished setup keeps the dialog, Try again replays the same key, and the count is sent once', async () => {
-    const standup = template('daily-standup');
-    render();
-    click('open');
-    click('new-bot-template-daily-standup');
-    const bot = record(standup.name);
-    answers.push({
-      ok: true,
-      bot,
-      instructionsSaved: true,
-      templateSetupSaved: false,
-    });
-    click('new-bot-create');
-    await settle();
-    expect(requests).toHaveLength(1);
-    const [first] = requests;
-    expect(first?.template).toEqual({
-      id: standup.id,
-      version: standup.version,
-    });
-    expect(first?.instructions).toBe(
-      renderBotTemplateInstructions(standup, {
-        name: standup.name,
-        description: standup.description,
-      }),
-    );
-    expect(byId('new-bot-template-not-saved')).not.toBeNull();
-    expect(text('new-bot-create')).toBe('Try again');
-    expect(created).toEqual([]);
-    expect(counted).toEqual([{ id: standup.id, version: standup.version }]);
-    answers.push({
-      ok: true,
-      bot,
-      instructionsSaved: true,
-      templateSetupSaved: true,
-    });
-    click('new-bot-create');
-    await settle();
-    expect(requests).toHaveLength(2);
-    expect(requests[1]).toEqual(first);
-    expect(byId('new-bot-dialog')).toBeNull();
-    expect(created).toEqual([bot]);
-    expect(counted).toHaveLength(1);
-  });
-
-  it('Start from scratch sends no template and no instructions, and counts nothing', async () => {
-    render();
-    click('open');
-    click('new-bot-template-scratch');
-    expect(text('new-bot-template-name')).toBe('From scratch');
-    expect(byId('new-bot-comes-with')).toBeNull();
-    type('new-bot-name', 'Helper');
-    answers.push({ ok: true, bot: record('Helper'), instructionsSaved: true });
-    click('new-bot-create');
-    await settle();
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.template).toBeUndefined();
-    expect(requests[0]?.instructions).toBeUndefined();
-    expect(counted).toEqual([]);
-  });
-
-  it('closing mid-form sends nothing, and New Bot opens on the gallery again', () => {
-    render();
-    click('open');
-    click('new-bot-template-pr-reviewer');
-    click('new-bot-cancel');
-    expect(byId('new-bot-dialog')).toBeNull();
-    click('open');
-    expect(byId('new-bot-gallery')).not.toBeNull();
-    expect(requests).toEqual([]);
-  });
-});
-
-/**
  * The Triggers tab's template suggestion (CAN-10493), kept here by
  * CAN-10494: a source not set up on a Bot made from a template names the
  * template and its events, and Turn on sends exactly those events.
@@ -1574,7 +1163,7 @@ describe('Triggers tab template suggestion (CAN-10493)', () => {
       'Suggested by PR reviewer: Review requested',
     );
     expect(byId('t-triggers-github-empty')?.textContent).toContain(
-      'Pin a project to this Bot first.',
+      'Pin a project first, then pick the events I react to.',
     );
     expect(disabled('t-triggers-github-setup')).toBe(true);
   });
@@ -1648,5 +1237,121 @@ describe('Triggers tab template suggestion (CAN-10493)', () => {
     });
     expect(byId('t-triggers-github-suggestion')).toBeNull();
     expect(byId('t-triggers-github-setup')).toBeNull();
+  });
+});
+
+describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
+  const customBot = 'bot_01m98b4882hae2b6y7ck6c7q5g';
+
+  function routine(action: AutomationAction): ScheduledActivity {
+    return {
+      version: 1,
+      id: 'routine-primary',
+      name: 'Morning summary',
+      enabled: false,
+      schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
+      action,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      failureCount: 0,
+    };
+  }
+
+  function saved(state: FormState): AutomationAction | undefined {
+    return buildAction({ ...state, prompt: 'Summarize yesterday' }).action;
+  }
+
+  it('offers Primary chat first and picks it for a Bot while Bots are on', () => {
+    const bot = applyAppAdvisorActionCategorySelection(
+      emptyFormState(),
+      botTargetRunMode(true, undefined),
+    );
+    expect(automationFormChatRunMode(bot)).toBe('primary_chat');
+    expect(botRunInModes(true, bot)).toEqual([
+      'primary_chat',
+      'new_chat',
+      'existing_chat',
+    ]);
+    expect(getAutomationChatRunModeLabel('primary_chat')).toBe('Primary chat');
+    const custom = applyAutomationFormBot(bot, customBot);
+    expect(automationFormChatRunMode(custom)).toBe('primary_chat');
+    expect(botRunInModes(true, custom)).toEqual(['primary_chat', 'new_chat']);
+    const seeded = automationDraftFromSeed({ botId: customBot });
+    expect(automationFormCustomBotId(seeded)).toBe(customBot);
+    expect(automationFormChatRunMode(seeded)).toBe('primary_chat');
+    // A new Work Entry each run stays available, and a Bot pick keeps it.
+    const perRun = applyAppAdvisorRunModeSelection(custom, 'new_chat');
+    expect(saved(perRun)).toEqual({
+      type: 'app_advisor_prompt',
+      botId: customBot,
+      prompt: 'Summarize yesterday',
+    });
+    expect(
+      automationFormChatRunMode(
+        applyAutomationFormBot(perRun, APP_ADVISOR_BOT_ID),
+      ),
+    ).toBe('new_chat');
+  });
+
+  it('without Bots the Run in choices and default are unchanged', () => {
+    const state = applyAppAdvisorActionCategorySelection(
+      emptyFormState(),
+      botTargetRunMode(false, undefined),
+    );
+    expect(automationFormChatRunMode(state)).toBe('new_chat');
+    expect(botRunInModes(false, state)).toEqual(['new_chat', 'existing_chat']);
+    expect(saved(state)).toEqual({
+      type: 'app_advisor_prompt',
+      prompt: 'Summarize yesterday',
+    });
+  });
+
+  it("saves Primary chat as the Bot's home scope and reads it back", () => {
+    const defaultBot = applyAppAdvisorActionCategorySelection(
+      emptyFormState(),
+      'primary_chat',
+    );
+    const custom = applyAutomationFormBot(defaultBot, customBot);
+    for (const [state, botId] of [
+      [defaultBot, APP_ADVISOR_BOT_ID],
+      [custom, customBot],
+    ] as const) {
+      const action = saved(state);
+      expect(action).toEqual({
+        type: 'app_advisor_prompt',
+        ...(botId === customBot ? { botId } : {}),
+        workEntryId: BOT_PRIMARY_SCOPE_ID,
+        prompt: 'Summarize yesterday',
+      });
+      if (action?.type !== 'app_advisor_prompt') throw new Error('no action');
+      expect(getAutomationChatRunMode(action)).toBe('primary_chat');
+      expect(getAutomationExistingChatTarget(action)).toBeUndefined();
+      // The converted workflow posts to the same home the resolver takes.
+      const { pipeline, inputs } = chatAutomationToPipeline(routine(action));
+      expect(inputs).toEqual({ bot_id: botId, task_id: BOT_PRIMARY_SCOPE_ID });
+      expect(ownedPipelineToChatAction(pipeline, inputs, () => false)).toEqual(
+        action,
+      );
+      const reopened = activityToFormState(routine(action));
+      expect(automationFormChatRunMode(reopened)).toBe('primary_chat');
+      expect(automationFormChatTarget(reopened)).toBeUndefined();
+      expect(automationFormCustomBotId(reopened)).toBe(
+        botId === customBot ? customBot : undefined,
+      );
+      // A saved Primary chat stays listed even while Bots are off.
+      expect(botRunInModes(false, reopened)[0]).toBe('primary_chat');
+      expect(saved(reopened)).toEqual(action);
+    }
+  });
+
+  it("a converted routine's task: home reads as Primary chat, never Unlisted task", () => {
+    const entries = pipelineTaskEntries(
+      withBotPrimaryTaskChoice([{ id: 'entry-1', name: 'Weekly review' }]),
+      { value: BOT_PRIMARY_SCOPE_ID, required: true },
+    );
+    expect(entries?.map((entry) => entry.label)).toEqual([
+      'Primary chat',
+      'Weekly review',
+    ]);
   });
 });

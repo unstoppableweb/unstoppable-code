@@ -12,9 +12,7 @@ import {
   type SettingsErrorPayload,
 } from '@canopy/protocol/settings';
 import {
-  getLocalModelGatewayOrganizationId,
   LocalModelGatewayError,
-  readLocalModelGatewaySnapshot,
   updateLocalModelGateway,
 } from '../lib/local-model-gateway-store';
 import {
@@ -26,6 +24,7 @@ import {
   chooseLocalModelGatewayMigration,
   readLocalModelGatewayMigrationChoice,
 } from '../services/local-model-gateway-migration';
+import { readDeviceGatewayOnDaemon } from '../canopy-runtime/daemon-local-model-gateway-route';
 import { sendToAllWindows } from '../lib/window-send';
 import { registerIpcHandler } from './register';
 
@@ -52,10 +51,7 @@ async function settle<T>(
 export function registerLocalModelGatewayHandlers(): void {
   registerIpcHandler(
     IPC_CHANNELS.localModelGatewayRead,
-    async (): Promise<LocalModelGatewayState> => ({
-      organizationId: await getLocalModelGatewayOrganizationId(),
-      ...(await readLocalModelGatewaySnapshot()),
-    }),
+    (): Promise<LocalModelGatewayState> => readDeviceGatewayOnDaemon(),
   );
 
   registerIpcHandler(
@@ -91,7 +87,7 @@ export function registerLocalModelGatewayHandlers(): void {
     IPC_CHANNELS.localModelGatewayMigrationChoiceRead,
     (): Promise<
       LocalModelGatewayResult<LocalModelGatewayMigrationChoice | null>
-    > => settle(readLocalModelGatewayMigrationChoice),
+    > => settle(() => readLocalModelGatewayMigrationChoice()),
   );
 
   registerIpcHandler(

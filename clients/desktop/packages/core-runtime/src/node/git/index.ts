@@ -1,3 +1,4 @@
+export * from './clone-progress';
 export * from './branch-list';
 export * from './head-state';
 export * from './branch-writes';

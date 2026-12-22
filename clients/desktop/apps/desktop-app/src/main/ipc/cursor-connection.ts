@@ -186,6 +186,10 @@ export function registerCursorConnectionHandlers(): void {
       // its dependency graph stays off the desktop startup path.
       const { listCursorModels, invalidateCursorModels } =
         await import('../cursor/models');
+      const { forgetCursorAccount, getCursorAccountGeneration } =
+        await import('../cursor/connection');
+      // An auth failure revokes state only for the account it was found under.
+      const accountGeneration = getCursorAccountGeneration();
       assertOwner(owner, event.senderFrame);
       const stop = (): void => {
         void invalidateCursorModels();
@@ -201,7 +205,13 @@ export function registerCursorConnectionHandlers(): void {
       } catch (error) {
         // Temporary discovery failures retain the last successful catalog.
         // A confirmed auth failure revokes it just like disconnect does.
-        if (error instanceof CursorModelAuthenticationError) {
+        if (
+          error instanceof CursorModelAuthenticationError &&
+          accountGeneration === getCursorAccountGeneration()
+        ) {
+          // The next account read asks core-daemon again, which now reports
+          // the expired login as signed out.
+          forgetCursorAccount();
           initCursorModels([]);
           broadcastModelRegistryUpdated();
         }
@@ -343,7 +353,12 @@ export function registerCursorConnectionHandlers(): void {
     };
     signal.addEventListener('abort', abortDiscovery, { once: true });
     try {
-      initCursorModels(await listCursorModels());
+      // A discovery that started during the browser flow read the old login;
+      // never join it, discover again for the account that just signed in.
+      await invalidateCursorModels();
+      // A setup cancelled during the drain keeps its committed sign-in but
+      // starts no discovery the window no longer waits for.
+      if (!signal.aborted) initCursorModels(await listCursorModels());
     } catch {
       initCursorModels([]);
     } finally {

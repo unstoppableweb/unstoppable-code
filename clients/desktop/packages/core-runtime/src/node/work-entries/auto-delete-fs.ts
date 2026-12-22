@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants, lstatSync, realpathSync } from 'node:fs';
+import { constants, lstatSync, realpathSync, type Stats } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -47,6 +47,8 @@ export type AutoDeleteFsDeps = {
   readonly canonicalDataRoot?: string;
   readonly platform: string | null;
   readonly openDirectory?: (d: string, fl: 'r+' | number) => Promise<DirH>;
+  /** Test seam: wraps `lstat` on each confinement path segment. */
+  readonly confinementLstat?: (p: string) => Promise<Stats>;
   readonly renameFile?: (a: string, b: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly maxReadBytes?: number;
@@ -152,7 +154,7 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
     const parts = rel.split(sep);
     for (const [i, seg] of parts.entries()) {
       cur = join(cur, seg);
-      const s = await lstat(cur).catch(noEnt);
+      const s = await (deps.confinementLstat ?? lstat)(cur).catch(noEnt);
       if (!s) break;
       if (s.isSymbolicLink()) throw deny();
       if (i === parts.length - 1) continue;

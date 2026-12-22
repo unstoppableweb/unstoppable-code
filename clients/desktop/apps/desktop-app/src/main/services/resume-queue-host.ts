@@ -5,7 +5,6 @@ import {
   IPC_CHANNELS,
   type ResumeQueueSnapshot,
 } from '@canopy/desktop-shared/types';
-import { getResumeQueueFilePath } from '../lib/paths';
 import {
   logMainProcessError,
   logMainProcessInfo,
@@ -48,7 +47,7 @@ export function configureResumeQueue(deps: HostDependencies): void {
 
 export function getResumeQueue(): ResumeQueueService {
   if (queue) return queue;
-  const storage = new ResumeQueueStorage(getResumeQueueFilePath());
+  const storage = new ResumeQueueStorage();
   queue = new ResumeQueueService({
     load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
     save: (snapshot): Promise<void> => storage.save(snapshot),

@@ -11,31 +11,32 @@ import {
   type LinearTeamKeysResult,
 } from '@canopy/protocol/reference-previews';
 import type { CoreIntegrationDispatcher } from '../canopy-runtime/core-integration-adapter';
+import { readLinearPreviewScopeOnDaemon } from '../canopy-runtime/daemon-integration-connections-route';
 import {
   readLinearIssueForIpc,
   readLinearTeamKeysForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
 import { readPullRequestsOnDaemon } from '../lib/daemon-pull-request-route';
-import { sharedLinearReferencePreviewReader } from '../lib/linear-reference-preview';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
 /**
- * Read-only previews for transcript references. The Linear team keys and
- * issue reads project core.integration (CAN-4178); the Linear scope stays in
- * main with its token (CAN-9055). The GitHub previews are the daemon's
- * `core.pullRequest.referencePreview.*` (CAN-9912), on main's pull request
- * read session, with no in-process reader: a daemon outage answers as no
- * scope or a failed read, and an origin read rejects as before.
+ * Read-only previews for transcript references. The Linear team keys, issue
+ * reads (`core.integration.resource.{list,get}`, CAN-4178 / CAN-9907 L0) and
+ * Linear scope (`core.integration.linear.preview.scope`, CAN-9912 L6) all run
+ * on core-daemon's shared Linear preview reader, with no in-process reader.
+ * The GitHub previews are the daemon's `core.pullRequest.referencePreview.*`
+ * (CAN-9912), on main's pull request read session, with no in-process reader:
+ * a daemon outage answers as no scope or a failed read, and an origin read
+ * rejects as before.
  */
 export function registerReferencePreviewHandlers(runtime: {
   dispatcher: CoreIntegrationDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
-  // Direct (CAN-4095): no core.integration operation reads the scope alone.
   registerIpcHandler<[], LinearPreviewScope>(
     IPC_CHANNELS.referencePreviewLinearScope,
-    () => sharedLinearReferencePreviewReader().readScope(),
+    () => readLinearPreviewScopeOnDaemon(),
   );
 
   registerIpcHandler<[], LinearTeamKeysResult>(

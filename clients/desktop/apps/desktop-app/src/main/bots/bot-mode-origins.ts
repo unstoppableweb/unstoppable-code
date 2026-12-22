@@ -4,16 +4,18 @@
  * from a runtime closure a warm session keeps.
  *
  * The turn is the chat's current turn and the host's active one; the turn
- * before also counts while the current one isn't recorded yet or work it
- * started still runs, and decides a wake-up only when the turn reducer names
- * it as the wake-up's starter. Its inputs are the turns'
+ * before also counts while the current one isn't recorded yet or background
+ * work the turn before started still runs, and decides a wake-up only when
+ * the turn reducer names it as the wake-up's starter. Its inputs are the turns'
  * input ids, every steer whose attempt was claimed into it
  * (`rootUserMessageId`, written with the steer's row before any provider
  * I/O), and the inputs of every interrupted turn it resumed. Each input's set
  * comes from its input-delivery row, where an agent send keeps its whole
  * request. An input without a row is read from the chat's page: a person's or
  * the host's own input carries none, and an agent's (a scheduled send fired
- * natively) carries the set its message kept, or is the floor without one.
+ * natively) carries the set its message kept, or is the floor without one. A
+ * managed delegate's message to its root chat reads as its row would: its
+ * set, or none (CAN-10749).
  * Each turn's limit is its own starter's (CAN-10434): the owner's own
  * Slack, Telegram or Discord message carries none, and a teammate's ambient
  * Slack message is always the floor and never the context of a later turn.
@@ -55,8 +57,12 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { isEgressHeldTriggerKind } from '@canopy/protocol/bots/bot-triggers';
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
-import { parseExternalAgentSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import {
+  parseExternalAgentSender,
+  parseToolMessageSender,
+} from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { FIRST_PARTY_CLIENT_NAMES } from '../remote-control/host/controller-profile';
+import { CHAT_TURN_MAX_INPUT_IDS } from '@canopy/agent-transcript/turn';
 import { isBotModesEnabled } from './bot-modes-rollout';
 
 /**
@@ -139,11 +145,10 @@ export function turnDecides(caller: BotModeCaller): 'bot' | 'turn' | 'none' {
 }
 
 /**
- * Inputs a turn record keeps (`MAX_INPUT_IDS` in agent-transcript's turn
- * reducer). A full list may have dropped later inputs, so the turn can't be
- * placed.
+ * Inputs a turn record keeps, the turn reducer's own bound. A full list may
+ * have dropped later inputs, so the turn can't be placed.
  */
-const TURN_INPUT_IDS_MAX = 64;
+const TURN_INPUT_IDS_MAX = CHAT_TURN_MAX_INPUT_IDS;
 
 /** Initiation sources of a person's own input. */
 const PERSON_SOURCES: ReadonlySet<string> = new Set(['user', 'portal']);
@@ -180,6 +185,16 @@ function isOwnerChatAppMessage(agentSent: unknown): boolean {
     sender.verified &&
     OWNER_CHAT_APP_SENDERS.has(sender.clientName)
   );
+}
+
+/**
+ * Whether a stored `agentSent` is a managed delegate's message to its root
+ * chat (CAN-10749). Only the delegation service writes this sender: ingress
+ * refuses `agentSent`, and the queue refuses it without the delivery id that
+ * its row reads as no set.
+ */
+function isManagedDelegateMessage(agentSent: unknown): boolean {
+  return parseToolMessageSender(agentSent)?.kind === 'managed_delegate';
 }
 
 /** A turn, or one input, the reader can't place (CAN-10222). */
@@ -266,13 +281,16 @@ function messageOrigins(message: PersistedChatMessage): BotModeOrigins | null {
   if (isSlackAmbientMessageId(message.id)) return null;
   // An automation run's native send (CAN-10162 C2a), a watcher delivery or
   // a fork's first message (C3) keeps its set; else a person's or the host's
-  // own input carries none, the owner's own chat-app message too, and an
-  // agent's is the floor.
+  // own input carries none, the owner's own chat-app message too, a managed
+  // delegate's as its delivery row reads (CAN-10749; deliberately no set, so
+  // it carries no Bot of the turn that started it until CAN-10757), and any
+  // other agent's is the floor.
   const kept = parseBotModeOrigins(message.botModeOrigins);
   if (kept.kind === 'garbled') return null;
   if (kept.kind === 'set') return kept.origins;
   return message.agentSent === undefined ||
-    isOwnerChatAppMessage(message.agentSent)
+    isOwnerChatAppMessage(message.agentSent) ||
+    isManagedDelegateMessage(message.agentSent)
     ? NO_BOT_MODE_ORIGINS
     : null;
 }
@@ -344,6 +362,16 @@ export async function readBotModeOriginsStamp(
 
 /** What the reader needs of a chat's runtime state. */
 export type TurnOriginsRuntime = Pick<ChatRuntimeState, 'turn' | 'activeTurn'>;
+
+/** Whether a turn record has inputs of its own (else it is a wake-up). */
+function hasOwnInputs(record: {
+  readonly userMessageId?: string;
+  readonly inputIds?: readonly string[];
+}): boolean {
+  return (
+    record.userMessageId !== undefined || (record.inputIds?.length ?? 0) > 0
+  );
+}
 
 function addAll(target: Set<string>, ids: readonly string[]): boolean {
   const size = target.size;
@@ -425,24 +453,31 @@ function placedTurnOrigins(
   const current = runtime?.turn?.current;
   const last = runtime?.turn?.lastEnded;
   const background = runtime?.turn?.background.native ?? [];
+  // The inputs of recently ended turns that had any, so a wake-up or a task
+  // an earlier turn started is decided by that turn's inputs even after a
+  // later turn ended (CAN-10162).
+  const endedInputs = new Map(runtime?.turn?.endedTurnInputs ?? []);
   // The turn before counts too while the record hasn't seen the host's turn
-  // yet, or work it started still runs in the background. A wake-up (a turn
+  // yet, or work it started still runs in the background; work a later turn
+  // started never pulls it in (CAN-10749). A wake-up (a turn
   // with no input of its own) is the turn that started the task that woke
-  // it, read only when that is the turn before. One no one named (a
-  // scheduled prompt, another session's message, a task no one placed) is
-  // the floor; one an earlier named turn started can't be placed
-  // (CAN-10162, CAN-10222).
+  // it: the turn before, or an earlier one whose inputs are still kept. One
+  // no one named (a scheduled prompt, another session's message, a task no
+  // one placed) is the floor; one an earlier named turn started whose inputs
+  // aren't kept can't be placed (CAN-10162, CAN-10222).
   let unplaceable = false;
   const records = [current];
-  if (
-    current !== undefined &&
-    current.userMessageId === undefined &&
-    !current.inputIds?.length
-  ) {
+  const starters: string[] = [];
+  if (current !== undefined && !hasOwnInputs(current)) {
     if (current.startedByTurnId === undefined) return null;
     if (current.startedByTurnId === last?.id) records.push(last);
-    else unplaceable = true;
-  } else if (current === undefined || background.length > 0) records.push(last);
+    else starters.push(current.startedByTurnId);
+  } else if (
+    current === undefined ||
+    (last !== undefined &&
+      background.some((task) => task.spawnedByTurnId === last.id))
+  )
+    records.push(last);
   // A teammate's Slack turn runs alone: nothing joins it, it joins nothing,
   // starts no work and is never resumed (CAN-9801). So once it has ended
   // and the host runs a later message, it is never that turn's context,
@@ -461,15 +496,49 @@ function placedTurnOrigins(
     const index = records.indexOf(last);
     if (index >= 0) records.splice(index, 1);
   }
+  // An ended wake-up still counted is decided by its own starter too.
+  if (
+    last !== undefined &&
+    last !== current &&
+    records.includes(last) &&
+    !hasOwnInputs(last) &&
+    last.startedByTurnId !== undefined &&
+    last.startedByTurnId !== current?.id
+  )
+    starters.push(last.startedByTurnId);
+  const ids = new Set<string>();
+  // Ids only a kept turn named. The page holds recent messages, so an older
+  // turn's input may be off it: such an id can't be placed, as that turn
+  // couldn't be before its inputs were kept, rather than reading as the
+  // floor the way a missing input of a turn read here does. An id a record
+  // read here also names is that record's, so it leaves this set.
+  const keptOnly = new Set<string>();
+  const known = new Set(records.map((record) => record?.id));
+  // A turn not read here is placed by its kept inputs, or can't be placed.
+  // Starters are always turns with inputs: the reducer names the turn whose
+  // inputs decide a wake-up or task, never another wake-up, so a chain of
+  // wake-ups resolves to its first turn in one step.
+  const placeEnded = (turnId: string): void => {
+    if (known.has(turnId)) return;
+    const inputs = endedInputs.get(turnId);
+    if (inputs === undefined) {
+      unplaceable = true;
+      return;
+    }
+    known.add(turnId);
+    // A full list may have dropped later inputs.
+    if (inputs.length >= TURN_INPUT_IDS_MAX) unplaceable = true;
+    for (const id of inputs) if (!ids.has(id)) keptOnly.add(id);
+    addAll(ids, inputs);
+  };
+  for (const starter of starters) placeEnded(starter);
   // Background work keeps the turn that started it (the turn reducer names
   // the turn whose inputs decide it). Work no one placed is the floor; work
-  // from a named turn not read here can't be placed.
-  const known = new Set(records.map((record) => record?.id));
+  // from a named turn neither read here nor kept can't be placed.
   for (const task of background) {
     if (task.spawnedByTurnId === undefined) return null;
-    if (!known.has(task.spawnedByTurnId)) unplaceable = true;
+    placeEnded(task.spawnedByTurnId);
   }
-  const ids = new Set<string>();
   for (const record of records) {
     if (record === undefined) continue;
     const inputIds = record.inputIds ?? [];
@@ -477,9 +546,15 @@ function placedTurnOrigins(
     if (inputIds.length >= TURN_INPUT_IDS_MAX) unplaceable = true;
     addAll(ids, inputIds);
     if (record.userMessageId !== undefined) ids.add(record.userMessageId);
+    for (const id of inputIds) keptOnly.delete(id);
+    if (record.userMessageId !== undefined)
+      keptOnly.delete(record.userMessageId);
   }
   const active = runtime?.activeTurn?.userMessageId;
-  if (active !== undefined) ids.add(active);
+  if (active !== undefined) {
+    ids.add(active);
+    keptOnly.delete(active);
+  }
   // No input: no turn at all is the floor, a wake-up from a named earlier
   // turn can't be placed.
   if (ids.size === 0) return unplaceable ? UNPLACEABLE : null;
@@ -511,6 +586,10 @@ function placedTurnOrigins(
     const row = rows.find((candidate) => candidate.id === id);
     if (row === undefined) {
       const message = tab.messages.find((candidate) => candidate.id === id);
+      if (message === undefined && keptOnly.has(id)) {
+        unplaceable = true;
+        continue;
+      }
       if (message === undefined) return null;
       const origins = messageOrigins(message);
       if (origins === null) return null;

@@ -3,10 +3,7 @@
 import {
   Badge,
   Button,
-  DialogActionFooter,
   DialogModal,
-  DisplayAvatar,
-  Dot,
   EmptyStateRow,
   ErrorBanner,
   FormField,
@@ -14,7 +11,6 @@ import {
   TextInput,
   isEmailRecipientValid,
 } from '@canopy/ui-shared/components';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   LIVE_SHARE_MAX_EMAILS_PER_ADD,
   type LiveShareAddRefusal,
@@ -23,15 +19,18 @@ import {
 } from '@canopy/protocol/live-share';
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import {
-  LiveSharePersonName,
+  LiveSharePersonRow,
+  liveSharePersonDetail,
   liveSharePersonIdentity,
 } from './live-share-people';
 
 /**
  * The owner's Share dialog for a worktree or Cowork entry (CAN-10120, D20,
- * D24): add people by email, see who has access and who is watching now,
- * remove anyone at once. Laid out like "Share chat"
- * (`InviteTeammateDialog`). Host-neutral: the host supplies the calls.
+ * D24): add people by email, see who has access and who is here now,
+ * remove anyone at once. Share sits beside its field and the dialog has no
+ * footer (CAN-10560, by decision): unlike "Share chat"
+ * (`InviteTeammateDialog`), it closes from its corner, Escape or a press
+ * outside. Host-neutral: the host supplies the calls.
  */
 export interface LiveShareDialogProps {
   readonly entryTitle: string;
@@ -196,24 +195,39 @@ export function LiveShareDialog({
             description="They'll see its chats, tool output included, and its saved files."
           >
             {(control) => (
-              <TextInput
-                {...control}
-                value={input}
-                placeholder="name@example.com"
-                type="text"
-                inputMode="email"
-                autoComplete="off"
-                spellCheck={false}
-                disabled={submitting}
-                data-testid="live-share-emails"
-                onChange={(event): void => {
-                  setInput(event.target.value);
-                  setRefusal(null);
-                }}
-                onKeyDown={(event): void => {
-                  if (event.key === 'Enter') void submit();
-                }}
-              />
+              // Share sits on the field's row: the dialog has no footer.
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <TextInput
+                    {...control}
+                    value={input}
+                    placeholder="name@example.com"
+                    type="text"
+                    inputMode="email"
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={submitting}
+                    data-testid="live-share-emails"
+                    onChange={(event): void => {
+                      setInput(event.target.value);
+                      setRefusal(null);
+                    }}
+                    onKeyDown={(event): void => {
+                      if (event.key === 'Enter') void submit();
+                    }}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="md"
+                  data-testid="live-share-submit"
+                  disabled={emails.length === 0 || invalid || submitting}
+                  onClick={(): void => void submit()}
+                >
+                  {submitting ? 'Sharing…' : 'Share'}
+                </Button>
+              </div>
             )}
           </FormField>
         )}
@@ -233,7 +247,7 @@ export function LiveShareDialog({
           </Notice>
         )}
 
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-1">
           {state === null && !loadFailed && (
             <p className="text-s fg-secondary">Loading people…</p>
           )}
@@ -245,52 +259,56 @@ export function LiveShareDialog({
           {state !== null && people.length === 0 && (
             <EmptyStateRow title="No one has access yet." />
           )}
-          {people.map((person) => {
-            // Their registered name and avatar once they've opened the
-            // share; a pending invite is the email alone (CAN-10562).
-            const identity = liveSharePersonIdentity(person);
-            return (
-              <div
-                key={person.viewerId}
-                className="flex items-center gap-3 px-3 py-2 text-s"
-                data-testid={`live-share-person-${person.viewerId}`}
-              >
-                <span className={REPLAY_BLOCK_CLASS}>
-                  <DisplayAvatar
-                    name={identity.displayName}
-                    image={identity.image}
-                  />
-                </span>
-                <span className="flex min-w-0 flex-1">
-                  <LiveSharePersonName identity={identity} stacked />
-                </span>
-                {person.viewing && (
-                  <Dot
-                    tone="success"
-                    label="Here now"
-                    data-testid={`live-share-viewing-${person.viewerId}`}
-                  />
-                )}
-                {person.following && (
-                  <Badge
-                    data-testid={`live-share-following-${person.viewerId}`}
-                  >
-                    Following
-                  </Badge>
-                )}
-                {person.invited && <Badge>Invited</Badge>}
-                <Button
-                  variant="ghost-destructive"
-                  size="compact"
-                  data-testid={`live-share-remove-${person.viewerId}`}
-                  disabled={submitting}
-                  onClick={(): void => void removePerson(person.viewerId)}
+          {state !== null && people.length > 0 && (
+            <div className="flex items-baseline justify-between">
+              <p className="text-xs fg-secondary">People with access</p>
+              <p className="text-xs fg-quaternary tabular-nums">
+                {people.length} of {maxViewers}
+              </p>
+            </div>
+          )}
+          <div className="flex flex-col">
+            {people.map((person) => {
+              // Their registered name and avatar once they've opened the
+              // share; a pending invite is the email alone (CAN-10562).
+              const identity = liveSharePersonIdentity(person);
+              return (
+                <div
+                  key={person.viewerId}
+                  // No side inset: the rows line up with the field.
+                  className="flex min-h-12 min-w-0 items-center gap-3 py-1.5"
+                  data-testid={`live-share-person-${person.viewerId}`}
                 >
-                  Remove
-                </Button>
-              </div>
-            );
-          })}
+                  <LiveSharePersonRow
+                    size="lg"
+                    identity={identity}
+                    presence={person.viewing ? 'here' : null}
+                    detail={liveSharePersonDetail(identity, [
+                      person.viewing && 'Here now',
+                      person.following === true && 'Following you',
+                    ])}
+                    end={
+                      <span className="-mr-3 flex shrink-0 items-center gap-2">
+                        {person.invited && <Badge>Invited</Badge>}
+                        {/* Undone by sharing again: quiet, not destructive. */}
+                        <Button
+                          variant="ghost"
+                          size="compact"
+                          data-testid={`live-share-remove-${person.viewerId}`}
+                          disabled={submitting}
+                          onClick={(): void =>
+                            void removePerson(person.viewerId)
+                          }
+                        >
+                          Remove
+                        </Button>
+                      </span>
+                    }
+                  />
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         <ErrorBanner
@@ -299,30 +317,6 @@ export function LiveShareDialog({
           error={mutationError}
         />
       </div>
-
-      <DialogActionFooter>
-        <Button
-          type="button"
-          variant="secondary"
-          size="compact"
-          onClick={onClose}
-          disabled={submitting}
-        >
-          Close
-        </Button>
-        {canShare && !atLimit && (
-          <Button
-            type="button"
-            variant="primary"
-            size="compact"
-            data-testid="live-share-submit"
-            disabled={emails.length === 0 || invalid || submitting}
-            onClick={(): void => void submit()}
-          >
-            {submitting ? 'Sharing…' : 'Share'}
-          </Button>
-        )}
-      </DialogActionFooter>
     </DialogModal>
   );
 }

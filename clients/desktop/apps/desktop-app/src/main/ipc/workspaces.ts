@@ -5,9 +5,26 @@ import {
   WorkerGitRecordedRepositoryScopeSchema,
 } from '@canopy/protocol/canopy-core';
 import { routeWindowRemoteAttach } from '../canopy-runtime/daemon-checkout-write-route';
+import {
+  initializeSourceRepoOnDaemon,
+  promoteOnDaemon,
+} from '../canopy-runtime/electron-daemon-source-repo-init-access';
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import type { WorktreeCreateTarget } from '@canopy/core-runtime/node/worktree/create-orchestration';
-import { repairWorktree } from '@canopy/core-runtime/node/worktree/repair';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  isDaemonRoutableWindowCaller,
+  isDaemonRoutableWindowSender,
+} from '../canopy-runtime/daemon-routable-caller';
+import { repairWorktreeOnDaemon } from '../canopy-runtime/electron-daemon-worktree-repair-access';
+import {
+  addRepoToWorktreeOnDaemon,
+  removeRepoFromWorktreeOnDaemon,
+} from '../canopy-runtime/electron-daemon-worktree-repo-membership-access';
+import {
+  repairWorktree,
+  type WorktreeRepairOutcome,
+} from '@canopy/core-runtime/node/worktree/repair';
 import type { ScriptActionsAddMetadata } from '@canopy/protocol/script-actions';
 import { normalizeRepositoryCloneUrl } from '@canopy/protocol/remote-control/shell';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
@@ -144,7 +161,10 @@ import {
   reconcileWorktreeRecovery,
   recordCheckoutRepository,
 } from '../lib/worktree-repair';
-import { settleWorktreeGitSetup } from '../lib/worktree-git-setup';
+import {
+  isWorktreeGitSetupPending,
+  settleWorktreeGitSetup,
+} from '../lib/worktree-git-setup';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
 import {
   checkTrackedFolderInDaemon,
@@ -166,6 +186,7 @@ import {
   archiveWorktree,
 } from '../lib/worktree-archive';
 import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
+import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { readWorkspaceScriptCommands } from '../lib/script-source-info';
 import { mergeWorkspaceScriptCommands } from '../lib/script-definition-saves';
@@ -211,26 +232,23 @@ import { sendToWindow } from '../lib/window-send';
 import { pathExists } from '../lib/fs-utils';
 import { safeRemoveWorktree } from '../lib/safe-remove-worktree';
 import { type AddWorkspaceFromRemoteProgress } from '../lib/workspace-service';
+import { listDaemonAdhocMultiRepoJoinOptions } from '../lib/daemon-adhoc-join-route';
+import { createTemporaryWorkspaceOnDaemon } from '../lib/daemon-temporary-workspace';
 import { createWorkspace } from '../lib/workspace-creation';
 import {
   combineWorktreeWithWorkspace,
   createOrReuseTemporaryWorkspaceFromRepos,
   createOrReuseTemporaryWorkspaceFromWorkspaces,
-  listAdhocMultiRepoJoinOptions,
   promoteTemporaryWorkspace,
 } from '../lib/adhoc-multi-repo-workspaces';
+import { combineWorktreeWithExistingWorktree } from '../lib/adhoc-existing-worktree-join';
+import { listDaemonExistingWorktreeJoinOptions } from '../lib/daemon-existing-worktree-join-route';
+import { splitTemporaryWorkspaceWorktree } from '../lib/split-temporary-workspace';
 import {
-  combineWorktreeWithExistingWorktree,
-  listExistingWorktreeJoinOptions,
-} from '../lib/adhoc-existing-worktree-join';
-import {
-  previewSplitTemporaryWorkspaceWorktree,
-  splitTemporaryWorkspaceWorktree,
-} from '../lib/split-temporary-workspace';
-import {
-  consumeSplitTemporaryWorkspaceDestructiveApproval,
-  createSplitTemporaryWorkspaceDestructiveApproval,
-} from '../lib/split-temporary-workspace-approval';
+  approveDaemonSplitTemporaryWorkspaceDestructive,
+  consumeDaemonSplitTemporaryWorkspaceDestructiveApproval,
+  previewDaemonSplitTemporaryWorkspaceWorktree,
+} from '../lib/daemon-split-preview-route';
 import { addRepoCheckoutToWorktree } from '../lib/workspace-repo-mutators';
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
 import { resolveWorktreeCreationSelection } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
@@ -627,12 +645,13 @@ export function registerWorkspaceHandlers(
   registerIpcHandler(
     IPC_CHANNELS.workspaceCreateTemporaryFromRepos,
     async (
-      _event,
+      event,
       request: CreateTemporaryWorkspaceFromReposRequest,
     ): Promise<CreateTemporaryWorkspaceFromReposResponse> => {
       validateTemporaryWorkspaceRepos(request.repos);
-      const response = await createOrReuseTemporaryWorkspaceFromRepos(
+      const response = await createTemporaryWorkspaceOnDaemon(
         request.repos,
+        runtime.resolveCaller(event),
       );
       requestOrgProjectAutoConversion();
       recordWorkspaceCrudTelemetry({
@@ -724,7 +743,11 @@ export function registerWorkspaceHandlers(
           workspaceId: request.workspaceId,
           ...(request.repoName !== undefined && { repoName: request.repoName }),
         },
-        () =>
+        async () =>
+          (await initializeSourceRepoOnDaemon(
+            { workspaceId: request.workspaceId, repoName: request.repoName },
+            runtime.resolveCaller(event),
+          )) ??
           initializeWorkspaceSourceRepo({
             workspaceId: request.workspaceId,
             repoName: request.repoName,
@@ -912,6 +935,7 @@ export function registerWorkspaceHandlers(
           () =>
             applySourceChanges({
               kind: 'workspace',
+              caller: runtime.resolveCaller(event),
               git: sourceChangeGit(
                 request.workspaceId,
                 runtime.dispatcher,
@@ -1108,8 +1132,7 @@ export function registerWorkspaceHandlers(
       _event,
       request: AdhocMultiRepoJoinOptionsRequest,
     ): Promise<AdhocMultiRepoJoinOptionsResponse> => {
-      validateId(request.sourceWorkspaceId, 'sourceWorkspaceId');
-      return listAdhocMultiRepoJoinOptions(request);
+      return listDaemonAdhocMultiRepoJoinOptions(request);
     },
   );
 
@@ -1171,7 +1194,7 @@ export function registerWorkspaceHandlers(
     ): Promise<ExistingWorktreeJoinOptionsResponse> => {
       validateId(request.sourceWorkspaceId, 'sourceWorkspaceId');
       validateId(request.sourceWorktreeId, 'sourceWorktreeId');
-      return listExistingWorktreeJoinOptions(request);
+      return listDaemonExistingWorktreeJoinOptions(request);
     },
   );
 
@@ -1191,7 +1214,9 @@ export function registerWorkspaceHandlers(
       }
       const workspace = await sourceCompositionCommands(event).promote(
         { workspaceId: request.workspaceId, name: request.name },
-        () => promoteTemporaryWorkspace(request),
+        async () =>
+          (await promoteOnDaemon(request, runtime.resolveCaller(event))) ??
+          promoteTemporaryWorkspace(request),
       );
       recordWorkspaceCrudTelemetry({
         action: 'promote',
@@ -1211,7 +1236,7 @@ export function registerWorkspaceHandlers(
     ): Promise<SplitTemporaryWorkspacePreviewResponse> => {
       validateId(request.workspaceId, 'workspaceId');
       validateId(request.worktreeId, 'worktreeId');
-      return previewSplitTemporaryWorkspaceWorktree(request);
+      return previewDaemonSplitTemporaryWorkspaceWorktree(request);
     },
   );
 
@@ -1235,13 +1260,7 @@ export function registerWorkspaceHandlers(
         request.worktreeId,
         'approving the project split',
       );
-      const preview = await previewSplitTemporaryWorkspaceWorktree(request);
-      return {
-        approvalToken: createSplitTemporaryWorkspaceDestructiveApproval(
-          request,
-          preview,
-        ),
-      };
+      return approveDaemonSplitTemporaryWorkspaceDestructive(request);
     },
   );
 
@@ -1260,8 +1279,11 @@ export function registerWorkspaceHandlers(
         'splitting the project',
       );
       const response = await splitTemporaryWorkspaceWorktree(request, {
-        consumeDestructiveApproval: (preview): void => {
-          consumeSplitTemporaryWorkspaceDestructiveApproval(request, preview);
+        consumeDestructiveApproval: async (preview): Promise<void> => {
+          await consumeDaemonSplitTemporaryWorkspaceDestructiveApproval(
+            request,
+            preview,
+          );
         },
         liveServices: {
           cleanupLiveState: cleanupLiveWorktreeState,
@@ -1496,174 +1518,189 @@ export function registerWorkspaceHandlers(
         validateId(request.workspaceId, 'workspaceId');
         validateId(request.worktreeId, 'worktreeId');
         const { workspaceId, worktreeId } = request;
-        const readRow = async (): Promise<WorktreeData | undefined> => {
-          const { legacyResult } =
-            await runtime.dispatcher.queryWorktreeListForLegacyIpc(
-              { scope: { workspaceId } },
-              { caller: runtime.resolveCaller(event) },
+        assertWritableScope(workspaceId);
+        const caller = runtime.resolveCaller(event);
+        // Bridge callers cannot borrow the launching desktop's peer session.
+        const repairForBridge = async (): Promise<WorktreeRepairOutcome> => {
+          const readRow = async (): Promise<WorktreeData | undefined> => {
+            const { legacyResult } =
+              await runtime.dispatcher.queryWorktreeListForLegacyIpc(
+                { scope: { workspaceId } },
+                { caller },
+              );
+            if (!Array.isArray(legacyResult)) {
+              throw new Error('Scoped worktree projection was not captured.');
+            }
+            return legacyResult.find((row) => row.uuid === worktreeId);
+          };
+          // Each checkout's configured repository, by the target objects
+          // `checkouts` hands core.
+          const repositories = new Map<
+            WorktreeCreateTarget,
+            { repoPath: string }
+          >();
+          const repositoryOf = (target: WorktreeCreateTarget): string => {
+            const repository = repositories.get(target);
+            if (!repository) throw new Error('Unknown repair checkout.');
+            return repository.repoPath;
+          };
+          const folderPath = (target: WorktreeCreateTarget): string =>
+            getWorkspaceWorktreeRepoDir(
+              workspaceId,
+              worktreeId,
+              target.repoId ?? '',
             );
-          if (!Array.isArray(legacyResult)) {
-            throw new Error('Scoped worktree projection was not captured.');
-          }
-          return legacyResult.find((row) => row.uuid === worktreeId);
-        };
-        // Each checkout's configured repository, by the target objects
-        // `checkouts` hands core.
-        const repositories = new Map<
-          WorktreeCreateTarget,
-          { repoPath: string }
-        >();
-        const repositoryOf = (target: WorktreeCreateTarget): string => {
-          const repository = repositories.get(target);
-          if (!repository) throw new Error('Unknown repair checkout.');
-          return repository.repoPath;
-        };
-        const folderPath = (target: WorktreeCreateTarget): string =>
-          getWorkspaceWorktreeRepoDir(
-            workspaceId,
-            worktreeId,
-            target.repoId ?? '',
-          );
-        const { createdAt, completedBranchName } = await repairWorktree(
-          {
-            readRow,
-            ensureDataDir: async () => {
-              await mkdir(getWorktreeDataDir(workspaceId, worktreeId), {
-                recursive: true,
-              });
-            },
-            rootFiles: {
-              repair: (_target, restoreClaudeMd) =>
-                repairWorkspaceRootWorktree(
-                  workspaceId,
-                  worktreeId,
-                  restoreClaudeMd,
-                ),
-            },
-            checkouts: async (row) => {
-              const effectiveConfig =
-                await readEffectiveWorkspaceConfig(workspaceId);
-              const includedRepoIds = row?.includedRepoIds;
-              // A recorded row's shared checkout goes where its record (and
-              // so every reader) places it, once; a row without one keeps
-              // repos/<id>. Repair restores only the repositories the
-              // worktree selected; a missing scope means every configured
-              // repository, [] root-only.
-              return memberCheckoutRepairTargets(
-                effectiveConfig.localConfig.repos,
-                effectiveConfig.repos.filter(
-                  (repo) =>
-                    includedRepoIds === undefined ||
-                    includedRepoIds.includes(repo.id),
-                ),
-                row?.creation,
-              ).map(({ dirName, repo, members }) => {
-                const target = { workspaceId, worktreeId, repoId: dirName };
-                repositories.set(target, repo);
-                return {
-                  target,
-                  repoId: repo.id,
-                  name: repo.name,
-                  members: members.map((member) => {
-                    const memberTarget = {
-                      workspaceId,
-                      worktreeId,
-                      repoId: member.dirName,
-                    };
-                    repositories.set(memberTarget, member.repo);
-                    return { target: memberTarget, name: member.repo.name };
-                  }),
-                };
-              });
-            },
-            folders: {
-              exists: (target) => pathExists(folderPath(target)),
-              isRegistered: (target, checkout) =>
-                isRegisteredWorktreePath(
-                  repositoryOf(checkout.target),
-                  folderPath(target),
-                ),
-            },
-            dirs: {
-              prepareParent: async (target) => {
-                await mkdir(dirname(folderPath(target)), { recursive: true });
-              },
-            },
-            branchFacts: {
-              existsAfterFetch: async (target, branch) => {
-                const repoPath = repositoryOf(target);
-                await fetchOrigin(repoPath);
-                const [local, remote] = await settleAll([
-                  doesLocalBranchExist(repoPath, branch),
-                  doesRemoteBranchExist(repoPath, branch),
-                ]);
-                return { local, remote };
-              },
-            },
-            git: {
-              add: (target, branch, mode) => {
-                const repoPath = repositoryOf(target);
-                const path = folderPath(target);
-                if (mode?.kind === 'existingBranch')
-                  return createWorktreeForExistingBranch(
-                    repoPath,
-                    path,
-                    branch,
-                  );
-                if (mode?.kind === 'startPoint')
-                  return createWorktreeFromStartPoint(
-                    repoPath,
-                    path,
-                    branch,
-                    mode.startPoint,
-                  );
-                return createWorktree(repoPath, path, branch);
-              },
-            },
-            decisions: {
-              recordCheckoutRepository: async (checkout, rowCreatedAt) => {
-                await recordCheckoutRepository({
-                  workspaceId,
-                  worktreeId,
-                  createdAt: rowCreatedAt,
-                  checkoutPath: folderPath(checkout.target),
-                  repositoryPath: repositoryOf(checkout.target),
+          return repairWorktree(
+            {
+              readRow,
+              ensureDataDir: async () => {
+                await mkdir(getWorktreeDataDir(workspaceId, worktreeId), {
+                  recursive: true,
                 });
               },
-              completeSourceRootRepair: async (rowCreatedAt, operationId) =>
-                (
-                  await reconcileWorktreeRecovery({
-                    kind: 'complete-source-root-repair',
+              rootFiles: {
+                repair: (_target, restoreClaudeMd) =>
+                  repairWorkspaceRootWorktree(
+                    workspaceId,
+                    worktreeId,
+                    restoreClaudeMd,
+                  ),
+              },
+              checkouts: async (row) => {
+                const effectiveConfig =
+                  await readEffectiveWorkspaceConfig(workspaceId);
+                const includedRepoIds = row?.includedRepoIds;
+                // A recorded row's shared checkout goes where its record (and
+                // so every reader) places it, once; a row without one keeps
+                // repos/<id>. Repair restores only the repositories the
+                // worktree selected; a missing scope means every configured
+                // repository, [] root-only.
+                return memberCheckoutRepairTargets(
+                  effectiveConfig.localConfig.repos,
+                  effectiveConfig.repos.filter(
+                    (repo) =>
+                      includedRepoIds === undefined ||
+                      includedRepoIds.includes(repo.id),
+                  ),
+                  row?.creation,
+                ).map(({ dirName, repo, members }) => {
+                  const target = { workspaceId, worktreeId, repoId: dirName };
+                  repositories.set(target, repo);
+                  return {
+                    target,
+                    repoId: repo.id,
+                    name: repo.name,
+                    members: members.map((member) => {
+                      const memberTarget = {
+                        workspaceId,
+                        worktreeId,
+                        repoId: member.dirName,
+                      };
+                      repositories.set(memberTarget, member.repo);
+                      return { target: memberTarget, name: member.repo.name };
+                    }),
+                  };
+                });
+              },
+              folders: {
+                exists: (target) => pathExists(folderPath(target)),
+                isRegistered: (target, checkout) =>
+                  isRegisteredWorktreePath(
+                    repositoryOf(checkout.target),
+                    folderPath(target),
+                  ),
+              },
+              dirs: {
+                prepareParent: async (target) => {
+                  await mkdir(dirname(folderPath(target)), { recursive: true });
+                },
+              },
+              branchFacts: {
+                existsAfterFetch: async (target, branch) => {
+                  const repoPath = repositoryOf(target);
+                  await fetchOrigin(repoPath);
+                  const [local, remote] = await settleAll([
+                    doesLocalBranchExist(repoPath, branch),
+                    doesRemoteBranchExist(repoPath, branch),
+                  ]);
+                  return { local, remote };
+                },
+              },
+              git: {
+                add: (target, branch, mode) => {
+                  const repoPath = repositoryOf(target);
+                  const path = folderPath(target);
+                  if (mode?.kind === 'existingBranch')
+                    return createWorktreeForExistingBranch(
+                      repoPath,
+                      path,
+                      branch,
+                    );
+                  if (mode?.kind === 'startPoint')
+                    return createWorktreeFromStartPoint(
+                      repoPath,
+                      path,
+                      branch,
+                      mode.startPoint,
+                    );
+                  return createWorktree(repoPath, path, branch);
+                },
+              },
+              decisions: {
+                recordCheckoutRepository: async (checkout, rowCreatedAt) => {
+                  await recordCheckoutRepository({
                     workspaceId,
                     worktreeId,
                     createdAt: rowCreatedAt,
-                    operationId,
-                  })
-                ).worktree ?? null,
+                    checkoutPath: folderPath(checkout.target),
+                    repositoryPath: repositoryOf(checkout.target),
+                  });
+                },
+                completeSourceRootRepair: async (rowCreatedAt, operationId) =>
+                  (
+                    await reconcileWorktreeRecovery({
+                      kind: 'complete-source-root-repair',
+                      workspaceId,
+                      worktreeId,
+                      createdAt: rowCreatedAt,
+                      operationId,
+                    })
+                  ).worktree ?? null,
+              },
             },
-          },
-          {
-            workspaceId,
-            worktreeId,
-            branchName: request.branchName,
-            ...(request.existingBranch !== undefined && {
-              existingBranch: request.existingBranch,
-            }),
-            restoreClaudeMd: request.restoreClaudeMd ?? true,
-            ...(request.trackedRepoBaseBranches !== undefined && {
-              trackedRepoBaseBranches: request.trackedRepoBaseBranches,
-            }),
-          },
-        );
-        if (completedBranchName !== undefined) {
-          // The deferred create ended at needs-repair without a ready event,
-          // so this completion is the row's readiness decision. Announce it
-          // like a finished Phase B: the renderer releases work it queued
-          // while the row was pending.
+            {
+              workspaceId,
+              worktreeId,
+              branchName: request.branchName,
+              ...(request.existingBranch !== undefined && {
+                existingBranch: request.existingBranch,
+              }),
+              restoreClaudeMd: request.restoreClaudeMd ?? true,
+              ...(request.trackedRepoBaseBranches !== undefined && {
+                trackedRepoBaseBranches: request.trackedRepoBaseBranches,
+              }),
+            },
+          );
+        };
+        const { createdAt, completedBranchName } = isDaemonRoutableWindowSender(
+          caller,
+          event.sender?.id,
+        )
+          ? await repairWorktreeOnDaemon(request)
+          : await repairForBridge();
+        // The deferred create ended at needs-repair without a ready event, so
+        // this repair is the row's readiness decision. Announce it like a
+        // finished Phase B: the renderer releases work it queued while the
+        // row was pending. A completion whose answer was lost leaves the setup
+        // pending, so a later plain repair announces it too (CAN-10720).
+        if (
+          completedBranchName !== undefined ||
+          isWorktreeGitSetupPending(workspaceId, worktreeId)
+        ) {
           const readyEvent: WorktreeGitReadyEvent = {
             projectId: workspaceId,
             worktreeId,
-            branchName: completedBranchName,
+            branchName: completedBranchName ?? request.branchName,
           };
           refreshCachedDiffStats(workspaceId, worktreeId);
           sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, readyEvent);
@@ -1692,22 +1729,34 @@ export function registerWorkspaceHandlers(
   // ---- Add a single repo to a single worktree ----
   registerIpcHandler(
     IPC_CHANNELS.workspaceAddRepoToWorktree,
-    async (_event, request: AddRepoToWorktreeRequest): Promise<void> => {
+    async (event, request: AddRepoToWorktreeRequest): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.repoId, 'repoId');
 
-      const repo = await readWorkspaceRepoOrThrow({
-        workspaceId: request.workspaceId,
-        repoId: request.repoId,
-        notFoundMessage: `Repo ${request.repoId} not found in project config`,
-      });
-
-      await addRepoCheckoutToWorktree(
-        request.workspaceId,
-        request.worktreeId,
-        repo,
-      );
+      assertWritableScope(request.workspaceId);
+      const caller = runtime.resolveCaller(event);
+      if (isDaemonRoutableWindowCaller(caller)) {
+        // The IPC contract carries IDs only. Never forward a renderer-supplied
+        // branch override or fall back to a second checkout after a failed RPC.
+        const { workspaceId, worktreeId, repoId } = request;
+        await addRepoToWorktreeOnDaemon(
+          { workspaceId, worktreeId, repoId },
+          caller,
+        );
+      } else {
+        // A bridge caller cannot borrow the launching desktop's peer session.
+        const repo = await readWorkspaceRepoOrThrow({
+          workspaceId: request.workspaceId,
+          repoId: request.repoId,
+          notFoundMessage: `Repo ${request.repoId} not found in project config`,
+        });
+        await addRepoCheckoutToWorktree(
+          request.workspaceId,
+          request.worktreeId,
+          repo,
+        );
+      }
       recordWorktreeCrudTelemetry({
         action: 'update',
         workspaceId: request.workspaceId,
@@ -1719,47 +1768,63 @@ export function registerWorkspaceHandlers(
   // ---- Remove a single repo from a single worktree ----
   registerIpcHandler(
     IPC_CHANNELS.workspaceRemoveRepoFromWorktree,
-    async (_event, request: RemoveRepoFromWorktreeRequest): Promise<void> => {
+    async (event, request: RemoveRepoFromWorktreeRequest): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.repoId, 'repoId');
 
-      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-        request.workspaceId,
-        request.worktreeId,
-        request.repoId,
-      );
-      // A stale folder can hold the checkout a remaining member reads; the
-      // forced removal below would delete its work. It goes only once no
-      // member is shown to read it: when that is unknown the folder and its
-      // branch are kept (leaked, not refused). Hooks and PR tracking are
-      // keyed by this member's id alone, so they are cleared either way.
-      const use = await staleCheckoutUse(
-        request.workspaceId,
-        request.worktreeId,
-        request.repoId,
-      );
-      if (use.kind === 'used')
-        throw new Error(
-          `"${request.repoId}" is still the checkout for ${use.memberName}, so it was not removed.`,
+      assertWritableScope(request.workspaceId);
+      const caller = runtime.resolveCaller(event);
+      if (isDaemonRoutableWindowSender(caller, event.sender?.id)) {
+        const { workspaceId, worktreeId, repoId } = request;
+        const removed = await removeRepoFromWorktreeOnDaemon(
+          { workspaceId, worktreeId, repoId },
+          caller,
         );
-      await stopHooksForRepoTarget({
-        projectId: request.workspaceId,
-        worktreeId: request.worktreeId,
-        repoId: request.repoId,
-      }).catch(() => {});
-      await deletePrTrackingState({
-        projectId: request.workspaceId,
-        worktreeId: request.worktreeId,
-        repoStorageKey: getWorkspaceRepoStorageKey(request.repoId),
-      }).catch(() => {});
-      if (use.kind === 'unused')
-        await removeRepoWorktreeFolder(repoWorktreePath);
-      else
-        logMainProcessWarn(
-          `[workspaces] Kept ${repoWorktreePath}: ${use.reason}, so a remaining member may still use it.`,
-          use.cause,
+        if (!removed)
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'Worktree repository removal is unavailable.',
+            retry: { kind: 'never' },
+          });
+      } else {
+        const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+          request.workspaceId,
+          request.worktreeId,
+          request.repoId,
         );
+        // A stale folder can hold the checkout a remaining member reads; the
+        // forced removal below would delete its work. It goes only once no
+        // member is shown to read it: when that is unknown the folder and its
+        // branch are kept (leaked, not refused). Hooks and PR tracking are
+        // keyed by this member's id alone, so they are cleared either way.
+        const use = await staleCheckoutUse(
+          request.workspaceId,
+          request.worktreeId,
+          request.repoId,
+        );
+        if (use.kind === 'used')
+          throw new Error(
+            `"${request.repoId}" is still the checkout for ${use.memberName}, so it was not removed.`,
+          );
+        await stopHooksForRepoTarget({
+          projectId: request.workspaceId,
+          worktreeId: request.worktreeId,
+          repoId: request.repoId,
+        }).catch(() => {});
+        await deletePrTrackingState({
+          projectId: request.workspaceId,
+          worktreeId: request.worktreeId,
+          repoStorageKey: getWorkspaceRepoStorageKey(request.repoId),
+        }).catch(() => {});
+        if (use.kind === 'unused')
+          await removeRepoWorktreeFolder(repoWorktreePath);
+        else
+          logMainProcessWarn(
+            `[workspaces] Kept ${repoWorktreePath}: ${use.reason}, so a remaining member may still use it.`,
+            use.cause,
+          );
+      }
       recordWorktreeCrudTelemetry({
         action: 'update',
         workspaceId: request.workspaceId,
@@ -1837,6 +1902,7 @@ export function registerWorkspaceHandlers(
                   { telemetryParent: 'inherit' },
                 ),
               ),
+            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)

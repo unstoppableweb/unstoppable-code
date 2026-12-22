@@ -130,6 +130,20 @@ export function capturedLegacyChatMessageCommand():
  * Electron main forwards a routed send on its own proven peer, which holds
  * `core.chat.agentSend`, so a caller's facts are refused here, never relayed.
  */
+/**
+ * CAN-9908: main's own send's facts (`hostSend`) named by a caller. Only
+ * main's own trusted host send carries them (`daemon-host-send-trust.ts`);
+ * any other caller's are refused here, never relayed on main's peer.
+ */
+export function hostSendFromCaller(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'Only the desktop app can send this message on its own behalf.',
+    details: { reason: 'host_send_untrusted' },
+    retry: { kind: 'never' },
+  });
+}
+
 export function agentSendFromCaller(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -587,7 +601,13 @@ export function createCoreChatMessageAdapter(
       // Desktop attachments and composer settings stay in the trusted
       // in-process binding; refused rather than dropped (CAN-6092).
       const unsupported = (
-        ['attachments', 'model', 'modelConfig', 'fileReferences'] as const
+        [
+          'attachments',
+          'model',
+          'modelConfig',
+          'fileReferences',
+          'initiationSource',
+        ] as const
       ).filter((field) => params[field] !== undefined);
       if (unsupported.length > 0)
         throw new CanopyOperationError({

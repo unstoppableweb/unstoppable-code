@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
+import { PipelineDefinitionMetadataReadResultSchema } from '@canopy/protocol/canopy-core';
 import type {
   CanopyJsonValue,
   PipelineDefinitionMetadataPatch,
+  PipelineDefinitionMetadataReadParams,
   PipelineDefinitionMetadataReadResult,
   PipelineDefinitionMetadataUpdateParams,
   PipelineDefinitionMetadataUpdateResult,
@@ -66,9 +68,18 @@ export function createPipelineLocalMetadataFence(
   };
 }
 
+const READ_FIELDS = {
+  ids: [],
+  ownership: ['owner', 'ownerAutomationId', 'agentHidden', 'workflowPage'],
+  provenance: ['workflowProvenance'],
+} as const;
+
 /** The daemon's reads and writes of user definitions' local metadata. */
 export interface PipelineLocalMetadataService {
-  read(definitionIds?: readonly string[]): PipelineDefinitionMetadataReadResult;
+  read(
+    definitionIds?: readonly string[],
+    projection?: PipelineDefinitionMetadataReadParams['projection'],
+  ): PipelineDefinitionMetadataReadResult;
   update(
     params: Pick<
       PipelineDefinitionMetadataUpdateParams,
@@ -208,16 +219,39 @@ export function createPipelineLocalMetadataService(options: {
   const { store, codec, fence } = options;
   const prefix = codec.userPipelineKey('');
   return {
-    read(definitionIds) {
+    read(definitionIds, projection) {
       const file = store.read();
       if (file.unreadable === true) return { readable: false, entries: {} };
       const wanted = definitionIds && new Set(definitionIds);
       const entries: Record<string, CanopyJsonValue> = {};
+      const fields =
+        projection === undefined ? undefined : READ_FIELDS[projection];
       for (const [key, entry] of Object.entries(file.entries)) {
         if (!key.startsWith(prefix)) continue;
         const id = key.slice(prefix.length);
-        if (!wanted || wanted.has(id))
-          entries[id] = entry as unknown as CanopyJsonValue;
+        if (wanted && !wanted.has(id)) continue;
+        // Project before wire validation. A legacy schedule's inputs alone
+        // can exceed the per-entry limit and must not break unrelated rows.
+        const selected = fields
+          ? Object.fromEntries(
+              fields
+                .filter((field) =>
+                  Object.prototype.hasOwnProperty.call(entry, field),
+                )
+                .map((field) => [field, entry[field]]),
+            )
+          : entry;
+        const checked =
+          PipelineDefinitionMetadataReadResultSchema.shape.entries.valueType.safeParse(
+            selected,
+          );
+        if (!checked.success) {
+          // A maker list can omit an unknown maker. Never treat a failed
+          // owner read as evidence that the workflow has no owner.
+          if (projection === 'provenance') continue;
+          return { readable: false, entries: {} };
+        }
+        entries[id] = checked.data;
       }
       return { readable: true, entries };
     },

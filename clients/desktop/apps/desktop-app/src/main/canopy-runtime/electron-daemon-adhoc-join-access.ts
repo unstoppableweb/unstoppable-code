@@ -27,9 +27,7 @@ import { getDataDir, isSameDataRoot } from '../lib/paths';
  * Electron main's daemon access client for
  * `core.workspace.adhocMultiRepoJoinOptions.list` (CAN-9912).
  *
- * Daemon-ready on macOS, Linux, and Windows (`win32: true`). Desktop IPC
- * wiring in `lib/adhoc-multi-repo-workspaces.ts` follows #14443 so no
- * hands-off file is edited in this slice.
+ * The desktop IPC and advisor reads share this route on all three platforms.
  */
 export const DAEMON_ADHOC_JOIN_OPTIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>

@@ -7,8 +7,7 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 /**
  * Reads of the workflow provenance log (BOTS-17 phase 02). Read-only: no
  * function here writes the log, and none takes an actor or event from a
- * request. The local metadata store's one writer (Electron main) replaces
- * its file atomically, so a read sees the whole old or new log.
+ * request. Each list uses a single snapshot of the local metadata.
  */
 import {
   workflowChangedByRow,
@@ -21,7 +20,8 @@ import {
   type WorkflowProvenanceLog,
 } from '@canopy/protocol/pipelines';
 import {
-  readPipelineLocalMetadata,
+  readUserPipelineMetadata,
+  readUserPipelineMetadataEntries,
   userPipelineLocalMetadataSnapshot,
 } from './pipeline-local-metadata-store';
 import {
@@ -35,14 +35,11 @@ import {
 } from '../lib/project-owner';
 
 /** A user workflow's log; `undefined` when it has none (no known maker). */
-export function userWorkflowProvenanceLog(
+export async function userWorkflowProvenanceLog(
   pipelineId: string,
-): WorkflowProvenanceLog | undefined {
-  const log = readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: pipelineId,
-  }).workflowProvenance;
+): Promise<WorkflowProvenanceLog | undefined> {
+  const log = (await readUserPipelineMetadata(pipelineId, 'provenance'))
+    ?.workflowProvenance;
   return log && workflowProvenanceLogWithCurrentWorktreeIds(log);
 }
 
@@ -51,14 +48,24 @@ export function userWorkflowProvenanceLog(
  * applies the `createdBy` filter. Other sources keep no local log, so they
  * have no known maker and match no filter value.
  */
-export function withWorkflowMakers<T extends { id: string; source: string }>(
+export async function withWorkflowMakers<
+  T extends { id: string; source: string },
+>(
   rows: readonly T[],
   createdBy: WorkflowCreatedByFilter | undefined,
   caller: WorkflowProvenanceChat | undefined,
-): Array<T & { createdBy?: WorkflowCreatedByRow }> {
+): Promise<Array<T & { createdBy?: WorkflowCreatedByRow }>> {
+  const metadata = await readUserPipelineMetadataEntries(
+    rows.flatMap((row) => (row.source === 'user' ? [row.id] : [])),
+    'provenance',
+  );
+  const readLog = workflowProvenanceLogReader();
   return rows.flatMap((row) => {
-    const log =
-      row.source === 'user' ? userWorkflowProvenanceLog(row.id) : undefined;
+    const stored =
+      row.source === 'user'
+        ? metadata?.get(row.id)?.workflowProvenance
+        : undefined;
+    const log = stored && readLog(stored);
     if (
       createdBy !== undefined &&
       !workflowProvenanceMatchesCreatedBy(log, createdBy, caller)
@@ -204,8 +211,7 @@ const WINDOW_CHAT_READER: CanopyCallerDescriptor = {
 };
 
 const DEFAULT_DEPS: WindowWorkflowHistoryDeps = {
-  workflowLog: (pipelineId) =>
-    Promise.resolve(userWorkflowProvenanceLog(pipelineId)),
+  workflowLog: userWorkflowProvenanceLog,
   scheduleProvenance: async () => {
     const { getAutomationsService } = await import('../automations/service');
     return getAutomationsService().committedScheduleProvenance();

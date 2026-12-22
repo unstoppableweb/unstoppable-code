@@ -597,16 +597,25 @@ export function createApprovalSession(
     ownerId: string,
   ): Promise<void> {
     if (ctx.trackChatTurn === false) return;
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    await getChatStateService().commitTurnPause({
-      projectId: ctx.projectId,
-      worktreeId: ctx.worktreeId,
-      chatId: ctx.chatId,
-      type,
-      ownerKind: 'approval',
-      ownerId,
-    });
+    // CAN-9909 Z-ING-b: under the daemon route the daemon chat host commits
+    // it; main builds no chat state service there.
+    const { commitChatTurnPause } =
+      await import('../canopy-runtime/daemon-chat-ingest-route');
+    await commitChatTurnPause(
+      {
+        projectId: ctx.projectId,
+        worktreeId: ctx.worktreeId,
+        chatId: ctx.chatId,
+        type,
+        ownerKind: 'approval',
+        ownerId,
+      },
+      async (pause) => {
+        const { getChatStateService } =
+          await import('../services/chat-state-service');
+        await getChatStateService().commitTurnPause(pause);
+      },
+    );
   }
 
   /**

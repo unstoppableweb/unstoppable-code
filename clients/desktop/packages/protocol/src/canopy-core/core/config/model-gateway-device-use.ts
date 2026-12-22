@@ -6,6 +6,7 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 import { CANOPY_NOT_ADMITTED_CODE } from '../../errors';
+import { CORE_CONFIG_LOCAL_MODEL_GATEWAY_QUERY_DEFINITIONS } from './local-model-gateway';
 import { inherentOperationErrorSchema } from '../shared';
 
 /*
@@ -82,6 +83,9 @@ export const CoreConfigModelGatewayDeviceUseErrorSchema =
 /** Daemon-only; never in Electron main's in-process registry. */
 export const CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
+    // The device module also serves local configuration from the secure root.
+    // These queries retain their own grant and never enter the public registry.
+    ...CORE_CONFIG_LOCAL_MODEL_GATEWAY_QUERY_DEFINITIONS,
     'core.config.modelGatewayDeviceUse.get': defineCanopyQuery({
       plane: 'core',
       domain: 'config',

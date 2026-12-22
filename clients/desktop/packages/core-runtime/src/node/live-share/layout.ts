@@ -25,8 +25,8 @@ import type { LiveShareFileScope } from './file-scope';
  *
  * The projection keeps chats, saved files a viewer may read (as a content
  * root and a relative path), the file explorer and followed browser pages
- * (`classifyLiveShareBrowserUrl`); everything else is left out, and a group
- * left empty goes. Ids are hashed with the share, so a viewer learns no
+ * (`classifyLiveShareBrowserUrl`), and the entry's context row; everything
+ * else is left out, and a group left empty goes. Ids are hashed with the share, so a viewer learns no
  * panel or group id of the owner's.
  */
 
@@ -230,6 +230,9 @@ export function createLiveShareLayoutHub(options: {
         orientation: layout.orientation,
         activeGroupId: group(layout.activeGroupId),
         maximizedGroupId: group(layout.maximizedGroupId),
+        // The context row (CAN-10739): facts of the row only, as the schema
+        // admits them; main passes it on only to viewers that asked for it.
+        ...(layout.context !== undefined && { context: layout.context }),
       },
       () => true,
     );

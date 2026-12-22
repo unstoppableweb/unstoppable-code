@@ -7,6 +7,8 @@ import type { ExternalProjectProvider } from '@canopy/desktop-shared/types';
 import {
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS,
   type CanopyCallerDescriptor,
+  type CoreExternalProjectImportAction,
+  type CoreExternalProjectImportResult,
   type CoreWorkspaceExternalProjectImportedSession as Ses,
   type CoreWorkspaceExternalProjectLedger as Ledger,
   type CoreWorkspaceExternalProjectLedgerAction as Action,
@@ -35,6 +37,7 @@ export const DAEMON_EXTERNAL_PROJECT_LEDGER_PLATFORMS: Readonly<
 export const DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS = 10_000;
 
 const READ_OP = 'core.workspace.externalProjectLedger.read';
+const IMPORT_OP = 'core.workspace.externalProjectLedger.import';
 const MUTATE_OP = 'core.workspace.externalProjectLedger.mutate';
 const UNKNOWN = 'core.workspace.externalProjectLedger.outcomeUnknown';
 const owner = new AbortController();
@@ -116,7 +119,7 @@ type Client = Awaited<
 >['client'];
 
 async function onDaemon<T>(
-  op: typeof READ_OP | typeof MUTATE_OP,
+  op: typeof READ_OP | typeof MUTATE_OP | typeof IMPORT_OP,
   run: (c: Client, signal: AbortSignal, deadlineAt: string) => Promise<T>,
 ): Promise<T> {
   if (!selectDaemonExternalProjectLedger())
@@ -136,8 +139,8 @@ async function onDaemon<T>(
   const abortErr = (): CanopyClientError =>
     refuse(
       owner.signal.aborted ? 'cancelled' : 'deadline_exceeded',
-      `core-daemon did not answer the ledger ${sent && op === MUTATE_OP ? 'write; it may have been applied' : 'call'}.`,
-      sent && op === MUTATE_OP,
+      `core-daemon did not answer the ledger ${sent && op !== READ_OP ? 'write; it may have been applied' : 'call'}.`,
+      sent && op !== READ_OP,
     );
   const check = (): void => {
     if (signal.aborted) throw abortErr();
@@ -177,7 +180,7 @@ async function onDaemon<T>(
         try {
           return await run(client, signal, deadlineAt);
         } catch (e) {
-          throw op === MUTATE_OP ? outcomeOf(e) : e;
+          throw op !== READ_OP ? outcomeOf(e) : e;
         }
       })(),
       new Promise<never>((_, rej) => {
@@ -264,6 +267,23 @@ export function withExternalProjectLedgerCommit<T>(
   const next = commitQueue.then(step, step);
   commitQueue = next.catch(() => undefined);
   return next;
+}
+
+/** Selection reads only. All commits share the receipt dry-run hold. */
+export function runExternalProjectImportStep(
+  action: CoreExternalProjectImportAction,
+): Promise<CoreExternalProjectImportResult> {
+  const send = (): Promise<CoreExternalProjectImportResult> =>
+    onDaemon(IMPORT_OP, (client, signal, deadlineAt) =>
+      client.instruction(
+        IMPORT_OP,
+        { action },
+        { signal, metadata: { deadlineAt } },
+      ),
+    );
+  return action.kind === 'select'
+    ? send()
+    : withExternalProjectLedgerCommit(send);
 }
 
 const mutate = (action: Action): Promise<MutRes> =>

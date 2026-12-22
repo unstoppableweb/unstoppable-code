@@ -17,6 +17,41 @@ import type { OperationServicePort } from '../../operations/service';
 export const CORE_HELPER_RUN_KIND = 'core.helper.run';
 export const WORKER_AGENT_HELPER_RUN = 'worker.agent.helper.run';
 
+/*
+ * CAN-9907: Electron main and core-daemon both run helpers on one operation
+ * ledger, and each process claims the kinds it runs. core-daemon records its
+ * helper runs under kinds of its own, so neither claim refuses the other: one
+ * claimant per kind. Readers of helper runs (listing, retention, display)
+ * read every kind in {@link CORE_HELPER_RUN_KINDS}.
+ */
+export const CORE_HELPER_DAEMON_RUN_KIND = 'core.helper.daemonRun';
+/** The recorded kind of core-daemon's `worker.agent.helper.run` dispatch. */
+export const WORKER_AGENT_HELPER_DAEMON_RUN_KIND =
+  'worker.agent.helper.daemonRun';
+/** Every root kind a helper run is recorded under. */
+export const CORE_HELPER_RUN_KINDS: readonly string[] = Object.freeze([
+  CORE_HELPER_RUN_KIND,
+  CORE_HELPER_DAEMON_RUN_KIND,
+]);
+
+/** The domain and root kind one process records its helper runs under. */
+export interface CoreHelperRunRecording {
+  readonly domain: string;
+  readonly rootKind: string;
+}
+
+/** Electron main's helper runs; the default. */
+export const MAIN_HELPER_RUN_RECORDING: CoreHelperRunRecording = Object.freeze({
+  domain: 'core.helper',
+  rootKind: CORE_HELPER_RUN_KIND,
+});
+/** core-daemon's helper runs. */
+export const DAEMON_HELPER_RUN_RECORDING: CoreHelperRunRecording =
+  Object.freeze({
+    domain: 'core.helper.daemon',
+    rootKind: CORE_HELPER_DAEMON_RUN_KIND,
+  });
+
 const HELPER_FAILED: CanopyErrorPayload = {
   kind: 'internal',
   code: WORKER_AGENT_HELPER_FAILED_CODE,
@@ -76,15 +111,20 @@ export type CoreHelperRunResult =
     };
 
 export class CoreHelperRuns {
+  private readonly recording: CoreHelperRunRecording;
+
   constructor(
     private readonly options: {
       operations: OperationServicePort;
       localWorker: LocalWorkerExecution;
+      /** Where this process records its runs; Electron main's by default. */
+      recording?: CoreHelperRunRecording;
     },
   ) {
+    this.recording = options.recording ?? MAIN_HELPER_RUN_RECORDING;
     options.operations.registerDomain({
-      domain: 'core.helper',
-      kinds: [CORE_HELPER_RUN_KIND],
+      domain: this.recording.domain,
+      kinds: [this.recording.rootKind],
       restartClass: 'lost',
       cancel: () => Promise.resolve('requested'),
     });
@@ -105,7 +145,7 @@ export class CoreHelperRuns {
       authorityId,
     } = params.scope;
     const { operation: parent } = await operations.admit({
-      kind: CORE_HELPER_RUN_KIND,
+      kind: this.recording.rootKind,
       status: 'running',
       origin: request.origin,
       owner: request.owner,

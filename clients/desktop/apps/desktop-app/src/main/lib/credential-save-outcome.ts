@@ -47,7 +47,7 @@ type StorageFailureClassifier = (
 ) => CredentialReadFailure | null;
 
 export interface GitHubPatSaveSteps {
-  /** The legacy-first writer; it also starts the daemon write-through. */
+  /** Resolves only after the daemon acknowledges the set or clear. */
   save: (token: string) => Promise<void>;
   storageFailure: StorageFailureClassifier;
   resetCredentialState: () => void;
@@ -55,10 +55,9 @@ export interface GitHubPatSaveSteps {
 }
 
 export interface LinearTokenSaveSteps {
-  /** The legacy writer; it trims, and clears a blank token. */
+  /** The daemon writer trims and clears a blank token. */
   save: (token: string) => Promise<void>;
   storageFailure: StorageFailureClassifier;
-  invalidateCache: () => void;
 }
 
 const WRITE_MESSAGES: Record<CredentialWriteCode, string> = {
@@ -187,25 +186,12 @@ export async function captureLinearTokenSave(
           },
     };
   }
-  const written = await captureWrite(
+  return captureWrite(
     'linear.apiToken',
     action,
     () => steps.save(token),
     steps.storageFailure,
   );
-  if (!written.ok) return written;
-  try {
-    steps.invalidateCache();
-  } catch (cause) {
-    return {
-      ok: false,
-      committed: true,
-      value: written.value,
-      cause,
-      error: followUpFailurePayload(),
-    };
-  }
-  return written;
 }
 
 /**

@@ -9,26 +9,31 @@ import {
 import { LIVE_SHARE_HELLO_FEATURES } from '@canopy/protocol/remote-control';
 import { FilesIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
-  Badge,
   Button,
+  EmptyState,
   Inline,
-  Stack,
+  PresenceAvatar,
   Surface,
   TabBar,
+  type AvatarStackPerson,
 } from '@canopy/ui-shared/components';
-import {
-  POSTHOG_REPLAY_BLOCK_CLASS,
-  POSTHOG_REPLAY_MASK_CLASS,
-} from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import { LiveShareViewerBar } from '@canopy/ui-app/sharing';
+import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { z } from 'zod';
 import { LiveShareFilesPanel } from './LiveShareFilesPanel';
+import { forgetLiveShareRoots } from './live-share-roots';
 import {
   LIVE_SHARE_COMMENTS_SUBSCRIPTION,
   LIVE_SHARE_TRANSCRIPT_SUBSCRIPTION,
   LiveShareChatView,
 } from './LiveShareChatView';
 import { LiveShareFollowGrid } from './LiveShareFollowGrid';
+import {
+  followLiveShareOwner,
+  setLiveShareFollowing,
+  useLiveShareFollowStore,
+} from './live-share-follow';
 import {
   LiveShareViewContext,
   useLiveShareView,
@@ -68,27 +73,31 @@ const FrameSchema = z.union([
 /** How long the page waits on the live stream before loading anyway. */
 const SUBSCRIBE_GRACE_MS = 5_000;
 
+/** A connection state, centred: the shared empty state (CAN-10560). */
 function CenterState({
+  mark,
   title,
   detail,
   children,
 }: {
+  /** The owner's avatar, when the state is about their computer. */
+  readonly mark?: JSX.Element;
   readonly title: string;
   readonly detail?: string;
   readonly children?: JSX.Element;
 }): JSX.Element {
   return (
     <div
-      className="flex flex-1 items-center justify-center p-8 text-center"
+      className="flex flex-1 items-center justify-center p-8"
       data-testid="live-share-state"
     >
-      <Stack gap="item" align="center">
-        <p className="text-m font-medium fg-primary">{title}</p>
-        {detail !== undefined && (
-          <p className="text-s fg-secondary">{detail}</p>
-        )}
-        {children}
-      </Stack>
+      <EmptyState
+        inset="none"
+        {...(mark !== undefined && { icon: mark })}
+        title={title}
+        {...(detail !== undefined && { subtitle: detail })}
+        {...(children !== undefined && { action: children })}
+      />
     </div>
   );
 }
@@ -203,6 +212,7 @@ export function LiveShareViewerPage({
   useEffect(() => {
     void window.api.liveShare.viewer({ type: 'open', grantId });
     return (): void => {
+      forgetLiveShareRoots(grantId);
       void window.api.liveShare.viewer({ type: 'close', grantId });
     };
   }, [grantId]);
@@ -341,6 +351,33 @@ export function LiveShareViewerPage({
     ],
   );
 
+  const following = useLiveShareFollowStore(
+    (state) => state.following[grantId] ?? true,
+  );
+  // The owner's sidebar context row, from their latest layout (CAN-10739).
+  // An owner on an earlier version sends none, and the bar shows none.
+  const context = useLiveShareFollowStore(
+    (state) => state.latest[grantId]?.context ?? null,
+  );
+  const hereByChat = useLiveShareViewerStore(
+    (state) => state.hereByChat[grantId],
+  );
+  const keyedPeople = useLiveShareViewerStore((state) => state.people[grantId]);
+  const readerName =
+    useCanopyCloudAccountState().account?.account?.name?.trim() || null;
+  // The other people in the chats this view has open: everyone in them the
+  // share names, but the reader.
+  const others = useMemo((): readonly AvatarStackPerson[] => {
+    const keys = new Set(Object.values(hereByChat ?? {}).flat());
+    return (keyedPeople ?? []).flatMap((person) =>
+      keys.has(person.key) &&
+      typeof person.name === 'string' &&
+      person.name !== readerName
+        ? [{ id: person.key, name: person.name, image: person.image ?? null }]
+        : [],
+    );
+  }, [hereByChat, keyedPeople, readerName]);
+
   if (status === 'removed')
     return (
       <CenterState title="You no longer have access">
@@ -362,6 +399,15 @@ export function LiveShareViewerPage({
   if (status === 'offline' && !loaded)
     return (
       <CenterState
+        mark={
+          <PresenceAvatar
+            size="xl"
+            name={ownerName}
+            image={row?.ownerImage ?? null}
+            presence="away"
+            presenceLabel="Owner's computer is offline"
+          />
+        }
         title={`${ownerName}'s computer is offline`}
         detail="You can view it when it's back online."
       >
@@ -370,7 +416,17 @@ export function LiveShareViewerPage({
     );
   if (status === 'connecting' && !loaded)
     return (
-      <CenterState title={`Connecting to ${ownerName}'s computer…`}>
+      <CenterState
+        mark={
+          <PresenceAvatar
+            size="xl"
+            name={ownerName}
+            image={row?.ownerImage ?? null}
+            presence={null}
+          />
+        }
+        title={`Connecting to ${ownerName}'s computer…`}
+      >
         {closeButton}
       </CenterState>
     );
@@ -387,38 +443,34 @@ export function LiveShareViewerPage({
         data-follows={follows ? 'true' : 'false'}
       >
         <Surface variant="section" boundary="bottom" padding="compact">
-          <Inline gap="item">
-            <span
-              className={`truncate text-m font-medium fg-primary ${POSTHOG_REPLAY_MASK_CLASS}`}
-            >
-              {connection?.title ?? row?.title ?? ''}
-            </span>
-            <span className="text-s fg-tertiary">·</span>
-            <span
-              className={`text-s fg-tertiary ${POSTHOG_REPLAY_BLOCK_CLASS}`}
-            >
-              {ownerName}
-            </span>
-            <Badge>Read-only</Badge>
-            <span className="flex-1" />
-            {reconnecting && (
-              <Badge data-testid="live-share-reconnecting">Reconnecting…</Badge>
-            )}
-            {!reconnecting && updatesEnded && (
-              <Badge data-testid="live-share-not-updating">Not updating</Badge>
-            )}
-            {(connection?.viewing ?? 0) > 0 && (
-              <span
-                className="text-s fg-secondary"
-                data-testid="live-share-viewing-count"
-              >
-                {connection?.viewing} here
-              </span>
-            )}
-            <Button variant="ghost" size="compact" onClick={closeLiveShare}>
-              Close
-            </Button>
-          </Inline>
+          <LiveShareViewerBar
+            title={connection?.title ?? row?.title ?? ''}
+            ownerName={ownerName}
+            ownerImage={row?.ownerImage ?? null}
+            entryName={row?.entryName ?? null}
+            context={context}
+            connected={status === 'connected'}
+            reconnecting={reconnecting}
+            notUpdating={!reconnecting && updatesEnded}
+            follow={
+              follows
+                ? {
+                    following,
+                    onFollow: (): void => followLiveShareOwner(grantId),
+                    onStopFollowing: (): void =>
+                      setLiveShareFollowing(grantId, false),
+                  }
+                : null
+            }
+            others={others}
+            // The stack's people come from the room: an owner on an earlier
+            // version serves none, so its count stays.
+            {...(!serves.includes(LIVE_SHARE_HELLO_FEATURES.room) &&
+              connection?.viewing !== undefined && {
+                fallbackCount: connection.viewing,
+              })}
+            onClose={closeLiveShare}
+          />
         </Surface>
         <div
           className={`flex min-h-0 flex-1 ${reconnecting ? 'opacity-60' : ''}`}

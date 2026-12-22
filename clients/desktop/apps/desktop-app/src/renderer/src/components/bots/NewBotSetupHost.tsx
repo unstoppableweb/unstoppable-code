@@ -14,6 +14,20 @@
  * the registry shows. What the steps show after a write comes from the
  * registry snapshot, never from what was sent.
  *
+ * Steps 3–4 (CAN-10622, `NewBotStartSteps`): the project when the template
+ * needs one, then how the Bot starts, turned on through B4a.
+ *
+ * A typed job (CAN-10625) is described first by main's helper model: the
+ * reply's description goes into the create (or the job edit), and what it
+ * suggests only prefills step 4. Any failure falls back to the plain
+ * summary. After setup, a typed message is the Bot's first job, sent into
+ * its Primary chat through main (B5a); the setup waits until the chat shows
+ * it, and offers Send again when it doesn't.
+ *
+ * A chat's create proposal (CAN-10626) opens this same setup through main,
+ * prefilled with its name, face, job and projects: the create keys on the
+ * proposal, and the proposal is answered with the new Bot.
+ *
  * Only the main window mounts this (`App.tsx`), so a setup never shows in a
  * Bot window. Navigation leaves it through the covering-page leave
  * (`lib/mainContentCoverLeave.ts`).
@@ -34,19 +48,31 @@ import {
   type NewBotDraft,
 } from '@canopy/app-state/bots';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
-import type { BotTemplate } from '@canopy/protocol/bots/bot-templates';
+import type {
+  BotTemplate,
+  BotTemplateId,
+} from '@canopy/protocol/bots/bot-templates';
+import type { BotJobSuggestion } from '@canopy/protocol/bots/job-suggestion';
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
+  botProposalSetUpCreateKey,
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core';
+import { isBotId } from '@canopy/protocol/chat-targets';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   BotGlyph as BotGlyphMark,
   Button,
+  ConfirmDialog,
   Heading,
   Surface,
+  Tooltip,
 } from '@canopy/ui-shared/components';
+import { BackIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
+  AllTemplatesLink,
+  BOT_TEMPLATE_GALLERY_COPY,
+  BotTemplatesView,
   BotDraftGlyph,
   BotNamedHeader,
   BotSetupCard,
@@ -59,6 +85,7 @@ import {
   newBotFailureCopy,
 } from '@canopy/ui-app/bots';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import type { BotProposalView } from '@canopy/desktop-shared/lib/bot-proposals';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { ChatMessageItem } from '@/components/chat/ChatMessageItem';
 import { WorktreeChatSurface } from '@/components/chat/WorktreeChatSurface';
@@ -68,7 +95,11 @@ import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
-import { postChatDraftText } from '@/lib/chatDraftInbox';
+import {
+  readFirstJobLanded,
+  readPrimaryUserMessageCount,
+  suggestDesktopBotJob,
+} from '@/lib/bots/new-bot-job';
 import {
   INSERT_CHAT_TEXT_EVENT,
   type InsertChatTextDetail,
@@ -79,13 +110,19 @@ import type { PendingQuestion } from '@/stores/chatStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   leaveNewBotSetup,
+  newBotBackOutcome,
+  newBotJobComplete,
+  sendNewBotFirstJob,
+  takePendingNewBotTemplate,
   useNewBotSetupStore,
+  type NewBotFirstJobPorts,
   type NewBotSetupChat,
 } from '@/stores/newBotSetupStore';
 import {
   createNewBotDraftSandbox,
   NEW_BOT_DRAFT_PROJECT_ID,
 } from './newBotDraftSandbox';
+import { NewBotStartSteps } from './NewBotStartSteps';
 import { useNewBotIdentity } from './useNewBotIdentity';
 
 const NO_PENDING_QUESTIONS: PendingQuestion[] = [];
@@ -115,13 +152,80 @@ function lowerFirst(text: string): string {
 /**
  * The create's idempotency key (R-B3a): fixed per draft, so a replay after
  * an unknown outcome returns the Bot already created. A definite refusal
- * created nothing, and the next create gets the next attempt's key. Main
- * accepts letters, digits, `_` and `-` only.
+ * created nothing, and the next create gets the next attempt's key.
+ *
+ * A setup from a chat proposal always uses the proposal's one key, never a
+ * next one (R-B6b): the registry then holds at most one Bot for it. A refusal
+ * under that key either saved nothing, so the same key is free, or means a
+ * Bot is already saved under it, which `adoptProposalBot` links and opens.
+ * Main accepts letters, digits, `_` and `-` only.
  */
-function createKey(chatId: string, attempt: number): string {
+function createKey(setup: NewBotSetupChat, attempt: number): string {
+  if (setup.proposal !== null)
+    return botProposalSetUpCreateKey(setup.proposal.proposalId);
   return attempt === 0
-    ? `draft-${chatId}`
-    : `draft-${chatId}-${String(attempt)}`;
+    ? `draft-${setup.chatId}`
+    : `draft-${setup.chatId}-${String(attempt)}`;
+}
+
+/**
+ * Asks core to close the chat proposal with the Bot the registry saved under
+ * its key (R-B6b); core never takes a Bot from here. The answer's view names
+ * that Bot, or none when nothing was saved under the key yet. Tried once
+ * more when it didn't go through; if neither did, the next setup of the
+ * proposal asks again when it opens.
+ */
+async function answerSetUp(
+  proposal: NonNullable<NewBotSetupChat['proposal']>,
+  triesLeft = 1,
+): Promise<BotProposalView | null> {
+  try {
+    const result = await window.api.botProposals.answer({
+      ...proposal,
+      answer: 'set_up',
+    });
+    if (result.error === null || triesLeft === 0) return result.view;
+  } catch (error: unknown) {
+    reportClientAppError(error);
+    if (triesLeft === 0) return null;
+  }
+  return answerSetUp(proposal, triesLeft - 1);
+}
+
+/**
+ * The first job's hand-off (B5a): the Bot opens docked and main sends the
+ * prompt into its Primary chat under the message id; reads of that chat
+ * tell whether it landed.
+ */
+function firstJobPorts(
+  list: () => Promise<readonly BotRecord[] | null>,
+): NewBotFirstJobPorts {
+  return {
+    primaryChatId: async (botId) =>
+      (await list())?.find((bot) => bot.botId === botId)?.primaryChatId ?? null,
+    countBefore: readPrimaryUserMessageCount,
+    open: async ({ botId, text, messageId }) => {
+      const state = await window.api.appAdvisor.openWindow({
+        botId,
+        layout: 'docked',
+        focus: true,
+        focusComposer: true,
+        firstPrompt: text,
+        firstPromptUserMessageId: messageId,
+      });
+      // Main took the request: a failed local sync doesn't unsend it.
+      try {
+        useAppAdvisorStore.getState().syncWindowState(state);
+      } catch (error: unknown) {
+        reportClientAppError(error);
+      }
+    },
+    landed: readFirstJobLanded,
+    wait: (ms) =>
+      new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      }),
+  };
 }
 
 /** What the composer's send does at each step. */
@@ -162,7 +266,7 @@ function NewBotSetupPage({
   const snapshot = useSharedBotsSnapshot();
   const listed: readonly BotRecord[] =
     snapshot.status === 'ready' ? snapshot.bots : [];
-  const { templates, onCreatedFromTemplate } = useDesktopNewBotTemplates();
+  const { templates, countCreated } = useDesktopNewBotTemplates();
   const identity = useNewBotIdentity();
   const createdBot =
     setup.botId === null
@@ -181,10 +285,9 @@ function NewBotSetupPage({
   );
 
   // The create's attempt (its key) and the request an unknown or partial
-  // outcome replays unchanged; the templates already counted.
+  // outcome replays unchanged.
   const attempt = useRef(0);
   const replay = useRef<CreateAttempt | null>(null);
-  const counted = useRef(new Set<string>());
   const listedRef = useRef(listed);
   listedRef.current = listed;
 
@@ -207,11 +310,29 @@ function NewBotSetupPage({
     [update],
   );
 
+  /**
+   * A setup from a chat proposal that has its Bot already (R-B6b): saved
+   * under the proposal's key by an earlier setup whose answer was lost, or
+   * before an app restart, or made by Apply. Core links it and the setup
+   * leaves for that Bot. True when it did.
+   */
+  const adoptProposalBot = useCallback(async (): Promise<boolean> => {
+    const proposal = current()?.proposal ?? null;
+    if (proposal === null) return false;
+    const view = await answerSetUp(proposal);
+    const botId = view?.createdBotId;
+    if (botId === undefined || current() === null) return false;
+    leaveNewBotSetup();
+    useAppAdvisorStore.getState().openBot(botId, { docked: true });
+    return true;
+  }, [current]);
+
   const sendCreate = useCallback(
     (create: CreateAttempt, retryName: boolean): void => {
       const { request } = create;
       const newBot = bots?.newBot;
       if (newBot === undefined) return;
+      const proposal = current()?.proposal ?? null;
       update({ busy: 'creating', failure: null });
       const unknown = (): void => {
         replay.current = create;
@@ -226,6 +347,8 @@ function NewBotSetupPage({
       };
       void newBot(request)
         .then((result): void => {
+          // Linked even if the setup was left; core reads the Bot by key.
+          if (result.ok && proposal !== null) void answerSetUp(proposal);
           if (current() === null) return;
           if (!result.ok) {
             if (result.reason === 'offline') {
@@ -261,7 +384,7 @@ function NewBotSetupPage({
                       draft,
                       request: newBotRequest(
                         draft,
-                        createKey(chatId, attempt.current),
+                        createKey(value, attempt.current),
                       ),
                     },
                     false,
@@ -271,16 +394,11 @@ function NewBotSetupPage({
               return;
             }
             refuse(result.reason, request.template !== undefined);
+            // A Bot may be saved under the proposal's key already.
+            if (proposal !== null) void adoptProposalBot();
             return;
           }
-          const template = request.template;
-          if (
-            template !== undefined &&
-            !counted.current.has(request.idempotencyKey)
-          ) {
-            counted.current.add(request.idempotencyKey);
-            onCreatedFromTemplate(template);
-          }
+          countCreated(request);
           const finished =
             result.instructionsSaved && result.templateSetupSaved !== false;
           replay.current = finished ? null : create;
@@ -298,7 +416,7 @@ function NewBotSetupPage({
         })
         .catch(unknown);
     },
-    [bots, chatId, current, onCreatedFromTemplate, refuse, update],
+    [bots, chatId, current, countCreated, adoptProposalBot, refuse, update],
   );
 
   /** Step 2's first answer creates the Bot (R-B3a). */
@@ -337,16 +455,18 @@ function NewBotSetupPage({
         name: freeNewBotName(value.name, listedRef.current),
         glyph: glyph.kind === 'default' ? base.glyph : glyph,
         description: job.description,
+        // A chat proposal's projects (checked in main) go into the create.
+        pins: [...(value.prefill?.pins ?? [])],
       };
       sendCreate(
         {
           draft,
-          request: newBotRequest(draft, createKey(chatId, attempt.current)),
+          request: newBotRequest(draft, createKey(value, attempt.current)),
         },
         true,
       );
     },
-    [bots, chatId, current, sendCreate, update],
+    [bots, current, sendCreate, update],
   );
 
   const retry = useCallback((): void => {
@@ -417,6 +537,29 @@ function NewBotSetupPage({
     [bots, current, update],
   );
 
+  /**
+   * A typed job, described by main's helper model (R2, R6): `then` gets the
+   * reply's description and suggestions, or the plain description and none
+   * when the call gave nothing. Only the reply to the current request is
+   * used (R4): a newer send replaces `jobRequestId`, so an older reply finds
+   * another id and is dropped.
+   */
+  const describeTypedJob = useCallback(
+    (
+      text: string,
+      then: (description: string, suggestion: BotJobSuggestion | null) => void,
+    ): void => {
+      const requestId = globalThis.crypto.randomUUID();
+      update({ busy: 'thinking', jobRequestId: requestId, failure: null });
+      void suggestDesktopBotJob(requestId, text).then((suggestion): void => {
+        if (current()?.jobRequestId !== requestId) return;
+        update({ busy: null, jobRequestId: null });
+        then(suggestion?.description ?? jobDescription(text), suggestion);
+      });
+    },
+    [current, update],
+  );
+
   /** Step 1's answer: the name and avatar the row and title take. */
   const applyIdentity = useCallback(
     (rawName: string, glyph: BotGlyph, glyphChosen: boolean): void => {
@@ -464,12 +607,69 @@ function NewBotSetupPage({
   };
 
   const pickTemplate = (template: BotTemplate): void => {
+    update({ jobSuggestion: null });
     // A template brings its icon only when the person chose none.
     create(
       NEW_BOT_SETUP_COPY.pickTemplate(template.name),
       { description: template.description, template },
       setup.glyphChosen ? setup.glyph : template.glyph,
     );
+  };
+
+  // A template picked on the Bots page answers step 2 as soon as the setup
+  // can create (its name and avatar already answered step 1).
+  const pendingTemplate =
+    setup.pendingTemplateId === null
+      ? undefined
+      : templates.find((t) => t.id === setup.pendingTemplateId);
+  const pendingReady =
+    pendingTemplate !== undefined &&
+    setup.botId === null &&
+    setup.busy === null &&
+    replay.current === null;
+  const pickTemplateRef = useRef(pickTemplate);
+  pickTemplateRef.current = pickTemplate;
+  useEffect(() => {
+    if (!pendingReady || pendingTemplate === undefined) return;
+    // Taken once from the store, so a re-run effect never creates twice.
+    if (takePendingNewBotTemplate(chatId) === pendingTemplate.id)
+      pickTemplateRef.current(pendingTemplate);
+  }, [chatId, pendingReady, pendingTemplate]);
+
+  const pickFromView = (templateId: BotTemplateId): void => {
+    const template = templates.find((t) => t.id === templateId);
+    update({ browsingTemplates: false });
+    if (template !== undefined) pickTemplate(template);
+  };
+  const closeTemplates = useCallback(
+    (): void => update({ browsingTemplates: false }),
+    [update],
+  );
+
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // `replay` holds a create whose outcome is unknown; main may have its Bot.
+  const backOutcome = newBotBackOutcome(
+    setup,
+    identity,
+    replay.current !== null,
+  );
+  const goBack = (): void => {
+    if (backOutcome === 'wait') return;
+    if (backOutcome === 'close-templates') closeTemplates();
+    else if (backOutcome === 'confirm-discard') setConfirmDiscard(true);
+    else leaveNewBotSetup();
+  };
+  // Discard is decided again at the click: a create may have started since
+  // the dialog opened, and then there is nothing left to discard.
+  const discard = (): void => {
+    setConfirmDiscard(false);
+    const latest = current();
+    if (
+      latest !== null &&
+      newBotBackOutcome(latest, identity, replay.current !== null) ===
+        'confirm-discard'
+    )
+      leaveNewBotSetup();
   };
 
   /**
@@ -484,9 +684,15 @@ function NewBotSetupPage({
     document.dispatchEvent(new CustomEvent(INSERT_CHAT_TEXT_EVENT, { detail }));
   };
 
-  // The composer's send: the name, then the job (R-B3e: the plain summary),
-  // then a message for the new Bot, waiting in its Primary chat unsent (the
-  // onboarding's unsent handoff).
+  const [firstJobHandOff] = useState(() =>
+    firstJobPorts(async () => {
+      const fresh = await bots?.list();
+      return fresh?.status === 'ready' ? fresh.bots : null;
+    }),
+  );
+
+  // The composer's send: the name, then the job (a typed one is described
+  // first), then the new Bot's first job, sent into its Primary chat.
   const onSend = useCallback(
     (text: string): void => {
       const value = current();
@@ -497,43 +703,106 @@ function NewBotSetupPage({
         applyIdentity(trimmed, identity.glyph, identity.glyphChosen);
         return;
       }
+      // A send while a typed job is described replaces that job (R4).
+      const free = value.busy === null || value.busy === 'thinking';
       if (value.botId === null) {
-        create(
-          trimmed,
-          { description: jobDescription(trimmed), template: null },
-          value.glyph,
-        );
+        if (!free || replay.current !== null) return;
+        update({ answer: trimmed, jobTemplateId: null });
+        describeTypedJob(trimmed, (description, suggestion): void => {
+          update({ jobSuggestion: suggestion?.suggested ?? null });
+          create(
+            trimmed,
+            { description, template: null },
+            current()?.glyph ?? value.glyph,
+          );
+        });
         return;
       }
       if (value.editingJob) {
-        if (value.busy !== null) return;
-        void saveBotEdit('job', { description: jobDescription(trimmed) }).then(
-          (saved): void => {
-            if (saved) update({ editingJob: false, answer: trimmed });
-          },
-        );
+        if (!free) return;
+        const save = (
+          description: string,
+          suggestion: BotJobSuggestion | null,
+          typed: boolean,
+        ): void => {
+          void saveBotEdit('job', { description }).then((saved): void => {
+            if (!saved) return;
+            update({
+              editingJob: false,
+              answer: trimmed,
+              ...(typed
+                ? { jobSuggestion: suggestion?.suggested ?? null }
+                : {}),
+            });
+          });
+        };
+        // A template's job keeps the template's step 4.
+        if (value.jobTemplateId !== null)
+          save(jobDescription(trimmed), null, false);
+        else
+          describeTypedJob(trimmed, (description, suggestion): void =>
+            save(description, suggestion, true),
+          );
         return;
       }
-      const botId = value.botId;
-      const primaryChatId =
-        listedRef.current.find((bot) => bot.botId === botId)?.primaryChatId ??
-        null;
-      leaveNewBotSetup();
-      if (primaryChatId !== null) postChatDraftText(primaryChatId, trimmed);
-      void window.api.appAdvisor
-        .openWindow({
-          botId,
-          layout: 'docked',
-          focus: true,
-          focusComposer: true,
-        })
-        .then((state) => useAppAdvisorStore.getState().syncWindowState(state))
-        .catch(reportClientAppError);
+      void sendNewBotFirstJob(chatId, trimmed, firstJobHandOff);
     },
-    [applyIdentity, create, current, identity, saveBotEdit, update],
+    [
+      applyIdentity,
+      chatId,
+      create,
+      current,
+      describeTypedJob,
+      firstJobHandOff,
+      identity,
+      saveBotEdit,
+      update,
+    ],
   );
+  // Send again: the same text under a new message id (R8).
+  const sendAgain = (): void => {
+    const text = current()?.firstJob?.text;
+    if (text !== undefined)
+      void sendNewBotFirstJob(chatId, text, firstJobHandOff);
+  };
   const onSendRef = useRef(onSend);
   onSendRef.current = onSend;
+
+  // A chat proposal's setup (CAN-10626): first, whether its Bot exists
+  // already (adopted, never made twice); then its job is answered as a
+  // typed one is, once it has a name. How the Bot starts stays open until
+  // Turn on (R-B6c).
+  const [proposalChecked, setProposalChecked] = useState(
+    () => setup.proposal === null,
+  );
+  useEffect(() => {
+    if (proposalChecked) return;
+    let live = true;
+    void adoptProposalBot().then((opened): void => {
+      if (live && !opened) setProposalChecked(true);
+    });
+    return (): void => {
+      live = false;
+    };
+  }, [adoptProposalBot, proposalChecked]);
+  const prefillJob = setup.prefill?.job ?? null;
+  const prefillAnswered = useRef(false);
+  const waitsForJob =
+    setup.named &&
+    !setup.editingIdentity &&
+    setup.botId === null &&
+    setup.answer === null;
+  useEffect(() => {
+    if (
+      !proposalChecked ||
+      prefillJob === null ||
+      !waitsForJob ||
+      prefillAnswered.current
+    )
+      return;
+    prefillAnswered.current = true;
+    onSendRef.current(prefillJob);
+  }, [prefillJob, proposalChecked, waitsForJob]);
 
   const [sandbox] = useState(() =>
     createNewBotDraftSandbox(chatId, (text) => onSendRef.current(text)),
@@ -557,7 +826,7 @@ function NewBotSetupPage({
   const shownGlyph = createdBot?.glyph ?? setup.glyph;
   const shownJob = createdBot?.description ?? null;
   const identityDone = setup.named && !setup.editingIdentity;
-  const jobDone = setup.botId !== null && !setup.editingJob;
+  const jobDone = newBotJobComplete(setup);
   const message = (
     id: string,
     role: 'user' | 'assistant',
@@ -576,10 +845,13 @@ function NewBotSetupPage({
   );
   const status = (step: 'identity' | 'job'): JSX.Element | null => {
     const failure = setup.failure?.step === step ? setup.failure : null;
+    // Describing a typed job is part of setting up, or of saving its edit.
     const busy =
-      setup.busy === 'creating' && step === 'job'
+      step === 'job' &&
+      (setup.busy === 'creating' ||
+        (setup.busy === 'thinking' && !setup.editingJob))
         ? NEW_BOT_SETUP_COPY.creating
-        : setup.busy === 'saving' &&
+        : (setup.busy === 'saving' || setup.busy === 'thinking') &&
             ((step === 'identity' && setup.editingIdentity) ||
               (step === 'job' && setup.editingJob))
           ? NEW_BOT_SETUP_COPY.saving
@@ -690,6 +962,11 @@ function NewBotSetupPage({
                   if (template !== undefined) pickTemplate(template);
                 }}
               />
+              <div className="flex justify-center">
+                <AllTemplatesLink
+                  onClick={(): void => update({ browsingTemplates: true })}
+                />
+              </div>
             </div>
           ) : null}
           {status('job')}
@@ -705,6 +982,45 @@ function NewBotSetupPage({
               )
             : null}
         </BotSetupStep>
+      )}
+      {jobDone && setup.botId !== null && isBotId(setup.botId) ? (
+        <NewBotStartSteps
+          setup={setup}
+          botId={setup.botId}
+          bot={createdBot}
+          botName={shownName}
+          job={shownJob ?? setup.answer ?? ''}
+          renderLine={(id, text, at): JSX.Element =>
+            message(id, 'assistant', text, at)
+          }
+        />
+      ) : null}
+      {setup.firstJob === null ? null : (
+        <div className="flex flex-col gap-2" data-testid="new-bot-first-job">
+          {message('new-bot-first-job', 'user', setup.firstJob.text, 7)}
+          <div className="flex flex-wrap items-center gap-2 px-3">
+            {/* Fixed copy: it never repeats the job (R7). */}
+            <p
+              className="text-s fg-tertiary"
+              role="status"
+              data-testid="new-bot-first-job-status"
+            >
+              {setup.firstJob.state === 'sending'
+                ? NEW_BOT_SETUP_COPY.firstJobSending(shownName)
+                : NEW_BOT_SETUP_COPY.firstJobNotShown(shownName)}
+            </p>
+            {setup.firstJob.state === 'not_shown' ? (
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={sendAgain}
+                data-testid="new-bot-first-job-send-again"
+              >
+                {NEW_BOT_SETUP_COPY.sendAgain}
+              </Button>
+            ) : null}
+          </div>
+        </div>
       )}
     </div>
   );
@@ -725,6 +1041,24 @@ function NewBotSetupPage({
               className="flex min-w-0 items-center gap-2 pl-1"
               data-testid="new-bot-setup-title"
             >
+              <Tooltip
+                label={NEW_BOT_SETUP_COPY.backWhileCreating}
+                suppressed={backOutcome !== 'wait'}
+              >
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="compact"
+                  onClick={goBack}
+                  aria-disabled={backOutcome === 'wait' ? true : undefined}
+                  data-testid="new-bot-setup-back"
+                >
+                  <span className="inline-flex items-center gap-1 fg-secondary">
+                    <BackIcon size="sm" aria-hidden />
+                    {BOT_TEMPLATE_GALLERY_COPY.back}
+                  </span>
+                </Button>
+              </Tooltip>
               {setup.named && shownGlyph.kind !== 'default' ? (
                 <BotGlyphMark value={shownGlyph} size="xs" />
               ) : (
@@ -744,8 +1078,20 @@ function NewBotSetupPage({
         variant="workspace-panel"
         className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
       >
+        {setup.browsingTemplates ? (
+          <div className="min-h-0 flex-1 overflow-auto">
+            <div className="mx-auto w-full max-w-[var(--chat-reading-width)] px-6 py-6">
+              <BotTemplatesView
+                templates={templates}
+                onPick={pickFromView}
+                onBack={closeTemplates}
+                backLabel={BOT_TEMPLATE_GALLERY_COPY.back}
+              />
+            </div>
+          </div>
+        ) : null}
         <div
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          className={`min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${setup.browsingTemplates ? 'hidden' : 'flex'}`}
           data-testid="new-bot-setup-chat"
         >
           <ChatSurfaceProvider
@@ -773,6 +1119,17 @@ function NewBotSetupPage({
           </ChatSurfaceProvider>
         </div>
       </Surface>
+      {confirmDiscard ? (
+        <ConfirmDialog
+          title={NEW_BOT_SETUP_COPY.discardTitle}
+          message={NEW_BOT_SETUP_COPY.discardMessage}
+          confirmLabel={NEW_BOT_SETUP_COPY.discard}
+          destructive
+          onConfirm={discard}
+          onCancel={(): void => setConfirmDiscard(false)}
+          dataTestId="new-bot-setup-discard"
+        />
+      ) : null}
     </section>
   );
 }

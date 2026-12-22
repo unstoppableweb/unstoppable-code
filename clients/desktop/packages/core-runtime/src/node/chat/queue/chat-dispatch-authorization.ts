@@ -15,6 +15,22 @@ export type ChatDispatchKind = 'ordinary';
 /** Live pairing check carried with a remote send or queue action (CAN-7877). */
 export type ChatPairingCheck = () => boolean;
 
+/**
+ * Host-only synchronous check run inside a chat send or creation commit
+ * boundary (with no awaited work between the check and the commit). Throws
+ * {@link ChatSendCommitRefusedError} when the caller's source is held (for
+ * example an automation rollback hold), leaving nothing written and avoiding
+ * remote-pairing side effects.
+ */
+export type ChatSendBeforeCommitCheck = () => void;
+
+export class ChatSendCommitRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChatSendCommitRefusedError';
+  }
+}
+
 export const CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE =
   'The paired session no longer authorizes this send.';
 
@@ -157,6 +173,7 @@ export interface AuthorizedChatDispatch {
   readonly operationEpoch: number;
   readonly kind: ChatDispatchKind;
   readonly canDispatch?: ChatPairingCheck;
+  readonly beforeCommit?: ChatSendBeforeCommitCheck;
 }
 
 export type ChatDispatchAuthorizationCheck =
@@ -179,6 +196,7 @@ export interface ChatDispatchAuthorizationPort {
       readonly userMessageId: string;
     },
     canDispatch?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): AuthorizedChatDispatch;
   consume(
     authorization: AuthorizedChatDispatch,
@@ -235,6 +253,7 @@ interface AuthorizationEntry {
   readonly authorization: AuthorizedChatDispatch;
   readonly serviceEpoch: symbol;
   readonly canDispatch?: ChatPairingCheck;
+  readonly beforeCommit?: ChatSendBeforeCommitCheck;
   consumed: boolean;
 }
 
@@ -273,6 +292,7 @@ export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizat
     scope: ChatTurnStateScope,
     ownership: DispatchOwnership,
     canDispatch?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): AuthorizedChatDispatch {
     const snapshot = this.host.getSnapshot(scope);
     const installed = findOwner(snapshot, ownership.token);
@@ -297,6 +317,7 @@ export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizat
       'ordinary',
       snapshot.serviceEpoch,
       canDispatch,
+      beforeCommit,
     );
   }
 
@@ -337,6 +358,7 @@ export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizat
       return { kind: 'refused', reason: 'stale-owner' };
     if (entry.canDispatch?.() === false)
       return { kind: 'refused', reason: 'pairing-revoked' };
+    entry.beforeCommit?.();
     return { kind: 'authorized', ownership: owner };
   }
 
@@ -355,6 +377,7 @@ export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizat
     kind: ChatDispatchKind,
     serviceEpoch: symbol,
     canDispatch?: ChatPairingCheck,
+    beforeCommit?: ChatSendBeforeCommitCheck,
   ): AuthorizedChatDispatch {
     const authorization: AuthorizedChatDispatch = Object.freeze({
       authorizationToken: Symbol('chat dispatch authorization'),
@@ -364,11 +387,13 @@ export class ChatDispatchAuthorizationRegistry implements ChatDispatchAuthorizat
       operationEpoch: ownership.operationEpoch,
       kind,
       ...(canDispatch ? { canDispatch } : {}),
+      ...(beforeCommit ? { beforeCommit } : {}),
     });
     this.entries.set(authorization.authorizationToken, {
       authorization,
       serviceEpoch,
       ...(canDispatch ? { canDispatch } : {}),
+      ...(beforeCommit ? { beforeCommit } : {}),
       consumed: false,
     });
     return authorization;

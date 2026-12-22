@@ -13,14 +13,21 @@ import {
 import {
   CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
   CORE_INTEGRATION_INSTRUCTIONS,
+  LOCAL_MODEL_GATEWAY_READ,
 } from '@canopy/protocol/canopy-core';
-import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
+import { GATEWAY_VALIDATE_REVISION } from '@canopy/protocol/model-gateway/discovery';
+import { createGatewayValidationPort } from './gateway-credential-validation';
+import { readDeviceGateway } from './local-model-gateway';
+import type {
+  CloudAccountAuthorityRead,
+  DaemonCloudEndpoint,
+} from '@canopy/core-runtime/node/cloud-account/daemon';
 import { createCloudKeyStatusPort } from './cloud-key-status';
 import type { DaemonEgressPolicy } from './egress-policy';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
-/** CAN-9905: serves `core.integration.credential.validate` (Linear, Cloud). */
+/** CAN-9905: serves `core.integration.credential.validate` (Linear, Cloud, AI gateway). */
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_OPERATIONS: readonly string[] =
   ['core.integration.credential.validate'];
 
@@ -34,7 +41,11 @@ const normHost = (h: string): string =>
     .toLowerCase()
     .replace(/\.$/, '')
     .replace(/^\[(.*)\]$/, '$1');
-async function isBlockedByEgress(
+/**
+ * Whether a local-only or self-host build refuses `endpoint`'s host: only a
+ * loopback host or one in `local-only.json` `allowedHosts` is reachable.
+ */
+export async function isBlockedByEgress(
   endpoint: string,
   dataRoot: string,
   egressPolicy: DaemonEgressPolicy,
@@ -75,6 +86,10 @@ export function createDaemonIntegrationCredentialValidate(options: {
   /** The daemon's Cloud; without it no Cloud key is validated here. */
   readonly cloud?: DaemonCloudEndpoint | null;
   readonly cloudDisplayName?: string;
+  readonly gateway?: {
+    readonly secureDataRoot: string;
+    readAccount(): Promise<CloudAccountAuthorityRead>;
+  };
 }): RuntimeModule {
   const e2eEndpoint =
     typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__
@@ -136,6 +151,36 @@ export function createDaemonIntegrationCredentialValidate(options: {
       queries: {},
       instructions: {
         'core.integration.credential.validate': async (params, context) => {
+          const gateway = options.gateway;
+          // Only the launching desktop peer can project a provisional device
+          // id and consult local gateway settings. Other holders of the write
+          // grant get the ordinary unsupported-kind refusal.
+          if (
+            params.credentialKind === 'modelGateway.apiKey' &&
+            gateway &&
+            context.caller.grants.includes(LOCAL_MODEL_GATEWAY_READ)
+          ) {
+            const validateGateway = createCredentialValidateHandler({
+              modelGateway: createGatewayValidationPort(
+                {
+                  readAccount: () => gateway.readAccount(),
+                  readDevice: () => readDeviceGateway(gateway.secureDataRoot),
+                  send: options.send ?? globalThis.fetch,
+                  isBlocked: async (url, configured) =>
+                    !(
+                      configured && options.egressPolicy.profile === 'self-host'
+                    ) &&
+                    isBlockedByEgress(
+                      url,
+                      options.dataRoot,
+                      options.egressPolicy,
+                    ),
+                },
+                params.provisionalDeviceOrganizationId,
+              ),
+            });
+            return validateGateway(params, context);
+          }
           const result = await handler(params, context);
           // Only a caller that asked gets the status: v1 callers never see it.
           if (
@@ -153,8 +198,9 @@ export function createDaemonIntegrationCredentialValidate(options: {
     },
     // Fixed text on every failed keyed Cloud request (cloud-key-status.ts).
     schemaRevisions: {
-      'core.integration.credential.validate':
-        CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
+      'core.integration.credential.validate': options.gateway
+        ? GATEWAY_VALIDATE_REVISION
+        : CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
     },
   });
 }

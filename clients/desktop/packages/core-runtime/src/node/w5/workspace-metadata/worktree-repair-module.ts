@@ -78,13 +78,8 @@ import type { W5WorktreeLifecycleRow } from './worktree-row-update';
  * each row decision is its own W5 commit, and the receipt rides a last one.
  * A checkout folder no configured member owns is refused at admission, since
  * the daemon's add places a member checkout by its configured id only;
- * Electron keeps such a repair, and one with no listed row, in process.
- * A row with a retained creation is refused at admission too, and again at
- * core's first row read, still before any effect (`completion-unrouted`):
- * completing a deferred create, with its ready
- * event, stays with Electron main's in-process repair until worktree
- * create's daemon lane (CAN-10304) takes it, so the daemon answers only
- * plain repairs.
+ * a retained creation completes under the same list lock and in the same
+ * commit as the receipt that supplies the desktop's ready event.
  *
  * The keyed contract (main's route keeps the other half):
  * - Created: the caller names the key. It is reserved only once admission
@@ -346,17 +341,6 @@ function repairFailure(error: unknown): unknown {
     : new CoreLifecycleRefusedError('repair-failed', message, error);
 }
 
-/**
- * A row with a retained creation, refused before any effect: completing a
- * deferred create stays in Electron main's process until CAN-10304.
- */
-function completionUnrouted(): CoreLifecycleRefusedError {
-  return new CoreLifecycleRefusedError(
-    'completion-unrouted',
-    'This worktree completes its creation in the app.',
-  );
-}
-
 async function admitRow(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
@@ -609,23 +593,24 @@ export function createW5HostedWorktreeRepairModule(
     };
   };
 
-  /** A plain repair's wire answer: it completes no creation. */
-  const resultOf = (
-    params: CoreWorktreeRepairParams,
-  ): CoreWorktreeRepairResult =>
-    CoreWorktreeRepairResultSchema.parse({
-      workspaceId: params.workspaceId,
-      worktreeId: params.worktreeId,
-      branchName: params.branchName,
-    });
-
-  /** Runs a plain repair; the caller saves the receipt in a last commit. */
   async function repair(
     params: CoreWorktreeRepairParams,
     context: CanopyHandlerContext,
+    commitOptions: W5CommitOptions,
     beforeEffects: () => void,
   ): Promise<CoreWorktreeRepairResult> {
-    const { workspaceId, worktreeId } = params;
+    const { workspaceId, worktreeId, branchName } = params;
+    const finish = (
+      work: () => Promise<CoreWorktreeRepairResult>,
+    ): Promise<CoreWorktreeRepairResult> =>
+      receiptCommit(
+        { ...commitOptions, locks: [worktreeListLock(workspaceId)] },
+        async () => {
+          const result = CoreWorktreeRepairResultSchema.parse(await work());
+          setW5CommitOutcome(result);
+          return result;
+        },
+      );
     const ports = host.forCall(context);
     const record = { workspaceId, worktreeId };
     // Each checkout's configured repository, by the target objects
@@ -660,21 +645,21 @@ export function createW5HostedWorktreeRepairModule(
       return value;
     };
     let lastRow: RepairRow | undefined;
-    let firstRead = true;
-    // Its outcome names a completed creation only, which admission refuses
-    // (`completion-unrouted`), so the answer is the plain repair's.
+    let completed: CoreWorktreeRepairResult | undefined;
     await repairWorktree<RepairRow, { blocking: boolean; message: string }>(
       {
         readRow: async () => {
-          const row = await binding.worktreeRows.read(workspaceId, worktreeId);
-          lastRow = row === undefined ? undefined : repairRowOf(row);
-          // Core decides from its first read whether repair completes a
-          // creation, before any effect: a row retained since admission is
-          // refused there too, so main completes it in process.
-          const decisive = firstRead;
-          firstRead = false;
-          if (decisive && lastRow && isRetainedWorktreeCreation(lastRow))
-            throw completionUnrouted();
+          lastRow = repairRowOf(
+            await admitRow(binding, workspaceId, worktreeId),
+          );
+          if (
+            isRetainedWorktreeCreation(lastRow) &&
+            !lastRow.creation?.operationId
+          )
+            throw new CoreLifecycleRefusedError(
+              'repair-failed',
+              'The retained creation has no operation ID.',
+            );
           return lastRow;
         },
         ensureDataDir: async () => {
@@ -778,12 +763,38 @@ export function createW5HostedWorktreeRepairModule(
                 'This worktree was removed or replaced during the repair.',
               );
           },
-          // Admission refuses a retained creation (`completion-unrouted`), so
-          // core never asks for its completion here.
-          completeSourceRootRepair: () =>
-            Promise.reject(
-              new Error('A retained creation completes in Electron main.'),
-            ),
+          completeSourceRootRepair: async (createdAt, operationId) => {
+            // The unkeyed row decision joins the receipt's W5 scope. A lost
+            // reply must replay the same ready event, never a plain repair.
+            let row: DaemonWorktreeRow | null = null;
+            completed = await finish(async () => {
+              const outcome = await ports.decisions.applyRecoveryDecision(
+                record,
+                {
+                  kind: 'recovery.complete-source-root-repair',
+                  createdAt,
+                  operationId,
+                },
+              );
+              row = outcome.worktree;
+              if (
+                row?.creation?.operationId !== operationId ||
+                row.creation.state !== 'complete'
+              )
+                throw new CoreLifecycleRefusedError(
+                  'repair-failed',
+                  'Worktree creation changed while repairing its checkout.',
+                );
+              return {
+                workspaceId,
+                worktreeId,
+                branchName,
+                createdAt,
+                completedBranchName: row.branchName,
+              };
+            });
+            return row;
+          },
         },
       },
       {
@@ -801,7 +812,10 @@ export function createW5HostedWorktreeRepairModule(
     ).catch((error: unknown) => {
       throw repairFailure(error);
     });
-    return resultOf(params);
+    return (
+      completed ??
+      finish(() => Promise.resolve({ workspaceId, worktreeId, branchName }))
+    );
   }
 
   return defineRuntimeModule({
@@ -858,11 +872,6 @@ export function createW5HostedWorktreeRepairModule(
                     params.workspaceId,
                     params.worktreeId,
                   );
-                  // Completing a deferred create stays in Electron main's
-                  // process (CAN-10304); refused before any effect, so main
-                  // runs it there.
-                  if (isRetainedWorktreeCreation(repairRowOf(row)))
-                    throw completionUnrouted();
                   // The daemon's add places a member checkout by its
                   // configured id only: a folder no configured member owns
                   // is refused before any effect, never after root files.
@@ -907,7 +916,7 @@ export function createW5HostedWorktreeRepairModule(
                   throw stopped();
                 });
                 try {
-                  const result = await repair(params, context, () => {
+                  return await repair(params, context, commitOptions, () => {
                     // A call already answered (cancelled or past its
                     // deadline) starts nothing; once started, its answer is
                     // an unknown outcome, never a definite failure. The
@@ -922,17 +931,6 @@ export function createW5HostedWorktreeRepairModule(
                     context.markDispatched?.();
                     attempt.beforeEffects();
                   });
-                  // Every decision committed on its own; the receipt rides last.
-                  return await receiptCommit(
-                    {
-                      ...commitOptions,
-                      locks: [worktreeListLock(params.workspaceId)],
-                    },
-                    () => {
-                      setW5CommitOutcome(result);
-                      return Promise.resolve(result);
-                    },
-                  );
                 } finally {
                   leave();
                 }

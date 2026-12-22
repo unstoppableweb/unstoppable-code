@@ -30,6 +30,7 @@ import type {
 import {
   CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
   CATALOG_GRANTS,
+  CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
   MCP_PROXY_HOST_PEER_GRANT,
   type CanopyCallerDescriptor,
   type McpProxyState,
@@ -53,6 +54,8 @@ import type * as T14DaemonMcpServers from '../../../../core-daemon/src/mcp-serve
 import type * as T14StagingPort from '../../../../core-daemon/src/mcp-harness-staging-port';
 import type * as S14Route from '../lib/daemon-mcp-harness-install-route';
 import type * as S14CuratedRoute from '../lib/daemon-mcp-curated-route';
+import type { createCoreMcpAccountAdapter } from '../canopy-runtime/core-mcp-account-adapter';
+import type { createDaemonMcpAccountOps } from '../../../../core-daemon/src/mcp-account-ops';
 import type * as S711apAccountRoute from '../lib/daemon-mcp-account-route';
 import type * as McpAcctClient from '../canopy-cloud/client';
 import type * as S711apServerRoute from '../lib/daemon-mcp-server-route';
@@ -113,6 +116,18 @@ import {
 import { resolveBundledBinary as t14ResolveBundledBinary } from '@canopy/execution-engine/pipelines/config-paths';
 import { registerPluginHarnessInstallDaemonSuite } from '../plugins/__tests__/plugin-harness-install-daemon-suite';
 
+// Each isolated MCP registry needs its own handlers and token store. Reuse
+// the real wire schemas so each forced-removal case doesn't retain another
+// copy of the entire protocol graph through both import paths.
+const protocol = jest.requireActual<typeof S14Protocol>(
+  '@canopy/protocol/canopy-core',
+);
+const protocolCore = jest.requireActual<object>(
+  '@canopy/protocol/canopy-core/core',
+);
+jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+jest.doMock('@canopy/protocol/canopy-core/core', () => protocolCore);
+
 const caller: CanopyCallerDescriptor = {
   principalId: 'test-user',
   clientInstanceId: 'test-instance',
@@ -147,6 +162,28 @@ beforeEach(() => {
     mcpProxyPort: 4321,
   } as Awaited<ReturnType<typeof readPreferencesFile>>);
 });
+
+/**
+ * CAN-9911 L5: the core daemon's Installed Items uninstall, in process, on
+ * main's own uninstall session for the length of `run`.
+ */
+async function withInstalledItemDaemon<T>(
+  attach: (loop: { connection(): Promise<unknown> } | undefined) => void,
+  dataDir: () => string,
+  reachable: () => boolean,
+  run: () => Promise<T>,
+): Promise<T> {
+  const { installedItemDaemonLoop } =
+    await import('./installed-item-daemon-loop');
+  const loop = installedItemDaemonLoop({ dataRoot: dataDir, reachable });
+  attach(loop);
+  try {
+    return await run();
+  } finally {
+    attach(undefined);
+    loop.close();
+  }
+}
 
 describe('core.catalog.mcpServer.proxy on core-daemon over the proxy host channel (CAN-9911)', () => {
   type Platform = 'darwin' | 'linux' | 'win32';
@@ -906,22 +943,6 @@ describe('device MCP removal inspection on the daemon (CAN-9911 T15a)', () => {
       }
       // Main's owner fence refuses before the daemon is asked.
       expect(steps).toEqual([]);
-      // Also when the owner changes while force waits for main's disk queue.
-      const queued = await inspect();
-      let releaseQueue = (): void => undefined;
-      const held = repository.withExternalDiskMutation(
-        () =>
-          new Promise<void>((resolve) => {
-            releaseQueue = resolve;
-          }),
-      );
-      const waiting = force(queued.inspectedState);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      owner = 'device-b/account-b/changed-while-queued';
-      releaseQueue();
-      await held;
-      await expect(waiting).resolves.toEqual(refused);
-      expect(steps).toEqual([]);
       expect((await s14FsPromises.readdir(dir)).sort()).toEqual([
         'index.json',
         'server-abc.json',
@@ -1042,10 +1063,7 @@ describe('device MCP removal inspection deadline (CAN-9911 T15a)', () => {
       const sameServer = repository.withServerMutation('abc', () =>
         Promise.resolve('saved after the deadline'),
       );
-      // Writers queued on the shared disk queue run while it is outstanding.
-      await expect(
-        repository.withExternalDiskMutation(() => Promise.resolve('written')),
-      ).resolves.toBe('written');
+      // Reads on the shared disk queue run while it is outstanding.
       await expect(
         repository.readServerForMutation('def'),
       ).resolves.toBeUndefined();
@@ -1097,6 +1115,8 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
     advertised: Set<string>;
     schemaRevisions: Map<string, number>;
     setupFailure: 'none' | 'connect' | 'files';
+    /** CAN-9911 L5: the core daemon's uninstall session, in process. */
+    installedItems?: { connection(): Promise<unknown> };
     onSetup: (() => Promise<void> | void) | null;
     onSend: (() => Promise<void> | void) | null;
     daemonWriteGate: Promise<void> | null;
@@ -1212,6 +1232,13 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
   function mockConnectionGet(
     caller: S14Protocol.CanopyCallerDescriptor,
   ): Promise<{ client: MockSession }> {
+    if (
+      mockState.installedItems &&
+      caller.clientInstanceId === 'electron-main:installed-items'
+    )
+      return mockState.installedItems.connection() as Promise<{
+        client: MockSession;
+      }>;
     if (mockState.setupFailure === 'connect') {
       const refused = new Error('connect refused');
       markUnreachable(refused, 'start_failed');
@@ -1563,6 +1590,8 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
         getElectronDaemonConnections: (): {
           get: typeof mockConnectionGet;
         } => ({ get: mockConnectionGet }),
+        // CAN-9911 L5: the uninstall route's same-build check.
+        isAdmittedAnotherBuildDaemon: (): boolean => false,
       }));
       ({ CanopyClientError } = await import('@canopy/core-client'));
       ({ CanopyOperationError, createCanopyDispatcher } =
@@ -2695,58 +2724,74 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
             Promise.resolve({ collections: [] }),
         }));
         try {
-          await inProduction(async ({ main, steps, seen, tokens }) => {
-            // Main's preferences view in this registry, with the saved uninstall.
-            const store = await import('../lib/preferences-store');
-            let preferences: Record<string, unknown> = {
-              mcpProxyPort: 4321,
-              pendingInstalledItemUninstalls: [intent],
-            };
-            jest
-              .mocked(store.readPreferencesFile)
-              .mockImplementation(() => Promise.resolve(preferences as never));
-            jest
-              .mocked(store.updatePreferencesFile)
-              .mockImplementation(async (update) => {
-                // Saved as JSON, as the store's document is.
-                preferences = JSON.parse(
-                  JSON.stringify({
-                    ...preferences,
-                    ...(await update(preferences as never)),
-                  }),
-                ) as Record<string, unknown>;
-                return preferences as never;
-              });
-            // Restored below so the spy doesn't keep this registry alive.
-            const clear = jest.spyOn(tokens, 'clearMcpOAuthTokensForServer');
-            try {
-              await expect(
-                main.instruction(
-                  FORCE as never,
-                  {
-                    serverId: 'abc',
-                    mode: 'preserve-evidence',
-                    recoveryId: RECOVERY_ID,
-                    finishUninstall: true,
-                  },
-                  { caller: FORCE_CALLER },
-                ),
-              ).resolves.toEqual({
-                ...stage('complete', true, 'complete'),
-                uninstall: 'complete',
-              });
-              // Force, confirm, then only the fence's receipt read.
-              expect(steps).toEqual(['force', 'confirm', 'force']);
-              expect(seen).toEqual({
-                force: ['access-abc', null],
-                confirm: [null],
-              });
-              expect(clear).toHaveBeenCalledTimes(1);
-              expect(preferences.pendingInstalledItemUninstalls).toEqual([]);
-            } finally {
-              clear.mockRestore();
-            }
-          });
+          await inProduction(async ({ main, steps, seen, tokens }) =>
+            withInstalledItemDaemon(
+              (loop) => {
+                mockState.installedItems = loop;
+              },
+              () => mockState.dataDir,
+              () => true,
+              async () => {
+                // Main's preferences view in this registry, with the saved uninstall.
+                const store = await import('../lib/preferences-store');
+                let preferences: Record<string, unknown> = {
+                  mcpProxyPort: 4321,
+                  pendingInstalledItemUninstalls: [intent],
+                };
+                jest
+                  .mocked(store.readPreferencesFile)
+                  .mockImplementation(() =>
+                    Promise.resolve(preferences as never),
+                  );
+                jest
+                  .mocked(store.updatePreferencesFile)
+                  .mockImplementation(async (update) => {
+                    // Saved as JSON, as the store's document is.
+                    preferences = JSON.parse(
+                      JSON.stringify({
+                        ...preferences,
+                        ...(await update(preferences as never)),
+                      }),
+                    ) as Record<string, unknown>;
+                    return preferences as never;
+                  });
+                // Restored below so the spy doesn't keep this registry alive.
+                const clear = jest.spyOn(
+                  tokens,
+                  'clearMcpOAuthTokensForServer',
+                );
+                try {
+                  await expect(
+                    main.instruction(
+                      FORCE as never,
+                      {
+                        serverId: 'abc',
+                        mode: 'preserve-evidence',
+                        recoveryId: RECOVERY_ID,
+                        finishUninstall: true,
+                      },
+                      { caller: FORCE_CALLER },
+                    ),
+                  ).resolves.toEqual({
+                    ...stage('complete', true, 'complete'),
+                    uninstall: 'complete',
+                  });
+                  // Force, confirm, then only the fence's receipt read.
+                  expect(steps).toEqual(['force', 'confirm', 'force']);
+                  expect(seen).toEqual({
+                    force: ['access-abc', null],
+                    confirm: [null],
+                  });
+                  expect(clear).toHaveBeenCalledTimes(1);
+                  expect(preferences.pendingInstalledItemUninstalls).toEqual(
+                    [],
+                  );
+                } finally {
+                  clear.mockRestore();
+                }
+              },
+            ),
+          );
         } finally {
           jest.dontMock('../plugins/plugin-service');
           jest.dontMock('../collections/collection-store');
@@ -2759,7 +2804,7 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
         ]);
       }, 30_000);
 
-      it('forced removal: retrying a saved uninstall while the daemon is down reports its outage, stays incomplete and sends nothing', async () => {
+      it('forced removal: retrying a saved uninstall while the daemon is down refuses with its outage, stays incomplete and sends nothing', async () => {
         const intent = {
           target: { kind: 'mcp-server', serverId: 'abc' },
           refs: [{ kind: 'mcp-config', serverId: 'abc', configId: CONFIG_ID }],
@@ -2771,53 +2816,67 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
           pruneSelectionRefsForInstalledItem: pruneSelections,
         }));
         try {
-          await inProduction(async ({ main, steps, tokens }) => {
-            mockState.runtime = main;
-            const store = await import('../lib/preferences-store');
-            const preferences = {
-              mcpProxyPort: 4321,
-              pendingInstalledItemUninstalls: [intent],
-            };
-            jest
-              .mocked(store.readPreferencesFile)
-              .mockImplementation(() => Promise.resolve(preferences as never));
-            const update = jest.mocked(store.updatePreferencesFile);
-            update.mockClear();
-            const { installedItemService } =
-              await import('../installed-items/installed-item-service');
-            // Latched, then unreachable while the session is set up.
-            for (const down of [
-              (): void => {
-                mockState.latched = true;
+          await inProduction(async ({ main, steps, tokens }) =>
+            withInstalledItemDaemon(
+              (loop) => {
+                mockState.installedItems = loop;
               },
-              (): void => {
-                mockState.latched = false;
-                mockState.setupFailure = 'connect';
+              () => mockState.dataDir,
+              () => !mockState.latched && mockState.setupFailure !== 'connect',
+              async () => {
+                mockState.runtime = main;
+                const store = await import('../lib/preferences-store');
+                const preferences = {
+                  mcpProxyPort: 4321,
+                  pendingInstalledItemUninstalls: [intent],
+                };
+                jest
+                  .mocked(store.readPreferencesFile)
+                  .mockImplementation(() =>
+                    Promise.resolve(preferences as never),
+                  );
+                const update = jest.mocked(store.updatePreferencesFile);
+                update.mockClear();
+                const { installedItemService } =
+                  await import('../installed-items/installed-item-service');
+                // Latched, then unreachable while the session is set up.
+                for (const down of [
+                  (): void => {
+                    mockState.latched = true;
+                  },
+                  (): void => {
+                    mockState.latched = false;
+                    mockState.setupFailure = 'connect';
+                  },
+                ]) {
+                  down();
+                  // CAN-9911 L5: the core daemon runs the uninstall; down, it
+                  // refuses as incomplete, under the code that keeps the
+                  // renderer from falling back to ordinary deletion, and
+                  // nothing runs in process.
+                  const result = await installedItemService.uninstall({
+                    target: { kind: 'mcp-server', serverId: 'abc' },
+                  });
+                  expect(result.removed).toEqual([]);
+                  expect(result.errors).toContainEqual({
+                    target: { kind: 'mcp-server', serverId: 'abc' },
+                    code: 'uninstall_incomplete',
+                    message:
+                      "Couldn't reach the app's background service, so nothing was uninstalled. Try again.",
+                    retryable: true,
+                  });
+                }
+                expect(steps).toEqual([]);
+                expect(update).not.toHaveBeenCalled();
+                expect(preferences.pendingInstalledItemUninstalls).toEqual([
+                  intent,
+                ]);
+                await expect(accessToken(tokens, 'abc')).resolves.toBe(
+                  'access-abc',
+                );
               },
-            ]) {
-              down();
-              const result = await installedItemService.uninstall({
-                target: { kind: 'mcp-server', serverId: 'abc' },
-              });
-              expect(result.removed).toEqual([]);
-              // The route's outage reason, under the code that keeps the
-              // renderer from falling back to ordinary deletion.
-              expect(result.errors).toContainEqual({
-                target: { kind: 'mcp-server', serverId: 'abc' },
-                code: 'uninstall_incomplete',
-                message: TRY_AGAIN,
-                retryable: true,
-              });
-            }
-            expect(steps).toEqual([]);
-            expect(update).not.toHaveBeenCalled();
-            expect(preferences.pendingInstalledItemUninstalls).toEqual([
-              intent,
-            ]);
-            await expect(accessToken(tokens, 'abc')).resolves.toBe(
-              'access-abc',
-            );
-          });
+            ),
+          );
         } finally {
           jest.dontMock('../plugins/plugin-service');
         }
@@ -2928,7 +2987,7 @@ describe('MCP harness install records and provider connectors on the core (CAN-3
             await import('../canopy-runtime/mcp-removal-admission');
           // The account or workspace changes once the confirm's daemon
           // session is set up (force opened the first): after any check main
-          // makes before it joins the disk queue.
+          // makes before the send.
           let switched = true;
           const validateCurrent = (): Promise<void> =>
             switched && mockState.sessionsOpened >= 2
@@ -6347,6 +6406,9 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
   const warn = jest.fn();
   const accountChanges = new Set<(entry: unknown) => void>();
   let accountRoute: typeof S711apAccountRoute;
+  let accountRuntime: typeof S14CoreRuntime;
+  let createAccountAdapter: typeof createCoreMcpAccountAdapter;
+  let createAccountOps: typeof createDaemonMcpAccountOps;
   let markLost: typeof S14Connection.markUnreachable;
   let ClientError: typeof S14CoreClient.CanopyClientError;
   let hostPlatformModule: { hostPlatformOperatingSystem: () => Platform };
@@ -6400,6 +6462,11 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
       ({ markUnreachable: markLost } =
         await import('../canopy-runtime/electron-daemon-connection'));
       accountRoute = await import('../lib/daemon-mcp-account-route');
+      accountRuntime = await import('@canopy/core-runtime');
+      ({ createCoreMcpAccountAdapter: createAccountAdapter } =
+        await import('../canopy-runtime/core-mcp-account-adapter'));
+      ({ createDaemonMcpAccountOps: createAccountOps } =
+        await import('../../../../core-daemon/src/mcp-account-ops'));
       // The host is pinned with a spy on the instance the route imports.
       hostPlatformModule = await import('@canopy/core-platform');
     });
@@ -6438,13 +6505,406 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
     connectionGet.mockResolvedValue({
       client: {
         signal: options.signal ?? new AbortController().signal,
-        manifest: { has: options.has ?? ((): boolean => true) },
+        manifest: {
+          has: options.has ?? ((): boolean => true),
+          schemaRevisions: new Map([
+            ['core.catalog.mcpAccount.copyDeviceServer', 2],
+          ]),
+        },
         query: sends.query ?? jest.fn(),
         instruction: sends.instruction ?? jest.fn(),
       },
     });
   }
 
+  describe('MCP connect handoff (CAN-9911)', () => {
+    const method = 'core.integration.mcpAccount.connect';
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-user',
+      clientInstanceId: 'desktop',
+      authorityId: 'local',
+      interfaceKind: 'desktop',
+      grants: ['core.integration.write'],
+    };
+    const custom = {
+      customUrl: 'https://mcp.example.com/mcp',
+      configId: 'default',
+    };
+    const copy = {
+      ...custom,
+      fromDeviceServer: {
+        serverId: 'abc-1',
+        configId: 'default',
+        secretSlots: [],
+      },
+    };
+    const changed = jest.fn();
+    const opened = jest.fn().mockResolvedValue(undefined);
+    function freshMain(): (
+      input: Omit<S14Protocol.McpAccountConnectParams, '_meta'>,
+      key?: string,
+      signal?: AbortSignal,
+    ) => Promise<unknown> {
+      const adapter = createAccountAdapter({
+        accountEnabled: () => true,
+        signedInAccountId: () => Promise.resolve('account-1'),
+        confirmSecretsLeave: (request) =>
+          Promise.resolve({
+            ...request,
+            accountId: 'account-1',
+          }),
+        connectionsChanged: changed,
+        openSignIn: opened,
+        connectOnDaemon: accountRoute.connectMcpAccountOnDaemon,
+        copyOnDaemon: accountRoute.copyDeviceMcpServerOnDaemon,
+      });
+      const handler = adapter.instructions?.[method];
+      if (!handler) throw new Error('Missing connect handler');
+      const main = accountRuntime.createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          instructions: { [method]: handler },
+          streams: {},
+        },
+      });
+      return (
+        input: Omit<S14Protocol.McpAccountConnectParams, '_meta'>,
+        key = 'key',
+        signal?: AbortSignal,
+      ): Promise<unknown> => {
+        const metadata = { idempotencyKey: key };
+        return main.instruction(
+          method,
+          { ...input, _meta: metadata },
+          { caller, metadata, signal },
+        );
+      };
+    }
+    const uuid = '82a0114d-a147-4101-91ef-a0b8d9f9e473';
+    const row = {
+      id: uuid,
+      serverKey: 'custom:2ca7d178-e3d9-4edd-b555-0dcc635d7b6e',
+      configId: 'default',
+      displayName: 'Custom',
+      status: 'CONNECTED',
+      routeId: 'route_1',
+      enabledTools: null,
+      kind: 'CUSTOM',
+    };
+    const success = {
+      connection: {
+        connectionId: uuid,
+        serverKey: row.serverKey,
+        state: 'connected',
+      },
+    };
+    const region = { ...custom, headers: { 'X-Region': 'us' } };
+    const stored = {
+      ...custom,
+      fromDeviceServer: {
+        ...copy.fromDeviceServer,
+        secretSlots: ['definition/headers/X-Region'],
+      },
+    };
+    const login = {
+      authorizationUrl:
+        'https://accounts.example.com/custom/authorize?user=business',
+    };
+    function serve(
+      dropReply = false,
+      device = region,
+    ): {
+      post: jest.Mock;
+      discover: jest.Mock;
+      instruction: jest.Mock;
+    } {
+      const post = jest.fn().mockResolvedValue({ connection: row });
+      const discover = jest
+        .fn()
+        .mockResolvedValue({ capabilities: ['mcp-connections-v1'] });
+      const module = createAccountOps({
+        authority: {
+          read: () =>
+            Promise.resolve({
+              kind: 'ok',
+              credentialGeneration: 1,
+              sessionExpired: false,
+              record: {
+                entry: {},
+                apiKey: 'ck_test_key',
+                authMode: 'oauth',
+                credentialSource: 'oauth_desktop',
+                serverApiKeyId: null,
+                accountId: 'account-1',
+                organizationAccessLossState: null,
+                personalOrganizationId: null,
+                organizationIds: [],
+                enforcedSettings: [],
+                modelPolicyEnforcementUnavailable: false,
+                modelGatewayEnforcementUnavailable: false,
+                orgBillingStates: [],
+                createdAt: '2026-12-10T00:00:00.000Z',
+                updatedAt: '2026-12-10T00:00:00.000Z',
+              },
+            }),
+          recordCredentialRejected: () => Promise.resolve({ kind: 'recorded' }),
+        },
+        cloud: {
+          baseUrl: 'https://cloud.example.com',
+          wellKnownNamespace: 'canopy',
+          apiNamespace: 'desktop-app',
+        },
+        readDeviceServer: () =>
+          Promise.resolve({
+            definition: {
+              id: 'abc-1',
+              name: 'Example',
+              description: '',
+              type: 'http',
+              url: device.customUrl,
+              headers: device.headers,
+              createdAt: '2026-12-10T00:00:00.000Z',
+              updatedAt: '2026-12-10T00:00:00.000Z',
+            },
+            configs: [
+              {
+                id: 'default',
+                name: 'Default',
+                description: '',
+                enabled: true,
+                envVars: {},
+                extraHeaders: {},
+                extraArgs: [],
+                createdAt: '2026-12-10T00:00:00.000Z',
+                updatedAt: '2026-12-10T00:00:00.000Z',
+              },
+            ],
+          }),
+        fetch: async (_url, init) =>
+          new Response(
+            JSON.stringify(
+              await (init?.method === 'POST' ? post() : discover()),
+            ),
+          ),
+      });
+      const daemon = accountRuntime.createCanopyDispatcher({
+        profile: 'core',
+        definitions: module.definitions,
+        handlers: module.handlers,
+      });
+      const instruction = jest.fn(
+        async (
+          name: string,
+          params: { _meta: S14Protocol.CanopyRequestMetadata },
+          options: { signal: AbortSignal; markDispatched?: () => void },
+        ) => {
+          options.signal.throwIfAborted();
+          options.markDispatched?.();
+          const result = await daemon.instruction(name, params, {
+            caller: { ...caller, grants: [CATALOG_GRANTS.mcpAccountWrite] },
+            metadata: params._meta,
+            signal: options.signal,
+          });
+          if (dropReply) throw new Error('Lost daemon reply');
+          return result;
+        },
+      );
+      session({ instruction });
+      return { post, discover, instruction };
+    }
+    beforeEach(() => {
+      changed.mockClear();
+      opened.mockClear();
+    });
+    it.each([
+      ['typed', region],
+      ['stored', stored],
+    ] as const)('accepts a short %s header once', async (_name, input) => {
+      const { post } = serve();
+      const start = freshMain();
+      await expect(start(input)).resolves.toEqual(success);
+      await expect(start(input)).resolves.toEqual(success);
+      expect(post).toHaveBeenCalledTimes(1);
+    });
+    const regional = {
+      ...custom,
+      customUrl: 'https://mcp.us-east-1.example.com/mcp',
+      headers: { 'X-Region': 'us-east-1' },
+    };
+    const authorize =
+      'https://login.example.com/authorize?response_type=code&client_id=client&resource=' +
+      encodeURIComponent(regional.customUrl);
+    it.each([
+      ['typed', regional],
+      ['stored', { ...stored, customUrl: regional.customUrl }],
+    ] as const)(
+      'opens regional OAuth once for %s credentials',
+      async (_name, input) => {
+        const { post } = serve(false, regional);
+        const receipt = { authorizationUrl: authorize + '&state=opaque' };
+        post.mockResolvedValue(receipt);
+        const start = freshMain();
+        await expect(start(input)).resolves.toEqual(receipt);
+        await expect(start(input)).resolves.toEqual(receipt);
+        expect(opened).toHaveBeenCalledTimes(1);
+        expect(opened).toHaveBeenCalledWith(receipt, 'account-1');
+        expect(post).toHaveBeenCalledTimes(1);
+      },
+    );
+    it.each([
+      '&state=prefix%75s%2Deast%2D1',
+      '&resource=https%3A%2F%2Fmcp.us-east-1.example.com%2Fother',
+    ])(
+      'still checks OAuth data outside the approved hostname (%s)',
+      async (extra) => {
+        const { post } = serve();
+        post.mockResolvedValue({ authorizationUrl: authorize + extra });
+        await expect(freshMain()(regional)).rejects.toMatchObject({
+          payload: { kind: 'unavailable', retry: { kind: 'never' } },
+        });
+        expect(opened).not.toHaveBeenCalled();
+      },
+    );
+    it.each([
+      ['connection', uuid],
+      ['custom', row.serverKey.slice('custom:'.length)],
+    ])(
+      'rejects a credential returned as a valid %s UUID',
+      async (_name, bearerToken) => {
+        const { post } = serve();
+        const start = freshMain();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const answer = await start({ ...custom, bearerToken }).catch(
+            (error: unknown) => error,
+          );
+          expect(answer).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              message:
+                'The MCP connection change may have completed. Refresh before trying again.',
+              retry: { kind: 'never' },
+            },
+          });
+          expect(JSON.stringify(answer)).not.toContain(bearerToken);
+        }
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(opened).not.toHaveBeenCalled();
+      },
+    );
+    it('opens login on incidental matches but refuses an encoded header value', async () => {
+      const { post } = serve();
+      post.mockResolvedValueOnce(login).mockResolvedValueOnce({
+        authorizationUrl: 'https://accounts.example.com/?state=%75%73',
+      });
+      const start = freshMain();
+      await expect(start(region)).resolves.toEqual(login);
+      await expect(start(region, 'two')).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
+      });
+      expect(opened).toHaveBeenCalledTimes(1);
+    });
+    it('retains the daemon reply across fresh main and offline discovery', async () => {
+      const { post, discover } = serve();
+      await expect(freshMain()(custom)).resolves.toEqual(success);
+      discover.mockRejectedValue(new Error('offline'));
+      await expect(freshMain()(custom)).resolves.toEqual(success);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(discover).toHaveBeenCalledTimes(1);
+    });
+    it('refuses reuse after main forgets the daemon key', async () => {
+      const { post } = serve();
+      await expect(freshMain()(custom)).resolves.toEqual(success);
+      await expect(
+        freshMain()({ ...custom, customUrl: 'https://other.example.com/' }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'conflict', retry: { kind: 'never' } },
+      });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledTimes(1);
+    });
+    it.each(['outcomeUnknown', 'daemonUnavailable'] as const)(
+      'invalidates once on a copy with %s',
+      async (code) => {
+        const { post, instruction } = serve(code === 'daemonUnavailable');
+        if (code === 'outcomeUnknown')
+          post.mockRejectedValue(new Error('dropped'));
+        const start = freshMain();
+        for (let n = 0; n < 2; n++)
+          await expect(start(copy)).rejects.toMatchObject({
+            payload: { kind: 'unavailable', retry: { kind: 'never' } },
+          });
+        expect(changed).toHaveBeenCalledTimes(1);
+        expect(instruction).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledTimes(1);
+      },
+    );
+    it('leaves the cache intact on a pre-send refusal', async () => {
+      const { instruction } = serve();
+      admissionIdentity.mockResolvedValue(undefined);
+      await expect(freshMain()(copy)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(changed).not.toHaveBeenCalled();
+    });
+    // Abort the outer desktop dispatcher directly. The renderer relay's
+    // independent timeout isn't a reply from either dispatcher.
+    it.each([
+      ['typed', custom],
+      ['stored', copy],
+    ] as const)(
+      'marks %s dispatch only at transport handoff',
+      async (_name, input) => {
+        const { post } = serve();
+        const start = freshMain();
+        const before = new AbortController();
+        admissionIdentity.mockImplementationOnce(() => {
+          before.abort();
+          return Promise.resolve('account-generation-1');
+        });
+        await expect(
+          start(input, 'before', before.signal),
+        ).rejects.toMatchObject({
+          payload: { kind: 'cancelled', retry: { kind: 'never' } },
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(post).not.toHaveBeenCalled();
+        await expect(
+          start(input, 'before', new AbortController().signal),
+        ).rejects.toMatchObject({
+          payload: { kind: 'cancelled', retry: { kind: 'never' } },
+        });
+        expect(changed).not.toHaveBeenCalled();
+        expect(post).not.toHaveBeenCalled();
+        const after = new AbortController();
+        const stalled = Promise.withResolvers<unknown>();
+        post.mockImplementationOnce(() => {
+          after.abort();
+          return stalled.promise;
+        });
+        try {
+          await expect(
+            start(input, 'after', after.signal),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              message: 'The outcome is unknown.',
+              retry: { kind: 'never' },
+            },
+          });
+          expect(post).toHaveBeenCalledTimes(1);
+        } finally {
+          stalled.resolve({ connection: row });
+        }
+      },
+    );
+  });
   interface WindowOp {
     readonly op: string;
     readonly kind: 'read' | 'write';
@@ -7651,8 +8111,10 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
    * session acquisition, a session lost after the send) refuses with a
    * code-free unavailable that main classifies as
    * external.service_unavailable, retry never, and never runs main's
-   * in-process path. Ownership paths stay in process, and Remote Control or
-   * main (no windowCall, CAN-8398) keep the in-process fallback.
+   * in-process path. For reads and probes, ownership paths stay in process,
+   * and Remote Control or main (no windowCall, CAN-8398) keep the in-process
+   * fallback. Save and delete never run in process for any caller (CAN-10242
+   * W2b): they refuse as the outage, as not offered or as unconfirmed.
    */
   type Platform = S14CoreRuntime.PlatformOperatingSystem;
   const SERVER_ID = '11111111-1111-4111-8111-111111111111';
@@ -7761,7 +8223,11 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
     connectionGet.mockResolvedValue({
       client: {
         signal: options.signal ?? new AbortController().signal,
-        manifest: { has: options.has ?? ((): boolean => true) },
+        manifest: {
+          has: options.has ?? ((): boolean => true),
+          // The window delete needs delete revision 2 (CAN-10242 W2b).
+          schemaRevisions: new Map([['core.catalog.mcpServer.delete', 2]]),
+        },
         query: sends.query ?? jest.fn(),
         instruction: sends.instruction ?? jest.fn(),
       },
@@ -7774,6 +8240,8 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
     readonly census: string;
     readonly op: string;
     readonly kind: 'read' | 'write';
+    /** A device MCP write: daemon-only for every caller (CAN-10242 W2b). */
+    readonly daemonOnly?: true;
     readonly run: (
       inProcess: jest.Mock,
       options: CallOptions,
@@ -7827,14 +8295,16 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
       census: 'core.catalog.entry.upsert',
       op: 'core.catalog.mcpServer.save',
       kind: 'write',
-      run: (p, o) => serverRoute.saveMcpServerInDaemon(SAVE_PARAMS, p, o),
+      daemonOnly: true,
+      run: () => serverRoute.saveMcpServerInDaemon(SAVE_PARAMS),
     },
     {
       channel: 'mcp-servers:delete-server',
       census: 'core.catalog.mcpServer.delete',
       op: 'core.catalog.mcpServer.delete',
       kind: 'write',
-      run: (p, o) => serverRoute.deleteMcpServerInDaemon(SERVER_ID, p, o),
+      daemonOnly: true,
+      run: () => serverRoute.deleteMcpServerInDaemon(SERVER_ID),
     },
     {
       channel: 'mcp-servers:check-health',
@@ -7855,6 +8325,7 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
   ];
   const WINDOW: CallOptions = { windowCall: true };
   const ran = (): jest.Mock => jest.fn().mockResolvedValue(FILE);
+  const FALLBACK = { servedByDaemon: false, value: FILE };
   const settle = (run: Promise<unknown>): Promise<unknown> =>
     run.then(
       () => undefined,
@@ -7869,6 +8340,47 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
     expect([name, readErrorClassification(refused)?.code]).toEqual([
       name,
       'external.service_unavailable',
+    ]);
+  }
+  /** Not offered: classified so IPC presents the service as unavailable. */
+  function expectNotOffered(name: string, refused: unknown): void {
+    expect([name, refused]).toMatchObject([
+      name,
+      { payload: { kind: 'capability_unavailable', retry: { kind: 'never' } } },
+    ]);
+    expect([name, readErrorClassification(refused)?.code]).toEqual([
+      name,
+      'external.background_service_unavailable',
+    ]);
+  }
+  /**
+   * A read or probe must resolve with its in-process fallback's value (a
+   * rejection fails the row); a daemon-only write refuses without running it.
+   */
+  async function expectFallbackOrRefusal(
+    entry: WindowOp,
+    options: CallOptions,
+    expectRefusal: (name: string, refused: unknown) => void,
+  ): Promise<void> {
+    const inProcess = ran();
+    const run = entry.run(inProcess, options);
+    if (entry.daemonOnly) {
+      expectRefusal(entry.op, await settle(run));
+      expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 0]);
+      return;
+    }
+    expect([entry.op, await run]).toEqual([entry.op, FALLBACK]);
+    expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 1]);
+  }
+  function expectUnconfirmed(name: string, refused: unknown): void {
+    expect([name, refused]).toMatchObject([
+      name,
+      { payload: { kind: 'unavailable', retry: { kind: 'never' } } },
+    ]);
+    expect(refused).not.toHaveProperty('payload.code');
+    expect([name, readErrorClassification(refused)?.code]).toEqual([
+      name,
+      'external.state_changed',
     ]);
   }
 
@@ -8003,15 +8515,7 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
       } else {
         // The save, delete or probe may have been applied: stable copy is
         // refresh-first ("Refresh and start this step again."), not retry.
-        expect([entry.op, refused]).toMatchObject([
-          entry.op,
-          { payload: { kind: 'unavailable', retry: { kind: 'never' } } },
-        ]);
-        expect(refused).not.toHaveProperty('payload.code');
-        expect([entry.op, readErrorClassification(refused)?.code]).toEqual([
-          entry.op,
-          'external.state_changed',
-        ]);
+        expectUnconfirmed(entry.op, refused);
       }
       expect([entry.op, send.mock.calls.length]).toEqual([entry.op, 1]);
       expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 0]);
@@ -8025,41 +8529,52 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
       return Promise.reject(new Error('socket closed'));
     });
     session({ instruction: send }, { signal: controller.signal });
-    const inProcess = ran();
     await expect(
-      serverRoute.saveMcpServerInDaemon(SAVE_PARAMS, inProcess, {
-        windowCall: true,
+      serverRoute.saveMcpServerInDaemon(SAVE_PARAMS, {
         reconcileAfterSendFailure: () => Promise.resolve(FILE),
       }),
-    ).resolves.toEqual({ value: FILE, servedByDaemon: true });
-    expect(inProcess).not.toHaveBeenCalled();
+    ).resolves.toEqual(FILE);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
-  describe('ownership paths stay in process for windows', () => {
-    it('a data root spelled differently runs in process', async () => {
+  describe('ownership paths: window reads and probes stay in process, writes refuse (CAN-10242 W2b)', () => {
+    it('a data root spelled differently runs a read or probe in process; a write refuses as the outage', async () => {
       filesContext.mockResolvedValue({
         authorityId: 'local',
         canonicalDataRoot: '/elsewhere',
       });
       for (const entry of OPS) {
-        const inProcess = ran();
-        await entry.run(inProcess, WINDOW);
-        expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 1]);
+        await expectFallbackOrRefusal(entry, WINDOW, expectOutage);
       }
       expect(connectionGet).not.toHaveBeenCalled();
     });
 
-    it('an op the connection does not offer runs in process before the send (Windows non-peer)', async () => {
+    it('an op the connection does not offer runs a read or probe in process before the send; a write is not offered (Windows non-peer)', async () => {
       state.platform = 'win32';
       const query = jest.fn();
       const instruction = jest.fn();
       session({ query, instruction }, { has: (): boolean => false });
       for (const entry of OPS) {
-        const inProcess = ran();
-        await entry.run(inProcess, WINDOW);
-        expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 1]);
+        await expectFallbackOrRefusal(entry, WINDOW, expectNotOffered);
       }
       expect(query).not.toHaveBeenCalled();
+      expect(instruction).not.toHaveBeenCalled();
+    });
+
+    it('a window delete on a daemon without delete revision 2 is not offered, nothing sent', async () => {
+      const instruction = jest.fn();
+      connectionGet.mockResolvedValue({
+        client: {
+          signal: new AbortController().signal,
+          manifest: { has: (): boolean => true },
+          query: jest.fn(),
+          instruction,
+        },
+      });
+      expectNotOffered(
+        'core.catalog.mcpServer.delete',
+        await settle(serverRoute.deleteMcpServerInDaemon(SERVER_ID)),
+      );
       expect(instruction).not.toHaveBeenCalled();
     });
 
@@ -8068,7 +8583,7 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
       'capability_unavailable',
       'not_found',
     ] as const)(
-      'a %s decline after the send runs in process (R-D5)',
+      'a %s decline after the send runs a read or probe in process (R-D5); a write refuses',
       async (kind) => {
         // A not_found is a decline only as the no-lease-at-admission refusal.
         const { DAEMON_LEASE_REQUIRED_MESSAGE } = jest.requireActual<
@@ -8085,52 +8600,54 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
           instruction: jest.fn().mockRejectedValue(declined),
         });
         for (const entry of OPS) {
-          const inProcess = ran();
-          await entry.run(inProcess, WINDOW);
-          expect([entry.op, inProcess.mock.calls.length]).toEqual([
-            entry.op,
-            1,
-          ]);
+          // A lease refused at admission is the outage; a decline is not
+          // offered.
+          await expectFallbackOrRefusal(
+            entry,
+            WINDOW,
+            kind === 'not_found' ? expectOutage : expectNotOffered,
+          );
         }
       },
     );
 
-    it('a save or detected selection the daemon cannot represent runs in process', async () => {
+    it('a save the daemon cannot represent refuses invalid_argument; a detected selection runs in process', async () => {
       state.latched = true;
-      const save = ran();
-      await serverRoute.saveMcpServerInDaemon(
-        { ...SAVE_PARAMS, unknownField: true },
-        save,
-        WINDOW,
+      const refused = await settle(
+        serverRoute.saveMcpServerInDaemon({
+          ...SAVE_PARAMS,
+          unknownField: true,
+        }),
       );
+      expect(refused).toMatchObject({
+        payload: { kind: 'invalid_argument', retry: { kind: 'never' } },
+      });
       const detected = ran();
-      await serverRoute.listDetectedMcpServersInDaemon(
-        { collectionIds: 'not-a-list' },
-        detected,
-        WINDOW,
-      );
-      expect([save.mock.calls.length, detected.mock.calls.length]).toEqual([
-        1, 1,
-      ]);
+      await expect(
+        serverRoute.listDetectedMcpServersInDaemon(
+          { collectionIds: 'not-a-list' },
+          detected,
+          WINDOW,
+        ),
+      ).resolves.toEqual(FALLBACK);
+      expect(detected.mock.calls.length).toBe(1);
       expect(filesContext).not.toHaveBeenCalled();
     });
 
-    it('an unknown host runs in process even for a window', async () => {
+    it('an unknown host runs a read or probe in process even for a window; a write is not offered', async () => {
       hostPlatformSpy?.mockImplementation(() => {
         throw new Error('unknown host');
       });
       state.latched = true;
       for (const entry of OPS) {
-        const inProcess = ran();
-        await entry.run(inProcess, WINDOW);
-        expect([entry.op, inProcess.mock.calls.length]).toEqual([entry.op, 1]);
+        await expectFallbackOrRefusal(entry, WINDOW, expectNotOffered);
       }
     });
   });
 
-  describe('Remote Control and main (no windowCall) keep the in-process fallback', () => {
+  describe('Remote Control and main (no windowCall) keep the in-process fallback for reads and probes; writes refuse (CAN-10242 W2b)', () => {
     it.each(['latched health', 'host context rejects'] as const)(
-      'every server op runs in process on %s',
+      'every read or probe runs in process on %s; a write refuses as the outage',
       async (outage) => {
         state.latched = outage === 'latched health';
         if (outage === 'host context rejects') {
@@ -8139,17 +8656,12 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
           );
         }
         for (const entry of OPS) {
-          const inProcess = ran();
-          await entry.run(inProcess, {});
-          expect([entry.op, inProcess.mock.calls.length]).toEqual([
-            entry.op,
-            1,
-          ]);
+          await expectFallbackOrRefusal(entry, {}, expectOutage);
         }
       },
     );
 
-    it('a read whose session is lost after the send replays in process; a write keeps the reload error', async () => {
+    it('a read whose session is lost after the send replays in process; a probe keeps the reload error; a write is unconfirmed', async () => {
       for (const entry of OPS) {
         const controller = new AbortController();
         const send = jest.fn().mockImplementation(() => {
@@ -8161,13 +8673,21 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
           { signal: controller.signal },
         );
         const inProcess = ran();
-        const outcome = await settle(entry.run(inProcess, {}));
         if (entry.kind === 'read') {
-          expect([entry.op, outcome, inProcess.mock.calls.length]).toEqual([
+          expect([entry.op, await entry.run(inProcess, {})]).toEqual([
             entry.op,
-            undefined,
+            FALLBACK,
+          ]);
+          expect([entry.op, inProcess.mock.calls.length]).toEqual([
+            entry.op,
             1,
           ]);
+          continue;
+        }
+        const outcome = await settle(entry.run(inProcess, {}));
+        if (entry.daemonOnly) {
+          expectUnconfirmed(entry.op, outcome);
+          expect(inProcess).not.toHaveBeenCalled();
         } else {
           expect([entry.op, String(outcome)]).toEqual([
             entry.op,
@@ -8997,6 +9517,9 @@ describe('MCP sign-in token custody matches Electron main (CAN-10239 slice 1)', 
     const definition = signInDefinition(serverId);
     const config = configFor('config');
     const onMain = await client.startMcpOAuthFlow({
+      state: (await import('node:crypto'))
+        .randomBytes(16)
+        .toString('base64url'),
       definition,
       config,
       proxyPort: PROXY_PORT,

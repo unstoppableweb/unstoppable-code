@@ -18,10 +18,9 @@ import {
 import { keyedOperationErrorSchema } from '../shared';
 
 /*
- * Work Entry lifecycle writes (CAN-4727 L7a), spec-first. The registry they
- * write is CAN-4476's `core-runtime/src/node/work-entries` repository. L7b
- * composes them into the in-process desktop dispatcher with their handlers;
- * until then no host serves them, and no daemon route or grant exists.
+ * Work Entry lifecycle writes use the shared registry repository.
+ * The desktop peer sends creation and archived removal to core-daemon.
+ * Desktop retains its teardown and layout effects.
  */
 
 // The workspace, worktree and repository id charset (`validateId`), with the
@@ -66,6 +65,15 @@ const CUSTOM_BOT_PROJECT_ID = `${BOT_PROJECT_ID_PREFIX}[0-9a-hjkmnp-tv-z]{26}`;
 // Titles and order lists carry no length bound: today's writer accepts any,
 // and a new bound would refuse a working call.
 const createFields = {
+  // Desktop inspects live summaries, unopened history and layout. The daemon
+  // only reuses an inspected row while the registry still matches that read.
+  reuseInspection: z
+    .strictObject({
+      fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+      emptyEntryId: WorkEntryIdSchema.optional(),
+      customizedEntryIds: z.array(WorkEntryIdSchema).max(10_000),
+    })
+    .optional(),
   title: z.string().optional(),
   sidebarItemGroupId: SidebarItemGroupIdSchema.optional(),
 };
@@ -138,6 +146,8 @@ export const CoreWorkEntryReorderResultSchema = z.discriminatedUnion(
 );
 
 export const CoreWorkEntryDeleteParamsSchema = z.strictObject({
+  // Only the trusted retirement host supplies the archived incarnation.
+  expectedCreatedAt: z.string().min(1).max(128).optional(),
   workspaceId: WorkEntryWorkspaceIdSchema,
   entryId: WorkEntryIdSchema,
   lockAfterArchive: z.boolean().optional(),
@@ -319,13 +329,13 @@ export const CORE_WORK_ENTRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/** Spec-first (CAN-4727 L7a); L7b composes them into the desktop dispatcher. */
+/** Work Entry operations shared by desktop and the daemon. */
 export const CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.workEntry.create': defineCanopyInstruction({
       plane: 'core',
       domain: 'workEntry',
-      version: 1,
+      version: 2,
       placement: 'core-only',
       idempotency: 'keyed',
       requiredGrants: ['core.workEntry.write'],
@@ -366,7 +376,7 @@ export const CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS =
     'core.workEntry.delete': defineCanopyInstruction({
       plane: 'core',
       domain: 'workEntry',
-      version: 1,
+      version: 2,
       placement: 'core-only',
       idempotency: 'keyed',
       requiredGrants: ['core.workEntry.write'],

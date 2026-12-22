@@ -1,13 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { writeFileAtomicallySync } from '@canopy/execution-engine/node/lib/atomic-file';
-import {
-  damagedCopyPath,
-  pruneDamagedCopiesSync,
-} from '@canopy/execution-engine/node/lib/damaged-copies';
+import { damagedCopyPath } from '@canopy/execution-engine/node/lib/damaged-copies';
 import {
   assertAdmittedWriter,
   STORAGE_OWNERSHIP,
@@ -116,9 +112,11 @@ import {
  * ordered `apply` batches, and while it cannot be reached keeps them in a
  * durable outbox it drains later. It never writes the record, and never
  * writes `terminal-state.json` except for the forward fence once a
- * worktree's record is imported. It keeps writing the presentation layout,
- * and keeps only metadata of terminals that are not live: their output is
- * read from the record when a load or restore needs it.
+ * worktree's record is imported. The drawer layout is the record's too
+ * (CAN-9905): main sends it as `presentation.replace`, reads it back from
+ * `record.open`, and only reads its legacy `terminal-presentation.json` to
+ * import it. Main keeps only metadata of terminals that are not live: their
+ * output is read from the record when a load or restore needs it.
  */
 
 type PresentationRead =
@@ -240,6 +238,12 @@ interface ScopeState {
   shadow: TerminalRecordPayloadState;
   /** False until a load builds the shadow from the record it read; never reset. */
   shadowFromRecord: boolean;
+  /**
+   * False until this lifetime has taken the record's drawer layout from an
+   * open (CAN-9905); never reset. Until then main sends no whole layout,
+   * which could replace a newer one the record holds: only a collapse.
+   */
+  recordPresentationSeen: boolean;
   lineage: string | null;
   /** The record generation this lifetime last saw; `null` until it sees one. */
   generation: number | null;
@@ -255,9 +259,9 @@ interface ScopeState {
   presentation: TerminalPresentationFile | undefined;
   pendingCollapse: boolean | undefined;
   servedCollapse: boolean | undefined;
+  /** The layout the record holds or was last sent, as JSON (CAN-9905). */
   presentationInstalled: string | undefined;
   presentationDirty: boolean;
-  presentationDamaged: boolean;
   /** False while the presentation on disk must be left as it is. */
   presentationWritable: boolean;
   presentationLoaded: boolean;
@@ -454,25 +458,6 @@ async function readPresentationFile(
     : { kind: 'damaged' };
 }
 
-/**
- * Keeps a damaged file's bytes beside it, with at most the newest five such
- * copies; false when it could not be moved.
- */
-function setAsideDamagedStateFile(filePath: string): boolean {
-  const asidePath = damagedCopyPath(filePath);
-  try {
-    renameSync(filePath, asidePath);
-  } catch (error) {
-    logMainProcessWarn('Failed to set aside damaged terminal state', {
-      code: errorCode(error),
-    });
-    return false;
-  }
-  pruneDamagedCopiesSync(filePath);
-  logMainProcessWarn('Set aside damaged terminal state', { asidePath });
-  return true;
-}
-
 function emptyPayload(): TerminalRecordPayloadState {
   return { bindings: [], terminals: [], terminalCustomNames: {} };
 }
@@ -489,7 +474,20 @@ function forgottenTerminalIds(op: WorkerTerminalRecordOp): string[] {
   return op.servedIds.filter((id) => !referenced.has(id));
 }
 
+type PresentationOp = Extract<
+  WorkerTerminalRecordOp,
+  { op: 'presentation.replace' | 'presentation.collapse' }
+>;
+
+/** A drawer layout op (CAN-9905): it names no terminal of its own. */
+function isPresentationOp(op: WorkerTerminalRecordOp): op is PresentationOp {
+  return op.op === 'presentation.replace' || op.op === 'presentation.collapse';
+}
+
 function touchedTerminalIds(op: WorkerTerminalRecordOp): string[] {
+  // A layout names panes, never terminals of its own: composition drops
+  // panes its lineage's bindings no longer hold.
+  if (isPresentationOp(op)) return [];
   if (op.op === 'session.upsert') return [op.session.id];
   if (op.op !== 'layout.save') return [op.terminalId];
   return [
@@ -736,7 +734,7 @@ function dropIdenticalLayout(
 }
 
 function opTerminalId(op: WorkerTerminalRecordOp): string | null {
-  if (op.op === 'layout.save') return null;
+  if (op.op === 'layout.save' || isPresentationOp(op)) return null;
   return op.op === 'session.upsert' ? op.session.id : op.terminalId;
 }
 
@@ -883,6 +881,12 @@ function planNetLayout(
   }[] = [];
   for (const [gap, ops] of gaps.entries())
     for (const op of ops) {
+      // A layout replacement names no terminal: it only ever follows the
+      // composition, where a later one replaces it anyway (CAN-9905).
+      if (isPresentationOp(op)) {
+        kept.push({ op, gap, before: false, after: true, fold: false });
+        continue;
+      }
       const terminalId = opTerminalId(op);
       if (terminalId === null) return null;
       const pre = index.facts(terminalId, 0, gap);
@@ -1181,11 +1185,24 @@ export function enqueueTerminalRecordOp(
     }
   } else if (op.op === 'forget') dropSupersededOps(ops, [op.terminalId]);
   else if (op.op === 'session.upsert') dropRepeatedUpsert(ops, op.session.id);
+  else if (isPresentationOp(op))
+    // A replacement supersedes every earlier unattempted layout op, a
+    // collapse every earlier collapse.
+    for (let index = ops.length - 1; index >= 0; index -= 1) {
+      const previous = ops[index];
+      if (
+        previous.op === 'presentation.collapse' ||
+        (previous.op === 'presentation.replace' &&
+          op.op === 'presentation.replace')
+      )
+        ops.splice(index, 1);
+    }
   if (op.op !== 'output.append') {
     // A replacement or forget supersedes all unattempted output of that
     // history, even across metadata changes and split outbox entries.
-    const supersededOutput =
-      op.op === 'forget' || op.op === 'output.replace'
+    const supersededOutput = isPresentationOp(op)
+      ? new Set<string>()
+      : op.op === 'forget' || op.op === 'output.replace'
         ? new Set([op.terminalId])
         : op.op === 'layout.save'
           ? new Set(op.servedIds.filter((id) => !op.referencedIds.includes(id)))
@@ -1823,6 +1840,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       key,
       shadow: emptyPayload(),
       shadowFromRecord: false,
+      recordPresentationSeen: false,
       lineage: null,
       generation: null,
       incarnation: undefined,
@@ -1834,7 +1852,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       servedCollapse: undefined,
       presentationInstalled: undefined,
       presentationDirty: false,
-      presentationDamaged: false,
       presentationWritable: true,
       presentationLoaded: false,
       presentationRead: undefined,
@@ -1919,10 +1936,9 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       !directoryEffectsAdmitted(admission)
     )
       return;
-    if (read.kind === 'readable') {
-      scope.presentation ??= read.value;
-      scope.presentationInstalled = JSON.stringify(read.value, null, 2);
-    } else if (read.kind === 'damaged') scope.presentationDamaged = true;
+    // Main's legacy layout file is read here only, to import it into the
+    // record (CAN-9905): a damaged one is left as it is and imports nothing.
+    if (read.kind === 'readable') scope.presentation ??= read.value;
     else if (read.kind === 'newer' || read.kind === 'unreadable') {
       scope.presentationWritable = false;
       logMainProcessWarn(
@@ -3939,7 +3955,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     if (
       scope.fenced ||
       !this.owns(scope) ||
-      (scope.presentationDirty && !scope.importPending) ||
+      (this.presentationPending(scope) && !scope.importPending) ||
       !scope.presentationWritable ||
       // Custody a drain never sends cannot change the record it fences.
       this.hasReplayableOutbox(scope)
@@ -3967,7 +3983,8 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         await this.loadPresentation(scope);
         if (!this.admissionCurrent(admission)) return;
         this.installPresentation(scope);
-        if (scope.presentationDirty) return;
+        // The layout reaches the record before the fence ends the legacy read.
+        if (this.presentationPending(scope)) return;
       }
       await this.writeFence(scope, opened);
     } catch (error) {
@@ -4019,6 +4036,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     const admission = scope.metadataAdmission;
     if (scope.fenced || opened.import.from === 'newer') return;
     await this.loadPresentation(scope);
+    this.seeRecordPresentation(scope, opened);
     const filePath = getWorktreeTerminalStateFilePath(
       scope.projectId,
       scope.worktreeId,
@@ -4043,9 +4061,10 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         }
         this.installPresentation(scope);
       }
+      // A v1 file holds its layout too: the fence waits for the record's.
       if (
         !this.owns(scope) ||
-        scope.presentationDirty ||
+        this.presentationPending(scope) ||
         !scope.presentationWritable
       )
         return;
@@ -4072,13 +4091,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         legacy.sha256 !== opened.import.sourceSha256;
       if (unimported)
         logMainProcessWarn('Legacy terminal state changed after import', {});
-      // A refused layout writer must not create its directory via a fence.
-      assertAdmittedWriter(
-        'terminal_presentation',
-        'electron_main',
-        'main/terminal/persistence',
-        STORAGE_OWNERSHIP,
-      );
       assertAdmittedWriter(
         'terminal_state',
         'electron_main',
@@ -4483,6 +4495,10 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         scrollbackLines: [...entry.scrollbackLines],
       })),
       terminalCustomNames: { ...base.terminalCustomNames },
+      // The record's layout (CAN-9905), with this run's queued ones over it.
+      ...(opened?.presentation && {
+        presentation: structuredClone(opened.presentation),
+      }),
     };
     // Only batches the opened snapshot does not hold: a send with an unknown
     // outcome may be applied already, and must not show its output twice.
@@ -4545,6 +4561,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     // read from it (plus every op since): a save must reuse the authority's
     // binding keys, and a Close must keep the layout of groups it cannot see.
     const keepRecord = opened === null && scope.shadowFromRecord;
+    const firstRecordRead = !scope.recordPresentationSeen;
     if (commit && opened !== null) scope.shadowFromRecord = true;
     const kept = new Set(
       keepRecord ? scope.shadow.terminals.map((entry) => entry.session.id) : [],
@@ -4568,6 +4585,27 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
               }
             : { ...overlay.terminalCustomNames },
       };
+    if (commit && opened !== null) {
+      // The record holds the layout (CAN-9905). Its own, with this run's
+      // queued ones laid over it, replaces what main knew, unless main has a
+      // newer one not queued yet; before the first read, main's was only
+      // ever the legacy file's, which the record's supersedes.
+      const recorded =
+        overlay.presentation?.lineage === lineage
+          ? overlay.presentation
+          : undefined;
+      if (recorded && (firstRecordRead || !scope.presentationDirty)) {
+        scope.presentation = recorded;
+        scope.presentationDirty = false;
+      }
+      scope.recordPresentationSeen = true;
+      scope.presentationInstalled = overlay.presentation
+        ? JSON.stringify(wirePresentation(overlay.presentation), null, 2)
+        : undefined;
+      // A legacy layout of this lineage the record lacks is imported.
+      if (!recorded && scope.presentation?.lineage === lineage)
+        scope.presentationDirty = true;
+    }
     const presentation =
       scope.presentation?.lineage === lineage
         ? scope.presentation
@@ -4667,8 +4705,8 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
           this.invalidateRestoreEntry(scope, terminalId);
       }
     }
-    // The imported layout lands before the fence, which stops main reading
-    // the legacy file it came from; a failed install retries next load.
+    // The imported layout is queued for the record before the fence, which
+    // waits for it to apply or reach the outbox before ending the legacy read.
     if (commit && scope.presentationDirty) this.installPresentation(scope);
     // A layout that cannot be written leaves the legacy file unfenced too.
     if (
@@ -4676,7 +4714,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       owned &&
       commit &&
       !scope.importPending &&
-      !scope.presentationDirty &&
+      !this.presentationPending(scope) &&
       scope.presentationWritable
     )
       await this.writeFence(scope, opened);
@@ -5258,6 +5296,14 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         scope.pendingCollapse = request.drawerCollapsed;
         // Tokenless/evicted views need the same edit baseline as cached views.
         scope.servedCollapse = request.drawerCollapsed;
+        // Before this run has read the record's layout (as while the daemon
+        // is unreachable), only the toggle itself can go to the record: it
+        // lands on whatever layout the record holds (CAN-9905).
+        if (!scope.recordPresentationSeen && scope.presentationWritable)
+          this.enqueuePresentation(scope, {
+            op: 'presentation.collapse',
+            drawerCollapsed: request.drawerCollapsed,
+          });
         this.mergePartialCollapse(scope);
         this.scheduleFlush(scope);
         void this.loadPresentation(scope);
@@ -5424,18 +5470,34 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
    * in the outbox yet: the layout waits for it (§5.15).
    */
   private membershipPending(scope: ScopeState): boolean {
-    const membership = (ops: readonly WorkerTerminalRecordOp[]): boolean =>
-      ops.some(
-        (op) =>
-          op.op === 'session.upsert' ||
-          op.op === 'layout.save' ||
-          op.op === 'forget',
-      );
+    return this.opsPending(
+      scope,
+      (op) =>
+        op.op === 'session.upsert' ||
+        op.op === 'layout.save' ||
+        op.op === 'forget',
+    );
+  }
+
+  /**
+   * A layout queued for the record that is neither applied nor durable in
+   * the outbox yet (CAN-9905): the legacy files stay unfenced until it is.
+   */
+  private presentationPending(scope: ScopeState): boolean {
+    return scope.presentationDirty || this.opsPending(scope, isPresentationOp);
+  }
+
+  private opsPending(
+    scope: ScopeState,
+    matches: (op: WorkerTerminalRecordOp) => boolean,
+  ): boolean {
+    const any = (ops: readonly WorkerTerminalRecordOp[]): boolean =>
+      ops.some(matches);
     return (
-      membership(scope.pending) ||
-      (scope.inflight !== null && membership(scope.inflight.ops)) ||
+      any(scope.pending) ||
+      (scope.inflight !== null && any(scope.inflight.ops)) ||
       this.queuedEntries(scope).some(
-        (entry) => !this.installedBatches.has(entry) && membership(entry.ops),
+        (entry) => !this.installedBatches.has(entry) && any(entry.ops),
       )
     );
   }
@@ -5473,8 +5535,9 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     scope.presentationDirty = true;
   }
 
-  private installPresentation(scope: ScopeState, atQuit = false): void {
-    if (this.sealed !== null && !atQuit) return;
+  private installPresentation(scope: ScopeState): void {
+    // A sealed run sends nothing more: quit queues layouts before it seals.
+    if (this.sealed !== null) return;
     if (!scope.presentationDirty || !scope.presentation) return;
     if (!scope.presentationLoaded) {
       if (this.sealed === null)
@@ -5486,54 +5549,67 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       return;
     }
     // A retired lifetime's late flush never recreates its removed layout.
+    // Until a load has read the record, its layout may be newer than ours.
     if (
       this.scopes.get(scope.key) !== scope ||
       !directoryEffectsAdmitted(scope.metadataAdmission) ||
       !scope.presentationLoaded ||
       !scope.presentationWritable ||
+      !scope.recordPresentationSeen ||
       scope.importPending ||
-      this.membershipPending(scope)
+      this.membershipPending(scope) ||
+      !this.owns(scope)
     )
       return;
-    const filePath = getWorktreeTerminalPresentationFilePath(
-      scope.projectId,
-      scope.worktreeId,
-    );
-    try {
-      // Admitted before evidence is moved or a directory is created.
-      assertAdmittedWriter(
-        'terminal_presentation',
-        'electron_main',
-        'main/terminal/persistence',
-        STORAGE_OWNERSHIP,
-      );
-      if (scope.presentationDamaged) {
-        if (!setAsideDamagedStateFile(filePath)) {
-          scope.presentationWritable = false;
-          return;
-        }
-        scope.presentationDamaged = false;
-      }
-      const bytes = JSON.stringify(scope.presentation, null, 2);
-      if (scope.presentationInstalled !== bytes) {
-        mkdirSync(dirname(filePath), { recursive: true });
-        // Main-owned layout keeps develop's non-durable install, not record custody.
-        writeFileAtomicallySync(filePath, bytes, {
-          encoding: 'utf8',
-          admittedWriter: {
-            namespace: 'terminal_presentation',
-            writer: 'electron_main',
-            module: 'main/terminal/persistence',
-          },
-        });
-        scope.presentationInstalled = bytes;
-      }
-      scope.presentationDirty = false;
-    } catch (error) {
-      logMainProcessWarn('Failed to write terminal presentation', {
-        code: errorCode(error),
+    const presentation = wirePresentation(scope.presentation);
+    const bytes = JSON.stringify(presentation, null, 2);
+    if (scope.presentationInstalled !== bytes) {
+      // The record holds the layout (CAN-9905): the daemon is its only
+      // writer. It queues behind the membership it names, through the
+      // outbox while the daemon is unreachable, and is never a file of main's.
+      this.enqueuePresentation(scope, {
+        op: 'presentation.replace',
+        presentation,
       });
+      scope.presentationInstalled = bytes;
     }
+    scope.presentationDirty = false;
+  }
+
+  /**
+   * A producer's open, with no drawer load: the record's layout replaces the
+   * legacy one main read, as a load's first read does (CAN-9905). Once seen,
+   * main's own layout is newer than any open's: queued ops are not in it.
+   */
+  private seeRecordPresentation(
+    scope: ScopeState,
+    opened: WorkerTerminalRecordOpenResult,
+  ): void {
+    if (scope.recordPresentationSeen || !this.owns(scope)) return;
+    scope.recordPresentationSeen = true;
+    const recorded = opened.presentation;
+    scope.presentationInstalled = recorded
+      ? JSON.stringify(wirePresentation(recorded), null, 2)
+      : undefined;
+    if (recorded?.lineage !== opened.lineage) return;
+    // A collapse queued before this read is laid over it.
+    let presentation: TerminalPresentationFile = structuredClone(recorded);
+    for (const op of scope.pending)
+      if (op.op === 'presentation.collapse')
+        presentation = { ...presentation, drawerCollapsed: op.drawerCollapsed };
+    scope.presentation = presentation;
+    scope.presentationDirty = false;
+  }
+
+  /**
+   * Queues a layout op for the record (CAN-9905). Not a mutation of the
+   * record's membership: loads in flight still commit.
+   */
+  private enqueuePresentation(scope: ScopeState, op: PresentationOp): void {
+    if (this.sealed !== null || !this.owns(scope)) return;
+    applyTerminalRecordOp(scope.shadow, op);
+    enqueueTerminalRecordOp(scope.pending, op);
+    this.scheduleFlush(scope);
   }
 
   // -----------------------------------------------------------------------
@@ -5560,6 +5636,8 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         signal,
       );
     }
+    // Layouts join the batches this run seals; nothing is sent after.
+    this.flushAllSync();
     for (const scope of this.scopes.values()) {
       if (scope.timer !== undefined) clearTimeout(scope.timer);
       scope.timer = undefined;
@@ -5588,7 +5666,6 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       const file = this.earlierMerged ? this.outboxFile : this.runId;
       if (this.sealOutbox(file)) this.outboxDirty = false;
     }
-    this.flushAllSync();
   }
 
   private sealOutbox(file: string | null): boolean {
@@ -5941,7 +6018,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
             // Forgets a composed save carries (CAN-7664), as `forget` ops.
             for (const terminalId of forgottenTerminalIds(op))
               ids.add(terminalId);
-          } else ids.add(op.terminalId);
+          } else if (!isPresentationOp(op)) ids.add(op.terminalId);
         }
         for (const terminalId of ids) {
           if (
@@ -6121,10 +6198,9 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     );
   }
 
-  /** Installs every pending presentation now: quit and tests. */
+  /** Queues every pending layout for the record now: quit and tests. */
   public flushAllSync(): void {
-    for (const scope of this.scopes.values())
-      this.installPresentation(scope, this.sealed !== null);
+    for (const scope of this.scopes.values()) this.installPresentation(scope);
   }
 }
 
@@ -6145,6 +6221,30 @@ function stripOutput(op: WorkerTerminalRecordOp): WorkerTerminalRecordOp {
   if (op.op === 'output.append') return { ...op, text: '' };
   if (op.op === 'output.replace') return { ...op, lines: [] };
   return op;
+}
+
+/**
+ * The layout as the record takes it: exactly the v1 presentation's fields,
+ * whatever else a legacy file carried beside them.
+ */
+function wirePresentation(
+  presentation: TerminalPresentationFile,
+): TerminalPresentationFile {
+  return {
+    version: 1,
+    lineage: presentation.lineage,
+    drawerCollapsed: presentation.drawerCollapsed,
+    groups: presentation.groups.map((group) => ({
+      bindingKey: group.bindingKey,
+      paneOrder: [...group.paneOrder],
+      focusedTerminalId: group.focusedTerminalId,
+      splitSizes: [...group.splitSizes],
+    })),
+    activeGroupId: presentation.activeGroupId,
+    groupOrdinals: { ...presentation.groupOrdinals },
+    nextGroupOrdinal: presentation.nextGroupOrdinal,
+    groupCustomNames: { ...presentation.groupCustomNames },
+  };
 }
 
 function isShutdown(signal: string | null): boolean {

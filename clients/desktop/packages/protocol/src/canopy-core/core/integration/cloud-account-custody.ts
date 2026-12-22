@@ -84,9 +84,31 @@ export const CLOUD_ACCOUNT_CUSTODY_STATES = [
   'unavailable',
 ] as const;
 
+/**
+ * Why custody could not be read: a closed, credential-free reason, so a client
+ * can log what blocks the daemon's account without the daemon's own output.
+ */
+export const CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS = [
+  'locked',
+  'denied',
+  'unavailable',
+  'corrupt',
+  'key_missing',
+  'unconfirmed',
+  'ambiguous',
+  'endpoint_mismatch',
+  'malformed',
+  'outcome_unknown',
+  'busy',
+] as const;
+
 export const CloudAccountCustodyViewSchema = z.strictObject({
   endpointAuthority: z.string().nullable(),
   state: z.enum(CLOUD_ACCOUNT_CUSTODY_STATES),
+  /** Only with state `unavailable`. */
+  unavailableReason: z
+    .enum(CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS)
+    .optional(),
   credentialGeneration: z.number().int().min(0).nullable(),
   /** SHA-256 of the held credential; null when signed out or inactive. */
   credentialDigest: DigestSchema.nullable(),

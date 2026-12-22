@@ -1,7 +1,5 @@
-import {
-  SHELL_ALIAS_FILES,
-  ScriptActionsError,
-} from '@canopy/core-runtime/node/script-actions';
+import { SHELL_ALIAS_FILES } from '@canopy/core-runtime/node/script-actions/detection/aliases';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions/service';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';

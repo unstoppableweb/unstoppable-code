@@ -72,6 +72,8 @@ interface RepositoryOperations {
     | 'core.workspace.baselineFileIndex.get'
     | 'core.workspace.coworkFileIndex.get'
     | 'core.workspace.projectFacts.read'
+    | 'core.workspace.homeEnvironment.discover'
+    | 'core.workspace.worktreeEnvironment.discover'
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS;
 }
@@ -228,12 +230,18 @@ export function createStrictRepositoryRoute<
             interfaceKind: 'desktop',
           };
           const connections = getElectronDaemonConnections();
+          // The session is keyed by its owner: a per-request signal here
+          // would replace, and so cancel, every sibling call on this caller's
+          // session. The request signal bounds only this send.
           if (localRead) {
-            const acquired = await connections.acquire(descriptor, signal);
+            const acquired = await connections.acquire(
+              descriptor,
+              sessionSignal,
+            );
             fail = acquired.fail;
             client = acquired.session.client;
           } else {
-            ({ client } = await connections.get(descriptor, signal));
+            ({ client } = await connections.get(descriptor, sessionSignal));
           }
         } catch (error) {
           throw signal.aborted ||

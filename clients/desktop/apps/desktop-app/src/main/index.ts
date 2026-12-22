@@ -31,7 +31,9 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import { electronApp, is } from '@electron-toolkit/utils';
 import {
@@ -70,6 +72,7 @@ import { isBotsExperimentEnabled } from './bots/gate';
 import { isBotModesEnabled } from './bots/bot-modes-rollout';
 import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
 import { startBotTriggerDelivery } from './bots/bot-trigger-delivery';
+import { startBotUsageEvents } from './bots/bot-usage-events-host';
 import {
   checkGmailTriggersNow,
   readGmailTriggerStatus,
@@ -82,9 +85,13 @@ import {
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
+import { registerBotWorkHandlers } from './ipc/bot-work';
+import { registerBotWorkBrowserReadHandler } from './ipc/bot-work-browser-read';
+import { isBotWorkEnabled } from './bots/bot-work-rollout';
 import {
   disposeDaemonBotsRoute,
   getLegacyTaskMigrationInDaemon,
+  listBotWorkInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
@@ -111,6 +118,7 @@ import {
 import { createMainBotModeChangeRecorder } from './bots/bot-mode-change-row';
 import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
 import { registerBotShareFixHandler } from './ipc/bot-share-fix';
+import { registerBotJobSuggestionHandler } from './ipc/bot-job-suggestion';
 import {
   registerBotShareHandlers,
   registerBotShareImportHandlers,
@@ -120,8 +128,10 @@ import {
   botWindowLayout,
   botWindowNewEntryPlacement,
   botWindowSelectionProjectId,
+  createBotFirstPromptClaims,
   resolveBotWindowChat,
   showsCustomBotAfterRequest,
+  takeBotFirstPrompt,
 } from './bots/bot-window-target';
 import {
   createDesktopRuntime,
@@ -171,6 +181,7 @@ import {
   handleProtocolUrl,
   notifyDeepLinkStartupUnlocked,
   queueWorkflowDraftOpen,
+  queueNewBotSetupOpen,
   setBillingReturnSender,
   setDeepLinkSender,
   setWebLinkSender,
@@ -343,6 +354,7 @@ import {
   type AppAdvisorWindowState,
   type AutoArchiveNotification,
   type ChatWindowCommand,
+  type NewBotSetupRequest,
   type PersistedPendingQuestion,
   type PreferencesData,
 } from '@canopy/desktop-shared/types';
@@ -1150,6 +1162,7 @@ let disposeNativeAccountChangeTracking: (() => void) | null = null;
 let disposeProviderUsageLock: (() => void) | null = null;
 let disposeBotRunUsageResume: (() => void) | null = null;
 let disposeBotTriggerDelivery: (() => void) | null = null;
+let disposeBotUsageEvents: (() => void) | null = null;
 let disposeGmailTriggerPoller: (() => void) | null = null;
 let disposeBotHeldStarts: (() => void) | null = null;
 let disposeBotTriggerReplies: (() => void) | null = null;
@@ -2358,6 +2371,12 @@ function unlockStartupWork(): void {
   // Bot trigger events waiting on a usage limit or a restart are sent once
   // it clears and once the lock has started (CAN-10217).
   disposeBotTriggerDelivery ??= startBotTriggerDelivery();
+  // CAN-10682: a Bot pause or resume a restart interrupted is finished.
+  void import('./bots/bot-pause')
+    .then(({ getBotPauseService }) => getBotPauseService().reconcile())
+    .catch((error: unknown) =>
+      logMainProcessWarn('[bots] Could not finish a Bot pause', error),
+    );
   // New Gmail mail for Bots with a Gmail trigger: every 10 minutes, at start
   // and on resume, while the release and Bot modes switches are on
   // (CAN-10505).
@@ -2366,6 +2385,9 @@ function unlockStartupWork(): void {
   disposeBotHeldStarts ??= startBotHeldStarts();
   // Linear answers still to post back after a restart (CAN-10221).
   disposeBotTriggerReplies ??= startBotTriggerReplies();
+  // Anonymous Bot usage events and the daily inventory, only while Usage
+  // analytics is on (CAN-10679).
+  disposeBotUsageEvents ??= startBotUsageEvents();
 }
 
 function getAppAdvisorWindow(): BrowserWindow | null {
@@ -2476,6 +2498,23 @@ const panelLayoutSettlingClosingWindows = new WeakSet<BrowserWindow>();
 let panelLayoutQuitCheckInFlight = false;
 
 /**
+ * The page that renders a window's panel layouts. The Orchestrator's window
+ * keeps its own page blank, so it never loads and never answers a script, and
+ * renders in `appAdvisorViewContents` instead (CAN-10658). A crashed page
+ * would not answer either, and holds no layout left to save.
+ */
+function panelLayoutRendererContents(
+  win: BrowserWindow | null,
+): WebContents | null {
+  if (win === null || win.isDestroyed()) return null;
+  const contents =
+    win === appAdvisorWindow && appAdvisorViewContents !== null
+      ? appAdvisorViewContents
+      : win.webContents;
+  return contents.isDestroyed() || contents.isCrashed() ? null : contents;
+}
+
+/**
  * Flushes every live renderer's dirty panel layouts to core-daemon. Resolves
  * `committed` only when each renderer confirmed every save; a rejected save,
  * a renderer that could not be asked, or a daemon that did not answer within
@@ -2485,19 +2524,18 @@ async function flushRendererPanelLayouts(
   windows: readonly (BrowserWindow | null)[],
   timeoutMs = 2_000,
 ): Promise<'committed' | 'uncommitted'> {
-  const liveWindows = windows.filter(
-    (win): win is BrowserWindow =>
-      win !== null && !win.isDestroyed() && !win.webContents.isDestroyed(),
-  );
-  if (liveWindows.length === 0) return 'committed';
+  const renderers = windows
+    .map(panelLayoutRendererContents)
+    .filter((contents): contents is WebContents => contents !== null);
+  if (renderers.length === 0) return 'committed';
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<'uncommitted'>((resolve) => {
     timer = setTimeout(() => resolve('uncommitted'), timeoutMs);
   });
   const flushed = Promise.all(
-    liveWindows.map(async (win): Promise<boolean> => {
+    renderers.map(async (contents): Promise<boolean> => {
       try {
-        const outcome: unknown = await win.webContents.executeJavaScript(
+        const outcome: unknown = await contents.executeJavaScript(
           'typeof window.__canopyFlushPanelLayoutsBeforeQuit === "function" ? window.__canopyFlushPanelLayoutsBeforeQuit() : undefined',
         );
         // A renderer without the bridge holds no layout to lose.
@@ -2542,15 +2580,21 @@ async function settlePanelLayoutsBeforeLeaving(
     const options: Electron.MessageBoxOptions = {
       type: 'warning',
       buttons: [
-        'Try Again',
-        reason === 'quit' ? 'Quit Anyway' : 'Close Anyway',
+        'Try again',
+        reason === 'quit' ? 'Quit anyway' : 'Close anyway',
       ],
       defaultId: 0,
       cancelId: 0,
       noLink: true,
-      message: 'Your latest panel layout change has not been saved yet.',
+      // A person only asked to leave: say what they lose (the tab
+      // arrangement) and what they keep, without the storage mechanism.
+      message: "Couldn't save how your tabs are arranged",
+      // Chats and files persist apart from the layout, so only the
+      // arrangement is at stake.
       detail:
-        'The background service has not confirmed it. Try again, or leave now and lose that change.',
+        reason === 'quit'
+          ? 'Your chats and files are safe. If you quit now, your tabs reopen as they were before your last change.'
+          : 'Your chats and files are safe. If you close now, your tabs reopen as they were before your last change.',
     };
     const { response } = parent
       ? await dialog.showMessageBox(parent, options)
@@ -2683,6 +2727,8 @@ async function cleanupRuntimeResources(
     disposeBotHeldStarts = null;
     disposeBotTriggerReplies?.();
     disposeBotTriggerReplies = null;
+    disposeBotUsageEvents?.();
+    disposeBotUsageEvents = null;
     disposeProviderUsageLock?.();
     disposeProviderUsageLock = null;
     disposeProviderAccountConnectTelemetry?.();
@@ -3544,6 +3590,10 @@ function sendAppAdvisorWindowCommand(command: AppAdvisorWindowCommand): void {
   pendingAppAdvisorWindowCommands.push(command);
 }
 
+// The custom Bot first prompts this process handed to a Bot window, so a
+// double or retried open sends each once (CAN-10624).
+const botFirstPromptClaims = createBotFirstPromptClaims();
+
 // The latest open request's selection wins in this computer's Bot window,
 // also when an older request resolves its Bot last (CAN-8917).
 const beginAppAdvisorWindowSelection = createLatestWindowSelection(
@@ -3592,6 +3642,25 @@ async function sendAppAdvisorWindowRequestCommands(
     readSavedProjectName: async (projectId) => {
       const { readSavedProjectName } = await import('./bots/identity-block');
       return readSavedProjectName(projectId);
+    },
+    readPrimaryChatId: async (customBotId) => {
+      const { readPersonSendPrimaryChatId } =
+        await import('./bots/bot-chat-scope');
+      return readPersonSendPrimaryChatId(customBotId);
+    },
+    firstPromptHeld: async (customBotId, chatId, userMessageId) => {
+      const { agentSendHeld } =
+        await import('./agent-messaging/send-orchestration');
+      // A command ID no chat command has: no receipt answers for it, so the
+      // check reads the chat's queue and transcript.
+      return agentSendHeld(
+        {
+          projectId: projectIdForBotId(customBotId),
+          worktreeId: BOT_PRIMARY_SCOPE_ID,
+          chatId,
+        },
+        { commandId: `bot-first-prompt-${userMessageId}`, userMessageId },
+      );
     },
   });
   // A chat or Task the request names lives in the workspace of the Bot it
@@ -3691,6 +3760,9 @@ async function sendAppAdvisorWindowRequestCommands(
   if (botSelection === undefined) {
     for (const command of selections) send(command);
   }
+  // After the Bot shows on its Primary. Claimed at this send, never earlier.
+  const firstPrompt = takeBotFirstPrompt(botTarget, botFirstPromptClaims);
+  if (firstPrompt !== null) send(firstPrompt);
   if (request?.archivedContainer) {
     const { containerId, tab, chatId, planId } = request.archivedContainer;
     validateId(containerId, 'containerId');
@@ -5360,6 +5432,35 @@ async function openAppAdvisorWorkflowDraft(
 }
 
 /**
+ * A Bot proposal card's Set up opens the New Bot setup in the main window,
+ * where it lives (CAN-10626). The card shows in a Bot's view or, docked, over
+ * the main window; the request comes checked from the IPC handler. Queued
+ * before yielding, as a workflow draft is, so newer navigation wins.
+ */
+async function openNewBotSetup(
+  sender: WebContents,
+  request: NewBotSetupRequest,
+): Promise<void> {
+  const mainContents =
+    mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  if (
+    sender !== getAppAdvisorRendererSurface()?.webContents &&
+    sender !== mainContents
+  ) {
+    throw new Error('Unexpected New Bot setup request sender');
+  }
+  if (!isBotsExperimentEnabled()) return;
+  queueNewBotSetupOpen(request);
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    await ensureMainWindowFromPreferences();
+  }
+  // A floating view sits above the main renderer.
+  if (appAdvisorHost?.placement === 'floating') {
+    await closeAppAdvisorWindow({ minimize: true });
+  }
+}
+
+/**
  * A paired computer's window switching back to this computer. No `steal`: the
  * user is already in this app.
  */
@@ -5462,6 +5563,12 @@ if (!hasSingleInstanceLock) {
           webContents,
           IPC_CHANNELS.appAdvisorWorkflowDraftOpen,
           payload,
+        ),
+      sendNewBotSetupOpen: (webContents, request) =>
+        sendToWebContents(
+          webContents,
+          IPC_CHANNELS.appAdvisorNewBotSetupOpen,
+          request,
         ),
       sendPrivacyOptInOpen: (webContents, payload) =>
         sendToWebContents(
@@ -6204,15 +6311,6 @@ void app.whenReady().then(async (): Promise<void> => {
       await import('./e2e-fixtures/lifetime-limit-fixture');
     await seedDelegationLifetimeLimitFixture();
   }
-  if (__CANOPY_E2E__ && process.env.CANOPY_E2E_SEED_STREAM_FIXTURE) {
-    // The fixture seeds main's own chat store, so a flipped build skips it.
-    const seedChatState = getAdmittedChatStateService();
-    if (seedChatState) {
-      const { seedDelegationStreamFixture } =
-        await import('./e2e-fixtures/delegation-stream-fixture');
-      await seedDelegationStreamFixture(seedChatState);
-    }
-  }
   startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
   closeCanopyCloudSessionStatusPush = subscribeCanopyCloudSessionStatus(
     (): void => {
@@ -6237,6 +6335,7 @@ void app.whenReady().then(async (): Promise<void> => {
           contents === appAdvisorViewContents),
       getAppAdvisorWindow,
       openAppAdvisorWorkflowDraft,
+      openNewBotSetup,
       openAppAdvisorWindow,
       ensureAppAdvisorWindow,
       closeAppAdvisorWindow,
@@ -6394,6 +6493,22 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
   });
+  // A Bot's Work panel: its work record and the person's changes.
+  registerBotWorkHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
+    // The panel sits beside the Bot page in the main window, which docks
+    // the Bot's page when it shows elsewhere.
+    showPanel: (request): void => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      focusMainWindow();
+      sendToWebContents(
+        mainWindow.webContents,
+        IPC_CHANNELS.botWorkPanelOpen,
+        request,
+      );
+    },
+  });
   // CAN-10159: a Bot chat's "Waiting for you" rows.
   registerBotApprovalHandlers({
     isTrustedSender: isOwnAppWindowSender,
@@ -6481,7 +6596,19 @@ void app.whenReady().then(async (): Promise<void> => {
     timeZone: computerTimeZone,
     now: () => new Date(),
   });
+  // A Bot's work record for web Remote Control's read-only Work panel.
+  registerBotWorkBrowserReadHandler({
+    isBrowserBridge: (event) =>
+      remoteBridgeControllerKind(event.sender) === 'browser',
+    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
+    list: (botId) => listBotWorkInDaemon({ botId, status: 'all' }),
+  });
   registerBotAvatarGenerationHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: isBotsExperimentEnabled,
+  });
+  // CAN-10625: describe a typed New Bot job; nothing is written.
+  registerBotJobSuggestionHandler({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
   });

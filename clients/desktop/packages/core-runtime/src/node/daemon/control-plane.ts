@@ -19,11 +19,17 @@ import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
   CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_ENTRY_IMPORT_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
+  CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   CORE_SUMMARY_REGENERATE_CANCEL,
   CORE_WORKSPACE_ITEM_IMPORT_CANCEL,
   CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL,
   CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
+  CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL,
+  CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
   WORKER_GIT_BRANCH_LIST_CANCEL,
   CANOPY_OVERLOAD_MESSAGE,
   CoreRuntimeHealthGetResultSchema,
@@ -126,6 +132,10 @@ const LIMIT_EXEMPT_METHODS: ReadonlySet<string> = new Set([
   'core.client.lease.release',
   UNSUBSCRIBE,
   'core.events.ack',
+  // CAN-9905: wire cancel for in-flight auto-delete mutations stays served
+  // within the bounded headroom when ordinary requests fill the socket,
+  // while still running through initialize, peer, grant, and lease checks.
+  'core.workEntry.autoDelete.cancel',
 ]);
 const LIMIT_EXEMPT_HEADROOM = 16;
 // Platform streams accept bounded writes; larger frames are written in slices.
@@ -139,9 +149,19 @@ const MAX_STREAM_WRITE_BYTES = 64 * 1024;
 const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
   ['worker.git.branch.list', WORKER_GIT_BRANCH_LIST_CANCEL],
   ['core.chat.transcript.search', CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL],
+  // CAN-9912: an abandoned discovery stops its provider process.
+  [
+    'core.workspace.homeEnvironment.discover',
+    CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL,
+  ],
+  [
+    'core.workspace.worktreeEnvironment.discover',
+    CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
+  ],
 ]);
 /** Instructions that take a request-scoped cancel the same way (CAN-9912). */
 const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
+  ['core.catalog.entry.import', CORE_CATALOG_ENTRY_IMPORT_CANCEL],
   ['core.workspace.item.import', CORE_WORKSPACE_ITEM_IMPORT_CANCEL],
   [
     'core.workspace.item.rollbackPromoted',
@@ -149,6 +169,16 @@ const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
   ],
   ['core.summary.regenerate', CORE_SUMMARY_REGENERATE_CANCEL],
   ['core.worktree.summary.refresh', CORE_WORKTREE_SUMMARY_REFRESH_CANCEL],
+  [
+    'core.pullRequest.commitMessages.generate',
+    CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
+  ],
+  ['core.worktree.branchNaming.run', CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL],
+  // CAN-10598: an abandoned gateway re-probe never sends the key.
+  [
+    'core.integration.modelGateway.credential.probe',
+    CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
+  ],
 ]);
 const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set([
   ...CANCELLABLE_QUERIES.values(),

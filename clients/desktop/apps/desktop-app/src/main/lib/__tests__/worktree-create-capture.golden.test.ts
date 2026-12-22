@@ -649,6 +649,38 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         { id: 'web', name: 'web', repoPath: webRepo },
       ],
     });
+    // CAN-6995: the compiled rows hand chats to core-daemon, so an archive's
+    // chat fence and wipe go to the daemon. No daemon runs here, so the route
+    // names it and the stub daemon answers, as
+    // worktree-archive-confirmed-branch.golden.test.ts does.
+    const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const { createChatScopeRoute } =
+      await import('../../canopy-runtime/daemon-chat-scope-route');
+    const { stubDaemonChatScopeWrite } =
+      await import('../../__tests__/helpers/chat-state-service-fixture');
+    setChatScopeDeletionForTests(
+      createChatScopeDeletion({
+        route: () =>
+          createChatScopeRoute({
+            route: () => 'daemon',
+            workspaceType: (id) =>
+              id === SINGLE
+                ? 'single-repo'
+                : id === MULTI
+                  ? 'multi-repo'
+                  : null,
+            registryComplete: () => true,
+            hasCodeReviewRow: () => false,
+            daemon: stubDaemonChatScopeWrite,
+          }),
+        revokeScopeSecrets: () => Promise.resolve(),
+      }),
+    );
+    // The queue half of the removal decides the scope from main's registry,
+    // so it reads this test's workspaces first.
+    const { refreshWorkspaceRegistries } = await import('../sidebar-items');
+    await refreshWorkspaceRegistries();
     closeW5Store = await installRoutedW5GoldenStore({
       onStore: (store) => {
         routedStore = store;
@@ -663,6 +695,9 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     await settleDetachedWork();
     await gitRuntime.shutdown();
     await closeW5Store?.();
+    const { setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    setChatScopeDeletionForTests();
     jest.restoreAllMocks();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;

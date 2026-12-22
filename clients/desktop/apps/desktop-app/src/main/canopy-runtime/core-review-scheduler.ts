@@ -29,14 +29,16 @@ function reviewScheduler(): ReviewScheduler {
 export const armCodeReview: (
   scope: CodeReviewScopeRequest,
   getWindow: GetWindow,
-) => Promise<CodeReviewGenerationResult> = (scope) =>
-  reviewScheduler().arm(scope);
+  signal?: AbortSignal,
+) => Promise<CodeReviewGenerationResult> = (scope, _getWindow, signal) =>
+  reviewScheduler().arm(scope, signal);
 
 export const requestManualCodeReviewRefresh: (
   scope: CodeReviewScopeRequest,
   getWindow: GetWindow,
-) => Promise<CodeReviewGenerationResult> = (scope) =>
-  reviewScheduler().refresh(scope);
+  signal?: AbortSignal,
+) => Promise<CodeReviewGenerationResult> = (scope, _getWindow, signal) =>
+  reviewScheduler().refresh(scope, signal);
 
 export const noteWorktreeActivityForCodeReview: (
   projectId: string,

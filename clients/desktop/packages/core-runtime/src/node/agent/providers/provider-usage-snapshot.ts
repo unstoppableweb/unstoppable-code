@@ -10,6 +10,7 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
+import { ProviderUsageRefresh } from './provider-usage-refresh';
 import { CanopyOperationError } from '../../../runtime/errors';
 
 /**
@@ -20,6 +21,7 @@ import { CanopyOperationError } from '../../../runtime/errors';
 export const PROVIDER_USAGE_MAX_PUBLISHERS = 4;
 
 interface HeldSnapshot {
+  readonly refresh: ProviderUsageRefresh;
   readonly revision: number;
   readonly state: WorkerAgentProviderUsageSnapshotState;
   /** The state as published, to accept an identical republish. */
@@ -38,9 +40,8 @@ function unavailable(message: string): CanopyOperationError {
 /**
  * The daemon's provider usage snapshot owner (CAN-9909): the newest revision
  * each desktop run published, answered only to a load from that same run at
- * or above the revision it names. Read-only host facts (CR 805): nothing here
- * reads a provider, a credential or the account proxy, and nothing calls back
- * into the publisher. The snapshot lives in memory only, so a restarted
+ * or above the revision it names. The same publisher owns a bounded set of
+ * credential-free refreshes. The snapshot lives in memory only, so a restarted
  * daemon answers unavailable until main publishes again.
  */
 export function createWorkerAgentProviderUsageModule(): RuntimeModule {
@@ -69,7 +70,10 @@ export function createWorkerAgentProviderUsageModule(): RuntimeModule {
       // Re-inserted below, so this publisher becomes the most recent.
       held.delete(params.publisherId);
     }
+    const refresh = current?.refresh ?? new ProviderUsageRefresh();
+    if (params.state.kind === 'absent') refresh.invalidate();
     held.set(params.publisherId, {
+      refresh,
       revision: params.revision,
       state: params.state,
       fingerprint,
@@ -77,6 +81,7 @@ export function createWorkerAgentProviderUsageModule(): RuntimeModule {
     while (held.size > PROVIDER_USAGE_MAX_PUBLISHERS) {
       const oldest = held.keys().next().value;
       if (oldest === undefined) break;
+      held.get(oldest)?.refresh.invalidate();
       held.delete(oldest);
     }
     return { publisherId: params.publisherId, revision: params.revision };
@@ -106,6 +111,18 @@ export function createWorkerAgentProviderUsageModule(): RuntimeModule {
   return defineRuntimeModule({
     name: 'worker.agent.providerUsage',
     plane: 'worker',
+    services: [
+      {
+        name: 'worker.agent.providerUsage',
+        plane: 'worker',
+        stop: {
+          3: () => {
+            for (const snapshot of held.values()) snapshot.refresh.invalidate();
+            held.clear();
+          },
+        },
+      },
+    ],
     definitions: {
       queries: WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS,
       instructions: WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS,
@@ -117,6 +134,23 @@ export function createWorkerAgentProviderUsageModule(): RuntimeModule {
           Promise.resolve(load(params)),
       },
       instructions: {
+        'worker.agent.providerUsage.refresh': async (params) => {
+          const snapshot = load({
+            publisherId: params.publisherId,
+            minRevision: params.revision,
+          });
+          const owner = held.get(params.publisherId);
+          const result = await owner?.refresh.advance(params, snapshot);
+          if (
+            !result ||
+            (result.kind === 'done' &&
+              held.get(params.publisherId)?.revision !== result.revision)
+          )
+            throw unavailable(
+              'The provider usage refresh is no longer current.',
+            );
+          return result;
+        },
         'worker.agent.providerUsage.snapshot.publish': (params) =>
           Promise.resolve(publish(params)),
       },

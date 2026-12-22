@@ -43,6 +43,14 @@ import {
 } from './scope-reader';
 import { isUnreadablePathError } from './unreadable-path-error';
 
+export async function readFilesystemScopeSnapshot(
+  scope: CanopyWorkspaceScope,
+  dependencies: FilesystemScopeDependencies,
+  operation: FilesystemReadOperation,
+): Promise<{ catalog: FilesystemRootCatalog; catalogRevision: string }> {
+  return snapshot(scope, dependencies, operation);
+}
+
 async function snapshot(
   scope: CanopyWorkspaceScope,
   dependencies: FilesystemScopeDependencies,

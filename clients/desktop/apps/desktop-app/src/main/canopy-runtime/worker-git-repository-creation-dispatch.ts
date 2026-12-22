@@ -44,8 +44,10 @@ async function dispatch(
       dispatcher.instruction(staged.operation, { bindingId }, { caller }),
     );
   } catch (error) {
-    // Callers keep the helper's own error: its message, code and, for a
-    // refused clone, cleanupError.
+    // Callers keep the projection's rebuilt error: the daemon's fixed
+    // per-class message (details.gitFailure) with Git's exit code, or the
+    // invalid-remote-default-branch refusal and its cleanupError. No Git
+    // stderr reaches it.
     if (
       error instanceof CanopyOperationError &&
       (error.runtimeCause instanceof Error ||

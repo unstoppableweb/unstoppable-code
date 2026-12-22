@@ -474,7 +474,11 @@ export function createDaemonPreferenceDocument(
     platform: options.platform,
   });
   const { repository, codec } = preferences;
-  const handlers = createCoreConfigDocumentHandlers({ preferences, events });
+  const handlers = createCoreConfigDocumentHandlers({
+    preferences,
+    events,
+    admitWrite: () => latch.admit('client'),
+  });
 
   // The activation's version 2 save publishes its commit as any other does.
   const activationRepository: Pick<

@@ -20,22 +20,27 @@ import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_WORK_ENTRY_REORDER_MAX_ENTRY_IDS,
+  CoreWorkEntryUpdateParamsSchema,
+} from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { withConversationChannels } from '../remote-control/host/hosted-orchestrator-desktop';
 import { getActiveChatIds } from '@canopy/core-runtime/node/agent/session';
 import {
-  createWorkEntry,
   listWorkEntries,
   onWorkEntryListChanged,
+  withWorkEntryUpdateGuards,
 } from '../lib/cowork-work-entries';
 import {
+  createWorkEntryOnDaemon,
   listWorkEntryRowsOnDaemon,
   reorderWorkEntriesOnDaemon,
-  updateWorkEntryPinOnDaemon,
+  updateWorkEntryOnDaemon,
 } from '../canopy-runtime/daemon-work-entry-route';
 import { afterWorkEntryUpdate } from '../canopy-runtime/core-work-entry-adapter';
 import { validateId } from '../lib/validation';
+import { assertCoworkChatRootPresent } from '../lib/cowork-folder-guard';
 import { assertBotAdmitsNewTask } from '../bots/bot-chat-scope';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
@@ -85,8 +90,7 @@ async function deleteWorkEntryThroughRuntime(
 /**
  * `work-entries:update` on the desktop dispatcher (CAN-4727). The checks run
  * first, in the direct path's order, so every refusal keeps its message. A
- * local window's pin alone is core-daemon's (CAN-9912 L6 W5); a title or
- * status keeps main's runtime-start reservation and archive lock.
+ * local window sends every patch to W5. Remote bridges keep their dispatcher.
  */
 async function updateWorkEntryThroughRuntime(
   request: CoworkWorkEntryUpdateRequest,
@@ -104,39 +108,38 @@ async function updateWorkEntryThroughRuntime(
   if (request.pinned !== undefined && typeof request.pinned !== 'boolean') {
     throw new Error('Invalid work entry pinned state');
   }
-  if (
-    local &&
-    request.pinned !== undefined &&
-    request.title === undefined &&
-    request.status === undefined &&
-    (await updateWorkEntryPinOnDaemon(
-      workspaceId,
-      request.entryId,
-      request.pinned,
-    ))
-  )
+  const params = {
+    workspaceId,
+    entryId: request.entryId,
+    ...(request.title !== undefined ? { title: request.title } : {}),
+    ...(request.status !== undefined ? { status: request.status } : {}),
+    ...(request.pinned !== undefined ? { pinned: request.pinned } : {}),
+  };
+  if (local) {
+    // Reject malformed IPC input before acquiring a reservation or sending.
+    const parsed = CoreWorkEntryUpdateParamsSchema.safeParse(params);
+    if (!parsed.success)
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'Invalid work entry update.',
+        retry: { kind: 'never' },
+      });
+    await withWorkEntryUpdateGuards(workspaceId, request.entryId, params, () =>
+      updateWorkEntryOnDaemon(parsed.data),
+    );
     return afterWorkEntryUpdate(workspaceId, request.entryId);
+  }
   await preserveRuntimeCauseError(
-    getActiveDesktopRuntime().instruction(
-      'core.workEntry.update',
-      {
-        workspaceId,
-        entryId: request.entryId,
-        ...(request.title !== undefined ? { title: request.title } : {}),
-        ...(request.status !== undefined ? { status: request.status } : {}),
-        ...(request.pinned !== undefined ? { pinned: request.pinned } : {}),
+    getActiveDesktopRuntime().instruction('core.workEntry.update', params, {
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'desktop-main-work-entries',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.workEntry.write'],
       },
-      {
-        caller: {
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'desktop-main-work-entries',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['core.workEntry.write'],
-        },
-        metadata: { idempotencyKey: randomUUID() },
-      },
-    ),
+      metadata: { idempotencyKey: randomUUID() },
+    }),
   );
 }
 
@@ -211,15 +214,8 @@ export function registerWorkEntryHandlers(): void {
     // A custom Bot's Task needs an active Bot with Bots on (CAN-7400 F1), so
     // a stale target never leaves a Work Entry behind.
     await assertBotAdmitsNewTask(workspaceId);
-    return createWorkEntry(workspaceId, {
-      ...(request.sidebarItemGroupId === undefined
-        ? {}
-        : { sidebarItemGroupId: request.sidebarItemGroupId }),
-      ...(request.title !== undefined ? { title: request.title } : {}),
-      ...(request.skipEmptyEntryReuse === true
-        ? { skipEmptyEntryReuse: true }
-        : {}),
-    });
+    await assertCoworkChatRootPresent(workspaceId, 'home');
+    return createWorkEntryOnDaemon(workspaceId, request);
   });
 
   registerIpcHandler<[CoworkWorkEntryUpdateRequest], void>(
@@ -228,7 +224,7 @@ export function registerWorkEntryHandlers(): void {
       updateWorkEntryThroughRuntime(
         request,
         // A bridge torn down after the call was queued is still no local
-        // window: its pin keeps the in-process dispatcher.
+        // window: its update keeps the in-process dispatcher.
         !isRemoteBridgeSender(event.sender) &&
           !listGoneRemoteBridgeIds().includes(event.sender.id),
       ),

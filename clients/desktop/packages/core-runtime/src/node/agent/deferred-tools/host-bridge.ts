@@ -12,6 +12,7 @@ import type {
   DeferredToolsNormalizedSelections,
   DeferredToolsProvider,
   DeferredToolsRecipient,
+  DeferredToolsReloadAck,
   DeferredToolsReloadAdditions,
   DeferredToolsResourceSummary,
   DeferredToolsSession,
@@ -36,6 +37,16 @@ export interface DeferredToolsReloadRequestInput {
   readonly enabledResources: readonly DeferredToolsResourceSummary[];
 }
 
+export interface DeferredToolsReloadStatusInput {
+  readonly recipient: DeferredToolsRecipient;
+  readonly toolCallId: string;
+  readonly requestId: string;
+}
+
+export interface DeferredToolsReloadCancelInput extends DeferredToolsReloadStatusInput {
+  readonly reason?: string;
+}
+
 export interface DeferredToolsHostPort {
   readCatalog(
     input: {
@@ -48,6 +59,18 @@ export interface DeferredToolsHostPort {
     input: DeferredToolsReloadRequestInput,
     signal?: AbortSignal,
   ): Promise<CoreAgentDeferredToolsReloadAdmission>;
+  beginReload(
+    input: DeferredToolsReloadStatusInput,
+    signal?: AbortSignal,
+  ): Promise<DeferredToolsReloadAck>;
+  finishReload(
+    input: DeferredToolsReloadStatusInput,
+    signal?: AbortSignal,
+  ): Promise<DeferredToolsReloadAck>;
+  cancelReload(
+    input: DeferredToolsReloadCancelInput,
+    signal?: AbortSignal,
+  ): Promise<DeferredToolsReloadAck>;
 }
 
 interface PendingHostRequest {
@@ -325,6 +348,43 @@ export function createDeferredToolsHostBridge(options?: {
         signal,
       );
       return response.admission;
+    },
+    beginReload: async (input, signal) => {
+      const response = await invoke(
+        {
+          action: 'reload.begin',
+          recipient: input.recipient,
+          toolCallId: input.toolCallId,
+          requestId: input.requestId,
+        },
+        signal,
+      );
+      return response.ack;
+    },
+    finishReload: async (input, signal) => {
+      const response = await invoke(
+        {
+          action: 'reload.finish',
+          recipient: input.recipient,
+          toolCallId: input.toolCallId,
+          requestId: input.requestId,
+        },
+        signal,
+      );
+      return response.ack;
+    },
+    cancelReload: async (input, signal) => {
+      const response = await invoke(
+        {
+          action: 'reload.cancel',
+          recipient: input.recipient,
+          toolCallId: input.toolCallId,
+          requestId: input.requestId,
+          ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        },
+        signal,
+      );
+      return response.ack;
     },
   };
 

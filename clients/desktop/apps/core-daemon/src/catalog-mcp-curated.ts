@@ -1,3 +1,14 @@
+import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import {
+  installedItemSetStatusHandlers,
+  installedItemStatusHandlers,
+  type InstalledItemIntentDocument,
+  type InstalledItemPreferenceReader,
+} from './installed-item-status';
+import {
+  createOrganizationLayerHandlers,
+  type OrganizationWorkspaceReader,
+} from './organization-layer';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -31,6 +42,11 @@ import { CanopyTransportError } from '@canopy/core-transport';
 import { connectCanopyHttp } from '@canopy/core-transport/http';
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
 import {
+  ORGANIZATION_LAYER_PEER_GRANT,
+  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
+  CORE_CATALOG_INSTALLED_ITEM_QUERIES,
+  CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
+  CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
   CATALOG_RECOMMENDED_CONNECTORS_USE_HERE_ACCOUNT_MCP_REFS_REVISION,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
@@ -111,7 +127,7 @@ function hasUntrustedNotSentOutcome(payload: CanopyErrorPayload): boolean {
  * remote bridge, or ordinary same-user peers.
  */
 export const DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT =
-  'core.catalog.recommendedConnectors.peer' as const;
+  ORGANIZATION_LAYER_PEER_GRANT;
 
 export const CORE_CATALOG_MCP_CURATED_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS),
@@ -125,6 +141,10 @@ export const CORE_CATALOG_MCP_CURATED_OPERATIONS: readonly string[] = [
   'core.catalog.recommendedConnectors.dismiss',
   'core.catalog.suggestedBots.hide',
   // CAN-9911: the organization capability setup relays.
+  ...Object.keys(CORE_CATALOG_INSTALLED_ITEM_QUERIES),
+  ...Object.keys(CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS),
+  ...Object.keys(CORE_CATALOG_ORGANIZATION_LAYER_QUERIES),
+  ...Object.keys(CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS),
   ...Object.keys(CAPABILITY_SETUP_RELAY_QUERY_DEFINITIONS),
   ...Object.keys(CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS),
 ];
@@ -193,6 +213,11 @@ function custodyChanged(dispatched: boolean): CanopyOperationError {
 }
 
 export interface DaemonCatalogMcpCuratedOptions {
+  readonly installedItemPreferences?: InstalledItemPreferenceReader;
+  /** `installed-items:set-status`'s fenced intent commits (CAN-9911). */
+  readonly installedItemIntent?: () => InstalledItemIntentDocument | undefined;
+  readonly workspaceContext?: Pick<DaemonWorkspaceContextStore, 'hold'>;
+  readonly organizationWorkspace?: OrganizationWorkspaceReader;
   readonly dataRoot: string;
   readonly secureFiles: PlatformSecureFileServices;
   readonly cloud: DaemonCloudEndpoint | null;
@@ -997,6 +1022,11 @@ export function createDaemonCatalogMcpCurated(
   const capabilitySetupHandlers =
     createCapabilitySetupRelayHandlers(relayCapabilitySetup);
 
+  const organizationLayer = createOrganizationLayerHandlers(
+    options,
+    DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT,
+    relayCapabilitySetup,
+  );
   const curatedHandlers = createCoreCatalogMcpCuratedHandlers({
     listCurated: () => curatedCatalog.list(),
     refreshCurated: () => curatedCatalog.refresh(),
@@ -1124,6 +1154,8 @@ export function createDaemonCatalogMcpCurated(
             'core.catalog.recommendedConnectors.list'
           ],
         // CAN-9911: the organization capability setup reads.
+        ...CORE_CATALOG_INSTALLED_ITEM_QUERIES,
+        ...CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
         ...CAPABILITY_SETUP_RELAY_QUERY_DEFINITIONS,
       },
       instructions: {
@@ -1138,6 +1170,8 @@ export function createDaemonCatalogMcpCurated(
             'core.catalog.suggestedBots.hide'
           ],
         // CAN-9911: the organization-admin capability setup writes.
+        ...CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
+        ...CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
         ...CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS,
         // CAN-10223: forced removal (custody) and its daemon-only confirm
         // step, under MCP_REMOVAL_GRANT. No credential is cleared here:
@@ -1151,14 +1185,21 @@ export function createDaemonCatalogMcpCurated(
       queries: {
         ...curatedHandlers.queries,
         ...removalHandlers.queries,
+        ...installedItemStatusHandlers(options.installedItemPreferences),
+        ...organizationLayer.queries,
         ...capabilitySetupHandlers.queries,
       },
       instructions: {
         ...curatedHandlers.instructions,
         'core.catalog.suggestedBots.hide': hideSuggestedBot,
+        ...organizationLayer.instructions,
         ...capabilitySetupHandlers.instructions,
         ...removalHandlers.instructions,
         ...removalHandlers.daemonInstructions,
+        ...installedItemSetStatusHandlers({
+          preferences: () => options.installedItemIntent?.(),
+          workspaceContext: options.workspaceContext,
+        }),
       },
       streams: curatedHandlers.streams,
     },

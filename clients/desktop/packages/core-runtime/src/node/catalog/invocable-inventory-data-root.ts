@@ -74,7 +74,8 @@ import {
  * serves `core.catalog.invocableInventory.{load,refresh,resolve}`.
  */
 
-const BUILTIN_APP_PLUGIN_NAME = 'builtin-app-plugin';
+/** The generated Codex capability root standalone selected skills load under. */
+export const BUILTIN_APP_PLUGIN_NAME = 'builtin-app-plugin';
 const LEGACY_CODEX_CHAT_PLUGIN_MARKETPLACE_NAME = 'canopy-chat-plugins';
 const SAFE_COLLECTION_ID = /^[a-f0-9-]+$/;
 
@@ -691,7 +692,12 @@ async function readLocalSkills(
   return results;
 }
 
-function resolveSkillDirForRef(
+/**
+ * A selected skill's folder: the bundled skills for a built-in source, else
+ * `<data>/skills/<source folder>/<skill>` under the platform's source folder
+ * name (`getSkillSourceDirectoryName`), canonical and contained.
+ */
+export function resolveSkillDirForRef(
   dataRoot: string,
   bundledSkillsDir: string | undefined,
   os: NodeJS.Platform,
@@ -753,7 +759,11 @@ function deduplicateName(name: string, used: Map<string, number>): string {
   return count === 0 ? name : `${name}-${count}`;
 }
 
-function codexAggregateSkillInvocationNamesForRefs(
+/**
+ * Each selected standalone skill's generated name in Codex's aggregate
+ * capability root (sanitized, collisions numbered), keyed `source/skill`.
+ */
+export function codexAggregateSkillInvocationNamesForRefs(
   dataRoot: string,
   bundledSkillsDir: string | undefined,
   os: NodeJS.Platform,

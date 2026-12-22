@@ -20,19 +20,26 @@ import {
 } from '../../runtime/errors';
 import type { VaultRepository, VaultFamilyWriter } from '../../vault/contracts';
 import {
+  DAEMON_VAULT_FAMILY_ROWS,
   daemonVaultFamilyRow,
   type DaemonVaultFamily,
   type DaemonVaultFamilyRow,
 } from './families';
+import { legacyCredentialDeletionSlot } from './legacy-credential-deletion';
 import { resolveDaemonVaultFolder } from './paths';
 import { mapVaultKeySlotOutcome } from './repository/key-slot-outcome';
 import {
   openVaultReadRepository,
+  type LegacyDeletionJournal,
   type VaultReadRepository,
 } from './repository/read-repository';
 import { openVaultStore, type VaultStore } from './repository/store';
 import type { MigrationStorage } from './repository/migration-storage';
 import type { VaultFamilyJournal } from './repository/family-custody';
+import type {
+  CopilotPilotInitialization,
+  CopilotPilotState,
+} from './repository/copilot-pilot-state';
 
 export interface DaemonVault {
   /** Trusted composition lifetime; aborts synchronously at disposal. */
@@ -57,6 +64,21 @@ export interface DaemonVault {
    * `journalSlot`, issued once and before the family's writer is used.
    */
   familyJournal(family: DaemonVaultFamily): Promise<VaultFamilyJournal>;
+  /**
+   * Trusted composition only (CAN-10610): the journal of an active owned
+   * row's legacy-file deletion, in its own slot; issued once.
+   */
+  legacyDeletionJournal(
+    family: DaemonVaultFamily,
+  ): Promise<LegacyDeletionJournal>;
+  /**
+   * Trusted composition only (CAN-4513 P9-S1b): the Copilot pilot's
+   * authenticated state, for a composition that selected the sealed import;
+   * issued once. A failed open is not an issue, so it may be retried.
+   */
+  copilotPilotState(
+    mode: CopilotPilotInitialization,
+  ): Promise<CopilotPilotState>;
   /** Trusted composition only; throttled, prompt-free probe when no key is held. */
   probeKeyIfDue(): Promise<void>;
   dispose(): Promise<void>;
@@ -88,6 +110,13 @@ export interface DaemonVaultOptions {
    * own flag.
    */
   readonly selectedFamilies?: readonly DaemonVaultFamily[];
+  /**
+   * Trusted composition only; never an RPC grant or environment switch.
+   * Whether {@link DaemonVault.copilotPilotState} opens the Copilot pilot
+   * state: on only where the compiled sealed-import switch for this OS is on
+   * (CAN-4513 P9-S1b).
+   */
+  readonly copilotPilotSelected?: boolean;
   /** Tests only; production reads within 5 s. */
   readonly readTimeoutMs?: number;
   /**
@@ -109,6 +138,8 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
   const issuedWriters = new Set<string>();
   const issuedMigrationSlots = new Set<string>();
   const issuedJournals = new Set<string>();
+  const issuedDeletionJournals = new Set<string>();
+  let copilotPilotIssued = false;
   let last: VaultStatusGetResult = {
     protection: slots
       ? { state: 'unknown', backend: slots.backend }
@@ -181,7 +212,9 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
     let slotBlock: PlatformKeySlotBlocked | undefined;
     try {
       const folder = resolveDaemonVaultFolder(options.secureDataRoot);
-      // Existing roots also hold Electron secrets; verify without changing their ACLs.
+      // Existing roots also hold Electron secrets: they are verified, and only
+      // a root whose sole failure is its mode is narrowed (below). Their owner
+      // and ACL are never changed.
       let createdRoot = false;
       try {
         await mkdir(options.secureDataRoot, { mode: 0o700 });
@@ -197,14 +230,24 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
         )
           throw error;
       }
-      const permissions = await options.platform.secureFiles.permissions({
-        path: options.secureDataRoot,
-        kind: 'directory',
-        mode: 'owner-only',
-        action: createdRoot ? 'restrict' : 'verify',
-        // `secure-storage/` itself only; the vault's own folders stay strict (CAN-7915).
-        foreignTrustees: 'accept',
-      });
+      const checkRoot = (
+        action: 'restrict' | 'verify',
+      ): ReturnType<PlatformServices['secureFiles']['permissions']> =>
+        options.platform.secureFiles.permissions({
+          path: options.secureDataRoot,
+          kind: 'directory',
+          mode: 'owner-only',
+          action,
+          // `secure-storage/` itself only; the vault's own folders stay strict (CAN-7915).
+          foreignTrustees: 'accept',
+        });
+      let permissions = await checkRoot(createdRoot ? 'restrict' : 'verify');
+      // Electron main creates the root with the default mode when it saves a
+      // sign-in before the vault first opens. Owner, kind and ACL are checked
+      // before the mode, so only the mode is narrowed, as for a created root;
+      // otherwise the vault, and the account custody in it, never opens.
+      if (permissions.state !== 'private' && permissions.cause === 'broad_mode')
+        permissions = await checkRoot('restrict');
       if (permissions.state !== 'private') throw refused();
       lifetime.signal.throwIfAborted();
       await options.platform.secureFiles.syncDirectory(
@@ -390,6 +433,48 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       if (!journal) throw refused();
       issuedJournals.add(family);
       return journal;
+    },
+    legacyDeletionJournal: async (family): Promise<LegacyDeletionJournal> => {
+      const row = daemonVaultFamilyRow(family, options.rows);
+      const slot = legacyCredentialDeletionSlot(family);
+      if (
+        row?.state !== 'active' ||
+        row.custody !== 'owned' ||
+        row.legacy === null ||
+        !composed(row) ||
+        // Never a family's own slot, in the compiled table or the composed one.
+        daemonVaultFamilyRow(slot, DAEMON_VAULT_FAMILY_ROWS) !== null ||
+        daemonVaultFamilyRow(slot, options.rows) !== null ||
+        issuedDeletionJournals.has(family)
+      )
+        throw new CanopyOperationError(
+          vaultError('core.vault.entry.writerRefused', {
+            reason: 'managed_family',
+          }),
+        );
+      const reader = await repository();
+      lifetime.signal.throwIfAborted();
+      if (issuedDeletionJournals.has(family)) throw refused();
+      const journal = reader.openLegacyDeletionJournal(slot);
+      if (!journal) throw refused();
+      issuedDeletionJournals.add(family);
+      return journal;
+    },
+    copilotPilotState: async (mode): Promise<CopilotPilotState> => {
+      // The reserved `copilot-account` row mints no writer through `writer()`;
+      // only the pilot state's own combined transaction writes it.
+      if (options.copilotPilotSelected !== true || copilotPilotIssued)
+        throw new CanopyOperationError(
+          vaultError('core.vault.entry.writerRefused', {
+            reason: 'managed_family',
+          }),
+        );
+      const reader = await repository();
+      lifetime.signal.throwIfAborted();
+      if (copilotPilotIssued) throw refused();
+      const state = reader.openCopilotPilotState(mode);
+      copilotPilotIssued = true;
+      return state;
     },
     probeKeyIfDue: async (): Promise<void> => {
       const reader = await repository();

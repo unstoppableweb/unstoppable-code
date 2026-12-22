@@ -183,6 +183,7 @@ const BotRequestSchema = BotCreateParamsSchema.omit({
   _meta: true,
   showInSidebar: true,
   pinnedToTop: true,
+  ownerScope: true,
 }).extend({
   instructions: z.string().max(BOT_INSTRUCTIONS_MAX_LENGTH).optional(),
 });
@@ -315,7 +316,7 @@ const handoffOf = (task: LegacyTask): Promise<LegacyTaskHandoff> =>
   });
 
 export function useLegacyTaskMigration(
-  /** New Bot is offered in this window, as `useNewBotDialog` reports. */
+  /** New Bot is offered in this window, as `newBotAvailable` reports. */
   available: boolean,
   snapshot: BotsSnapshot,
   options: LegacyTaskMigrationOptions,

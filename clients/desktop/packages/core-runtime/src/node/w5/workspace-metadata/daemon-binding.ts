@@ -1,3 +1,8 @@
+import {
+  createTemporaryProjectCommand,
+  type TemporaryCreate,
+  type TemporaryProjectReads,
+} from './temporary-create';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
@@ -112,6 +117,7 @@ import type {
 import { createWorkspacePrivateMemoryCommand } from './private-memory';
 import {
   createW5PluginDefaultsCommand,
+  createW5RecommendedPluginsCommand,
   createW5PluginMcpAccountCommand,
   type W5PluginMcpAccountHost,
 } from './plugins';
@@ -243,7 +249,9 @@ function isActivitySectionId(value: string): value is string {
 }
 
 /** The desktop index repository's activity-section read rule. */
-function normalizeActivitySectionOrder(value: unknown): string[] | undefined {
+export function normalizeActivitySectionOrder(
+  value: unknown,
+): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const entries: readonly unknown[] = value;
   const normalized = entries.filter(
@@ -258,6 +266,7 @@ function assertValidId(value: unknown, label: string): asserts value is string {
 }
 
 export interface W5DaemonMetadataBindingOptions {
+  readonly temporaryProjects?: TemporaryProjectReads;
   /**
    * The view hosted commits go through: W5e's plain `events.port()`, with no
    * `publishedBy`, since no process ran post-commit work for them.
@@ -346,6 +355,9 @@ export interface W5DaemonMetadataCommands {
   readonly worktreeSettings: W5WorktreeSettingsCommands;
   /** Cowork settings and preset-derived plugin defaults (CAN-9912). */
   readonly coworkSettings: W5CoworkSettingsCommands;
+  readonly selectRecommendedPlugins: ReturnType<
+    typeof createW5RecommendedPluginsCommand
+  >;
   readonly updatePluginDefaults: ReturnType<
     typeof createW5PluginDefaultsCommand
   >;
@@ -503,6 +515,7 @@ export interface W5DaemonMetadataBinding {
     WorktreeListRepository<W5WorktreeSettingsRow>,
     'read' | 'replace'
   >;
+  readonly temporaryCreate?: TemporaryCreate;
   /** A managed Cowork create over this binding, with its own queue (CAN-9912 L6). */
   coworkCreate(request: W5CoworkCreateRequest): Promise<W5CoworkCreated>;
   /** One row's lifecycle decision, under the list's lock (CAN-10303). */
@@ -959,18 +972,7 @@ export function createW5DaemonMetadataBinding(
         },
       );
     } catch (error) {
-      // Nothing is written before the decision, so the key is freed. Past it
-      // the outcome is unknown: the same key replays it or answers recovery.
-      if (!decided || definitelyUnsent(error))
-        throw error instanceof Error
-          ? attempt.confirmEffectsAbsent(error)
-          : error;
-      return refuse(
-        'outcome-unknown',
-        'The create may have finished.',
-        'unknown',
-        error,
-      );
+      return createFailed(error, decided, attempt);
     }
   }
 
@@ -1035,6 +1037,22 @@ export function createW5DaemonMetadataBinding(
       .catch(claimLost);
   }
 
+  const pluginDefaults = {
+    manifest: manifestRepository,
+    storage: commandStorage,
+    ...(options.accountMcpRefs && {
+      accountMcpRefs: options.accountMcpRefs,
+    }),
+    normalizeSelections: (value: unknown): unknown => {
+      if (!options.normalizePluginSelections)
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'Default plugin saves are unavailable on this host.',
+          retry: { kind: 'never' },
+        });
+      return options.normalizePluginSelections(value);
+    },
+  };
   return {
     root,
     store,
@@ -1045,25 +1063,32 @@ export function createW5DaemonMetadataBinding(
     branchRename,
     worktreeList: settingsList,
     coworkCreate: createCowork,
+    ...(options.temporaryProjects && {
+      temporaryCreate: createTemporaryProjectCommand({
+        root,
+        flavor,
+        paths,
+        store,
+        storage,
+        index,
+        manifest: manifestRepository,
+        list: settingsList,
+        reads: options.temporaryProjects,
+        createFailed,
+        isOccupied: occupied,
+        receipts: () => options.getReceiptStore?.(store) ?? store,
+      }),
+    }),
     worktreeRows,
     forCall(principalId, call) {
       return {
         updatePluginDefaults: createW5PluginDefaultsCommand({
           ...commandHost(principalId, call),
-          manifest: manifestRepository,
-          storage: commandStorage,
-          ...(options.accountMcpRefs && {
-            accountMcpRefs: options.accountMcpRefs,
-          }),
-          normalizeSelections: (value) => {
-            if (!options.normalizePluginSelections)
-              throw new CanopyOperationError({
-                kind: 'capability_unavailable',
-                message: 'Default plugin saves are unavailable on this host.',
-                retry: { kind: 'never' },
-              });
-            return options.normalizePluginSelections(value);
-          },
+          ...pluginDefaults,
+        }),
+        selectRecommendedPlugins: createW5RecommendedPluginsCommand({
+          ...commandHost(principalId, call),
+          ...pluginDefaults,
         }),
         addPluginMcpAccount: createW5PluginMcpAccountCommand({
           ...commandHost(principalId, call),
@@ -1278,6 +1303,23 @@ const definitelyUnsent = (error: unknown): boolean =>
   error instanceof W5RevisionConflictError ||
   (error instanceof W5CommitLogHostError &&
     error.unavailableCause !== undefined);
+function createFailed(
+  error: unknown,
+  decided: boolean,
+  attempt: W5KeyedAttempt,
+): never {
+  // Nothing is written before the decision, so the key is freed. Past it
+  // the outcome is unknown: the same key replays it or answers recovery.
+  if (!decided || definitelyUnsent(error))
+    throw error instanceof Error ? attempt.confirmEffectsAbsent(error) : error;
+  return refuse(
+    'outcome-unknown',
+    'The create may have finished.',
+    'unknown',
+    error,
+  );
+}
+
 const admitIndex = (authority: string): void => {
   if (authority !== 'ok' && authority !== 'absent')
     refuse('index-unavailable', 'The workspace index is unavailable', 'index');

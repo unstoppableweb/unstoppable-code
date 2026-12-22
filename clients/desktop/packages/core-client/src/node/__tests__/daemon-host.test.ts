@@ -616,7 +616,7 @@ describe('daemon host', () => {
                 USERPROFILE: root,
                 APPDATA: root,
               }
-            : { HOME: root }),
+            : { HOME: root, USER: 'tester', LOGNAME: 'tester' }),
           ...testCase.overrides,
           SENTINEL_SECRET: 'must-not-leak',
         },
@@ -642,6 +642,12 @@ describe('daemon host', () => {
             testCase.expected,
           );
         }
+        // CAN-10794: Claude Code's macOS Keychain account is $USER.
+        if (!windows)
+          expect(environment).toMatchObject({
+            USER: 'tester',
+            LOGNAME: 'tester',
+          });
         expect(environment).not.toHaveProperty('SENTINEL_SECRET');
       } finally {
         await claudeSupervisor.terminateDaemon(claudeChild, signal);
@@ -705,6 +711,62 @@ describe('daemon host', () => {
         expect(environment).not.toHaveProperty('SENTINEL_SECRET');
       } finally {
         await storeSupervisor.terminateDaemon(storeChild, signal);
+      }
+    }
+
+    // CAN-9912: development Claude overrides reach the daemon only in dev,
+    // only as absolute paths, and never as a bare CLAUDE_BINARY_PATH. Every
+    // <BRAND>_CLAUDE_BINARY_PATH passes; the daemon applies its brand order.
+    const overrideOut = join(root, 'claude-override-env.json');
+    const absoluteClaude = resolve(root, 'bin', 'claude');
+    for (const runtimeMode of ['dev', 'prod'] as const) {
+      const { supervisor: overrideSupervisor } = host({
+        runtimeMode,
+        environmentSource: {
+          ...(windows
+            ? {
+                SystemRoot: process.env.SystemRoot,
+                USERPROFILE: root,
+                APPDATA: root,
+              }
+            : { HOME: root }),
+          CANOPY_CLAUDE_BINARY_PATH: absoluteClaude,
+          OTHER_BRAND_CLAUDE_BINARY_PATH: absoluteClaude,
+          UNSTOPPABLE_CODE_CLAUDE_BINARY_PATH: 'relative/claude',
+          CLAUDE_BINARY_PATH: absoluteClaude,
+          CLAUDE_CODE_EXECUTABLE: absoluteClaude,
+          SENTINEL_SECRET: 'must-not-leak',
+        },
+      }).ports;
+      const overrideChild = await overrideSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, overrideOut],
+        signal,
+      });
+      try {
+        await expect(overrideChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(overrideOut, 'utf8'),
+        );
+        for (const key of [
+          'CANOPY_CLAUDE_BINARY_PATH',
+          'OTHER_BRAND_CLAUDE_BINARY_PATH',
+          'CLAUDE_CODE_EXECUTABLE',
+        ]) {
+          if (runtimeMode === 'dev')
+            expect(environment).toHaveProperty(key, absoluteClaude);
+          else expect(environment).not.toHaveProperty(key);
+        }
+        expect(environment).not.toHaveProperty(
+          'UNSTOPPABLE_CODE_CLAUDE_BINARY_PATH',
+        );
+        expect(environment).not.toHaveProperty('CLAUDE_BINARY_PATH');
+        expect(environment).not.toHaveProperty('SENTINEL_SECRET');
+      } finally {
+        await overrideSupervisor.terminateDaemon(overrideChild, signal);
       }
     }
 

@@ -757,6 +757,11 @@ export function createDaemonPullRequestReads(options: {
 }): {
   readonly module: RuntimeModule;
   readonly prTrackingReader: PrTrackingReader;
+  hasPrBranchHistory(
+    repoPath: string,
+    branchName: string,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   clearCaches(): void;
   shutdown(): void;
 } {
@@ -837,30 +842,92 @@ export function createDaemonPullRequestReads(options: {
   // CAN-9912 S2c: the poller's reader, scoped as `verifyCredential` checks
   // (`gh` while no PAT, else the derived `pr-tracking` hash; none: refused).
   const poll = 'core.pullRequest.poller.poll' as const;
+  const resolvePollerScope = async (): Promise<{
+    readonly githubCliScope?: string;
+    readonly credentialScope?: string;
+  }> =>
+    fallback && (await options.credentialEpoch()) === null
+      ? {
+          githubCliScope: await resolveGitHubCliScope(
+            fallback,
+            poll,
+            options.vaultProtection,
+          ),
+        }
+      : {
+          credentialScope:
+            (await resolveGitHubDerivedCredentialScope({
+              leases: options.leases,
+              operation: poll,
+              purpose: 'pr-tracking',
+              githubCli: false,
+              credentialEpoch: options.credentialEpoch,
+            })) ?? undefined,
+        };
   const prTrackingReader = createPrTrackingReader({
     broker,
-    resolveScope: async () =>
-      fallback && (await options.credentialEpoch()) === null
-        ? {
-            githubCliScope: await resolveGitHubCliScope(
-              fallback,
-              poll,
-              options.vaultProtection,
-            ),
-          }
-        : {
-            credentialScope:
-              (await resolveGitHubDerivedCredentialScope({
-                leases: options.leases,
-                operation: poll,
-                purpose: 'pr-tracking',
-                githubCli: false,
-                credentialEpoch: options.credentialEpoch,
-              })) ?? undefined,
-          },
+    resolveScope: resolvePollerScope,
   });
+  const encodePrHistoryQuery = (value: string): string =>
+    encodeURIComponent(value).replace(
+      /[!'()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+  const hasPrBranchHistory = async (
+    repoPath: string,
+    branchName: string,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    if (signal.aborted) throw signal.reason ?? new Error('Cancelled');
+    let originUrl: string;
+    try {
+      originUrl = await options.readOriginUrl(repoPath);
+    } catch {
+      return false;
+    }
+    const remote = githubRepositoryOfRemote(originUrl);
+    if (!remote) return false;
+    const head = encodePrHistoryQuery(`${remote.owner}:${branchName}`);
+    const path = `/repos/${remote.owner}/${remote.repo}/pulls?head=${head}&state=all&per_page=1`;
+    try {
+      const scope = await resolvePollerScope();
+      if (signal.aborted) throw signal.reason ?? new Error('Cancelled');
+      const result = await broker.dispatch(
+        poll,
+        () =>
+          broker.current().execute(
+            async (client) => {
+              const response = await client.send({ method: 'GET', path });
+              const data = Array.isArray(response.data) ? response.data : [];
+              return {
+                status: response.status,
+                headers: response.headers,
+                data,
+              };
+            },
+            {
+              priority: 'background',
+              operation: 'read',
+              idempotency: 'safe',
+              timeoutMs: 15_000,
+              caller: 'daemon-branch-naming-pr-history',
+              signal,
+              resourceKey: path,
+              conditional: true,
+              isCachedData: (value): value is unknown[] => Array.isArray(value),
+            },
+          ),
+        scope,
+      );
+      return Array.isArray(result.data) && result.data.length > 0;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return false;
+    }
+  };
   return {
     prTrackingReader,
+    hasPrBranchHistory,
     module: {
       ...pullRequests,
       definitions: {

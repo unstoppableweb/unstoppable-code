@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { AccountMcpConnection } from '../../../mcp-servers';
 
 import {
   CanopyQueryRequestMetadataSchema,
@@ -64,7 +65,7 @@ export const McpAccountSecretSlotSchema = z
 
 /**
  * Copy a server this desktop already has (CAN-6176 D15). The renderer names
- * the slots the person agreed to copy; main resolves their values from the
+ * the slots the person agreed to copy. The daemon resolves their values from the
  * desktop's own secret store, and only toward the server's own origin.
  */
 export const McpAccountFromDeviceServerSchema = z.strictObject({
@@ -205,6 +206,29 @@ export type McpAccountConnectParams = z.output<
   typeof McpAccountConnectParamsSchema
 >;
 
+/**
+ * What a keyed retry is compared on: the request with every secret value
+ * left out, so no secret, nor a hash of one, is kept for replay (D33).
+ */
+export function mcpAccountConnectFingerprint(
+  params: McpAccountConnectParams,
+): unknown {
+  const { _meta, headers, bearerToken, oauthClient, ...rest } = params;
+  void _meta;
+  return {
+    ...rest,
+    headerNames: headers === undefined ? null : Object.keys(headers).sort(),
+    bearerToken: bearerToken !== undefined,
+    oauthClient:
+      oauthClient === undefined
+        ? null
+        : {
+            clientId: oauthClient.clientId,
+            clientSecret: oauthClient.clientSecret !== undefined,
+          },
+  };
+}
+
 export const MCP_ACCOUNT_CONNECTION_STATES = [
   'pending',
   'connected',
@@ -220,6 +244,31 @@ export const McpAccountConnectionSummarySchema = z.strictObject({
   version: z.number().int().min(0).optional(),
   hasStoredHeaders: z.boolean().optional(),
 });
+
+const STATES = {
+  PENDING: 'pending',
+  CONNECTED: 'connected',
+  REAUTH_REQUIRED: 'reauthRequired',
+  DISCONNECTED: 'disconnected',
+} as const;
+
+export function mcpAccountConnectionSummary(
+  connection: Pick<
+    AccountMcpConnection,
+    'id' | 'serverKey' | 'status' | 'hasExtraHeaders'
+  >,
+): { connection: z.output<typeof McpAccountConnectionSummarySchema> } {
+  return {
+    connection: {
+      connectionId: connection.id,
+      serverKey: connection.serverKey,
+      state: STATES[connection.status],
+      ...(connection.hasExtraHeaders === undefined
+        ? {}
+        : { hasStoredHeaders: connection.hasExtraHeaders }),
+    },
+  };
+}
 
 /** The connection, or the sign-in the desktop opened for an OAuth server (D16). */
 export const McpAccountConnectResultSchema = z.union([
@@ -246,7 +295,7 @@ export const CORE_INTEGRATION_MCP_ACCOUNT_CONNECT_CODES = [
   'core.integration.mcpAccount.consentDeclined',
 ] as const;
 
-/** Served by the desktop dispatcher only; kept out of the composed registries. */
+/** Renderer contract. Only the trusted desktop can supply the daemon endpoint pin. */
 export const CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.integration.mcpAccount.connect': defineCanopyInstruction({

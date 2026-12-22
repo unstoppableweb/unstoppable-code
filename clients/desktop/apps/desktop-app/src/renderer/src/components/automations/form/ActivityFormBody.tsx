@@ -145,10 +145,11 @@ import {
   automationFormActionCategory,
   automationFormChatRunMode,
   automationFormChatTarget,
-  automationFormCustomBotId,
   actionTypeTakesPipelineDependencies,
   automationFormSidebarGroupScope,
   automationSharedWritesTooMany,
+  botRunInModes,
+  botTargetRunMode,
   buildAction,
   clearedPipelineSelection,
   displayedPipelineRunIn,
@@ -273,6 +274,12 @@ interface WorkspaceActionModeControlProps {
 }
 
 const RUNS_ON_THIS_COMPUTER: ScheduleRunsIn = { kind: 'local' };
+
+/** A project's Run in choices; a Bot's come from `botRunInModes`. */
+const WORKSPACE_RUN_IN_MODES: readonly AutomationChatRunMode[] = [
+  'new_chat',
+  'existing_chat',
+];
 
 /** A repeating schedule's times: every quarter hour, plus the one it has. */
 function botScheduleTimeOptions(keep: string): SelectOption[] {
@@ -748,8 +755,6 @@ export function ActivityFormBody({
   const isAppAdvisorTarget = actionCategory === 'app_advisor';
   // BOTS-15: with Bots on, the Orchestrator target is any Bot.
   const botsOn = useSharedBotsSnapshot().status === 'ready';
-  // A custom Bot starts a new task each run: no Run in choice.
-  const customBotId = automationFormCustomBotId(state);
   // The picker's scope: App Advisor Work Entries, or the selected project.
   const chatTargetWorkspaceId = isAppAdvisorTarget
     ? APP_ADVISOR_PROJECT_ID
@@ -884,7 +889,7 @@ export function ActivityFormBody({
       onChange(
         applyAppAdvisorActionCategorySelection(
           state,
-          chatRunMode ?? 'new_chat',
+          botTargetRunMode(botsOn, chatRunMode),
         ),
       );
       return;
@@ -969,16 +974,13 @@ export function ActivityFormBody({
       <SegmentedControl
         label="Run in"
         value={chatRunMode}
-        options={[
-          {
-            label: getAutomationChatRunModeLabel('new_chat'),
-            value: 'new_chat',
-          },
-          {
-            label: getAutomationChatRunModeLabel('existing_chat'),
-            value: 'existing_chat',
-          },
-        ]}
+        options={(isAppAdvisorTarget
+          ? botRunInModes(botsOn, state)
+          : WORKSPACE_RUN_IN_MODES
+        ).map((mode) => ({
+          label: getAutomationChatRunModeLabel(mode),
+          value: mode,
+        }))}
         onChange={handleChatRunModeChange}
         testId="automations-form-run-in"
       />
@@ -1672,9 +1674,7 @@ export function ActivityFormBody({
                     onPick={handleBotChange}
                   />
                 )}
-                {isAppAdvisorTarget &&
-                  customBotId === undefined &&
-                  runInControls}
+                {isAppAdvisorTarget && runInControls}
                 {actionCategory === 'workspace' && (
                   <>
                     <Field label="Project">

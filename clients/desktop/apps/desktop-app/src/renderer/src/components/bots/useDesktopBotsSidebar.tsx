@@ -20,15 +20,18 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/shallow';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   deriveBotsSection,
+  needsBotScopeChoice,
+  newBotAvailable,
   useBotsSidebarActions,
-  useNewBotDialog,
   useSharedBotsSnapshot,
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
@@ -42,10 +45,11 @@ import {
 import { isBotLive } from '@canopy/protocol/bot-liveness';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
+  BOT_PAUSE_COPY,
   BotsSidebarSection,
+  HideBotDialog,
   MigrateToBotDialog,
   NEW_BOT_COPY,
-  NewBotDialog,
   type BotOpenOrigin,
   type BotRowStatus,
   type BotsMenuProject,
@@ -63,6 +67,9 @@ import {
 } from '@/stores/sidebarSectionsStore';
 import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import { openBotFromSidebar } from './openBot';
+import { useDesktopBotsScope } from './useDesktopBotsScope';
+import { useBotScopeMove } from './useBotScopeMove';
+import { DesktopChooseBotScopeDialog } from './DesktopChooseBotScopeDialog';
 import { LegacyTaskMigrationPendingEntries } from './LegacyTaskMigrationPendingEntries';
 import { useLegacyTaskMigration } from './useLegacyTaskMigration';
 import { useShownCustomBot } from './useBotWorkspace';
@@ -81,9 +88,9 @@ import { useSeenBotChatRead } from '@/lib/bots/shown-bot-read';
 import { useCustomBotsSavedUnreadTracked } from '@/lib/bots/bot-chats-tracked';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import { useBotUpdatesStore } from '@/stores/botUpdatesStore';
+import { useBotPauseStore } from '@/stores/botPauseStore';
 import { BotShareDialogHost } from './share/BotShareDialogHost';
-import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
-import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
+import { DesktopBotHoverPreview } from './DesktopBotHoverPreview';
 import {
   leaveNewBotSetup,
   startNewBotDraft,
@@ -188,10 +195,19 @@ export function useDesktopBotsSidebar(
   input: DesktopBotsSidebarInput,
 ): DesktopBotsSidebar {
   const visible = useBotsSectionVisible();
-  const snapshot = useSharedBotsSnapshot();
+  // CAN-10683: each Bot listed only in its scope, with its pins read there;
+  // the pinned rows and their menus read the same scoped snapshot.
+  const raw = useSharedBotsSnapshot();
+  const botsScope = useDesktopBotsScope(raw);
+  const { snapshot, filter: scope, pinProjectsFor } = botsScope;
   const collapsed = useDesktopSidebarSections(
     (s) => s.rendered.collapsed[sidebarSectionCollapseKey('bots')] === true,
   );
+  // The order the person dragged the Bots into (CAN-10632).
+  const botOrder = useDesktopSidebarSections((s) => s.rendered.botOrder);
+  const onReorderBots = useCallback((order: readonly string[]): void => {
+    void desktopSidebarSectionsStore.setBotOrder(order);
+  }, []);
   const client = useOptionalCanopyClient();
   const [writeFailure, setWriteFailure] =
     useState<BotsWriteFailureReason | null>(null);
@@ -207,7 +223,7 @@ export function useDesktopBotsSidebar(
     },
     [onOpenBotsList],
   );
-  const actions = useBotsSidebarActions(
+  const placementActions = useBotsSidebarActions(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
     {
@@ -216,6 +232,59 @@ export function useDesktopBotsSidebar(
       onArchive,
     },
   );
+  // CAN-10682: Hide from sidebar on a custom Bot asks whether to pause its
+  // routines and triggers too. The pause runs first; the Bot is hidden only
+  // once it went through. Remote windows keep the plain hide.
+  const [hiding, setHiding] = useState<{
+    readonly bot: BotRecord;
+    readonly busy: boolean;
+    readonly error: string | null;
+  } | null>(null);
+  const pausable = !isRemoteWindow();
+  const actions = useMemo(
+    (): BotsSidebarActions =>
+      pausable
+        ? {
+            ...placementActions,
+            hideFromSidebar: (bot: BotRecord): void => {
+              if (bot.kind === 'default') placementActions.hideFromSidebar(bot);
+              else setHiding({ bot, busy: false, error: null });
+            },
+          }
+        : placementActions,
+    [pausable, placementActions],
+  );
+  const onHideConfirmed = useCallback(
+    (pause: boolean): void => {
+      if (hiding === null || hiding.busy) return;
+      const { bot } = hiding;
+      if (!pause) {
+        placementActions.hideFromSidebar(bot);
+        setHiding(null);
+        return;
+      }
+      setHiding({ bot, busy: true, error: null });
+      useBotPauseStore
+        .getState()
+        .setPaused(bot.botId, true)
+        .then(() => {
+          // The record as it is now: the Bot may have changed meanwhile.
+          const current =
+            snapshot.status === 'ready'
+              ? snapshot.bots.find((one) => one.botId === bot.botId)
+              : undefined;
+          placementActions.hideFromSidebar(current ?? bot);
+          setHiding(null);
+        })
+        .catch((failure: unknown) => {
+          // Not hidden: the Bot stays in the sidebar and the dialog says so.
+          reportClientAppError(failure);
+          setHiding({ bot, busy: false, error: BOT_PAUSE_COPY.pauseFailed });
+        });
+    },
+    [hiding, placementActions, snapshot],
+  );
+  const pausedBots = useBotPauseStore((s) => s.paused);
   const dismissWriteFailure = useCallback(
     (): void => setWriteFailure(null),
     [],
@@ -305,6 +374,9 @@ export function useDesktopBotsSidebar(
   useEffect(() => {
     if (visible) useBotUpdatesStore.getState().checkAllOnce();
   }, [visible]);
+  useEffect(() => {
+    if (visible && pausable) useBotPauseStore.getState().load();
+  }, [visible, pausable]);
   const statusFor = useCallback(
     (botId: string): BotRowStatus => {
       let status =
@@ -313,9 +385,10 @@ export function useDesktopBotsSidebar(
           : (customStatuses.get(botId) ?? NO_STATUS);
       if (updates[botId]?.status === 'available')
         status = { ...status, updateAvailable: true };
+      if (pausedBots.has(botId)) status = { ...status, paused: true };
       return botId === openingBotId ? { ...status, opening: true } : status;
     },
-    [customStatuses, defaultStatus, openingBotId, updates],
+    [customStatuses, defaultStatus, openingBotId, pausedBots, updates],
   );
   const onOpenBot = useCallback(
     (botId: string, origin?: BotOpenOrigin): void => {
@@ -340,6 +413,39 @@ export function useDesktopBotsSidebar(
     },
     [onOpenAppAdvisor],
   );
+  // CAN-10684 rule J: a click on a Bot nothing places, for a person with an
+  // organization, first asks where it belongs. Confirm moves it there
+  // through main, switches the window when it differs and then opens it;
+  // Cancel changes nothing and opens nothing.
+  const [choosing, setChoosing] = useState<{
+    readonly bot: BotRecord;
+    readonly origin: BotOpenOrigin | undefined;
+  } | null>(null);
+  const choosingRef = useRef(choosing);
+  useEffect(() => {
+    choosingRef.current = choosing;
+  }, [choosing]);
+  const moveBot = useBotScopeMove(
+    client?.capabilities.bots === true ? client.bots : undefined,
+  );
+  const onOpenBotRow = useCallback(
+    (botId: string, origin?: BotOpenOrigin): void => {
+      const bot =
+        raw.status === 'ready'
+          ? raw.bots.find((candidate) => candidate.botId === botId)
+          : undefined;
+      if (
+        bot !== undefined &&
+        moveBot !== null &&
+        needsBotScopeChoice(botsScope.viewOf(bot), botsScope)
+      ) {
+        setChoosing({ bot, origin });
+        return;
+      }
+      onOpenBot(botId, origin);
+    },
+    [botsScope, moveBot, onOpenBot, raw],
+  );
   // A row's cog and its menu's Settings open the same settings as the Bot
   // page header's gear (CAN-7405), on the docked page. Main refuses a Bot
   // archived or deleted since the row rendered.
@@ -353,16 +459,11 @@ export function useDesktopBotsSidebar(
   const onShareBot = useCallback((botId: string): void => {
     useBotShareDialogStore.getState().open(botId);
   }, []);
-  const templates = useDesktopNewBotTemplates();
-  const newBot = useNewBotDialog(
+  const canCreate = newBotAvailable(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
-    {
-      onCreated: (bot) => onOpenBot(bot.botId),
-      onCreatedFromTemplate: templates.onCreatedFromTemplate,
-    },
   );
-  const migration = useLegacyTaskMigration(newBot.available, snapshot, {
+  const migration = useLegacyTaskMigration(canCreate, snapshot, {
     onMigrated: (botId) => onOpenBot(botId),
     onSettled: refreshAppAdvisorSidebarEntries,
     listRevision: useAppAdvisorEntryListRevision(),
@@ -383,8 +484,7 @@ export function useDesktopBotsSidebar(
     visible && !isRemoteWindow(),
     snapshot,
   );
-  // + opens the conversational New Bot setup (CAN-10617). The dialog stays
-  // mounted, opened by nothing, until CAN-10611's B7 removes it.
+  // + opens the conversational New Bot setup (CAN-10617).
   const onNewBot = useCallback((): void => startNewBotDraft(), []);
   const draftRow = useMemo(
     () =>
@@ -416,6 +516,12 @@ export function useDesktopBotsSidebar(
       ) : null,
     [pendingMigrations, resumeMigration],
   );
+  const renderHoverPreview = useCallback(
+    (bot: BotRecord, status: BotRowStatus | undefined): ReactNode => (
+      <DesktopBotHoverPreview bot={bot} status={status} />
+    ),
+    [],
+  );
   const section = visible ? (
     <>
       <BotsSidebarSection
@@ -423,28 +529,57 @@ export function useDesktopBotsSidebar(
         collapsed={collapsed}
         onCollapsedChange={onCollapsedChange}
         selectedBotId={selectedPinnedProjectId === null ? selectedBotId : null}
-        onOpenBot={onOpenBot}
+        onOpenBot={onOpenBotRow}
         onOpenBotsList={onOpenBotsList}
         onOpenBotSettings={onOpenBotSettings}
         {...(draftRow === undefined ? {} : { draftRow })}
         {...(setupBotId === null ? {} : { firstBotId: setupBotId })}
         onShareBot={onShareBot}
         statusFor={statusFor}
+        renderHoverPreview={renderHoverPreview}
         renderBotNotices={renderBotNotices}
         actions={actions}
         projects={projects}
+        projectsFor={pinProjectsFor}
+        {...(scope === undefined ? {} : { scope })}
         writeFailure={writeFailure}
         onDismissWriteFailure={dismissWriteFailure}
-        {...(newBot.available ? { onNewBot } : {})}
+        {...(canCreate ? { onNewBot } : {})}
         {...(suggestions === undefined ? {} : { suggestions })}
-      />
-      <NewBotDialog
-        dialog={newBot}
-        projects={projects}
-        generateAvatar={generateDesktopBotAvatar}
-        showSuggestedTriggers={templates.showSuggestedTriggers}
+        botOrder={botOrder}
+        onReorderBots={onReorderBots}
       />
       <BotShareDialogHost />
+      {hiding === null ? null : (
+        <HideBotDialog
+          botName={hiding.bot.name}
+          busy={hiding.busy}
+          error={hiding.error}
+          onConfirm={onHideConfirmed}
+          onClose={(): void => {
+            // A pause under way finishes, then hides; it isn't cancelled.
+            if (!hiding.busy) setHiding(null);
+          }}
+        />
+      )}
+      {choosing === null || moveBot === null ? null : (
+        <DesktopChooseBotScopeDialog
+          bot={choosing.bot}
+          scope={botsScope}
+          onConfirm={async (target): Promise<boolean> => {
+            const { bot, origin } = choosing;
+            const ok = await moveBot(bot, target);
+            // The dialog can't close while the move runs, so it still
+            // asks about this Bot; check anyway before opening it.
+            if (ok && choosingRef.current?.bot.botId === bot.botId) {
+              setChoosing(null);
+              onOpenBot(bot.botId, origin);
+            }
+            return ok;
+          }}
+          onClose={(): void => setChoosing(null)}
+        />
+      )}
       <MigrateToBotDialog dialog={migration} projects={projects} />
     </>
   ) : null;
@@ -454,7 +589,7 @@ export function useDesktopBotsSidebar(
     snapshot,
     selectedBotId,
     selectedPinnedProjectId,
-    onOpenBot,
+    onOpenBot: onOpenBotRow,
     onOpenBotSettings,
     statusFor,
     actions,

@@ -26,13 +26,21 @@ import {
   readAuditTranscriptOnDaemon,
   routeObservabilityReadsOnDaemon,
 } from './daemon-observability-read-route';
+import {
+  isAuditEventsOutage,
+  openAuditEventsOnDaemon,
+  selectDaemonAuditEvents,
+} from './daemon-observability-audit-events-route';
 
 /*
  * Registers `core.observability.*` (CAN-4137) over the observability service
  * Electron main hosts, which is the single writer of the audit and usage
  * stores (CAN-4136, CAN-5078). Every client reads the same records through the
  * dispatcher. The service loads on the first call, never when the runtime is
- * built, and one audit journal serves every stream.
+ * built. The audit events stream is core-daemon's (CAN-9905): main publishes
+ * its changes there and forwards the daemon's stream, keeping workflow scope
+ * isolation and owner-bound cursors here; while the daemon can't serve it,
+ * main's one in-process audit journal does.
  */
 
 type ReadModelResolver = () => Promise<ObservabilityReadModel>;
@@ -140,10 +148,28 @@ type AuditEventsSink = Parameters<
 >[2];
 type AuditEventsItem = Parameters<AuditEventsSink['emitAt']>[1];
 
-function visibleAuditEventsItem(item: AuditEventsItem): AuditEventsItem {
-  return item.kind === 'entries'
-    ? { ...item, entries: withoutHiddenWorkflowEntries(item.entries) }
-    : item;
+/**
+ * One audit events item without the workflow rows the selected owner may not
+ * see. Overviews are filtered too: core-daemon's holds every row main
+ * published (CAN-9905); main's own journal already reads a filtered one.
+ */
+export function visibleAuditEventsItem(item: AuditEventsItem): AuditEventsItem {
+  switch (item.kind) {
+    case 'entries':
+      return { ...item, entries: withoutHiddenWorkflowEntries(item.entries) };
+    case 'overview':
+      return {
+        ...item,
+        overview: {
+          ...item.overview,
+          recentEntries: withoutHiddenWorkflowEntries(
+            item.overview.recentEntries,
+          ),
+        },
+      };
+    case 'retention':
+      return item;
+  }
 }
 
 const OWNER_EPOCH = '~owner:';
@@ -318,21 +344,39 @@ export function createCoreObservabilityAdapter(
     },
     streams: {
       'core.observability.audit.events': async (params, context, sink) => {
+        const owner = selectedWorkflowOwnerKeyNow();
+        const cursor = params.cursor ?? null;
+        const resumed = cursor === null ? null : journalCursor(cursor, owner);
+        if (cursor !== null && resumed === null)
+          throw new CanopyOperationError(AUDIT_SNAPSHOT_REQUIRED);
+        const journalParams = { ...params, cursor: resumed };
+        const visible = withVisibleAuditEvents(sink, owner);
+        if (
+          readModel === loadObservabilityReadModel &&
+          selectDaemonAuditEvents()
+        ) {
+          const { getObservabilityService } = await import('../observability');
+          const service = getObservabilityService();
+          // The daemon holds the rows main published, so their owners are
+          // looked up from main's own overview before it is filtered.
+          await resolveWorkflowScopeOwners(
+            service.loadAuditOverview().recentEntries,
+          );
+          try {
+            return await openAuditEventsOnDaemon(
+              service,
+              journalParams,
+              visible,
+              (item) => service.projectFeedItem(item),
+            );
+          } catch (error) {
+            if (!isAuditEventsOutage(error)) throw error;
+          }
+        }
         const stream = (await resolveWithOverviewOwners()).streams[
           'core.observability.audit.events'
         ];
-        const owner = selectedWorkflowOwnerKeyNow();
-        const cursor = params.cursor ?? null;
-        if (cursor === null)
-          return stream(params, context, withVisibleAuditEvents(sink, owner));
-        const resumed = journalCursor(cursor, owner);
-        if (resumed === null)
-          throw new CanopyOperationError(AUDIT_SNAPSHOT_REQUIRED);
-        return stream(
-          { ...params, cursor: resumed },
-          context,
-          withVisibleAuditEvents(sink, owner),
-        );
+        return stream(journalParams, context, visible);
       },
     },
   };

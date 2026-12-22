@@ -174,7 +174,7 @@ export async function readBotApprovalNow(
   let context: WorkspaceContext | null = null;
   let accountId: string | null = null;
   try {
-    context = await deps.readContext();
+    context = await deps.readContext(botId);
     accountId = await deps.readAccountId();
   } catch {
     context = null;

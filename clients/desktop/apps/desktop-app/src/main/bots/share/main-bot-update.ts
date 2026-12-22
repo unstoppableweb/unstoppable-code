@@ -30,8 +30,8 @@ import {
 import { PERSON_WORKFLOW_ACTOR } from '@canopy/protocol/pipelines';
 import { firesLocally } from '../../automations/cloud-schedules';
 import {
-  isPipelineLocalMetadataReadable,
-  readPipelineLocalMetadata,
+  readUserPipelineMetadata,
+  readUserPipelineMetadataEntries,
   type PipelineLocalMetadata,
 } from '../../pipelines/pipeline-local-metadata-store';
 import { withPipelineScheduleGuard } from '../../pipelines/pipeline-schedule-guard';
@@ -195,14 +195,12 @@ function textHash(text: string): string {
 }
 
 /** What this computer records for a user workflow; throws when unreadable. */
-function workflowMetadata(pipelineId: string): PipelineLocalMetadata {
-  if (!isPipelineLocalMetadataReadable())
-    throw new Error('Workflow owners are unreadable.');
-  return readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: pipelineId,
-  });
+async function workflowMetadata(
+  pipelineId: string,
+): Promise<PipelineLocalMetadata> {
+  const metadata = await readUserPipelineMetadata(pipelineId, 'ownership');
+  if (!metadata) throw new Error('Workflow owners are unreadable.');
+  return metadata;
 }
 
 /** W5: whether `pipelineId` is stored with the text hashing to `hash`. */
@@ -263,7 +261,13 @@ function isParked(activity: ScheduledActivity): boolean {
 async function listCopyWorkflows(botId: BotId): Promise<CopyRoutine[]> {
   const { getAutomationsService } = await import('../../automations/service');
   const routines: CopyRoutine[] = [];
-  for (const activity of await getAutomationsService().allActivities()) {
+  const activities = await getAutomationsService().allActivities();
+  const entries = await readUserPipelineMetadataEntries(
+    activities.flatMap((activity) => copyWorkflowId(botId, activity) ?? []),
+    'ownership',
+  );
+  if (!entries) throw new Error('Workflow owners are unreadable.');
+  for (const activity of activities) {
     const pipelineId = copyWorkflowId(botId, activity);
     if (pipelineId === undefined || activity.sharedBotImport === undefined)
       continue;
@@ -281,7 +285,7 @@ async function listCopyWorkflows(botId: BotId): Promise<CopyRoutine[]> {
         workflow: {
           contentHash:
             stored.kind === 'stored' ? textHash(stored.rawContent) : null,
-          owner: workflowMetadata(pipelineId).owner,
+          owner: entries.get(pipelineId)?.owner,
         },
       },
     });
@@ -374,7 +378,7 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
       const hash = textHash(stored.rawContent);
       if (stored.kind === 'unlisted')
         return removeUnlistedStoredPipelineDocument(pipelineId, hash).ok;
-      const metadata = workflowMetadata(pipelineId);
+      const metadata = await workflowMetadata(pipelineId);
       const activities = await getAutomationsService().allActivities();
       const isLeftover =
         writtenHashes.includes(hash) &&
@@ -396,18 +400,17 @@ const workflowDependencies: SharedBotWorkflowApplyDependencies = {
     installSharedBotWorkflowRoutine(botId, importKey, routine, {
       ...sharedWorkflowStores,
       // W5: as stored, so a document that doesn't parse is the person's too.
-      readPipeline: (pipelineId) => {
+      readPipeline: async (pipelineId) => {
+        const metadata = await workflowMetadata(pipelineId);
         const stored = inspectStoredPipelineDocument(pipelineId);
         if (stored.kind === 'unreadable')
-          return Promise.reject(new Error('A shared workflow is unreadable.'));
-        return Promise.resolve(
-          stored.kind === 'stored'
-            ? {
-                rawContent: stored.rawContent,
-                owner: workflowMetadata(pipelineId).owner,
-              }
-            : null,
-        );
+          throw new Error('A shared workflow is unreadable.');
+        return stored.kind === 'stored'
+          ? {
+              rawContent: stored.rawContent,
+              owner: metadata.owner,
+            }
+          : null;
       },
       // W13: a schedule may still name a workflow deleted under it.
       savePipeline: async (write) => {

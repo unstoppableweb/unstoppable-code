@@ -4,14 +4,20 @@ import {
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
 import { pruneLiveShareLayout } from '@canopy/protocol/live-share';
+import {
+  LIVE_SHARE_EARLIER_VIEWER,
+  type LiveShareViewerSessionFeatures,
+} from './comment-forwarding';
 
 /*
  * The owner's layout as the relay transport passes it to one viewer
  * (CAN-10565). Core-daemon keeps only what live share serves; this drops
  * what only the chat host knows: chat tabs the share doesn't show this
- * viewer (the admitted `core.liveShareTranscript.chats.list`, served in
- * process until CAN-10172), as viewers' messages do. A group left empty
- * goes with them.
+ * viewer (the admitted `core.liveShareTranscript.chats.list`, on core-daemon
+ * where it hosts the chats), as viewers' messages do. A group left empty
+ * goes with them. The entry's context row (CAN-10739) goes only to a
+ * session whose hello asked for it: an earlier viewer's strict schema would
+ * refuse the whole frame.
  */
 
 /**
@@ -27,6 +33,7 @@ export function filterLiveShareLayoutChats(
   viewer: LiveShareViewerIdentity,
   onItem: (item: LiveShareLayoutWatchItem) => void,
   onFailure: () => void,
+  features: LiveShareViewerSessionFeatures = LIVE_SHARE_EARLIER_VIEWER,
 ): (item: unknown) => void {
   let chain: Promise<void> = Promise.resolve();
   let failed = false;
@@ -43,11 +50,15 @@ export function filterLiveShareLayoutChats(
         onFailure();
         return;
       }
+      const { context, ...layout } = pruneLiveShareLayout(
+        parsed.data.layout,
+        (tab) => tab.kind !== 'chat' || chats.has(tab.chatId),
+      );
       onItem({
-        layout: pruneLiveShareLayout(
-          parsed.data.layout,
-          (tab) => tab.kind !== 'chat' || chats.has(tab.chatId),
-        ),
+        layout:
+          features.context && context !== undefined
+            ? { ...layout, context }
+            : layout,
       });
     });
   };

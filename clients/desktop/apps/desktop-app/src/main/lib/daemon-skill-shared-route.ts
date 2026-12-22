@@ -51,6 +51,7 @@ import {
 } from '../skills/skill-install-context';
 import { ShareOperationError } from '../sharing/share-operation-result';
 import {
+  currentCloudAccountId,
   PluginSharedOutageError,
   routeShared,
   type PluginSharedRoutedOutcome,
@@ -86,6 +87,33 @@ async function gateFor(event: Sender): Promise<Gate> {
   if (!isRemoteBridgeSender(event.sender)) return assertSharedSkillsSupported;
   await assertSharedSkillsSupported();
   return undefined;
+}
+
+/** How a create or update was called (CAN-10585). */
+interface SharedSkillShareOptions {
+  /**
+   * The caller already checked `skills-crud-v1` under the share's
+   * credentials, as the share dialog's IPC handlers do, so the route probes
+   * nothing more.
+   */
+  readonly capabilityChecked?: boolean;
+}
+
+/** Checked by the caller: nothing more to probe. */
+const CHECKED_GATE = (): Promise<void> => Promise.resolve();
+
+/**
+ * A create's or update's gate. With the capability already checked, a window
+ * keeps a gate that probes nothing, since a gate is what marks a window for
+ * the 7.11aq fail-closed outage policy, and Remote Control probes nothing
+ * more.
+ */
+async function shareGateFor(
+  event: Sender,
+  { capabilityChecked = false }: SharedSkillShareOptions,
+): Promise<Gate> {
+  if (!capabilityChecked) return gateFor(event);
+  return isRemoteBridgeSender(event.sender) ? undefined : CHECKED_GATE;
 }
 
 /** The daemon's typed failure as main's in-process cloud client throws it. */
@@ -465,11 +493,11 @@ async function routeShare<T>(
 /**
  * Main links the local skill under `credentials.accountId`, so the share
  * must go to that account: refused before the send when the call's account
- * is another.
+ * is another, or signed out (null).
  */
 function assertShareAccount(
   credentials: ShareCredentials,
-  account: string,
+  account: string | null,
 ): void {
   if (credentials !== undefined && credentials.accountId !== account)
     throw new CanopyOperationError({
@@ -488,8 +516,9 @@ export async function createSharedSkillViaDaemon(
   event: Sender,
   request: CreateSharedSkillRequest,
   credentials?: ShareCredentials,
+  options: SharedSkillShareOptions = {},
 ): Promise<SharedSkillDetail> {
-  const gate = await gateFor(event);
+  const gate = await shareGateFor(event, options);
   let body: SharedSkillCreateBody | undefined;
   const routed = await routeShare(
     'create',
@@ -499,10 +528,14 @@ export async function createSharedSkillViaDaemon(
         { ...preparedBody(body, 'create'), ...bind(account) },
         { signal },
       ),
-    () =>
-      credentials
+    // CAN-10585: an in-process send uses the credentials the handler captured
+    // before its capability check; main must still be on their account.
+    async () => {
+      assertShareAccount(credentials, await currentCloudAccountId());
+      return credentials
         ? createSharedSkill(request, credentials.credentialContext)
-        : createSharedSkill(request),
+        : createSharedSkill(request);
+    },
     gate,
     async (account) => {
       assertShareAccount(credentials, account);
@@ -522,8 +555,9 @@ export async function updateSharedSkillViaDaemon(
   event: Sender,
   request: UpdateSharedSkillRequest,
   credentials?: ShareCredentials,
+  options: SharedSkillShareOptions = {},
 ): Promise<SharedSkillDetail> {
-  const gate = await gateFor(event);
+  const gate = await shareGateFor(event, options);
   let body: SharedSkillUpdateBody | undefined;
   const routed = await routeShare(
     'update',
@@ -543,10 +577,12 @@ export async function updateSharedSkillViaDaemon(
         { signal },
       );
     },
-    () =>
-      credentials
+    async () => {
+      assertShareAccount(credentials, await currentCloudAccountId());
+      return credentials
         ? updateSharedSkill(request, credentials.credentialContext)
-        : updateSharedSkill(request),
+        : updateSharedSkill(request);
+    },
     gate,
     async (account) => {
       assertShareAccount(credentials, account);

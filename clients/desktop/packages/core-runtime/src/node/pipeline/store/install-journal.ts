@@ -218,8 +218,11 @@ export interface PipelineInstallJournalEnvironment<
    */
   readonly installRecords?: {
     readonly find: (owner: PipelineInstallOwner) => Promise<TRecord | null>;
-    readonly upsert: (record: TRecord) => Promise<void>;
-    readonly remove: (owner: PipelineInstallOwner) => Promise<void>;
+    readonly restore: (
+      owner: PipelineInstallOwner,
+      expected: TRecord | null,
+      replacement: TRecord | null,
+    ) => Promise<boolean>;
   };
   /** The account's install receipts; a host without them leaves receipts. */
   readonly installReceipts?: (accountId: string) => {
@@ -618,6 +621,8 @@ export interface PipelineInstallJournalIntent<
     definitionId: string,
     next: TNextRecord | null,
   ): Promise<void>;
+  /** Note and detach a replaced workflow’s package in one guarded operation. */
+  removeInstallRecord(definitionId: string): Promise<void>;
   /** Before recording `receipt` for the definition. */
   noteReceipt(
     definitionId: string,
@@ -733,10 +738,8 @@ export function createPipelineInstallJournal<
   const installRecords = environment.installRecords;
   const findCapabilityPackageInstallByOwner: InstallRecords['find'] =
     installRecords?.find ?? lacking('install_records');
-  const upsertCapabilityPackageInstall: InstallRecords['upsert'] =
-    installRecords?.upsert ?? lacking('install_records');
-  const removeCapabilityPackageInstall: InstallRecords['remove'] =
-    installRecords?.remove ?? lacking('install_records');
+  const restoreCapabilityPackageInstall: InstallRecords['restore'] =
+    installRecords?.restore ?? lacking('install_records');
   const createResourceInstallReceiptsStore: NonNullable<
     Environment['installReceipts']
   > = environment.installReceipts ?? lacking('install_receipts');
@@ -1563,15 +1566,15 @@ export function createPipelineInstallJournal<
       kind: 'pipeline' as const,
       localPipelineId: definition.definitionId,
     };
-    const current = identityOf(
-      await findCapabilityPackageInstallByOwner(owner),
-    );
-    // A created definition's id was new, so any record it has is this install's.
-    if (definition.change !== 'created' && current !== effect.next) return;
-    if (current === identityOf(effect.previous)) return;
-    if (effect.previous && definition.change !== 'created')
-      await upsertCapabilityPackageInstall(effect.previous);
-    else await removeCapabilityPackageInstall(owner);
+    const observed = await findCapabilityPackageInstallByOwner(owner);
+    const current = identityOf(observed);
+    if (current !== effect.next || current === identityOf(effect.previous))
+      return;
+    const previous = definition.change === 'created' ? null : effect.previous;
+    // A concurrent install owns a different row. Refuse to settle the
+    // journal or roll back its receipts on an unconfirmed restore.
+    if (!(await restoreCapabilityPackageInstall(owner, observed, previous)))
+      throw new Error('The package install changed during recovery.');
   }
 
   /**
@@ -2246,6 +2249,26 @@ export function createPipelineInstallJournal<
         ended('finished');
       }
     };
+    const noteInstallRecord = async (
+      definitionId: string,
+      next: TNextRecord | null,
+    ): Promise<void> => {
+      if (!installRecords)
+        throw new PipelineInstallJournalLeftForHostError('install_records');
+      const definition = definitionFor(definitionId);
+      // A second note keeps the record from before the install's first write.
+      const previous = definition.installRecord
+        ? definition.installRecord.previous
+        : await findCapabilityPackageInstallByOwner({
+            kind: 'pipeline',
+            localPipelineId: definitionId,
+          });
+      definition.installRecord = {
+        previous,
+        next: next === null ? null : installRecordIdentity(next),
+      };
+      await save();
+    };
     return {
       id: intent.id,
       async noteDefinition(input): Promise<void> {
@@ -2354,22 +2377,25 @@ export function createPipelineInstallJournal<
         };
         await save();
       },
-      async noteInstallRecord(definitionId, next): Promise<void> {
-        if (!installRecords)
-          throw new PipelineInstallJournalLeftForHostError('install_records');
+      noteInstallRecord,
+      async removeInstallRecord(definitionId): Promise<void> {
         const definition = definitionFor(definitionId);
-        // A second note keeps the record from before the install's first write.
-        const previous = definition.installRecord
-          ? definition.installRecord.previous
-          : await findCapabilityPackageInstallByOwner({
-              kind: 'pipeline',
-              localPipelineId: definitionId,
-            });
-        definition.installRecord = {
-          previous,
-          next: next === null ? null : installRecordIdentity(next),
+        if (definition.installRecord)
+          throw new Error('The install already recorded a package change.');
+        await noteInstallRecord(definitionId, null);
+        const owner = {
+          kind: 'pipeline' as const,
+          localPipelineId: definitionId,
         };
-        await save();
+        const previous =
+          definitionFor(definitionId).installRecord?.previous ?? null;
+        if (!(await restoreCapabilityPackageInstall(owner, previous, null))) {
+          // A definitive refusal has no effect to undo, even when a
+          // competing install removed the very same row.
+          delete definition.installRecord;
+          await save();
+          throw new Error('The workflow package changed during cleanup.');
+        }
       },
       async noteReceipt(definitionId, effect): Promise<void> {
         if (!environment.installReceipts)

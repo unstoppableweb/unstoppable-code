@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
+import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import type {
   DependentBaseBranchUpdate,
   GitHubRateLimitEvent,
@@ -151,6 +152,10 @@ import {
   settleAll,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import {
+  selectPrForegroundInDaemon,
+  type PrForeground,
+} from './daemon-pr-foreground';
 import { allowsAutomaticCall } from '../local-only/policy';
 
 const STALE_THRESHOLD = 30_000;
@@ -296,7 +301,8 @@ let ticking = false;
 let lastPollAt = 0;
 let lastSweepAt = 0;
 let sweepPausedUntil = 0;
-let foregroundKey: string | null = null;
+let foreground: PrForeground | undefined;
+let foregroundGeneration = 0;
 let lastCommentFetchSkipNoticeAt = 0;
 const e2eSuspendedKeys = new Set<string>();
 
@@ -781,7 +787,9 @@ function dispatchAutomaticHooks(args: {
         })
       : undefined;
     const hookKey = hook?.hookKey ?? fallbackHookKey;
-    const paused = hookKey ? args.pausedHookKeys.has(hookKey) : false;
+    const paused = hookKey
+      ? isHookKeyPaused(args.pausedHookKeys, hookKey)
+      : false;
     const variables = buildHookWatcherVariables({
       projectId: args.projectId,
       worktreeId: args.worktreeId,
@@ -884,7 +892,8 @@ export async function isPrHookActiveForRepo(args: {
     triggerName: args.triggerName,
     actions,
   });
-  return !(await readPausedHookKeys(args.projectId, args.worktreeId)).has(
+  return !isHookKeyPaused(
+    await readPausedHookKeys(args.projectId, args.worktreeId),
     hook.hookKey,
   );
 }
@@ -1884,17 +1893,20 @@ function getImmediateDueAt(): number | null {
     : null;
 }
 
-function getEntrySweepDueAt(
-  key: string,
-  entry: TrackedWorktree,
-): number | null {
+function getEntrySweepDueAt(entry: TrackedWorktree): number | null {
   if (entry.steadyHydrationPending) {
     return null;
   }
-  if (key === foregroundKey && isWindowFocused()) {
+  if (
+    foreground &&
+    entry.projectId === foreground.projectId &&
+    entry.worktreeId === foreground.worktreeId &&
+    entry.createdAt === foreground.createdAt &&
+    isWindowFocused()
+  ) {
     return Math.min(
       entry.steadyDueAt,
-      entry.lastCheckedAt + ACTIVE_CI_SWEEP_INTERVAL,
+      entry.lastCheckedAt + foreground.focusedIntervalMs,
     );
   }
   return entry.steadyDueAt;
@@ -1905,8 +1917,8 @@ function getSweepDueAt(): number | null {
   // requests still run.
   if (!allowsAutomaticCall('github.pr-poll')) return null;
   let earliest: number | null = null;
-  for (const [key, entry] of Array.from(tracked.entries())) {
-    const dueAt = getEntrySweepDueAt(key, entry);
+  for (const entry of tracked.values()) {
+    const dueAt = getEntrySweepDueAt(entry);
     if (dueAt !== null && (earliest === null || dueAt < earliest)) {
       earliest = dueAt;
     }
@@ -1924,8 +1936,8 @@ function getSweepDueAt(): number | null {
 
 function getSweepEntries(now: number): TrackedWorktree[] {
   const due: Array<{ entry: TrackedWorktree; dueAt: number }> = [];
-  for (const [key, entry] of Array.from(tracked.entries())) {
-    const dueAt = getEntrySweepDueAt(key, entry);
+  for (const entry of tracked.values()) {
+    const dueAt = getEntrySweepDueAt(entry);
     if (dueAt !== null && dueAt <= now + SWEEP_COALESCE_WINDOW) {
       due.push({ entry, dueAt });
     }
@@ -2109,26 +2121,31 @@ export function requestRefresh(
  * the user-visible worktree from background fleet members.
  */
 export function getForegroundWorktreeKey(): string | null {
-  return foregroundKey;
+  if (!foreground) return null;
+  const key = worktreeKey(foreground.projectId, foreground.worktreeId);
+  return tracked.get(key)?.createdAt === foreground.createdAt ? key : null;
 }
 
-export function setForegroundWorktree(
+export async function setForegroundWorktree(
   projectId: string | null,
   worktreeId: string | null,
-): void {
-  foregroundKey = null;
-
-  if (!projectId || !worktreeId) {
-    scheduleNext();
-    return;
+): Promise<void> {
+  const generation = ++foregroundGeneration;
+  foreground = undefined;
+  const entry =
+    projectId && worktreeId ? ensureTracked(projectId, worktreeId) : undefined;
+  try {
+    const selection = await selectPrForegroundInDaemon(projectId, worktreeId);
+    // A reply may race a new selection, a clear, or removal and re-enrollment.
+    if (generation !== foregroundGeneration || !selection || !entry) return;
+    if (
+      entry === ensureTracked(selection.projectId, selection.worktreeId) &&
+      entry.createdAt === selection.createdAt
+    )
+      foreground = selection;
+  } finally {
+    if (generation === foregroundGeneration) scheduleNext();
   }
-
-  if (!ensureTracked(projectId, worktreeId)) {
-    scheduleNext();
-    return;
-  }
-  foregroundKey = worktreeKey(projectId, worktreeId);
-  scheduleNext();
 }
 
 export function syncTrackedWorktrees(
@@ -2199,10 +2216,6 @@ export function syncTrackedWorktrees(
     }
   }
 
-  if (foregroundKey !== null && !nextKeys.has(foregroundKey)) {
-    foregroundKey = null;
-  }
-
   scheduleNext();
 }
 
@@ -2241,8 +2254,11 @@ function removeTrackedKey(key: string): void {
       sweptTargets.delete(stateKey);
     }
   }
-  if (foregroundKey === key) {
-    foregroundKey = null;
+  if (
+    foreground &&
+    worktreeKey(foreground.projectId, foreground.worktreeId) === key
+  ) {
+    foreground = undefined;
   }
 }
 

@@ -1,4 +1,10 @@
 export {
+  advisorViewUnavailable,
+  type AdvisorViewInputs,
+  projectAdvisorSettings,
+} from './settings-view';
+export { expireAppAdvisorArchives } from './archive-retention';
+export {
   AppAdvisorInstructionsChangedError,
   assertAppAdvisorDirsLinkFree,
   createAppAdvisorInstructionsStore,
@@ -25,3 +31,9 @@ export {
   type CoreAppAdvisorWorkspaceModuleOptions,
   type CoreAppAdvisorWorkspaceRuntime,
 } from './workspace-module';
+export {
+  appAdvisorHomeDir,
+  createAppAdvisorFileIndexReader,
+  type AppAdvisorFileIndexInputs,
+  type AppAdvisorFileIndexOptions,
+} from './file-index';

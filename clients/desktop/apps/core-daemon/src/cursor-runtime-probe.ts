@@ -15,6 +15,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 as win32Path } from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
 import {
   applyDaemonGuardedChildEnv,
   createDaemonEgressPolicy,
@@ -767,6 +768,26 @@ export function parseCursorSignInOutput(result: {
 }
 
 /**
+ * The sign-in a `status --format json` answer reports, signed out when it
+ * hides an expired browser login (CAN-9418): the pinned CLI reports such a
+ * login as authenticated, but every ACP session then fails to authenticate.
+ */
+export async function resolveCursorSignInProbe(
+  output: { readonly code: number | null; readonly stdout: string },
+  env: NodeJS.ProcessEnv,
+  os: PlatformOperatingSystem,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof parseCursorSignInOutput>> {
+  const parsed = parseCursorSignInOutput(output);
+  if (parsed.state !== 'signed-in') return parsed;
+  const status: unknown = JSON.parse(output.stdout);
+  return isRecord(status) &&
+    (await cursorStatusHidesExpiredLogin(status, env, signal, os))
+    ? { state: 'signed-out', account: null }
+    : parsed;
+}
+
+/**
  * Verifies the installed pinned Cursor runtime under `dataRoot` and queries
  * `status --format json` using a throwaway scratch overlay for HOME, caches,
  * and CLI config/data while sharing `<dataRoot>/cursor-runtime-state/home` for
@@ -831,7 +852,12 @@ export async function probeCursorAccount(options: {
         AbortSignal.timeout(STATUS_COMMAND_TIMEOUT_MS),
       ]),
     );
-    const parsed = parseCursorSignInOutput(output);
+    const parsed = await resolveCursorSignInProbe(
+      output,
+      env,
+      options.os,
+      options.signal,
+    );
     if (parsed.state === 'unknown') {
       throw new Error('Could not check the Cursor sign-in.');
     }

@@ -18,3 +18,4 @@ export * from './mcp-availability';
 export * from './chat-plan-review';
 export * from './keyed-write-outcome';
 export * from './execution-budget';
+export * from './core/agent/codex-speed';

@@ -3750,6 +3750,7 @@ import {
   AUTOMATION_GRANTS,
   PIPELINE_PACKAGE_GRANTS,
   PipelinePackageDismissalScopeSchema,
+  PipelinePackageReviewParamsSchema,
   type CanopyCallerDescriptor,
   type PipelinePackageDismissalScope,
 } from '@canopy/protocol/canopy-core';
@@ -3758,14 +3759,36 @@ import type { CanopyHandlerContext } from '@canopy/core-runtime/runtime/types';
 import { createCorePipelinePackageDismissalHandlers } from '@canopy/core-runtime/node/pipeline/package-dismissals/commands';
 import { pipelinePackageDismissalScopeKey } from '@canopy/core-runtime/node/pipeline/package-dismissals/scope-key';
 import { createCorePipelinePackageInstallHandlers } from '@canopy/core-runtime/node/pipeline/package-installs/read';
+import {
+  createCorePipelinePackageInstallWriteHandlers,
+  createPipelinePackageInstallWriter,
+} from '@canopy/core-runtime/node/pipeline/store/daemon';
+import * as s6s8DirectoryFlush from '@canopy/core-platform/directory-flush';
+import { flushDirectory as s6s8FlushDirectory } from '@canopy/core-platform/directory-flush';
+import type * as S6s8WriterModule from '@canopy/core-runtime/node/pipeline/store/daemon';
+import {
+  ensurePrivateLockDirectory as s6s8EnsurePrivateLockDirectory,
+  withOwnerLockFile as s6s8WithOwnerLockFile,
+} from '@canopy/core-platform/owner-lock-file';
+import { PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import { findCapabilityPackageInstallByOwner as s6s8FindInstall } from '../../pipelines/pipeline-package-install-store';
+import { upsertCapabilityPackageInstall as s6s8FixtureUpsert } from '../../__tests__/helpers/package-install-writer';
 import { createCorePipelinePackageReadinessHandlers } from '@canopy/core-runtime/node/pipeline/package-readiness/read';
 import { createCoreAutomationRunListHandlers } from '@canopy/core-runtime/node/automation/run-list';
 import * as electronDaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import { markUnreachable as s6s8MarkUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import {
   getPipelinePackageReadinessInDaemon,
+  reviewTemplatePackagesInDaemon,
+  insertPackageInstallIfAbsentInDaemon,
   listPipelinePackageDismissalsInDaemon,
   listPipelinePackageInstallsInDaemon,
+  releasePackageInstallsInDaemon,
+  removePackageInstallInDaemon,
+  repinPackageInstallLocalContentInDaemon,
+  restorePackageInstallInDaemon,
   setPipelinePackageDismissalsInDaemon,
+  upsertPackageInstallInDaemon,
 } from '../../lib/daemon-pipeline-package-route';
 import { listAutomationRunsInDaemon } from '../../lib/daemon-automation-run-route';
 
@@ -3783,7 +3806,27 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     await s6s8FsPromises.rm(routeDataRoot, { recursive: true, force: true });
   });
 
-  function mockDaemonSession(): void {
+  function mockDaemonSession(
+    grants: readonly string[] = [
+      PIPELINE_PACKAGE_GRANTS.read,
+      PIPELINE_PACKAGE_GRANTS.write,
+    ],
+    loseUpsertReply = false,
+    flushDirectory = s6s8FlushDirectory,
+  ): void {
+    const installWriteHandlers = createCorePipelinePackageInstallWriteHandlers(
+      createPipelinePackageInstallWriter({
+        flushDirectory,
+        storePath: s6s8Path.join(
+          routeDataRoot,
+          'pipeline-package-installs.json',
+        ),
+        lock: {
+          ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+          withOwnerLockFile: s6s8WithOwnerLockFile,
+        },
+      }),
+    );
     const dismissalHandlers = createCorePipelinePackageDismissalHandlers({
       dataRoot: routeDataRoot,
     });
@@ -3820,7 +3863,15 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
       .mockReturnValue({
         get: (caller: CanopyCallerDescriptor) => {
-          const ctx = contextFor(caller);
+          const ctx = contextFor({
+            ...caller,
+            // Only the package grants vary; the others stay as sent.
+            grants: caller.grants.filter(
+              (grant) =>
+                !grant.startsWith('core.pipeline.package.') ||
+                grants.includes(grant),
+            ),
+          });
           const sessionSignal = new AbortController().signal;
           return Promise.resolve({
             client: {
@@ -3837,6 +3888,12 @@ describe('desktop daemon routes for pipeline packages and automation run archive
                     ctx,
                   );
                 }
+                if (name === 'core.pipeline.package.readiness.review') {
+                  return readinessHandlers[name](
+                    PipelinePackageReviewParamsSchema.parse(params),
+                    ctx,
+                  );
+                }
                 if (name === 'core.pipeline.package.readiness.get') {
                   return readinessHandlers[
                     'core.pipeline.package.readiness.get'
@@ -3850,11 +3907,39 @@ describe('desktop daemon routes for pipeline packages and automation run archive
                 }
                 throw new Error(`Unexpected query: ${name}`);
               },
-              instruction: (name: string, params: unknown) => {
+              instruction: (
+                name: string,
+                params: unknown,
+                options?: { metadata?: CanopyHandlerContext['metadata'] },
+              ) => {
                 if (name === 'core.pipeline.package.dismissal.set') {
                   return dismissalHandlers[
                     'core.pipeline.package.dismissal.set'
                   ](params as never, ctx);
+                }
+                if (name in installWriteHandlers) {
+                  const op = name as keyof typeof installWriteHandlers;
+                  // What reaches the daemon is what the wire schema admits.
+                  const parsed =
+                    PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS[op].params.parse(
+                      params,
+                    );
+                  // Each call carries its own idempotency key, as on the wire.
+                  const result = installWriteHandlers[op](parsed as never, {
+                    ...ctx,
+                    metadata: options?.metadata ?? ctx.metadata,
+                  });
+                  if (
+                    loseUpsertReply &&
+                    op === 'core.pipeline.packageInstalls.upsert'
+                  )
+                    return result.then(() => {
+                      throw s6s8MarkUnreachable(
+                        new Error('socket closed'),
+                        'connection_lost',
+                      );
+                    });
+                  return result;
                 }
                 throw new Error(`Unexpected instruction: ${name}`);
               },
@@ -3892,6 +3977,80 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     ]);
   });
 
+  it('routes a template review to the daemon before reading device state and fails closed on grant refusal', async () => {
+    mockDaemonSession();
+    const requirement = {
+      kind: 'model' as const,
+      displayName: 'local',
+      id: 'model:local',
+      required: true,
+      affectedSteps: [],
+      setupHint: '',
+    };
+    const packages = [{ environmentRequirements: [requirement] }];
+    const observe = jest.fn(() =>
+      Promise.resolve([
+        { source: 'ollama' as const, ready: true, installed: false },
+      ]),
+    );
+    expect(
+      await reviewTemplatePackagesInDaemon(packages, observe),
+    ).toMatchObject({
+      status: 'setup_required',
+      distributionMode: 'package',
+      requirements: [{ ...requirement, status: 'missing' }],
+    });
+    expect(observe).toHaveBeenCalledWith([
+      { kind: 'model', displayName: 'local' },
+    ]);
+    expect(
+      PipelinePackageReviewParamsSchema.safeParse({
+        packages: Array(27).fill(packages[0]),
+      }).success,
+    ).toBe(false);
+    mockDaemonSession([]);
+    await expect(
+      reviewTemplatePackagesInDaemon(packages, observe),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(observe).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves chat-project:template-package-readiness with core.pipeline.package.readiness.review on the daemon, observing device facts in main only', async () => {
+    mockDaemonSession();
+    await registerTemplatePackageChannels();
+    const service = await import('../../pipelines/pipeline-package-service');
+    const observe = jest
+      .spyOn(service, 'observeTemplatePackageProbes')
+      .mockResolvedValue([{ source: 'ollama', ready: true, installed: false }]);
+    const requirement = {
+      kind: 'model' as const,
+      displayName: 'local',
+      id: 'model:local',
+      required: true,
+      affectedSteps: [],
+      setupHint: '',
+    };
+    await expect(
+      callChannel(IPC_CHANNELS.chatProjectTemplatePackageReadiness, {
+        packages: [{ environmentRequirements: [requirement] }],
+      }),
+    ).resolves.toMatchObject({
+      status: 'setup_required',
+      distributionMode: 'package',
+      requirements: [{ ...requirement, status: 'missing' }],
+    });
+    expect(observe).toHaveBeenCalledWith([
+      { kind: 'model', displayName: 'local' },
+    ]);
+    // Over the review's package bound: refused in main, nothing observed.
+    await expect(
+      callChannel(IPC_CHANNELS.chatProjectTemplatePackageReadiness, {
+        packages: Array(27).fill({ environmentRequirements: [requirement] }),
+      }),
+    ).rejects.toThrow('capability package review');
+    expect(observe).toHaveBeenCalledTimes(1);
+  });
+
   it('routes core.pipeline.package.installs.list (pipelines:package-installs-list) and core.pipeline.package.readiness.get (pipelines:package-readiness) through the desktop daemon route', async () => {
     mockDaemonSession();
     const hash = s6s8Crypto
@@ -3925,6 +4084,1037 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       status: 'ready',
       requirements: [],
     });
+  });
+
+  it('writes the install ledger through core.pipeline.packageInstalls.{upsert,insertIfAbsent,repinLocalContent,remove} over the desktop daemon route (CAN-9910, Audit #430)', async () => {
+    mockDaemonSession();
+    const hashOf = (text: string): string =>
+      s6s8Crypto.createHash('sha256').update(text).digest('hex');
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    const automation = {
+      kind: 'automation' as const,
+      localAutomationId: 'auto_1',
+    };
+    const skill = { kind: 'skill' as const, localId: 'skill-1' };
+    await upsertPackageInstallInDaemon({
+      owner: { kind: 'pipeline', localPipelineId: 'pipe-1' },
+      pipelineContentHash: hashOf('pipe'),
+      distributionMode: 'definition_only',
+      installedAt: '2026-12-17T00:00:00.000Z',
+      // Not a ledger field: dropped before it reaches the daemon.
+      ...({ stray: true } as object),
+    });
+    await upsertPackageInstallInDaemon({
+      owner: automation,
+      pipelineContentHash: hashOf('auto'),
+      packageDigest: `pp:v1:${'a'.repeat(43)}`,
+      installedAt: '2026-12-17T00:00:00.000Z',
+    });
+    const fallback = {
+      owner: skill,
+      originExternalId: 'skill-remote',
+      pipelineContentHash: hashOf('skill'),
+      distributionMode: 'definition_only' as const,
+      installedAt: '2026-12-17T00:00:00.000Z',
+    };
+    expect(await insertPackageInstallIfAbsentInDaemon(fallback)).toBe(true);
+    expect(
+      await insertPackageInstallIfAbsentInDaemon({
+        ...fallback,
+        originExternalId: 'other-remote',
+      }),
+    ).toBe(false);
+    expect(
+      await repinPackageInstallLocalContentInDaemon(
+        automation,
+        hashOf('stale'),
+        hashOf('next'),
+      ),
+    ).toBe(false);
+    expect(
+      await repinPackageInstallLocalContentInDaemon(
+        automation,
+        hashOf('auto'),
+        hashOf('next'),
+      ),
+    ).toBe(true);
+    expect(
+      await s6s8FindInstall(s6s8Path.dirname(storePath), automation),
+    ).toMatchObject({
+      localContentHash: hashOf('next'),
+    });
+    expect(
+      await s6s8FindInstall(s6s8Path.dirname(storePath), skill),
+    ).toMatchObject({
+      originExternalId: 'skill-remote',
+    });
+    expect(await listPipelinePackageInstallsInDaemon()).toEqual([
+      {
+        localPipelineId: 'pipe-1',
+        pipelineContentHash: hashOf('pipe'),
+        distributionMode: 'definition_only',
+        installedAt: '2026-12-17T00:00:00.000Z',
+      },
+    ]);
+    expect(
+      JSON.stringify(
+        JSON.parse(await s6s8FsPromises.readFile(storePath, 'utf8')),
+      ),
+    ).not.toContain('stray');
+    await removePackageInstallInDaemon({
+      kind: 'pipeline',
+      localPipelineId: 'pipe-1',
+    });
+    expect(await listPipelinePackageInstallsInDaemon()).toEqual([]);
+  });
+
+  it('routes skills:record-share-origin through core.pipeline.packageInstalls.insertIfAbsent on core-daemon and fails closed when unavailable (CAN-9911)', async () => {
+    mockDaemonSession();
+    const { recordSkillShareOriginForCaller } =
+      await import('../skill-handlers');
+    const hashA = s6s8Crypto
+      .createHash('sha256')
+      .update('---\nname: origin-skill\n---\nBody A\n')
+      .digest('hex');
+    const hashB = s6s8Crypto
+      .createHash('sha256')
+      .update('---\nname: origin-skill\n---\nBody B\n')
+      .digest('hex');
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    const owner = { kind: 'skill' as const, localId: 'origin-skill' };
+
+    // IPC handler path: first call records a definition_only row in the daemon ledger.
+    await invoke(SKILLS_CHANNELS.RECORD_SHARE_ORIGIN, {
+      localId: 'origin-skill',
+      originExternalId: 'share-origin-1',
+      contentHash: hashA,
+    });
+    const storedAfterFirst = await s6s8FindInstall(routeDataRoot, owner);
+    expect(storedAfterFirst).toMatchObject({
+      owner,
+      originExternalId: 'share-origin-1',
+      pipelineContentHash: hashA,
+      distributionMode: 'definition_only',
+    });
+    expect(
+      JSON.parse(await s6s8FsPromises.readFile(storePath, 'utf8')),
+    ).toMatchObject({
+      version: 2,
+      writer: 'core-daemon',
+    });
+
+    // Second call for the same skill preserves the original pin (insert-if-absent).
+    await recordSkillShareOriginForCaller({
+      localId: 'origin-skill',
+      originExternalId: 'share-origin-2',
+      contentHash: hashB,
+    });
+    expect(await s6s8FindInstall(routeDataRoot, owner)).toEqual(
+      storedAfterFirst,
+    );
+
+    // Malformed content hash is rejected before any daemon write.
+    await expect(
+      recordSkillShareOriginForCaller({
+        localId: 'origin-skill-bad',
+        originExternalId: 'share-origin-bad',
+        contentHash: 'not-a-sha256',
+      }),
+    ).rejects.toThrow('Invalid pipeline package install record');
+    expect(
+      await s6s8FindInstall(routeDataRoot, {
+        kind: 'skill',
+        localId: 'origin-skill-bad',
+      }),
+    ).toBeNull();
+
+    // Daemon outage fails closed with no Electron-main fallback write.
+    jest.restoreAllMocks();
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockRejectedValue(new Error('daemon down'));
+    await expect(
+      recordSkillShareOriginForCaller({
+        localId: 'origin-skill-offline',
+        originExternalId: 'share-origin-offline',
+        contentHash: hashA,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    expect(
+      await s6s8FindInstall(routeDataRoot, {
+        kind: 'skill',
+        localId: 'origin-skill-offline',
+      }),
+    ).toBeNull();
+  }, 30_000);
+
+  it('keeps every row when independent daemon writers write the install ledger at once (only the owner lock orders them)', async () => {
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    // A second copy of the writer module has its own per-path queue, as the
+    // daemon process does; only the cross-process owner lock orders it
+    // against the independent fixture writer.
+    let daemonWriterModule: typeof S6s8WriterModule | undefined;
+    jest.isolateModules(() => {
+      daemonWriterModule = jest.requireActual<typeof S6s8WriterModule>(
+        '@canopy/core-runtime/node/pipeline/store/daemon',
+      );
+    });
+    if (!daemonWriterModule) throw new Error('writer module not loaded');
+    expect(daemonWriterModule.createPipelinePackageInstallWriter).not.toBe(
+      createPipelinePackageInstallWriter,
+    );
+    const daemonWriter = daemonWriterModule.createPipelinePackageInstallWriter({
+      flushDirectory: s6s8FlushDirectory,
+      storePath,
+      lock: {
+        ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+        withOwnerLockFile: s6s8WithOwnerLockFile,
+      },
+    });
+    const row = (localId: string): Parameters<typeof s6s8FixtureUpsert>[1] => ({
+      owner: { kind: 'skill' as const, localId },
+      pipelineContentHash: hash,
+      distributionMode: 'definition_only' as const,
+      installedAt: '2026-12-17T00:00:00.000Z',
+    });
+    await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        index % 2 === 0
+          ? daemonWriter.upsert(row(`daemon-${index}`))
+          : s6s8FixtureUpsert(storePath, row(`main-${index}`)),
+      ),
+    );
+    const written = JSON.parse(
+      await s6s8FsPromises.readFile(storePath, 'utf8'),
+    ) as { records: { owner: { localId: string } }[] };
+    expect(
+      written.records.map((record) => record.owner.localId).sort(),
+    ).toEqual(
+      Array.from({ length: 12 }, (_, index) =>
+        index % 2 === 0 ? `daemon-${index}` : `main-${index}`,
+      ).sort(),
+    );
+  });
+
+  it("answers a replayed key from the first write, never inherits a gone request's cancel, and marks the commit boundary (core.pipeline.packageInstalls.*)", async () => {
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    let releaseLock: () => void = () => undefined;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let writes = 0;
+    const handlers = createCorePipelinePackageInstallWriteHandlers(
+      createPipelinePackageInstallWriter({
+        flushDirectory: s6s8FlushDirectory,
+        storePath: s6s8Path.join(
+          routeDataRoot,
+          'pipeline-package-installs.json',
+        ),
+        lock: {
+          ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+          withOwnerLockFile: async (lockPath, operation, options) => {
+            await lockHeld;
+            return s6s8WithOwnerLockFile(lockPath, operation, options);
+          },
+        },
+        writeText: async (target, text) => {
+          writes += 1;
+          await s6s8FsPromises.writeFile(target, text, 'utf8');
+        },
+      }),
+    );
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:pipeline-packages',
+      authorityId: 'test-authority',
+      interfaceKind: 'desktop',
+      grants: [PIPELINE_PACKAGE_GRANTS.write],
+    };
+    const contextOf = (
+      controller: AbortController,
+      idempotencyKey: string,
+      markDispatched: () => void,
+    ): CanopyHandlerContext => ({
+      requestId: 'req-replay',
+      caller,
+      metadata: { idempotencyKey },
+      signal: controller.signal,
+      markDispatched,
+    });
+    const record = {
+      owner: { kind: 'skill' as const, localId: 'skill-1' },
+      pipelineContentHash: hash,
+      distributionMode: 'definition_only' as const,
+      installedAt: '2026-12-17T00:00:00.000Z',
+    };
+    const first = new AbortController();
+    const retry = new AbortController();
+    const marks: string[] = [];
+    const firstCall = handlers['core.pipeline.packageInstalls.upsert'](
+      { record },
+      contextOf(first, 'key-1', () => marks.push('first')),
+    );
+    // The first request goes (a lost connection) while the write waits for
+    // the lock; the resend under the same key joins it and stays live.
+    first.abort(new Error('connection lost'));
+    const retryCall = handlers['core.pipeline.packageInstalls.upsert'](
+      { record },
+      contextOf(retry, 'key-1', () => marks.push('retry')),
+    );
+    await expect(
+      handlers['core.pipeline.packageInstalls.upsert'](
+        { record: { ...record, originExternalId: 'other' } },
+        contextOf(new AbortController(), 'key-1', () => undefined),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    releaseLock();
+    await expect(retryCall).resolves.toEqual({});
+    // The abandoned first write never passed its commit boundary, so it
+    // stopped without writing; only the resend wrote, once.
+    await expect(firstCall).rejects.toThrow('connection lost');
+    expect(writes).toBe(1);
+    expect(marks).toEqual(['retry']);
+    // A resend that joins a live write is marked at the same boundary.
+    const third = new AbortController();
+    const fourth = new AbortController();
+    const joined: string[] = [];
+    const thirdCall = handlers['core.pipeline.packageInstalls.remove'](
+      { owner: record.owner },
+      contextOf(third, 'key-3', () => joined.push('third')),
+    );
+    const fourthCall = handlers['core.pipeline.packageInstalls.remove'](
+      { owner: record.owner },
+      contextOf(fourth, 'key-3', () => joined.push('fourth')),
+    );
+    third.abort(new Error('connection lost'));
+    await expect(fourthCall).resolves.toEqual({});
+    await expect(thirdCall).resolves.toEqual({});
+    expect(joined.sort()).toEqual(['fourth', 'third']);
+    expect(writes).toBe(2);
+    await handlers['core.pipeline.packageInstalls.upsert'](
+      { record },
+      contextOf(new AbortController(), 'key-4', () => undefined),
+    );
+    expect(writes).toBe(3);
+    // A replay after it settled answers the first result and writes nothing.
+    await expect(
+      handlers['core.pipeline.packageInstalls.upsert'](
+        { record },
+        contextOf(new AbortController(), 'key-1', () => undefined),
+      ),
+    ).resolves.toEqual({});
+    expect(writes).toBe(3);
+
+    // A write every request left before it took the lock never lands.
+    let releaseSecond: () => void = () => undefined;
+    const secondLock = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const gated = createCorePipelinePackageInstallWriteHandlers(
+      createPipelinePackageInstallWriter({
+        flushDirectory: s6s8FlushDirectory,
+        storePath: s6s8Path.join(
+          routeDataRoot,
+          'pipeline-package-installs.json',
+        ),
+        lock: {
+          ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+          withOwnerLockFile: async (lockPath, operation, options) => {
+            await secondLock;
+            return s6s8WithOwnerLockFile(lockPath, operation, options);
+          },
+        },
+      }),
+    );
+    const gone = new AbortController();
+    let dispatched = false;
+    const removal = gated['core.pipeline.packageInstalls.remove'](
+      { owner: record.owner },
+      contextOf(gone, 'key-2', () => {
+        dispatched = true;
+      }),
+    );
+    gone.abort(new Error('cancelled'));
+    releaseSecond();
+    await expect(removal).rejects.toBeDefined();
+    expect(dispatched).toBe(false);
+    expect(await s6s8FindInstall(routeDataRoot, record.owner)).not.toBeNull();
+  });
+
+  it('replays the original package swap and refusal after daemon restart without replacing a later pin (CAN-9910)', async () => {
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    const restart = (): ReturnType<
+      typeof createCorePipelinePackageInstallWriteHandlers
+    > =>
+      createCorePipelinePackageInstallWriteHandlers(
+        createPipelinePackageInstallWriter({
+          flushDirectory: s6s8FlushDirectory,
+          storePath,
+          lock: {
+            ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+            withOwnerLockFile: s6s8WithOwnerLockFile,
+          },
+        }),
+      );
+    const context = (idempotencyKey: string): CanopyHandlerContext => ({
+      requestId: 'restart',
+      metadata: { idempotencyKey },
+      signal: new AbortController().signal,
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:pipeline-packages',
+        authorityId: 'test-authority',
+        interfaceKind: 'desktop',
+        grants: [PIPELINE_PACKAGE_GRANTS.write],
+      },
+    });
+    const owner = {
+      kind: 'automation' as const,
+      localAutomationId: 'scheduled',
+    };
+    const record = {
+      owner,
+      pipelineContentHash: s6s8Crypto
+        .createHash('sha256')
+        .update('workflow')
+        .digest('hex'),
+      packageDigest: 'pp:v1:' + 'A'.repeat(43),
+      installedAt: '2026-12-17T00:00:00.000Z',
+    };
+    const replace = { owner, expected: null, replacement: record };
+    const swap = restart()['core.pipeline.packageInstalls.restore'];
+    expect(await swap(replace, context('first'))).toEqual({ restored: true });
+    expect(await swap(replace, context('second'))).toEqual({ restored: false });
+    const newer = { ...record, packageDigest: 'pp:v1:' + 'B'.repeat(43) };
+    await s6s8FixtureUpsert(storePath, newer);
+    const replay = restart()['core.pipeline.packageInstalls.restore'];
+    expect(await replay(replace, context('first'))).toEqual({ restored: true });
+    await expect(
+      replay({ ...replace, replacement: newer }, context('first')),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    expect(await s6s8FindInstall(s6s8Path.dirname(storePath), owner)).toEqual(
+      newer,
+    );
+    await restart()['core.pipeline.packageInstalls.remove'](
+      { owner },
+      context('third'),
+    );
+    expect(
+      await restart()['core.pipeline.packageInstalls.restore'](
+        replace,
+        context('second'),
+      ),
+    ).toEqual({ restored: false });
+    expect(
+      await s6s8FindInstall(s6s8Path.dirname(storePath), owner),
+    ).toBeNull();
+  });
+
+  it('backs up the exact v1 ledger before fencing older writers and restores its rows (CAN-9910)', async () => {
+    mockDaemonSession();
+    const store = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    const before = {
+      owner: { kind: 'skill' as const, localId: 'original' },
+      pipelineContentHash: 'a'.repeat(64),
+      distributionMode: 'definition_only' as const,
+      installedAt: '2026-12-17T00:00:00.000Z',
+    };
+    const source = JSON.stringify({ version: 1, records: [before] }) + '\n';
+    await s6s8FsPromises.writeFile(store, source);
+    await upsertPackageInstallInDaemon({
+      ...before,
+      owner: { kind: 'skill', localId: 'additional' },
+    });
+    expect(
+      JSON.parse(await s6s8FsPromises.readFile(store, 'utf8')),
+    ).toMatchObject({
+      version: 2,
+      writer: 'core-daemon',
+      receipts: [expect.anything()],
+    });
+    const backup =
+      store +
+      '.v1-' +
+      s6s8Crypto.createHash('sha256').update(source).digest('hex') +
+      '.bak';
+    expect(await s6s8FsPromises.readFile(backup, 'utf8')).toBe(source);
+    expect(await s6s8FindInstall(routeDataRoot, before.owner)).toEqual(before);
+    const restored = s6s8Path.join(routeDataRoot, 'restored');
+    await s6s8FsPromises.mkdir(restored);
+    await s6s8FsPromises.copyFile(
+      backup,
+      s6s8Path.join(restored, 'pipeline-package-installs.json'),
+    );
+    expect(await s6s8FindInstall(restored, before.owner)).toEqual(before);
+    expect(
+      await s6s8FindInstall(restored, { kind: 'skill', localId: 'additional' }),
+    ).toBeNull();
+  });
+
+  it('flushes the ledger directory through the host before acknowledging the pin (CAN-9910)', async () => {
+    const flushDirectory = jest.fn(s6s8FlushDirectory);
+    const writer = createPipelinePackageInstallWriter({
+      storePath: s6s8Path.join(routeDataRoot, 'pipeline-package-installs.json'),
+      lock: {
+        ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+        withOwnerLockFile: s6s8WithOwnerLockFile,
+      },
+      flushDirectory,
+    });
+    await writer.upsert({
+      owner: { kind: 'skill', localId: 'host-flush' },
+      pipelineContentHash: 'a'.repeat(64),
+      distributionMode: 'definition_only',
+      installedAt: '2026-12-18T00:00:00.000Z',
+    });
+    expect(flushDirectory).toHaveBeenCalledWith(routeDataRoot);
+  });
+
+  it('does not acknowledge an unflushed pin just because the renamed file is visible (CAN-9910)', async () => {
+    const flush = jest.fn(() =>
+      Promise.reject(new Error('Directory flush failed')),
+    );
+    mockDaemonSession(undefined, false, flush);
+    const row = {
+      owner: { kind: 'skill' as const, localId: 'unflushed' },
+      pipelineContentHash: 'a'.repeat(64),
+      distributionMode: 'definition_only' as const,
+      installedAt: '2026-12-18T00:00:00.000Z',
+    };
+    await expect(upsertPackageInstallInDaemon(row)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.pipeline.packageInstalls.flushFailed',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(flush.mock.calls.length).toBeGreaterThan(1);
+    expect(await s6s8FindInstall(routeDataRoot, row.owner)).toEqual(row);
+  }, 30_000);
+
+  it('confirms a committed skill pin after every upsert reply is lost (CAN-9910)', async () => {
+    mockDaemonSession(undefined, true);
+    const row = {
+      owner: { kind: 'skill' as const, localId: 'reply-lost' },
+      pipelineContentHash: 'a'.repeat(64),
+      packageDigest: `pp:v1:${'b'.repeat(43)}`,
+      supportingFilesComplete: true,
+      installedAt: '2026-12-18T00:00:00.000Z',
+    };
+    await expect(upsertPackageInstallInDaemon(row)).resolves.toBeUndefined();
+    expect(await s6s8FindInstall(routeDataRoot, row.owner)).toEqual(row);
+  }, 30_000);
+
+  it('refuses to confirm a lost-reply upsert when parent directory durability cannot be confirmed (CAN-9910)', async () => {
+    mockDaemonSession(undefined, true);
+    const flushSpy = jest
+      .spyOn(s6s8DirectoryFlush, 'flushDirectory')
+      .mockRejectedValue(new Error('Directory flush failed'));
+    const row = {
+      owner: { kind: 'skill' as const, localId: 'reply-lost-unflushed' },
+      pipelineContentHash: 'a'.repeat(64),
+      packageDigest: `pp:v1:${'c'.repeat(43)}`,
+      supportingFilesComplete: true,
+      installedAt: '2026-12-18T00:00:00.000Z',
+    };
+    try {
+      await expect(upsertPackageInstallInDaemon(row)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(flushSpy).toHaveBeenCalledWith(routeDataRoot);
+    } finally {
+      flushSpy.mockRestore();
+    }
+  }, 30_000);
+
+  it('rolls back a skill install ledger row after flushFailed and preserves files if ledger rollback also fails (CAN-9910)', async () => {
+    const mainPaths = await import('../../lib/paths');
+    const skillPaths = await import('../paths');
+    const { installSubjectCapabilityPackage } =
+      await import('../skill-package-install');
+    const { computePipelinePackageDigestSync } =
+      await import('@canopy/desktop-shared/node');
+    const packagesRoot = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-packages',
+      'v1',
+    );
+    jest.spyOn(mainPaths, 'getDataDir').mockReturnValue(routeDataRoot);
+    jest
+      .spyOn(mainPaths, 'getPipelinePackagesDir')
+      .mockReturnValue(packagesRoot);
+    // The skill store materializes packages under the data dir's custom
+    // source (CAN-9911), so files are read where the store writes them.
+    const skillsRoot = skillPaths.getSourceDir('custom:app');
+    await s6s8FsPromises.mkdir(skillsRoot, { recursive: true });
+
+    const skillBytes = Buffer.from('# Demo Skill\n', 'utf8');
+    const skillSha = s6s8Crypto
+      .createHash('sha256')
+      .update(skillBytes)
+      .digest('hex');
+    // The import writes SKILL.md itself; the install copies supporting files.
+    const refBytes = Buffer.from('reference\n', 'utf8');
+    const refSha = s6s8Crypto
+      .createHash('sha256')
+      .update(refBytes)
+      .digest('hex');
+    const writeImportedSkill = async (localName: string): Promise<void> => {
+      await s6s8FsPromises.mkdir(s6s8Path.join(skillsRoot, localName), {
+        recursive: true,
+      });
+      await s6s8FsPromises.writeFile(
+        s6s8Path.join(skillsRoot, localName, 'SKILL.md'),
+        skillBytes,
+      );
+    };
+    const manifest = {
+      version: 1 as const,
+      pipelineContentHash: skillSha,
+      resources: [
+        {
+          id: 'res-skill-1',
+          kind: 'standalone_skill' as const,
+          displayName: 'demo-skill',
+          sourceLabel: 'Custom',
+          sourceVisibility: 'local' as const,
+          invocationKeys: ['/demo-skill'],
+          dependencyResourceIds: [],
+          trees: [
+            {
+              provider: 'claude' as const,
+              runtimeKind: 'standalone_skill' as const,
+              rootName: 'demo-skill',
+              entries: [
+                {
+                  path: 'SKILL.md',
+                  sha256: skillSha,
+                  size: skillBytes.length,
+                  mode: 'read' as const,
+                },
+                {
+                  path: 'reference.md',
+                  sha256: refSha,
+                  size: refBytes.length,
+                  mode: 'read' as const,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      bindings: [
+        {
+          target: 'subject' as const,
+          resourceIds: ['res-skill-1'],
+        },
+      ],
+      environmentRequirements: [],
+      totalFiles: 2,
+      totalBytes: skillBytes.length + refBytes.length,
+    };
+    const digest = computePipelinePackageDigestSync(manifest);
+    const makeRequest = (
+      localId: string,
+      rootName: string,
+    ): Parameters<typeof installSubjectCapabilityPackage>[0] => ({
+      owner: { kind: 'skill' as const, localId },
+      packageRef: {
+        digest,
+        version: 1 as const,
+      },
+      download: { digest, manifest },
+      fetchBlob: (sha256) =>
+        Promise.resolve(
+          new Uint8Array(sha256 === refSha ? refBytes : skillBytes),
+        ),
+      primarySkill: {
+        localName: rootName,
+        rootName: 'demo-skill',
+      },
+    });
+
+    // Case 1: flush fails during upsert (after rename), then succeeds on rollback restore.
+    let failCount = 4; // 1 initial attempt + 3 keyed resends of upsert
+    const transientFlush = jest.fn((dir: string) => {
+      if (failCount > 0) {
+        failCount -= 1;
+        return Promise.reject(new Error('Transient flush failure'));
+      }
+      return s6s8FlushDirectory(dir);
+    });
+    mockDaemonSession(undefined, false, transientFlush);
+    const owner1 = {
+      kind: 'skill' as const,
+      localId: 'custom:app/demo-transient',
+    };
+    await writeImportedSkill('demo-transient');
+    await expect(
+      installSubjectCapabilityPackage(
+        makeRequest(owner1.localId, 'demo-transient'),
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.pipeline.packageInstalls.flushFailed' },
+    });
+    expect(await s6s8FindInstall(routeDataRoot, owner1)).toBeNull();
+    // The ledger was put back, so the copied supporting file is undone.
+    await expect(
+      s6s8FsPromises.stat(
+        s6s8Path.join(skillsRoot, 'demo-transient', 'reference.md'),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Case 2: the upsert's rename lands but its flush fails, and the daemon
+    // is then unreachable for the rollback restore, so the visible row stays.
+    // Do not delete skill files out from under an un-reverted ledger pin.
+    const persistentFlush = jest.fn(() =>
+      Promise.reject(new Error('Persistent flush failure')),
+    );
+    mockDaemonSession(undefined, false, persistentFlush);
+    const route = await import('../../lib/daemon-pipeline-package-route');
+    const restoreSpy = jest
+      .spyOn(route, 'restorePackageInstallInDaemon')
+      .mockRejectedValue(new Error('The background service is unavailable.'));
+    const owner2 = {
+      kind: 'skill' as const,
+      localId: 'custom:app/demo-persistent',
+    };
+    await writeImportedSkill('demo-persistent');
+    try {
+      await expect(
+        installSubjectCapabilityPackage(
+          makeRequest(owner2.localId, 'demo-persistent'),
+        ),
+      ).rejects.toThrow(/rollback was incomplete/);
+      expect(restoreSpy).toHaveBeenCalled();
+    } finally {
+      restoreSpy.mockRestore();
+    }
+    expect(await s6s8FindInstall(routeDataRoot, owner2)).not.toBeNull();
+    expect(
+      await s6s8FsPromises.readFile(
+        s6s8Path.join(skillsRoot, 'demo-persistent', 'reference.md'),
+        'utf8',
+      ),
+    ).toBe('reference\n');
+
+    // Case 3: the upsert's outcome is unknown and the restore throws while
+    // the previous row (none) is still what the ledger shows. The upsert can
+    // still land after that read, so the files stay.
+    mockDaemonSession();
+    const lateUpsert = jest
+      .spyOn(route, 'upsertPackageInstallInDaemon')
+      .mockRejectedValue(new Error('The background service is unavailable.'));
+    const lateRestore = jest
+      .spyOn(route, 'restorePackageInstallInDaemon')
+      .mockRejectedValue(new Error('The background service is unavailable.'));
+    const owner3 = {
+      kind: 'skill' as const,
+      localId: 'custom:app/demo-late',
+    };
+    await writeImportedSkill('demo-late');
+    try {
+      await expect(
+        installSubjectCapabilityPackage(
+          makeRequest(owner3.localId, 'demo-late'),
+        ),
+      ).rejects.toThrow(/rollback was incomplete/);
+      expect(lateUpsert).toHaveBeenCalled();
+      expect(lateRestore).toHaveBeenCalled();
+    } finally {
+      lateUpsert.mockRestore();
+      lateRestore.mockRestore();
+    }
+    expect(await s6s8FindInstall(routeDataRoot, owner3)).toBeNull();
+    expect(
+      await s6s8FsPromises.readFile(
+        s6s8Path.join(skillsRoot, 'demo-late', 'reference.md'),
+        'utf8',
+      ),
+    ).toBe('reference\n');
+  }, 60_000);
+
+  it('resends a write whose reply was lost under the same idempotency key (core.pipeline.packageInstalls.remove)', async () => {
+    const keys: string[] = [];
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: 'test-authority',
+        canonicalDataRoot: routeDataRoot,
+      });
+    jest
+      .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+      .mockReturnValue({
+        get: () =>
+          Promise.resolve({
+            client: {
+              signal: new AbortController().signal,
+              instruction: (
+                _name: string,
+                _params: unknown,
+                options: { metadata: { idempotencyKey: string } },
+              ) => {
+                keys.push(options.metadata.idempotencyKey);
+                if (keys.length === 1)
+                  return Promise.reject(
+                    s6s8MarkUnreachable(
+                      new Error('socket closed'),
+                      'connection_lost',
+                    ),
+                  );
+                return Promise.resolve({});
+              },
+            },
+          }),
+      } as unknown as ReturnType<
+        typeof electronDaemonAccess.getElectronDaemonConnections
+      >);
+    await removePackageInstallInDaemon({
+      kind: 'pipeline',
+      localPipelineId: 'pipe-1',
+    });
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  /** Two writers with their own queues, ordered only by the owner lock. */
+  function twoProcessWriters(): {
+    storePath: string;
+    main: ReturnType<typeof createPipelinePackageInstallWriter>;
+    daemon: ReturnType<typeof createPipelinePackageInstallWriter>;
+  } {
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    let isolated: typeof S6s8WriterModule | undefined;
+    jest.isolateModules(() => {
+      isolated = jest.requireActual<typeof S6s8WriterModule>(
+        '@canopy/core-runtime/node/pipeline/store/daemon',
+      );
+    });
+    if (!isolated) throw new Error('writer module not loaded');
+    const lock = {
+      ensurePrivateLockDirectory: s6s8EnsurePrivateLockDirectory,
+      withOwnerLockFile: s6s8WithOwnerLockFile,
+    };
+    return {
+      storePath,
+      main: createPipelinePackageInstallWriter({
+        flushDirectory: s6s8FlushDirectory,
+        storePath,
+        lock,
+      }),
+      daemon: isolated.createPipelinePackageInstallWriter({
+        flushDirectory: s6s8FlushDirectory,
+        storePath,
+        lock,
+      }),
+    };
+  }
+
+  it('never lets an undo overwrite a newer pin written at the same time, in either order (core.pipeline.packageInstalls.restore)', async () => {
+    const { storePath, main, daemon } = twoProcessWriters();
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    const owner = {
+      kind: 'automation' as const,
+      localAutomationId: 'auto_race',
+    };
+    const pin = (
+      letter: string,
+      at: string,
+    ): Parameters<typeof s6s8FixtureUpsert>[1] => ({
+      owner,
+      pipelineContentHash: hash,
+      packageDigest: `pp:v1:${letter.repeat(43)}`,
+      installedAt: at,
+    });
+    const old = pin('A', '2026-12-17T00:00:00.000Z');
+    const wrote = pin('B', '2026-12-17T00:00:01.000Z');
+    const newer = pin('D', '2026-12-17T00:00:02.000Z');
+    const runs: Array<() => Promise<unknown>> = [
+      // The newer pin lands first, then the undo.
+      async () => {
+        await daemon.upsert(newer);
+        return main.restore(owner, wrote, old);
+      },
+      // The undo lands first, then the newer pin.
+      async () => {
+        await main.restore(owner, wrote, old);
+        return daemon.upsert(newer);
+      },
+      // Both at once from two processes.
+      () =>
+        Promise.all([main.restore(owner, wrote, old), daemon.upsert(newer)]),
+    ];
+    for (const run of runs) {
+      for (let round = 0; round < 4; round += 1) {
+        await daemon.upsert(wrote);
+        await run();
+        expect(
+          await s6s8FindInstall(s6s8Path.dirname(storePath), owner),
+        ).toEqual(newer);
+      }
+    }
+    // With nothing newer, the undo puts the old pin back.
+    await daemon.upsert(wrote);
+    expect(await main.restore(owner, wrote, old)).toBe(true);
+    expect(await s6s8FindInstall(s6s8Path.dirname(storePath), owner)).toEqual(
+      old,
+    );
+  });
+
+  it('releases a package all at once and never drops a link written at the same time, in either order (core.pipeline.packageInstalls.releasePackage)', async () => {
+    const { storePath, main, daemon } = twoProcessWriters();
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    const digest = `pp:v1:${'E'.repeat(43)}`;
+    const link = (
+      id: string,
+      at: string,
+    ): Parameters<typeof s6s8FixtureUpsert>[1] => ({
+      owner: { kind: 'pipeline' as const, localPipelineId: id },
+      pipelineContentHash: hash,
+      packageDigest: digest,
+      installedAt: at,
+    });
+    const stale = link('pipe-1', '2026-12-17T00:00:00.000Z');
+    const other = link('pipe-2', '2026-12-17T00:00:00.000Z');
+    const fresh = link('pipe-1', '2026-12-17T00:00:03.000Z');
+    const runs: Array<() => Promise<unknown>> = [
+      async () => {
+        await daemon.upsert(fresh);
+        return main.releasePackage(digest, [stale, other]);
+      },
+      async () => {
+        await main.releasePackage(digest, [stale, other]);
+        return daemon.upsert(fresh);
+      },
+      () =>
+        Promise.all([
+          main.releasePackage(digest, [stale, other]),
+          daemon.upsert(fresh),
+        ]),
+    ];
+    for (const run of runs) {
+      for (let round = 0; round < 4; round += 1) {
+        await daemon.upsert(stale);
+        await daemon.upsert(other);
+        await run();
+        expect(
+          await s6s8FindInstall(s6s8Path.dirname(storePath), fresh.owner),
+        ).toEqual(fresh);
+        expect(
+          await s6s8FindInstall(s6s8Path.dirname(storePath), other.owner),
+        ).toBeNull();
+      }
+    }
+    // An automation that installs the package meanwhile keeps every link.
+    await daemon.upsert(stale);
+    await daemon.upsert(other);
+    const automation = {
+      owner: { kind: 'automation' as const, localAutomationId: 'auto_e' },
+      pipelineContentHash: hash,
+      packageDigest: digest,
+      installedAt: '2026-12-17T00:00:04.000Z',
+    };
+    await Promise.all([
+      daemon.upsert(automation),
+      main.releasePackage(digest, [stale, other]),
+    ]);
+    const links = [
+      await s6s8FindInstall(s6s8Path.dirname(storePath), stale.owner),
+      await s6s8FindInstall(s6s8Path.dirname(storePath), other.owner),
+    ].filter((row) => row !== null).length;
+    // Either the release went first (both gone) or the install did (both
+    // kept); never one without the other.
+    expect([0, 2]).toContain(links);
+  });
+
+  it('matches a legacy row whose installedAt is past the wire bound in the ISO form the route sends it in (core.pipeline.packageInstalls.{restore,releasePackage})', async () => {
+    mockDaemonSession();
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    const digest = `pp:v1:${'L'.repeat(43)}`;
+    // Parseable, but longer than the 256 characters the wire carries.
+    const legacyAt = `Thu Dec 17 2026 00:00:00 GMT+0000 (${'x'.repeat(300)})`;
+    const legacy = (id: string): Parameters<typeof s6s8FixtureUpsert>[1] => ({
+      owner: { kind: 'pipeline' as const, localPipelineId: id },
+      pipelineContentHash: hash,
+      packageDigest: digest,
+      installedAt: legacyAt,
+    });
+    const storePath = s6s8Path.join(
+      routeDataRoot,
+      'pipeline-package-installs.json',
+    );
+    await s6s8FsPromises.writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        records: [legacy('pipe-legacy-1'), legacy('pipe-legacy-2')],
+      }),
+      'utf8',
+    );
+    // The rows as main read them go out in ISO form and still match.
+    expect(
+      await releasePackageInstallsInDaemon(digest, [legacy('pipe-legacy-1')]),
+    ).toBe(1);
+    expect(
+      await restorePackageInstallInDaemon(
+        legacy('pipe-legacy-2').owner,
+        legacy('pipe-legacy-2'),
+        null,
+      ),
+    ).toBe(true);
+    expect(
+      await s6s8FindInstall(
+        s6s8Path.dirname(storePath),
+        legacy('pipe-legacy-1').owner,
+      ),
+    ).toBeNull();
+    expect(
+      await s6s8FindInstall(
+        s6s8Path.dirname(storePath),
+        legacy('pipe-legacy-2').owner,
+      ),
+    ).toBeNull();
+  });
+
+  it('refuses core.pipeline.packageInstalls.* without the package write grant and never writes the ledger', async () => {
+    mockDaemonSession([PIPELINE_PACKAGE_GRANTS.read]);
+    const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
+    await expect(
+      upsertPackageInstallInDaemon({
+        owner: { kind: 'pipeline', localPipelineId: 'pipe-1' },
+        pipelineContentHash: hash,
+        distributionMode: 'definition_only',
+        installedAt: '2026-12-17T00:00:00.000Z',
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable' },
+    });
+    await expect(
+      s6s8FsPromises.access(
+        s6s8Path.join(routeDataRoot, 'pipeline-package-installs.json'),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('routes core.automation.run.list (automations:list-runs) over the desktop daemon route against a fixture archive', async () => {
@@ -4359,6 +5549,100 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
     );
     expect(missing(other)).toEqual(neither);
     expect(missing(await container([], [agent]))).toEqual(neither);
+  });
+});
+
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+
+/** Registers chat-project:* once; the template package channels are CAN-9910's. */
+let templatePackageChannels: Promise<void> | undefined;
+function registerTemplatePackageChannels(): Promise<void> {
+  templatePackageChannels ??= import('../../ipc/chat-projects').then(
+    ({ registerChatProjectHandlers }) =>
+      registerChatProjectHandlers({
+        dispatcher: {
+          query: () => Promise.reject(new Error('unexpected in process')),
+          instruction: () => Promise.reject(new Error('unexpected in process')),
+        } as never,
+        resolveCaller: () => {
+          throw new Error('unexpected caller');
+        },
+      }),
+  );
+  return templatePackageChannels;
+}
+
+function callChannel(channel: string, ...args: unknown[]): Promise<unknown> {
+  const handler = mockIpcHandlers.get(channel);
+  if (handler === undefined) throw new Error(`no handler for ${channel}`);
+  return handler({ sender: {} }, ...args);
+}
+
+// CAN-9910: a project template's package review runs on the daemon registry.
+// The template channels drive core.catalog.packageAnalysis.analyzeSubject,
+// core.catalog.packageAnalysis.cancel and core.catalog.packageAnalysis.commit
+// through the daemon's own registry (the in-process route above); a cancelled
+// analysis can never be uploaded.
+describe('project template package channels on the daemon package analysis registry (CAN-9910)', () => {
+  const document = {
+    version: 1,
+    name: 'Template',
+    description: '',
+    instructions: '',
+    plugins: [],
+    customSkills: [],
+  };
+
+  it('analyzes with core.catalog.packageAnalysis.analyzeSubject, cancels with core.catalog.packageAnalysis.cancel, and uploads only a live analysis with core.catalog.packageAnalysis.commit', async () => {
+    await registerTemplatePackageChannels();
+    const crud = await import('../../lib/cowork-workspace-crud');
+    const projects = jest
+      .spyOn(crud, 'listCoworkWorkspacesAsChatProjects')
+      .mockResolvedValue([
+        { id: 'template-project', name: 'Template' } as never,
+      ]);
+    const uploads: string[] = [];
+    const cloud = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input: RequestInfo | URL): Promise<Response> => {
+        uploads.push(String(input instanceof Request ? input.url : input));
+        return Promise.resolve(new Response('{}', { status: 503 }));
+      });
+    try {
+      const analyze = (): Promise<unknown> =>
+        callChannel(IPC_CHANNELS.chatProjectTemplatePackageAnalyze, {
+          projectId: 'template-project',
+          document,
+        });
+      const cancelled = await analyze();
+      expect(field(cancelled, 'state')).toBe('ready');
+      await expect(
+        callChannel(
+          IPC_CHANNELS.chatProjectTemplatePackageCancelAnalysis,
+          field(cancelled, 'analysisId'),
+        ),
+      ).resolves.toBeUndefined();
+      await expect(
+        callChannel(IPC_CHANNELS.chatProjectTemplatePackageCommit, {
+          analysisId: field(cancelled, 'analysisId'),
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(uploads).toEqual([]);
+
+      const live = await analyze();
+      expect(field(live, 'analysisId')).not.toBe(
+        field(cancelled, 'analysisId'),
+      );
+      await expect(
+        callChannel(IPC_CHANNELS.chatProjectTemplatePackageCommit, {
+          analysisId: field(live, 'analysisId'),
+        }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(uploads.length).toBeGreaterThan(0);
+    } finally {
+      cloud.mockRestore();
+      projects.mockRestore();
+    }
   });
 });
 

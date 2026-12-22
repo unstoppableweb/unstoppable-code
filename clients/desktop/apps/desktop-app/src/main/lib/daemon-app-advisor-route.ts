@@ -22,6 +22,9 @@ import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
   CORE_APP_ADVISOR_WORKSPACE_GRANTS,
+  type CoreAppAdvisorFileIndexGetResult,
+  type CoreAppAdvisorSettingsLoadResult,
+  type CoreAppAdvisorSettingsViewResult,
   type CoreAppAdvisorSettingsSaveParams,
 } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
@@ -46,10 +49,15 @@ import { getDataDir, isSameDataRoot } from './paths';
  * - `core.appAdvisor.instructions.scaffold`
  * - `core.appAdvisor.instructions.load`
  * - `core.appAdvisor.instructions.save`
+ * - `core.appAdvisor.settings.load`
  * - `core.appAdvisor.settings.read`
  * - `core.appAdvisor.settings.save`
+ * - `core.appAdvisor.fileIndex.get` (CAN-9909: the configuration composer's
+ *   index of the Orchestrator home)
  *
- * All five run only on core-daemon as the launching desktop's proven peer,
+ * - `core.appAdvisor.settings.view` (CAN-9910)
+ *
+ * All eight run only on core-daemon as the launching desktop's proven peer,
  * on macOS, Linux, and Windows. They fail closed: an outage, a missing grant,
  * or a daemon on another data folder is a typed refusal, and Electron main
  * never reads or writes `settings.json` or writes `instruction-save.json` or
@@ -64,15 +72,21 @@ import { getDataDir, isSameDataRoot } from './paths';
 const SCAFFOLD = 'core.appAdvisor.instructions.scaffold' as const;
 const LOAD = 'core.appAdvisor.instructions.load' as const;
 const SAVE_INSTRUCTIONS = 'core.appAdvisor.instructions.save' as const;
+const LOAD_SETTINGS = 'core.appAdvisor.settings.load' as const;
+const VIEW_SETTINGS = 'core.appAdvisor.settings.view' as const;
 const READ_SETTINGS = 'core.appAdvisor.settings.read' as const;
 const SAVE_SETTINGS = 'core.appAdvisor.settings.save' as const;
+const FILE_INDEX = 'core.appAdvisor.fileIndex.get' as const;
 
 type WorkspaceOp =
   | typeof SCAFFOLD
   | typeof LOAD
   | typeof SAVE_INSTRUCTIONS
+  | typeof LOAD_SETTINGS
+  | typeof VIEW_SETTINGS
   | typeof READ_SETTINGS
-  | typeof SAVE_SETTINGS;
+  | typeof SAVE_SETTINGS
+  | typeof FILE_INDEX;
 
 /** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_APP_ADVISOR_WORKSPACE_PLATFORMS: Readonly<
@@ -195,11 +209,15 @@ export interface DaemonAppAdvisorWorkspaceSender {
     request: AppAdvisorClaudeMdSaveRequest,
     idempotencyKey: string,
   ): Promise<AppAdvisorClaudeMdSaveResponse>;
+  loadSettings(): Promise<CoreAppAdvisorSettingsLoadResult>;
+  viewSettings(): Promise<CoreAppAdvisorSettingsViewResult>;
   readSettings(): Promise<AppAdvisorWorkspaceSettingsFile>;
   saveSettings(
     params: CoreAppAdvisorSettingsSaveParams,
     idempotencyKey: string,
   ): Promise<AppAdvisorWorkspaceSettingsFile>;
+  /** One page of the Orchestrator home's file index (CAN-9909). */
+  readFileIndex(cursor?: string): Promise<CoreAppAdvisorFileIndexGetResult>;
 }
 
 /**
@@ -218,8 +236,11 @@ export function appAdvisorWorkspaceSender(
       SCAFFOLD,
       LOAD,
       SAVE_INSTRUCTIONS,
+      LOAD_SETTINGS,
+      VIEW_SETTINGS,
       READ_SETTINGS,
       SAVE_SETTINGS,
+      FILE_INDEX,
     ],
     clientInstanceId: 'electron-main:app-advisor-workspace',
     grants: [
@@ -318,6 +339,19 @@ export function appAdvisorWorkspaceSender(
       );
       return result.revision;
     },
+    loadSettings: () =>
+      run(LOAD_SETTINGS, (session, options) =>
+        session.instruction(LOAD_SETTINGS, {}, options),
+      ),
+    viewSettings: async () => {
+      try {
+        return await run(VIEW_SETTINGS, (session, options) =>
+          session.instruction(VIEW_SETTINGS, {}, options),
+        );
+      } catch (error) {
+        mapDaemonDomainError(error);
+      }
+    },
     readSettings: async () => {
       try {
         return await run(READ_SETTINGS, (session, options) =>
@@ -334,6 +368,19 @@ export function appAdvisorWorkspaceSender(
           metadata: { ...options.metadata, idempotencyKey },
         }),
       ),
+    readFileIndex: async (cursor) => {
+      try {
+        return await run(FILE_INDEX, (session, options) =>
+          session.query(
+            FILE_INDEX,
+            cursor === undefined ? {} : { cursor },
+            options,
+          ),
+        );
+      } catch (error) {
+        mapDaemonDomainError(error);
+      }
+    },
   };
 }
 
@@ -378,6 +425,22 @@ export function saveAppAdvisorInstructionsInDaemon(
   return production().saveInstructions(request, randomUUID());
 }
 
+export function loadAppAdvisorSettingsInDaemon(): Promise<CoreAppAdvisorSettingsLoadResult> {
+  return production().loadSettings();
+}
+
+export async function readAppAdvisorSettingsViewInDaemon(): Promise<CoreAppAdvisorSettingsViewResult> {
+  const { registerDaemonCatalogOwnerHandler } =
+    await import('./daemon-catalog-selection-route');
+  const { ensureDaemonPipelineOwnerSettlement } =
+    await import('../pipelines/daemon-pipeline-owner');
+  registerDaemonCatalogOwnerHandler();
+  await ensureDaemonPipelineOwnerSettlement().catch((error: unknown) => {
+    throw unavailable(error);
+  });
+  return production().viewSettings();
+}
+
 export function readAppAdvisorSettingsInDaemon(): Promise<AppAdvisorWorkspaceSettingsFile> {
   return production().readSettings();
 }
@@ -400,4 +463,26 @@ export function saveAppAdvisorSettingsInDaemon(
     ...(expectedConfigRevision !== undefined ? { expectedConfigRevision } : {}),
   };
   return production().saveSettings(params, idempotencyKey ?? randomUUID());
+}
+
+/**
+ * The Orchestrator home's file index for the configuration composer, every
+ * page read from core-daemon (CAN-9909). Electron main never walks the home
+ * itself; an outage is the route's typed refusal.
+ */
+export async function readAppAdvisorFileIndexInDaemon(): Promise<
+  CoreAppAdvisorFileIndexGetResult['repos']
+> {
+  const sender = production();
+  let page = await sender.readFileIndex();
+  const repos = page.repos.map((repo) => ({ ...repo, files: [...repo.files] }));
+  while (page.nextCursor !== null) {
+    page = await sender.readFileIndex(page.nextCursor);
+    for (const next of page.repos) {
+      const into = repos.find((repo) => repo.repoId === next.repoId);
+      if (into) into.files.push(...next.files);
+      else repos.push({ ...next, files: [...next.files] });
+    }
+  }
+  return repos;
 }

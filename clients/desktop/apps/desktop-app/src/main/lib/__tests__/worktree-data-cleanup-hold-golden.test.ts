@@ -266,6 +266,7 @@ import {
   listWorktreePageThroughCore,
   requestWorktreeDataPurgeSweep,
   setPanelLayoutModeFolderCommitForTests,
+  setPostCommitPurgeSweepForTests,
   sweepPendingWorktreeDataPurges,
   type ListWorktreePage,
 } from '../worktree-data-purge-queue';
@@ -2807,6 +2808,272 @@ it("keeps a queued worktree whose row core can't read, through the real core lis
     await closeStore();
   }
 }, 60_000);
+
+const QUEUED_ENTRY = {
+  projectId: PROJECT,
+  worktreeId: WORKTREE,
+  storageKey: WORKTREE,
+  checkoutName: WORKTREE,
+};
+
+function unavailable(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message,
+    retry: { kind: 'never' },
+  });
+}
+
+it('clears the detected plans in the sweep when the tracked clear fails, and a later sweep clears the plans (CAN-10588)', async () => {
+  await queuedWithData();
+  listWorktrees([LIVE]);
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const write = jest.mocked(writePlanRecordOnDaemon);
+  const clear = jest.mocked(clearDetectedPlansOnDaemon);
+  // Both clears fail: both errors are reported and both files stay.
+  write.mockRejectedValueOnce(unavailable('The plans clear failed.'));
+  clear.mockRejectedValueOnce(unavailable('The detected clear failed.'));
+  const both = await sweepPendingWorktreeDataPurges(listedPage).catch(
+    (error: unknown) => error,
+  );
+  expect(both).toBeInstanceOf(AggregateError);
+  expect(both).toMatchObject({
+    errors: [
+      {
+        errors: [
+          { message: 'The plans clear failed.' },
+          { message: 'The detected clear failed.' },
+        ],
+      },
+    ],
+  });
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=true detected=true',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+
+  // The tracked clear fails alone: the detected one still runs.
+  events.length = 0;
+  write.mockRejectedValueOnce(unavailable('The plans clear failed.'));
+  await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
+    AggregateError,
+  );
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=true detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+
+  events.length = 0;
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=false`,
+    'release dataCleanup plans=false detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('clears the tracked plans in the sweep when the detected clear is unavailable, and a later sweep clears the detected plans (CAN-10588)', async () => {
+  await queuedWithData();
+  listWorktrees([LIVE]);
+  const events: string[] = [];
+  recordingConfirmer(events);
+  jest
+    .mocked(clearDetectedPlansOnDaemon)
+    .mockRejectedValueOnce(unavailable('The detected clear failed.'));
+  await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
+    AggregateError,
+  );
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=false detected=true',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+
+  events.length = 0;
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+    'release dataCleanup plans=false detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+/** Readiness a case signals itself, for the sweep queued under a holder. */
+function controlledFenceReadiness(ready: boolean): {
+  readonly listeners: Set<() => void>;
+  signal(): void;
+} {
+  let generation = ready ? 1 : 0;
+  const listeners = new Set<() => void>();
+  setPostCommitPurgeSweepForTests({
+    readiness: {
+      generation: () => generation,
+      onReady: (listener) => {
+        listeners.add(listener);
+        return (): void => {
+          listeners.delete(listener);
+        };
+      },
+    },
+    listPage: listedPage,
+  });
+  return {
+    listeners,
+    signal(): void {
+      generation += 1;
+      for (const listener of Array.from(listeners)) listener();
+    },
+  };
+}
+
+async function eventually(check: () => Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error('The background sweep never ran.');
+}
+
+/** Gives a background sweep that should not run the time to show itself. */
+async function idle(): Promise<void> {
+  for (let tick = 0; tick < 20; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+/**
+ * A delete under one holder: its detected clear is unavailable, so cleanup
+ * queues the worktree; a sweep in the holder finds it still listed; then its
+ * row removal commits and the holder ends.
+ */
+async function deleteQueuingDetectedClear(events: string[]): Promise<void> {
+  listWorktrees([LIVE, WORKTREE]);
+  mockLatched = true;
+  jest
+    .mocked(clearDetectedPlansOnDaemon)
+    .mockImplementationOnce(
+      jest.requireActual<typeof DetectedWriteRoute>(
+        '../daemon-plan-detected-write-route',
+      ).clearDetectedPlansOnDaemon,
+    );
+  await runAsLocalFenceHolder(async () => {
+    await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
+      deferLocalWatcherCancellationCommit: true,
+    });
+    mockLatched = false;
+    await sweepPendingWorktreeDataPurges(listedPage);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+    listWorktrees([LIVE]);
+    events.push('row removed');
+  });
+}
+
+it('sweeps once after the row removal commits and the holder ends, under a hold confirmed after the delete releases its own (CAN-10588)', async () => {
+  const events: string[] = [];
+  recordingConfirmer(events);
+  controlledFenceReadiness(true);
+  try {
+    await deleteQueuingDetectedClear(events);
+    await eventually(
+      async () => (await pendingWorktreeDataPurges()).length === 0,
+    );
+    await idle();
+    expect(events).toEqual([
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+      'row removed',
+      'release dataCleanup plans=false detected=true',
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+      'release dataCleanup plans=false detected=false',
+    ]);
+  } finally {
+    setPostCommitPurgeSweepForTests(null);
+  }
+});
+
+it('waits for the fence to be ready when the holder ends before it, then sweeps once (CAN-10588)', async () => {
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const fence = controlledFenceReadiness(false);
+  try {
+    await deleteQueuingDetectedClear(events);
+    await eventually(() => Promise.resolve(fence.listeners.size === 1));
+    // Another holder queuing meanwhile shares the one wait.
+    await runAsLocalFenceHolder(() =>
+      queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE }),
+    );
+    await idle();
+    expect(fence.listeners.size).toBe(1);
+    expect(events).toEqual([
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+      'row removed',
+      'release dataCleanup plans=false detected=true',
+    ]);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+
+    fence.signal();
+    expect(fence.listeners.size).toBe(0);
+    await eventually(
+      async () => (await pendingWorktreeDataPurges()).length === 0,
+    );
+    fence.signal();
+    await idle();
+    expect(events).toEqual([
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+      'row removed',
+      'release dataCleanup plans=false detected=true',
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+      'release dataCleanup plans=false detected=false',
+    ]);
+  } finally {
+    setPostCommitPurgeSweepForTests(null);
+  }
+});
+
+it('sweeps once more on the next readiness when the fence was ready before but its sweep leaves the worktree queued (CAN-10588)', async () => {
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const fence = controlledFenceReadiness(true);
+  try {
+    const deleted = deleteQueuingDetectedClear(events);
+    // Queued behind the delete's own clear: the fence has since closed, so
+    // the daemon refuses the post-commit sweep's clear.
+    jest
+      .mocked(clearDetectedPlansOnDaemon)
+      .mockRejectedValueOnce(unavailable('The activity stream is closed.'));
+    await deleted;
+    await eventually(() => Promise.resolve(fence.listeners.size === 1));
+    expect(events).toEqual([
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+      'row removed',
+      'release dataCleanup plans=false detected=true',
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+      'release dataCleanup plans=false detected=true',
+    ]);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
+
+    fence.signal();
+    expect(fence.listeners.size).toBe(0);
+    await eventually(
+      async () => (await pendingWorktreeDataPurges()).length === 0,
+    );
+    fence.signal();
+    await idle();
+    expect(fence.listeners.size).toBe(0);
+    expect(events).toEqual([
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+      'row removed',
+      'release dataCleanup plans=false detected=true',
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+      'release dataCleanup plans=false detected=true',
+      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
+      'release dataCleanup plans=false detected=false',
+    ]);
+  } finally {
+    setPostCommitPurgeSweepForTests(null);
+  }
+});
 
 describe('the dataCleanup hold by publish revision', () => {
   /**

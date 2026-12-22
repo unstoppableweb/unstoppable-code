@@ -15,6 +15,7 @@ import type {
   ReviewArtifactKey,
   ReviewSchedulerPorts,
 } from '@canopy/core-runtime/node/review/scheduler';
+import { ReviewModelUnavailableError } from '@canopy/core-runtime/node/review/daemon-review-control';
 import {
   CodeReviewStateAdmissionError,
   readCodeReviewState,
@@ -148,7 +149,7 @@ export function createDesktopReviewSchedulerPorts(): DesktopReviewSchedulerPorts
         const thinkingLevel = preferences.codeReviewThinkingLevel;
         const executionHarness = getExecutionHarnessForModel(model);
         if (!executionHarness) {
-          throw new Error(
+          throw new ReviewModelUnavailableError(
             `No execution harness is available for review model "${model}".`,
           );
         }
@@ -245,6 +246,7 @@ function generatorOptions(request: {
   selection: DesktopReviewSelection;
   taskKey: string;
   userInitiated: boolean;
+  signal?: AbortSignal;
 }): Parameters<typeof generateReviewAnnotations>[0] {
   return {
     diffBundleText: request.diffBundleText,
@@ -255,5 +257,6 @@ function generatorOptions(request: {
     thinkingLevel: request.selection.thinkingLevel,
     transcriptObserver: createHelperTranscriptObserver(request.taskKey),
     userInitiated: request.userInitiated,
+    ...(request.signal ? { signal: request.signal } : {}),
   };
 }

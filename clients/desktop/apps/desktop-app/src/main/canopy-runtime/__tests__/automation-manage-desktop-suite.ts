@@ -9,7 +9,9 @@
  * with the revision they read. Who asked stays in main behind a single-use
  * ticket bound to its operation; an answer outside the page's shapes is
  * refused; and nothing falls back to main when the daemon or main's owner
- * session is missing.
+ * session is missing. W622 adds the install dialog's shared install, a
+ * capability package's install stages and a shared workflow review's
+ * approval on the same route.
  */
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -257,6 +259,25 @@ export function registerAutomationManageDesktopSuite(): void {
           'automationsMoveSchedule',
           'moveSchedule',
         ],
+        // W622.
+        [
+          IPC_CHANNELS.automationsInstallShared,
+          'automations:install-shared',
+          'automationsInstallShared',
+          'installShared',
+        ],
+        [
+          IPC_CHANNELS.automationsCapabilityPackageInstall,
+          'automations:capability-package:install',
+          'automationsCapabilityPackageInstall',
+          'installCapabilityPackage',
+        ],
+        [
+          IPC_CHANNELS.automationsSharedPipelineReviewApprove,
+          'automations:shared-pipeline-review:approve',
+          'automationsSharedPipelineReviewApprove',
+          'approveSharedPipelineReview',
+        ],
       ];
       const operations: Record<string, string> = {
         list: 'core.automation.manage.list',
@@ -264,6 +285,11 @@ export function registerAutomationManageDesktopSuite(): void {
         delete: 'core.automation.manage.delete',
         runNow: 'core.automation.manage.runNow',
         moveSchedule: 'core.automation.manage.moveSchedule',
+        installShared: 'core.automation.manage.installShared',
+        installCapabilityPackage:
+          'core.automation.manage.installCapabilityPackage',
+        approveSharedPipelineReview:
+          'core.automation.manage.approveSharedPipelineReview',
       };
       const route = readFileSync(
         path.join(
@@ -288,6 +314,17 @@ export function registerAutomationManageDesktopSuite(): void {
           /\bservice\.(list|delete|runNow|moveSchedule)\(/,
         );
         expect(handler).not.toContain('createAutomationFromForm(');
+        // W622: the install and approval work runs only as the owner host.
+        for (const inMain of [
+          'installSharedAutomation(',
+          'installAutomationPipelines(',
+          'previewAutomationPipelines(',
+          'installAutomationCapabilityPackage(',
+          'removeAutomationCapabilityPackageInstall(',
+          'installCapabilityPackageStage(',
+          'service.approveSharedPipelineReview(',
+        ])
+          expect(handler).not.toContain(inMain);
         expect(route).toContain(`'${operations[method] ?? ''}'`);
       }
     });
@@ -654,6 +691,208 @@ export function registerAutomationManageDesktopSuite(): void {
       expect(scopes.has('core:automation')).toBe(false);
       expect(pass).toHaveBeenCalledTimes(1);
       expect(owner).toHaveBeenCalledTimes(2);
+    });
+
+    const pin = {
+      pipelineContentHash: 'a'.repeat(64),
+      distributionMode: 'package',
+      packageDigest: 'sha256:abc',
+    } as const;
+    const installRequest = (
+      existingAutomationId?: string,
+    ): DesktopTypes.InstallSharedAutomationRequest =>
+      ({
+        share: { id: 'share-1', automation: { name: 'Daily' } },
+        bindings: {},
+        installedAt: '2026-12-19T09:00:00.000Z',
+        source: 'shared',
+        ...(existingAutomationId !== undefined && { existingAutomationId }),
+      }) as never;
+
+    it('sends installs and review approvals to core-daemon, with who asked behind a ticket (W622)', async () => {
+      await load();
+      const revision = seed(['r']);
+      const seen: OwnerRequest[] = [];
+      const taken: unknown[] = [];
+      store.serveAutomationManage((request) => {
+        seen.push(request);
+        const { request: page } = request;
+        if (page.op === 'installShared') {
+          expect(Object.keys(page).sort()).toEqual(
+            page.existingAutomationId === undefined
+              ? ['callerTicket', 'op', 'request']
+              : ['callerTicket', 'existingAutomationId', 'op', 'request'],
+          );
+          expect(
+            core.takeAutomationManageCaller('create', page.callerTicket),
+          ).toBeUndefined();
+          return Promise.resolve({
+            ok: true,
+            automationId: 'new',
+            outcome: 'installed',
+          });
+        }
+        if (page.op === 'approveSharedPipelineReview') {
+          expect(Object.keys(page).sort()).toEqual([
+            'callerTicket',
+            'id',
+            'installPin',
+            'op',
+            'runNow',
+          ]);
+          taken.push(
+            core.takeAutomationManageCaller(
+              'approveSharedPipelineReview',
+              page.callerTicket,
+            ),
+          );
+          return Promise.resolve({
+            ok: true,
+            activity: { id: 'r' },
+            runError: 'The run could not start.',
+          });
+        }
+        if (page.op === 'installCapabilityPackage')
+          return Promise.resolve(
+            core.toAutomationCapabilityPackageAnswer(
+              page.request.stage === 'pipelines'
+                ? {
+                    pipelines: [
+                      {
+                        key: 'k',
+                        localPipelineId: 'p',
+                        pipelineContentHash: 'h',
+                        outcome: 'created',
+                      },
+                    ],
+                  }
+                : undefined,
+            ),
+          );
+        return Promise.resolve({ ok: true });
+      });
+      ensured = 0;
+      await expect(
+        route.automationManageDaemon.installShared(installRequest(), person),
+      ).resolves.toEqual({
+        ok: true,
+        automationId: 'new',
+        outcome: 'installed',
+      });
+      await route.automationManageDaemon.installShared(
+        installRequest('r'),
+        person,
+      );
+      await expect(
+        route.automationManageDaemon.installCapabilityPackage({
+          stage: 'pipelines',
+          remoteId: 'share-1',
+          packageRef: { digest: 'd' },
+        } as never),
+      ).resolves.toEqual({
+        pipelines: [
+          {
+            key: 'k',
+            localPipelineId: 'p',
+            pipelineContentHash: 'h',
+            outcome: 'created',
+          },
+        ],
+      });
+      await expect(
+        route.automationManageDaemon.installCapabilityPackage({
+          localAutomationId: 'gone',
+          remove: true,
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        route.automationManageDaemon.approveSharedPipelineReview(
+          { id: 'r', installPin: pin, runNow: true },
+          person,
+        ),
+      ).resolves.toEqual({
+        ok: true,
+        activity: { id: 'r' },
+        runError: 'The run could not start.',
+      });
+      expect(seen.map((request) => request.request.op)).toEqual([
+        'installShared',
+        'installShared',
+        'installCapabilityPackage',
+        'installCapabilityPackage',
+        'approveSharedPipelineReview',
+      ]);
+      for (const request of seen) expect(request.revision).toBe(revision);
+      expect(taken).toEqual([person]);
+      expect(descriptors).toHaveLength(5);
+      for (const descriptor of descriptors)
+        expect(descriptor).toMatchObject({
+          clientInstanceId: 'electron-main:automation-manage',
+          grants: [AUTOMATION_MANAGE_GRANT],
+        });
+      expect(ensured).toBe(5);
+    });
+
+    it("answers an install update or a review approval for a schedule the store doesn't hold without asking main (W622)", async () => {
+      await load('win32');
+      seed(['kept']);
+      const owner = jest.fn(() => Promise.resolve({ ok: true }));
+      store.serveAutomationManage(owner);
+      const refused = { ok: false, error: 'Activity not found.' };
+      await expect(
+        route.automationManageDaemon.installShared(
+          installRequest('gone'),
+          person,
+        ),
+      ).resolves.toEqual(refused);
+      await expect(
+        route.automationManageDaemon.approveSharedPipelineReview(
+          { id: 'gone', installPin: pin },
+          person,
+        ),
+      ).resolves.toEqual(refused);
+      expect(owner).not.toHaveBeenCalled();
+    }, 30_000);
+
+    it("throws a failed install stage's own message, and refuses an install answer outside its shapes (W622)", async () => {
+      await load();
+      seed(['r']);
+      store.serveAutomationManage(() =>
+        Promise.resolve(
+          core.automationManageOwnerFailure(
+            new Error('This package changed since it was reviewed.'),
+          ),
+        ),
+      );
+      await expect(
+        route.automationManageDaemon.installCapabilityPackage({
+          stage: 'pipelines',
+          remoteId: 'share-1',
+          packageRef: { digest: 'd' },
+        } as never),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'internal',
+          message: 'This package changed since it was reviewed.',
+        },
+      });
+      store.serveAutomationManage(() =>
+        Promise.resolve({ result: { pipelines: 'no' } }),
+      );
+      await expect(
+        route.automationManageDaemon.installCapabilityPackage({
+          localAutomationId: 'r',
+          remove: true,
+        }),
+      ).rejects.toMatchObject({
+        payload: { message: 'Automations answered with something unexpected.' },
+      });
+      store.serveAutomationManage(() => Promise.resolve({ ok: true }));
+      await expect(
+        route.automationManageDaemon.installShared(installRequest(), person),
+      ).rejects.toMatchObject({
+        payload: { message: 'Automations answered with something unexpected.' },
+      });
     });
 
     it('routes bots:schedules:read through core.automation.manage.list on core-daemon across platforms and fails closed (CAN-9910 W625)', async () => {

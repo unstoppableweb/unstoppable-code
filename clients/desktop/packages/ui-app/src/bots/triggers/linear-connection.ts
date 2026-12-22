@@ -90,6 +90,11 @@ export interface LinearTriggerConnection {
   readonly labels: readonly string[];
   /** Makes sure a Bot's default label exists; once per label, silently. */
   readonly ensureLabel: (label: string) => void;
+  /**
+   * Signed out, where the host can log the person in here (CAN-10689): opens
+   * its log-in. Without it, Connect waits for a log-in made elsewhere.
+   */
+  readonly signIn?: () => void;
 }
 
 /**

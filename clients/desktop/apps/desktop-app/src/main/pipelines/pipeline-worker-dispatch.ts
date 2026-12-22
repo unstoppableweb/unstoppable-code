@@ -1,3 +1,10 @@
+import {
+  assertScheduleLaunchAllowed,
+  assertWorkflowRunNotHeldByRollback,
+  isWorkflowRunHeldNow,
+  SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
+  whenRollbackDisabledLoaded,
+} from '../automations/schedule-fail-closed-hold';
 import type {
   ExecutionSecretAudience,
   ExecutionSecretGrantHandle,
@@ -189,6 +196,14 @@ export async function startPipelineThroughLocalWorker(
     : null;
   if (route && built && !built.ok)
     route.noteDaemonPipelineIneligible(built.reason);
+  // The failed-rollback records are read before admission checks them.
+  await whenRollbackDisabledLoaded();
+  assertScheduleLaunchAllowed(
+    options.initiator,
+    options.pipelinePreferenceLocator?.type === 'file'
+      ? undefined
+      : options.pipelineId,
+  );
   // Admission may refuse a launch. Do not leave an unredeemed grant behind.
   const grant = getDesktopExecutionSecrets().stage(
     { operation: 'worker.pipeline.execution.start', key: executionId },
@@ -371,6 +386,21 @@ export async function controlPipelineThroughLocalWorker(
     const rerun =
       control.operation === 'worker.pipeline.execution.retry' &&
       control.params.newExecutionId !== undefined;
+    // CAN-9910: a resume, retry or start over starts work of the saved run's
+    // workflow, so a rollback hold refuses it as it refuses a launch. A
+    // variant cancel is never refused: it records the cancel and leaves the
+    // run paused when its resume is held.
+    const heldRunId = stored?.pipeline_id;
+    const heldRunInitiator = stored?.initiator;
+    const assertNotHeld = (): Promise<void> =>
+      assertWorkflowRunNotHeldByRollback(heldRunId, heldRunInitiator);
+    const admitted =
+      (inner: PipelineControlLaunch): PipelineControlLaunch =>
+      async (dispatched, signal, secrets) => {
+        if (dispatched.operation !== 'worker.pipeline.matrixVariant.cancel')
+          await assertNotHeld();
+        return inner(dispatched, signal, secrets);
+      };
     // A marked run the app takes over is the app's once its own control went
     // through: its mark goes then, so no later control sends it back, and a
     // refused control leaves it. A rerun leaves its source alone.
@@ -445,6 +475,13 @@ export async function controlPipelineThroughLocalWorker(
               // variant cancel needs them only for the resume it may start.
               async () => {
                 await authorizeDaemonPipelineControl(dispatched, stored);
+                // A variant cancel is never refused here: a hold leaves it
+                // recording the cancel, paused, below.
+                if (
+                  dispatched.operation !==
+                  'worker.pipeline.matrixVariant.cancel'
+                )
+                  await assertNotHeld();
                 const secretEnv =
                   dispatched.operation ===
                   'worker.pipeline.matrixVariant.cancel'
@@ -489,7 +526,8 @@ export async function controlPipelineThroughLocalWorker(
               },
               // A held control (null) starts nothing, so it brings no
               // secrets and no environment for a run to go on with.
-              (prepared) => {
+              (gatedPrepared) => {
+                let prepared = gatedPrepared;
                 // Only the continuation needs the app's commit helper, or
                 // the app's executor for a worker run's model step. The
                 // live host still owns the paused variant, so let it record
@@ -509,12 +547,38 @@ export async function controlPipelineThroughLocalWorker(
                     return Promise.resolve(null);
                   resumeAfterCancel = true;
                 }
+                // A hold taken while the gates prepared: a start is refused,
+                // a variant cancel only records the cancel.
+                if (
+                  prepared &&
+                  !resumeAfterCancel &&
+                  isWorkflowRunHeldNow(heldRunId, heldRunInitiator)
+                ) {
+                  if (
+                    dispatched.operation !==
+                    'worker.pipeline.matrixVariant.cancel'
+                  )
+                    throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+                  prepared = null;
+                }
                 return route.controlPipelineInDaemon(
                   dispatched,
                   prepared && !resumeAfterCancel
                     ? prepared
                     : { secretEnv: {}, holdPaused: true },
                   executionsDir,
+                  // CAN-9910: rechecked right before each send, the resend
+                  // after a reconnect too.
+                  () => {
+                    if (!isWorkflowRunHeldNow(heldRunId, heldRunInitiator))
+                      return 'send';
+                    if (
+                      dispatched.operation !==
+                      'worker.pipeline.matrixVariant.cancel'
+                    )
+                      throw new Error(SCHEDULE_FAIL_CLOSED_RUN_MESSAGE);
+                    return 'holdPaused';
+                  },
                 );
               },
             );
@@ -534,7 +598,7 @@ export async function controlPipelineThroughLocalWorker(
             // Either the refreshed model needs the app or the daemon no
             // longer holds the run. A start over then starts in the app, as
             // a start the daemon can't run does; anything else is taken over.
-            if (rerun) return launch(dispatched, signal, secrets);
+            if (rerun) return admitted(launch)(dispatched, signal, secrets);
             await route.drainDaemonCommitHooksBeforeTakeover(
               executionId,
               executionsDir,
@@ -545,15 +609,15 @@ export async function controlPipelineThroughLocalWorker(
             // it is a control of its own, checked again, and the mark goes
             // only when that Resume goes on in the app (CAN-9909).
             if (dispatched.operation === 'worker.pipeline.matrixVariant.cancel')
-              return launch(dispatched, signal, secrets);
-            return takeOver(dispatched, signal, secrets);
+              return admitted(launch)(dispatched, signal, secrets);
+            return admitted(takeOver)(dispatched, signal, secrets);
           }
         : // Here too a variant cancel never drops the mark (CAN-9909).
           marked &&
             !rerun &&
             control.operation !== 'worker.pipeline.matrixVariant.cancel'
-          ? checkedTakeOver
-          : launch;
+          ? admitted(checkedTakeOver)
+          : admitted(launch);
     const staged = stagePipelineControl(requestId, routed);
     let result: Awaited<
       ReturnType<

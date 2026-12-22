@@ -30,10 +30,13 @@ import {
  * session reaches its host only through three process-wide ports: the Claude
  * runtime host port, its `session` members, and the agent session host port.
  * Electron main answers them from its services; this module answers the
- * narrow set a new-session worktree Claude turn calls in the daemon (no
- * plugins, attachments, plan mode, delegation, ledger tools, code graph,
- * account proxy, AI Credits or gateway routes, Ollama or ambient secrets: the
- * hosted turn gate refuses those turns before launch). Every other member
+ * narrow set a worktree Claude turn calls in the daemon: a new session, a
+ * resume or whole-history fork of the chat's stored session, in plan mode or
+ * not (CAN-9909). No plugins, attachments, point-in-time forks, plan review,
+ * delegation, ledger tools, code graph, account proxy, AI Credits or gateway
+ * routes, Ollama or ambient secrets: the hosted turn gate refuses those
+ * turns before launch, and the harness ends a plan exit itself (no plan
+ * review port is answered here). Every other member
  * throws `DaemonClaudeHostPortRefusedError` when called, so a turn that
  * reaches one fails typed instead of reaching a main-only service.
  *
@@ -63,11 +66,15 @@ export interface DaemonClaudeHostTurn {
   readonly modelPermitted: boolean;
   readonly localMemoryEnabled: boolean;
   /**
-   * Main's per-tool Bot-mode decision for this turn (a Bot project's chat,
-   * or a declared turn with Bot origins): a refusal message, or null when
-   * the tool may run. The harness binds it; this host adds no policy.
+   * The bound turn's Bot-mode decision. Null passes this gate only; the
+   * ordinary approval check still applies.
    */
   readonly botModeToolRefusal: ClaudeSessionHostToolsPort['botModeToolRefusal'];
+  /**
+   * The turn-scoped loopback lease's env from main's attestation (CAN-6995
+   * native_auth option A), applied last to the CLI's spawn env only.
+   */
+  readonly routeEnv?: Readonly<Record<string, string>>;
 }
 
 export interface DaemonClaudeHostPortsOptions {
@@ -361,7 +368,11 @@ export function createDaemonClaudeHostPorts(
       // kill-on-close job, G0-3b-2b) a CLI's tools could outlive it.
       if ((options.platform ?? process.platform) === 'win32')
         throw new DaemonClaudeHostPortRefusedError('process.ownedTree');
-      const env: NodeJS.ProcessEnv = { ...spawnOptions.env };
+      // Main's lease for this turn wins over anything the session composed.
+      const env: NodeJS.ProcessEnv = {
+        ...spawnOptions.env,
+        ...options.turn()?.routeEnv,
+      };
       // Claude's Bash tool needs Git Bash on Windows; the isolated env drops it.
       if (
         (options.platform ?? process.platform) === 'win32' &&

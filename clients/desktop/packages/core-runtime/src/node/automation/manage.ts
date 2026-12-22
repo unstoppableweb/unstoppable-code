@@ -1,6 +1,9 @@
 import {
   AUTOMATION_MANAGE_NOT_FOUND_MESSAGE,
+  type AutomationManageApproveSharedPipelineReviewParams,
   type AutomationManageCreateParams,
+  type AutomationManageInstallCapabilityPackageParams,
+  type AutomationManageInstallSharedParams,
   type AutomationManageDeleteParams,
   type AutomationManageListParams,
   type AutomationManageMoveScheduleParams,
@@ -100,6 +103,18 @@ export function createAutomationManageHandlers(
     params: AutomationManageMoveScheduleParams,
     signal: AbortSignal,
   ): Promise<AutomationManageResult>;
+  installShared(
+    params: AutomationManageInstallSharedParams,
+    signal: AbortSignal,
+  ): Promise<AutomationManageResult>;
+  installCapabilityPackage(
+    params: AutomationManageInstallCapabilityPackageParams,
+    signal: AbortSignal,
+  ): Promise<AutomationManageResult>;
+  approveSharedPipelineReview(
+    params: AutomationManageApproveSharedPipelineReviewParams,
+    signal: AbortSignal,
+  ): Promise<AutomationManageResult>;
 } {
   const handle = async (
     request: ManageRequest,
@@ -137,5 +152,28 @@ export function createAutomationManageHandlers(
       handle({ op: 'runNow', ...withoutMeta(params) }, params.id, signal),
     moveSchedule: (params, signal) =>
       handle({ op: 'moveSchedule', ...withoutMeta(params) }, params.id, signal),
+    // CAN-9910 (W622): a fresh copy has no id yet; an update applies only to
+    // an installed copy the store holds, refused with the dialog's own
+    // message as main refused it.
+    installShared: (params, signal) =>
+      handle(
+        { op: 'installShared', ...withoutMeta(params) },
+        params.existingAutomationId,
+        signal,
+      ),
+    // Stage A runs before the automation exists, and a removal may follow a
+    // failed save: main checks the request as it always has.
+    installCapabilityPackage: (params, signal) =>
+      handle(
+        { op: 'installCapabilityPackage', ...withoutMeta(params) },
+        undefined,
+        signal,
+      ),
+    approveSharedPipelineReview: (params, signal) =>
+      handle(
+        { op: 'approveSharedPipelineReview', ...withoutMeta(params) },
+        params.id,
+        signal,
+      ),
   };
 }

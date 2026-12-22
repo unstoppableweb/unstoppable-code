@@ -5,8 +5,8 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getWorkspaceInstructions } from '../canopy-runtime/workspace-instructions-dispatch';
-import { listAdhocMultiRepoJoinOptions } from '../lib/adhoc-multi-repo-workspaces';
-import { listExistingWorktreeJoinOptions } from '../lib/adhoc-existing-worktree-join';
+import { listDaemonAdhocMultiRepoJoinOptions } from '../lib/daemon-adhoc-join-route';
+import { listDaemonExistingWorktreeJoinOptions } from '../lib/daemon-existing-worktree-join-route';
 import { disabledOrgProjectCatalog } from '../lib/org-project-catalog-gate';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { resolveProjectStartPage } from '../lib/project-start-page';
@@ -82,8 +82,8 @@ export function mainAdvisorWorkspaceActionHost(options: {
     resolveStartPage: resolveProjectStartPage,
     readReadiness: (workspaceId, worktreeId) =>
       computeWorkspaceReadinessAudit(workspaceId, worktreeId),
-    listJoinOptions: listAdhocMultiRepoJoinOptions,
-    listExistingWorktreeJoinOptions,
+    listJoinOptions: listDaemonAdhocMultiRepoJoinOptions,
+    listExistingWorktreeJoinOptions: listDaemonExistingWorktreeJoinOptions,
     readWorkspaceContext: async () => {
       const service = getWorkspaceContextService();
       await service.initialize();

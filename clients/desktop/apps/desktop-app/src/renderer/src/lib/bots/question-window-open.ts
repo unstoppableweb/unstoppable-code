@@ -9,12 +9,16 @@ export interface QuestionOpenContext {
   readonly askingChatId: string | undefined;
   /** The Bot this renderer shows now. */
   readonly shownBotId: string;
+  /** The chat this renderer shows now, when it shows one. */
+  readonly shownChatId: string | undefined;
   /**
-   * Whether main has this renderer on the docked page or in the separate
-   * window: not hidden, and not the floating panel, which shows only the
-   * Orchestrator.
+   * Whether the person is looking at this renderer: main has it on the docked
+   * page, or in the separate window while that window has focus. Not when
+   * hidden, and not the floating panel, which shows only the Orchestrator.
    */
   readonly onScreen: boolean;
+  /** Whether a composer in this renderer holds a draft the person is writing. */
+  readonly composerHasDraft: boolean;
   /**
    * CAN-10533: main marked the asking turn as one the person didn't start
    * (a watcher, a schedule or another chat), so its card never moves them.
@@ -33,32 +37,28 @@ export type QuestionCardPresentation = AppAdvisorWindowOpenRequest | 'waits';
  * place a question opens the Bot renderer; main only makes sure the renderer
  * exists to receive it.
  *
- * An Orchestrator question sends no open at all, not even a raise: the card
- * waits in its chat, whose row shows the question waiting, and the person
- * sees it there when they look. A custom Bot's question opens that Bot on
- * the chat that asked (BOTS-09, CAN-9867); main puts a custom Bot on the
- * docked page (`botWindowLayout`) and opens nothing when it can't show it.
- * A question from a turn the person didn't start always waits (CAN-10533):
- * its chat row and the Bot's badge show it, and a click opens it.
+ * A question never takes the person away from what they are looking at or
+ * typing in (CAN-10675). It waits in its chat, whose row and Bot show it
+ * waiting, and a click opens it. That covers an Orchestrator question, a
+ * question from a turn the person didn't start (CAN-10533), and a custom
+ * Bot's question while that Bot's page is hidden or the person is on another
+ * Bot or chat. Only the Bot and chat already on screen bring it into view in
+ * place, and even then not while a composer holds a draft, so the cursor
+ * stays where the person is typing.
  */
 export function questionWindowOpen(
   context: QuestionOpenContext,
 ): QuestionCardPresentation {
-  if (context.background === true) return 'waits';
-  if (context.askingBotId !== APP_ADVISOR_BOT_ID) {
-    // Main takes OS focus only when this app is frontmost (CAN-1993).
-    // For a Bot already on screen the open names nothing, so the chat stays
-    // as it is and its composer asks the question.
-    if (context.askingBotId === context.shownBotId && context.onScreen) {
-      return { focus: true };
-    }
-    return {
-      botId: context.askingBotId,
-      ...(context.askingChatId === undefined
-        ? {}
-        : { chatId: context.askingChatId }),
-      focus: true,
-    };
-  }
-  return 'waits';
+  const onScreenInChat =
+    context.askingBotId !== APP_ADVISOR_BOT_ID &&
+    context.background !== true &&
+    context.onScreen &&
+    context.askingBotId === context.shownBotId &&
+    context.askingChatId !== undefined &&
+    context.askingChatId === context.shownChatId;
+  if (!onScreenInChat || context.composerHasDraft) return 'waits';
+  // The open names nothing, so the chat stays as it is and its composer asks
+  // the question. Main takes OS focus only when this app is frontmost
+  // (CAN-1993).
+  return { focus: true };
 }

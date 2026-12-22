@@ -53,7 +53,7 @@ function withGrant(
 }
 
 /** The wire form of an IPC source change; host-only fields are dropped. */
-function wireSourceChanges(
+export function wireSourceChanges(
   workspaceId: string,
   request:
     | WorkspaceApplySourceChangesRequest

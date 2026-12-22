@@ -408,18 +408,6 @@ export function filterNewJoinCandidates(
   );
 }
 
-export function workspaceAddsNewRepo(
-  sourceIdentities: RepoIdentity[],
-  joinIdentities: RepoIdentity[],
-): boolean {
-  return joinIdentities.some(
-    (joinIdentity) =>
-      !sourceIdentities.some((sourceIdentity) =>
-        identitiesMatch(sourceIdentity, joinIdentity),
-      ),
-  );
-}
-
 export async function resolveDestinationWorkspace(
   items: SidebarItem[],
   candidates: RepoCandidate[],

@@ -1,8 +1,11 @@
 import {
+  deriveProviderSetupState,
+  type ProviderSetupFacts,
+} from '@canopy/protocol/models';
+import {
   REMOTE_CONTROL_MANAGED_PROVIDERS,
   type RemoteControlChatProviderAvailability,
   type RemoteControlManagedProvider,
-  type RemoteControlProviderSetupState,
   type RemoteControlProviderSetupStatuses,
 } from '@canopy/protocol/remote-control/shell';
 import { peekAntigravitySignIn } from '../antigravity/account';
@@ -15,30 +18,10 @@ import {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 
-/**
- * Why each managed-runtime provider is or isn't ready, for Remote Control
- * pickers (`RemoteControlChatProviderAvailability.setup`). Without it, a
- * provider whose rows come only from discovery (Antigravity, Copilot,
- * OpenCode) disappears from a remote picker with no reason, and Cursor's
- * placeholder row asks for a connect the host cannot do.
- *
- * Projections read this synchronously and never wait on it. The facts come
- * from cheap reads (pinned runtime metadata, the managed install check and
- * preferences); nothing here launches a provider, signs in or discovers
- * models. Nothing is read until the first remote session attaches; from
- * then, a read refreshes in the background at most once a minute, and after
- * a model catalog change at most every ten seconds.
- * When an answer changes, {@link publishProviderSetupProjections} pushes it:
- * controllers re-read their projections on the session-stale push.
- */
-export interface ProviderSetupFacts {
-  /** This host's platform and architecture have a pinned runtime. */
-  supported?: boolean;
-  /** The managed runtime (or, for Antigravity, a verified copy) is present. */
-  installed?: boolean;
-  /** The person connected it, or has not turned it off. */
-  enabled?: boolean | 'unreadable';
-}
+export {
+  deriveProviderSetupState,
+  type ProviderSetupFacts,
+} from '@canopy/protocol/models';
 
 const REFRESH_INTERVAL_MS = 60_000;
 /**
@@ -54,25 +37,6 @@ let catalogChanged = false;
 let refreshing: Promise<boolean> | undefined;
 let observingCatalog = false;
 let primed = false;
-
-/**
- * Most specific reason first. `available` is the provider's projected
- * availability, which already folds in sign-in and discovery.
- */
-export function deriveProviderSetupState(input: {
-  available: boolean | undefined;
-  signInRequired?: boolean;
-  facts: ProviderSetupFacts | undefined;
-}): RemoteControlProviderSetupState | undefined {
-  if (input.facts?.supported === false) return 'unsupported_host';
-  if (input.facts?.enabled === 'unreadable') return 'unavailable';
-  if (input.available === true) return 'ready';
-  if (input.facts?.installed === false) return 'not_installed';
-  if (input.facts?.enabled === false) return 'disabled';
-  if (input.signInRequired) return 'signed_out';
-  if (input.available === false) return 'unavailable';
-  return undefined;
-}
 
 /**
  * The setup map for one destination's picker. A destination whose catalog

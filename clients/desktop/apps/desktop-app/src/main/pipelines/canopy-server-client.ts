@@ -667,64 +667,6 @@ export async function getCuratedAutomationPackageBlob(
   );
 }
 
-export async function getSkillPackage(
-  remoteId: string,
-  expectedPackageDigest: string,
-): Promise<PipelinePackageDownload> {
-  const query = new URLSearchParams({ expectedPackageDigest });
-  return withLegacyPackageVersionFallback((headers) =>
-    requestJson<PipelinePackageDownload>(
-      `${PACKAGE_API_PREFIX}/skills/${encodeURIComponent(remoteId)}/package?${query.toString()}`,
-      { headers },
-    ),
-  );
-}
-
-export async function getSkillPackageBlob(
-  remoteId: string,
-  expectedPackageDigest: string,
-  sha256: string,
-): Promise<Uint8Array> {
-  const query = new URLSearchParams({ expectedPackageDigest });
-  return new Uint8Array(
-    await withLegacyPackageVersionFallback((headers) =>
-      requestBinary(
-        `${PACKAGE_API_PREFIX}/skills/${encodeURIComponent(remoteId)}/package/blobs/${encodeURIComponent(sha256)}?${query.toString()}`,
-        { headers },
-      ),
-    ),
-  );
-}
-
-export async function getPublicSkillPackage(
-  externalId: string,
-  expectedPackageDigest: string,
-): Promise<PipelinePackageDownload> {
-  const query = new URLSearchParams({ expectedPackageDigest });
-  return withLegacyPackageVersionFallback((headers) =>
-    requestPublicJson<PipelinePackageDownload>(
-      `${PACKAGE_API_PREFIX}/public-shares/skills/${encodeURIComponent(externalId)}/package?${query.toString()}`,
-      { headers },
-    ),
-  );
-}
-
-export async function getPublicSkillPackageBlob(
-  externalId: string,
-  expectedPackageDigest: string,
-  sha256: string,
-): Promise<Uint8Array> {
-  const query = new URLSearchParams({ expectedPackageDigest });
-  return new Uint8Array(
-    await withLegacyPackageVersionFallback((headers) =>
-      requestPublicBinary(
-        `${PACKAGE_API_PREFIX}/public-shares/skills/${encodeURIComponent(externalId)}/package/blobs/${encodeURIComponent(sha256)}?${query.toString()}`,
-        { headers },
-      ),
-    ),
-  );
-}
-
 /**
  * Replaces a shared pipeline's YAML. Omitting `packageAttachment` makes the
  * server detach any existing package, because a package pins the previous

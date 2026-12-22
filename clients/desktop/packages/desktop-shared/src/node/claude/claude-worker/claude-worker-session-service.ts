@@ -682,6 +682,16 @@ export class DefaultClaudeWorkerSessionService {
     return promise as Promise<ClaudeWorkerRunResult<T>>;
   }
 
+  /** Retained workers holding a run slot (shared worker budget). */
+  public activeWorkerCount(): number {
+    return this.runningCount;
+  }
+
+  /** Re-checks the cap, e.g. after a slot of the shared budget freed. */
+  public refreshQueue(): void {
+    void this.pumpQueue();
+  }
+
   private async pumpQueue(): Promise<void> {
     if (await this.failQueuedWorkersIfDisabled()) return;
     const preferences = await readPreferencesFile().catch(() => null);

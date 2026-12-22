@@ -29,6 +29,7 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   // Main-only (CAN-7735): only main's own retry classifies itself.
   'systemInitiation',
   'nativeAutomationRunInputId',
+  'nativeAutomationScheduleId',
   // Main-only: who started the turn, for completion notifications.
   'turnSource',
   // Main-only (CAN-10162): an automation run's Bot mode origins.

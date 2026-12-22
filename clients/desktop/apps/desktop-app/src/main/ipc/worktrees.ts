@@ -63,7 +63,13 @@ import {
 import { projectedSourceCompositionCommands } from '../canopy-runtime/source-composition-dispatch';
 import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { scheduleBranchNaming } from '../lib/worktree-chat-turn';
+import { guardBotEntry } from '../bots/bot-entry-guard';
+import { routeBranchNamingToDaemon } from '../lib/daemon-branch-naming-route';
+import { checkWorktreeRemovalAdmissionInDaemon } from '../lib/daemon-worktree-removal-admission';
+import {
+  BACKGROUND_HELPER_PRIORITIES,
+  enqueueBackgroundHelperTask,
+} from '../lib/background-helper-queue';
 import { validateAbsolutePath, validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { registerIpcHandler } from './register';
@@ -71,8 +77,8 @@ import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import {
   archiveTeardownOption,
   archiveWorktree,
-  checkWorktreeRemovalAdmission,
 } from '../lib/worktree-archive';
+import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { assertMutuallyExclusiveWorktreeBaseSources } from './worktree-create-validation';
 import {
@@ -269,6 +275,8 @@ export function registerWorktreeHandlers(
       validateId(request.projectId, 'projectId');
       assertWritableScope(request.projectId);
       assertMutuallyExclusiveWorktreeBaseSources(request);
+      if (request.submissionId !== undefined)
+        validateId(request.submissionId, 'submissionId');
       if (request.baseWorktreeId) {
         validateId(request.baseWorktreeId, 'baseWorktreeId');
       }
@@ -325,7 +333,8 @@ export function registerWorktreeHandlers(
               startPostCreateSetup: true,
               startProjectPostCreateSetup: startProjectWorktreePostCreateSetup,
               getWindow,
-              deferGitSetup: true,
+              submissionId: request.submissionId,
+              deferGitSetupOnMain: true,
               onGitReady: (payload): void => {
                 refreshCachedDiffStats(payload.projectId, payload.worktreeId);
                 const window = getWindow();
@@ -375,14 +384,16 @@ export function registerWorktreeHandlers(
       if (request.text.trim().length === 0) {
         return;
       }
-      const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
-      scheduleBranchNaming({
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-        text: request.text,
-        cwd,
-        getWindow,
+      // Acknowledge scheduling immediately. Only the daemon resolves the
+      // checkout, runs the helper and admits the guarded rename.
+      void enqueueBackgroundHelperTask({
+        priority: BACKGROUND_HELPER_PRIORITIES.branchNaming,
+        task: async (): Promise<void> => {
+          await guardBotEntry(request.projectId);
+          await routeBranchNamingToDaemon({ request, getWindow });
+        },
+      }).catch((error: unknown) => {
+        reportMainAppError(error, { source: 'worktree.branch_naming' });
       });
     },
   );
@@ -543,6 +554,7 @@ export function registerWorktreeHandlers(
                     { telemetryParent: 'inherit' },
                   ),
               ),
+            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)
@@ -569,7 +581,7 @@ export function registerWorktreeHandlers(
       ) {
         throw new Error('Invalid expectedKind');
       }
-      return checkWorktreeRemovalAdmission({
+      return checkWorktreeRemovalAdmissionInDaemon({
         workspaceId: request.workspaceId,
         worktreeIds: request.worktreeIds,
         ...(expectedKind === undefined ? {} : { expectedKind }),

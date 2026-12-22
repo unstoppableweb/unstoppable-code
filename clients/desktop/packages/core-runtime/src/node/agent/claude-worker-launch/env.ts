@@ -110,6 +110,55 @@ export const CLAUDE_WORKER_ROUTED_MODEL_ENV: readonly string[] = [
 export const CLAUDE_WORKER_PROVIDER_ROUTING_ENV: readonly string[] =
   Object.keys(PROVIDER_ROUTING_KEYS);
 
+/**
+ * Claude-relevant env names the worker env does NOT inherit from the host:
+ * the account, credentials, provider backend or endpoint (Anthropic API,
+ * OAuth, Bedrock, Vertex, AWS, Google, profile folder) and the network path
+ * (proxies, custom CAs). `buildClaudeWorkerEnv` drops every one of them from
+ * `hostEnv`; only the caller-routed subset (`CLAUDE_WORKER_PROVIDER_ROUTING_ENV`,
+ * from `providerEnv`) and an explicit `networkProxy` reach a worker. Hosts
+ * that choose between this launch and one that WOULD read them (the desktop's
+ * retained worker) check this one list, beside the allowlist, so the two
+ * cannot drift. Matching is case-blind (Windows env names).
+ */
+const UNCARRIED_ENV_EXACT: ReadonlySet<string> = new Set([
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_API_KEY_HELPER_TTL_MS',
+  'CLAUDE_CODE_CLIENT_CERT',
+  'CLAUDE_CODE_CLIENT_KEY',
+  'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GCLOUD_PROJECT',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_USE_SYSTEM_CA',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+]);
+const UNCARRIED_ENV_PREFIXES: readonly string[] = [
+  'ANTHROPIC_',
+  'AWS_',
+  'BEDROCK_',
+  'CLAUDE_CODE_USE_',
+  'CLAUDE_CODE_SKIP_',
+  'CLOUD_ML_',
+  'VERTEX_REGION_',
+];
+
+export function isClaudeWorkerAccountEnvKey(name: string): boolean {
+  const upper = name.toUpperCase();
+  return (
+    UNCARRIED_ENV_EXACT.has(upper) ||
+    UNCARRIED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
+}
+
 /** A daemon-supplied network proxy; ambient proxy env is never inherited. */
 export interface ClaudeWorkerNetworkProxy {
   readonly httpProxy?: string;

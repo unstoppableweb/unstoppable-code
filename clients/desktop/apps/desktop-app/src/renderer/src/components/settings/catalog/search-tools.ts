@@ -114,7 +114,7 @@ export const TOOLS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   },
   {
     id: 'git-archive-on-merge',
-    label: 'Archive on merge',
+    label: 'Delete on merge',
     tabId: 'git',
     keywords: 'Repositories and branches pull request merged cleanup worktree',
     scrollTo: 'settings-git-archive-on-merge-toggle',

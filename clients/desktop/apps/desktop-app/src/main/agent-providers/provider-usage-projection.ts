@@ -41,7 +41,7 @@ import {
 import { classifyUsageFetchErrorMessage } from '@canopy/desktop-shared/lib/usage-fetch-error';
 import { getAccountProxyStatus } from '../account-proxy/service';
 import { isAiCreditsChosenOverAccountProxy } from '../agents/ai-credits-routing';
-import { logMainProcessError } from '../lib/main-process-logging';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 
 const PROVIDER_LABELS: Record<RemoteControlProviderUsageProvider, string> = {
   claude: 'Claude',
@@ -279,8 +279,8 @@ export async function readRemoteControlProviderUsageAccountProxySource(): Promis
   let status: AccountProxyStatus | null = null;
   try {
     status = await getAccountProxyStatus({ refresh: false });
-  } catch (error: unknown) {
-    logMainProcessError('Provider usage proxy status failed', error);
+  } catch {
+    logMainProcessWarn('Provider usage proxy status failed');
   }
   return {
     status,

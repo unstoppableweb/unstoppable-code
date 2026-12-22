@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
@@ -6,6 +7,9 @@ import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types
 import {
   PLAN_GRANTS,
   type CanopyCallerDescriptor,
+  type PlanFileCheckParams,
+  type PlanFileCheckResult,
+  type PlanFileVisibilityParams,
   type PlanRecord,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -15,6 +19,7 @@ import {
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
+  onElectronDaemonConnectionsDisposed,
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
@@ -158,4 +163,78 @@ export function getPlanInDaemon(
     (session) => session.query('core.plan.get', { scope, planId }),
     inProcess,
   );
+}
+
+/** No local decision when the daemon cannot check this sample. */
+export function checkPlanFileOnDaemon(
+  sample: PlanFileCheckParams,
+): Promise<PlanFileCheckResult> {
+  return readOnDaemon(
+    sample.scope,
+    (session) => session.query('core.plan.file.check', sample),
+    () => Promise.reject(planReadUnavailable()),
+  );
+}
+
+/** One visible document. Reopening after session loss takes a fresh sample. */
+export function watchPlanFileOnDaemon(
+  params: PlanFileVisibilityParams,
+  check: () => void,
+): () => void {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stop = (): void => controller.abort();
+  const unsubscribe = onElectronDaemonConnectionsDisposed(stop);
+  signal.addEventListener('abort', unsubscribe, { once: true });
+  const watch = async (): Promise<void> => {
+    let retryMs = 1000;
+    while (!signal.aborted) {
+      try {
+        await readOnDaemon(
+          params.scope,
+          async (session) => {
+            if (signal.aborted) return;
+            let finish = (): void => undefined;
+            const ended = new Promise<void>((resolve) => {
+              finish = resolve;
+            });
+            const stream = await session.openStream(
+              'core.plan.file.visibility',
+              params,
+              {
+                signal,
+                onFrame: (frame) => {
+                  if (frame.kind === 'end') finish();
+                  else if (frame.kind === 'item' && !signal.aborted) {
+                    retryMs = 1000;
+                    check();
+                  }
+                },
+              },
+            );
+            try {
+              signal.addEventListener('abort', finish, { once: true });
+              session.signal.addEventListener('abort', finish, { once: true });
+              if (!signal.aborted && !session.signal.aborted) await ended;
+            } finally {
+              signal.removeEventListener('abort', finish);
+              session.signal.removeEventListener('abort', finish);
+              stream.close();
+            }
+          },
+          () => Promise.reject(planReadUnavailable()),
+        );
+      } catch {
+        // Fail closed until this visibility lease can be reopened.
+      }
+      if (!signal.aborted) {
+        await delay(retryMs, undefined, { signal, ref: false }).catch(
+          () => undefined,
+        );
+        retryMs = Math.min(25_000, retryMs * 2);
+      }
+    }
+  };
+  void watch();
+  return stop;
 }

@@ -7,10 +7,13 @@ import {
   type CORE_PROVIDER_AUTH_QUERY_DEFINITIONS,
   type CORE_PROVIDER_AUTH_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CoreProviderAuthClaudeStatusParams,
+  type CoreProviderAuthCodexStatusParams,
   type CoreProviderAuthEventsItem,
   type CoreProviderAuthObserveParams,
   type CoreProviderAuthObserveResult,
   type CoreProviderAuthSnapshot,
+  type CoreProviderAuthStatus,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
@@ -70,6 +73,11 @@ type ProviderAuthDaemonClient = Pick<
 
 const owner = new AbortController();
 const EVENTS = 'core.providerAuth.events' as const;
+
+type ProviderAuthSnapshotSink = (
+  snapshot: CoreProviderAuthSnapshot,
+  transition?: CoreProviderAuthEventsItem['transition'],
+) => void;
 
 function noteUnavailable(operation: string, reason: string): void {
   logMainProcessWarn('Provider auth operation unavailable', {
@@ -237,6 +245,78 @@ export function readProviderAuthStateOnDaemon(): Promise<CoreProviderAuthSnapsho
   return runOnDaemon('core.providerAuth.state.get', (session) =>
     session.query('core.providerAuth.state.get', {}),
   );
+}
+
+/** Fail-closed answer when core-daemon is unreachable or latched. */
+function claudeOwnerUnavailableStatus(): CoreProviderAuthStatus {
+  return {
+    authenticated: false,
+    accountLabel: null,
+    detail: null,
+    error: 'Could not verify Claude authentication.',
+    probeFailed: true,
+  };
+}
+
+/**
+ * Answers `settings:claude-auth-status` solely through `core-daemon`
+ * (`core.providerAuth.claude.status`). Never falls back to probing in process.
+ */
+export async function readClaudeAuthStatusOnDaemon(
+  options: {
+    readonly forceRefresh?: boolean;
+  },
+  snapshotSink: ProviderAuthSnapshotSink,
+): Promise<CoreProviderAuthStatus> {
+  const params: CoreProviderAuthClaudeStatusParams =
+    options?.forceRefresh === true ? { forceRefresh: true } : {};
+  try {
+    const result = await runOnDaemon(
+      'core.providerAuth.claude.status',
+      (session) =>
+        session.instruction('core.providerAuth.claude.status', params),
+    );
+    snapshotSink(result.snapshot, result.transition ?? undefined);
+    return result.status;
+  } catch (error) {
+    if (error instanceof ProviderAuthOwnerUnavailableError) {
+      return claudeOwnerUnavailableStatus();
+    }
+    throw error;
+  }
+}
+
+/**
+ * Answers `settings:codex-auth-status` solely through `core-daemon`
+ * (`core.providerAuth.codex.status`). An unreachable owner is inconclusive,
+ * never a local probe or a logout; a typed refusal propagates, as for Claude.
+ */
+export async function readCodexAuthStatusOnDaemon(
+  options: { readonly forceRefresh?: boolean },
+  snapshotSink: ProviderAuthSnapshotSink,
+): Promise<CoreProviderAuthStatus> {
+  const params: CoreProviderAuthCodexStatusParams =
+    options.forceRefresh === true ? { forceRefresh: true } : {};
+  try {
+    const result = await runOnDaemon(
+      'core.providerAuth.codex.status',
+      (session) =>
+        session.instruction('core.providerAuth.codex.status', params),
+    );
+    snapshotSink(result.snapshot, result.transition ?? undefined);
+    return result.status;
+  } catch (error) {
+    if (error instanceof ProviderAuthOwnerUnavailableError) {
+      return {
+        authenticated: false,
+        accountLabel: null,
+        detail: null,
+        error: 'Could not verify Codex authentication.',
+        probeFailed: true,
+      };
+    }
+    throw error;
+  }
 }
 
 const REATTACH_MIN_MS = 500;

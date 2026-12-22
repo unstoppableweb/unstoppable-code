@@ -14,6 +14,7 @@ import {
   BotRegistryError,
   createBotRegistryStore,
   readBotRegistryLoadState,
+  type BotPinScopeSource,
   type BotRegistryCommitListener,
   type BotRegistryStore,
 } from '@canopy/core-runtime/node/bots/registry-store';
@@ -21,6 +22,19 @@ import { syncDirectory } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getBotsRegistryFilePath } from '../lib/paths';
 import { isBotsExperimentEnabled } from './gate';
+
+/**
+ * CAN-10694: main's pinned-project owners and memberships (S1's sources),
+ * loaded on first use, for the registry's pin writes and scoped pin reads.
+ */
+export const mainBotPinScope: BotPinScopeSource = {
+  projectOwner: async (projectId) =>
+    (await import('./bot-owner-scope')).botPinScopeSource.projectOwner(
+      projectId,
+    ),
+  memberships: async () =>
+    (await import('./bot-owner-scope')).botPinScopeSource.memberships(),
+};
 
 /** Pins name saved local projects, never app-managed Bot workspaces. */
 export async function savedLocalProjectExists(
@@ -61,6 +75,7 @@ function createMainBotStoreContext(filePath: string): MainBotStoreContext {
     now: (): Date => new Date(),
     isEnabled: isBotsExperimentEnabled,
     projectExists: savedLocalProjectExists,
+    pinScope: mainBotPinScope,
     useFileLock: true,
     log: (message, error) => logMainProcessWarn(`[bots] ${message}`, error),
     syncDirectory,

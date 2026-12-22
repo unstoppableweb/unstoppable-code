@@ -50,7 +50,12 @@ import {
   cloneRepositoryThroughWorker,
   initializeRepositoryThroughWorker,
 } from '../canopy-runtime/worker-git-repository-creation-dispatch';
-import { getDataDir, getDefaultReposDir, getWorkspaceDir } from './paths';
+import {
+  getDataDir,
+  getDefaultReposDir,
+  getWorkspaceClaudeMdPath,
+  getWorkspaceDir,
+} from './paths';
 import { validateId } from './validation';
 import {
   redactRemoteUrlCredentials,
@@ -80,6 +85,7 @@ import {
   safeWorkspaceIdBase,
 } from '@canopy/core-runtime/node/identifiers';
 import { pathExists } from './fs-utils';
+import { logMainProcessWarn } from './main-process-logging';
 import { PROJECT_W5_STORAGE, withStorageAdmission } from './w5-storage';
 import { isPathInside } from './path-safety';
 import {
@@ -95,6 +101,11 @@ import {
 } from './workspace-persistence';
 import { prepareNewWorkspaceSourceRepo } from './workspace-source-control';
 import { refreshOrganizationOwner } from './workspace-ownership';
+import { recordWorkspaceCrudTelemetry } from './desktop-telemetry';
+import {
+  createBoundWorkspaceOnDaemon,
+  isBoundCreateIdentityInUse,
+} from './daemon-workspace-bound-create-route';
 import { ensureAgentsMdSymlink } from './instruction-files';
 import { createWorkspaceClaudeMd } from './workspace-claude-md';
 import { scaffoldWorkspaceInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
@@ -412,8 +423,8 @@ export function buildWorkspaceId(
   return workspaceId;
 }
 
-function deriveTemporaryWorkspaceName(
-  repos: WorkspaceConfigFile['repos'],
+export function deriveTemporaryWorkspaceName(
+  repos: readonly { readonly name: string }[],
 ): string {
   if (repos.length === 0) {
     return 'Temporary project';
@@ -1019,7 +1030,6 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
   preferredName?: string,
   options?: {
     splitDestinationLeaseHeld?: boolean;
-    owner?: WorkspaceOwnerBinding;
     localWorkspaceId?: string;
     commit?: W5CommitOptions;
   },
@@ -1027,9 +1037,6 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
   if (!isAbsolute(repoPath)) {
     throw new Error('repoPath must be an absolute path');
   }
-  const owner = normalizeWorkspaceOwner(options?.owner);
-  if (options?.owner && !owner)
-    throw new Error('Invalid organization workspace binding');
   if (options?.localWorkspaceId)
     validateId(options.localWorkspaceId, 'workspace id');
   const identityKey = await getGitCommonDir(repoPath);
@@ -1053,47 +1060,11 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
           () => null,
         );
         if (itemIdentity === identityKey) {
-          if (owner) {
-            const existing = item.owner;
-            const sameBinding =
-              existing?.type === 'organization' &&
-              existing.organizationId === owner.organizationId &&
-              existing.projectId === owner.projectId &&
-              existing.instanceId === owner.instanceId &&
-              item.id === options?.localWorkspaceId;
-            if (!sameBinding)
-              throw new Error(
-                'Existing workspace has a different organization binding',
-              );
-            // Same organization, project and instance: only the fence moved,
-            // which is what a re-claim after an expired lease does. A fence
-            // only ever advances, so a lower generation is a stale caller
-            // rather than a re-claim, and letting it write would undo a
-            // newer claim the server has already issued.
-            //
-            // The refresh is decided against `workspace.json`, not the sidebar
-            // snapshot this loop is walking: the snapshot was read before the
-            // lock and can already be behind, and the config is what is about
-            // to be overwritten. So it is decided on the binding read inside
-            // the config write queue, and it has to still be the same binding:
-            // a file that changed underneath, or that cannot be read, is not
-            // something to write an owner over (CAN-3819). The caller is told
-            // what the workspace now says, not what the snapshot held.
-            const persisted = await refreshOrganizationOwner({
-              workspaceId: item.id,
-              source: 'org_project_reclaim',
-              owner,
-            });
-            return {
-              workspace: { ...item, owner: persisted },
-              created: false,
-            };
-          }
           return { workspace: item, created: false };
         }
       }
 
-      if (!owner) await ensureSingleRepoCanopyJson(repoPath);
+      await ensureSingleRepoCanopyJson(repoPath);
       const name = preferredName?.trim() || basename(repoPath);
       const workspaceId =
         options?.localWorkspaceId ??
@@ -1110,41 +1081,20 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
         (await readWorkspaceIndexEntry(workspaceId)) !== null
       )
         throw new WorkspaceIdentityInUseError();
+      // A directory with no sidebar row may only be reused by the bound
+      // setup that owns it, which core-daemon decides
+      // (createBoundSingleRepoWorkspace); here it refuses like any stranger.
       if (
         options?.localWorkspaceId &&
         (await pathExists(getWorkspaceDir(workspaceId)))
-      ) {
-        // A directory with no sidebar row may only be reused by the setup that
-        // owns it, and owning it has to be written down: a missing or
-        // unreadable `workspace.json` proves nothing about who put the
-        // directory there, so it refuses like any other stranger.
-        const existing = await readWorkspaceConfig(workspaceId).catch(
-          () => null,
-        );
-        const existingOwner = existing?.owner;
-        // The instance has to match too: another claim of the same project is
-        // a different setup, and letting it adopt this directory would
-        // overwrite the owner binding of a checkout it never made.
-        const orphanOfThisSetup =
-          owner &&
-          existingOwner !== undefined &&
-          existingOwner.type === 'organization' &&
-          existingOwner.organizationId === owner.organizationId &&
-          existingOwner.projectId === owner.projectId &&
-          existingOwner.instanceId === owner.instanceId &&
-          // And the fence still only moves forward here: a stale caller must
-          // not revive a setup a newer server claim has already superseded by
-          // writing its older generation over what is on disk.
-          existingOwner.bindingGeneration <= owner.bindingGeneration;
-        if (!orphanOfThisSetup) throw new WorkspaceIdentityInUseError();
-      }
+      )
+        throw new WorkspaceIdentityInUseError();
       const workspace = createPorts.plan.singleRepoItem({
         id: workspaceId,
         name,
         repoPath,
         order: items.length,
       });
-      if (owner) workspace.owner = owner;
       const persisted = await persistAddedWorkspace(workspace, options?.commit);
       if (persisted.type !== 'single-repo') {
         throw new Error(
@@ -1159,6 +1109,139 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
   return options?.splitDestinationLeaseHeld
     ? admitted()
     : withSplitDestinationWorkspaceLock(identityKey, admitted);
+}
+
+/** Main's refusal for a daemon bound create's identity refusal. */
+function boundCreateRefusal(error: unknown): unknown {
+  if (!isBoundCreateIdentityInUse(error)) return error;
+  return error instanceof Error &&
+    error.message === BOUND_BINDING_MISMATCH_MESSAGE
+    ? new Error(BOUND_BINDING_MISMATCH_MESSAGE)
+    : new WorkspaceIdentityInUseError();
+}
+
+const BOUND_BINDING_MISMATCH_MESSAGE =
+  'Existing workspace has a different organization binding';
+
+/**
+ * Index an organization setup's single-repository checkout bound to its claim
+ * instance (CAN-2954). core-daemon decides and commits it
+ * (`core.workspace.bound.create`, CAN-9907 L0 D1): a re-claim of the same
+ * organization, project and instance under the same id finds the workspace
+ * and only moves the fence forward. Main still holds its repository-identity
+ * and creation locks around the call, so its split flow never races it.
+ */
+export async function createBoundSingleRepoWorkspace(input: {
+  repoPath: string;
+  preferredName?: string;
+  owner: WorkspaceOwnerBinding;
+  localWorkspaceId: string;
+}): Promise<{ workspaceId: string; created: boolean }> {
+  if (!isAbsolute(input.repoPath))
+    throw new Error('repoPath must be an absolute path');
+  const owner = normalizeWorkspaceOwner(input.owner);
+  if (!owner) throw new Error('Invalid organization workspace binding');
+  validateId(input.localWorkspaceId, 'workspace id');
+  const identityKey = await getGitCommonDir(input.repoPath);
+  return withSplitDestinationWorkspaceLock(identityKey, () =>
+    withSplitDestinationWorkspaceCreationLock(async () => {
+      const created = await createBoundWorkspaceOnDaemon({
+        localWorkspaceId: input.localWorkspaceId,
+        owner,
+        variant: {
+          kind: 'single_repo',
+          repoPath: input.repoPath,
+          ...(input.preferredName !== undefined && {
+            preferredName: input.preferredName,
+          }),
+        },
+      }).catch((error: unknown) => {
+        throw boundCreateRefusal(error);
+      });
+      // Keep the workspace type registry in step with the index.
+      await readAllSidebarItems();
+      return { workspaceId: created.workspaceId, created: created.created };
+    }),
+  );
+}
+
+/**
+ * Index an organization setup's validated multi-repo clone root bound to its
+ * claim instance (CAN-3532). core-daemon decides and commits it
+ * (`core.workspace.bound.create`, CAN-9907 L0 D1). The workspace gets its
+ * default instructions here afterwards whenever they are missing, as a lazy
+ * scaffold would, so a retry after a failed scaffold still writes them.
+ */
+export async function createBoundMultiRepoSetupWorkspace(input: {
+  path: string;
+  localWorkspaceId: string;
+  owner: WorkspaceOwnerBinding;
+  name: string;
+  repositories: MultiRepoSetupRepository[];
+}): Promise<{ workspaceId: string; created: boolean }> {
+  const owner = normalizeWorkspaceOwner(input.owner);
+  if (
+    !owner ||
+    !isAbsolute(input.path) ||
+    input.repositories.length < 1 ||
+    input.repositories.some((entry) => !entry.validated)
+  )
+    throw new Error('Invalid bound multi-repo setup');
+  validateId(input.localWorkspaceId, 'workspace id');
+  return withSplitDestinationWorkspaceCreationLock(async () => {
+    const created = await createBoundWorkspaceOnDaemon({
+      localWorkspaceId: input.localWorkspaceId,
+      owner,
+      variant: {
+        kind: 'multi_repo',
+        path: input.path,
+        name: input.name,
+        repositories: input.repositories.map((entry) => ({
+          relativePath: entry.relativePath,
+          repository: {
+            host: entry.repository.host,
+            owner: entry.repository.owner,
+            name: entry.repository.name,
+          },
+        })),
+      },
+    }).catch((error: unknown) => {
+      throw boundCreateRefusal(error);
+    });
+    if (created.created) {
+      // As main's create of it recorded it (afterWorkspaceCreationCommit).
+      recordWorkspaceCrudTelemetry({
+        action: 'create',
+        workspaceId: created.workspaceId,
+        source: 'org-shared-multi-repo-setup',
+      });
+    }
+    // The workspace is already committed: a missing CLAUDE.md is scaffolded
+    // on every call, a re-claim included, and a failed scaffold is logged
+    // rather than failing a create that has happened.
+    if (!(await pathExists(getWorkspaceClaudeMdPath(created.workspaceId)))) {
+      await scaffoldWorkspaceInstructions(
+        {
+          content: getDefaultWorkspaceClaudeMd(input.name),
+          agentsMdAlias: false,
+        },
+        {
+          writeClaudeMd: (content) =>
+            createWorkspaceClaudeMd(created.workspaceId, content),
+          ensureAgentsMdAlias: () =>
+            ensureAgentsMdSymlink(getWorkspaceDir(created.workspaceId)),
+        },
+      ).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[workspace-service] Default CLAUDE.md scaffold failed for a bound setup workspace',
+          error,
+        );
+      });
+    }
+    // Keep the workspace type registry in step with the index.
+    await readAllSidebarItems();
+    return { workspaceId: created.workspaceId, created: created.created };
+  });
 }
 
 /**
@@ -1477,12 +1560,14 @@ export function toWorkspaceCliRecord(item: SidebarItem): WorkspaceCliRecord {
 }
 
 /**
- * The repositories a bound multi-repo publication registers: a setup's
- * validated clones, or a new organization copy's staged checkouts (CAN-4856).
+ * The repositories a bound multi-repo publication in main registers: a new
+ * organization copy's staged checkouts (CAN-4856). A setup's validated clones
+ * are core-daemon's (`createBoundMultiRepoSetupWorkspace`, CAN-9907 L0 D1); a
+ * copy stays here while it commits inside the fork's own W5 boundary.
  */
-export type BoundMultiRepoRepositories =
-  | { repositories: MultiRepoSetupRepository[]; copyRepositories?: never }
-  | { copyRepositories: BoundCopyRepository[]; repositories?: never };
+export interface BoundMultiRepoRepositories {
+  copyRepositories: BoundCopyRepository[];
+}
 
 /** The manifest URL a setup or copy registration records for a repository. */
 function manifestUrlFor(repository: {
@@ -1508,28 +1593,20 @@ export async function registerBoundMultiRepoWorkspace(
   } & BoundMultiRepoRepositories,
 ): Promise<MultiRepoSidebarItem> {
   const owner = normalizeWorkspaceOwner(input.owner);
-  const repos: WorkspaceConfigFile['repos'] | null = input.copyRepositories
-    ? input.copyRepositories.map((entry) => ({
-        id: entry.relativePath.slice('repos/'.length),
-        name: entry.repository?.name ?? entry.name,
-        repoPath: join(input.path, entry.relativePath),
-        ...(entry.repository
-          ? {
-              source: 'manifest' as const,
-              manifestUrl: manifestUrlFor(entry.repository),
-            }
-          : { source: 'local' as const }),
-      }))
-    : input.repositories.some((entry) => !entry.validated)
-      ? null
-      : input.repositories.map((entry) => ({
-          id: entry.relativePath.slice('repos/'.length),
-          name: entry.repository.name,
-          repoPath: join(input.path, entry.relativePath),
-          source: 'manifest' as const,
-          manifestUrl: manifestUrlFor(entry.repository),
-        }));
-  if (!owner || !isAbsolute(input.path) || !repos || repos.length < 1)
+  const repos: WorkspaceConfigFile['repos'] = input.copyRepositories.map(
+    (entry) => ({
+      id: entry.relativePath.slice('repos/'.length),
+      name: entry.repository?.name ?? entry.name,
+      repoPath: join(input.path, entry.relativePath),
+      ...(entry.repository
+        ? {
+            source: 'manifest' as const,
+            manifestUrl: manifestUrlFor(entry.repository),
+          }
+        : { source: 'local' as const }),
+    }),
+  );
+  if (!owner || !isAbsolute(input.path) || repos.length < 1)
     throw new Error('Invalid bound multi-repo setup');
   validateId(input.localWorkspaceId, 'workspace id');
   return withStorageAdmission(PROJECT_W5_STORAGE, () =>

@@ -75,6 +75,9 @@ import {
 } from '../approvals/rule-revisions';
 import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
   .mockResolvedValue(undefined);
@@ -105,6 +108,36 @@ const mockOllamaDaemon: {
   usages: [],
   preferences: { mode: 'manual', port: 11534, executablePath: '' },
 };
+// CAN-6995: this file qualifies Electron main's in-process send path: its
+// chat queue, chat state and IPC handlers. The compiled rows hand chats to
+// core-daemon, where main never builds its queue, so the file runs on the
+// in-process rows (the compiled rows less the two chat writer rows), as
+// chat-storage-newer-manifest does. Cases that cover the daemon route still
+// select it per case. Lazy: the hosting module reads these rows while it
+// loads.
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const chatWriters: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).CHAT_STORAGE_WRITER_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !chatWriters.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('../ollama/daemon-ollama-route', () => {
   const actual = jest.requireActual<typeof DaemonOllamaRouteModule>(
     '../ollama/daemon-ollama-route',
@@ -567,9 +600,6 @@ jest.mock('../lib/plan-system-instructions', () => ({
     buildPlanFileSystemInstructionMock(...args),
 }));
 
-const cancelQueuedHookChatMock = jest.fn<{ cancelled: boolean }, [string]>(
-  () => ({ cancelled: true }),
-);
 const forceQueuedHookChatMock = jest.fn<Promise<{ forced: boolean }>, [string]>(
   () => Promise.resolve({ forced: true }),
 );
@@ -577,10 +607,6 @@ const updateQueuedHookChatPlanModeMock = jest.fn();
 const updateQueuedHookChatApprovalModeMock = jest.fn();
 const updateQueuedHookChatCodexFastModeMock = jest.fn();
 const updateQueuedHookChatThinkingLevelMock = jest.fn();
-const updateQueuedHookChatInterfaceModeMock = jest.fn<
-  ReturnType<typeof HookChatModule.updateQueuedHookChatInterfaceMode>,
-  Parameters<typeof HookChatModule.updateQueuedHookChatInterfaceMode>
->(() => true);
 const updateQueuedHookChatModelMock = jest.fn();
 const updateQueuedHookChatPluginSelectionsMock = jest.fn();
 const hasQueuedHookChatMock = jest.fn<
@@ -593,8 +619,6 @@ jest.mock('../lib/hook-chat', () => ({
     ...args: Parameters<typeof HookChatModule.hasQueuedHookChat>
   ): ReturnType<typeof HookChatModule.hasQueuedHookChat> =>
     hasQueuedHookChatMock(...args),
-  cancelQueuedHookChat: (...args: [string]): { cancelled: boolean } =>
-    cancelQueuedHookChatMock(...args),
   forceQueuedHookChat: (...args: [string]): Promise<{ forced: boolean }> =>
     forceQueuedHookChatMock(...args),
   updateQueuedHookChatPlanMode: (...args: unknown[]): unknown =>
@@ -605,10 +629,6 @@ jest.mock('../lib/hook-chat', () => ({
     updateQueuedHookChatCodexFastModeMock(...args),
   updateQueuedHookChatThinkingLevel: (...args: unknown[]): unknown =>
     updateQueuedHookChatThinkingLevelMock(...args),
-  updateQueuedHookChatInterfaceMode: (
-    ...args: Parameters<typeof HookChatModule.updateQueuedHookChatInterfaceMode>
-  ): ReturnType<typeof HookChatModule.updateQueuedHookChatInterfaceMode> =>
-    updateQueuedHookChatInterfaceModeMock(...args),
   updateQueuedHookChatModel: (...args: unknown[]): unknown =>
     updateQueuedHookChatModelMock(...args),
   updateQueuedHookChatPluginSelections: (...args: unknown[]): unknown =>
@@ -1708,6 +1728,7 @@ function makeWindowAccessors(
     getMainWindow,
     getAppAdvisorWindow: () => null,
     openAppAdvisorWorkflowDraft: jest.fn().mockResolvedValue(undefined),
+    openNewBotSetup: jest.fn().mockResolvedValue(undefined),
     openAppAdvisorWindow: openAppAdvisorWindowMock,
     ensureAppAdvisorWindow: ensureAppAdvisorWindowMock,
     closeAppAdvisorWindow: closeAppAdvisorWindowMock,
@@ -2301,6 +2322,51 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         'full-access',
       );
     });
+  });
+
+  it('takes the plan lease synchronously before enqueue and releases it on rejection', async () => {
+    const { getPlanFileSyncService } = await import('../lib/plan-file-sync');
+    const resolveWorktree = await import('../lib/resolve-worktree');
+    const target = jest
+      .spyOn(resolveWorktree, 'resolveWorktreeTargetIds')
+      .mockReturnValue({
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+      });
+    const order: string[] = [];
+    const begin = jest
+      .spyOn(getPlanFileSyncService(), 'beginTurn')
+      .mockImplementation(() => {
+        order.push('lease');
+        queueMicrotask(() => order.push('yield'));
+        return {
+          end: () => {
+            order.push('release');
+          },
+        };
+      });
+    try {
+      mockedGetOrCreateSession.mockResolvedValue({
+        ...makeMockSession(),
+        sendMessage: () => {
+          order.push('enqueue');
+          throw new Error('Rejected at enqueue');
+        },
+      });
+      const { sendWorktreeChatMessage } =
+        await import('../services/chat-service');
+      await expect(
+        sendWorktreeChatMessage(
+          { ...send, userMessageId: 'plan-lease-order' },
+          { getWindow: () => null },
+        ),
+      ).rejects.toThrow('Rejected at enqueue');
+      expect(order.slice(0, 2)).toEqual(['lease', 'enqueue']);
+      expect(order.filter((step) => step === 'release')).toHaveLength(1);
+    } finally {
+      target.mockRestore();
+      begin.mockRestore();
+    }
   });
 
   // CAN-10287: a worktree send records the turn a typed steer reads, as a

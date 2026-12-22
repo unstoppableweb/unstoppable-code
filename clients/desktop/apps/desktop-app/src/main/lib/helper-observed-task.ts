@@ -11,6 +11,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import type { HelperInvocation } from '../ollama/helper-invocation';
 import type { RunWithOptionalHelperPluginsOptions } from './helper-plugin-resolution';
 
 export interface HelperAuditContext {
@@ -174,6 +175,37 @@ export function markObservedHelperTaskAiCreditsRouted(
   }
   getExecutionObservabilityIngest().updateObservedTask(taskKey, {
     aiCreditsRouted: true,
+  });
+}
+
+/**
+ * Record the model and route an already-started helper task actually ran,
+ * when routing substituted another model (a Personal or organization AI
+ * gateway model) or an organization's gateway carried it, so the Audit Trail
+ * and cost views name what answered and who paid. The provider,
+ * source and harness come from the resolved route, never a catalog lookup
+ * that could fail an answered run.
+ */
+export function markObservedHelperTaskModel(
+  taskKey: string,
+  model: string,
+  route: Pick<
+    HelperInvocation,
+    'providerType' | 'source' | 'harness' | 'modelGatewayRouted'
+  >,
+  modelConfig: AgentModelConfig | undefined,
+): void {
+  getExecutionObservabilityIngest().updateObservedTask(taskKey, {
+    model,
+    provider: route.providerType,
+    modelSource: route.source,
+    executionHarness: route.harness,
+    serviceTier:
+      route.harness === 'codex'
+        ? codexServiceTierForModelConfig(modelConfig)
+        : undefined,
+    // An organization's gateway, not AI Credits, carried it.
+    ...(route.modelGatewayRouted === true ? { modelGatewayRouted: true } : {}),
   });
 }
 

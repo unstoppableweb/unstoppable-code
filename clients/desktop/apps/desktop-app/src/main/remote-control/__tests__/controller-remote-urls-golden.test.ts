@@ -250,6 +250,7 @@ const OUT_ONLY_URL_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> =
         'plugins:set-codex-compat-disabled',
         'plugins:updateMarketplace',
         'app-advisor:get-state',
+        'bots:work:read',
       ],
     ],
     [
@@ -613,10 +614,14 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     });
   };
 
+  // A Bot's work read is served to browser controllers only, which this
+  // desktop session can't be; the projection table's own cases below cover
+  // its links.
   const invokes = [...OUT_ONLY].filter(
     ([channel]) =>
       !OUT_ONLY_PUSHES.includes(channel) &&
-      channel !== IPC_CHANNELS.workspaceReadSettingsData,
+      channel !== IPC_CHANNELS.workspaceReadSettingsData &&
+      channel !== IPC_CHANNELS.botWorkRead,
   );
 
   it.each(invokes)(

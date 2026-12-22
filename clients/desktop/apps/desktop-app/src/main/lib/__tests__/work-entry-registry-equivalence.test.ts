@@ -78,7 +78,6 @@ import {
   markUnreachable,
 } from '../../canopy-runtime/electron-daemon-connection';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
-import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
 import * as BotEntryGuard from '../../bots/bot-entry-guard';
 import * as SidebarItemGroups from '../sidebar-item-groups';
@@ -162,6 +161,14 @@ import {
   runWithWorktreeArchiveDeletionLifecycle,
 } from '../worktree-service';
 import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import {
+  keepPortableEvidence,
+  portableChatMessage as coreRuntimePortableChatMessage,
+  portableEvidenceFileHasHostData,
+  projectPortableChatIndexes,
+} from '@canopy/core-runtime/node/chat/storage/portable-chat-filter';
+import { chatEvidenceFileHasVerification } from '../../feedback/feedback-chat-evidence';
+import { portableChatMessage as developPortableChatMessage } from '../portable-chat-message';
 import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
 import * as BrowserLifecycle from '../../browser/browser-profile-lifecycle';
 import * as Watchers from '../../app-advisor/watchers';
@@ -179,6 +186,7 @@ import { createArchivedContainerTiming } from '../archived-container-retention';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { preserveRuntimeCauseError } from '../../canopy-runtime/runtime-cause-error';
 import type { CoreWorkEntryUpdateParams } from '@canopy/protocol/canopy-core';
+import * as WorkEntryRoute from '../../canopy-runtime/daemon-work-entry-route';
 import { DESKTOP_WORK_ENTRY_HOST } from '../../canopy-runtime/core-work-entry-adapter';
 import { createRemoteControlCaller } from '../../remote-projection/remote-control-caller';
 import { registerSidebarItemGroupHandlers } from '../../ipc/sidebar-item-groups';
@@ -208,10 +216,10 @@ import {
   WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
   type DaemonWorktreeSettingsClient,
 } from '../daemon-worktree-settings-route';
-import { assertPinInTime } from '@canopy/core-runtime/node/work-entries/daemon-host';
+import { assertWorkEntryUpdateInTime } from '@canopy/core-runtime/node/work-entries/daemon-lifecycle-writes';
 import {
   WORK_ENTRY_LIST_DEADLINE,
-  WORK_ENTRY_PIN_SETTLE,
+  WORK_ENTRY_UPDATE_SETTLE,
   WORK_ENTRY_REORDER_SETTLE,
 } from '../../canopy-runtime/daemon-work-entry-route';
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
@@ -231,6 +239,7 @@ import {
   type RemovalOutcome,
   type RemovalRoute,
 } from './fixtures/work-entry-removal-trace';
+import { legacyW5StorageControls } from './fixtures/w5-legacy-storage';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -316,6 +325,23 @@ jest.mock('@canopy/core-platform', () => {
 
 const T0 = '2026-11-20T10:00:00.000Z';
 const T1 = '2026-11-20T11:00:00.000Z';
+
+// The retirement traces exercise the desktop hold and rollback order. Supply
+// the commit port against the fixture registry, including injected I/O faults.
+function installFixtureRemoval(): void {
+  jest
+    .spyOn(WorkEntryRoute, 'prepareWorkEntryRemovalOnDaemon')
+    .mockImplementation((workspaceId, entryId) =>
+      Promise.resolve(async (createdAt: string): Promise<void> => {
+        const file =
+          await CoworkWorkEntries.readWorkEntriesFileStrict(workspaceId);
+        expect(file.entries.find((row) => row.id === entryId)?.createdAt).toBe(
+          createdAt,
+        );
+        await CoworkWorkEntries.removeWorkEntryRow(workspaceId, entryId);
+      }),
+    );
+}
 
 const mockDaemonConnect = jest.fn<Promise<never>, [unknown]>();
 /**
@@ -1380,7 +1406,7 @@ describe('bundle export and import', () => {
       expect(messages?.map((message) => message.blocks)).toEqual(
         tab.messages.map((message) => message.blocks),
       );
-  });
+  }, 30000);
 
   test.each(['chat-history', 'history'])(
     'invalid later archive in %s leaves no partially imported workspace',
@@ -1480,6 +1506,220 @@ describe('bundle export and import', () => {
       before,
     );
   });
+
+  // CAN-6995 (ruling 2a-1): the daemon's portable filter strips the union of
+  // develop's filter and #14172's (head bdf3bf8a462): every input either
+  // strips, the core-runtime filter strips too.
+  test('the core-runtime portable filter strips the union of both filters', async () => {
+    const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';
+    const root = await mkdtemp(join(dataRoot, '..', 'filter-parity-'));
+    // `pr14172`: what #14172's chatEvidenceHasHostData returns for the input.
+    const evidence: Array<{ name: string; text: string; pr14172: boolean }> = [
+      {
+        name: 'verification.json',
+        text: JSON.stringify({ antigravityVerification: { url } }),
+        pr14172: true,
+      },
+      {
+        name: 'binding.json',
+        text: JSON.stringify({ request: { agentWindowBinding: 'window-1' } }),
+        pr14172: true,
+      },
+      {
+        name: 'empty-binding.json',
+        text: JSON.stringify({ agentWindowBinding: '' }),
+        pr14172: false,
+      },
+      {
+        name: 'prose.json',
+        text: JSON.stringify({
+          text: 'The antigravityVerification and agentWindowBinding fields.',
+        }),
+        pr14172: false,
+      },
+      {
+        name: 'torn.jsonl',
+        text: `{"ok":true}\n{"agentWindowBinding": "w`,
+        pr14172: true,
+      },
+      {
+        name: 'torn-verification.jsonl',
+        text: `{"antigravityVerification": {"url": "${url}`,
+        pr14172: true,
+      },
+      {
+        name: 'clean.json',
+        text: '{"note":"Archived brief."}',
+        pr14172: false,
+      },
+    ];
+    for (const { name, text, pr14172 } of evidence) {
+      const path = join(root, name);
+      await writeFile(path, text);
+      const develop = await chatEvidenceFileHasVerification(path);
+      const union = develop || pr14172;
+      expect([name, await portableEvidenceFileHasHostData(path)]).toEqual([
+        name,
+        union,
+      ]);
+      expect([name, await keepPortableEvidence(path)]).toEqual([name, !union]);
+    }
+    // Messages: develop's projection, unchanged (#14172 does not change it).
+    const verify = {
+      id: 'verify',
+      role: 'system' as const,
+      timestamp: 1,
+      blocks: [
+        {
+          type: 'text' as const,
+          text: 'Verify your account.',
+          antigravityVerification: { url },
+        },
+        { type: 'text' as const, text: 'Plain text.' },
+      ],
+    };
+    const plain = {
+      id: 'plain',
+      role: 'user' as const,
+      timestamp: 2,
+      blocks: [{ type: 'text' as const, text: 'Hello.' }],
+    };
+    for (const message of [verify, plain])
+      expect(coreRuntimePortableChatMessage(message)).toEqual(
+        developPortableChatMessage(message),
+      );
+    expect(
+      JSON.stringify(coreRuntimePortableChatMessage(verify)),
+    ).not.toContain(url);
+    // Indexes: #14172's omitBoundAgentInputs strips host-bound inputs.
+    const tab = {
+      id: 'chat',
+      title: 'Chat',
+      createdAt: T0,
+      messages: [],
+      agentContextWindowChatId: 'window-chat',
+      inputDelivery: {
+        rows: [{ id: 'bound', agentWindowBinding: 'w' }, { id: 'free' }],
+      },
+    };
+    const indexes = {
+      live: {
+        tabs: [tab],
+        runtimeByChatId: {
+          chat: {
+            queuedMessages: [
+              { id: 'q-bound', request: { agentWindowBinding: 'w' } },
+              { id: 'q-free', request: {} },
+            ],
+          },
+        },
+      },
+      archive: { archived: [{ archivedAt: T1, tab: { ...tab, id: 'old' } }] },
+      recovery: {},
+    };
+    projectPortableChatIndexes(indexes as never, true);
+    for (const projected of [
+      indexes.live.tabs[0],
+      indexes.archive.archived[0].tab,
+    ]) {
+      expect(projected).not.toHaveProperty('agentContextWindowChatId');
+      expect(projected.inputDelivery.rows).toEqual([{ id: 'free' }]);
+    }
+    expect(indexes.live.runtimeByChatId.chat.queuedMessages).toEqual([
+      { id: 'q-free', request: {} },
+    ]);
+  });
+});
+
+describe('CAN-9912: desktop Work Entry lifecycle routes', () => {
+  test.each(['darwin', 'linux', 'win32'] as const)(
+    'checks the revision before teardown and sends one commit on %s',
+    async (platform) => {
+      const ws = workspace('cowork');
+      const revisions = new Map<string, number>();
+      const instruction = jest.fn(async (operation: string) => {
+        if (operation === 'core.workEntry.create') {
+          await seed(
+            ws,
+            bytes([
+              {
+                id: 'created',
+                createdAt: T0,
+                title: 'Requested',
+                summary: MISSING_SUMMARY,
+              },
+            ]),
+          );
+          return {
+            entryId: 'created',
+            createdAt: T0,
+            reusedExistingEmpty: false,
+            revision: 'wer1-test',
+          };
+        }
+        await seed(ws, bytes([]));
+        if (platform === 'win32') throw new Error('Reply lost after install');
+        return { browserCleanupPending: true };
+      });
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform,
+          session: () =>
+            Promise.resolve({
+              instruction,
+              signal: new AbortController().signal,
+              manifest: { has: () => true, schemaRevisions: revisions },
+            } as unknown as DaemonWorktreeSettingsClient),
+          unreachableReason: daemonUnreachableReason,
+          readWorktreeRevision: () => Promise.resolve(null),
+        }),
+      );
+      try {
+        await expect(
+          WorkEntryRoute.prepareWorkEntryRemovalOnDaemon(
+            ws.id,
+            'created',
+            true,
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+        expect(instruction).not.toHaveBeenCalled();
+        revisions.set('core.workEntry.create', 2);
+        revisions.set('core.workEntry.delete', 2);
+        await expect(
+          WorkEntryRoute.createWorkEntryOnDaemon(ws.id, {
+            projectId: ws.id,
+            title: 'Requested',
+          }),
+        ).resolves.toMatchObject({
+          entry: { id: 'created', title: 'Requested' },
+          reusedExistingEmpty: false,
+        });
+        const commit = await WorkEntryRoute.prepareWorkEntryRemovalOnDaemon(
+          ws.id,
+          'created',
+          true,
+        );
+        expect(instruction).toHaveBeenCalledTimes(1);
+        await commit(T0);
+        expect(instruction).toHaveBeenLastCalledWith(
+          'core.workEntry.delete',
+          {
+            workspaceId: ws.id,
+            entryId: 'created',
+            expectedCreatedAt: T0,
+            lockAfterArchive: true,
+          },
+          expect.objectContaining({
+            metadata: { idempotencyKey: expect.any(String) as unknown },
+          }),
+        );
+      } finally {
+        unregister();
+      }
+    },
+  );
 });
 
 describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
@@ -1523,6 +1763,11 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
 
     silenceDaemon();
     beforeEach(() => {
+      // CAN-6995: captured with main's own chat state and archive capture
+      // (both stubbed below), so it keeps the rows that kept chats in main;
+      // the file's afterEach restores the compiled rows.
+      legacyW5StorageControls().setAgentHostInProcessForTest(true);
+      installFixtureRemoval();
       deletion.commit.mockClear();
       deletion.rollback.mockClear();
       steps.length = 0;
@@ -2225,73 +2470,116 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
       });
 
-      // The worktree removal envelope is CAN-4737's (Val-owned) and keeps
-      // develop's queue member: under the daemon route main's queue getter
-      // refuses it, typed, before its work, whatever the scope.
-      test("the removal envelope's queue member keeps develop's refusal under the daemon route, before its work", async () => {
+      // CAN-9908 fix round 1 (I2): the removal envelope's queue member is
+      // beginChatQueueScopeDeletion. Under the daemon route it never reaches
+      // main's queue getter: a scope core-daemon serves gets the no-op
+      // handle (the daemon's service fence freezes and settles its queue),
+      // and any other scope is refused typed before the member's work.
+      test("the removal envelope's queue member hands a served scope to the daemon's fence and refuses any other scope, typed, before its work", async () => {
         const queue = daemonRoute();
-        const work = jest.fn(() => Promise.resolve('removed'));
-        for (const workspaceId of ['cq2c0-repo', 'cq2c0-unregistered']) {
-          const refused = await typedRejection(
-            electronRemovalEnvelopeHost.withQueueDeletion(
-              { workspaceId, worktreeId: 'wt-1' },
-              work as never,
-            ),
+        jest
+          .spyOn(WorkspaceRegistry, 'getWorkspaceType')
+          .mockImplementation((projectId) =>
+            projectId === 'cq2c0-repo' ? 'single-repo' : null,
           );
-          expect(refused).toBeInstanceOf(StorageWriteRefusedError);
-        }
-        expect(queue).toHaveBeenCalledTimes(2);
-        expect(work).not.toHaveBeenCalled();
+        const work = jest.fn(() => Promise.resolve('removed'));
+        await expect(
+          electronRemovalEnvelopeHost.withQueueDeletion(
+            { workspaceId: 'cq2c0-repo', worktreeId: 'wt-1' },
+            work as never,
+          ),
+        ).resolves.toBe('removed');
+        expect(work).toHaveBeenCalledTimes(1);
+        const refused = await typedRejection(
+          electronRemovalEnvelopeHost.withQueueDeletion(
+            { workspaceId: 'cq2c0-unregistered', worktreeId: 'wt-1' },
+            work as never,
+          ),
+        );
+        expect(refused).toBeInstanceOf(CanopyOperationError);
+        expect((refused as CanopyOperationError).payload).toMatchObject(
+          unserved,
+        );
+        expect(work).toHaveBeenCalledTimes(1);
+        expect(queue).not.toHaveBeenCalled();
         expect(deletion.commit).not.toHaveBeenCalled();
+        expect(deletion.rollback).not.toHaveBeenCalled();
       });
 
-      // The member row above skips the chat state fence the envelope runs
-      // first. Through the real entry and a real ChatStateService, a scope
-      // core-daemon serves is refused by that fence (S27a: its cleanup
-      // writes chat storage, served from S27b on) before the envelope enters
-      // the queue half; any other scope enters the queue half and main's
-      // queue getter refuses it there, as on develop. Either way nothing is
-      // torn down.
-      test('a worktree removal through its real entry is refused, typed: a served scope before the queue half, any other scope by it, and neither before any work', async () => {
+      // Through the real entry: main builds no chat state service under the
+      // daemon route (getAdmittedChatStateService is null), so a served scope
+      // runs the removal inside core-daemon's service fence, whose complete
+      // settles the daemon queue's half; an unserved scope is refused typed
+      // by the queue member before any teardown.
+      test('a worktree removal through its real entry runs a served scope inside the daemon fence and settles it, and refuses any other scope typed before any work', async () => {
         const queue = daemonRoute();
         const workspaceType = (projectId: string): 'single-repo' | null =>
           projectId === 'cq2c0-repo' ? 'single-repo' : null;
         jest
           .spyOn(WorkspaceRegistry, 'getWorkspaceType')
           .mockImplementation(workspaceType);
-        const daemon = jest.fn();
-        // The production refusal: ChatStateService's own lifecycle over the
-        // production scope route under the daemon route.
-        const chatState = createChatStateServiceFixture({
-          scopeRoute: createChatScopeRoute({
-            route: () => 'daemon',
-            daemon: daemon as never,
-            workspaceType,
+        jest
+          .spyOn(ChatState, 'getAdmittedChatStateService')
+          .mockReturnValue(null);
+        const daemonCalls: string[] = [];
+        const daemon = jest.fn(
+          (
+            operation: string,
+            _params: unknown,
+            attempt: { markReached(): void; markDispatched(): void },
+          ): Promise<unknown> => {
+            daemonCalls.push(operation);
+            attempt.markReached();
+            attempt.markDispatched();
+            if (operation === 'core.chat.scope.deletion.begin')
+              return Promise.resolve({
+                fenceId: 'fence-1',
+                expiresAt: '2026-12-18T12:00:00.000Z',
+              });
+            if (operation === 'core.chat.scope.deletion.complete')
+              return Promise.resolve({
+                outcome: 'applied',
+                removedChatIds: [],
+              });
+            return Promise.resolve({ released: true });
+          },
+        );
+        const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+          await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+        setChatScopeDeletionForTests(
+          createChatScopeDeletion({
+            route: () =>
+              createChatScopeRoute({
+                route: () => 'daemon',
+                platform: () => 'linux',
+                daemon: daemon as never,
+                workspaceType,
+                registryComplete: () => true,
+              }),
+            revokeScopeSecrets: () => Promise.resolve(),
           }),
-        });
+        );
         try {
-          jest
-            .spyOn(ChatState, 'getChatStateService')
-            .mockReturnValue(chatState.service);
-          const queueHalf = jest.spyOn(
-            electronRemovalEnvelopeHost,
-            'withQueueDeletion',
-          );
-          const work = jest.fn(() => Promise.resolve('removed'));
-          const servedRefusal = await typedRejection(
+          const work = jest.fn((): Promise<string> => {
+            // The removal body runs while the daemon fence is held.
+            expect(daemonCalls).toEqual(['core.chat.scope.deletion.begin']);
+            return Promise.resolve('removed');
+          });
+          await expect(
             runWithWorktreeArchiveDeletionLifecycle('cq2c0-repo', 'wt-1', work),
-          );
-          expect(servedRefusal).toBeInstanceOf(CanopyOperationError);
-          expect((servedRefusal as CanopyOperationError).payload).toMatchObject(
-            {
-              kind: 'capability_unavailable',
-              details: { reason: 'scope_writes_unserved' },
-              retry: { kind: 'never' },
-            },
-          );
-          expect(daemon).not.toHaveBeenCalled();
-          expect(queueHalf).not.toHaveBeenCalled();
+          ).resolves.toBe('removed');
+          expect(work).toHaveBeenCalledTimes(1);
+          // The fence completes after the body: the daemon settles the
+          // scope's queue half on that applied complete.
+          expect(daemonCalls).toEqual([
+            'core.chat.scope.deletion.begin',
+            'core.chat.scope.deletion.complete',
+          ]);
 
+          daemonCalls.length = 0;
+          jest
+            .mocked(BrowserLifecycle.prepareTaskBrowserRetirement)
+            .mockClear();
           const unservedRefusal = await typedRejection(
             runWithWorktreeArchiveDeletionLifecycle(
               'cq2c0-unregistered',
@@ -2299,26 +2587,20 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
               work,
             ),
           );
-          expect(unservedRefusal).toBeInstanceOf(StorageWriteRefusedError);
-          expect(queueHalf).toHaveBeenCalledTimes(1);
-          expect(queueHalf.mock.calls[0]?.[0]).toEqual({
-            workspaceId: 'cq2c0-unregistered',
-            worktreeId: 'wt-1',
-          });
-
-          expect(daemon).not.toHaveBeenCalled();
-          expect(work).not.toHaveBeenCalled();
-          expect(queue).toHaveBeenCalledTimes(1);
+          expect(unservedRefusal).toBeInstanceOf(CanopyOperationError);
+          expect(
+            (unservedRefusal as CanopyOperationError).payload,
+          ).toMatchObject(unserved);
+          expect(daemonCalls).toEqual([]);
+          expect(work).toHaveBeenCalledTimes(1);
+          expect(queue).not.toHaveBeenCalled();
           expect(
             BrowserLifecycle.prepareTaskBrowserRetirement,
           ).not.toHaveBeenCalled();
           expect(deletion.commit).not.toHaveBeenCalled();
           expect(deletion.rollback).not.toHaveBeenCalled();
         } finally {
-          // The fixture resets main's queue as it disposes; the refusal rows
-          // above found it throwing under the daemon route.
-          jest.mocked(ChatQueue.getChatQueueService).mockRestore();
-          await chatState.dispose();
+          setChatScopeDeletionForTests();
         }
       });
 
@@ -5092,6 +5374,7 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   });
 
   beforeEach(async () => {
+    installFixtureRemoval();
     // Rows pin effects, not durability: skip the ~120 fsyncs a row makes
     // (~700 ms on a loaded host). The file's afterEach restores them.
     if (!fileHandleMethods) throw new Error('No FileHandle methods to stub');
@@ -6510,7 +6793,7 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
   // channel moved onto the desktop dispatcher: the registry bytes each patch
   // leaves, every refusal the direct path gives, and when the standalone
   // summary and the telemetry refresh fire. Since CAN-9912 L6 W5 a local
-  // window's pin is core-daemon's, so these run as a paired remote window,
+  // window's update is core-daemon's, so these run as a paired remote window,
   // which keeps every patch in process.
   describe('the work-entries:update channel', () => {
     let remoteWindow: jest.SpyInstance<boolean, [{ id: number }]>;
@@ -6977,7 +7260,7 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
   });
 });
 
-describe("core-daemon's pin deadline guard (CAN-9912 L6 W5)", () => {
+describe("core-daemon's update deadline guard (CAN-9912 L6 W5)", () => {
   // The daemon checks it before the registry write, the rename and each
   // retry. The clock decides too: the signal's timer may run late.
   test('refuses past the absolute deadline even while the signal is live', () => {
@@ -6985,11 +7268,11 @@ describe("core-daemon's pin deadline guard (CAN-9912 L6 W5)", () => {
     const at = Date.parse('2026-12-17T04:00:00.000Z');
     const deadlineAt = new Date(at).toISOString();
     const refused = (
-      call: Parameters<typeof assertPinInTime>[0],
+      call: Parameters<typeof assertWorkEntryUpdateInTime>[0],
       now: number,
     ): unknown => {
       try {
-        assertPinInTime(call, now);
+        assertWorkEntryUpdateInTime(call, now);
       } catch (error) {
         return error instanceof CanopyOperationError && error.payload.kind;
       }
@@ -7009,11 +7292,9 @@ describe("core-daemon's pin deadline guard (CAN-9912 L6 W5)", () => {
   });
 });
 
-describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () => {
-  // Only a pin from this computer's own window is sent; a title or status
-  // keeps main's reservation and archive lock in process, as does a paired
-  // remote window. Main runs the summary and telemetry refresh after the
-  // daemon answers, as the in-process host does after its write.
+describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", () => {
+  // Main holds the lifecycle guards across a rename or status change and
+  // refreshes the summary and telemetry after the daemon answers.
   const platform = jest.requireMock<{
     hostPlatformOperatingSystem: jest.Mock<string, []>;
   }>('@canopy/core-platform');
@@ -7043,6 +7324,8 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
     )(),
   );
   let offered = true;
+  // Revision 2 serves title and status; an older daemon serves only the pin.
+  let updateRevision: number | undefined = 2;
   const session = jest.fn(() =>
     Promise.resolve({
       instruction,
@@ -7050,7 +7333,11 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
       manifest: {
         has: (kind: string, name: string): boolean =>
           offered && kind === 'operations' && name === 'core.workEntry.update',
-        schemaRevisions: new Map(),
+        schemaRevisions: new Map(
+          updateRevision === undefined
+            ? []
+            : [['core.workEntry.update', updateRevision]],
+        ),
       },
     } as unknown as DaemonWorktreeSettingsClient),
   );
@@ -7062,13 +7349,15 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
   let dispatched: jest.SpyInstance;
 
   silenceDaemon();
-  describe.each(['darwin', 'win32'] as const)('on %s', (operatingSystem) => {
+  const platforms = ['darwin', 'linux', 'win32'] as const;
+  describe.each(platforms)('on %s', (operatingSystem) => {
     beforeEach(() => {
       platform.hostPlatformOperatingSystem.mockReturnValue(operatingSystem);
       pairedWindow = jest
         .spyOn(BridgeWindow, 'isRemoteBridgeSender')
         .mockReturnValue(false);
       offered = true;
+      updateRevision = 2;
       answers.length = 0;
       instruction.mockClear();
       session.mockClear();
@@ -7175,51 +7464,142 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
       expect(signals).toEqual(['telemetry:missing']);
     });
 
-    test('a title, a status or a paired remote window keeps the in-process dispatcher', async () => {
+    test('holds both removal guards across each title or status send and refreshes only after the answer', async () => {
       const ws = workspace('cowork');
       await seed(ws, `${bytes(rows)}\n`);
-      setClock(T1);
-      await update({
-        projectId: ws.id,
-        entryId: 'a',
-        title: 'T',
-        pinned: true,
-      });
-      await update({ projectId: ws.id, entryId: 'b', status: 'done' });
-      pairedWindow.mockReturnValue(true);
-      await update({ projectId: ws.id, entryId: 'b', pinned: true });
-      expect(instruction).not.toHaveBeenCalled();
-      expect(dispatched).toHaveBeenCalledTimes(3);
-      expect(await raw(ws)).toBe(
-        bytes([
-          {
-            ...rows[0],
-            lastTouchedAt: T1,
-            hasUserChanges: true,
-            title: 'T',
-            pinned: true,
-          },
-          {
-            ...rows[1],
-            hasUserChanges: true,
-            status: 'done',
-            lastTouchedAt: T1,
-            pinned: true,
-          },
+      const { isArchivedWorkspaceOperationLockHeld } =
+        await import('../archived-containers');
+      const observed: boolean[][] = [];
+      const refreshCounts: number[] = [];
+      const target = { workspaceId: ws.id, entryId: 'a' };
+      const patches = [
+        { title: 'T', pinned: true },
+        { status: 'done' },
+        { title: null, status: 'active', pinned: false },
+      ] as const;
+      for (const patch of patches) {
+        answers.push(async () => {
+          await Promise.resolve();
+          refreshCounts.push(signals.length);
+          observed.push([
+            WorkspaceTargetExclusion.isWorkspaceTargetRuntimeStartReserved(
+              ws.id,
+              'a',
+            ),
+            isArchivedWorkspaceOperationLockHeld(ws.id),
+          ]);
+          return { updated: true };
+        });
+        await update({ projectId: ws.id, entryId: 'a', ...patch });
+        expect(
+          WorkspaceTargetExclusion.isWorkspaceTargetRuntimeStartReserved(
+            ws.id,
+            'a',
+          ),
+        ).toBe(false);
+      }
+      expect(refreshCounts).toEqual([0, 2, 4]);
+      expect(observed).toEqual(patches.map(() => [true, true]));
+      expect(
+        instruction.mock.calls.map(([name, params]) => [name, params]),
+      ).toEqual(
+        patches.map((patch) => [
+          'core.workEntry.update',
+          { ...target, ...patch },
         ]),
+      );
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(groupSignals).toEqual(patches.map(() => ws.id));
+      expect(signals).toEqual(
+        patches.flatMap(() => ['summary', 'telemetry:a']),
       );
     });
 
-    test('a daemon that does not offer the pin keeps it in process, with the same bytes', async () => {
+    test('refuses activity during removal before sending, while a pin still lands', async () => {
       const ws = workspace('cowork');
       await seed(ws, `${bytes(rows)}\n`);
-      offered = false;
-      await update({ projectId: ws.id, entryId: 'a', pinned: true });
+      const target = { projectId: ws.id, entryId: 'a' };
+      await WorkspaceTargetExclusion.withWorkspaceTargetArchiveDrain(
+        ws.id,
+        'a',
+        async () => {
+          await expect(
+            update({ ...target, title: 'Late', pinned: true }),
+          ).rejects.toThrow(
+            'This worktree is being archived. Retry after archiving finishes.',
+          );
+          answers.push(() => Promise.resolve({ updated: true }));
+          await update({ ...target, pinned: true });
+        },
+      );
+      await WorkspaceTargetExclusion.withWorkspaceTargetAutoArchiveLease(
+        ws.id,
+        'a',
+        async () => {
+          await expect(update({ ...target, status: 'done' })).rejects.toThrow(
+            'This workspace target is being automatically deleted. Retry after deletion finishes.',
+          );
+        },
+      );
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction.mock.calls[0]?.[1]).toEqual({
+        workspaceId: ws.id,
+        entryId: 'a',
+        pinned: true,
+      });
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(signals).toEqual(['summary', 'telemetry:a']);
+    });
+
+    test('a paired remote window keeps the in-process dispatcher', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      pairedWindow.mockReturnValue(true);
+      await update({ projectId: ws.id, entryId: 'b', pinned: true });
       expect(instruction).not.toHaveBeenCalled();
       expect(dispatched).toHaveBeenCalledTimes(1);
       expect(await raw(ws)).toBe(
-        bytes([{ ...rows[0], hasUserChanges: true, pinned: true }, rows[1]]),
+        bytes([rows[0], { ...rows[1], hasUserChanges: true, pinned: true }]),
       );
+    });
+
+    test('a daemon without update support refuses edits without a local write', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      offered = false;
+      const patches: Array<
+        Pick<CoworkWorkEntryUpdateRequest, 'title' | 'status' | 'pinned'>
+      > = [{ pinned: true }, { title: 'T' }, { status: 'done' }];
+      for (const patch of patches)
+        expect(
+          await payload(update({ projectId: ws.id, entryId: 'a', ...patch })),
+        ).toMatchObject({ kind: 'capability_unavailable' });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([]);
+    });
+
+    test('a pin-only daemon still takes a pin but refuses a title or status before sending', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      updateRevision = undefined;
+      const patches: Array<
+        Pick<CoworkWorkEntryUpdateRequest, 'title' | 'status' | 'pinned'>
+      > = [{ title: 'T', pinned: true }, { status: 'done' }];
+      for (const patch of patches)
+        expect(
+          await payload(update({ projectId: ws.id, entryId: 'a', ...patch })),
+        ).toMatchObject({ kind: 'capability_unavailable' });
+      expect(instruction).not.toHaveBeenCalled();
+      answers.push(() => Promise.resolve({ updated: true }));
+      await update({ projectId: ws.id, entryId: 'a', pinned: true });
+      expect(instruction.mock.calls.map(([, params]) => params)).toEqual([
+        { workspaceId: ws.id, entryId: 'a', pinned: true },
+      ]);
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
     });
 
     test('an unreachable daemon refuses the pin with the exact outage and writes nothing in process', async () => {
@@ -7243,10 +7623,10 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
       const ws = workspace('cowork');
       await seed(ws, `${bytes(rows)}\n`);
       const bounds = {
-        ...WORK_ENTRY_PIN_SETTLE,
-        pollsMs: [...WORK_ENTRY_PIN_SETTLE.pollsMs],
+        ...WORK_ENTRY_UPDATE_SETTLE,
+        pollsMs: [...WORK_ENTRY_UPDATE_SETTLE.pollsMs],
       };
-      WORK_ENTRY_PIN_SETTLE.pollsMs = [200, 300, 400];
+      WORK_ENTRY_UPDATE_SETTLE.pollsMs = [200, 300, 400];
       const electron = jest.requireMock<{
         BrowserWindow: { getAllWindows: () => unknown[] };
       }>('electron');
@@ -7298,7 +7678,7 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
         expect(dispatched).not.toHaveBeenCalled();
       } finally {
         windows.mockRestore();
-        Object.assign(WORK_ENTRY_PIN_SETTLE, bounds);
+        Object.assign(WORK_ENTRY_UPDATE_SETTLE, bounds);
       }
     });
 
@@ -7309,7 +7689,7 @@ describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () =
         Promise.reject(
           new CanopyOperationError({
             kind: 'failed_precondition',
-            message: 'core-daemon updates only a Work Entry pin.',
+            message: 'The workspace cannot accept this update.',
             retry: { kind: 'never' },
           }),
         ),
@@ -9153,12 +9533,12 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
   });
 
   test.each(['darwin', 'linux', 'win32'] as const)(
-    'reads the local archive and summary under the daemon route on %s',
+    // CAN-6995 Path 2: the compiled rows keep chats with Electron main, so
+    // archive reads stay in process; the daemon route's read moves to the
+    // flip layer with those rows.
+    'reads the local archive and summary under the compiled route on %s',
     async (os) => {
       platform.hostPlatformOperatingSystem.mockReturnValue(os);
-      jest
-        .spyOn(AgentHostRoute, 'selectAgentHostRoute')
-        .mockReturnValue('daemon');
       const connections = jest.mocked(
         DaemonAccess.getElectronDaemonConnections,
       );

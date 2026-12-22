@@ -33,6 +33,24 @@ function commitStageOf(
 }
 
 /**
+ * A package receipt precedes publication of its parent. A lost upload reply
+ * can be reported at commit, but the parent is still safe to share again.
+ * Keep the daemon's typed package failures and cloud refusals intact.
+ */
+export function packageShareFailure(error: unknown, lostReply: string): never {
+  if (
+    !(error instanceof CanopyOperationError) ||
+    error.payload.code?.startsWith('core.catalog.packageAnalysis.')
+  )
+    throw error;
+  if (error.payload.kind === 'capability_unavailable')
+    throw new ShareOperationError('unavailable', error.message, 'prepare');
+  if (commitDetailRecord(error.payload.details)?.['writeSent'] === true)
+    throw new ShareOperationError('connection', lostReply, 'commit');
+  throw new ShareOperationError('connection', error.message, 'prepare');
+}
+
+/**
  * Translate a `core.catalog.packageAnalysis.commit` daemon operation error
  * into the legacy desktop share/cloud error class expected by
  * `toShareOperationResult`. Daemon outages (code-free `unavailable` or

@@ -1,0 +1,49 @@
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import type {
+  PlatformOperatingSystem,
+  RuntimeModule,
+} from '@canopy/core-runtime';
+import { createGmailModule } from '@canopy/core-runtime/node/bots';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import type { DaemonBotsCoreBundle } from './bots';
+
+export function createDaemonGmail(options: {
+  dataRoot: string;
+  os: PlatformOperatingSystem;
+  bots: DaemonBotsCoreBundle;
+  locked: () => boolean;
+  enabled: (
+    key:
+      | typeof CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key
+      | typeof CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key
+      | typeof CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key,
+  ) => boolean;
+}): RuntimeModule {
+  const { core, gate } = options.bots;
+  return createGmailModule({
+    now: () => Date.now(),
+    dataRoot: options.dataRoot,
+    refresh: gate.refresh,
+    enabled: () =>
+      gate.isEnabled() &&
+      options.enabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key),
+    shellEnabled: () =>
+      options.enabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key) &&
+      options.enabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key),
+    visible: () => core.visibility.readVisibleBots(),
+    settings: async (botId) => {
+      const settings = await core.settings.readForArchive(botId, {
+        strictRead: true,
+      });
+      const gmail = settings.triggers.gmail;
+      return gmail?.events.new_mail === true ? gmail : null;
+    },
+    syncDirectory: async (folder) => {
+      await flushDirectory(folder, { os: options.os });
+    },
+    locked: options.locked,
+    log: (message) => {
+      process.stderr.write(message + '\n');
+    },
+  });
+}

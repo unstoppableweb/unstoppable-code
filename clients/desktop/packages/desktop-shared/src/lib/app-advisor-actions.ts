@@ -832,7 +832,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'entry',
       ],
       notes: [
-        'Pinned, hidden and branch-stack child items cannot be independently grouped. groupId:null preserves other members; the empty group is removed when its last member leaves.',
+        'Hidden and branch-stack child items cannot be independently grouped. groupId:null preserves other members; the empty group is removed when its last member leaves.',
       ],
     },
     {
@@ -918,7 +918,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'itemId',
           'string',
           true,
-          'Eligible unpinned root or Work Entry id.',
+          'Eligible root worktree or Work Entry id.',
         ),
         field(
           'name',
@@ -8329,9 +8329,30 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'archived.list',
       category: 'archived',
       summary:
-        'List the retained ("Archived and deleted") worktrees or work entries for a project. Entries with lockedAt are Archived (kept until deleted); the rest are Deleted (removed at expiresAt).',
-      fields: [field('workspaceId', 'string', true, 'Project id.')],
-      example: { type: 'archived.list', workspaceId: 'workspace-1' },
+        'List the retained ("Archived and deleted") worktrees or work entries for a project, newest first, one page at a time. Entries with lockedAt are Archived (kept until deleted); the rest are Deleted (removed at expiresAt). summary counts the whole filtered list; pass nextCursor back, with the same filters, for the next page.',
+      fields: [
+        field('workspaceId', 'string', true, 'Project id.'),
+        field('limit', 'number', false, 'Page size, 1-200 (default 50).'),
+        field('cursor', 'string', false, 'nextCursor from the previous page.'),
+        field(
+          'locked',
+          'boolean',
+          false,
+          'Only Archived (true) or Deleted (false) entries.',
+        ),
+        field(
+          'olderThanDays',
+          'number',
+          false,
+          'Only entries archived more than this many days ago.',
+        ),
+      ],
+      example: {
+        type: 'archived.list',
+        workspaceId: 'workspace-1',
+        locked: true,
+        limit: 50,
+      },
       keywords: ['archive', 'archived', 'retention', 'restore', 'deleted'],
     },
     {
@@ -8439,10 +8460,22 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'archived.set_locked',
       category: 'archived',
       summary:
-        'Move a retained container between its two states. locked=true archives it ("Archived": kept until the user deletes it); locked=false deletes it ("Deleted": removed once the retention window lapses). Moving to Deleted restarts the full retention window from now.',
+        'Move retained containers between their two states. locked=true archives them ("Archived": kept until the user deletes them); locked=false deletes them ("Deleted": removed once the retention window lapses, restarted from now). Name exactly one of containerId, containerIds or olderThanDays; for more than one container use one call with containerIds or olderThanDays, which asks the user once for the whole batch and reports changed, unchanged, skipped and failed items. Permanent deletion stays with archived.open_empty_trash.',
       fields: [
         field('workspaceId', 'string', true, 'Project id.'),
-        field('containerId', 'string', true, 'Archived container id.'),
+        field('containerId', 'string', false, 'One archived container id.'),
+        field(
+          'containerIds',
+          'string[]',
+          false,
+          'Up to 1000 archived container ids.',
+        ),
+        field(
+          'olderThanDays',
+          'number',
+          false,
+          'Every container archived more than this many days ago; 0 for all.',
+        ),
         field(
           'locked',
           'boolean',
@@ -8453,8 +8486,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       example: {
         type: 'archived.set_locked',
         workspaceId: 'workspace-1',
-        containerId: 'archive-1',
-        locked: true,
+        olderThanDays: 7,
+        locked: false,
       },
       keywords: [
         'archive',
@@ -8464,6 +8497,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'unlock',
         'keep',
         'pin',
+        'bulk',
+        'all',
       ],
     },
     {

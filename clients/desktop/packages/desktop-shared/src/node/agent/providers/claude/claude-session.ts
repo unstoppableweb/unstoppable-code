@@ -1,3 +1,8 @@
+import {
+  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
+  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
+  refusedBillingOwner,
+} from '@canopy/protocol';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
   bindInMemoryAttachments,
@@ -150,6 +155,7 @@ import {
   ClaudeInputDelivery,
   withDeliveryDeadline,
 } from '@canopy/desktop-shared/node/agent/providers/claude/claude-input-delivery';
+import { ClaudeSteerContinuation } from '@canopy/desktop-shared/node/agent/providers/claude/claude-steer-continuation';
 import {
   ClaudeEventTaskTracker,
   ClaudeTurnBindingTracker,
@@ -215,6 +221,7 @@ import {
   type ThinkingLevel,
   type PlanExitRequestEvent,
 } from '@canopy/desktop-shared/types';
+import { ClaudeSessionMcpServers } from '@canopy/desktop-shared/node/claude/claude-session-mcp-servers';
 import {
   approvalCheckForClaudeTool,
   claudePermissionModeFor,
@@ -322,6 +329,31 @@ const CLAUDE_PICKED_MESSAGE_LIMIT = 256;
  */
 export type HostedClaudeSdkAttempt = (options: QueryOptions) => QueryOptions;
 let hostedClaudeSdkAttempt: HostedClaudeSdkAttempt | undefined;
+
+/**
+ * A hosted attempt's tool check, watched for the plan exit: the hosted host
+ * answers ExitPlanMode itself, so when it ends the turn there (a deny that
+ * interrupts, as main's own plan review does) the turn's result is marked as
+ * the plan handoff and settles as done, not as a user interrupt.
+ */
+function watchHostedPlanExit(
+  options: QueryOptions,
+  handOff: () => void,
+): QueryOptions {
+  const { canUseTool } = options;
+  if (!canUseTool) return options;
+  const watched: CanUseTool = async (toolName, input, toolOptions) => {
+    const result = await canUseTool(toolName, input, toolOptions);
+    if (
+      toolName === 'ExitPlanMode' &&
+      result?.behavior === 'deny' &&
+      result.interrupt === true
+    )
+      handOff();
+    return result;
+  };
+  return { ...options, canUseTool: watched };
+}
 
 /** Installs the process's hosted attempt hook; a second install throws. */
 export function installHostedClaudeSdkAttempt(
@@ -502,7 +534,20 @@ function isClaudeRootTerminalEvent(
     isRecord(value) &&
     value.type === 'result' &&
     value.parent_tool_use_id == null &&
+    value.canopy_session_continues !== true &&
     !isClaudeTaskNotificationPreludeResult(value)
+  );
+}
+
+/** A reply a typed steer interrupted; the steer's turn continues it (CAN-10430). */
+function isClaudeContinuedResult(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    isRecord(value) &&
+    value.type === 'result' &&
+    value.parent_tool_use_id == null &&
+    value.canopy_session_continues === true
   );
 }
 
@@ -839,8 +884,22 @@ async function resolveClaudeAiCreditsRouting(
     // balance must surface a clear message and abort rather than spawn a
     // session that can't be billed (which would 401/402 natively).
     if (gatewayOnly) {
+      // The steady-state out-of-credits refusal, as in `codex-session.ts`:
+      // stamped so the reducer marks the refused turn and the recovery
+      // surface shows, and a reply wait reads it as out of credits
+      // (CAN-5727).
+      await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
+        // Marks the refused turn only when the balance read settled empty;
+        // a failed or inconclusive read keeps the error unmarked.
+        ...(context?.creditsEligibilityKnown === true
+          ? {
+              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
+              ...refusedBillingOwner(attribution.workOwner),
+            }
+          : {}),
+        error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildAiCreditsRequiredError(BRAND.displayName),
       });
       return AI_CREDITS_BACKSTOP_ABORT;
@@ -880,8 +939,21 @@ async function resolveClaudeAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
+      // CAN-5727: a settled empty balance marks the refused turn, so a reply
+      // wait reads it as out of credits; a failed or inconclusive read, a
+      // sign-in-only refusal, doesn't.
+      const balanceEmpty = context !== null && context.creditsEligibilityKnown;
+      if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
+        ...(balanceEmpty
+          ? {
+              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
+              // Signing in to Claude runs this model too (CAN-5727).
+              [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
+              ...refusedBillingOwner(attribution.workOwner),
+            }
+          : {}),
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildNoBillingSourceError('Claude'),
       });
@@ -1736,7 +1808,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     };
     const retirePickedMessages = (data: unknown): void => {
       let retiredUuids: string[] = [];
-      if (isClaudeRootTerminalEvent(data)) {
+      if (isClaudeRootTerminalEvent(data) || isClaudeContinuedResult(data)) {
         const consumed: unknown = data.user_message_uuids;
         if (Array.isArray(consumed)) {
           const strings = consumed.filter(
@@ -1969,6 +2041,10 @@ export class ClaudeCodeProvider implements AgentProvider {
       () => notifySteeringEligibilityChanged(key),
     );
     const lifecycleBindingGeneration = inputDelivery.generation;
+    const steerContinuation = new ClaudeSteerContinuation(
+      (frame) =>
+        isClaudeRootTerminalEvent(frame) || isClaudeRootErrorEvent(frame),
+    );
 
     // Author details a Ledger binding records: this session's live settings.
     const readLedgerSettings = (): LedgerChatSettings => ({
@@ -2142,7 +2218,8 @@ export class ClaudeCodeProvider implements AgentProvider {
       if (gatewayTurns && isRecord(data)) {
         if (
           data.parent_tool_use_id != null ||
-          isClaudeTaskNotificationPreludeResult(data)
+          isClaudeTaskNotificationPreludeResult(data) ||
+          isClaudeContinuedResult(data)
         )
           gatewayTurns.markUncertain();
         if (isClaudeRootTerminalEvent(data) || isClaudeRootErrorEvent(data)) {
@@ -2679,6 +2756,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           waiter.resolve = resolve;
         });
         stopTerminalWaiters.push(waiter);
+        // A reply held for a steer is the turn's terminal for this Stop.
+        steerContinuation.release();
         // Only a running root turn owes a terminal; the sweep withdraws a
         // send that has not started one.
         const stopsRunningTurn = fence.turnId !== undefined;
@@ -2939,6 +3018,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           accountProxyConnectionId = connectionId;
         },
         () => turnCalls.signal,
+        steerContinuation,
       );
     });
     // _runQuery settles (it catches its own startup/runtime errors) exactly
@@ -3055,7 +3135,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             refusal: chatInputRefusal('no-active-turn'),
           });
         const query = queryRef;
-        return inputDelivery.submit(
+        const submitted = inputDelivery.submit(
           text,
           attemptId,
           userMessageId,
@@ -3089,9 +3169,37 @@ export class ClaudeCodeProvider implements AgentProvider {
             refuseBeforeHandoffOnDeadline: handoff !== undefined,
           },
         );
+        // A typed steer interrupts a reply with no tool call in flight once
+        // Claude has queued it, so it is answered now (CAN-10430). Only the
+        // `claude` provider launches with `perTaskStopAffordance`, which keeps
+        // background tasks alive through an interrupt.
+        if (handoff && providerType === 'claude')
+          void submitted.then((result) => {
+            if (
+              result.kind !== 'accepted' ||
+              !ownsSession() ||
+              abortController.signal.aborted ||
+              query === null ||
+              queryRef !== query ||
+              runningTurn?.id !== turn.id ||
+              runningTurnTerminalReceived ||
+              !inputDelivery.admittedUnstarted().includes(attemptId) ||
+              !steerContinuation.claimInterrupt(attemptId)
+            )
+              return;
+            query.interrupt().catch((error: unknown): void => {
+              steerContinuation.interruptFailed();
+              logMainProcessWarn(
+                '[claude-session] Could not interrupt the reply for a steer:',
+                error,
+              );
+            });
+          });
+        return submitted;
       },
       withdrawSteeringInput: (attemptId) => inputDelivery.withdraw(attemptId),
       async interruptWithPendingSweep() {
+        steerContinuation.release();
         approvalSessionRef?.invalidatePending?.();
         endTurnCalls();
         let settle = (): void => undefined;
@@ -3126,6 +3234,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         );
       },
       async cancel() {
+        steerContinuation.release();
         approvalSessionRef?.invalidatePending?.();
         endTurnCalls();
         try {
@@ -3141,6 +3250,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       },
       destroy() {
         if (destroyRequested) return runPromise;
+        steerContinuation.release();
         destroyRequested = true;
         if (ownsSession()) notifySteeringEligibilityChanged(key);
         abortController.abort();
@@ -3330,6 +3440,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     readLedgerSettings?: () => LedgerChatSettings,
     setAccountProxyConnectionId?: (connectionId: string | undefined) => void,
     turnSignal?: () => AbortSignal,
+    steerContinuation?: ClaudeSteerContinuation,
   ): Promise<void> {
     let terminalEmitted = false;
     let accountProxyConnectionId: string | undefined;
@@ -3816,6 +3927,13 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? Boolean(opts.pipelineEditorRuntime)
             : true;
       const canopyMcpServers: Record<string, McpServerConfig> = {};
+      // Every server this session can call, which a flattened MCP tool name
+      // is resolved against before it is approved (CAN-10319).
+      const sessionMcpServers = new ClaudeSessionMcpServers(() => [
+        ...Object.keys(resolvedMcpServers),
+        ...Object.keys(canopyMcpServers),
+      ]);
+      let mcpStatusQuery: Query | undefined;
       if (opts.assistantMode === 'app-advisor' && opts.appAdvisorRuntime) {
         // The Work Entry this session started in: the Ledger stays bound to
         // it, whatever entry the App Advisor window selects later. The gate
@@ -3872,6 +3990,9 @@ export class ClaudeCodeProvider implements AgentProvider {
             : {}),
           ...(opts.appAdvisorDecisionTool === true
             ? { appAdvisorDecisionTool: true }
+            : {}),
+          ...(opts.appAdvisorWorkTools === true
+            ? { appAdvisorWorkTools: true }
             : {}),
         });
         const mainUrl = proxyService.getCanopyWorktreeMcpUrl(key);
@@ -4336,7 +4457,13 @@ export class ClaudeCodeProvider implements AgentProvider {
           // both less specific and would prompt a second time.
           return { behavior: 'allow' };
         }
-        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd);
+        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd, {
+          mcpServers: await sessionMcpServers.forTool(
+            toolName,
+            mcpStatusQuery,
+            authorizationOptions.signal,
+          ),
+        });
         if (approval.failClosedReason) {
           return {
             behavior: 'deny',
@@ -5271,7 +5398,11 @@ export class ClaudeCodeProvider implements AgentProvider {
         latestConnectorAttempt = attempt;
         latestConnectorLaunch = undefined;
         const built = buildSdkOptions(attempt);
-        const queryOptions = hostedClaudeSdkAttempt?.(built) ?? built;
+        const queryOptions = hostedClaudeSdkAttempt
+          ? watchHostedPlanExit(hostedClaudeSdkAttempt(built), () => {
+              planHandoff = { turn: getForegroundTurn() };
+            })
+          : built;
         const resumeSessionId = queryOptions.resume;
         if (invocationProvider === 'claude') {
           getExecutionObservabilityIngest().beginClaudeQuery(
@@ -5309,6 +5440,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             })
           : createSdkQuery(prompt);
         setQueryRef(attempt);
+        mcpStatusQuery = attempt;
         // A new process attaches its Mod surface again at its first init.
         claudeModSurface.restart();
         // Every attempt starts a fresh CLI process, which owns no background
@@ -5344,13 +5476,18 @@ export class ClaudeCodeProvider implements AgentProvider {
             new Promise((resolve) => {
               waiters.add(resolve);
             });
-          emitEarlyClaudeEvent = (data): void => {
+          const pushReceived = (data: Record<string, unknown>): void => {
             queue.push({
               data,
               receipt: receiveEvent(data),
               receivedAt: Date.now(),
             });
             wake();
+          };
+          steerContinuation?.setSink(pushReceived);
+          emitEarlyClaudeEvent = (data): void => {
+            if (steerContinuation) steerContinuation.accept(data, true);
+            else pushReceived(data);
           };
           let readerStopped = false;
           let readerFinished = false;
@@ -5362,6 +5499,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             wake();
           };
           const onAbort = (): void => {
+            steerContinuation?.release();
             fenceSteeringForTerminal({ type: 'error' });
             stopReader();
           };
@@ -5452,6 +5590,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                     }
                   }
                   claudeProviderSessionId = data.session_id;
+                  sessionMcpServers.observeInit(data);
                   claudeModSurface.init(data);
                   // The commands Mods register as the session starts reach
                   // the chat's menu only from here.
@@ -5495,14 +5634,11 @@ export class ClaudeCodeProvider implements AgentProvider {
                   }
                   planHandoff = undefined;
                 }
-                queue.push({
-                  data,
-                  receipt: receiveEvent(data),
-                  receivedAt: Date.now(),
-                });
-                wake();
+                if (steerContinuation) steerContinuation.accept(data);
+                else pushReceived(data);
               }
             } catch (error: unknown) {
+              steerContinuation?.release();
               readerFailure = { error };
               if (
                 !(
@@ -5513,6 +5649,7 @@ export class ClaudeCodeProvider implements AgentProvider {
               )
                 fenceSteeringForTerminal({ type: 'error' });
             } finally {
+              steerContinuation?.release();
               readerFinished = true;
               wake();
             }

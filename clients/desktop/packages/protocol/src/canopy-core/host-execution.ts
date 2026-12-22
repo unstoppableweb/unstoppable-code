@@ -60,6 +60,8 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.git.commit',
   'worker.git.push',
   'worker.git.merge',
+  'worker.git.repository.initialize',
+  'worker.git.repository.clone',
   'worker.git.worktree.add',
   'worker.git.worktree.remove',
   'worker.git.worktree.prune',
@@ -112,6 +114,10 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'core.ollama.install',
   'core.ollama.server.prepare',
   'core.ollama.environment.refresh',
+  // CAN-9912: Antigravity model discovery resolves manual CLI installations
+  // from desktop's narrowly scoped PATH / ANTIGRAVITY_EXECUTABLE inputs and
+  // verifies the selected binary inside core-daemon; idempotency is inherent.
+  'worker.agent.provider.antigravityRuntime.discoverModels',
 ]);
 
 /** Bounds well below one 8 MiB frame and macOS `ARG_MAX`. */
@@ -700,9 +706,44 @@ const standardHostExecution = z.strictObject({
     .optional(),
 });
 
+// CAN-9912: the peer projects a single host reservation, outside the
+// portable params. These fields are never forwarded to another machine.
+const gitInput = z
+  .string()
+  .min(1)
+  .max(32768)
+  .refine((value) => !value.includes('\0'));
+const creationBinding = { bindingId: z.string().uuid(), directory: gitInput };
+const gitCreation = z.discriminatedUnion('kind', [
+  z.strictObject({ ...creationBinding, kind: z.literal('empty') }),
+  z.strictObject({
+    ...creationBinding,
+    kind: z.literal('seeded'),
+    name: gitInput,
+  }),
+  z.strictObject({
+    ...creationBinding,
+    kind: z.literal('clone'),
+    url: gitInput,
+    destinationCreatedByRequest: z.boolean(),
+    jobId: z.string().min(1).max(256).optional(),
+  }),
+]);
+const gitCleanup = z.strictObject({
+  repository: gitInput,
+  rollbackCreated: z.boolean().optional(),
+  expectedCheckoutName: z.string().min(1).max(256).optional(),
+});
+const gitCreationExecution = standardHostExecution.extend({
+  gitCreation: gitCreation.optional(),
+});
+const gitCleanupExecution = standardHostExecution.extend({
+  gitCleanup: gitCleanup.optional(),
+});
+
 // The dispatcher also parses _execution independently of the method. Never
 // accept the larger base environment without a launch (itself start-only).
-export const CanopyHostExecutionSchema = standardHostExecution
+const pipelineHostExecution = standardHostExecution
   .extend({
     childEnvironment: WorkerPipelineEnvironmentSchema,
     pipelineLaunch: WorkerPipelineHostLaunchSchema.optional(),
@@ -714,12 +755,34 @@ export const CanopyHostExecutionSchema = standardHostExecution
     'The child environment exceeds its limits.',
   );
 
+export const CanopyHostExecutionSchema = pipelineHostExecution.safeExtend({
+  gitCreation: gitCreation.optional(),
+  gitCleanup: gitCleanup.optional(),
+});
+
+/** The `_execution` schema one operation accepts. */
+export type CanopyHostExecutionOperationSchema =
+  | typeof standardHostExecution
+  | typeof pipelineHostExecution
+  | typeof gitCreationExecution
+  | typeof gitCleanupExecution;
+
 /** Only the start envelope advertises the larger host-local launch. */
 export function canopyHostExecutionSchemaForOperation(
   name: string,
-): typeof CanopyHostExecutionSchema {
+): CanopyHostExecutionOperationSchema {
+  if (
+    name === 'worker.git.repository.initialize' ||
+    name === 'worker.git.repository.clone'
+  )
+    return gitCreationExecution;
+  if (
+    name === 'worker.git.worktree.remove' ||
+    name === 'worker.git.worktree.prune'
+  )
+    return gitCleanupExecution;
   return name === CANOPY_PIPELINE_LAUNCH_OPERATION
-    ? CanopyHostExecutionSchema
+    ? pipelineHostExecution
     : standardHostExecution;
 }
 
@@ -729,6 +792,17 @@ export function canopyHostExecutionSchemaForOperation(
  * A member missing here is refused everywhere.
  */
 export const CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS = Object.freeze({
+  gitCreation: Object.freeze({
+    operations: [
+      'worker.git.repository.initialize',
+      'worker.git.repository.clone',
+    ],
+    refusal: 'This operation does not accept a repository creation binding.',
+  }),
+  gitCleanup: Object.freeze({
+    operations: ['worker.git.worktree.remove', 'worker.git.worktree.prune'],
+    refusal: 'This operation does not accept a worktree cleanup binding.',
+  }),
   pipelineLaunch: Object.freeze({
     operations: [CANOPY_PIPELINE_LAUNCH_OPERATION],
     refusal: 'This operation does not accept a pipeline launch.',

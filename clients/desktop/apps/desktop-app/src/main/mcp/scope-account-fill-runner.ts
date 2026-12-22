@@ -15,16 +15,8 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { outsideW5CommitScope } from '../lib/w5-commit-scope';
 import { sendToAllWindows } from '../lib/window-send';
 import { subscribeWorkspaceConfigWritten } from '../plugins/project-plugin-defaults-cache';
-import {
-  fillMcpScopeAccounts,
-  mcpScopeFillInput,
-  mcpScopeProjectSkipped,
-} from './server-ref-rewrite';
-import {
-  excludeFromMcpScopeClaim,
-  McpScopeFillSchema,
-  type McpScopeClaim,
-} from '@canopy/protocol/canopy-core';
+import { fillMcpScopeAccounts } from './server-ref-rewrite';
+import type { McpScopeClaim } from '@canopy/protocol/canopy-core';
 import { mcpScopeKeyForOwner } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
 import type {
@@ -32,7 +24,11 @@ import type {
   McpScopeProjectsRead,
   McpScopeProjectsRequest,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
+import {
+  prepareScopeExclusionsInDaemon,
+  readScopeProjectsInDaemon,
+} from '../lib/daemon-mcp-management-route';
+import { listAccountMcpConnectionsOnMain } from './account-mcp-main-route';
 import {
   updateWorkspacePlugins,
   WorkspacePluginsRefusedError,
@@ -345,53 +341,44 @@ export async function readMcpScopeProjects(
     });
   if (request.fresh === true) invalidateAccountMcpConnections();
   try {
-    await listAccountMcpConnections();
+    await listAccountMcpConnectionsOnMain(true);
   } catch {
     return null;
   }
   const accounts = await signedInScopeAccounts();
   if (accounts === null) return null;
   const projects: McpScopeProjectsRead['projects'][number][] = [];
-  for (const projectId of request.projectIds) {
-    const { authority, config, ownerMalformed } =
-      await readWorkspaceConfigDetailed(projectId);
-    // The fill takes nothing in a project it can't read or place in a scope;
-    // the row stays, for the person's own choice.
-    if (authority !== 'ok' || ownerMalformed) {
-      projects.push({
-        projectId,
-        storedFill: undefined,
-        sharedChat: false,
-        otherChoice: true,
-      });
-      continue;
-    }
-    if (mcpScopeKeyForOwner(config.owner) !== scopeKey) continue;
-    // A project whose organization's connections can't be read takes nothing
-    // now, as the fill does.
-    const organization = config.owner
+  const scoped = await readScopeProjectsInDaemon(
+    { serverKey, scopeKey, projectIds: [...request.projectIds] },
+    accounts.accountId,
+  );
+  for (const row of scoped.projects) {
+    const { projectId, organization: owner } = row;
+    const organization = owner
       ? await organizationLayerForWorkspace(
           projectId,
-          connectorScopeForOwnership({ authority, owner: config.owner }),
+          connectorScopeForOwnership({
+            authority: 'ok',
+            owner: { type: 'organization', ...owner },
+          }),
         )
       : undefined;
-    const input = mcpScopeFillInput(
-      config,
-      config.defaultPluginSelections?.mcpServerRefs ?? [],
-      serverKey,
-      (organization?.layer.mcpServerRefs ?? []).map((ref) => ref.serverId),
-    );
     projects.push({
       projectId,
-      storedFill: config.mcpScopeFills?.[accounts.accountId]?.[serverKey],
-      sharedChat: await projectMayHoldSharedRun(projectId),
+      storedFill: row.storedFill,
+      sharedChat: row.unreadable
+        ? false
+        : await projectMayHoldSharedRun(projectId),
       otherChoice:
-        mcpScopeProjectSkipped(config) ||
-        (config.owner !== undefined && organization === undefined) ||
-        input.refs === null ||
-        input.hasOtherChoice,
+        row.otherChoice ||
+        (owner !== undefined && organization === undefined) ||
+        (organization?.layer.mcpServerRefs ?? []).some(
+          (ref) => ref.serverId === serverKey,
+        ),
     });
   }
+  // A refresh under the same account can also replace the stored claim.
+  if ((await signedInScopeAccounts()) !== accounts) return null;
   return {
     accountId: accounts.accountId,
     claim: storedScopeClaim(accounts, scopeKey, serverKey),
@@ -450,7 +437,7 @@ async function requireStoredClaim({
   expectedClaimId,
 }: McpScopeClaimProjectsExclusion): Promise<void> {
   invalidateAccountMcpConnections();
-  await listAccountMcpConnections();
+  await listAccountMcpConnectionsOnMain(true);
   const accounts = await signedInScopeAccounts();
   const stored =
     accounts?.accountId === accountId
@@ -472,28 +459,46 @@ async function stampExclusions(
   }: McpScopeClaimProjectsExclusion,
   validateCurrent: () => Promise<void>,
 ): Promise<void> {
+  const plan = await prepareScopeExclusionsInDaemon(
+    {
+      serverKey,
+      scopeKey,
+      claimId,
+      projectIds: projects.map(({ projectId }) => projectId),
+    },
+    accountId,
+  );
+  const byProject = new Map(plan.projects.map((row) => [row.projectId, row]));
   for (const { projectId, storedFill } of projects) {
+    const row = byProject.get(projectId);
     await updateWorkspacePlugins({
       workspaceId: projectId,
       change: {
         kind: 'applyMcpScopeAccounts',
         apply: (config, { ownerMalformed }) => {
-          if (ownerMalformed || mcpScopeKeyForOwner(config.owner) !== scopeKey)
+          // Recheck the daemon's preimage and the editor's snapshot under
+          // the existing W5 manifest reservation. Never rebase a stale stamp.
+          if (
+            !row ||
+            ownerMalformed ||
+            mcpScopeKeyForOwner(config.owner) !== scopeKey
+          )
             throw refused('A project left out is no longer in this scope.');
           const own = config.mcpScopeFills?.[accountId] ?? {};
-          if (!isDeepStrictEqual(own[serverKey], storedFill))
+          if (
+            !isDeepStrictEqual(own[serverKey], storedFill) ||
+            !isDeepStrictEqual(row.previous, storedFill) ||
+            row.stamp.claimId !== claimId ||
+            row.stamp.scopeKey !== scopeKey
+          )
             throw refused('A project changed. Check it and try again.');
           if (own[serverKey]?.claimId === claimId)
             return Promise.resolve(false);
-          const stamped = excludeFromMcpScopeClaim(own, serverKey, {
-            claimId,
-            scopeKey,
-          });
           config.mcpScopeFills = {
             ...config.mcpScopeFills,
             [accountId]: {
               ...own,
-              [serverKey]: McpScopeFillSchema.parse(stamped[serverKey]),
+              [serverKey]: row.stamp,
             },
           };
           return Promise.resolve(true);

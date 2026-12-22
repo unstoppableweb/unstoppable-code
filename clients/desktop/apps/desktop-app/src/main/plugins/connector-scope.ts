@@ -7,12 +7,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   PERSONAL_CONNECTOR_SCOPE,
-  connectorScopeForOwnership,
   type ConnectorScope,
 } from '@canopy/desktop-shared/lib/connector-scope';
-import { readWorkspaceOwnership } from '../lib/workspace-persistence';
+import { readConnectorScopeInDaemon } from '../lib/daemon-organization-layer-route';
 import { pluginDefaultsWorkspaceId } from './plugin-defaults-revision';
-import { subscribeWorkspaceConfigWritten } from './project-plugin-defaults-cache';
 
 /** Where a chat or run's connectors are resolved. */
 export interface ConnectorScopeTarget {
@@ -41,41 +39,12 @@ export async function resolveConnectorScope(
   )
     return PERSONAL_CONNECTOR_SCOPE;
   try {
-    return connectorScopeForOwnership(
-      await readWorkspaceOwnership(pluginDefaultsWorkspaceId(target)),
-    );
+    return await readConnectorScopeInDaemon(pluginDefaultsWorkspaceId(target));
   } catch {
     return { kind: 'org-workspace' };
   }
 }
 
-/**
- * Each workspace's connector scope, read once and kept until the workspace's
- * config is written again, so a turn's plugin resolution reads no file for
- * it (CAN-6237). A read that fails is not kept.
- */
-const scopes = new Map<string, Promise<ConnectorScope>>();
-let subscribed = false;
-
-/** {@link resolveConnectorScope}, served from memory between config writes. */
-export function resolveCachedConnectorScope(
-  target: ConnectorScopeTarget,
-): Promise<ConnectorScope> {
-  if (!subscribed) {
-    subscribed = true;
-    subscribeWorkspaceConfigWritten((workspaceId) =>
-      scopes.delete(workspaceId),
-    );
-  }
-  const workspaceId = pluginDefaultsWorkspaceId(target);
-  const cached = scopes.get(workspaceId);
-  if (cached) return cached;
-  const read = resolveConnectorScope(target);
-  scopes.set(workspaceId, read);
-  // An unreadable owner is answered but not kept: the next turn reads again.
-  void read.then((scope) => {
-    if (scope.kind === 'org-workspace' && scope.organizationId === undefined)
-      scopes.delete(workspaceId);
-  });
-  return read;
-}
+// All callers now read the daemon's authoritative W5 view. No config-write
+// subscription or ownership memo survives on the desktop.
+export const resolveCachedConnectorScope = resolveConnectorScope;

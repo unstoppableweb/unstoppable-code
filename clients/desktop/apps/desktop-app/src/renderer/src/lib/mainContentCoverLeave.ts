@@ -17,7 +17,10 @@
  */
 import { closeLiveShare } from '@/live-share/live-share-viewer-store';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
-import { leaveNewBotSetup } from '@/stores/newBotSetupStore';
+import {
+  leaveNewBotSetup,
+  leaveNewBotSetupForDock,
+} from '@/stores/newBotSetupStore';
 import { setMainContentCoverLeaveHandler } from '@/stores/mainContentCover';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -97,7 +100,8 @@ export function installMainContentCoverLeaveOnNavigation(): () => void {
       const wasDocked = previous.open && previous.layout === 'docked';
       if (docked && !wasDocked) {
         closeLiveShare();
-        leaveNewBotSetup();
+        // The setup's own first job docks its Bot; the setup waits under it.
+        leaveNewBotSetupForDock();
       }
     },
   );

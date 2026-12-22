@@ -31,6 +31,9 @@ import {
   PlanDiagramGenerateResultSchema,
   PlanEventSchema,
   PlanEventsParamsSchema,
+  PlanFileCheckParamsSchema,
+  PlanFileCheckResultSchema,
+  PlanFileVisibilityParamsSchema,
   PlanGetParamsSchema,
   PlanGetResultSchema,
   PlanImportParamsSchema,
@@ -226,6 +229,38 @@ export const CORE_PLAN_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     requiredGrants: [PLAN_GRANTS.read],
   }),
 });
+
+// The daemon alone schedules visible-file checks and decides whether a
+// sampled working copy can become a revision. No renderer relay surface.
+export const CORE_PLAN_FILE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.plan.file.check': defineCanopyQuery({
+      ...plan,
+      params: PlanFileCheckParamsSchema,
+      result: PlanFileCheckResultSchema,
+      error: PlanQueryErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [PLAN_GRANTS.read],
+    }),
+  },
+);
+
+export const CORE_PLAN_FILE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
+  'core',
+  {
+    'core.plan.file.visibility': defineCanopyStream({
+      ...plan,
+      idempotency: 'inherent',
+      requiredGrants: [PLAN_GRANTS.read],
+      params: PlanFileVisibilityParamsSchema,
+      openResult: PlanEventsOpenResultSchema,
+      item: z.strictObject({ kind: z.literal('check') }),
+      end: PlanEventsEndSchema,
+      error: PlanQueryErrorSchema,
+    }),
+  },
+);
 
 export const CORE_PLAN_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {

@@ -15,6 +15,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { redactRemoteUrlCredentials } from '../lib/git-clone-progress';
+import { runWithWorktreeCreateCaller } from '../lib/daemon-worktree-create-route';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 
 /*
@@ -325,7 +326,7 @@ export function projectedWorkspaceLifecycleCommands(
             params.data,
             options('core.worktree.write', idempotencyKey),
           ),
-        run,
+        () => runWithWorktreeCreateCaller(target.caller, run),
       );
     },
     archiveWorktree(request, run) {

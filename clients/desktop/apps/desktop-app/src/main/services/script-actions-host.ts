@@ -1,4 +1,4 @@
-import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions/service';
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type {

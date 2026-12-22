@@ -5,25 +5,35 @@ import type {
 } from '@canopy/protocol';
 import {
   LIVE_SHARE_FILE_VIEW_MODES,
+  LiveShareEntryContextSchema,
+  type LiveShareEntryContext,
   type LiveShareFileViewMode,
   type LiveShareOwnerLayout,
   type LiveShareOwnerLayoutNode,
   type LiveShareOwnerLayoutTab,
 } from '@canopy/protocol/canopy-core';
+import { isTabScopedOut } from '@canopy/ui-app/panel-layout-store';
+import { deriveDesktopPrBadgeStatus } from '@/components/worktree/worktreePrBadge';
 import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { selectBrowserSnapshot, useBrowserStore } from '@/stores/browserStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import {
   makeWorktreePanelKey,
   usePanelLayoutStore,
+  type WorktreePanelLayout,
 } from '@/stores/panelLayoutStore';
+import { useProjectsStore } from '@/stores/projectsStore';
 
 /*
  * The owner's side of following (CAN-10565, docs/live-share.md): while
  * someone views a shared entry, its main window layout goes to main, which
  * hands it to core for the entry's viewers. Only tabs live share may serve
  * are sent (chats, files, the file explorer and the browser), as the owner's
- * window holds them; core decides what of that a viewer may see.
+ * window holds them; core decides what of that a viewer may see. Only what
+ * the owner sees goes: a collapsed group, and a tab hidden while another chat
+ * is selected, stay home (CAN-10739). The entry's context row (its pull
+ * request, CI and lines changed) goes with the layout.
  *
  * Nothing runs while nobody views a share: the store subscriptions return at
  * once. A change is sent 150 ms after the last one, or 250 ms after the
@@ -110,20 +120,26 @@ function ownerNode(
   key: string,
   node: ISerializedPanelNode,
   dirty: ReadonlySet<string>,
+  layout: WorktreePanelLayout | undefined,
 ): LiveShareOwnerLayoutNode {
   if (node.type === 'branch')
     return {
       type: 'branch',
       children: node.children.map((child) =>
-        ownerNode(entry, key, child, dirty),
+        ownerNode(entry, key, child, dirty, layout),
       ),
       size: node.size,
     };
-  // A hidden group isn't on the owner's screen; core drops it once empty.
+  // A hidden or collapsed group isn't on the owner's screen; core drops it
+  // once empty. In a group without chats, a tab another chat opened hides
+  // while this one is selected, as the owner's tab strip hides it.
+  const scope = layout?.chatScope ?? null;
+  const holdsChats = node.panels.some((panel) => panel.kind === 'chat');
   const tabs =
-    node.visible === false
+    node.visible === false || node.collapsed !== undefined
       ? []
       : node.panels
+          .filter((panel) => holdsChats || !isTabScopedOut(panel, scope))
           .map((panel) => ownerTab(entry, key, panel, dirty))
           .filter((tab): tab is LiveShareOwnerLayoutTab => tab !== null);
   return {
@@ -133,6 +149,80 @@ function ownerNode(
     activePanelId: node.activePanelId,
     size: node.size,
   };
+}
+
+/** The sidebar's key for an entry in the GitHub and projects stores. */
+function rowKey(entry: EntryRef): string {
+  return `${entry.projectId}/${entry.entryId}`;
+}
+
+/**
+ * The entry's context row as its sidebar row shows it (CAN-10739): the PR
+ * badge from the live GitHub store, else the row's last-known status, and
+ * its lines changed. Only the row's facts go: no PR title, body or link.
+ */
+export function ownerLiveShareContext(entry: EntryRef): LiveShareEntryContext {
+  const key = rowKey(entry);
+  const github = useGitHubStore.getState();
+  const projects = useProjectsStore.getState();
+  const project = projects.projects.find((item) => item.id === entry.projectId);
+  // A `null` the store wrote from a stale copy isn't a confirmed "no PR";
+  // the row falls back to its last-known status then, and so does this.
+  const live =
+    github.prStatuses[key] === null && !github.livePrStatusWorktreeKeys.has(key)
+      ? undefined
+      : github.prStatuses[key];
+  const worktree =
+    project === undefined || project.type === 'cowork'
+      ? undefined
+      : project.worktrees.find((item) => item.uuid === entry.entryId);
+  const badge = deriveDesktopPrBadgeStatus(
+    live === undefined ? worktree?.lastKnownPrStatus : live,
+    project?.type === 'multi-repo',
+  );
+  const diff = projects.diffStats[key];
+  const context = LiveShareEntryContextSchema.safeParse({
+    pullRequest:
+      badge === undefined
+        ? null
+        : {
+            ...(badge.label !== undefined && { label: badge.label }),
+            state: badge.state,
+            ...(badge.checkStatus !== undefined && {
+              checkStatus: badge.checkStatus,
+            }),
+            ...(badge.ciStatus !== undefined && { ciStatus: badge.ciStatus }),
+            ...(badge.reviewStatus !== undefined && {
+              reviewStatus: badge.reviewStatus,
+            }),
+            ...(badge.isMergeReady !== undefined && {
+              isMergeReady: badge.isMergeReady,
+            }),
+            ...(badge.hasConflicts !== undefined && {
+              hasConflicts: badge.hasConflicts,
+            }),
+            ...(badge.inMergeQueue !== undefined && {
+              inMergeQueue: badge.inMergeQueue,
+            }),
+            ...(badge.unresolvedCommentCount !== undefined && {
+              unresolvedCommentCount: badge.unresolvedCommentCount,
+            }),
+          },
+    diff:
+      diff === undefined
+        ? null
+        : { insertions: diff.insertions, deletions: diff.deletions },
+  });
+  // A fact outside the row's own forms doesn't cross; the rest still does.
+  return context.success
+    ? context.data
+    : {
+        pullRequest: null,
+        diff:
+          diff === undefined
+            ? null
+            : { insertions: diff.insertions, deletions: diff.deletions },
+      };
 }
 
 /** The entry's main window layout as the owner shows it, or null. */
@@ -145,10 +235,11 @@ export function ownerLiveShareLayout(
   if (file === null) return null;
   const dirty = new Set(desktopFileSessionController.dirtyTabIds());
   return {
-    root: ownerNode(entry, key, file.grid.root, dirty),
+    root: ownerNode(entry, key, file.grid.root, dirty, store.layouts[key]),
     orientation: file.grid.orientation,
     activeGroupId: file.activeGroupId,
     maximizedGroupId: store.layouts[key]?.maximizedGroupId ?? null,
+    context: ownerLiveShareContext(entry),
   };
 }
 
@@ -323,6 +414,30 @@ export function startOwnerLayoutPublisher(): () => void {
     }),
     desktopFileSessionController.subscribe(() => {
       if (wanted.size > 0) scheduleAll();
+    }),
+    // The context row: a PR's state or checks, or the lines changed.
+    useGitHubStore.subscribe((state, previous) => {
+      if (wanted.size === 0 || state.prStatuses === previous.prStatuses) return;
+      for (const [key, entry] of wanted)
+        if (
+          state.prStatuses[rowKey(entry)] !== previous.prStatuses[rowKey(entry)]
+        )
+          schedule(key);
+    }),
+    useProjectsStore.subscribe((state, previous) => {
+      if (
+        wanted.size === 0 ||
+        (state.diffStats === previous.diffStats &&
+          state.projects === previous.projects)
+      )
+        return;
+      for (const [key, entry] of wanted)
+        if (
+          state.diffStats[rowKey(entry)] !==
+            previous.diffStats[rowKey(entry)] ||
+          state.projects !== previous.projects
+        )
+          schedule(key);
     }),
   ];
   readWanted();

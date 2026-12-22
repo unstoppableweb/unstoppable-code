@@ -11,7 +11,7 @@ import type { LiveShareViewerCommentCall } from '../canopy-runtime/daemon-live-s
  * Core-daemon admits the viewer and keeps the store; this adds what only the
  * chat host knows today: a viewer writes and reads messages only in a chat
  * the share shows them (the admitted `core.liveShareTranscript.chats.list`,
- * served in process until CAN-10172), so a hidden chat, or another entry's,
+ * on core-daemon where it hosts the chats), so a hidden chat, or another entry's,
  * takes none. Every write that lands tells the owner's windows.
  *
  * Room mode (CAN-10563): a viewer whose hello didn't ask for it never sees
@@ -50,11 +50,14 @@ export interface LiveShareCommentForwardingPorts {
 export interface LiveShareViewerSessionFeatures {
   /** Room mode (CAN-10563): it reads `byOwner` and opens `viewer.here`. */
   readonly room: boolean;
+  /** The entry's context row on layout frames (CAN-10739). */
+  readonly context: boolean;
 }
 
 /** A session that asked for nothing beyond the original hello. */
 export const LIVE_SHARE_EARLIER_VIEWER: LiveShareViewerSessionFeatures = {
   room: false,
+  context: false,
 };
 
 /**

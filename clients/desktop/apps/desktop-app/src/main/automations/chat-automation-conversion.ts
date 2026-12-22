@@ -53,7 +53,7 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
   chatPluginDefaultsPatch,
   nativeGrantPatch,
-  readPipelineLocalMetadata,
+  readUserPipelineMetadata,
   type PipelineNativeGrant,
 } from '../pipelines/pipeline-local-metadata-store';
 import {
@@ -432,8 +432,13 @@ async function saveOwnedChatPipelineUnguarded(
   // owner, the agent author, whose runs keep their admission (D11), the
   // native grant, and a person's approval (CAN-5782).
   const previousMetadata = inPlace
-    ? readPipelineLocalMetadata(userPipelineLocator(inPlace.pipelineId))
+    ? await readUserPipelineMetadata(inPlace.pipelineId)
     : undefined;
+  if (inPlace && !previousMetadata)
+    throw new OwnedChatConversionError(
+      'owner_not_recorded',
+      'The workflow’s owner could not be recorded.',
+    );
   // And its plugin preferences on this machine (CAN-5479).
   const previousPreferences = inPlace
     ? loadPipelinePluginCollectionPreferences(
@@ -600,8 +605,9 @@ async function saveOwnedChatPipelineUnguarded(
     );
     // The store logs a failed write instead of throwing; without the marker
     // the automation's delete could never find its pipeline.
-    const recorded = readPipelineLocalMetadata(userPipelineLocator(pipelineId));
+    const recorded = await readUserPipelineMetadata(pipelineId);
     if (
+      !recorded ||
       recorded.owner !== owner ||
       recorded.ownerAutomationId !== activity.id ||
       (activity.agentAuthor !== undefined && recorded.agentAuthor === undefined)

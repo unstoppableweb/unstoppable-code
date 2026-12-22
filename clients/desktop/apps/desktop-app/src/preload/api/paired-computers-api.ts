@@ -89,9 +89,6 @@ export function createPairedComputersApi(
         channel,
         args,
       ),
-    send: (deviceId, channel, args): void => {
-      ipc.send(IPC_CHANNELS.remoteControlComputerSend, deviceId, channel, args);
-    },
     getState: (deviceId): Promise<PairedComputerState> =>
       ipc.invoke(IPC_CHANNELS.remoteControlComputerState, deviceId),
     update: async (deviceId, action): Promise<void> => {

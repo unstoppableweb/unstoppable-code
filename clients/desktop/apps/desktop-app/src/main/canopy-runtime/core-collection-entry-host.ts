@@ -36,10 +36,13 @@ import {
 import type { ShareFailureKind } from '@canopy/protocol/sharing';
 import { PipelinePackageInvalidError } from '@canopy/execution-engine/node/pipelines/package-contract';
 import type {
-  AnalyzeSubjectCapabilityPackageInput,
   PipelinePackageRequirementProbe,
   probePipelinePackageRequirement,
 } from '../pipelines/pipeline-package-service';
+import {
+  beginSubjectPackageAnalysis,
+  type SubjectPackageAnalysisInput,
+} from '../pipelines/subject-package-analysis';
 import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
 import type {
   CollectionConfig,
@@ -81,9 +84,9 @@ export interface DesktopCollectionEntryStore {
   ): Promise<
     'deleted' | 'missing' | 'readable' | 'unreadable' | 'changed' | 'refused'
   >;
-  /** The shared package analyzer's subject analysis (CAN-4170 PR 4a). */
+  /** The subject analysis core-daemon runs (CAN-4170 PR 4a, CAN-9911). */
   analyze(
-    input: AnalyzeSubjectCapabilityPackageInput,
+    input: SubjectPackageAnalysisInput,
   ): Promise<PipelinePackageAnalysisSummary>;
   cancelAnalysis(analysisId: string): Promise<void>;
   /** Whether the package service still holds the analysis (CAN-4170 PR 4c). */
@@ -501,8 +504,8 @@ const defaultStore: DesktopCollectionEntryStore = {
     ).deleteCorruptCollectionConfig(id, storedBytesHash),
   analyze: async (input) =>
     (
-      await import('../pipelines/pipeline-package-service')
-    ).analyzeSubjectCapabilityPackage(input),
+      await import('../pipelines/subject-package-analysis')
+    ).analyzeSubjectPackageOnDaemon(input),
   cancelAnalysis: async (analysisId) => {
     await (
       await import('../pipelines/pipeline-package-service')
@@ -809,12 +812,15 @@ export function createDesktopCollectionEntryHost(
     async analyze(
       request: CollectionEntryAnalysisRequest,
     ): Promise<CatalogCollectionAnalysis> {
+      const order = beginSubjectPackageAnalysis();
       return analysisOf(
         await store.analyze({
+          subject: { kind: 'collection', id: request.id },
+          order,
           rawContent: serializeSharedCollectionForHash(
             request.document.rawCollection,
           ),
-          scopeKey: `collection:${request.id}`,
+          mode: 'package',
           selections: {
             collectionIds: [],
             skillRefs: request.members.skills,

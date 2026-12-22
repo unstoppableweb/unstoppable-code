@@ -28,7 +28,6 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
-  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   isBotId,
   isBotProjectId,
@@ -650,9 +649,9 @@ export function startBotTriggerReplies(): () => void {
 }
 
 /**
- * CAN-10410: a turn that ends in a custom Bot's chat runs a pass at once
- * (one at a time) and one more shortly after the last such end, while a
- * record may post, so an answer posts when its turn ends rather than at the
+ * CAN-10410: a turn that ends in a Bot's chat (CAN-10646: the default Bot's
+ * too) runs a pass at once (one at a time) and one more shortly after the
+ * last such end, while a record may post, so an answer posts when its turn ends rather than at the
  * next minute's pass, which stays as the backstop. Installed beside the
  * chat state; returns its removal. Installing again replaces the wake.
  */
@@ -664,14 +663,12 @@ export function installBotTriggerReplyTurnWake(
   turnWake?.();
   let queued = false;
   let soon: ReturnType<typeof setTimeout> | null = null;
-  const orchestrator = projectIdForBotId(APP_ADVISOR_BOT_ID);
   const unsubscribe = onTurnStateCommitted((commit) => {
     const { projectId, worktreeId } = commit.scope;
     if (
       stopped ||
       !mayWait ||
       !isBotProjectId(projectId) ||
-      projectId === orchestrator ||
       worktreeId !== BOT_PRIMARY_SCOPE_ID ||
       !chatTurnEnded(commit)
     )

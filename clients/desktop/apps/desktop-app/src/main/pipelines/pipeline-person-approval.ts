@@ -21,7 +21,7 @@ import {
   nativeGrantContentHash,
 } from '../automations/chat-automation-native-grant';
 import {
-  readPipelineLocalMetadata,
+  readUserPipelineMetadata,
   recordPersonApprovalTakeover,
   recordUserPipelinePersonAuthored,
   setUserPipelinePersonApproval,
@@ -54,14 +54,6 @@ async function currentPackageDigest(
 /** A package lookup: its digest (`undefined` for none), or unreadable. */
 type PackageLookup = { digest: string | undefined } | { unreadable: true };
 
-function userPipelineMetadata(pipelineId: string): PipelineLocalMetadata {
-  return readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: pipelineId,
-  });
-}
-
 /** The stored user pipeline's revision and content; a failed read is none. */
 function storedUserPipeline(
   pipelineId: string,
@@ -90,15 +82,15 @@ export function userPipelineContentHash(pipelineId: string): string | null {
 
 /** Whether the stored approval reads back as `approval`. */
 function approvalRecorded(
-  pipelineId: string,
-  approval: PipelinePersonApproval | null,
+  metadata: PipelineLocalMetadata | undefined,
+  approval: PipelinePersonApproval,
 ): boolean {
-  const recorded = userPipelineMetadata(pipelineId).personApprovedDigest;
-  return approval === null
-    ? recorded === undefined
-    : recorded?.contentHash === approval.contentHash &&
-        recorded.revision === approval.revision &&
-        recorded.packageDigest === approval.packageDigest;
+  const recorded = metadata?.personApprovedDigest;
+  return (
+    recorded?.contentHash === approval.contentHash &&
+    recorded.revision === approval.revision &&
+    recorded.packageDigest === approval.packageDigest
+  );
 }
 
 /**
@@ -125,7 +117,9 @@ export async function stampPersonApproval(
   const lookup = await currentPackageDigest(pipelineId);
   if ('unreadable' in lookup) return false;
   const current = lookup.digest;
-  const previous = userPipelineMetadata(pipelineId).personApprovedDigest;
+  const metadata = await readUserPipelineMetadata(pipelineId);
+  if (!metadata) return false;
+  const previous = metadata.personApprovedDigest;
   const packageDigest =
     reviewedPackage !== undefined
       ? reviewedPackage.digest
@@ -138,7 +132,7 @@ export async function stampPersonApproval(
     ...(packageDigest === undefined ? {} : { packageDigest }),
   };
   await setUserPipelinePersonApproval(pipelineId, approval, stored.revision);
-  return approvalRecorded(pipelineId, approval);
+  return approvalRecorded(await readUserPipelineMetadata(pipelineId), approval);
 }
 
 /**
@@ -190,18 +184,19 @@ export async function restorePersonApproval(
  * pipeline since, and its approval names that content's digest and that
  * package.
  */
-export function isPersonApprovedUserPipeline(
+export async function isPersonApprovedUserPipeline(
   pipelineId: string,
   admittedContent: unknown,
   packageDigest: string | undefined,
 ): Promise<boolean> {
-  const metadata = userPipelineMetadata(pipelineId);
+  const metadata = await readUserPipelineMetadata(pipelineId);
+  if (!metadata) return false;
   const approval = metadata.personApprovedDigest;
-  return Promise.resolve(
+  return (
     metadata.agentAuthor === undefined &&
-      approval !== undefined &&
-      approval.contentHash === nativeGrantContentHash(admittedContent) &&
-      approval.packageDigest === packageDigest,
+    approval !== undefined &&
+    approval.contentHash === nativeGrantContentHash(admittedContent) &&
+    approval.packageDigest === packageDigest
   );
 }
 
@@ -312,6 +307,13 @@ export function approvePipelineForSchedules(
       const current = lookup.digest;
       // The lookup awaited: a write that landed meanwhile (an agent's save
       // doesn't take this guard) means the person approved older content.
+      const metadata = await readUserPipelineMetadata(pipelineId);
+      if (!metadata)
+        return {
+          success: false,
+          refusal: 'not_recorded',
+          error: 'The approval could not be recorded.',
+        };
       const after = storedUserPipeline(pipelineId);
       if (
         after === undefined ||
@@ -333,7 +335,6 @@ export function approvePipelineForSchedules(
       // as their save would, clearing the agent author in the same write as
       // the stamp. One whose runs keep an agent's grant is saved from its
       // page instead, where taking the grant away asks first.
-      const metadata = userPipelineMetadata(pipelineId);
       if (
         metadata.agentAuthor !== undefined &&
         grantsAuthority(metadata.nativeGrant)
@@ -349,11 +350,12 @@ export function approvePipelineForSchedules(
         revision,
         ...(current === undefined ? {} : { packageDigest: current }),
       };
-      await recordPersonApprovalTakeover(pipelineId, approval, via);
+      await recordPersonApprovalTakeover(pipelineId, approval, via, metadata);
+      const recorded = await readUserPipelineMetadata(pipelineId);
       // Success only when the stamp reads back and no agent author remains.
       if (
-        !approvalRecorded(pipelineId, approval) ||
-        userPipelineMetadata(pipelineId).agentAuthor !== undefined
+        !approvalRecorded(recorded, approval) ||
+        recorded?.agentAuthor !== undefined
       )
         return {
           success: false,

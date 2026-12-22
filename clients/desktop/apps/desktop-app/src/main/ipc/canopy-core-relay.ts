@@ -5,17 +5,24 @@ import {
   CONFIG_GRANTS,
   CORE_AGENT_DEFERRED_TOOLS_GRANTS,
   CORE_AGENT_PROCESS_PIDS_GRANTS,
+  CORE_CLAUDE_TERMINAL_GRANT,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS,
+  CODEX_SPEED_HOST_GRANT,
   CORE_AGENT_CLAUDE_WORKER_GRANTS,
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS,
   CORE_AGENT_COMMAND_SPOOL_GRANTS,
+  CORE_AGENT_USAGE_LIMIT_GRANTS,
   CHAT_PLUGIN_WRITE_GRANT,
   CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS,
   CORE_CATALOG_SKILL_SUGGESTION_GRANTS,
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
+  CORE_PULL_REQUEST_SPLIT_MAP_GRANTS,
+  CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS,
+  CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_GRANTS,
   CORE_INITIATED_WORK_WATCHER_GRANTS,
   WATCHER_STORE_GRANT,
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS,
+  CORE_WORKSPACE_FOREIGN_ACTIVITY_GRANTS,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   CORE_ARTIFACT_LIST_VERSION_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_DESKTOP_UPLOADS_REVISION,
@@ -41,7 +48,11 @@ import {
   CORE_CURSOR_CONNECTION_GRANT,
   CORE_OPENCODE_GRANT,
   ANTIGRAVITY_RUNTIME_GRANT,
+  WORKER_AGENT_GRANTS,
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
+  WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,
+  WORKER_AGENT_PROVIDER_FACTS_PUBLISH_GRANT,
   WORKER_SHARED_ARTIFACT_GRANTS,
   WORKER_CATALOG_CACHE_GRANTS,
   WORKER_CATALOG_GRANTS,
@@ -109,6 +120,7 @@ import {
  * Electron main's own caller only.
  */
 const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
+  'core.archive.storage',
   'core.bots.write',
   // CAN-6004 / CAN-9905: renderer code never holds core.config.write.
   CONFIG_GRANTS.write,
@@ -127,6 +139,13 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   ANTIGRAVITY_RUNTIME_GRANT,
   // The provider usage snapshot is Electron main's own caller only (CAN-9909).
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
+  // Copilot connection attempts are Electron main's own caller only (CAN-9909).
+  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
+  // The passive usage-limits snapshot is Electron main's own caller only (CAN-9909).
+  WORKER_AGENT_GRANTS.usageRead,
+  WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,
+  // The provider registry's facts are Electron main's own publishes (CAN-9909).
+  WORKER_AGENT_PROVIDER_FACTS_PUBLISH_GRANT,
   CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read,
   CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write,
   CORE_PANEL_LAYOUT_GRANTS.read,
@@ -141,8 +160,12 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   CORE_AGENT_DEFERRED_TOOLS_GRANTS.host,
   // Electron main's own PID records (CAN-9909): its proven peer only.
   CORE_AGENT_PROCESS_PIDS_GRANTS.host,
+  CORE_CLAUDE_TERMINAL_GRANT,
   // Electron main's own Codex seed publishes (CAN-9909 P4a): its peer only.
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS.host,
+  CODEX_SPEED_HOST_GRANT,
+  // Electron main's own usage-limited chats registry (CAN-9909): its peer only.
+  CORE_AGENT_USAGE_LIMIT_GRANTS.host,
   // Electron main's own Claude worker folders (CAN-9909 W-a1'): its peer only.
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS.host,
   // Electron main's own delegated command spools (CAN-9909): its peer only.
@@ -157,12 +180,22 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   CORE_CATALOG_SKILL_SUGGESTION_GRANTS.host,
   // Electron main's PR watcher refresh ledger (CAN-9912): its proven peer only.
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS.host,
+  // Electron main's PR split map writes (CAN-9912 L6): its proven peer only.
+  CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.read,
+  CORE_PULL_REQUEST_SPLIT_MAP_GRANTS.write,
+  // Electron main's PR split workflow coordination (CAN-9912 L6): its proven peer only.
+  CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.read,
+  CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write,
+  // Account proxy session attribution (CAN-9912 L6 row 33): proven peer only.
+  CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_GRANTS.host,
   // Electron main's App Advisor watcher store and agent control port (CAN-9910): proven peer only.
   WATCHER_STORE_GRANT,
   CORE_INITIATED_WORK_WATCHER_GRANTS.read,
   CORE_INITIATED_WORK_WATCHER_GRANTS.write,
   // Electron main's external project imports ledger (CAN-9912 L6): its proven peer only.
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS.host,
+  // Electron main's foreign activity carryover ledger (CAN-9912 L6): its proven peer only.
+  CORE_WORKSPACE_FOREIGN_ACTIVITY_GRANTS.host,
   // CAN-9911 T03: plugin catalog publication is Electron main's own caller.
   WORKER_CATALOG_CACHE_GRANTS.scan,
   WORKER_CATALOG_CACHE_GRANTS.write,

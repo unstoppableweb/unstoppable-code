@@ -368,10 +368,15 @@ import {
 } from '@canopy/core-runtime/node/bots/wake-check';
 import {
   BOT_GRANTS,
+  botProposalSetUpRegistryKey,
   type BotRecord,
   type BotUndoFields,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import {
+  botRegistryReceiptScope,
+  LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
+} from '@canopy/core-runtime/node/bots/registry-store';
 import type {
   AutomationAction,
   ScheduledActivity,
@@ -380,6 +385,7 @@ import { allowedBotRoutineAction } from '@canopy/desktop-shared/lib/bot-always-a
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { createBotRegistryStore } from '../store-runtime';
+import type { BotPinScopeSource } from '@canopy/core-runtime/node/bots/registry-store';
 import { createBotVisibility } from '../visibility';
 import { createBotArchiveService } from '../archive';
 import { createBotDeletionService } from '../deletion';
@@ -535,6 +541,11 @@ export interface Fixture {
   pinnedProjectIds: (botId: string) => Promise<string[]>;
   service: BotProposalService;
   makeService: () => BotProposalService;
+  /**
+   * CAN-10626: a service as after an app restart: the proposals and the Bot
+   * registry read again from their files.
+   */
+  restartedService: () => BotProposalService;
   /** The proposals store `service` writes through (CAN-9952). */
   store: BotProposalStore;
   /** A fresh store over the same file, as after a restart. */
@@ -739,6 +750,10 @@ export function fixture(
     dir?: string;
     /** CAN-10058: the built leaf's factory instead of the source's. */
     createService?: typeof createBotProposalService;
+    /** CAN-10694: pinned projects' owners, as main's registry reads them. */
+    pinScope?: BotPinScopeSource;
+    /** CAN-10694: the projects the proposing chat sees; default `PROJECT`. */
+    proposerProjects?: readonly string[];
   } = {},
 ): Fixture {
   const state = {
@@ -764,29 +779,44 @@ export function fixture(
       : Promise.resolve(
           (id === PROJECT || id === OTHER) && !state.goneProjects.has(id),
         );
-  const registry = createBotRegistryStore({
-    filePath: '/s/bots.json',
-    now: () => new Date(state.now),
-    isEnabled: () => state.enabled,
-    projectExists,
-    log: () => undefined,
-    fileSystem: {
-      readFile: () =>
-        bots === undefined ? Promise.reject(enoent()) : Promise.resolve(bots),
-      rename: () => Promise.resolve(),
-      readdir: () => Promise.resolve([]),
-      unlink: () => Promise.resolve(),
-    },
-    writeAtomically: (_path: string, contents: string) => {
-      bots = contents;
-      state.botWrites += 1;
-      return Promise.resolve();
-    },
-  });
+  // A restart opens the registry again over the same file.
+  const openRegistry = (): ReturnType<typeof createBotRegistryStore> =>
+    createBotRegistryStore({
+      filePath: '/s/bots.json',
+      now: () => new Date(state.now),
+      isEnabled: () => state.enabled,
+      projectExists,
+      log: () => undefined,
+      ...(opts.pinScope === undefined ? {} : { pinScope: opts.pinScope }),
+      fileSystem: {
+        readFile: () =>
+          bots === undefined ? Promise.reject(enoent()) : Promise.resolve(bots),
+        rename: () => Promise.resolve(),
+        readdir: () => Promise.resolve([]),
+        unlink: () => Promise.resolve(),
+      },
+      writeAtomically: (_path: string, contents: string) => {
+        bots = contents;
+        state.botWrites += 1;
+        return Promise.resolve();
+      },
+    });
+  const registry = openRegistry();
+  /** CAN-10626: the Bot a registry kept under a proposal's setup key. */
+  const botCreatedForSetUp =
+    (store: Pick<typeof registry, 'createdUnder'>) =>
+    (proposalId: string): ReturnType<typeof registry.createdUnder> =>
+      store.createdUnder(
+        botRegistryReceiptScope(
+          LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
+          botProposalSetUpRegistryKey(proposalId),
+        ),
+      );
   const visibility = createBotVisibility({
     store: registry,
     isEnabled: () => state.enabled,
     projectExists,
+    ...(opts.pinScope === undefined ? {} : { pinScope: opts.pinScope }),
   });
   // BOTS-27: `core.bots.delete` runs the Bot deletion owner over this
   // registry. These Bots have no activity, Tasks or schedules to stop, so a
@@ -896,15 +926,20 @@ export function fixture(
     });
   const instructions = memoryInstructions();
   const routines = memoryRoutines();
-  const makeService = (store = makeStore()): BotProposalService =>
+  const makeService = (
+    store = makeStore(),
+    setUpRegistry: Pick<typeof registry, 'createdUnder'> = registry,
+  ): BotProposalService =>
     (opts.createService ?? createBotProposalService)({
+      botCreatedForSetUp: botCreatedForSetUp(setUpRegistry),
       instructions: instructions.io,
       wakeChecks: routines.io,
       store,
       isEnabled: () => state.enabled,
       newProposalId: () => `bot_proposal_${randomUUID()}`,
       readVisibleBots: () => visibility.readVisibleBots(),
-      proposerProjectIds: () => Promise.resolve(new Set([PROJECT])),
+      proposerProjectIds: () =>
+        Promise.resolve(new Set(opts.proposerProjects ?? [PROJECT])),
       readChatArchived: () => Promise.resolve(state.archived),
       runtime: () => wrapped,
       isUnattendedTurn: () => Promise.resolve(state.unattended),
@@ -954,6 +989,7 @@ export function fixture(
     pinnedProjectIds: (botId) => visibility.pinnedProjectIds(botId),
     service: makeService(store),
     makeService: () => makeService(),
+    restartedService: () => makeService(makeStore(), openRegistry()),
     store,
     makeStore,
     runtime,

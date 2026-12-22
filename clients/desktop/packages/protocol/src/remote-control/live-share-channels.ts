@@ -205,6 +205,12 @@ export const LIVE_SHARE_HELLO_FEATURES = {
    * viewer that doesn't ask reads the owner's messages as ordinary ones.
    */
   room: 'room',
+  /**
+   * The entry's context row (CAN-10739): the owner's layout frames carry
+   * `context` (its pull request, CI and lines changed) for this viewer. A
+   * viewer that doesn't ask gets frames without it.
+   */
+  context: 'context',
 } as const;
 
 /** The hello features a host may list in `serves`. */
@@ -213,6 +219,7 @@ export const LIVE_SHARE_SERVED_FEATURES = [
   LIVE_SHARE_HELLO_FEATURES.tunnel,
   LIVE_SHARE_HELLO_FEATURES.byteRange,
   LIVE_SHARE_HELLO_FEATURES.room,
+  LIVE_SHARE_HELLO_FEATURES.context,
 ] as const;
 
 /**

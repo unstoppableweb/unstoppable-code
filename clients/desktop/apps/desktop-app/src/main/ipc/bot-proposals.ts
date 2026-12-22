@@ -83,6 +83,12 @@ const answerRequestSchema = z.union([
     proposalId: BotProposalIdSchema,
     answer: z.literal('undo'),
   }),
+  /** CAN-10626: the New Bot setup made the create proposal's Bot. */
+  z.strictObject({
+    chatId: chatIdSchema,
+    proposalId: BotProposalIdSchema,
+    answer: z.literal('set_up'),
+  }),
 ]);
 
 /**

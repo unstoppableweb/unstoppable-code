@@ -14,6 +14,7 @@ import {
   AutomationCuratedDetailSchema,
   AutomationCuratedListResultSchema,
   AutomationSharedDetailSchema,
+  AutomationSharedGetParamsSchema,
   AutomationSharedListResultSchema,
   AutomationSharedPublishToPublicResultSchema,
   CORE_AUTOMATION_SHARED_INSTRUCTION_DEFINITIONS,
@@ -26,6 +27,11 @@ import {
   listCapabilityPackageExecutablePaths,
   type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
+import {
+  computeSharedSaveImpact,
+  type SaveImpactActivity,
+  type SaveImpactVisibility,
+} from './automation-shared-save-impact';
 import { probeRequirementInDaemon } from './pipeline-packages';
 import {
   createDaemonCloudShareTransport,
@@ -82,6 +88,14 @@ export function createDaemonAutomationSharedModule(
   cloud: DaemonCloudEndpoint,
   options?: {
     readonly environment?: Readonly<Record<string, string | undefined>>;
+    /**
+     * CAN-9910 W623: the committed schedules and the selected context's view
+     * for `core.automation.shared.saveImpact`. Absent, it is unavailable.
+     */
+    readonly saveImpact?: {
+      readonly activities: () => Promise<readonly SaveImpactActivity[]>;
+      readonly visibility: () => Promise<SaveImpactVisibility | null>;
+    };
   },
 ): RuntimeModule {
   const env = options?.environment ?? process.env;
@@ -326,6 +340,46 @@ export function createDaemonAutomationSharedModule(
             AutomationSharedDetailSchema,
             await fresh(ctx, credentialGeneration, '/' + remoteId),
           ),
+        // CAN-9910 W623: each linked share is the same read as `shared.get`.
+        'core.automation.shared.saveImpact': async (
+          { remoteId, credentialGeneration },
+          ctx,
+        ) => {
+          const ports = options?.saveImpact;
+          if (!ports)
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              code: 'core.automation.shared.capabilityUnavailable',
+              message: 'This core does not read shared workflow impact.',
+              retry: { kind: 'never' },
+            });
+          const visibility = await ports.visibility();
+          return computeSharedSaveImpact({
+            remoteId,
+            activities: await ports.activities(),
+            // A stored id joins the signed request path only when it is one
+            // path segment; any other id is refused, so it counts as affected.
+            share: async (id) => {
+              ctx.signal.throwIfAborted();
+              if (
+                !AutomationSharedGetParamsSchema.shape.remoteId.safeParse(id)
+                  .success
+              )
+                throw new CanopyOperationError({
+                  kind: 'invalid_argument',
+                  code: 'core.automation.shared.invalidRequest',
+                  message: 'A linked share id is not valid.',
+                  retry: { kind: 'never' },
+                });
+              return parse(
+                AutomationSharedDetailSchema,
+                await fresh(ctx, credentialGeneration, '/' + id),
+              );
+            },
+            visibility,
+            signal: ctx.signal,
+          });
+        },
         // Main's query order: limit, q, category, cursor, then the kind.
         'core.automation.curated.list': async (
           { credentialGeneration, limit = 25, ...filters },

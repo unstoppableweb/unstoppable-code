@@ -44,6 +44,12 @@ function emptyProviderState(): CoreProviderAuthProviderState {
 export interface ProviderAuthStateMachine {
   snapshot(): CoreProviderAuthSnapshot;
   observe(params: CoreProviderAuthObserveParams): CoreProviderAuthObserveResult;
+  /**
+   * Monotonic counter incremented whenever a confirmed positive sign-in lands
+   * on the state machine for `provider`. Daemon-initiated probes capture this
+   * before spawning so a slower probe cannot overwrite a newer sign-in.
+   */
+  signInSequence(provider: CoreProviderAuthProvider): number;
 }
 
 export function createProviderAuthStateMachine(options: {
@@ -52,6 +58,10 @@ export function createProviderAuthStateMachine(options: {
 }): ProviderAuthStateMachine {
   const now = options.now ?? Date.now;
   let revision = 0;
+  const signInSeq: Record<CoreProviderAuthProvider, number> = {
+    claude: 0,
+    codex: 0,
+  };
   const providers: Record<
     CoreProviderAuthProvider,
     CoreProviderAuthProviderState
@@ -278,6 +288,9 @@ export function createProviderAuthStateMachine(options: {
 
   return {
     snapshot,
+    signInSequence(provider) {
+      return signInSeq[provider];
+    },
     observe(params) {
       const { provider, reason, order } = params;
       const previous = lastOrder.get(provider);
@@ -326,6 +339,14 @@ export function createProviderAuthStateMachine(options: {
         params.kind !== 'probe_failed'
       )
         lastOrder.set(provider, order);
+      if (
+        params.kind === 'managed_commit' ||
+        (params.kind === 'probe' &&
+          params.status?.authenticated === true &&
+          !params.status.probeFailed)
+      ) {
+        signInSeq[provider] += 1;
+      }
       revision += 1;
       const applied =
         params.kind === 'managed_commit' ||

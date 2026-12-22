@@ -88,9 +88,6 @@ const REFUSALS = {
   'no-source-repository': STATE,
   // A worktree repair's own failure, with its message (CAN-10303).
   'repair-failed': STATE,
-  // A retained creation's completion, which Electron main keeps in process
-  // (CAN-10303): refused before any effect, so main runs it there.
-  'completion-unrouted': STATE,
   'not-single-repo': STALE_STATE,
   'cowork-workspace': STATE,
   'organization-owned': STATE,

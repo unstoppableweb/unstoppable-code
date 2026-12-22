@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as path from 'node:path';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { isSea } from 'node:sea';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
@@ -50,6 +50,12 @@ import {
 import { sanitizeName } from '@canopy/core-runtime/node/catalog/skill-store/installer';
 import * as lockFile from '@canopy/core-runtime/node/catalog/skill-store/lock-file';
 import * as skillPaths from '@canopy/core-runtime/node/catalog/skill-store/paths';
+import {
+  adoptProvisionalSkillDirectoryUnlocked,
+  claimCreatedRawSkillFolderUnlocked,
+  commitMaterializedSkillPackage,
+  rollbackMaterializedSkillPackage,
+} from '@canopy/core-runtime/node/catalog/skill-store/package-materializer';
 import * as skillWriter from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
 import type { CloudCopyConsent } from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
 import type { WriteRawSkillRequest } from '@canopy/core-runtime/node/catalog/skill-store/types';
@@ -87,6 +93,7 @@ import {
   parseFrontmatter,
   parseFrontmatterAndBody,
 } from '@canopy/plugin-interop/frontmatter';
+import type { DaemonSkillCollectionPort } from './catalog-collection-package-install';
 import {
   getCustomSkillNameValidationError,
   getSkillFilePathValidationError,
@@ -1742,10 +1749,20 @@ export function createDaemonSkillCatalogWrites(options: {
                             beforeCommit,
                           });
                           checkAbort();
-                          return {
-                            ...skillWriter.writeRawSkill(input, beforeCommit),
-                            subscriptionWarning: undefined,
-                          };
+                          const direct = skillWriter.writeRawSkill(
+                            input,
+                            beforeCommit,
+                          );
+                          // CAN-9911 SEC I3: a same-content folder this write
+                          // reused is committed now, so no pending package
+                          // rollback may remove it.
+                          await adoptProvisionalSkillDirectoryUnlocked(
+                            skillPaths.getSkillDir(
+                              skillPaths.CUSTOM_SOURCE_ID,
+                              direct.skillName,
+                            ),
+                          );
+                          return { ...direct, subscriptionWarning: undefined };
                         })
                       : skillWriter.writeRawSkillForContext(input, {
                           signal: stop.signal,
@@ -2286,6 +2303,8 @@ export interface DaemonSkillWriteBundle {
   readonly writeModule: RuntimeModule;
   readonly hostModule: RuntimeModule;
   readonly channel: SkillHostChannel;
+  /** Internal daemon-side port for Collection package install & shared update (CAN-9911 L5). */
+  readonly collectionPort: DaemonSkillCollectionPort;
 }
 
 /**
@@ -2365,5 +2384,159 @@ export function createDaemonSkillWriteBundle(options: {
       streams: channel.handlers.streams,
     },
   });
-  return { writeModule, hostModule, channel };
+  let collectionOpId = 0;
+  const collectionPort: DaemonSkillCollectionPort = {
+    materializePackage: async (input) => {
+      const materialized = await daemonSkillContext.run(binding, () =>
+        skillWriter.materializeSkillPackage({
+          ...input,
+          trackProvisionalOwnership: true,
+        }),
+      );
+      options.refreshInventory?.('collections:package-install');
+      return materialized;
+    },
+    commitPackage: async (rollbackToken) => {
+      await daemonSkillContext.run(binding, () =>
+        commitMaterializedSkillPackage(rollbackToken),
+      );
+    },
+    rollbackPackage: async (rollbackToken, signal) => {
+      const rolled = await daemonSkillContext.run(binding, () =>
+        skillWriter.rollbackMaterializedSkillPackage(
+          rollbackToken,
+          signal ? { signal } : undefined,
+        ),
+      );
+      if (rolled.rolledBack) {
+        options.refreshInventory?.('collections:package-rollback');
+      }
+      return rolled;
+    },
+    writeRawSkill: async (input, signal, hooks) => {
+      // CAN-9911 I-R2.1 / SEC I1 / I-R2.4: run the pending-uninstall check,
+      // caller context fence recheck, raw write, and on-disk readback inside
+      // one queued turn, returning reversible rollback/commit hooks for any
+      // newly created folder (never removing a pre-existing identical skill).
+      const result = await daemonSkillContext.run(binding, () =>
+        skillWriter.runSkillMutation(async () => {
+          signal?.throwIfAborted();
+          await hooks?.beforeCommit?.();
+          await skillWriter.assertNoPendingUninstall(
+            signal ? { signal } : undefined,
+          );
+          signal?.throwIfAborted();
+          await hooks?.beforeCommit?.();
+          // SEC C1: the identities listed before the write, so a reuse is
+          // told from a creation by the folder itself, whatever its spelling
+          // (a case-insensitive volume reuses `Team-Skill` for `team-skill`).
+          const sourceDir = skillPaths.getSourceDir(
+            skillPaths.CUSTOM_SOURCE_ID,
+          );
+          const listedBefore = new Set<string>();
+          let names: string[] = [];
+          try {
+            names = await readdir(sourceDir);
+          } catch (error) {
+            // Structural: fs errors may come from another realm.
+            if (
+              typeof error !== 'object' ||
+              error === null ||
+              !('code' in error) ||
+              error.code !== 'ENOENT'
+            )
+              throw error;
+          }
+          for (const name of names) {
+            const stat = await lstat(path.join(sourceDir, name), {
+              bigint: true,
+            });
+            listedBefore.add(`${stat.dev}:${stat.ino}`);
+          }
+          const written = skillWriter.writeRawSkill(input);
+          const skillDir = skillPaths.getSkillDir(
+            skillPaths.CUSTOM_SOURCE_ID,
+            written.skillName,
+          );
+          const writtenStat = await lstat(skillDir, { bigint: true });
+          const created =
+            writtenStat.ino !== 0n &&
+            !listedBefore.has(`${writtenStat.dev}:${writtenStat.ino}`);
+          const rawSkill = await readFile(
+            path.join(skillDir, 'SKILL.md'),
+            'utf8',
+          );
+          // A reused folder is never this write's to remove, and no other
+          // pending install's rollback may remove it now that this one uses it.
+          if (!created || !hooks?.deferAdopt) {
+            await adoptProvisionalSkillDirectoryUnlocked(skillDir);
+          }
+          // A new folder stays claimed (provisional, so no package install
+          // reuses it) until the caller settles; its rollback removes only
+          // the SKILL.md written here and the then-empty folder.
+          const claim =
+            created && hooks?.deferAdopt
+              ? await claimCreatedRawSkillFolderUnlocked(skillDir)
+              : null;
+          const commit =
+            claim !== null
+              ? async (): Promise<void> => {
+                  await daemonSkillContext.run(binding, () =>
+                    commitMaterializedSkillPackage(claim),
+                  );
+                }
+              : undefined;
+          const rollback =
+            claim !== null
+              ? async (): Promise<void> => {
+                  const rolled = await daemonSkillContext.run(binding, () =>
+                    rollbackMaterializedSkillPackage(claim),
+                  );
+                  if (!rolled.rolledBack)
+                    throw new Error(
+                      `The new skill folder "${written.skillName}" changed, so it was kept.`,
+                    );
+                }
+              : undefined;
+          return {
+            skillId: written.skillId,
+            skillName: written.skillName,
+            rawSkill,
+            ...(commit ? { commit } : {}),
+            ...(rollback ? { rollback } : {}),
+          };
+        }),
+      );
+      options.refreshInventory?.('collections:apply-shared-update');
+      return result;
+    },
+    installSkills: async (source, skillNames, abort) => {
+      const installed = await daemonSkillContext.run(binding, () =>
+        runSkillHostOperation(
+          {
+            parentId: ++collectionOpId,
+            ...(abort?.signal && { signal: abort.signal }),
+          },
+          () => skillWriter.installSkills(source, skillNames, abort),
+        ),
+      );
+      if (installed.success) {
+        options.refreshInventory?.('collections:apply-shared-update');
+      }
+      return installed;
+    },
+    loadSkills: () =>
+      daemonSkillContext.run(binding, () => skillWriter.loadSkills()),
+    readRawSkill: (skillId, signal) =>
+      daemonSkillContext.run(binding, () =>
+        runSkillHostOperation(
+          {
+            parentId: ++collectionOpId,
+            ...(signal && { signal }),
+          },
+          () => skillWriter.readRawSkill(skillId),
+        ),
+      ),
+  };
+  return { writeModule, hostModule, channel, collectionPort };
 }

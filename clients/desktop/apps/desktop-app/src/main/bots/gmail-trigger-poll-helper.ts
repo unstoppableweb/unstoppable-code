@@ -1,23 +1,21 @@
 // ---------------------------------------------------------------------------
-// The Gmail trigger poll's helper turn (CAN-10503, Gmail Bots G3a): one
-// Haiku turn that may call the claude.ai Gmail connector's search tool and
-// nothing else. The connector's provider keeps the Google auth; Canopy never
-// reads a Claude credential, and the turn runs only on the person's own
-// Claude sign-in. The organization's model policy applies as for every
-// helper: a blocked model checks nothing and no other model is tried.
+// The Gmail trigger poll's helper turn (CAN-10503, Gmail Bots G3a; CAN-9909):
+// one Haiku turn that may call the claude.ai Gmail connector's search tool
+// and nothing else. `gmail_trigger_poll` is in `HELPER_DAEMON_KINDS`, so it
+// runs exclusively on core-daemon as a portable `worker.agent.helper.request`
+// with no in-main execution path. The connector's provider keeps the Google
+// auth; Canopy never reads a Claude credential, and the turn runs only on the
+// person's own Claude sign-in. The organization's model policy applies as for
+// every helper: a blocked model checks nothing and no other model is tried.
 //
 // It keeps nothing of the mail: no session, no transcript, no retry. The
 // caller's sink gets the raw events. Logs never carry mail text.
-// G3b's reader (gmail-trigger-reader.ts) runs it; nothing calls the reader
-// until G4 polls.
+// G3b's reader (gmail-trigger-reader.ts) runs it; G4 polls.
 // ---------------------------------------------------------------------------
 
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { StructuredHelperOutcome } from '@canopy/core-runtime/node/agent/helpers';
-import { runStructuredHelperThroughWorker } from '../helper-runs/helper-runs';
+import { runPortableConnectorReadHelper } from '../lib/daemon-helper-request-route';
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
 
 /** Haiku 5.5, the cheapest Claude model. No fallback model. */
@@ -57,31 +55,27 @@ export interface GmailTriggerPollInput<T> {
 }
 
 /**
- * Runs one poll turn. Throws `HelperPolicyBlockedError` when the model is
- * blocked, `HelperConnectorReadRouteError` off the person's own Claude
- * sign-in, and `ConnectorReadUnavailableError` when the tool isn't there.
+ * Runs one poll turn on core-daemon. Throws `HelperPolicyBlockedError` when
+ * the model is blocked, `HelperConnectorReadRouteError` off the person's own
+ * Claude sign-in, and `ConnectorReadUnavailableError` when the tool isn't
+ * there.
  */
 export async function runGmailTriggerPollHelper<T>(
   input: GmailTriggerPollInput<T>,
 ): Promise<StructuredHelperOutcome<T>> {
-  // A fresh empty folder per run, removed after it: the turn loads no
-  // project settings, and nothing it could leave there outlives the run.
-  const cwd = await mkdtemp(join(tmpdir(), 'gmail-trigger-poll-'));
-  try {
-    return await runStructuredHelperThroughWorker({
+  return runPortableConnectorReadHelper(
+    {
       kind: 'gmail_trigger_poll',
-      runnerKind: 'gmail_trigger_poll',
       label: 'Gmail Trigger Poll',
       model: GMAIL_TRIGGER_POLL_MODEL,
       workOwner: input.workOwner,
-      cwd,
       systemPrompt: input.systemPrompt,
       userMessage: input.userMessage,
       schema: input.schema,
       maxTurns: gmailTriggerPollMaxTurns(input.disallowedTools),
       timeoutMs: GMAIL_TRIGGER_POLL_TIMEOUT_MS,
       localMemoryEnabled: await readLocalMemoryEnabledPreference(),
-      // The host replaces this with the connector read's own routing.
+      // The daemon's helper host replaces this with CONNECTOR_READ_ROUTING.
       routing: { onDeviceOnly: false },
       policyRefusalMessage:
         "Your organization's model policy blocks the model that checks Gmail.",
@@ -90,10 +84,8 @@ export async function runGmailTriggerPollHelper<T>(
         disallowedTools: input.disallowedTools,
         onEvent: input.onEvent,
       },
-      isResult: input.isResult,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
+    },
+    input.isResult,
+    input.signal,
+  );
 }

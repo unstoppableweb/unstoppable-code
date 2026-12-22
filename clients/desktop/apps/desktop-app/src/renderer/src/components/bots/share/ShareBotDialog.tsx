@@ -27,6 +27,7 @@ import {
 } from '@canopy/ui-app/sharing';
 import {
   BOT_SHARE_COPY,
+  BotPublishChanges,
   BotShareContents,
   botShareCanShare,
   botShareProblems,
@@ -598,6 +599,18 @@ export function ShareBotDialog({
       // A shared Bot is a copy people add (S5) and update (S7), but it has
       // no Customize landing, so it opts into Publish update on its own.
       publishesUpdates
+      // CAN-10655: what changed since the cloud copy this read showed, for
+      // the preview whose hash Publish update sends (both from one read).
+      {...(state === null
+        ? {}
+        : {
+            publishChanges: (
+              <BotPublishChanges
+                published={state.published}
+                current={state.document}
+              />
+            ),
+          })}
       subtitle={botName}
       {...(state === null
         ? {}

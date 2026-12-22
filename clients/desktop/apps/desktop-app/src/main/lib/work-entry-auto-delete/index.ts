@@ -50,20 +50,35 @@ import {
 } from '../../services/split-lock-service';
 import { desktopChatReader, readChatTabRow } from '../chat-snapshot-reader';
 import { peekDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
-import { getChatStateService } from '../../services/chat-state-service';
+import { getAdmittedChatStateService } from '../../services/chat-state-service';
 import { getResumeQueue } from '../../services/resume-queue-host';
 import { loadExecutionState } from '@canopy/execution-engine/node/pipelines/executor';
 import { outsideStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
 import { createElectronExecutionRuntime } from '../../pipelines/execution-runtime';
 import { getAppAdvisorWatcherService } from '../../app-advisor/watchers';
-import { readAllSidebarItems } from '../sidebar-items';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES,
+  WORK_ENTRY_AUTO_DELETE_MAX_HANDLED_MERGES,
+} from '@canopy/protocol/canopy-core';
+import {
+  readAllSidebarItemsSnapshot,
+  type SidebarItemsSnapshot,
+  type WorkspaceIndexAuthority,
+} from '../sidebar-items';
 import { readWorkEntriesFile } from '../cowork-work-entries-file';
-import { readPreferencesFile } from '../preferences-store';
+import {
+  readPreferencesFileDetailed,
+  type PreferencesAuthorityRead,
+} from '../preferences-store';
 import { getWorkspaceWorktreeDir } from '../paths';
 import {
+  isHandledMergeLimitError,
   mergeKey,
-  mergedCheckoutMatches,
+  mergedCheckoutState,
   readArchiveOnMerge,
+  recordMergeAndArm,
   writeArchiveOnMerge,
   type ArchiveOnMergeRecords,
 } from './archive-on-merge';
@@ -101,8 +116,11 @@ import {
   isWorkspaceTargetRemovalPending,
 } from '../workspace-target-exclusion';
 import {
+  disarmStoredArm,
   guardArmsFile,
   readArms as readStoredArms,
+  resolveStoredArmBranch,
+  upsertStoredArm,
   writeArms,
   withArmWriter,
 } from './store';
@@ -134,11 +152,104 @@ export interface WorkEntryAutoDeleteToolResult {
 const idleSince = new Map<string, number>();
 const armedKeys = new Set<string>();
 /**
+ * Workspaces whose persisted auto-delete state changed but could not be
+ * broadcast (for example, the daemon disconnected right after committing
+ * the last arm's disarm). The scheduler keeps publishing these until a
+ * broadcast succeeds so the sidebar never retains a stale row.
+ */
+const pendingBroadcastWorkspaces = new Set<string>();
+/**
  * Targets whose removal is in progress, by mode; projected, never persisted.
  * An agent's immediate removal has no stored arm, so this is the only row.
  */
 const removingKeys = new Map<string, WorkEntryAutoDeleteMode>();
 let requestEvaluation: (() => void) | undefined;
+let schedulePendingBroadcastRetry: ((workspaceId: string) => void) | undefined;
+const READ_FAILURE_BACKOFF_INITIAL_MS = 1_000;
+const READ_FAILURE_BACKOFF_MAX_MS = 30_000;
+const DISCOVERY_BACKOFF_KEY = '\0discovery';
+const SNAPSHOT_LIST_CONCURRENCY = 8;
+
+class DegradedSidebarReadError extends Error {
+  constructor(workspaceId: string) {
+    super(`Workspace ${workspaceId} sidebar read is temporarily degraded`);
+    this.name = 'DegradedSidebarReadError';
+  }
+}
+
+class ArmPersistenceError extends Error {
+  /** The persistence failure (not `cause`: lib targets disagree on Error.cause). */
+  readonly failure: unknown;
+  constructor(failure: unknown) {
+    super(
+      failure instanceof Error
+        ? failure.message
+        : 'Work entry auto-delete arm persistence failed',
+    );
+    this.name = 'ArmPersistenceError';
+    this.failure = failure;
+  }
+}
+
+class HandledMergeLimitError extends Error {
+  constructor() {
+    super(
+      `Archive on merge handled records reached the maximum of ${WORK_ENTRY_AUTO_DELETE_MAX_HANDLED_MERGES} entries.`,
+    );
+    this.name = 'HandledMergeLimitError';
+  }
+}
+
+const isAuthoritativeWorkspaceRead = (
+  authority: WorkspaceIndexAuthority | undefined,
+): boolean => authority === 'ok' || authority === 'absent';
+
+function isWorkspaceReadAuthoritative(
+  sidebarSnapshot: SidebarItemsSnapshot,
+  workspaceId: string,
+): boolean {
+  if (
+    sidebarSnapshot.file.stale ||
+    !isAuthoritativeWorkspaceRead(sidebarSnapshot.indexAuthority)
+  )
+    return false;
+  const reads = sidebarSnapshot.workspaceReads.get(workspaceId);
+  if (!reads && !isAuthoritativeWorkspaceRead(sidebarSnapshot.authority))
+    return false;
+  if (
+    reads?.manifest !== undefined &&
+    !isAuthoritativeWorkspaceRead(reads.manifest)
+  )
+    return false;
+  if (
+    reads?.worktrees !== undefined &&
+    !isAuthoritativeWorkspaceRead(reads.worktrees)
+  )
+    return false;
+  if (
+    sidebarSnapshot.indexedWorkspaceIds.includes(workspaceId) &&
+    !sidebarSnapshot.file.items.some((item) => item.id === workspaceId)
+  )
+    return false;
+  return true;
+}
+
+/** DOMException is not an `Error` instance in every realm, so match by name. */
+const isAbortError = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  'name' in error &&
+  error.name === 'AbortError';
+
+function noteUncertainMutation(
+  workspaceId: string,
+  signal: AbortSignal | undefined,
+  error: unknown,
+): void {
+  if (signal?.aborted && isAbortError(error)) return;
+  pendingBroadcastWorkspaces.add(workspaceId);
+  schedulePendingBroadcastRetry?.(workspaceId);
+}
 /** Custom Bot arms the sweeper last skipped; logged once until they pass. */
 const refusedBotKeys = new Set<string>();
 const keyOf = (workspaceId: string, targetId: string): string =>
@@ -155,17 +266,23 @@ const ARMED_BY_CHAT_READER = desktopChatReader('work-entry-auto-delete');
 /**
  * The arming chat's tab row through the runtime's snapshot route. Before the
  * runtime is set, and after quit clears it while a renderer can still list
- * arms, the in-process chat state answers as it always did.
+ * arms, main's in-process chat state answers when it is admitted. Under the
+ * daemon route (CAN-9908) main builds no chat state, so there is no row: the
+ * arm shows no chat title and no report is delivered.
  */
-const readArmedByTab = (
+const readArmedByTab = async (
   scope: { projectId: string; worktreeId: string },
   chatId: string,
 ): Promise<{
   tabs: ReadonlyArray<{ id: string; title: string; readOnly?: boolean }>;
-}> =>
-  peekDesktopCanopyRuntime()
-    ? readChatTabRow(scope, chatId, ARMED_BY_CHAT_READER)
-    : getChatStateService().getCompatibilityTabs(scope, { chatIds: [] });
+}> => {
+  if (peekDesktopCanopyRuntime())
+    return readChatTabRow(scope, chatId, ARMED_BY_CHAT_READER);
+  const service = getAdmittedChatStateService();
+  return service
+    ? service.getCompatibilityTabs(scope, { chatIds: [] })
+    : { tabs: [] };
+};
 const describe = (candidate: AutoArchiveCandidate): string =>
   `${candidate.surface === 'single-repo' || candidate.surface === 'multi-repo' ? 'worktree' : 'work entry'} “${candidate.targetName}”`;
 
@@ -255,67 +372,116 @@ async function buildArm(
   };
 }
 
+type CandidateLookupResult =
+  | {
+      readonly status: 'found';
+      readonly candidate: AutoArchiveCandidate;
+      readonly authoritative: boolean;
+    }
+  | { readonly status: 'absent' }
+  | { readonly status: 'degraded' };
+
+async function lookupCandidate(
+  workspaceId: string,
+  targetId: string,
+  expectedIdentity?: WorkEntryAutoDeleteArm['identity'],
+  preloadedSidebarSnapshot?: SidebarItemsSnapshot,
+): Promise<CandidateLookupResult> {
+  const sidebarSnapshot =
+    preloadedSidebarSnapshot ??
+    (await readAllSidebarItemsSnapshot({ persistRemovalCleanup: false }));
+  const item = sidebarSnapshot.file.items.find((row) => row.id === workspaceId);
+  const workspaceAuthoritative = isBotProjectId(workspaceId)
+    ? true
+    : isWorkspaceReadAuthoritative(sidebarSnapshot, workspaceId);
+  if (isBotProjectId(workspaceId) || item?.type === 'cowork') {
+    if (!workspaceAuthoritative) return { status: 'degraded' };
+    let entriesFile: Awaited<ReturnType<typeof readWorkEntriesFile>>;
+    try {
+      entriesFile = await readWorkEntriesFile(workspaceId, { strict: true });
+    } catch {
+      return { status: 'degraded' };
+    }
+    const entry = entriesFile.entries.find((row) => row.id === targetId);
+    if (!entry) return { status: 'absent' };
+    return {
+      status: 'found',
+      authoritative: true,
+      candidate: {
+        surface:
+          // Default Bot only: only the Orchestrator has its own auto-archive surface.
+          workspaceId === APP_ADVISOR_PROJECT_ID ? 'app-advisor' : 'cowork',
+        workspaceId,
+        workspaceName: item?.name ?? 'Orchestrator',
+        targetId,
+        targetName: entry.title?.trim() || entry.summary?.title || entry.id,
+        createdAt: entry.createdAt,
+        lastTouchedAt: entry.lastTouchedAt,
+        inactivityDays: 0,
+      },
+    };
+  }
+  if (!item) {
+    return workspaceAuthoritative
+      ? { status: 'absent' }
+      : { status: 'degraded' };
+  }
+  const worktree = item.worktrees.find((row) =>
+    isSavedReferenceOfWorktreeRow(row, targetId),
+  );
+  if (!worktree) {
+    if (expectedIdentity) {
+      const [incident] = await readAttention([workspaceId], {
+        worktreeId: targetId,
+        createdAt: expectedIdentity.createdAt,
+      });
+      if (incident && incident.kind === 'worktree') {
+        return {
+          status: 'found',
+          authoritative: workspaceAuthoritative,
+          candidate: {
+            surface: item.type,
+            workspaceId,
+            workspaceName: item.name,
+            targetId,
+            targetName: incident.worktreeName,
+            createdAt: incident.createdAt,
+            inactivityDays: 0,
+            recoveryOnly: true,
+          },
+        };
+      }
+    }
+    return workspaceAuthoritative
+      ? { status: 'absent' }
+      : { status: 'degraded' };
+  }
+  return {
+    status: 'found',
+    authoritative: workspaceAuthoritative,
+    candidate: {
+      surface: item.type,
+      workspaceId,
+      workspaceName: item.name,
+      // An arm saved before the UUID switch names the row by its old ID; removal
+      // admits only the row's UUID. The arm itself stays under its saved key.
+      targetId: worktree.uuid,
+      targetName: worktree.label?.trim() || worktree.branchName,
+      createdAt: worktree.createdAt,
+      lastTouchedAt: worktree.lastTouchedAt,
+      inactivityDays: 0,
+      worktree,
+    },
+  };
+}
+
 async function candidateFor(
   workspaceId: string,
   targetId: string,
   expectedIdentity?: WorkEntryAutoDeleteArm['identity'],
 ): Promise<AutoArchiveCandidate | undefined> {
-  const item = (await readAllSidebarItems()).items.find(
-    (item) => item.id === workspaceId,
-  );
-  if (isBotProjectId(workspaceId) || item?.type === 'cowork') {
-    const entry = (await readWorkEntriesFile(workspaceId)).entries.find(
-      (entry) => entry.id === targetId,
-    );
-    if (!entry) return undefined;
-    return {
-      surface:
-        // Default Bot only: only the Orchestrator has its own auto-archive surface.
-        workspaceId === APP_ADVISOR_PROJECT_ID ? 'app-advisor' : 'cowork',
-      workspaceId,
-      workspaceName: item?.name ?? 'Orchestrator',
-      targetId,
-      targetName: entry.title?.trim() || entry.summary?.title || entry.id,
-      createdAt: entry.createdAt,
-      lastTouchedAt: entry.lastTouchedAt,
-      inactivityDays: 0,
-    };
-  }
-  if (!item) return undefined;
-  const worktree = item.worktrees.find((row) =>
-    isSavedReferenceOfWorktreeRow(row, targetId),
-  );
-  if (!worktree) {
-    if (!expectedIdentity) return undefined;
-    const [incident] = await readAttention([workspaceId], {
-      worktreeId: targetId,
-      createdAt: expectedIdentity.createdAt,
-    });
-    if (!incident || incident.kind !== 'worktree') return undefined;
-    return {
-      surface: item.type,
-      workspaceId,
-      workspaceName: item.name,
-      targetId,
-      targetName: incident.worktreeName,
-      createdAt: incident.createdAt,
-      inactivityDays: 0,
-      recoveryOnly: true,
-    };
-  }
-  return {
-    surface: item.type,
-    workspaceId,
-    workspaceName: item.name,
-    // An arm saved before the UUID switch names the row by its old ID; removal
-    // admits only the row's UUID. The arm itself stays under its saved key.
-    targetId: worktree.uuid,
-    targetName: worktree.label?.trim() || worktree.branchName,
-    createdAt: worktree.createdAt,
-    lastTouchedAt: worktree.lastTouchedAt,
-    inactivityDays: 0,
-    worktree,
-  };
+  const lookup = await lookupCandidate(workspaceId, targetId, expectedIdentity);
+  return lookup.status === 'found' ? lookup.candidate : undefined;
 }
 
 /**
@@ -468,23 +634,33 @@ async function pendingResumes(
 async function snapshot(
   workspaceId: string,
   attention?: readonly AutoDeleteAttention[],
+  preloadedSidebarSnapshot?: SidebarItemsSnapshot,
 ): Promise<WorkEntryAutoDeleteWorkspaceSnapshot> {
   const targets: Record<string, WorkEntryAutoDeleteRowState> = {};
-  const arms = await readArms(workspaceId);
-  const retained: WorkEntryAutoDeleteArm[] = [];
+  const arms = await readArms(workspaceId, preloadedSidebarSnapshot);
+  const sidebarSnapshot =
+    arms.length > 0
+      ? (preloadedSidebarSnapshot ??
+        (await readAllSidebarItemsSnapshot({ persistRemovalCleanup: false })))
+      : undefined;
+  const staleArms: WorkEntryAutoDeleteArm[] = [];
   for (const arm of arms) {
-    const candidate = await candidateFor(
+    const lookup = await lookupCandidate(
       workspaceId,
       arm.targetId,
       arm.identity,
+      sidebarSnapshot,
     );
     const key = keyOf(workspaceId, arm.targetId);
-    if (!candidate || !sameIdentity(candidate, arm)) {
-      armedKeys.delete(key);
-      idleSince.delete(key);
+    if (
+      lookup.status === 'absent' ||
+      (lookup.status === 'found' &&
+        lookup.authoritative &&
+        !sameIdentity(lookup.candidate, arm))
+    ) {
+      staleArms.push(arm);
       continue;
     }
-    retained.push(arm);
     armedKeys.add(key);
     const { armedBy } = arm;
     const title = armedBy
@@ -492,12 +668,16 @@ async function snapshot(
           await readArmedByTab(armedByScope(workspaceId, arm), armedBy.chatId)
         ).tabs.find((tab) => tab.id === armedBy.chatId)?.title
       : undefined;
+    const waiting =
+      lookup.status === 'found' && sameIdentity(lookup.candidate, arm)
+        ? await waitingFor(lookup.candidate)
+        : undefined;
     targets[arm.targetId] = {
       mode: arm.mode,
       state: arm.state,
       ...(title ? { armedByChatTitle: title } : {}),
       ...(arm.mergedHead ? { origin: 'archive-on-merge' as const } : {}),
-      waitingFor: await waitingFor(candidate),
+      ...(waiting ? { waitingFor: waiting } : {}),
       confirmationId: arm.confirmationId,
       ...(arm.unmergedBranches
         ? { unmergedBranches: arm.unmergedBranches }
@@ -505,7 +685,24 @@ async function snapshot(
       ...(removingKeys.has(key) ? { removing: true } : {}),
     };
   }
-  if (retained.length !== arms.length) await writeArms(workspaceId, retained);
+  for (const arm of staleArms) {
+    const key = keyOf(workspaceId, arm.targetId);
+    try {
+      await disarmStoredArm(workspaceId, arm.targetId);
+    } catch (error) {
+      // Retain tracking and queue reconciliation so the scheduler republishes
+      // authoritative state if the daemon committed the disarm before failing.
+      armedKeys.add(key);
+      noteUncertainMutation(workspaceId, undefined, error);
+      // Typed so a scheduler pass that reached this through snapshot() backs
+      // off and re-reads instead of treating it as a target failure that
+      // disarms the arm it was evaluating.
+      throw new ArmPersistenceError(error);
+    }
+    armedKeys.delete(key);
+    idleSince.delete(key);
+    pendingBroadcastWorkspaces.add(workspaceId);
+  }
   for (const [key, mode] of removingKeys) {
     const [keyWorkspaceId, targetId] = key.split('\0');
     if (keyWorkspaceId === workspaceId && targetId && !targets[targetId])
@@ -519,10 +716,44 @@ async function snapshot(
 }
 
 async function broadcast(workspaceId: string): Promise<void> {
-  sendToAllWindows(
-    IPC_CHANNELS.workEntryAutoDeleteChanged,
-    await snapshot(workspaceId),
-  );
+  const snap = await snapshot(workspaceId);
+  pendingBroadcastWorkspaces.delete(workspaceId);
+  sendToAllWindows(IPC_CHANNELS.workEntryAutoDeleteChanged, snap);
+}
+
+/**
+ * Publishes an already-committed workspace change to all windows. If reading
+ * the post-commit snapshot fails (for example, the daemon disconnected right
+ * after committing), retains the workspace in `pendingBroadcastWorkspaces` so
+ * the scheduler republishes it on recovery instead of failing a committed IPC.
+ */
+async function broadcastCommittedWorkspace(workspaceId: string): Promise<void> {
+  pendingBroadcastWorkspaces.add(workspaceId);
+  try {
+    await broadcast(workspaceId);
+  } catch (error) {
+    logMainProcessWarn(
+      'Could not publish committed work entry auto-delete update; will retry',
+      error,
+    );
+    schedulePendingBroadcastRetry?.(workspaceId);
+  }
+}
+
+async function describeDisarmedTarget(
+  workspaceId: string,
+  targetId: string,
+): Promise<string> {
+  try {
+    const candidate = await candidateFor(workspaceId, targetId);
+    if (candidate) return describe(candidate);
+  } catch (error) {
+    logMainProcessWarn(
+      'Could not resolve disarmed work entry display name',
+      error,
+    );
+  }
+  return `work entry “${targetId}”`;
 }
 
 /**
@@ -533,10 +764,21 @@ async function broadcast(workspaceId: string): Promise<void> {
  */
 async function readArms(
   workspaceId: string,
+  preloadedSidebarSnapshot?: SidebarItemsSnapshot,
 ): Promise<WorkEntryAutoDeleteArm[]> {
-  const arms = await readStoredArms(workspaceId);
+  let arms: WorkEntryAutoDeleteArm[];
+  try {
+    arms = await readStoredArms(workspaceId);
+  } catch (error) {
+    if (isAbortError(error) || error instanceof ArmPersistenceError)
+      throw error;
+    throw new ArmPersistenceError(error);
+  }
   if (!arms.some((arm) => arm.targetKind === 'worktree')) return arms;
-  const item = (await readAllSidebarItems()).items.find(
+  const sidebarSnapshot =
+    preloadedSidebarSnapshot ??
+    (await readAllSidebarItemsSnapshot({ persistRemovalCleanup: false }));
+  const item = sidebarSnapshot.file.items.find(
     (candidate) => candidate.id === workspaceId,
   );
   const rows = item && item.type !== 'cowork' ? item.worktrees : [];
@@ -563,7 +805,13 @@ async function readArms(
   }
   if (!changed) return arms;
   const next = [...current.values()];
-  await writeArms(workspaceId, next);
+  try {
+    await writeArms(workspaceId, next);
+  } catch (error) {
+    if (isAbortError(error) || error instanceof ArmPersistenceError)
+      throw error;
+    throw new ArmPersistenceError(error);
+  }
   return next;
 }
 
@@ -577,16 +825,25 @@ async function replaceArm(
   targetId: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const arms = (await readArms(workspaceId)).filter(
-    (row) => row.targetId !== targetId,
-  );
-  if (arm) arms.push(arm);
-  await writeArms(workspaceId, arms, signal);
+  try {
+    await readArms(workspaceId);
+    if (arm) await upsertStoredArm(workspaceId, targetId, arm, signal);
+    else await disarmStoredArm(workspaceId, targetId, signal);
+  } catch (error) {
+    noteUncertainMutation(workspaceId, signal, error);
+    // A cancellation is the daemon's definite pre-rename answer (a write
+    // interrupted after submission arrives as core.runtime.outcomeUnknown),
+    // so callers keep seeing AbortError; every other failure is typed so the
+    // scheduler backs off and re-reads instead of issuing another mutation.
+    if (isAbortError(error) || error instanceof ArmPersistenceError)
+      throw error;
+    throw new ArmPersistenceError(error);
+  }
   const key = keyOf(workspaceId, targetId);
   idleSince.delete(key);
   if (arm) armedKeys.add(key);
   else armedKeys.delete(key);
-  await broadcast(workspaceId);
+  await broadcastCommittedWorkspace(workspaceId);
 }
 
 async function report(
@@ -748,12 +1005,18 @@ export async function setWorkEntryAutoDeleteFromAgent(
     const replaced = previous
       ? previousChat
         ? ` Replaced the ${previous.mode} arm from chat “${previousTitle}”.`
-        : ` Replaced the ${previous.mode} arm that Archive on merge set.`
+        : ` Replaced the ${previous.mode} arm that Delete on merge set.`
       : '';
     const noEffect =
       candidate.worktree &&
       input.unmergedLocalBranchDelete !== undefined &&
-      !(await readPreferencesFile()).deleteBranchOnArchive;
+      (await readPreferencesFileDetailed()
+        .then(
+          (read) =>
+            read.authority !== 'unreadable' &&
+            !read.preferences.deleteBranchOnArchive,
+        )
+        .catch(() => false));
     // Idle targets were attempted above; the attempt's note names the question.
     const question = waiting
       ? await branchQuestionPreview(input.workspaceId, arm, candidate)
@@ -767,56 +1030,138 @@ export async function setWorkEntryAutoDeleteFromAgent(
 }
 
 /**
- * Why Settings → Git "Archive on merge" doesn't apply to this worktree now:
- * the setting is off, the worktree has more than one repository, or its
- * checkout isn't clean at the merged head. Arming and removal both ask here;
- * an unreadable answer refuses.
+ * Reads an authoritative preferences snapshot (`authority === 'ok'` or
+ * `'absent'`). An `'unreadable'` authority (for example, a degraded daemon or
+ * fallback last-good copy) throws `ArmPersistenceError` so transient failures
+ * never disarm an arm or mark a merge seen-while-off.
  */
-async function archiveOnMergeRefusal(
-  candidate: AutoArchiveCandidate,
-  mergedHead: string,
-): Promise<string | undefined> {
-  if (candidate.surface !== 'single-repo' || !candidate.worktree)
-    return 'not single-repo';
+async function readAuthoritativePreferences(): Promise<
+  PreferencesAuthorityRead['preferences']
+> {
+  let read: PreferencesAuthorityRead;
   try {
-    if (!(await readPreferencesFile()).archiveOnMerge) return 'setting off';
+    read = await readPreferencesFileDetailed();
   } catch (error) {
-    logMainProcessWarn('Could not read Archive on merge', error);
-    return 'setting unreadable';
+    if (error instanceof ArmPersistenceError) throw error;
+    throw new ArmPersistenceError(error);
   }
-  return (await mergedCheckoutMatches(
-    getWorkspaceWorktreeDir(candidate.workspaceId, candidate.targetId),
-    mergedHead,
-  ))
-    ? undefined
-    : 'checkout not clean at the merged head';
+  if (read.authority === 'unreadable') {
+    throw new ArmPersistenceError(
+      new Error('Preferences authority is temporarily unreadable'),
+    );
+  }
+  return read.preferences;
 }
 
 /**
- * Records a handled merge. Records of worktrees no longer listed in a
- * workspace the sidebar lists are dropped; an unlisted workspace keeps its own.
+ * Whether Settings → Git "Delete on merge" applies to this worktree now: the
+ * setting is on, the worktree has one repository, and its checkout is clean at
+ * the merged head. Arming and removal both ask here. `unknown` means the
+ * setting or Git could not be read now, and decides nothing (CAN-10420). Each
+ * reason reads as a sentence, since an agent may be shown it.
+ */
+type ArchiveOnMergeCheck =
+  | { readonly kind: 'applies' }
+  | {
+      readonly kind: 'refused' | 'unknown';
+      readonly reason: string;
+      readonly error?: unknown;
+    };
+
+async function archiveOnMergeCheck(
+  candidate: AutoArchiveCandidate,
+  mergedHead: string,
+): Promise<ArchiveOnMergeCheck> {
+  if (candidate.surface !== 'single-repo' || !candidate.worktree)
+    return { kind: 'refused', reason: 'not single-repo' };
+  try {
+    if (!(await readAuthoritativePreferences()).archiveOnMerge)
+      return { kind: 'refused', reason: 'setting off' };
+  } catch (error) {
+    return {
+      kind: 'unknown',
+      reason: 'the Delete on merge setting could not be read',
+      error,
+    };
+  }
+  switch (
+    await mergedCheckoutState(
+      getWorkspaceWorktreeDir(candidate.workspaceId, candidate.targetId),
+      mergedHead,
+    )
+  ) {
+    case 'match':
+      return { kind: 'applies' };
+    case 'mismatch':
+      return {
+        kind: 'refused',
+        reason: 'checkout not clean at the merged head',
+      };
+    case 'unknown':
+      return { kind: 'unknown', reason: 'Git could not read the checkout' };
+  }
+}
+
+/**
+ * Records a handled merge and, with `arm`, arms its worktree in the same
+ * daemon mutation. Records of worktrees no longer listed in a workspace the
+ * sidebar lists are dropped; an unlisted workspace keeps its own. The daemon
+ * call is idempotent by `merge`, so a failed reply is answered by repeating it
+ * once with the same key, never by reading state back; a failure that remains
+ * is an ArmPersistenceError and the next refresh repeats it again.
  */
 async function recordHandledMerge(
   { since, handled }: ArchiveOnMergeRecords,
   merge: string,
-): Promise<void> {
-  const listed = new Set<string>();
-  for (const item of (await readAllSidebarItems()).items) {
+  target: {
+    readonly workspaceId: string;
+    readonly targetId: string;
+    readonly arm?: WorkEntryAutoDeleteArm;
+  },
+): Promise<{ readonly armed: boolean }> {
+  const sidebarSnapshot = await readAllSidebarItemsSnapshot({
+    persistRemovalCleanup: false,
+  });
+  const authoritativeWorkspaces = new Set<string>();
+  const liveWorktrees = new Set<string>();
+  for (const item of sidebarSnapshot.file.items) {
     if (item.type === 'cowork') continue;
-    listed.add(item.id);
+    // Only prune handled merges for workspaces whose sidebar worktree list is
+    // authoritative; a degraded projection keeps all existing merge decisions.
+    if (!isWorkspaceReadAuthoritative(sidebarSnapshot, item.id)) continue;
+    authoritativeWorkspaces.add(item.id);
     for (const row of item.worktrees)
-      listed.add(mergeKey(item.id, row.uuid, row.createdAt));
+      liveWorktrees.add(mergeKey(item.id, row.uuid, row.createdAt));
   }
-  await writeArchiveOnMerge(since, [
-    ...handled.filter((row) => {
-      const parts = row.split('/');
-      return (
-        !listed.has(parts[0] ?? '') ||
-        listed.has(mergeKey(...parts.slice(0, 3)))
-      );
-    }),
-    merge,
-  ]);
+  const pruned = handled.filter((row) => {
+    const parts = row.split('/');
+    const wsId = parts[0] ?? '';
+    return (
+      !authoritativeWorkspaces.has(wsId) ||
+      liveWorktrees.has(mergeKey(...parts.slice(0, 3)))
+    );
+  });
+  const nextHandled = pruned.includes(merge) ? pruned : [...pruned, merge];
+  if (nextHandled.length > WORK_ENTRY_AUTO_DELETE_MAX_HANDLED_MERGES) {
+    throw new HandledMergeLimitError();
+  }
+  const kept = new Set(pruned);
+  const request = {
+    ...target,
+    mergeKey: merge,
+    since,
+    dropHandled: handled.filter((row) => !kept.has(row)),
+  };
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await recordMergeAndArm(request);
+    } catch (error) {
+      if (isHandledMergeLimitError(error)) throw new HandledMergeLimitError();
+      lastError = error;
+    }
+  }
+  throw new ArmPersistenceError(lastError);
 }
 
 /**
@@ -824,14 +1169,25 @@ async function recordHandledMerge(
  * merges from then on are armed. Callers hold the arm writer.
  */
 async function archiveOnMergeCutoff(): Promise<ArchiveOnMergeRecords> {
-  const stored = await readArchiveOnMerge();
+  let stored: ArchiveOnMergeRecords | undefined;
+  try {
+    stored = await readArchiveOnMerge();
+  } catch (error) {
+    if (error instanceof ArmPersistenceError) throw error;
+    throw new ArmPersistenceError(error);
+  }
   if (stored) return stored;
   const started = {
     version: 1 as const,
     since: new Date().toISOString(),
     handled: [],
   };
-  await writeArchiveOnMerge(started.since, started.handled);
+  try {
+    await writeArchiveOnMerge(started.since, started.handled);
+  } catch (error) {
+    if (error instanceof ArmPersistenceError) throw error;
+    throw new ArmPersistenceError(error);
+  }
   return started;
 }
 
@@ -895,7 +1251,7 @@ export function armArchiveOnMerge(input: {
       };
       let setting: boolean;
       try {
-        setting = (await readPreferencesFile()).archiveOnMerge;
+        setting = (await readAuthoritativePreferences()).archiveOnMerge;
       } catch (error) {
         // Unknown is not off: nothing is recorded, and the next refresh tries again.
         return refuse('setting unreadable', error);
@@ -911,22 +1267,54 @@ export function armArchiveOnMerge(input: {
             (arm.mergedHead === undefined || arm.mergedHead === mergedHead),
         )
       ) {
-        await recordHandledMerge(stored, merge);
+        try {
+          await recordHandledMerge(stored, merge, { workspaceId, targetId });
+        } catch (error) {
+          if (error instanceof HandledMergeLimitError)
+            return refuse('handled merge record limit reached', error);
+          throw error;
+        }
         return false;
       }
       const reason =
         (await unavailableReason(candidate)) ??
-        (await recurringAutomation(candidate)) ??
-        (await archiveOnMergeRefusal(candidate, mergedHead));
+        (await recurringAutomation(candidate));
       if (reason) return refuse(reason);
+      // A refused or unknown check records nothing either, so the next
+      // refresh asks again.
+      const check = await archiveOnMergeCheck(candidate, mergedHead);
+      if (check.kind !== 'applies') return refuse(check.reason, check.error);
+      // Delete keeps a restorable archive for the retention window; a locked
+      // archive stays a person's choice (CAN-10677).
       const arm = await buildArm(
-        { workspaceId, targetId, mode: 'archive' },
+        { workspaceId, targetId, mode: 'delete' },
         candidate,
         undefined,
       );
-      // Recorded first: a failure before the arm keeps the worktree.
-      await recordHandledMerge(stored, merge);
-      await replaceArm(workspaceId, { ...arm, mergedHead }, targetId);
+      // One daemon mutation installs the arm and then records the merge, so
+      // a recorded merge always has its arm on disk. A lost reply is repeated
+      // with the same merge key (idempotent) rather than read back; a failure
+      // that remains leaves the merge unrecorded, so the next refresh repeats
+      // it, and a later explicit disarm is never undone by a retry.
+      let recorded: { readonly armed: boolean };
+      try {
+        recorded = await recordHandledMerge(stored, merge, {
+          workspaceId,
+          targetId,
+          arm: { ...arm, mergedHead },
+        });
+      } catch (error) {
+        if (error instanceof HandledMergeLimitError)
+          return refuse('handled merge record limit reached', error);
+        noteUncertainMutation(workspaceId, undefined, error);
+        throw error;
+      }
+      // A chat's own arm that appeared meanwhile is kept by the daemon.
+      if (!recorded.armed) return false;
+      const key = keyOf(workspaceId, targetId);
+      idleSince.delete(key);
+      armedKeys.add(key);
+      await broadcastCommittedWorkspace(workspaceId);
       loggedMergeRefusals.delete(merge);
       requestEvaluation?.();
       return true;
@@ -1021,13 +1409,28 @@ async function attemptRemovalOnArm(
       workspaceId,
       arm.targetId,
       async (): Promise<RemovalOnArm> => {
-        const current = await candidateFor(
+        const currentLookup = await lookupCandidate(
           workspaceId,
           arm.targetId,
           arm.identity,
         );
-        if (!current || !sameIdentity(current, arm))
+        if (
+          currentLookup.status === 'degraded' ||
+          (currentLookup.status === 'found' &&
+            !currentLookup.authoritative &&
+            !sameIdentity(currentLookup.candidate, arm))
+        )
+          return {
+            kind: 'armed',
+            arm,
+            note: 'Workspace sidebar state is temporarily degraded; auto-delete will retry.',
+          };
+        if (
+          currentLookup.status === 'absent' ||
+          !sameIdentity(currentLookup.candidate, arm)
+        )
           return { kind: 'ended', message: 'the work entry no longer exists' };
+        const current = currentLookup.candidate;
         const attempt = await attemptRemoval(
           current,
           arm,
@@ -1146,19 +1549,50 @@ export async function listWorkEntryAutoDeleteSnapshots(): Promise<
   WorkEntryAutoDeleteWorkspaceSnapshot[]
 > {
   return withArmWriter(async () => {
-    const items = (await readAllSidebarItems()).items;
-    const ids = new Set(items.map((item) => item.id));
+    const sidebarSnapshot = await readAllSidebarItemsSnapshot({
+      persistRemovalCleanup: false,
+    });
+    const ids = new Set<string>([
+      ...sidebarSnapshot.indexedWorkspaceIds,
+      ...sidebarSnapshot.file.items.map((item) => item.id),
+    ]);
     // Default Bot only: the only Bot until the Bot registry lists the rest.
     ids.add(APP_ADVISOR_PROJECT_ID);
-    const attention = await readAttention([...ids]);
-    return Promise.all(
-      [...ids].map((id) =>
-        snapshot(
-          id,
-          attention.filter((row) => row.workspaceId === id),
-        ),
-      ),
+    const workspaceIds = [...ids];
+    const attention = await readAttention(workspaceIds);
+    const snapshots: WorkEntryAutoDeleteWorkspaceSnapshot[] =
+      new Array<WorkEntryAutoDeleteWorkspaceSnapshot>(workspaceIds.length);
+    let nextIndex = 0;
+    let hasError = false;
+    let firstError: unknown;
+    const workerCount = Math.min(
+      SNAPSHOT_LIST_CONCURRENCY,
+      workspaceIds.length,
     );
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < workspaceIds.length) {
+          const index = nextIndex;
+          nextIndex += 1;
+          const id = workspaceIds[index];
+          if (!id) continue;
+          try {
+            snapshots[index] = await snapshot(
+              id,
+              attention.filter((row) => row.workspaceId === id),
+              sidebarSnapshot,
+            );
+          } catch (error) {
+            if (!hasError) {
+              hasError = true;
+              firstError = error;
+            }
+          }
+        }
+      }),
+    );
+    if (hasError) throw firstError;
+    return snapshots;
   });
 }
 
@@ -1168,17 +1602,34 @@ export async function disarmWorkEntryAutoDeleteByUser(
 ): Promise<boolean> {
   return withArmWriter(async () => {
     validateTarget(request);
-    const arm = (await readArms(request.workspaceId)).find(
-      (arm) => arm.targetId === request.targetId,
-    );
-    if (!arm) return false;
-    const candidate = await candidateFor(request.workspaceId, request.targetId);
-    await replaceArm(request.workspaceId, undefined, request.targetId);
-    await report(
-      request.workspaceId,
-      arm,
-      `The user turned off auto-delete for ${candidate ? describe(candidate) : `work entry “${request.targetId}”`}.`,
-    );
+    await readArms(request.workspaceId);
+    let disarmed: boolean;
+    let previousArm: WorkEntryAutoDeleteArm | null;
+    try {
+      ({ disarmed, previousArm } = await disarmStoredArm(
+        request.workspaceId,
+        request.targetId,
+      ));
+    } catch (error) {
+      noteUncertainMutation(request.workspaceId, undefined, error);
+      throw error;
+    }
+    if (!disarmed) return false;
+    const key = keyOf(request.workspaceId, request.targetId);
+    idleSince.delete(key);
+    armedKeys.delete(key);
+    await broadcastCommittedWorkspace(request.workspaceId);
+    if (previousArm) {
+      const targetLabel = await describeDisarmedTarget(
+        request.workspaceId,
+        request.targetId,
+      );
+      await report(
+        request.workspaceId,
+        previousArm,
+        `The user turned off auto-delete for ${targetLabel}.`,
+      );
+    }
     return true;
   });
 }
@@ -1187,46 +1638,57 @@ export async function resolveWorkEntryAutoDeleteBranch(
   request: WorkEntryAutoDeleteResolveBranchRequest,
 ): Promise<void> {
   validateTarget(request);
-  if (request.answer === 'disarm') {
-    await disarmWorkEntryAutoDeleteByUser(request);
-    return;
-  }
-  if (request.answer !== 'delete-branch' && request.answer !== 'keep-branch')
+  if (
+    request.answer !== 'disarm' &&
+    request.answer !== 'delete-branch' &&
+    request.answer !== 'keep-branch'
+  )
     throw new Error('Invalid branch answer');
   const answer = request.answer;
   await withArmWriter(async () => {
-    const arm = (await readArms(request.workspaceId)).find(
-      (arm) => arm.targetId === request.targetId,
-    );
-    if (!arm || arm.state !== 'awaiting-branch-confirmation') return;
-    if (!arm.confirmationId || arm.confirmationId !== request.confirmationId) {
-      // Legacy arms get a fresh prompt. A response to an older prompt cannot
-      // authorize the current prompt's targets.
-      if (!arm.confirmationId) {
-        await replaceArm(
+    await readArms(request.workspaceId);
+    let result: Awaited<ReturnType<typeof resolveStoredArmBranch>>;
+    try {
+      result = await resolveStoredArmBranch({
+        workspaceId: request.workspaceId,
+        targetId: request.targetId,
+        answer,
+        ...(request.confirmationId !== undefined
+          ? { confirmationId: request.confirmationId }
+          : {}),
+      });
+    } catch (error) {
+      noteUncertainMutation(request.workspaceId, undefined, error);
+      throw error;
+    }
+    if (result.status === 'noop') return;
+    const key = keyOf(request.workspaceId, request.targetId);
+    idleSince.delete(key);
+    if (result.status === 'disarmed') {
+      armedKeys.delete(key);
+      const targetLabel = await describeDisarmedTarget(
+        request.workspaceId,
+        request.targetId,
+      );
+      await broadcastCommittedWorkspace(request.workspaceId);
+      if (result.previousArm)
+        await report(
           request.workspaceId,
-          {
-            ...arm,
-            state: 'armed',
-            branchAnswer: undefined,
-            unmergedBranches: undefined,
-          },
-          request.targetId,
+          result.previousArm,
+          `The user turned off auto-delete for ${targetLabel}.`,
         );
+      return;
+    }
+    if (result.status === 'confirmation-changed') {
+      if (result.legacyReset) {
+        armedKeys.add(key);
+        await broadcastCommittedWorkspace(request.workspaceId);
         requestEvaluation?.();
       }
       throw new Error('The branch confirmation changed. Review it again.');
     }
-    await replaceArm(
-      request.workspaceId,
-      {
-        ...arm,
-        state: 'armed',
-        branchAnswer: answer,
-        unmergedBranches: undefined,
-      },
-      request.targetId,
-    );
+    armedKeys.add(key);
+    await broadcastCommittedWorkspace(request.workspaceId);
     requestEvaluation?.();
   });
 }
@@ -1241,7 +1703,7 @@ async function branchPolicy(
   if (
     branches.length === 0 ||
     branches.some(({ branchName }) => branchName === undefined) ||
-    !(await readPreferencesFile()).deleteBranchOnArchive ||
+    !(await readAuthoritativePreferences()).deleteBranchOnArchive ||
     arm.branchAnswer === 'keep-branch'
   )
     return { kind: 'keep' };
@@ -1297,6 +1759,18 @@ class UnmergedBranchRefusedError extends Error {
  * until the guard passes again, without holding up any other arm. Every
  * other workspace returns false at once.
  */
+function isDaemonTransportGuardError(error: unknown): boolean {
+  const payload =
+    error instanceof CanopyOperationError || error instanceof CanopyClientError
+      ? error.payload
+      : undefined;
+  if (!payload) return false;
+  return (
+    payload.code !==
+    CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES.botStorageUnavailable
+  );
+}
+
 async function botArmRefused(
   workspaceId: string,
   key: string,
@@ -1307,6 +1781,9 @@ async function botArmRefused(
     refusedBotKeys.delete(key);
     return false;
   } catch (error) {
+    // Only treat an actual Bot storage refusal as a refused Bot; daemon
+    // outages or lease failures propagate to the workspace backoff path.
+    if (isDaemonTransportGuardError(error)) throw error;
     idleSince.delete(key);
     if (!refusedBotKeys.has(key)) {
       refusedBotKeys.add(key);
@@ -1336,6 +1813,9 @@ function unmergedBranchText(
   const names = [...new Set(unmerged.map(({ branchName }) => branchName))];
   return `local branch ${names.map((name) => `“${name}”`).join(', ')} ${names.length === 1 ? 'is' : 'are'} not fully merged, and Delete fully merged branches on archive is on`;
 }
+
+/** The unreadable Delete on merge check last logged for each target's arm. */
+const loggedUnknownMergeChecks = new Map<string, string>();
 
 type RemovalAttempt =
   /** Not idle (`waiting`) or not removable right now; nothing changed. */
@@ -1399,14 +1879,26 @@ async function attemptRemoval(
         current.worktree,
       );
   }
+  const key = keyOf(current.workspaceId, arm.targetId);
   // Validated again at removal, before any branch question: the setting, HEAD
-  // or the tree may have changed.
-  if (
-    arm.mergedHead !== undefined &&
-    !resumesRemoval &&
-    (await archiveOnMergeRefusal(current, arm.mergedHead)) !== undefined
-  )
-    return { kind: 'obsolete' };
+  // or the tree may have changed. Only a known answer changes the arm; one
+  // that can't be read keeps it for the next tick, logged once (CAN-10420).
+  if (arm.mergedHead !== undefined && !resumesRemoval) {
+    const check = await archiveOnMergeCheck(current, arm.mergedHead);
+    if (check.kind === 'unknown') {
+      const logged = `${arm.mergedHead}\0${check.reason}`;
+      if (loggedUnknownMergeChecks.get(key) !== logged) {
+        loggedUnknownMergeChecks.set(key, logged);
+        logMainProcessWarn(
+          `Auto-delete kept ${describe(current)} armed and will check again: ${check.reason}`,
+          check.error,
+        );
+      }
+      return { kind: 'busy', reason: check.reason, waiting: false };
+    }
+    loggedUnknownMergeChecks.delete(key);
+    if (check.kind === 'refused') return { kind: 'obsolete' };
+  }
   const branch = await branchPolicy(arm, confirmedBranches ?? []);
   if (branch.kind === 'ask')
     return { kind: 'branch-question', unmerged: branch.unmerged };
@@ -1416,7 +1908,6 @@ async function attemptRemoval(
   // The row leaves the sidebar early in removal; let a host showing the item
   // navigate away now instead of at completion. Its snapshot is read first so
   // nothing awaits between the cancel check and the removal.
-  const key = keyOf(current.workspaceId, arm.targetId);
   removingKeys.set(key, arm.mode);
   try {
     const removing = await snapshot(current.workspaceId);
@@ -1445,11 +1936,23 @@ async function evaluate(
   let candidate: AutoArchiveCandidate | undefined;
   let removalStarted = false;
   try {
-    candidate = await candidateFor(workspaceId, arm.targetId, arm.identity);
-    if (!candidate || !sameIdentity(candidate, arm)) {
+    const lookup = await lookupCandidate(
+      workspaceId,
+      arm.targetId,
+      arm.identity,
+    );
+    if (
+      lookup.status === 'degraded' ||
+      (lookup.status === 'found' &&
+        !lookup.authoritative &&
+        !sameIdentity(lookup.candidate, arm))
+    )
+      throw new DegradedSidebarReadError(workspaceId);
+    if (lookup.status === 'absent' || !sameIdentity(lookup.candidate, arm)) {
       await replaceArm(workspaceId, undefined, arm.targetId);
       return;
     }
+    candidate = lookup.candidate;
     const recurring = await recurringAutomation(candidate);
     if (recurring) throw new Error(recurring);
     if (arm.state !== 'armed') return;
@@ -1470,11 +1973,22 @@ async function evaluate(
       workspaceId,
       arm.targetId,
       async () => {
-        const current = await candidateFor(
+        const currentLookup = await lookupCandidate(
           workspaceId,
           arm.targetId,
           arm.identity,
         );
+        if (
+          currentLookup.status === 'degraded' ||
+          (currentLookup.status === 'found' &&
+            !currentLookup.authoritative &&
+            !sameIdentity(currentLookup.candidate, arm))
+        )
+          throw new DegradedSidebarReadError(workspaceId);
+        const current =
+          currentLookup.status === 'found'
+            ? currentLookup.candidate
+            : undefined;
         if (!current || !sameIdentity(current, arm))
           throw new WorkspaceTargetAutoArchiveExcludedError(
             'The target identity changed',
@@ -1561,6 +2075,12 @@ async function evaluate(
     );
   } catch (error) {
     idleSince.delete(key);
+    if (
+      error instanceof DegradedSidebarReadError ||
+      error instanceof ArmPersistenceError
+    ) {
+      throw error;
+    }
     if (error instanceof AutoDeleteInspectionError) {
       logMainProcessWarn('Could not inspect Auto Delete recovery', error);
       idleSince.set(key, Date.now());
@@ -1634,10 +2154,72 @@ export function startWorkEntryAutoDeleteScheduler(): {
 } {
   let stopped = false;
   let pending = false;
-  let loaded = false;
+  let cutoffLoaded = false;
+  let initialDiscoveryComplete = false;
+  let hadDiscoveryFailure = false;
+  const loadedWorkspaces = new Set<string>();
+  const readBackoff = new Map<
+    string,
+    { nextRetryAt: number; delayMs: number }
+  >();
   let running: Promise<void> | undefined;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   let previousActive = new Set<string>();
+  const recordBackoff = (bucket: string): void => {
+    const previousDelay = readBackoff.get(bucket)?.delayMs ?? 0;
+    const delayMs =
+      previousDelay === 0
+        ? READ_FAILURE_BACKOFF_INITIAL_MS
+        : Math.min(previousDelay * 2, READ_FAILURE_BACKOFF_MAX_MS);
+    readBackoff.set(bucket, {
+      nextRetryAt: Date.now() + delayMs,
+      delayMs,
+    });
+  };
+  const scheduleNextTimer = (): void => {
+    if (stopped) return;
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = undefined;
+    }
+    const now = Date.now();
+    const armedWorkspaces = new Set(
+      [...armedKeys]
+        .map((key) => key.split('\0')[0])
+        .filter((id): id is string => Boolean(id)),
+    );
+    for (const bucket of [...readBackoff.keys()]) {
+      if (bucket === DISCOVERY_BACKOFF_KEY) {
+        if (initialDiscoveryComplete && cutoffLoaded)
+          readBackoff.delete(bucket);
+        continue;
+      }
+      if (
+        !armedWorkspaces.has(bucket) &&
+        !pendingBroadcastWorkspaces.has(bucket)
+      )
+        readBackoff.delete(bucket);
+    }
+    const delays: number[] = [];
+    for (const [key, since] of idleSince) {
+      const [workspaceId] = key.split('\0');
+      const backoff = workspaceId ? readBackoff.get(workspaceId) : undefined;
+      if (backoff && backoff.nextRetryAt > now) {
+        delays.push(Math.max(1, backoff.nextRetryAt - now));
+        continue;
+      }
+      delays.push(
+        Math.max(1, WORK_ENTRY_AUTO_DELETE_SETTLE_MS - (now - since)),
+      );
+    }
+    for (const { nextRetryAt } of readBackoff.values()) {
+      delays.push(Math.max(1, nextRetryAt - now));
+    }
+    if (delays.length) {
+      settleTimer = setTimeout(run, Math.min(...delays));
+      settleTimer.unref?.();
+    }
+  };
   // Events and requestEvaluation call this from their callers' async context.
   // Evaluation admits its own writes and must not inherit a caller's storage
   // admission, which retires once that caller settles (CAN-7480).
@@ -1649,46 +2231,177 @@ export function startWorkEntryAutoDeleteScheduler(): {
       running = withArmWriter(async () => {
         while (pending && !stopped) {
           pending = false;
-          if (!loaded) {
-            loaded = true;
-            // The "Archive on merge" cutoff: only merges from the first run of
-            // this build on are armed, not every merge made before it.
-            try {
-              await archiveOnMergeCutoff();
-            } catch (error) {
-              logMainProcessWarn(
-                'Could not set the Archive on merge cutoff',
-                error,
-              );
+          const recoveredWorkspaces = new Set<string>();
+          if (!cutoffLoaded || !initialDiscoveryComplete) {
+            const discoveryBackoff = readBackoff.get(DISCOVERY_BACKOFF_KEY);
+            if (
+              !discoveryBackoff ||
+              Date.now() >= discoveryBackoff.nextRetryAt
+            ) {
+              if (!cutoffLoaded) {
+                // The "Archive on merge" cutoff: only merges from the first run of
+                // this build on are armed, not every merge made before it.
+                try {
+                  await archiveOnMergeCutoff();
+                  cutoffLoaded = true;
+                } catch (error) {
+                  logMainProcessWarn(
+                    'Could not set the Archive on merge cutoff',
+                    error,
+                  );
+                }
+              }
+              if (!initialDiscoveryComplete) {
+                try {
+                  const sidebarSnapshot = await readAllSidebarItemsSnapshot({
+                    persistRemovalCleanup: false,
+                  });
+                  const projectedIds = new Set(
+                    sidebarSnapshot.file.items.map((item) => item.id),
+                  );
+                  const candidateIds = new Set<string>([
+                    ...sidebarSnapshot.indexedWorkspaceIds,
+                    ...projectedIds,
+                    // Default Bot only: the only Bot until the Bot registry lists the rest.
+                    APP_ADVISOR_PROJECT_ID,
+                  ]);
+                  const snapshotAuthoritative =
+                    isAuthoritativeWorkspaceRead(
+                      sidebarSnapshot.indexAuthority,
+                    ) &&
+                    isAuthoritativeWorkspaceRead(sidebarSnapshot.authority) &&
+                    !sidebarSnapshot.file.stale &&
+                    (sidebarSnapshot.file.warnings?.length ?? 0) === 0;
+                  let anyIncomplete = !snapshotAuthoritative;
+                  for (const id of candidateIds) {
+                    if (loadedWorkspaces.has(id)) continue;
+                    if (id !== APP_ADVISOR_PROJECT_ID) {
+                      const reads = sidebarSnapshot.workspaceReads.get(id);
+                      const workspaceReady =
+                        !sidebarSnapshot.file.stale &&
+                        projectedIds.has(id) &&
+                        (!reads?.manifest ||
+                          isAuthoritativeWorkspaceRead(reads.manifest)) &&
+                        (!reads?.worktrees ||
+                          isAuthoritativeWorkspaceRead(reads.worktrees));
+                      if (!workspaceReady) {
+                        anyIncomplete = true;
+                        hadDiscoveryFailure = true;
+                        continue;
+                      }
+                    }
+                    try {
+                      const arms = await readArms(id);
+                      for (const arm of arms)
+                        armedKeys.add(keyOf(id, arm.targetId));
+                      loadedWorkspaces.add(id);
+                      if (hadDiscoveryFailure || arms.length > 0)
+                        recoveredWorkspaces.add(id);
+                    } catch (error) {
+                      anyIncomplete = true;
+                      hadDiscoveryFailure = true;
+                      logMainProcessWarn(
+                        'Could not load work entry auto-delete arms',
+                        error,
+                      );
+                    }
+                  }
+                  if (!anyIncomplete) initialDiscoveryComplete = true;
+                  else hadDiscoveryFailure = true;
+                } catch (error) {
+                  hadDiscoveryFailure = true;
+                  logMainProcessWarn(
+                    'Could not enumerate workspaces for work entry auto-delete discovery',
+                    error,
+                  );
+                }
+              }
+              if (cutoffLoaded && initialDiscoveryComplete)
+                readBackoff.delete(DISCOVERY_BACKOFF_KEY);
+              else recordBackoff(DISCOVERY_BACKOFF_KEY);
             }
-            const ids = new Set(
-              (await readAllSidebarItems()).items.map((item) => item.id),
-            );
-            // Default Bot only: the only Bot until the Bot registry lists the rest.
-            ids.add(APP_ADVISOR_PROJECT_ID);
-            for (const id of ids)
-              for (const arm of await readArms(id))
-                armedKeys.add(keyOf(id, arm.targetId));
           }
           const refused = new Set<string>();
+          const failedReads = new Set<string>();
           for (const key of [...armedKeys]) {
             const [workspaceId, targetId] = key.split('\0');
             if (!workspaceId || !targetId) continue;
-            if (await botArmRefused(workspaceId, key)) {
-              refused.add(workspaceId);
+            if (failedReads.has(workspaceId)) continue;
+            const backoff = readBackoff.get(workspaceId);
+            if (backoff && Date.now() < backoff.nextRetryAt) continue;
+            let botRefused: boolean;
+            try {
+              botRefused = await botArmRefused(workspaceId, key);
+            } catch (error) {
+              failedReads.add(workspaceId);
+              recordBackoff(workspaceId);
+              logMainProcessWarn(
+                'Could not check Bot storage for work entry auto-delete arms',
+                error,
+              );
               continue;
             }
-            const arm = (await readArms(workspaceId)).find(
-              (arm) => arm.targetId === targetId,
-            );
-            if (arm) await evaluate(workspaceId, arm);
-            else armedKeys.delete(key);
+            if (botRefused) {
+              refused.add(workspaceId);
+              readBackoff.delete(workspaceId);
+              continue;
+            }
+            let arms: WorkEntryAutoDeleteArm[];
+            try {
+              arms = await readArms(workspaceId);
+            } catch (error) {
+              failedReads.add(workspaceId);
+              recordBackoff(workspaceId);
+              logMainProcessWarn(
+                'Could not read work entry auto-delete arms',
+                error,
+              );
+              continue;
+            }
+            const arm = arms.find((row) => row.targetId === targetId);
+            if (arm) {
+              try {
+                await evaluate(workspaceId, arm);
+              } catch (error) {
+                failedReads.add(workspaceId);
+                recordBackoff(workspaceId);
+                logMainProcessWarn('Auto-delete evaluation failed', error);
+              }
+            } else {
+              armedKeys.delete(key);
+              idleSince.delete(key);
+              pendingBroadcastWorkspaces.add(workspaceId);
+            }
           }
-          for (const workspaceId of new Set(
-            [...armedKeys].map((key) => key.split('\0')[0]),
-          )) {
-            if (workspaceId && !refused.has(workspaceId))
+          for (const workspaceId of new Set([
+            ...[...armedKeys]
+              .map((key) => key.split('\0')[0])
+              .filter((id): id is string => Boolean(id)),
+            ...recoveredWorkspaces,
+            ...pendingBroadcastWorkspaces,
+          ])) {
+            if (refused.has(workspaceId)) continue;
+            if (failedReads.has(workspaceId)) {
+              if (
+                recoveredWorkspaces.has(workspaceId) ||
+                pendingBroadcastWorkspaces.has(workspaceId)
+              )
+                pendingBroadcastWorkspaces.add(workspaceId);
+              continue;
+            }
+            const backoff = readBackoff.get(workspaceId);
+            if (backoff && Date.now() < backoff.nextRetryAt) continue;
+            try {
               await broadcast(workspaceId);
+              readBackoff.delete(workspaceId);
+            } catch (error) {
+              pendingBroadcastWorkspaces.add(workspaceId);
+              recordBackoff(workspaceId);
+              logMainProcessWarn(
+                'Could not publish work entry auto-delete state',
+                error,
+              );
+            }
           }
         }
       })
@@ -1697,20 +2410,14 @@ export function startWorkEntryAutoDeleteScheduler(): {
         )
         .finally(() => {
           running = undefined;
-          if (stopped) return;
-          if (settleTimer) clearTimeout(settleTimer);
-          const remaining = [...idleSince.values()].map((since) =>
-            Math.max(
-              1,
-              WORK_ENTRY_AUTO_DELETE_SETTLE_MS - (Date.now() - since),
-            ),
-          );
-          if (remaining.length) {
-            settleTimer = setTimeout(run, Math.min(...remaining));
-            settleTimer.unref?.();
-          }
+          scheduleNextTimer();
         });
     });
+  const scheduleRetryForWorkspace = (workspaceId: string): void => {
+    if (stopped) return;
+    recordBackoff(workspaceId);
+    if (!running) scheduleNextTimer();
+  };
   const activity = (): void => {
     // Session and terminal events are frequent; with nothing armed there is no
     // idle window to reset, so skip the active-target scan entirely.
@@ -1726,8 +2433,9 @@ export function startWorkEntryAutoDeleteScheduler(): {
   };
   const unsubscribers = [
     subscribeAutoDeleteAttention((workspaceId) => {
-      void withArmWriter(() => broadcast(workspaceId)).catch((error: unknown) =>
-        logMainProcessWarn('Could not publish Auto Delete attention', error),
+      void withArmWriter(() => broadcastCommittedWorkspace(workspaceId)).catch(
+        (error: unknown) =>
+          logMainProcessWarn('Could not publish Auto Delete attention', error),
       );
     }),
     subscribeAutoDeleteActivity((keys) => {
@@ -1750,6 +2458,7 @@ export function startWorkEntryAutoDeleteScheduler(): {
     subscribeBackgroundWork(activity),
   ];
   requestEvaluation = run;
+  schedulePendingBroadcastRetry = scheduleRetryForWorkspace;
   const tick = setInterval(run, 60_000);
   tick.unref?.();
   run();
@@ -1757,12 +2466,16 @@ export function startWorkEntryAutoDeleteScheduler(): {
     stop: async () => {
       stopped = true;
       if (requestEvaluation === run) requestEvaluation = undefined;
+      if (schedulePendingBroadcastRetry === scheduleRetryForWorkspace)
+        schedulePendingBroadcastRetry = undefined;
       clearInterval(tick);
       if (settleTimer) clearTimeout(settleTimer);
       unsubscribers.forEach((unsubscribe) => unsubscribe());
       await running;
       idleSince.clear();
       refusedBotKeys.clear();
+      pendingBroadcastWorkspaces.clear();
+      readBackoff.clear();
     },
   };
 }

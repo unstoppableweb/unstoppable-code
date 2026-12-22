@@ -26,6 +26,7 @@ import type {
   AppAdvisorWindowState,
   ChatWindowCommand,
   ChatStateCommandPort,
+  NewBotSetupRequest,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
@@ -205,6 +206,10 @@ export interface WindowAccessors {
     sender: WebContents,
     botId: string,
   ) => Promise<void>;
+  openNewBotSetup: (
+    sender: WebContents,
+    request: NewBotSetupRequest,
+  ) => Promise<void>;
   openAppAdvisorWindow: (
     request?: AppAdvisorWindowOpenRequest,
   ) => Promise<AppAdvisorWindowState>;
@@ -340,7 +345,7 @@ export function registerAllIpcHandlers(
   );
   registerPlanFileVisibilityHandlers();
   registerApprovalHandlers();
-  registerSecretRequestHandlers();
+  registerSecretRequestHandlers(getMainWindow);
   registerCursorApprovalCheckHandlers();
   registerCursorConnectionHandlers();
   registerCopilotConnectionHandlers();

@@ -1,5 +1,7 @@
 import { installRoutedW5GoldenStore } from '../lib/__tests__/fixtures/w5-routed-golden-store';
 import { registerArchivedWorkEntriesDaemonSuite } from './archived-work-entries-daemon-suite';
+import { registerArchiveWritesDaemonRouteSuite } from './archive-writes-daemon-route-suite';
+import { registerWorkspaceCompositionRefusalDaemonSuite } from './workspace-composition-refusal-daemon-suite';
 import { registerActivityOutputPollingIpcSuite } from './activity-output-polling-ipc-suite';
 // CAN-9912: the conversion to single-repo has two deciders. Electron main
 // converts in process when the daemon is not selected, for keyed dispatcher
@@ -652,5 +654,8 @@ describe('CAN-9912 archived-containers list, list-changes and read-change-diff r
 
 // CAN-9912: work-entries:list-archived, main's and the daemon's overview.
 registerArchivedWorkEntriesDaemonSuite();
+// CAN-9912: daemon-archive-write-route client (update/restore, unwired until #14621).
+registerArchiveWritesDaemonRouteSuite();
+registerWorkspaceCompositionRefusalDaemonSuite();
 // CAN-9912: activity:start-output-polling and activity:stop-output-polling on core-daemon.
 registerActivityOutputPollingIpcSuite();

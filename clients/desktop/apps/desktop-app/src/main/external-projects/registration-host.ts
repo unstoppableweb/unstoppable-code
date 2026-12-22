@@ -21,12 +21,11 @@ import {
   archiveSingleRepoWorktree,
   createSingleRepoWorktree,
 } from '../lib/worktree-service';
-import { readExternalProjectImportLedger } from './ledger';
 import { readSidebarItemsViaRuntime } from './workspace-reads';
 
 /*
  * The desktop ports of core's external project registration (CAN-4096 D):
- * the sidebar and ledger reads, the single-repo register through the
+ * the sidebar read, the single-repo register through the
  * workspace-creation adapter, and the external Cowork create, which `publish`
  * wraps (W6a2 has no P0 decision type).
  */
@@ -51,9 +50,6 @@ export const externalProjectRegistrationPorts: ExternalProjectRegistrationPorts<
         : item.type === 'cowork'
           ? item.externalPath
           : item.sourceRepoPath,
-    recordedWorkspaceId: async (candidateId) =>
-      (await readExternalProjectImportLedger()).imports[candidateId]
-        ?.workspaceId,
     registerRepository: async (repoPath, name) =>
       (
         await createWorkspace({

@@ -21,7 +21,6 @@ import {
   readW5RecoveryResult,
   requirePrivateW5RecoveryRuntime,
   w5RecoveryDataRoot,
-  writeW5RecoveryRequest,
 } from '../lib/w5-recovery-request';
 import { disposeElectronDaemonConnections } from './electron-daemon-access';
 import { getElectronDaemonHealth } from './electron-daemon-health';
@@ -249,7 +248,13 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         await disposeElectronDaemonConnections();
       }
     },
-    request: async () => writeW5RecoveryRequest(await recoveryRoot()),
+    request: async () => {
+      // The ordinary daemon sessions are already closed. Use the private
+      // launch even for a retained target whose record port is unreachable.
+      const { prepareElectronW5Recovery } =
+        await import('./electron-w5-recovery');
+      await prepareElectronW5Recovery(await recoveryRoot());
+    },
   });
   controller = {
     ...recovery,

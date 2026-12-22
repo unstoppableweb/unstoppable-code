@@ -36,7 +36,20 @@ import { installSlackThreadUpdatesNotifier } from '../../app-advisor/slack-threa
 import { installChatAutoArchiver } from '../chat-auto-archive';
 import { registerWindowChatState } from '../../ipc/register-window-chat-state';
 import { registerChatPersistenceHandlers } from '../../ipc/chat-persistence';
-import { registerDesktopSessionSnapshotHandlers } from '../../ipc/desktop-session-snapshot';
+import {
+  disposeDesktopSessionSnapshotHandlers,
+  registerDesktopSessionSnapshotHandlers,
+} from '../../ipc/desktop-session-snapshot';
+import { SessionSnapshotParamsSchema } from '@canopy/protocol/canopy-core';
+import {
+  readSessionChats,
+  relayDesktopSessionInputs,
+} from '../desktop-session-snapshot-relay';
+import { observeMissingWindowSends } from '../../lib/window-send';
+import {
+  invalidateSessionSnapshotOnDaemon,
+  readSessionSnapshotOnDaemon,
+} from '../../canopy-runtime/daemon-session-snapshot';
 import { registerIpcHandler } from '../../ipc/register';
 import {
   archivedTabForDisplay,
@@ -48,16 +61,22 @@ import {
   CHAT_COMMAND_ROUTES,
   dispatchTrustedChatCommand,
 } from '../../canopy-runtime/core-chat-command-adapter';
-import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import {
+  createChatScopeRoute,
+  flushDaemonChatScope,
+} from '../../canopy-runtime/daemon-chat-scope-route';
 import {
   IPC_CHANNELS,
   type ChatStateCommandPort,
   type ChatStateSnapshot,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import type * as RecoveryModule from '../../canopy-runtime/desktop-w5-recovery';
 import type * as ArchiveRouteModule from '../../canopy-runtime/daemon-chat-archive-route';
 import type * as CommandAdapterModule from '../../canopy-runtime/core-chat-command-adapter';
 import type * as ScopeRouteModule from '../../canopy-runtime/daemon-chat-scope-route';
+import type * as SessionChatScopeReadsModule from '../session-chat-scope-reads';
+import { readSessionChatScope } from '../session-chat-scope-reads';
 import type * as RegisterModule from '../../ipc/register';
 import type * as RepositoryModule from '../chat-state-v2-repository';
 import type * as StorageModule from '@canopy/core-runtime/storage';
@@ -108,6 +127,22 @@ interface OwnershipOverride {
 const mockOwnership = jest.requireMock<{ mockOwnership: OwnershipOverride }>(
   '@canopy/core-runtime/storage',
 ).mockOwnership;
+jest.mock('../../canopy-runtime/desktop-w5-recovery', () => ({
+  ...jest.requireActual<typeof RecoveryModule>(
+    '../../canopy-runtime/desktop-w5-recovery',
+  ),
+  peekDesktopW5RecoveryForRemote: (): ReturnType<
+    typeof RecoveryModule.peekDesktopW5RecoveryForRemote
+  > => ({
+    state: 'hidden',
+    canRecover: false,
+    entries: [],
+  }),
+}));
+jest.mock('../../canopy-runtime/daemon-session-snapshot', () => ({
+  invalidateSessionSnapshotOnDaemon: jest.fn(),
+  readSessionSnapshotOnDaemon: jest.fn(),
+}));
 jest.mock('../../ipc/chat-state', () => ({
   registerChatStateHandlers: jest.fn(() => (): void => undefined),
 }));
@@ -159,6 +194,18 @@ jest.mock('../../canopy-runtime/daemon-chat-scope-route', () => {
   return {
     ...actual,
     createChatScopeRoute: jest.fn(actual.createChatScopeRoute),
+    // CAN-9908: chat:flush-scope sends a daemon-served flush here.
+    flushDaemonChatScope: jest.fn(() => Promise.resolve()),
+  };
+});
+// CAN-9908 I2p2: a daemon-served summary reads its scope here.
+jest.mock('../session-chat-scope-reads', () => {
+  const actual = jest.requireActual<typeof SessionChatScopeReadsModule>(
+    '../session-chat-scope-reads',
+  );
+  return {
+    ...actual,
+    readSessionChatScope: jest.fn(actual.readSessionChatScope),
   };
 });
 jest.mock('../../lib/e2e-gate', () => ({ isE2eBuild: jest.fn() }));
@@ -616,6 +663,8 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     grants: ['core.chat.read'],
   };
   const scopeRoute = {
+    captureStaging: jest.fn(),
+    importStaging: jest.fn(),
     isDaemon: jest.fn(() => true),
     flush: jest.fn(() => Promise.resolve()),
     withFence: jest.fn(),
@@ -682,6 +731,7 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     jest.mocked(dispatchTrustedChatCommand).mockReset();
     jest.mocked(routesChatArchiveReadToDaemon).mockReset();
     scopeRoute.flush.mockClear();
+    jest.mocked(flushDaemonChatScope).mockClear();
   });
 
   it('serves tabs, flush, restore and mark-read through the daemon', async () => {
@@ -700,9 +750,10 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     );
     expect(daemonPort.getState).not.toHaveBeenCalled();
 
-    // chat:flush-scope runs core.chat.scope.flush through the scope route.
+    // chat:flush-scope sends core.chat.scope.flush for the scope the route
+    // serves (CAN-9908: named where the census proves it).
     await invoke(IPC_CHANNELS.chatFlushScope, req);
-    expect(scopeRoute.flush).toHaveBeenCalledWith(req);
+    expect(flushDaemonChatScope).toHaveBeenCalledWith(req);
 
     // chat:restore-archive commands core.chat.archive; chat:mark-archive-read
     // and chat:mark-all-archives-read command core.chat.update.
@@ -780,6 +831,7 @@ describe('the lazy chat-persistence callers on a full flip', () => {
       invoke(IPC_CHANNELS.chatMarkArchiveRead, { ...req, chatId: 'chat-1' }),
     ).rejects.toThrow(refusal);
     expect(scopeRoute.flush).not.toHaveBeenCalled();
+    expect(flushDaemonChatScope).not.toHaveBeenCalled();
     expect(dispatchTrustedChatCommand).not.toHaveBeenCalled();
     expect(daemonPort.command).not.toHaveBeenCalled();
     expect(mockOptions).toEqual([]);
@@ -813,6 +865,167 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     expect(subscribe).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps outage notices local and forwards only the daemon stale event with the window closed', async () => {
+    mockOwnership.rows = fullFlip;
+    jest.mocked(registerIpcHandler).mockClear();
+    const invalidate = jest.mocked(invalidateSessionSnapshotOnDaemon);
+    invalidate.mockReset();
+    jest.mocked(readSessionSnapshotOnDaemon).mockClear();
+    const signal =
+      Promise.withResolvers<Awaited<ReturnType<typeof invalidate>>>();
+    invalidate.mockReturnValueOnce(signal.promise);
+    const pushes: string[] = [];
+    const stop = observeMissingWindowSends((channel) => {
+      pushes.push(channel);
+    });
+    jest.useFakeTimers();
+    try {
+      registerDesktopSessionSnapshotHandlers(() => null);
+      await expect(
+        invoke(IPC_CHANNELS.desktopSessionSnapshot, { noticesOnly: true }),
+      ).resolves.toMatchObject({ workspaces: [], chatSummaries: [] });
+      await expect(
+        invoke(IPC_CHANNELS.desktopSessionSnapshot, {
+          noticesOnly: true,
+          chats: {},
+        }),
+      ).rejects.toThrow();
+      expect(readSessionSnapshotOnDaemon).not.toHaveBeenCalled();
+      await invoke(IPC_CHANNELS.desktopSessionSnapshotInvalidate, {
+        revision: 99,
+      });
+      await invoke(IPC_CHANNELS.desktopSessionSnapshotInvalidate, {});
+      await jest.advanceTimersByTimeAsync(50);
+      expect(invalidate.mock.calls).toEqual([[]]);
+      expect(pushes).toEqual([]);
+      signal.resolve({ type: 'stale', revision: 1 });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(pushes).toEqual([IPC_CHANNELS.desktopSessionSnapshotStale]);
+      invalidate
+        .mockRejectedValueOnce(new Error('deadline'))
+        .mockRejectedValueOnce(new Error('deadline'))
+        .mockResolvedValueOnce({ type: 'stale', revision: 2 });
+      await invoke(IPC_CHANNELS.desktopSessionSnapshotInvalidate, {});
+      await jest.advanceTimersByTimeAsync(50);
+      await jest.advanceTimersByTimeAsync(250);
+      expect(invalidate).toHaveBeenCalledTimes(3);
+      expect(pushes).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(500);
+      expect(invalidate).toHaveBeenCalledTimes(4);
+      expect(pushes).toHaveLength(2);
+      invalidate.mockRejectedValueOnce(new Error('deadline'));
+      await invoke(IPC_CHANNELS.desktopSessionSnapshotInvalidate, {});
+      await jest.advanceTimersByTimeAsync(50);
+      disposeDesktopSessionSnapshotHandlers();
+      await jest.advanceTimersByTimeAsync(30000);
+      expect(invalidate).toHaveBeenCalledTimes(5);
+    } finally {
+      disposeDesktopSessionSnapshotHandlers();
+      stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it('restores host details only on matching daemon rows and keeps compact chats small', async () => {
+    const pair = { workspaceLocalId: 'repo', worktreeLocalId: 'tree' };
+    const summary = {
+      ...pair,
+      scope: 'worktree' as const,
+      localId: 'row',
+      chatId: 'chat',
+      title: 'Recent',
+      turnActive: true,
+      inputDelivery: [],
+      availableModels: [],
+    };
+    const input: Parameters<typeof relayDesktopSessionInputs>[0] = {
+      args: { includeChatSummaries: true, compactChats: true },
+      workspaces: [
+        {
+          localId: 'repo',
+          type: 'single-repo',
+          name: 'Repo',
+          rootPath: '/private/repo',
+        },
+      ],
+      worktrees: [
+        {
+          workspaceLocalId: 'repo',
+          localId: 'tree',
+          branch: 'main',
+          isStreaming: true,
+        },
+      ],
+      ...(await readSessionChats(
+        {
+          sidebarSnapshot: {
+            file: { version: 1, items: [] },
+            authority: 'ok',
+            indexAuthority: 'ok',
+            indexedWorkspaceIds: [],
+            indexedCoworkWorkspaceIds: [],
+            workspaceReads: new Map(),
+            storedFields: [],
+          },
+          workspaces: [],
+          worktrees: [],
+          includeStandalone: true,
+          includeChatSummaries: true,
+        },
+        () =>
+          Promise.resolve({
+            standaloneChats: [],
+            summaries: [{ target: pair, summaries: [summary] }],
+            activity: [{ ...pair, isStreaming: true }],
+          }),
+      )),
+    };
+    const read = jest.mocked(readSessionSnapshotOnDaemon);
+    read.mockImplementationOnce((request) => {
+      const relay = SessionSnapshotParamsSchema.parse(request);
+      expect(relay.workspaces[0]).not.toHaveProperty('rootPath');
+      expect(relay.chats.activity[0]).toMatchObject({
+        ...pair,
+        isStreaming: true,
+      });
+      const chats = relay.chats.summaries.flatMap(({ summaries }, batch) =>
+        summaries.map((chat, row) => ({ ...chat, batch, row })),
+      );
+      expect(chats[0]).not.toHaveProperty('availableModels');
+      expect(chats[0]).not.toHaveProperty('inputDelivery');
+      return Promise.resolve({
+        revision: 1,
+        compactChats: true,
+        workspaces: relay.workspaces.map((item, row) => ({ ...item, row })),
+        worktrees: [],
+        standaloneChats: [],
+        chatSummaries: chats,
+      });
+    });
+    const answer = await relayDesktopSessionInputs(input);
+    expect(answer.worktrees).toEqual([]);
+    expect(answer.workspaces[0]?.rootPath).toBe('/private/repo');
+    expect(answer.chatSummaries[0]).toMatchObject({
+      turnActive: true,
+      title: 'Recent',
+    });
+    expect(answer.chatSummaries[0]).not.toHaveProperty('availableModels');
+    expect(answer.chatSummaries[0]).not.toHaveProperty('inputDelivery');
+    read.mockResolvedValueOnce({
+      revision: 2,
+      compactChats: true,
+      workspaces: [
+        { row: 0, localId: 'other', name: 'Other', type: 'single-repo' },
+      ],
+      worktrees: [],
+      standaloneChats: [],
+      chatSummaries: [],
+    });
+    await expect(relayDesktopSessionInputs(input)).rejects.toThrow(
+      'Invalid session snapshot row',
+    );
+  });
+
   it("keeps main's own service while chats stay in process", async () => {
     const getState = jest
       .spyOn(ChatStateService.prototype, 'getState')
@@ -832,6 +1045,39 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     expect(daemonPort.getState).not.toHaveBeenCalled();
     expect(legacyStateQuery).not.toHaveBeenCalled();
     expect(scopeRoute.flush).not.toHaveBeenCalled();
+    expect(flushDaemonChatScope).not.toHaveBeenCalled();
+  });
+
+  it('answers a daemon-served summary plan review without main chat state (CAN-9908 I2p2)', async () => {
+    mockOwnership.rows = fullFlip;
+    const planTab = {
+      ...tab,
+      planMode: true,
+      pendingPlanExit: { source: 'claude' },
+      pendingPlanExitRequestId: 'request-1',
+      trackedPlanId: 'plan-1',
+      trackedPlanSource: 'claude',
+      trackedPlanReviewStatus: 'pending',
+      latestRevisionNumber: 2,
+    } as unknown as PersistedChatTab;
+    jest.mocked(readSessionChatScope).mockResolvedValueOnce({
+      tabsFile: { version: 1, tabs: [planTab], activeTabId: planTab.id },
+      daemon: { runtimeByChatId: {}, queue: [], turnByChatId: {} },
+    });
+    const { listWorktreeChatSummaries } = await import('../chat-service');
+
+    const summaries = await listWorktreeChatSummaries({
+      workspaceId: req.projectId,
+      worktreeId: req.worktreeId,
+    });
+
+    expect(summaries[0]?.planReview).toEqual({
+      source: 'claude',
+      requestId: 'request-1',
+      planId: 'plan-1',
+      revisionNumber: 2,
+    });
+    expect(mockOptions).toEqual([]);
   });
 });
 

@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { unlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFakeSecretProtection } from '../../../../platform/testing/fake-secret-protection';
 import type {
@@ -9,6 +16,7 @@ import type {
 } from '../../../../vault/contracts';
 import {
   openVaultReadRepository,
+  type LegacyDeletionJournal,
   type VaultReadRepository,
 } from '../read-repository';
 import {
@@ -49,6 +57,7 @@ import {
 } from '../../github-credential-authority';
 import {
   VAULT_FAMILY_CLEARED,
+  VAULT_FAMILY_OWNED_PUT_GENERATION,
   type VaultFamilyJournal,
 } from '../family-custody';
 import {
@@ -61,6 +70,18 @@ import {
 } from '../../user-environment-copy';
 import { encodeUserEnvironmentDocument } from '../../user-environment-document';
 import { vaultFamilySeedServed } from '../../family-seed-module';
+import type { McpServerSecretsDocument } from '../../mcp-server-secrets-document';
+import {
+  createMcpServerSecretsVault,
+  McpServerSecretsOverflowError,
+} from '../../mcp-server-secrets-store';
+import { registerModelGatewayCustodySuite } from './model-gateway-custody-suite';
+import { registerGatewayBrokerSuite } from '../../../model-broker/__tests__/gateway-broker-suite';
+import { registerGatewayRouteAuthoritySuite } from '../../../model-broker/__tests__/gateway-route-authority-suite';
+import {
+  createLegacyCredentialDeletion,
+  decodeLegacyDeletionRecord,
+} from '../../legacy-credential-deletion';
 
 // The shared V0 kit, unchanged, on the durable store (CAN-5448).
 runVaultRepositoryConformance({ describe, it }, createDurableVaultSubject);
@@ -1403,7 +1424,7 @@ describe('family custody journal (CF-0b)', () => {
     },
   );
 
-  // CAN-10292: the production Linear row, a journaled mirror (q-15 C′).
+  // CAN-10292: the historical Linear row, a journaled mirror (q-15 C′).
   it('converges the Linear mirror on its journal: written when absent, unchanged when fenced, refused when stale, and a fenced clear (q-6)', async () => {
     const row = LINEAR_TOKEN_FAMILY_ROW;
     expect(row).toMatchObject({
@@ -2203,15 +2224,12 @@ describe('family custody journal (CF-0b)', () => {
     }
   });
 
-  // CAN-10593 (L-3): the Linear key's owned row, reserved until L-3b. Its
-  // one write over the wire here is the seed, the fenced import of main's
-  // file; the owned save is L-3b's own instruction.
   it('owns the Linear key: the fenced import seed, presence, and a clear that stays cleared', async () => {
     const row = LINEAR_TOKEN_OWNED_FAMILY_ROW;
     // Only the fields this custody behaviour depends on.
     expect(row).toMatchObject({
       family: 'linear-token.owned',
-      state: 'reserved',
+      state: 'active',
       wire: { op: 'credential.set', kind: 'linear.apiToken' },
       custody: 'owned',
       seed: 'create-only',
@@ -2220,13 +2238,10 @@ describe('family custody journal (CF-0b)', () => {
     });
     expect(vaultFamilyJournalSlot(row)).toBe('linear-token.owned');
     expect(servedVaultFamilySeed(row)).toBe('create-only');
-    // Reserved: the mirror stays the kind's row, wherever it is declared.
-    expect(daemonVaultFamilyRowForKind('linear.apiToken')).toBe(
-      LINEAR_TOKEN_FAMILY_ROW,
-    );
+    expect(daemonVaultFamilyRowForKind('linear.apiToken')).toBe(row);
     expect(
       daemonVaultFamilyRowForKind('linear.apiToken', [
-        row,
+        { ...row, state: 'reserved' },
         LINEAR_TOKEN_FAMILY_ROW,
       ]),
     ).toBe(LINEAR_TOKEN_FAMILY_ROW);
@@ -2401,6 +2416,147 @@ describe('family custody journal (CF-0b)', () => {
     }
   });
 
+  // CAN-10688: the owned save is fenced to the owned-put sentinel, and only
+  // a seed's copy of one exact generation may delete the file it came from.
+  it('saves the owned Linear key under the owned-put sentinel alone, and counts only a seed copy of that generation as an import', async () => {
+    const row = LINEAR_TOKEN_OWNED_FAMILY_ROW;
+    const save = (target: Subject, secret: string): Promise<Mutation> =>
+      target.authority.set({
+        source: identity,
+        legacyGeneration: VAULT_FAMILY_OWNED_PUT_GENERATION,
+        material: Buffer.from(secret),
+      });
+    const importSource = (
+      authority: Subject['authority'],
+    ): authority is Subject['authority'] &
+      Pick<ReturnType<typeof createVaultFamilyAuthority>, 'importedFrom'> =>
+      'importedFrom' in authority &&
+      typeof authority.importedFrom === 'function';
+    const importedFrom = (
+      target: Subject,
+      legacyGeneration: string,
+    ): Promise<boolean> => {
+      const { authority } = target;
+      if (!importSource(authority)) throw new Error('No import source');
+      return authority.importedFrom(legacyGeneration);
+    };
+    // The sentinel is never a legacy file's SHA-256 generation.
+    expect(VAULT_FAMILY_OWNED_PUT_GENERATION).not.toMatch(/^[0-9a-f]{64}$/);
+    const saved = await subject(row);
+    try {
+      saved.legacy.current = null;
+      await expect(save(saved, 'owned one')).resolves.toEqual(committed);
+      const [entry] = await saved.reader.repository.list();
+      expect(saved.journal.read()).toMatchObject({
+        record: {
+          custody: 'owned',
+          by: 'set',
+          fence: {
+            pin: { ref: entry?.ref },
+            legacyGeneration: VAULT_FAMILY_OWNED_PUT_GENERATION,
+          },
+        },
+      });
+      // The same key twice is harmless.
+      await expect(save(saved, 'owned one')).resolves.toEqual(committed);
+      expect(await saved.stored()).toBe('owned one');
+      expect(await saved.reader.repository.list()).toHaveLength(1);
+      // A file appearing later neither replaces the save nor is its import.
+      saved.legacy.current = 'ciphertext one';
+      await expect(write(saved, 'legacy', true)).resolves.toEqual(unchanged);
+      expect(await saved.stored()).toBe('owned one');
+      for (const fenced of [
+        generation('ciphertext one'),
+        VAULT_FAMILY_OWNED_PUT_GENERATION,
+      ])
+        await expect(importedFrom(saved, fenced)).resolves.toBe(false);
+    } finally {
+      saved.dispose();
+    }
+    const imported = await subject(row);
+    try {
+      // The seed never takes the sentinel, with or without a file.
+      for (const file of [null, 'ciphertext one']) {
+        imported.legacy.current = file;
+        await expect(
+          imported.authority.importIfAbsent({
+            source: identity,
+            legacyGeneration: VAULT_FAMILY_OWNED_PUT_GENERATION,
+            material: Buffer.from('legacy'),
+          }),
+        ).resolves.toEqual(stale);
+      }
+      expect(await imported.reader.repository.list()).toEqual([]);
+      const one = generation('ciphertext one');
+      await expect(importedFrom(imported, one)).resolves.toBe(false);
+      await expect(write(imported, 'imported', true)).resolves.toEqual(
+        committed,
+      );
+      await expect(importedFrom(imported, one)).resolves.toBe(true);
+      for (const other of [generation('ciphertext two'), ''])
+        await expect(importedFrom(imported, other)).resolves.toBe(false);
+      // The seed's retry over its own import still counts.
+      await expect(write(imported, 'imported', true)).resolves.toEqual(
+        unchanged,
+      );
+      await expect(importedFrom(imported, one)).resolves.toBe(true);
+      // A later owned save or a clear is never an import.
+      await expect(save(imported, 'owned')).resolves.toEqual(committed);
+      await expect(importedFrom(imported, one)).resolves.toBe(false);
+      await expect(write(imported, 'imported', true)).resolves.toEqual(
+        unchanged,
+      );
+      await expect(importedFrom(imported, one)).resolves.toBe(false);
+      await expect(imported.authority.clear()).resolves.toEqual(committed);
+      await expect(importedFrom(imported, one)).resolves.toBe(false);
+    } finally {
+      imported.dispose();
+    }
+    // A clear of a seed's own copy ends its import.
+    const cleared = await subject(row);
+    try {
+      cleared.legacy.current = 'ciphertext one';
+      const one = generation('ciphertext one');
+      await expect(write(cleared, 'imported', true)).resolves.toEqual(
+        committed,
+      );
+      expect(await cleared.stored()).toBe('imported');
+      await expect(importedFrom(cleared, one)).resolves.toBe(true);
+      await expect(cleared.authority.clear()).resolves.toEqual(committed);
+      await expect(importedFrom(cleared, one)).resolves.toBe(false);
+      expect(await cleared.reader.repository.list()).toEqual([]);
+      expect(await cleared.stored()).toBeNull();
+    } finally {
+      cleared.dispose();
+    }
+    // Every other journaled row keeps its legacy fence: the sentinel is no
+    // generation for its set or seed.
+    for (const other of [
+      GITHUB_PAT_OWNED_FAMILY_ROW,
+      WORKFLOW_VAULT_KEYS_FAMILY_ROW,
+      LINEAR_TOKEN_FAMILY_ROW,
+    ]) {
+      const target = await subject(other);
+      try {
+        for (const file of [null, 'ciphertext one']) {
+          target.legacy.current = file;
+          const input = {
+            source: identity,
+            legacyGeneration: VAULT_FAMILY_OWNED_PUT_GENERATION,
+            material: Buffer.from('typed'),
+          };
+          await expect(target.authority.set(input)).resolves.toEqual(stale);
+          await expect(target.authority.importIfAbsent(input)).resolves.toEqual(
+            stale,
+          );
+        }
+        expect(await target.reader.repository.list()).toEqual([]);
+      } finally {
+        target.dispose();
+      }
+    }
+  });
+
   it('reads presence without the material: a mirror copy the file outran is absent, a locked vault unreadable', async () => {
     const mirror = await subject(LINEAR_TOKEN_FAMILY_ROW);
     try {
@@ -2433,40 +2589,513 @@ describe('family custody journal (CF-0b)', () => {
   });
 });
 
-// CAN-10581 (M-1a): the MCP server secrets row is reserved and inert. Even
-// listed by composition it mints no writer or journal, and no seed serves it.
-describe('reserved MCP server secrets family (CAN-10581)', () => {
-  it('mints no writer or journal and serves no seed', async () => {
+// CAN-10581: the MCP server secrets row is owned and active (M-1b), but only
+// the daemon's own selection mints its writer and journal, and no seed or
+// clear serves it. Its document store writes the whole document under the
+// owned-put generation, its journal committing with the put, and refuses a
+// document over the row's bound before the vault is touched.
+describe('MCP server secrets family (CAN-10581)', () => {
+  const identity = { brandId: 'canopy', build: 'development' };
+  const doc = (value: string): McpServerSecretsDocument => ({
+    version: 1,
+    servers: {
+      abc: {
+        'definition/headers/Authorization': {
+          value,
+          destination: '["http","https://mcp.example.test",null,null]',
+        },
+      },
+    },
+  });
+
+  it('mints its writer and journal only when composition selects it, and serves no seed', async () => {
     const row = MCP_SERVER_SECRETS_FAMILY_ROW;
     expect(row).toMatchObject({
       family: 'mcp-server',
-      state: 'reserved',
+      state: 'active',
       wire: { op: 'none' },
       custody: 'owned',
       seed: 'none',
+      clear: 'never',
       codec: 'document',
+      legacy: null,
+      selection: 'composition',
+      executionRead: 'debt',
+      maxBytes: 900_000,
       journalSlot: 'mcp-server',
     });
     expect(vaultFamilySeedServed(row)).toBe(false);
-    const dir = storeFolder();
+    expect(servedVaultFamilySeed(row)).toBeNull();
     const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+    const refused = { payload: { code: 'core.vault.entry.writerRefused' } };
+    const unselected = storeFolder();
+    const plain = createDaemonVault({
+      secureDataRoot: unselected.root,
+      platform: { os: 'darwin', secureFiles: unselected.secureFiles },
+      slots: kit.port,
+      // Another composition row's selection never selects it.
+      selectedFamilies: [WORKFLOW_VAULT_KEYS_FAMILY_ROW.family],
+    });
+    try {
+      await expect(plain.writer('mcp-server')).rejects.toMatchObject(refused);
+      await expect(plain.familyJournal('mcp-server')).rejects.toMatchObject(
+        refused,
+      );
+    } finally {
+      await plain.dispose();
+      unselected.remove();
+    }
+    const dir = storeFolder();
     const vault = createDaemonVault({
       secureDataRoot: dir.root,
       platform: { os: 'darwin', secureFiles: dir.secureFiles },
-      slots: kit.port,
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
       selectedFamilies: ['mcp-server'],
     });
     try {
-      await expect(vault.writer('mcp-server')).rejects.toMatchObject({
-        payload: { code: 'core.vault.entry.writerRefused' },
+      await expect(vault.writer('mcp-server')).resolves.toMatchObject({
+        family: 'mcp-server',
       });
-      await expect(vault.familyJournal('mcp-server')).rejects.toMatchObject({
-        payload: { code: 'core.vault.entry.writerRefused' },
+      await expect(vault.familyJournal('mcp-server')).resolves.toMatchObject({
+        family: 'mcp-server',
       });
-      expect(await (await vault.repository()).list()).toEqual([]);
+      // Once each, as every family.
+      await expect(vault.writer('mcp-server')).rejects.toBeDefined();
+      await expect(vault.familyJournal('mcp-server')).rejects.toBeDefined();
+      // Owned with no legacy file: never a legacy-deletion journal.
+      await expect(
+        vault.legacyDeletionJournal('mcp-server'),
+      ).rejects.toMatchObject(refused);
     } finally {
       await vault.dispose();
       dir.remove();
+    }
+  });
+
+  it('reads and replaces its one document through the owned custody, refusing an oversized one unwritten', async () => {
+    const dir = storeFolder();
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+      selectedFamilies: ['mcp-server'],
+    });
+    let journal: VaultFamilyJournal | undefined;
+    const store = createMcpServerSecretsVault({
+      row: MCP_SERVER_SECRETS_FAMILY_ROW,
+      identity,
+      repository: () => vault.repository(),
+      probeKeyIfDue: () => vault.probeKeyIfDue(),
+      writer: () => vault.writer('mcp-server'),
+      journal: async () => {
+        journal = await vault.familyJournal('mcp-server');
+        return journal;
+      },
+    });
+    const entries = async (): Promise<readonly string[]> =>
+      (await (await vault.repository()).list())
+        .filter((entry) => entry.family === 'mcp-server')
+        .map((entry) => entry.state);
+    try {
+      // Never written: no document, which is not a failure.
+      await expect(store.read()).resolves.toBeNull();
+      await store.write(doc('Bearer one'));
+      await expect(store.read()).resolves.toEqual(doc('Bearer one'));
+      await store.write(doc('Bearer two'));
+      await expect(store.read()).resolves.toEqual(doc('Bearer two'));
+      // One entry, replaced in place, its owned custody record bound by the
+      // daemon's own save.
+      expect(await entries()).toEqual(['available']);
+      const record = journal?.read();
+      expect(record).toMatchObject({
+        kind: 'read',
+        record: {
+          custody: 'owned',
+          by: 'set',
+          fence: { legacyGeneration: 'owned-put', source: identity },
+        },
+      });
+      // Over the row's bound: refused before any write, the copy kept.
+      const oversized: McpServerSecretsDocument = {
+        version: 1,
+        servers: {
+          abc: {
+            'definition/headers/Authorization': {
+              value: 'x'.repeat(MCP_SERVER_SECRETS_FAMILY_ROW.maxBytes),
+              destination: 'd',
+            },
+          },
+        },
+      };
+      await expect(store.write(oversized)).rejects.toBeInstanceOf(
+        McpServerSecretsOverflowError,
+      );
+      // Refused at the bound, never encoded whole: shared destinations hold
+      // 1 MB here, yet encode past V8's longest string, which a whole
+      // encoding would throw on instead.
+      const destination = 'd'.repeat(1_000_000);
+      const expanded: McpServerSecretsDocument = {
+        version: 1,
+        servers: {
+          abc: Object.fromEntries(
+            Array.from({ length: 1024 }, (_, index) => [
+              `config/c1/envVars/KEY_${index}`,
+              { value: 'v', destination },
+            ]),
+          ),
+        },
+      };
+      await expect(store.write(expanded)).rejects.toBeInstanceOf(
+        McpServerSecretsOverflowError,
+      );
+      await expect(store.read()).resolves.toEqual(doc('Bearer two'));
+    } finally {
+      await vault.dispose();
+      dir.remove();
+    }
+  });
+
+  it('fails a read and a write closed while the vault is unavailable', async () => {
+    const dir = storeFolder();
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: null,
+      selectedFamilies: ['mcp-server'],
+    });
+    const store = createMcpServerSecretsVault({
+      row: MCP_SERVER_SECRETS_FAMILY_ROW,
+      identity,
+      repository: () => vault.repository(),
+      probeKeyIfDue: () => vault.probeKeyIfDue(),
+      writer: () => vault.writer('mcp-server'),
+      journal: () => vault.familyJournal('mcp-server'),
+    });
+    try {
+      const read = await store.read().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(read).toBeInstanceOf(Error);
+      expect(String(read)).not.toContain('Bearer');
+      await expect(store.write(doc('Bearer one'))).rejects.toThrow(
+        'MCP server secrets could not be written.',
+      );
+    } finally {
+      await vault.dispose();
+      dir.remove();
+    }
+  });
+});
+
+// CAN-10597 (G-1): the gateway key custody over its two owned families.
+registerModelGatewayCustodySuite();
+registerGatewayBrokerSuite();
+registerGatewayRouteAuthoritySuite();
+// CAN-10610: an owned family's legacy files are deleted only when every
+// existing one still holds the generation its journal record names, through
+// authorized, submitted and completed (ADR 7), with a terminal `abandoned`.
+describe('legacy credential deletion (CAN-10610)', () => {
+  const generation = (value: string): string =>
+    createHash('sha256').update(value).digest('hex');
+  const ioError = (): Error => Object.assign(new Error('io'), { code: 'EIO' });
+
+  async function composed(): Promise<{
+    readonly dir: StoreFolder;
+    readonly vault: ReturnType<typeof createDaemonVault>;
+    readonly paths: readonly [string, string];
+    readonly journal: LegacyDeletionJournal;
+    record(): ReturnType<typeof decodeLegacyDeletionRecord> | null;
+  }> {
+    const dir = storeFolder();
+    // Its secure-storage file and its data-root one, in main's read order.
+    const paths = [
+      join(dir.root, 'linear-token.enc'),
+      join(dir.root, 'data', 'secure', 'linear-token.enc'),
+    ] as const;
+    mkdirSync(join(dir.root, 'data', 'secure'), { recursive: true });
+    const active: DaemonVaultFamilyRow = {
+      ...LINEAR_TOKEN_OWNED_FAMILY_ROW,
+      state: 'active',
+    };
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+      rows: [active],
+    });
+    const journal = await vault.legacyDeletionJournal('linear-token.owned');
+    return {
+      dir,
+      vault,
+      paths,
+      journal,
+      record() {
+        const stored = journal.readStored();
+        return stored === null ? null : decodeLegacyDeletionRecord(stored);
+      },
+    };
+  }
+
+  it('issues its journal once, only for an active owned row, in a slot no family uses', async () => {
+    const dir = storeFolder();
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+      rows: [
+        { ...LINEAR_TOKEN_OWNED_FAMILY_ROW, state: 'reserved' },
+        LINEAR_TOKEN_FAMILY_ROW,
+        { ...MCP_SERVER_SECRETS_FAMILY_ROW, state: 'active' },
+      ],
+    });
+    const refused = { payload: { code: 'core.vault.entry.writerRefused' } };
+    try {
+      // Reserved, active mirror, and active owned without a legacy file.
+      for (const family of [
+        'linear-token.owned',
+        'linear-token',
+        'mcp-server',
+      ] as const)
+        await expect(vault.legacyDeletionJournal(family)).rejects.toMatchObject(
+          refused,
+        );
+    } finally {
+      await vault.dispose();
+      dir.remove();
+    }
+    const target = await composed();
+    try {
+      expect(target.journal.slot).toBe('linear-token.owned-deletion');
+      await expect(
+        target.vault.legacyDeletionJournal('linear-token.owned'),
+      ).rejects.toMatchObject(refused);
+      // The family's custody journal keeps its own slot.
+      await expect(
+        target.vault.familyJournal('linear-token.owned'),
+      ).resolves.toMatchObject({ family: 'linear-token.owned' });
+    } finally {
+      await target.vault.dispose();
+      target.dir.remove();
+    }
+  });
+
+  it('deletes every path only when every existing one matches, and journals each step', async () => {
+    const target = await composed();
+    const [first, second] = target.paths;
+    try {
+      const deletion = createLegacyCredentialDeletion({
+        journal: () => Promise.resolve(target.journal),
+        // Equal paths count once.
+        paths: [first, second, join(second, '..', 'linear-token.enc')],
+        syncDirectory: (directory) =>
+          target.dir.secureFiles.syncDirectory(directory),
+      });
+      const flushedBefore = target.dir.secureFiles.synced.length;
+      await expect(deletion.remove({ kind: 'supersede' })).resolves.toEqual({
+        kind: 'absent',
+      });
+      expect(target.journal.readStored()).toBeNull();
+      // An import whose first existing file moved deletes nothing.
+      writeFileSync(first, 'one');
+      writeFileSync(second, 'two');
+      await expect(
+        deletion.remove({ kind: 'import', generation: generation('two') }),
+      ).resolves.toEqual({ kind: 'changed' });
+      expect(target.journal.readStored()).toBeNull();
+      // The later file is a shadow: its own hash is checked, not the import's.
+      const done = await deletion.remove({
+        kind: 'import',
+        generation: generation('one'),
+      });
+      expect(done).toMatchObject({
+        kind: 'completed',
+        generation: generation('one'),
+      });
+      expect(existsSync(first) || existsSync(second)).toBe(false);
+      expect(target.record()).toEqual({
+        version: 1,
+        id: done.kind === 'completed' ? done.operationId : null,
+        trigger: 'import',
+        phase: 'completed',
+        completionId: done.kind === 'completed' ? done.completionId : null,
+        pathsDigest: generation(JSON.stringify([first, second])),
+        generations: [generation('one'), generation('two')],
+      });
+      // Only the deletion flushed, each affected folder once.
+      expect(target.dir.secureFiles.synced.slice(flushedBefore).sort()).toEqual(
+        [target.dir.root, join(target.dir.root, 'data', 'secure')],
+      );
+      // The second file rewritten after its hash: nothing is deleted.
+      writeFileSync(first, 'three');
+      writeFileSync(second, 'four');
+      let reads = 0;
+      const raced = createLegacyCredentialDeletion({
+        journal: () => Promise.resolve(target.journal),
+        paths: target.paths,
+        syncDirectory: () => Promise.resolve('flushed'),
+        readFile: (path) => {
+          if (path === second && ++reads === 2) writeFileSync(second, 'five');
+          return Promise.resolve(readFileSync(path));
+        },
+      });
+      await expect(raced.remove({ kind: 'supersede' })).resolves.toEqual({
+        kind: 'changed',
+      });
+      expect(readFileSync(first, 'utf8')).toBe('three');
+      expect(readFileSync(second, 'utf8')).toBe('five');
+      expect(target.record()?.phase).toBe('abandoned');
+    } finally {
+      await target.vault.dispose();
+      target.dir.remove();
+    }
+  });
+
+  it('reconciles once: an interrupted deletion finishes, and a path rewritten since is kept', async () => {
+    const target = await composed();
+    const [first, second] = target.paths;
+    try {
+      const crashed = (): ReturnType<typeof createLegacyCredentialDeletion> =>
+        createLegacyCredentialDeletion({
+          journal: () => Promise.resolve(target.journal),
+          paths: target.paths,
+          syncDirectory: () => Promise.resolve('flushed'),
+          unlink: () => Promise.reject(ioError()),
+        });
+      const reconciler = (): ReturnType<
+        typeof createLegacyCredentialDeletion
+      > =>
+        createLegacyCredentialDeletion({
+          journal: () => Promise.resolve(target.journal),
+          paths: target.paths,
+          syncDirectory: () => Promise.resolve('flushed'),
+        });
+      writeFileSync(first, 'one');
+      writeFileSync(second, 'two');
+      await expect(crashed().remove({ kind: 'supersede' })).resolves.toEqual({
+        kind: 'outcome_unknown',
+      });
+      expect(target.record()?.phase).toBe('submitted');
+      const startup = reconciler();
+      const reconciled = startup.reconcile();
+      expect(startup.reconcile()).toBe(reconciled);
+      await expect(reconciled).resolves.toMatchObject({ kind: 'completed' });
+      expect(existsSync(first) || existsSync(second)).toBe(false);
+      await expect(reconciler().reconcile()).resolves.toBeNull();
+      // Rewritten after submission: the matching file goes, the new one stays.
+      writeFileSync(first, 'three');
+      writeFileSync(second, 'four');
+      await crashed().remove({ kind: 'supersede' });
+      writeFileSync(first, 'saved');
+      await expect(reconciler().reconcile()).resolves.toEqual({
+        kind: 'changed',
+      });
+      expect(readFileSync(first, 'utf8')).toBe('saved');
+      expect(existsSync(second)).toBe(false);
+      expect(target.record()?.phase).toBe('abandoned');
+    } finally {
+      await target.vault.dispose();
+      target.dir.remove();
+    }
+  });
+
+  it('keeps a submitted deletion through a read error, and abandons one whose paths changed', async () => {
+    const target = await composed();
+    const [first, second] = target.paths;
+    try {
+      const helper = (
+        paths: readonly string[],
+        seams: Pick<
+          Parameters<typeof createLegacyCredentialDeletion>[0],
+          'readFile' | 'unlink'
+        > = {},
+      ): ReturnType<typeof createLegacyCredentialDeletion> =>
+        createLegacyCredentialDeletion({
+          journal: () => Promise.resolve(target.journal),
+          paths,
+          syncDirectory: () => Promise.resolve('flushed'),
+          ...seams,
+        });
+      // The primary goes, then the shadow's unlink fails.
+      writeFileSync(first, 'one');
+      writeFileSync(second, 'two');
+      await expect(
+        helper(target.paths, {
+          unlink: (path) =>
+            path === second ? Promise.reject(ioError()) : unlink(path),
+        }).remove({ kind: 'supersede' }),
+      ).resolves.toEqual({ kind: 'outcome_unknown' });
+      expect(existsSync(first)).toBe(false);
+      // A transient read error leaves it `submitted` for a later startup.
+      await expect(
+        helper(target.paths, {
+          readFile: () => Promise.reject(ioError()),
+        }).reconcile(),
+      ).resolves.toEqual({ kind: 'outcome_unknown' });
+      expect(target.record()?.phase).toBe('submitted');
+      await expect(helper(target.paths).reconcile()).resolves.toMatchObject({
+        kind: 'completed',
+      });
+      expect(existsSync(second)).toBe(false);
+      // A moved data root pairs another file with the recorded hash.
+      const moved = join(target.dir.root, 'moved', 'linear-token.enc');
+      mkdirSync(dirname(moved), { recursive: true });
+      writeFileSync(first, 'three');
+      writeFileSync(second, 'four');
+      writeFileSync(moved, 'four');
+      await helper(target.paths, {
+        unlink: () => Promise.reject(ioError()),
+      }).remove({ kind: 'supersede' });
+      await expect(helper([first, moved]).reconcile()).resolves.toEqual({
+        kind: 'changed',
+      });
+      expect(target.record()?.phase).toBe('abandoned');
+      for (const path of [first, second, moved])
+        expect(existsSync(path)).toBe(true);
+    } finally {
+      await target.vault.dispose();
+      target.dir.remove();
+    }
+  });
+
+  it('reports a resumed deletion as outcome_unknown when the journal turns unreadable after its unlinks', async () => {
+    const target = await composed();
+    const [first, second] = target.paths;
+    try {
+      writeFileSync(first, 'one');
+      writeFileSync(second, 'two');
+      await createLegacyCredentialDeletion({
+        journal: () => Promise.resolve(target.journal),
+        paths: target.paths,
+        syncDirectory: () => Promise.resolve('flushed'),
+        unlink: () => Promise.reject(ioError()),
+      }).remove({ kind: 'supersede' });
+      expect(target.record()?.phase).toBe('submitted');
+      // The completion write fails, and every later read fails with it.
+      let broken = false;
+      const flaky: LegacyDeletionJournal = {
+        slot: target.journal.slot,
+        readStored: () => {
+          if (broken) throw ioError();
+          return target.journal.readStored();
+        },
+        write: () => {
+          broken = true;
+          throw ioError();
+        },
+      };
+      await expect(
+        createLegacyCredentialDeletion({
+          journal: () => Promise.resolve(flaky),
+          paths: target.paths,
+          syncDirectory: () => Promise.resolve('flushed'),
+        }).remove({ kind: 'supersede' }),
+      ).resolves.toEqual({ kind: 'outcome_unknown' });
+      expect(existsSync(first) || existsSync(second)).toBe(false);
+      expect(target.record()?.phase).toBe('submitted');
+    } finally {
+      await target.vault.dispose();
+      target.dir.remove();
     }
   });
 });

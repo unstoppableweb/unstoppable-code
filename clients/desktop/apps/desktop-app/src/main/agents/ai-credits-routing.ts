@@ -1,4 +1,5 @@
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
+import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import {
   MODEL_LIBRARY_PROTOCOL_HEADER,
   MODEL_LIBRARY_PROTOCOL_VERSION,
@@ -1938,7 +1939,16 @@ async function resolveRoutingOverride(
   });
   if (!context || !context.creditsEligible) {
     if (gatewayOnly) {
-      throw new Error(buildAiCreditsRequiredError(BRAND.displayName));
+      const message = buildAiCreditsRequiredError(BRAND.displayName);
+      // CAN-5727: a settled empty balance is a credits refusal a schedule
+      // holds on; a failed or inconclusive read is an ordinary failure.
+      if (context !== null && context.creditsEligibilityKnown)
+        throw new PipelineCreditsRefusalError(message, {
+          billing_owner: attribution.workOwner
+            ? serializeWorkspaceContext(attribution.workOwner)
+            : '',
+        });
+      throw new Error(message);
     }
     return null;
   }

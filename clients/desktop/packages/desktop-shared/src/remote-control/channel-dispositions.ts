@@ -877,6 +877,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     fileReadPreview: 'tunnel',
     fileReadContent: 'tunnel',
     fileReadDocumentBytes: 'tunnel',
+    // A paired phone's file downloads, one byte range at a time over
+    // `worker.filesystem.documentBytes.read`. The local renderer never calls it.
+    fileReadRange: 'tunnel',
     fileSaveContent: 'tunnel',
     modelRegistryGet: 'tunnel',
     providerUsageLimitsGet: 'tunnel',
@@ -1234,6 +1237,14 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botApprovalsList: 'blocked',
     botApprovalsAnswer: 'blocked',
     botApprovalsChanged: 'blocked',
+    // A Bot's Work panel on this computer, with the person's changes; the web
+    // reads the record through bots:work:read and changes nothing.
+    botWorkList: 'blocked',
+    botWorkApply: 'blocked',
+    // A local Bot chat's Open shows the panel in this computer's own main
+    // window.
+    botWorkOpenPanel: 'blocked',
+    botWorkPanelOpen: 'local',
     // CAN-7400: the visible Bots, read as the controller's own principal
     // with only the Bots read grant.
     botsList: 'tunnel',
@@ -1252,6 +1263,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // prompt, run message or inputs. Browsers only (`controller-profile.ts`);
     // main serves only the bridge.
     botsSchedulesRead: 'tunnel',
+    // Bot work: a Bot's work record for web Remote Control's read-only Work
+    // panel. Browsers only (`controller-profile.ts`); main serves only the
+    // bridge.
+    botWorkRead: 'tunnel',
     // CAN-9847: the controlled computer's agents' Slack interest terms are
     // that computer's, as is the block list a removal writes.
     slackInterestListTerms: 'tunnel',
@@ -1295,6 +1310,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // CAN-10030: fixing sends Bot instruction lines to this computer's
     // helper model; only this computer's own windows reach it.
     botsShareFixLines: 'blocked',
+    // CAN-10625: describing a typed job sends it to this computer's helper
+    // model; only this computer's own windows reach it.
+    botsSuggestJob: 'blocked',
     // CAN-9527: adding a shared Bot writes a Bot and installs plugins.
     botsShareInspectImport: 'blocked',
     botsShareImport: 'blocked',
@@ -1416,6 +1434,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // computer's own main window.
     appAdvisorOpenWorkflowDraft: 'blocked',
     appAdvisorWorkflowDraftOpen: 'local',
+    // CAN-10626: a local Bot proposal card opens the New Bot setup in this
+    // computer's own main window.
+    appAdvisorOpenNewBotSetup: 'blocked',
+    appAdvisorNewBotSetupOpen: 'local',
     appAdvisorOpenTurnFile: 'tunnel',
     appAdvisorTurnFileClosed: 'tunnel',
     appAdvisorWatchersList: 'tunnel',

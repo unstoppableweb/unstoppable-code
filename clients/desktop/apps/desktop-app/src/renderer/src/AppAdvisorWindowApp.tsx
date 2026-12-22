@@ -114,6 +114,9 @@ import {
   makeWorktreePanelKey,
 } from '@/stores/panelLayoutStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
+import { loadChatMessageListModule } from '@/components/chat/chatMessageListChunk';
+import { applyAppAdvisorBodyLayout } from '@/lib/appAdvisorBodyLayout';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
@@ -133,6 +136,8 @@ import {
 } from '@canopy/ui-shared';
 import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -140,6 +145,7 @@ import {
   useState,
   type JSX,
 } from 'react';
+import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 
 // The Orchestrator page lands on the Orchestrator's Primary chat only while
 // main lists one and it is in its scope (BOTS-20 slice 2). Both reads stay in
@@ -150,6 +156,26 @@ installOrchestratorPrimaryReads({
   readChatTabIds: async (scope): Promise<readonly string[]> =>
     (await window.api.chat.getState(scope)).tabsFile.tabs.map((tab) => tab.id),
 });
+
+const CloudConnectGate = lazy(() =>
+  import('@/components/shared/CloudConnectGate').then((m) => ({
+    default: m.CloudConnectGate,
+  })),
+);
+
+/**
+ * The window's shared log-in gate, as the main window mounts it (CAN-10689):
+ * a log-in asked for here (a Bot's Linear trigger, sharing, AI Credits) opens
+ * the same dialog. Loaded only once something asks.
+ */
+function CloudConnectGateHost(): JSX.Element | null {
+  const asked = useCloudConnectGateStore((s) => s.pending !== null);
+  return asked ? (
+    <Suspense fallback={null}>
+      <CloudConnectGate />
+    </Suspense>
+  ) : null;
+}
 
 const staleChatCatchUpHost: StaleChatCatchUpHost = {
   current: getChatInterest,
@@ -203,15 +229,15 @@ export function AppAdvisorWindowApp(): JSX.Element {
 
   // Floating (early access), the page sits in a transparent view and the
   // panel rounds its own corners, so nothing behind it may paint.
-  const floating = useAppAdvisorStore((s) => s.layout === 'floating');
+  const layout = useAppAdvisorStore((s) => s.layout);
+  const floating = layout === 'floating';
   // Docked in the main window's content area, the page draws only its panel
   // cards; the window material around them is the main window's.
-  const docked = useAppAdvisorStore((s) => s.layout === 'docked');
+  const docked = layout === 'docked';
   // Before paint, so no frame shows the body's background behind the panel.
   useLayoutEffect(() => {
-    document.body.toggleAttribute('data-app-advisor-floating', floating);
-    document.body.toggleAttribute('data-app-advisor-docked', docked);
-  }, [floating, docked]);
+    applyAppAdvisorBodyLayout(layout);
+  }, [layout]);
   const notificationPlacement = useInAppNotificationPlacement();
 
   // Keep the App Advisor renderer's chat-store slices updated from the same
@@ -704,6 +730,12 @@ export function AppAdvisorWindowApp(): JSX.Element {
         // dedupes truly empty entries) or an existing entry an automation
         // targeted. The pre-assigned chat id is preserved so follow-up UI
         // state can link to it.
+        // The transcript list is code-split: load it first, as Home's first
+        // send does, so the chat paints the prompt, not a loading spinner.
+        // A failed load is recorded, and the chat falls back to loading it.
+        await loadChatMessageListModule().catch((error: unknown): void => {
+          reportClientAppError(error);
+        });
         await useStandaloneChatStore.getState().createWorkEntryChatWithMessage({
           chatId: command.chatId,
           entryId: command.entryId,
@@ -808,6 +840,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
         </div>
         <ResumeQueueModal />
         <DesktopProviderSignInHost />
+        <CloudConnectGateHost />
         {/* Files and visuals share from here; skills, plugins and pipelines
           need the main window's inventory and editors. */}
         <ChatShareHost hostWindow="orchestrator" />

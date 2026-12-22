@@ -1,3 +1,4 @@
+import { registerWorktreeDiscardRouteSuite } from './daemon-worktree-discard-route-suite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants as fsConstants, openSync } from 'node:fs';
@@ -4537,3 +4538,5 @@ describe('Window saves and file-tree creates (CAN-9912)', () => {
     30_000,
   );
 });
+
+registerWorktreeDiscardRouteSuite();

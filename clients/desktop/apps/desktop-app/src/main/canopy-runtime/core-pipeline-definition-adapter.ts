@@ -35,7 +35,7 @@ type OwnerMetadataRead = 'core.pipeline.definition.metadata.read';
 /**
  * Main's `core.pipeline.definition.*` handlers. Main never serves the
  * owner's metadata read (CAN-9910 O3a): the daemon does, to main's owner
- * session, and main's own reads stay local until O3a-R sends them there.
+ * session, which main uses for standalone metadata reads (O3a-R).
  */
 export type DesktopPipelineDefinitionHandlers = Omit<
   CorePipelineDefinitionHandlers,

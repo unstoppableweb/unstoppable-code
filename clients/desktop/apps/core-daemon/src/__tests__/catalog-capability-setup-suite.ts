@@ -8,15 +8,30 @@
  *
  * Run by apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-route-telemetry.test.ts.
  */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import type { OrganizationWorkspaceReader } from '../organization-layer';
+import { join } from 'node:path';
 import {
   createCanopyDispatcher,
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime';
 import {
+  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   CoreRuntimeInitializeParamsSchema,
   CoreRuntimeInitializeResultSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import { DEFAULT_PREFERENCES } from '@canopy/core-runtime/node/preferences/domain/defaults';
+import type {
+  DaemonWorkspaceContextHeld,
+  DaemonWorkspaceContextStore,
+} from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import {
+  installedItemSetStatusHandlers,
+  type InstalledItemIntentDocument,
+} from '../installed-item-status';
 import {
   createDaemonCatalogMcpCurated,
   DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT,
@@ -173,7 +188,9 @@ function requestUrl(input: Parameters<typeof fetch>[0]): string {
 }
 
 /** The daemon module over a fake hosted web core (CAN-9911 #13586 shape). */
-export function createCapabilitySetupHarness(): CapabilitySetupHarness {
+export function createCapabilitySetupHarness(
+  dataRoot = '/data',
+): CapabilitySetupHarness {
   const forwarded: Forwarded[] = [];
   const relayed = [...CAPABILITY_SETUP_READS, ...CAPABILITY_SETUP_WRITES];
   const results = new Map<string, unknown>(
@@ -284,10 +301,45 @@ export function createCapabilitySetupHarness(): CapabilitySetupHarness {
     });
   };
 
+  const organizationWorkspace: OrganizationWorkspaceReader = () =>
+    Promise.resolve<Awaited<ReturnType<OrganizationWorkspaceReader>>>({
+      scope: {
+        kind: 'org-project',
+        organizationId: ORG,
+        orgProjectId: PROJECT,
+      },
+      overlay: (global, snapshot) =>
+        Promise.resolve({
+          selections: {
+            ...global,
+            collectionIds: snapshot ? [snapshot.accountId] : [],
+          },
+        }),
+    });
   const curated = createDaemonCatalogMcpCurated({
-    dataRoot: '/data',
-    // Only removal reads use secure files; the relays never do.
-    secureFiles: {} as never,
+    dataRoot,
+    organizationWorkspace,
+    installedItemPreferences: () =>
+      Promise.resolve({
+        authority: 'ok',
+        preferences: {
+          disabledInstalledItems: ['["v1","plugin","alias","lint"]'],
+          pendingInstalledItemUninstalls: [
+            {
+              target: { kind: 'collection', collectionId: 'dead' },
+              refs: [],
+              context: { kind: 'personal' },
+            },
+          ],
+        },
+      }),
+    secureFiles: {
+      permissionModel: 'posix-mode',
+      permissions: () =>
+        Promise.reject(new Error('unexpected permission change')),
+      rename: () => Promise.reject(new Error('unexpected secure rename')),
+      syncDirectory: () => Promise.resolve('flushed'),
+    },
     cloud: {
       baseUrl: 'https://cloud.example.test',
       wellKnownNamespace: 'canopy',
@@ -376,6 +428,348 @@ export function registerCatalogCapabilitySetupSuite(): void {
     beforeEach(() => {
       harness = createCapabilitySetupHarness();
       harness.setCredentials({ apiKey: 'csk-org', accountId: ACCOUNT });
+    });
+
+    it('answers installed item status from daemon intent, scoped selections and inventory facts', async () => {
+      const op = 'core.catalog.installedItems.listStatus';
+      const plugin = {
+        kind: 'plugin',
+        marketplaceId: 'store',
+        pluginName: 'lint',
+      };
+      const device = {
+        kind: 'mcp-config',
+        serverId: 'abc',
+        configId: 'primary',
+      };
+      const account = { kind: 'account-mcp', connectionId: 'login' };
+      const collection = { kind: 'collection', collectionId: 'cab' };
+      const facts = {
+        context: { kind: 'personal' },
+        marketplaces: [{ id: 'store', name: 'alias' }],
+        deviceServerIds: ['abc', 'def'],
+        records: [
+          {
+            ref: plugin,
+            enabled: true,
+            removable: true,
+            claudeInstalled: true,
+          },
+          { ref: collection, enabled: true, removable: true },
+          { ref: device, enabled: true, removable: true },
+          {
+            ref: account,
+            enabled: true,
+            removable: true,
+            account: {
+              kind: 'CURATED',
+              serverKey: 'abc',
+              configId: 'primary',
+              status: 'CONNECTED',
+            },
+          },
+        ],
+        selections: {
+          collectionIds: ['cab'],
+          pluginRefs: [{ marketplaceId: 'alias', pluginName: 'lint' }],
+          skillRefs: [],
+          mcpServerRefs: [{ serverId: 'abc', configId: 'primary' }],
+        },
+      };
+      await expect(query(op, facts)).resolves.toMatchObject({
+        items: [
+          {
+            target: plugin,
+            status: 'disabled',
+            notices: [
+              { code: 'provider_pending', provider: 'claude' },
+              { code: 'session_recreation_required' },
+            ],
+          },
+          { target: collection, status: 'active' },
+          { target: device, status: 'active', removable: false },
+          { target: account, status: 'available' },
+          {
+            target: { kind: 'mcp-server', serverId: 'abc' },
+            status: 'active',
+            configurations: [device],
+          },
+          {
+            target: { kind: 'mcp-server', serverId: 'def' },
+            status: null,
+            configurations: [],
+          },
+          {
+            target: { kind: 'collection', collectionId: 'dead' },
+            status: null,
+            notices: [{ code: 'partial_removal' }],
+          },
+        ],
+      });
+      for (const [, caller] of NOT_PEER)
+        await expect(query(op, facts, caller)).rejects.toMatchObject({
+          payload: { kind: 'permission_denied' },
+        });
+      await expect(
+        query(op, {
+          ...facts,
+          records: [{ ...facts.records[0], marketplacePath: '/private' }],
+        }),
+      ).rejects.toBeDefined();
+      await expect(
+        query(op, {
+          ...facts,
+          context: null,
+          deviceServerIds: [],
+          records: [facts.records[3]],
+        }),
+      ).resolves.toMatchObject({
+        items: [{ target: account, status: 'active' }],
+      });
+    });
+
+    it('commits a set-status intent only under its scope fence and unchanged document', async () => {
+      const op = 'core.catalog.installedItems.setStatus';
+      // Composed with no preference document: fails closed, nothing written.
+      const fence = {
+        accountId: ACCOUNT,
+        instanceId: 'core-1',
+        accountEpoch: 4,
+        revision: 9,
+        context: { kind: 'personal' },
+      };
+      const target = { kind: 'collection', collectionId: 'cab' };
+      const change = {
+        target,
+        status: 'disabled',
+        scopeFence: fence,
+        expected: { disabledInstalledItems: [] },
+        next: { disabledInstalledItems: ['["v1","collection","cab"]'] },
+      };
+      await expect(
+        harness.dispatcher.instruction(op, change, { caller: PEER }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.catalog.installedItems.unavailable',
+        },
+      });
+      for (const [, caller] of NOT_PEER)
+        await expect(
+          harness.dispatcher.instruction(op, change, { caller }),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+
+      let stored: PreferencesData = {
+        ...DEFAULT_PREFERENCES,
+        disabledInstalledItems: ['other'],
+      };
+      let writes = 0;
+      const held: DaemonWorkspaceContextHeld = {
+        snapshot: {
+          accountEpoch: 4,
+          revision: 9,
+          organizations: [],
+        } as unknown as DaemonWorkspaceContextHeld['snapshot'],
+        instanceId: 'core-1',
+        accountId: ACCOUNT,
+        organizationProjectsAvailable: true,
+      };
+      let current = held;
+      const document: InstalledItemIntentDocument = {
+        readTyped: () =>
+          Promise.resolve({ authority: 'ok', preferences: stored }),
+        updateTyped: (updater): Promise<void> => {
+          const patch = updater(stored);
+          if (patch) {
+            writes += 1;
+            stored = { ...stored, ...patch };
+          }
+          return Promise.resolve();
+        },
+      };
+      const workspaceContext: Pick<DaemonWorkspaceContextStore, 'hold'> = {
+        hold: <T>(
+          work: (held: DaemonWorkspaceContextHeld) => Promise<T>,
+        ): Promise<T> => work(current),
+      };
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          streams: {},
+          instructions: installedItemSetStatusHandlers({
+            preferences: () => document,
+            workspaceContext,
+          }),
+        },
+      }) as unknown as RelayDispatcher;
+      const send = (params: unknown): Promise<unknown> =>
+        dispatcher.instruction(op, params, { caller: PEER });
+
+      // The caller read a stale document: answered with the core's intent.
+      await expect(send(change)).resolves.toMatchObject({
+        outcome: 'conflict',
+        current: { disabledInstalledItems: ['other'] },
+      });
+      expect(writes).toBe(0);
+      const rebased = {
+        ...change,
+        expected: { disabledInstalledItems: ['other'] },
+        next: {
+          disabledInstalledItems: ['other', '["v1","collection","cab"]'],
+        },
+      };
+      // A moved scope (another revision, a restarted core, scoping turned
+      // off) refuses before any write.
+      for (const moved of [
+        { ...held, snapshot: { ...held.snapshot, revision: 10 } },
+        { ...held, instanceId: 'core-2' },
+        { ...held, organizationProjectsAvailable: false },
+      ]) {
+        current = moved;
+        await expect(send(rebased)).rejects.toMatchObject({
+          payload: { code: 'core.catalog.installedItems.scopeChanged' },
+        });
+      }
+      expect(writes).toBe(0);
+      current = held;
+      await expect(send(rebased)).resolves.toEqual({ outcome: 'committed' });
+      expect(writes).toBe(1);
+      expect(stored.disabledInstalledItems).toEqual([
+        'other',
+        '["v1","collection","cab"]',
+      ]);
+      // Only the three intent fields are accepted from the peer.
+      await expect(
+        send({ ...rebased, next: { telemetrySharing: true } }),
+      ).rejects.toBeDefined();
+      expect(writes).toBe(1);
+    });
+
+    it('binds organization setup to custody and refuses an unproven reader', async () => {
+      const scope = { organizationId: ORG, projectId: PROJECT };
+      const op = 'core.catalog.organizationLayer.fetch';
+      await expect(query(op, scope, PEER, 'other')).rejects.toBeDefined();
+      await expect(query(op, scope, NOT_PEER[0][1])).rejects.toBeDefined();
+      expect(harness.fetches()).toBe(0);
+      await expect(query(op, scope)).resolves.toMatchObject({
+        kind: 'ok',
+        setupRevision: 5,
+        defaultsRevision: 3,
+      });
+      await expect(
+        query(op, { ...scope, projectId: null }),
+      ).resolves.toMatchObject({
+        kind: 'ok',
+        setupRevision: null,
+        defaultsRevision: 3,
+      });
+      expect(harness.forwarded.map((call) => call.method)).toEqual([
+        'core.catalog.projectSetup.get',
+        'core.catalog.organizationDefaults.get',
+      ]);
+    });
+
+    it('serializes competing publications and verifies project access before projecting the installed layer', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'organization-layer-'));
+      try {
+        harness = createCapabilitySetupHarness(root);
+        harness.setCredentials({ apiKey: 'csk-org', accountId: ACCOUNT });
+        const read = 'core.catalog.organizationLayer.receipts';
+        const first = await query(read, {});
+        if (!first || typeof first !== 'object' || !('revision' in first))
+          throw new Error('receipt revision missing');
+        const publish = (): Promise<unknown> =>
+          harness.dispatcher.instruction(
+            'core.catalog.organizationLayer.publish',
+            {
+              revision: first.revision,
+              receipts: {
+                version: 1,
+                snapshots: [
+                  {
+                    scope: { organizationId: ORG, projectId: PROJECT },
+                    accountId: ACCOUNT,
+                    setupRevision: 5,
+                    defaultsRevision: 3,
+                    fetchedAt: 1,
+                    items: [],
+                  },
+                ],
+              },
+            },
+            { caller: PEER },
+          );
+        await expect(publish()).resolves.toHaveProperty('revision');
+        await expect(publish()).rejects.toMatchObject({
+          payload: { kind: 'conflict' },
+        });
+        const workspaceId = 'workspace-a';
+        const scope = await query('core.catalog.connectorScope.get', {
+          workspaceId,
+        });
+        const filtered = { forWorkspace: { workspaceId, scope } };
+        await expect(query(read, filtered)).resolves.toMatchObject({
+          receipts: { snapshots: [{ accountId: ACCOUNT }] },
+        });
+        await expect(
+          query(read, filtered, PEER, 'other'),
+        ).resolves.toMatchObject({
+          receipts: { snapshots: [] },
+        });
+        await expect(query(read, {}, NOT_PEER[0][1])).rejects.toMatchObject({
+          payload: { kind: 'permission_denied' },
+        });
+        const params = {
+          workspaceId,
+          scope,
+          global: { collectionIds: [], pluginRefs: [], skillRefs: [] },
+        };
+        const op = 'core.catalog.organizationLayer.overlay';
+        await expect(
+          query(op, { ...params, scope: { kind: 'personal' } }),
+        ).resolves.toBeNull();
+        await expect(query(op, params, PEER, 'other')).rejects.toBeDefined();
+        await expect(query(op, params)).resolves.toMatchObject({
+          selections: { collectionIds: [ACCOUNT] },
+        });
+        await expect(query(op, params)).resolves.toMatchObject({
+          selections: { collectionIds: [ACCOUNT] },
+        });
+        expect(harness.forwarded).toHaveLength(1);
+        harness = createCapabilitySetupHarness(root);
+        harness.setCredentials({ apiKey: 'csk-org', accountId: ACCOUNT });
+        await expect(query(read, {})).resolves.toMatchObject({
+          receipts: { snapshots: [{ accountId: ACCOUNT }] },
+        });
+        harness.setResult('core.catalog.projectSetup.get', {
+          ...PROJECT_SETUP,
+          organizationId: 'wrong-owner',
+        });
+        await expect(query(op, params)).rejects.toBeDefined();
+        harness.setReply({
+          kind: 'error',
+          data: {
+            kind: 'permission_denied',
+            message: 'Refused.',
+            retry: { kind: 'never' },
+          },
+        });
+        await expect(
+          query('core.catalog.organizationLayer.fetch', {
+            organizationId: ORG,
+            projectId: PROJECT,
+          }),
+        ).resolves.toEqual({ kind: 'refused' });
+        await expect(query(op, params)).resolves.toBeNull();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     });
 
     it.each(CAPABILITY_SETUP_READS)(

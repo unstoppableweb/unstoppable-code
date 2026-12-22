@@ -58,6 +58,12 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     'core.bots.monitors.start': bounded(
       'Creates or reuses one monitor record and returns.',
     ),
+    'core.catalog.collection.package.install': exempt(
+      "Downloads and verifies the shared Collection's capability package and materializes its skills inside the call.",
+    ),
+    'core.catalog.collection.sharedUpdate.apply': exempt(
+      'Downloads the live shared Collection, installs its package, skills and plugins, and saves the Collection inside the call.',
+    ),
     'core.catalog.entry.import': exempt(
       'Analyzes, uploads and installs the entry inside the call.',
     ),
@@ -115,6 +121,9 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     'core.catalog.skill.install': exempt(
       'Downloads and installs every selected skill before it returns.',
     ),
+    'core.catalog.skill.package.install': exempt(
+      'Verifies and publishes the skill package and its dependencies before returning.',
+    ),
     'core.catalog.source.refresh': bounded(
       'Records a durable operation and returns; the refresh runs in the background.',
     ),
@@ -156,6 +165,9 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     ),
     'core.integration.cloudAccount.signIn.start': exempt(
       'Waits for the person to finish browser sign-in.',
+    ),
+    'core.integration.cloudAccount.signIn.step': bounded(
+      'One sign-in request and, for a code, its exchange, each under a deadline.',
     ),
     'core.managedDelegation.message': bounded(
       'Posts or queues the follow-up and returns; never waits for the run.',
@@ -237,6 +249,9 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
       'Runs git worktree setup, a full checkout, before it answers.',
     ),
     'worker.agent.helper.run': exempt('Waits for the whole helper model call.'),
+    'worker.agent.provider.antigravityRuntime.discoverModels': exempt(
+      'Spawns a disposable Antigravity ACP session and probes per-model thinking levels within a 60s deadline.',
+    ),
     'worker.agent.provider.antigravityRuntime.install': exempt(
       'Waits until the runtime archive is downloaded and verified.',
     ),

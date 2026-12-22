@@ -1,10 +1,22 @@
 import { join } from 'node:path';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
+  CORE_WORK_ENTRY_AUTO_DELETE_GRANTS,
+  CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
+  CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS,
   type CanopyErrorKind,
+  type CoreWorkEntryAutoDeleteArm,
+  type CoreWorkEntryAutoDeleteRecordMergeAndArmParams,
+  type CoreWorkEntryAutoDeleteRecordMergeAndArmResult,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  defineRuntimeModule,
+  type RuntimeModule,
+} from '../../kernel/runtime-profile-graph';
+import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import { CanopyOperationError } from '../../runtime/errors';
+import type { CanopyHandlerContext } from '../../runtime/types';
 import { isRecord } from '../type-guards';
 import * as C from './auto-delete-codecs';
 import * as F from './auto-delete-fs';
@@ -36,6 +48,14 @@ export type AutoDeleteStoreDeps = F.AutoDeleteFsDeps & {
   readonly nowMs?: () => number;
   readonly nowIso?: () => string;
 };
+/** The daemon module's deps: the store's plus the lease registry touch. */
+export type WorkEntryAutoDeleteStoreDeps = AutoDeleteStoreDeps & {
+  /**
+   * Touches a lease in the daemon's registry so an expired admitting lease
+   * ends immediately before rename. Absent outside the daemon.
+   */
+  readonly touchLease?: (leaseId: string) => void;
+};
 export type AutoDeleteSetParams =
   | (Req & { mode: 'replace-workspace'; arms: readonly Arm[] })
   | (Tgt & { mode: 'upsert'; arm: Arm });
@@ -55,7 +75,16 @@ export interface WorkEntryAutoDeleteStore {
   disarm(p: Tgt, e?: End): Promise<DR>;
   resolveBranch(p: RP, e?: End): Promise<AutoDeleteResolveBranchResult>;
   cancel(p: { readonly requestId: string }): { readonly cancelled: boolean };
+  getArchiveOnMerge(e?: End): Promise<F.HandledMergeRecords | null>;
+  setArchiveOnMerge(
+    since: string,
+    handled: readonly string[],
+    e?: End,
+  ): Promise<F.HandledMergeRecords>;
+  recordMergeAndArm(p: RMP, e?: End): Promise<RMR>;
 }
+type RMP = CoreWorkEntryAutoDeleteRecordMergeAndArmParams;
+type RMR = CoreWorkEntryAutoDeleteRecordMergeAndArmResult;
 const err = (k: CanopyErrorKind, m: string, c?: Code, x?: unknown): Err =>
   new CanopyOperationError(
     { kind: k, ...(c && { code: c }), message: m, retry: { kind: 'never' } },
@@ -131,7 +160,12 @@ export function createWorkEntryAutoDeleteStore(
       await deps.guardBotStorage(w, [armP(w)]);
     } catch (x) {
       if (x instanceof CanopyOperationError) throw x;
-      throw err('failed_precondition', 'Bot down.', E.botStorageUnavailable, x);
+      throw err(
+        'failed_precondition',
+        'Bot storage is unavailable.',
+        E.botStorageUnavailable,
+        x,
+      );
     }
   };
   const rdJ = async (f: string): Promise<unknown> => {
@@ -158,13 +192,27 @@ export function createWorkEntryAutoDeleteStore(
     }
     return { arms: [...arms.values()], preserved: pr };
   };
-  const rdArch = async (): Promise<F.HandledMergeRecords | null> => {
+  const rdArch = async (
+    oversizeAsAbsent = false,
+  ): Promise<F.HandledMergeRecords | null> => {
     const v = await rdJ(archP);
     if (v === null) return null;
     if (isRecord(v) && v.version === 1 && Array.isArray(v.handled)) {
       const { handled, since } = v;
-      if (handled.length > F.AUTO_DELETE_MAX_HANDLED_MERGES)
-        throw err('failed_precondition', 'Merge cap.', E.handledMergeLimit);
+      // A file over the handled cap (only an external or legacy writer makes
+      // one) never loses keys: mutations refuse with the handled-merge limit,
+      // while `archiveOnMerge.get` reads it as absent so the caller restarts
+      // with a fresh cutoff (a truncated list under the old cutoff could
+      // re-arm a merge the user already disarmed) instead of failing every
+      // refresh.
+      if (handled.length > F.AUTO_DELETE_MAX_HANDLED_MERGES) {
+        if (!oversizeAsAbsent)
+          throw err('failed_precondition', 'Merge cap.', E.handledMergeLimit);
+        deps.warn(
+          `Archive on merge records exceeded ${F.AUTO_DELETE_MAX_HANDLED_MERGES} entries; restarting with a fresh cutoff`,
+        );
+        return null;
+      }
       const badK = handled.some(
         (k) => typeof k === 'string' && (!k.length || k.length > MK),
       );
@@ -219,8 +267,10 @@ export function createWorkEntryAutoDeleteStore(
               await wj(archP, pl.records, eff);
               done = true;
               // After the archive commit the companion arms write ignores
-              // caller cancel and deadline (they are not lease loss) and only
-              // stops when the lease check fails, which reports outcomeUnknown.
+              // caller cancel and deadline, and the lease touch keeps the lease
+              // without stopping it, so the write runs to completion; the
+              // daemon is the sole serialized writer. A failure reports
+              // outcomeUnknown below.
               e2 = eff.checkLease ? { checkLease: eff.checkLease } : {};
             }
           }
@@ -318,5 +368,254 @@ export function createWorkEntryAutoDeleteStore(
       live.get(rid)?.abort();
       return { cancelled: had };
     },
+    getArchiveOnMerge: (end = {}) => enq(end, () => rdArch(true)),
+    setArchiveOnMerge: (since, handled, end = {}) => {
+      req(isUtc(since, 64), 'Cutoff must be UTC ISO.');
+      req(!handled.some((k) => !k.trim() || k.length > MK), 'Bad key.');
+      if (handled.length > F.AUTO_DELETE_MAX_HANDLED_MERGES)
+        throw err('failed_precondition', 'Merge cap.', E.handledMergeLimit);
+      const records = { version: 1 as const, since, handled: [...handled] };
+      return enq(end, async () => {
+        await wj(archP, records, end);
+        return records;
+      });
+    },
+    // One Settings -> Git "Archive on merge" decision. The arm is durably
+    // installed before its handled key (a repeat after a failed key write
+    // finds the arm and records the key), and disarm or replacement records a
+    // `mergedHead` arm's key before removing it, so neither undoes the decision.
+    recordMergeAndArm: async (p, end = {}) => {
+      const { workspaceId: w, targetId: t, mergeKey: k } = p;
+      const a = p.arm === undefined ? undefined : clean(p.arm);
+      if (
+        !isId(w) ||
+        !C.isValidAutoDeleteMergeKeyForTarget(w, t, k, a) ||
+        (a !== undefined && deriveUtcMergedArmKey(w, a) !== k)
+      )
+        throw err(
+          'invalid_argument',
+          "The merge key must name the workspace, target, createdAt, and the arm's merged head.",
+        );
+      return enq(end, async () => {
+        if (a) await guard(w);
+        act(end);
+        const current = await rdArch();
+        const head = a && C.mergedHeadOf(a);
+        const holds = (arms: readonly Arm[]): boolean =>
+          arms.some((r) => r.targetId === t && C.mergedHeadOf(r) === head);
+        if (current?.handled.includes(k))
+          return {
+            status: 'already-handled',
+            armed: a !== undefined && holds((await rdArms(w)).arms),
+          };
+        const nowIso = deps.nowIso?.();
+        req(nowIso === undefined || isUtc(nowIso, 64), 'Bad nowIso.');
+        // Plan first so a full handled list refuses before the arm is written.
+        const pl = plan({
+          current,
+          addKeys: [k],
+          dropHandled: p.dropHandled,
+          fallbackSince: p.since,
+          nowIso,
+        });
+        let armed = false;
+        let armWritten = false;
+        if (a) {
+          const { arms: ex, preserved: pr } = await rdArms(w);
+          const prior = ex.find((r) => r.targetId === t);
+          const leg = pr.get(t);
+          if (holds(ex)) armed = true;
+          // A chat's own arm stays, including a legacy one kept over the wire
+          // bounds: its owner decides.
+          else if (
+            (!prior || C.mergedHeadOf(prior)) &&
+            leg?.armedBy === undefined
+          ) {
+            const m = C.mergeWithPreserved(
+              [...ex.filter((r) => r.targetId !== t), a],
+              pr,
+              t,
+            );
+            req(m.length <= MAX, 'Arm cap.');
+            await wj(armP(w), { version: VER, arms: m }, end, 2);
+            armed = true;
+            armWritten = true;
+          }
+        }
+        // The caller's signal still carries lease revocation: a lost lease
+        // aborts before the key write, and `markDispatched` from the arm write
+        // lets the dispatcher report outcomeUnknown. Any other key write
+        // failure after the arm committed is reported as outcomeUnknown too,
+        // so the caller never reads a definite failure for an installed arm.
+        if (pl.kind === 'write') {
+          try {
+            await wj(archP, pl.records, end);
+          } catch (x) {
+            // Cancel and deadline keep their kind: after `markDispatched` the
+            // dispatcher already reports them as outcomeUnknown.
+            const interrupted =
+              x instanceof CanopyOperationError &&
+              (x.payload.kind === 'cancelled' ||
+                x.payload.kind === 'deadline_exceeded');
+            if (!armWritten || interrupted) throw x;
+            throw err('unavailable', 'Outcome unknown.', OU, x);
+          }
+        }
+        return { status: 'recorded', armed };
+      });
+    },
   };
+}
+function admitPeer(
+  context: CanopyHandlerContext,
+  grant: (typeof CORE_WORK_ENTRY_AUTO_DELETE_GRANTS)[keyof typeof CORE_WORK_ENTRY_AUTO_DELETE_GRANTS],
+): void {
+  if (
+    !isDesktopPeerCaller(context.caller) ||
+    !context.caller.grants.includes(grant)
+  )
+    throw err(
+      'permission_denied',
+      'Only the launching desktop reads or updates work entry auto-delete state.',
+      E.callerRefused,
+    );
+}
+function endOf(
+  context: CanopyHandlerContext,
+  touchLease: WorkEntryAutoDeleteStoreDeps['touchLease'],
+): End {
+  const { lease } = context;
+  return {
+    signal: context.signal,
+    ...(context.metadata.deadlineAt !== undefined && {
+      deadlineAt: context.metadata.deadlineAt,
+    }),
+    ...(lease !== undefined &&
+      touchLease !== undefined && {
+        checkLease: (): void => touchLease(lease.leaseId),
+      }),
+    ...(context.markDispatched !== undefined && {
+      markDispatched: context.markDispatched,
+    }),
+  };
+}
+/**
+ * The wire copy of a stored arm: the store keeps readonly arrays, while the
+ * protocol result schemas describe plain arrays, so each array is copied.
+ */
+function wireArm(arm: Arm): CoreWorkEntryAutoDeleteArm {
+  const {
+    forceBranchPins: pins,
+    branchConfirmation: confirm,
+    unmergedBranches: unmerged,
+    ...rest
+  } = arm;
+  return {
+    ...rest,
+    ...(pins && { forceBranchPins: pins.map((pin) => ({ ...pin })) }),
+    ...(confirm && {
+      branchConfirmation: confirm.map((pin) => ({ ...pin })),
+    }),
+    ...(unmerged && { unmergedBranches: [...unmerged] }),
+  };
+}
+function wireResolveBranch(
+  result: AutoDeleteResolveBranchResult,
+):
+  | { status: 'disarmed'; previousArm: CoreWorkEntryAutoDeleteArm | null }
+  | { status: 'resolved'; arm: CoreWorkEntryAutoDeleteArm }
+  | { status: 'confirmation-changed'; legacyReset: boolean }
+  | { status: 'noop' } {
+  switch (result.status) {
+    case 'disarmed':
+      return {
+        status: 'disarmed',
+        previousArm: result.previousArm && wireArm(result.previousArm),
+      };
+    case 'resolved':
+      return { status: 'resolved', arm: wireArm(result.arm) };
+    case 'confirmation-changed':
+      return {
+        status: 'confirmation-changed',
+        legacyReset: result.legacyReset,
+      };
+    case 'noop':
+      return { status: 'noop' };
+  }
+}
+/** `core.workEntry.autoDelete.*` over one data root (CAN-9905). */
+export function createCoreWorkEntryAutoDeleteModule(
+  deps: WorkEntryAutoDeleteStoreDeps,
+): RuntimeModule {
+  const store = createWorkEntryAutoDeleteStore(deps);
+  const G = CORE_WORK_ENTRY_AUTO_DELETE_GRANTS;
+  const at = (c: CanopyHandlerContext, g: (typeof G)[keyof typeof G]): End => {
+    admitPeer(c, g);
+    return endOf(c, deps.touchLease);
+  };
+  return defineRuntimeModule({
+    name: 'core.workEntry.autoDelete',
+    plane: 'core',
+    definitions: {
+      queries: CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS,
+      instructions: CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: {
+        'core.workEntry.autoDelete.list': async (
+          p,
+          c: CanopyHandlerContext,
+        ) => {
+          const listed = await store.list(p, at(c, G.read));
+          return { ...listed, arms: listed.arms.map(wireArm) };
+        },
+        'core.workEntry.autoDelete.archiveOnMerge.get': async (
+          _p,
+          c: CanopyHandlerContext,
+        ) => ({ records: await store.getArchiveOnMerge(at(c, G.read)) }),
+      },
+      instructions: {
+        'core.workEntry.autoDelete.set': async (
+          p,
+          c: CanopyHandlerContext,
+        ) => ({
+          arms: (await store.set(p, at(c, G.write))).arms.map(wireArm),
+        }),
+        'core.workEntry.autoDelete.disarm': async (
+          p,
+          c: CanopyHandlerContext,
+        ) => {
+          const done = await store.disarm(p, at(c, G.write));
+          return {
+            disarmed: done.disarmed,
+            previousArm: done.previousArm && wireArm(done.previousArm),
+          };
+        },
+        'core.workEntry.autoDelete.resolveBranch': async (
+          p,
+          c: CanopyHandlerContext,
+        ) => wireResolveBranch(await store.resolveBranch(p, at(c, G.write))),
+        'core.workEntry.autoDelete.archiveOnMerge.set': async (
+          p,
+          c: CanopyHandlerContext,
+        ) => ({
+          records: await store.setArchiveOnMerge(
+            p.since,
+            p.handled,
+            at(c, G.write),
+          ),
+        }),
+        'core.workEntry.autoDelete.recordMergeAndArm': (
+          p,
+          c: CanopyHandlerContext,
+        ) => store.recordMergeAndArm(p, at(c, G.write)),
+        'core.workEntry.autoDelete.cancel': (p, c: CanopyHandlerContext) => {
+          admitPeer(c, G.write);
+          return store.cancel(p);
+        },
+      },
+      streams: {},
+    },
+  });
 }

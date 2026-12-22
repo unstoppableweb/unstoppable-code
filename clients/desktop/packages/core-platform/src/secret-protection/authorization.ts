@@ -13,7 +13,7 @@ import {
   rmdirSync,
   unlinkSync,
   writeFileSync,
-  type Stats,
+  type BigIntStats,
 } from 'node:fs';
 import {
   dirname,
@@ -69,11 +69,14 @@ export interface NativeArtifactAuthorizer {
   reap(): Promise<void>;
 }
 
-function sameNode(left: Stats, right: Stats): boolean {
+// Bigint stats: an NTFS file ID is 64 bits, so a Number `ino` can round two
+// files to one, and NTFS gives a same-name successor the old creation time
+// (CAN-10704).
+function sameNode(left: BigIntStats, right: BigIntStats): boolean {
   return (
     left.dev === right.dev &&
     left.ino === right.ino &&
-    left.birthtimeMs === right.birthtimeMs
+    left.birthtimeNs === right.birthtimeNs
   );
 }
 
@@ -97,14 +100,14 @@ function canonicalDirectory(directory: string): void {
 function capture(
   path: string,
   maximum: number,
-): { bytes: Buffer; identity: Stats } {
-  const before = lstatSync(path);
+): { bytes: Buffer; identity: BigIntStats } {
+  const before = lstatSync(path, { bigint: true });
   if (
     !before.isFile() ||
     before.isSymbolicLink() ||
-    before.nlink !== 1 ||
-    before.size < 1 ||
-    before.size > maximum
+    Number(before.nlink) !== 1 ||
+    Number(before.size) < 1 ||
+    Number(before.size) > maximum
   )
     throw new Error('Native artifact is not a bounded regular file.');
   const fd = openSync(
@@ -114,15 +117,15 @@ function capture(
       (constants.O_NONBLOCK ?? 0),
   );
   try {
-    const opened = fstatSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
     if (
       !opened.isFile() ||
-      opened.nlink !== 1 ||
+      Number(opened.nlink) !== 1 ||
       !sameNode(before, opened) ||
       opened.size !== before.size
     )
       throw new Error('Native artifact changed.');
-    const bytes = Buffer.alloc(opened.size);
+    const bytes = Buffer.alloc(Number(opened.size));
     let offset = 0;
     while (offset < bytes.length) {
       const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
@@ -130,17 +133,17 @@ function capture(
       offset += count;
     }
     const extra = Buffer.alloc(1);
-    const after = fstatSync(fd);
-    const current = lstatSync(path);
+    const after = fstatSync(fd, { bigint: true });
+    const current = lstatSync(path, { bigint: true });
     if (
       readSync(fd, extra, 0, 1, offset) !== 0 ||
       !sameNode(opened, current) ||
-      current.nlink !== 1 ||
-      after.nlink !== 1 ||
+      Number(current.nlink) !== 1 ||
+      Number(after.nlink) !== 1 ||
       !sameNode(opened, after) ||
       after.size !== opened.size ||
-      after.mtimeMs !== opened.mtimeMs ||
-      after.ctimeMs !== opened.ctimeMs
+      after.mtimeNs !== opened.mtimeNs ||
+      after.ctimeNs !== opened.ctimeNs
     )
       throw new Error('Native artifact changed.');
     return { bytes, identity: after };
@@ -159,7 +162,7 @@ function verify(bytes: Buffer, catalog: NativeArtifactCatalog): void {
     throw new Error('Native artifact does not match the compiled catalog.');
 }
 
-function exclusiveWrite(path: string, bytes: Uint8Array): Stats {
+function exclusiveWrite(path: string, bytes: Uint8Array): BigIntStats {
   const fd = openSync(
     path,
     constants.O_WRONLY |
@@ -171,7 +174,7 @@ function exclusiveWrite(path: string, bytes: Uint8Array): Stats {
   try {
     writeFileSync(fd, bytes);
     fsyncSync(fd);
-    return fstatSync(fd);
+    return fstatSync(fd, { bigint: true });
   } finally {
     closeSync(fd);
   }
@@ -229,10 +232,10 @@ export function createNativeArtifactAuthorizer(
   let retired = false;
   let mapped = false;
   let runDirectory: string | undefined;
-  let ownedDirectory: Stats | undefined;
-  let ownedFile: Stats | undefined;
+  let ownedDirectory: BigIntStats | undefined;
+  let ownedFile: BigIntStats | undefined;
   let ownerBytes: Buffer | undefined;
-  let ownedOwnerFile: Stats | undefined;
+  let ownedOwnerFile: BigIntStats | undefined;
 
   async function privateNode(
     path: string,
@@ -277,13 +280,13 @@ export function createNativeArtifactAuthorizer(
       throw new Error('Native snapshot ownership unavailable.');
     canonicalDirectory(root);
     canonicalDirectory(runDirectory);
-    if (!sameNode(lstatSync(runDirectory), ownedDirectory))
+    if (!sameNode(lstatSync(runDirectory, { bigint: true }), ownedDirectory))
       throw new Error('Native snapshot directory changed.');
   }
   function removeOwned(): void {
     if (!runDirectory || !ownedDirectory || !ownerBytes) return;
     canonicalDirectory(root);
-    const current = lstatSync(runDirectory);
+    const current = lstatSync(runDirectory, { bigint: true });
     if (
       !sameNode(current, ownedDirectory) ||
       !current.isDirectory() ||
@@ -301,7 +304,7 @@ export function createNativeArtifactAuthorizer(
       return;
     const path = join(runDirectory, NATIVE_VAULT_FILE);
     if (ownedFile) {
-      if (!sameNode(lstatSync(path), ownedFile)) return;
+      if (!sameNode(lstatSync(path, { bigint: true }), ownedFile)) return;
       unlinkSync(path);
     } else if (readdirSync(runDirectory).includes(NATIVE_VAULT_FILE)) return;
     unlinkSync(join(runDirectory, OWNER_FILE));
@@ -340,7 +343,7 @@ export function createNativeArtifactAuthorizer(
       const run = randomUUID();
       runDirectory = join(root, run);
       mkdirSync(runDirectory, { mode: 0o700 });
-      ownedDirectory = lstatSync(runDirectory);
+      ownedDirectory = lstatSync(runDirectory, { bigint: true });
       await privateNode(runDirectory, 'directory');
       const owner: SnapshotOwner = {
         schema: 1,
@@ -389,15 +392,15 @@ export function createNativeArtifactAuthorizer(
           if (
             !runDirectory ||
             !ownedDirectory ||
-            !sameNode(lstatSync(runDirectory), ownedDirectory)
+            !sameNode(lstatSync(runDirectory, { bigint: true }), ownedDirectory)
           )
             return undefined;
           const current = capture(snapshot, member.byteLength);
           if (!sameNode(current.identity, sealed.identity)) return undefined;
           if (
             process.platform !== 'win32' &&
-            ((current.identity.mode & 0o7777) !== 0o600 ||
-              current.identity.uid !== process.getuid?.() ||
+            ((Number(current.identity.mode) & 0o7777) !== 0o600 ||
+              Number(current.identity.uid) !== process.getuid?.() ||
               (lstatSync(runDirectory).mode & 0o7777) !== 0o700 ||
               (lstatSync(root).mode & 0o7777) !== 0o700 ||
               (lstatSync(options.canonicalDataRoot).mode & 0o022) !== 0)
@@ -452,7 +455,7 @@ export function createNativeArtifactAuthorizer(
         try {
           canonicalDirectory(directory);
           await privateNode(directory, 'directory');
-          const identity = lstatSync(directory);
+          const identity = lstatSync(directory, { bigint: true });
           const names = readdirSync(directory).sort();
           if (
             JSON.stringify(names) !==
@@ -479,7 +482,7 @@ export function createNativeArtifactAuthorizer(
             snapshot.bytes.length !== parsed.byteLength ||
             createHash('sha256').update(snapshot.bytes).digest('hex') !==
               parsed.sha256 ||
-            !sameNode(lstatSync(directory), identity) ||
+            !sameNode(lstatSync(directory, { bigint: true }), identity) ||
             !capture(join(directory, OWNER_FILE), 4096).bytes.equals(
               owner.bytes,
             )

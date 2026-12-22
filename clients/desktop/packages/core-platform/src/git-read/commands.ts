@@ -735,7 +735,7 @@ function reviewReadOptions(
   read: GitReviewFingerprintRead,
   environment: GitReadEnvironment,
 ): Pick<GitReadPlan, 'maxBuffer' | 'env' | 'killMode'> {
-  return read.kind === 'review-patch'
+  return read.kind === 'review-patch' || read.kind === 'split-patch'
     ? {
         maxBuffer: REVIEW_PATCH_MAX_BYTES,
         env: reviewPatchEnvironment(environment),

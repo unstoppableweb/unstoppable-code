@@ -283,6 +283,20 @@ function unreadableFileError(): CanopyOperationError {
   });
 }
 
+/**
+ * A read of a file that exists but can't be read (or isn't a version-1 Agent
+ * list): unavailable and retried, never answered as an empty list, so a
+ * caller never reads a stored Agent as missing (CAN-9909).
+ */
+function unreadableFileReadError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'core.agentDefinitions.unavailable',
+    message: 'agent-models.json could not be read.',
+    retry: { kind: 'same_request', delayMs: 1_000 },
+  });
+}
+
 function notFoundError(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'not_found',
@@ -846,8 +860,8 @@ export interface AgentModelsWriteOptions {
 }
 
 /**
- * The one write routine every agent-models.json writer uses (core-daemon's
- * store, Electron main's remaining writers, win32's in-process store). Call
+ * The one write routine agent-models.json's writer uses (core-daemon's
+ * store, its only writer on every platform since CAN-9909). Call
  * it only while holding {@link withAgentModelsLock}, after reading the rows
  * with the same lock held. It:
  * - refuses when the current file can't be read (never writes over it);
@@ -941,8 +955,8 @@ export function createAgentDefinitionsStore(
   options: AgentDefinitionsStoreOptions,
 ): AgentDefinitionsStore {
   const filePath = join(options.dataRoot, AGENT_MODELS_FILE_NAME);
-  // CAN-3166: serialize each write through the in-process queue AND the cross-process
-  // file lock shared with the in-process Windows compatibility store.
+  // CAN-3166: serialize each write through the in-process queue AND the
+  // cross-process file lock (CAN-9909: this store is the file's only writer).
   const serializeWrite = <T>(action: () => Promise<T>): Promise<T> =>
     serializeForPath(filePath, () => withAgentModelsLock(filePath, action));
   const normalizeSelections =
@@ -1033,10 +1047,9 @@ export function createAgentDefinitionsStore(
   async function readAgentsFile(
     resourceContextEnabled = false,
   ): Promise<CoreAgentDefinition[]> {
-    return normalizeEntries(
-      (await readRawAgentEntries()) ?? [],
-      resourceContextEnabled,
-    );
+    const entries = await readRawAgentEntries();
+    if (entries === null) throw unreadableFileReadError();
+    return normalizeEntries(entries, resourceContextEnabled);
   }
 
   /** Ids of stored rows a write read but could not show, per read. */
@@ -1998,9 +2011,10 @@ async function releaseLock(lockPath: string, token: string): Promise<void> {
 }
 
 /**
- * Cross-process write lock for agent-models.json. Both the core-daemon's store
- * and Electron main's agent-model-store call this around every read-modify-write
- * on the same file, so the two writers never interleave (CAN-3166 security fix).
+ * Cross-process write lock for agent-models.json. core-daemon's store calls
+ * this around every read-modify-write (CAN-3166 security fix); since CAN-9909
+ * it is the file's only writer, and the lock still keeps a second daemon
+ * instance over the same root, or a crashed holder, from interleaving.
  *
  * The lock file is `<filePath>.lock`; `open` with the exclusive-create flag is
  * the atomic guard. The file holds a per-acquisition token, so a holder only
@@ -2263,34 +2277,5 @@ export async function evaluateSharedAgentImportReadiness(
     matchedRefs: params.matchedRefs ?? [],
     unmatchedRefs: params.unmatchedRefs ?? [],
     requirements: readiness?.requirements ?? [],
-  };
-}
-
-/** `AgentDefinitionsStore` plus the two readiness evaluation reads. */
-export interface AgentDefinitionsLocalStore extends AgentDefinitionsStore {
-  importReadiness(
-    params: CoreAgentDefinitionsImportReadinessParams,
-  ): Promise<CoreAgentDefinitionsImportReadinessResult>;
-  publicImportReadiness(
-    params: CoreAgentDefinitionsPublicImportReadinessParams,
-  ): Promise<CoreAgentDefinitionsPublicImportReadinessResult>;
-}
-
-export function createAgentDefinitionsLocalStore(
-  options: AgentDefinitionsStoreOptions & {
-    readonly os?: PlatformOperatingSystem | null;
-  },
-): AgentDefinitionsLocalStore {
-  const store = createAgentDefinitionsStore(options);
-  const probe =
-    options.os !== undefined && options.os !== null
-      ? createDefaultProbeRequirement(options.os)
-      : defaultProbeRequirement;
-  return {
-    ...store,
-    importReadiness: (params) =>
-      evaluateSharedAgentImportReadiness(params, probe),
-    publicImportReadiness: (params) =>
-      evaluatePublicAgentImportReadiness(params, probe),
   };
 }

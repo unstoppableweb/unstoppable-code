@@ -10,6 +10,11 @@ interface BotsListFocusState {
    */
   readonly archiveBotId: string | null;
   readonly requestArchive: (botId: string | null) => void;
+  /**
+   * Counts the requests to show a Bot (a focus or an Archive), so the list
+   * answers each one, even a repeat for the Bot it already marks.
+   */
+  readonly focusRequest: number;
 }
 
 /**
@@ -19,7 +24,16 @@ interface BotsListFocusState {
  */
 export const useBotsListFocusStore = create<BotsListFocusState>((set) => ({
   focusBotId: null,
-  focus: (botId): void => set({ focusBotId: botId }),
+  focus: (botId): void =>
+    set((state) => ({
+      focusBotId: botId,
+      focusRequest: state.focusRequest + (botId === null ? 0 : 1),
+    })),
   archiveBotId: null,
-  requestArchive: (botId): void => set({ archiveBotId: botId }),
+  requestArchive: (botId): void =>
+    set((state) => ({
+      archiveBotId: botId,
+      focusRequest: state.focusRequest + (botId === null ? 0 : 1),
+    })),
+  focusRequest: 0,
 }));
