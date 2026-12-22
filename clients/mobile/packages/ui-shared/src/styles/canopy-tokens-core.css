@@ -1934,6 +1934,22 @@ body {
   display: none;
 }
 
+/* Only the menu body knows the final row order. A divider at the start of
+ * a nested group can separate it from rows outside that group. */
+:is(
+    [role='menu'],
+    [role='listbox'],
+    .canopy-floating-menu,
+    [data-floating-menu-scroll-viewport] > [data-overlay-scroll-content]
+  )
+  > [data-menu-divider] {
+  &:not(:not([hidden], .hidden, [data-menu-divider]) ~ *),
+  &:not(:has(~ :not([hidden], .hidden, [data-menu-divider]))),
+  &:not([hidden], .hidden) + [data-menu-divider] {
+    display: none;
+  }
+}
+
 .canopy-floating-menu-content {
   width: max-content;
   min-width: min(10rem, calc(100vw - 16px));
